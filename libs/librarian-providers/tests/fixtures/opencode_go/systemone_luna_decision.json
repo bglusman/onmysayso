@@ -1,0 +1,31 @@
+{
+ "model": "gpt-6-luna-decision",
+ "answers": {
+  "timer": {
+   "type": "noul",
+   "noul": 1
+  },
+  "open_ended": {
+   "type": "noul",
+   "noul": 0.01
+  }
+ },
+ "usage": {
+  "input_tokens": 337,
+  "output_tokens": 0,
+  "cost": 0,
+  "opencode": {
+   "billing_source": "go",
+   "list_cost": 3.37e-05,
+   "allowance": 0.0002022,
+   "tokens": {
+    "input": 337,
+    "output": 0,
+    "reasoning": 0,
+    "cache_read": 0,
+    "cache_write_5m": 0,
+    "cache_write_1h": 0
+   }
+  }
+ }
+}

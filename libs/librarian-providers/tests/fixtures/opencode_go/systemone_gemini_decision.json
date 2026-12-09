@@ -1,0 +1,33 @@
+{
+ "model": "gemini-decision-1",
+ "answers": {
+  "timer": {
+   "type": "noul",
+   "noul": 0.99,
+   "confidence": 0.99
+  },
+  "open_ended": {
+   "type": "noul",
+   "noul": 0.015056478985628442,
+   "confidence": 0.9849435210143715
+  }
+ },
+ "usage": {
+  "input_tokens": 167,
+  "output_tokens": 0,
+  "cost": 0,
+  "opencode": {
+   "billing_source": "go",
+   "list_cost": 1.67e-05,
+   "allowance": 0.0001002,
+   "tokens": {
+    "input": 167,
+    "output": 0,
+    "reasoning": 0,
+    "cache_read": 0,
+    "cache_write_5m": 0,
+    "cache_write_1h": 0
+   }
+  }
+ }
+}
