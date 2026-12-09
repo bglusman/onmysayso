@@ -1,0 +1,23 @@
+[project]
+name = "librarian-router"
+version = "0.0.0"
+description = "Fast-path intent routing: decide(), classifier head, param extraction, hosted and hedged routers"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "librarian-providers",
+]
+
+[tool.uv.sources]
+librarian-providers = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

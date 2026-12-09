@@ -9,6 +9,7 @@ resolution-markers = [
 members = [
     "librarian-bench",
     "librarian-providers",
+    "librarian-router",
 ]
 requirements = [
     { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
@@ -421,6 +422,8 @@ name = "librarian-bench"
 version = "0.0.0"
 source = { editable = "libs/librarian-bench" }
 dependencies = [
+    { name = "librarian-providers" },
+    { name = "librarian-router" },
     { name = "numpy" },
 ]
 
@@ -430,7 +433,11 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "numpy", specifier = ">=2.5.5" }]
+requires-dist = [
+    { name = "librarian-providers", editable = "libs/librarian-providers" },
+    { name = "librarian-router", editable = "libs/librarian-router" },
+    { name = "numpy", specifier = ">=2.5.5" },
+]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
@@ -453,6 +460,29 @@ dev = [
 requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "soundfile", specifier = ">=0.14.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-router"
+version = "0.0.0"
+source = { editable = "libs/librarian-router" }
+dependencies = [
+    { name = "librarian-providers" },
+    { name = "numpy" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "librarian-providers", editable = "libs/librarian-providers" },
+    { name = "numpy", specifier = ">=2.5.5" },
 ]
 
 [package.metadata.requires-dev]

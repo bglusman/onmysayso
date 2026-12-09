@@ -1,0 +1,101 @@
+{"id": 0, "text": "turn off the kitchen lights", "skill": "ha_device", "kind": "skill", "params": {"action": "off", "device": "light", "room": "kitchen"}, "split": "dev"}
+{"id": 1, "text": "can you turn on the lights in my room", "skill": "ha_device", "kind": "skill", "params": {"action": "on", "device": "light", "room": "bedroom"}, "split": "test"}
+{"id": 2, "text": "set the thermostat to 68", "skill": "ha_device", "kind": "skill", "params": {"action": "set", "device": "thermostat", "value": 68}, "split": "dev"}
+{"id": 3, "text": "lock the front door", "skill": "ha_device", "kind": "skill", "params": {"action": "lock", "device": "lock"}, "split": "test"}
+{"id": 4, "text": "make the living room lights dimmer", "skill": "ha_device", "kind": "skill", "params": {"action": "dim", "device": "light", "room": "living room"}, "split": "dev"}
+{"id": 5, "text": "switch the fan off", "skill": "ha_device", "kind": "skill", "params": {"action": "off", "device": "fan"}, "split": "test"}
+{"id": 6, "text": "is the garage door open", "skill": "ha_device", "kind": "skill", "params": {"action": "query", "device": "garage door"}, "split": "dev"}
+{"id": 7, "text": "turn the heat up a couple degrees", "skill": "ha_device", "kind": "skill", "params": {"action": "up", "device": "thermostat"}, "split": "test"}
+{"id": 8, "text": "lights off in the basement please", "skill": "ha_device", "kind": "skill", "params": {"action": "off", "device": "light", "room": "basement"}, "split": "dev"}
+{"id": 9, "text": "can u make my lights purple", "skill": "ha_device", "kind": "skill", "params": {"action": "color", "device": "light", "value": "purple"}, "split": "test"}
+{"id": 10, "text": "turn on the porch light", "skill": "ha_device", "kind": "skill", "params": {"action": "on", "device": "light", "room": "porch"}, "split": "dev"}
+{"id": 11, "text": "close the blinds in the dining room", "skill": "ha_device", "kind": "skill", "params": {"action": "close", "device": "blinds", "room": "dining room"}, "split": "test"}
+{"id": 12, "text": "set a timer for ten minutes", "skill": "timer", "kind": "skill", "params": {"duration_s": 600}, "split": "dev"}
+{"id": 13, "text": "timer for 5 minutes for the pasta", "skill": "timer", "kind": "skill", "params": {"duration_s": 300, "label": "pasta"}, "split": "test"}
+{"id": 14, "text": "wake me up in 20 minutes", "skill": "timer", "kind": "skill", "params": {"duration_s": 1200}, "split": "dev"}
+{"id": 15, "text": "how much time is left on the timer", "skill": "timer", "kind": "skill", "params": {"action": "query"}, "split": "test"}
+{"id": 16, "text": "cancel the timer", "skill": "timer", "kind": "skill", "params": {"action": "cancel"}, "split": "dev"}
+{"id": 17, "text": "start a 30 second timer", "skill": "timer", "kind": "skill", "params": {"duration_s": 30}, "split": "test"}
+{"id": 18, "text": "can you do a timer for one hour", "skill": "timer", "kind": "skill", "params": {"duration_s": 3600}, "split": "dev"}
+{"id": 19, "text": "put a timer on for 2 minutes for my tooth brushing", "skill": "timer", "kind": "skill", "params": {"duration_s": 120, "label": "tooth brushing"}, "split": "test"}
+{"id": 20, "text": "remind me in 15 minutes to take the cookies out", "skill": "timer", "kind": "skill", "params": {"duration_s": 900, "label": "take the cookies out"}, "split": "dev"}
+{"id": 21, "text": "set an egg timer for seven minutes", "skill": "timer", "kind": "skill", "params": {"duration_s": 420, "label": "egg"}, "split": "test"}
+{"id": 22, "text": "stop the alarm", "skill": "timer", "kind": "skill", "params": {"action": "cancel"}, "split": "dev"}
+{"id": 23, "text": "what's the next step", "skill": "recipe", "kind": "skill", "params": {"step": "next"}, "split": "dev"}
+{"id": 24, "text": "go back a step", "skill": "recipe", "kind": "skill", "params": {"step": "previous"}, "split": "test"}
+{"id": 25, "text": "say that step again", "skill": "recipe", "kind": "skill", "params": {"step": "repeat"}, "split": "dev"}
+{"id": 26, "text": "how much flour does the recipe need", "skill": "recipe", "kind": "skill", "params": {"step": "ingredient", "ingredient": "flour"}, "split": "test"}
+{"id": 27, "text": "read me the ingredients", "skill": "recipe", "kind": "skill", "params": {"step": "ingredients"}, "split": "dev"}
+{"id": 28, "text": "ok done what do I do now", "skill": "recipe", "kind": "skill", "params": {"step": "next"}, "split": "test"}
+{"id": 29, "text": "wait what was the last step", "skill": "recipe", "kind": "skill", "params": {"step": "previous"}, "split": "dev"}
+{"id": 30, "text": "how many eggs go in the pancakes", "skill": "recipe", "kind": "skill", "params": {"step": "ingredient", "ingredient": "eggs"}, "split": "test"}
+{"id": 31, "text": "next", "skill": "recipe", "kind": "skill", "params": {"step": "next"}, "split": "dev"}
+{"id": 32, "text": "what temperature does the oven need to be for this recipe", "skill": "recipe", "kind": "skill", "params": {"step": "ingredient", "ingredient": "oven temperature"}, "split": "test"}
+{"id": 33, "text": "repeat the instructions please", "skill": "recipe", "kind": "skill", "params": {"step": "repeat"}, "split": "dev"}
+{"id": 34, "text": "what's the weather tomorrow", "skill": "fact_lookup", "kind": "skill", "params": {"type": "weather", "when": "tomorrow"}, "split": "dev"}
+{"id": 35, "text": "how many ounces in a cup", "skill": "fact_lookup", "kind": "skill", "params": {"type": "conversion"}, "split": "test"}
+{"id": 36, "text": "what time is it", "skill": "fact_lookup", "kind": "skill", "params": {"type": "time"}, "split": "dev"}
+{"id": 37, "text": "how do you spell necessary", "skill": "fact_lookup", "kind": "skill", "params": {"type": "spelling", "word": "necessary"}, "split": "test"}
+{"id": 38, "text": "is it going to rain today", "skill": "fact_lookup", "kind": "skill", "params": {"type": "weather", "when": "today"}, "split": "dev"}
+{"id": 39, "text": "what's the capital of australia", "skill": "fact_lookup", "kind": "skill", "params": {"type": "fact"}, "split": "test"}
+{"id": 40, "text": "how tall is mount everest", "skill": "fact_lookup", "kind": "skill", "params": {"type": "fact"}, "split": "dev"}
+{"id": 41, "text": "what day is it today", "skill": "fact_lookup", "kind": "skill", "params": {"type": "date"}, "split": "test"}
+{"id": 42, "text": "how many tablespoons in a quarter cup", "skill": "fact_lookup", "kind": "skill", "params": {"type": "conversion"}, "split": "dev"}
+{"id": 43, "text": "what does enormous mean", "skill": "fact_lookup", "kind": "skill", "params": {"type": "definition", "word": "enormous"}, "split": "test"}
+{"id": 44, "text": "how far away is the moon", "skill": "fact_lookup", "kind": "skill", "params": {"type": "fact"}, "split": "dev"}
+{"id": 45, "text": "what's on my calendar today", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "today"}, "split": "dev"}
+{"id": 46, "text": "do we have anything tomorrow afternoon", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "tomorrow"}, "split": "test"}
+{"id": 47, "text": "add dentist appointment on friday at 3", "skill": "calendar", "kind": "skill", "params": {"action": "add", "when": "friday", "title": "dentist appointment"}, "split": "dev"}
+{"id": 48, "text": "when is soccer practice this week", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "this week", "title": "soccer practice"}, "split": "test"}
+{"id": 49, "text": "put mom's birthday dinner on saturday", "skill": "calendar", "kind": "skill", "params": {"action": "add", "when": "saturday", "title": "mom's birthday dinner"}, "split": "dev"}
+{"id": 50, "text": "am I free on thursday evening", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "thursday"}, "split": "test"}
+{"id": 51, "text": "what time is my meeting tomorrow", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "tomorrow", "title": "meeting"}, "split": "dev"}
+{"id": 52, "text": "cancel the piano lesson on monday", "skill": "calendar", "kind": "skill", "params": {"action": "delete", "when": "monday", "title": "piano lesson"}, "split": "test"}
+{"id": 53, "text": "what's happening this weekend", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "this weekend"}, "split": "dev"}
+{"id": 54, "text": "schedule a playdate with emma next tuesday", "skill": "calendar", "kind": "skill", "params": {"action": "add", "when": "next tuesday", "title": "playdate with emma"}, "split": "test"}
+{"id": 55, "text": "is there school on monday", "skill": "calendar", "kind": "skill", "params": {"action": "query", "when": "monday"}, "split": "dev"}
+{"id": 56, "text": "text dad that I'm on my way", "skill": "send_message", "kind": "skill", "params": {"recipient": "dad", "body": "I'm on my way"}, "split": "dev"}
+{"id": 57, "text": "tell mom dinner is ready", "skill": "send_message", "kind": "skill", "params": {"recipient": "mom", "body": "dinner is ready"}, "split": "test"}
+{"id": 58, "text": "send a message to grandma saying happy birthday", "skill": "send_message", "kind": "skill", "params": {"recipient": "grandma", "body": "happy birthday"}, "split": "dev"}
+{"id": 59, "text": "message sam can you pick up milk", "skill": "send_message", "kind": "skill", "params": {"recipient": "sam", "body": "can you pick up milk"}, "split": "test"}
+{"id": 60, "text": "can you tell my brother to come downstairs", "skill": "send_message", "kind": "skill", "params": {"recipient": "brother", "body": "come downstairs"}, "split": "dev"}
+{"id": 61, "text": "let dad know I finished my homework", "skill": "send_message", "kind": "skill", "params": {"recipient": "dad", "body": "I finished my homework"}, "split": "test"}
+{"id": 62, "text": "send emma a text saying running late", "skill": "send_message", "kind": "skill", "params": {"recipient": "emma", "body": "running late"}, "split": "dev"}
+{"id": 63, "text": "announce to everyone that the movie is starting", "skill": "send_message", "kind": "skill", "params": {"recipient": "everyone", "body": "the movie is starting"}, "split": "test"}
+{"id": 64, "text": "text the babysitter we'll be home by ten", "skill": "send_message", "kind": "skill", "params": {"recipient": "babysitter", "body": "we'll be home by ten"}, "split": "dev"}
+{"id": 65, "text": "ask mom if I can have a snack", "skill": "send_message", "kind": "skill", "params": {"recipient": "mom", "body": "can I have a snack"}, "split": "test"}
+{"id": 66, "text": "why is the sky blue and why does it turn orange at sunset", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 67, "text": "help me write a birthday poem for my sister", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 68, "text": "tell me a story about a dragon who is scared of the dark", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 69, "text": "what should we make for dinner tonight with chicken and rice", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 70, "text": "can you help me with my math homework, I don't get fractions", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 71, "text": "I'm feeling kind of sad today", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 72, "text": "what do you think about dinosaurs", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 73, "text": "plan a fun day out for the family this weekend", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 74, "text": "explain how vaccines work in simple words", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 75, "text": "which is better for a family, a dog or a cat", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 76, "text": "my friend was mean to me at school what should I do", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 77, "text": "come up with a name for our new hamster", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 78, "text": "why do I have to go to bed so early", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 79, "text": "summarize the pros and cons of solar panels for our house", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 80, "text": "tell me a joke", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 81, "text": "let's play a guessing game", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 82, "text": "how do I fix a leaky faucet", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 83, "text": "what would happen if the moon disappeared", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 84, "text": "help me think of a science fair project", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 85, "text": "can you suggest some gift ideas for grandpa", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 86, "text": "is it okay to feed grapes to the dog and why", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 87, "text": "I want to learn to play guitar where do I start", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 88, "text": "write a shopping list for a taco night", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 89, "text": "what's a good way to get my kids to eat vegetables", "skill": null, "kind": "open", "params": {}, "split": "test"}
+{"id": 90, "text": "tell me something interesting", "skill": null, "kind": "open", "params": {}, "split": "dev"}
+{"id": 91, "text": "turn it off", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
+{"id": 92, "text": "set it for later", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
+{"id": 93, "text": "the lights and the timer", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
+{"id": 94, "text": "what about tomorrow", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
+{"id": 95, "text": "tell dad about the dentist on friday", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
+{"id": 96, "text": "remind me about mom", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
+{"id": 97, "text": "how long for the eggs", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
+{"id": 98, "text": "can you check the oven", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
+{"id": 99, "text": "put soccer on", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
+{"id": 100, "text": "make it warmer in here for dinner at six", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}

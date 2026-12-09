@@ -5,7 +5,13 @@ description = "Results recorder, local LLM bench and eval harnesses for the hous
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.5.5",
+    "librarian-providers",
+    "librarian-router",
 ]
+
+[tool.uv.sources]
+librarian-providers = { workspace = true }
+librarian-router = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest>=8"]
