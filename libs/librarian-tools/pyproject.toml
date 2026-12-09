@@ -1,0 +1,28 @@
+[project]
+name = "librarian-tools"
+version = "0.0.0"
+description = "Agent loop, tools, guarded fetch, Home Assistant client with allowlists, skill logic and timers"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "librarian-memory",
+    "librarian-router",
+    "librarian-voice",
+    "librarian-providers",
+]
+
+[tool.uv.sources]
+librarian-memory = { workspace = true }
+librarian-router = { workspace = true }
+librarian-voice = { workspace = true }
+librarian-providers = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

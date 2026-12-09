@@ -1,0 +1,436 @@
+"""Tools for the PTT agent: the demo skills, read-only HA state, web search, URL fetch, memory and the clock.
+
+Hard limits live here, in code, whatever the model asks:
+
+* ``office_light`` goes through ``HaClient.light``, so only ``light.office_lamp`` can be switched (and only
+  for real with ``--ha-real``). ``ha_state`` is GET-only and limited to the HA READ allowlist
+  (``librarian_tools.ha.check_readable``), with a hard domain denylist for guests and children.
+* ``web_search`` and ``fetch_url`` are ``network`` tools: on a private turn they are not offered and ``dispatch``
+  refuses them if called anyway. Guests may use them (only the query leaves).
+  Children (``child = true`` profile) get neither, by default (issue #2: a moderated search may come later).
+* ``fetch_url`` only reaches public addresses: every hop (redirects are followed by hand, at most
+  ``FETCH_MAX_REDIRECTS``) is resolved and refused unless every address is ``ip.is_global`` (no loopback, RFC1918,
+  link-local, CGNAT/Tailscale 100.64/10, IPv6 ULA or loopback, IPv4-mapped private) and the name is not
+  ``localhost``/``.local``/``.internal``. The connection then goes to the validated IP (pinned; no second DNS
+  lookup), with the original name for Host and TLS SNI/certificate checks, so DNS rebinding cannot swap it.
+* Web search uses Brave Search (``BRAVE_API_KEY`` from the launch environment; never printed) or, without a key,
+  the keyless DuckDuckGo HTML page.
+"""
+
+from __future__ import annotations
+
+import html
+import http.client
+import ipaddress
+import json
+import logging
+import os
+import re
+import socket
+import ssl
+import time
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any
+
+from librarian_tools.ha import AllowlistError, check_readable
+from librarian_tools.logic import describe_duration, describe_timers
+from librarian_memory.memory import Event, MemoryPolicy, Viewer
+
+log = logging.getLogger(__name__)
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
+FETCH_MAX_BYTES = 1_500_000  # download cap
+FETCH_MAX_CHARS = 4000  # text handed to the model
+RESULT_MAX_CHARS = 4500  # any tool result
+FETCH_MAX_REDIRECTS = 5
+BLOCKED_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home.arpa")
+
+
+def _resolve(host: str, port: int) -> list[str]:
+    return [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+
+
+def _dial(ip: str, port: int, timeout: float) -> socket.socket:
+    return socket.create_connection((ip, port), timeout=timeout)
+
+
+@dataclass
+class ToolContext:
+    assistant: Any  # demo.ptt.pipeline.Assistant: .timers, .c.ha, ._weather()
+    memory: MemoryPolicy
+    user: str
+    session: str
+    private: bool = False  # private turn: local LLM, no network tools, person visibility
+    no_store: bool = False  # "off the record"
+    guest: bool = False  # guest mode: nothing persisted, own session window only
+    child: bool = False  # child profile: guest HA read denylist, and no network tools (issue #2)
+    turn_id: str = ""
+    opener: Callable[..., Any] = urllib.request.urlopen  # web_search only; injectable for tests
+    resolve: Callable[[str, int], list[str]] = _resolve  # fetch_url: name -> addresses (injectable for tests)
+    dial: Callable[[str, int, float], socket.socket] = _dial  # fetch_url: connect to a VALIDATED ip
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    params: dict[str, Any]  # JSON schema "properties"
+    fn: Callable[[ToolContext, dict[str, Any]], str]
+    required: tuple[str, ...] = ()
+    network: bool = False  # sends data out of the house: never on a private turn
+
+    def schema(self) -> dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description,
+            "parameters": {"type": "object", "properties": self.params, "required": list(self.required)}}}
+
+
+class PrivacyRefused(PermissionError):
+    pass
+
+
+# ------------------------------------------------------------------------------------------- timers
+
+def _set_timer(c: ToolContext, a: dict[str, Any]) -> str:
+    s = int(a["seconds"])
+    if s <= 0 or s > 24 * 3600:
+        return "error: seconds must be between 1 and 86400"
+    c.assistant.timers.set(s, a.get("label") or "")
+    return f"Timer set for {describe_duration(s)}."
+
+
+def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
+    return describe_timers(c.assistant.timers.remaining())
+
+
+def _cancel_timer(c: ToolContext, a: dict[str, Any]) -> str:
+    label = a.get("label")
+    n = c.assistant.timers.cancel_label(label) if label else c.assistant.timers.cancel_all()
+    return f"Cancelled {n} timer{'s' if n != 1 else ''}." if n else "No matching timers were running."
+
+
+# ------------------------------------------------------------------------------------------- home
+
+def _office_light(c: ToolContext, a: dict[str, Any]) -> str:
+    on = bool(a["on"])
+    ha = c.assistant.c.ha
+    try:
+        call = ha.light(ha.office_light_id(), on)
+    except AllowlistError as e:
+        return f"refused: {e}"
+    return f"Office light turned {'on' if on else 'off'}" + (" (dry run, nothing sent)." if call["dry_run"] else ".")
+
+
+def _ha_state(c: ToolContext, a: dict[str, Any]) -> str:
+    eid = str(a["entity_id"]).strip()
+    if not re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", eid):
+        return "error: entity_id must look like domain.object_id"
+    ha = c.assistant.c.ha
+    try:
+        check_readable(eid, ha.read_allowlist, restricted=c.guest or c.child)
+    except AllowlistError as e:
+        return f"refused: {e}"
+    try:
+        s = ha.state(eid)
+    except Exception as e:  # noqa: BLE001 - reported to the model
+        return f"error: could not read {eid}: {type(e).__name__}: {str(e)[:120]}"
+    attrs = {k: v for k, v in (s.get("attributes") or {}).items() if k in (
+        "friendly_name", "unit_of_measurement", "temperature", "temperature_unit", "humidity", "brightness",
+        "current_temperature", "device_class")}
+    return json.dumps({"entity_id": eid, "state": s.get("state"), "attributes": attrs})
+
+
+def _weather(c: ToolContext, a: dict[str, Any]) -> str:
+    return c.assistant._weather()
+
+
+# ------------------------------------------------------------------------------------------- web
+
+def search_provider() -> str:
+    return "brave" if os.environ.get("BRAVE_API_KEY") else "duckduckgo-html"
+
+
+def _web_search(c: ToolContext, a: dict[str, Any]) -> str:
+    q = str(a["query"])[:300]
+    key = os.environ.get("BRAVE_API_KEY")
+    if key:
+        url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode({"q": q, "count": 5})
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "X-Subscription-Token": key,
+                                                   "User-Agent": UA})
+        with c.opener(req, timeout=8) as r:
+            d = json.load(r)
+        hits = [{"title": h.get("title"), "url": h.get("url"), "snippet": _strip_tags(h.get("description", ""))}
+                for h in (d.get("web") or {}).get("results", [])[:5]]
+        return json.dumps({"provider": "brave", "results": hits})
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": q})
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with c.opener(req, timeout=8) as r:
+        page = r.read(FETCH_MAX_BYTES).decode("utf-8", "replace")
+    return json.dumps({"provider": "duckduckgo-html", "results": parse_ddg(page)[:5]})
+
+
+def parse_ddg(page: str) -> list[dict[str, str]]:
+    out = []
+    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)class="result__snippet"[^>]*>'
+                         r'(.*?)</a>', page, re.DOTALL):
+        href = html.unescape(m.group(1))
+        if "uddg=" in href:
+            href = urllib.parse.unquote(urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)["uddg"][0])
+        out.append({"title": _strip_tags(m.group(2)), "url": href, "snippet": _strip_tags(m.group(4))})
+    return out
+
+
+def _strip_tags(s: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+class _Text(HTMLParser):
+    SKIP = frozenset({"script", "style", "noscript", "svg", "nav", "footer", "header", "form", "iframe"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.depth = 0
+        self.ld: list[str] = []
+        self._in_ld = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script" and dict(attrs).get("type") == "application/ld+json":
+            self._in_ld = True
+        if tag in self.SKIP:
+            self.depth += 1
+        if tag in ("p", "li", "br", "h1", "h2", "h3", "tr"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.depth:
+            self.depth -= 1
+        if tag == "script":
+            self._in_ld = False
+
+    def handle_data(self, data):
+        if self._in_ld:
+            self.ld.append(data)
+        elif not self.depth:
+            self.parts.append(data)
+
+
+def _find_recipe(obj: Any) -> dict[str, Any] | None:
+    if isinstance(obj, list):
+        for o in obj:
+            if r := _find_recipe(o):
+                return r
+    elif isinstance(obj, dict):
+        t = obj.get("@type")
+        if t == "Recipe" or (isinstance(t, list) and "Recipe" in t):
+            return obj
+        for k in ("@graph", "mainEntity"):
+            if k in obj and (r := _find_recipe(obj[k])):
+                return r
+    return None
+
+
+def page_text(page: str) -> str:
+    """Readable text of an HTML page; a schema.org Recipe (JSON-LD), if present, comes first and compact."""
+    p = _Text()
+    p.feed(page)
+    head = ""
+    for blob in p.ld:
+        try:
+            r = _find_recipe(json.loads(blob))
+        except ValueError:
+            continue
+        if r:
+            steps = r.get("recipeInstructions") or []
+            steps = [s.get("text", "") if isinstance(s, dict) else str(s) for s in steps] if isinstance(
+                steps, list) else [str(steps)]
+            head = ("RECIPE: " + _strip_tags(str(r.get("name", ""))) + "\nTime: " + str(r.get("totalTime", "")) +
+                    "\nIngredients: " + "; ".join(_strip_tags(str(i)) for i in r.get("recipeIngredient") or []) +
+                    "\nSteps: " + " ".join(_strip_tags(s) for s in steps) + "\n\n")
+            break
+    body = re.sub(r"[ \t\r\f\v]+", " ", "".join(p.parts))
+    body = re.sub(r"\s*\n\s*", "\n", body).strip()
+    return head + body
+
+
+class FetchRefused(PermissionError):
+    pass
+
+
+def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] = _resolve) -> str:
+    """The one address fetch_url may connect to for ``host``, or FetchRefused. Every resolved address must be
+    global: a name that resolves to any internal address is refused outright."""
+    h = (host or "").rstrip(".").lower()
+    if not h or h == "localhost" or h.endswith(BLOCKED_SUFFIXES) or "." not in h and ":" not in h:
+        raise FetchRefused(f"host {host!r} is local-only")
+    try:
+        addrs = resolve(h, port)
+    except (OSError, UnicodeError) as e:
+        raise FetchRefused(f"cannot resolve {host!r}: {type(e).__name__}") from e
+    if not addrs:
+        raise FetchRefused(f"cannot resolve {host!r}")
+    for a in addrs:
+        ip = ipaddress.ip_address(a.split("%", 1)[0])
+        mapped = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
+        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+            raise FetchRefused(f"host {host!r} resolves to a non-public address")
+    return addrs[0]
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, ip: str, dial: Callable[..., socket.socket], timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._ip, self._dial = ip, dial
+
+    def connect(self) -> None:
+        self.sock = self._dial(self._ip, self.port, self.timeout)
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, ip: str, dial: Callable[..., socket.socket], timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip, self._dial = ip, dial
+
+    def connect(self) -> None:
+        sock = self._dial(self._ip, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # cert checked against the name
+
+
+def guarded_get(url: str, c: ToolContext, timeout: float = 10.0) -> tuple[bytes, str]:
+    """GET a public URL: (body, content type). Re-validates and re-pins on every redirect hop."""
+    for _hop in range(FETCH_MAX_REDIRECTS + 1):
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise FetchRefused("only http(s) URLs")
+        if u.username or u.password:
+            raise FetchRefused("URLs with credentials are not fetched")
+        port = u.port or (443 if u.scheme == "https" else 80)
+        ip = check_target(u.hostname, port, c.resolve)
+        conn = (_PinnedHTTPS if u.scheme == "https" else _PinnedHTTP)(u.hostname, port, ip, c.dial, timeout)
+        try:
+            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={
+                "User-Agent": UA, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308):
+                loc = r.getheader("Location")
+                if not loc:
+                    raise FetchRefused(f"redirect {r.status} without Location")
+                url = urllib.parse.urljoin(url, loc)
+                continue
+            if r.status >= 400:
+                raise RuntimeError(f"HTTP {r.status}")
+            return r.read(FETCH_MAX_BYTES), r.getheader("Content-Type", "") or ""
+        finally:
+            conn.close()
+    raise FetchRefused(f"more than {FETCH_MAX_REDIRECTS} redirects")
+
+
+def _fetch_url(c: ToolContext, a: dict[str, Any]) -> str:
+    url = str(a["url"])
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        return "error: only http(s) URLs"
+    try:
+        raw, ctype = guarded_get(url, c)
+    except FetchRefused as e:
+        log.warning("fetch_url refused: %s", e)
+        return f"refused: {e}"
+    text = raw.decode("utf-8", "replace")
+    out = text if "text/plain" in ctype else page_text(text)
+    return out[:FETCH_MAX_CHARS] + ("\n[truncated]" if len(out) > FETCH_MAX_CHARS else "")
+
+
+# ------------------------------------------------------------------------------------------- memory, clock
+
+def _remember(c: ToolContext, a: dict[str, Any]) -> str:
+    fact = str(a["fact"]).strip()[:500]
+    if c.guest:
+        return "I can't remember things for guests, so nothing was stored."
+    if c.no_store:
+        return "This turn is off the record, so nothing was stored."
+    if c.memory.name == "none":
+        return "Memory is turned off (--memory none); nothing was stored."
+    vis = "person" if c.private else "household"
+    c.memory.append(Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id,
+                          visibility=vis))
+    return f"Remembered{' just for you' if c.private else ''}: {fact}"
+
+
+def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
+    scope = a.get("scope") if a.get("scope") in ("session", "person", "household") else "person"
+    hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private, guest=c.guest), scope=scope, limit=5)
+    if not hits:
+        return "Nothing relevant found in memory."
+    return json.dumps([{"kind": e.kind, "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.ts)),
+                        "text": e.text[:400]} for e in hits])
+
+
+def _forget(c: ToolContext, a: dict[str, Any]) -> str:
+    what = str(a["what"])
+    # local=c.private: a hosted turn may only forget (and so only learn of) household-visible items.
+    n = c.memory.forget({"query": what}, Viewer(c.user, local=c.private, guest=c.guest))
+    return f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}." if n else f"Nothing matched {what!r}."
+
+
+def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
+    return time.strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
+
+
+TOOLS: list[Tool] = [
+    Tool("set_timer", "Start a countdown timer.", {
+        "seconds": {"type": "integer", "description": "duration in seconds"},
+        "label": {"type": "string", "description": "optional name, e.g. 'pasta'"}}, _set_timer, ("seconds",)),
+    Tool("query_timer", "How long is left on the running timers.", {}, _list_timers),
+    Tool("list_timers", "List the running timers.", {}, _list_timers),
+    Tool("cancel_timer", "Cancel timers. With a label, only that timer (labels look like '5 minutes' or a name); "
+         "without, all. To change a timer's length, cancel it and set a new one.",
+         {"label": {"type": "string"}}, _cancel_timer),
+    Tool("office_light", "Turn the office light on or off. The ONLY light you can control.",
+         {"on": {"type": "boolean"}}, _office_light, ("on",)),
+    Tool("weather", "Current weather at home.", {}, _weather),
+    Tool("ha_state", "Read-only state of one Home Assistant entity, e.g. sensor.office_temperature.",
+         {"entity_id": {"type": "string"}}, _ha_state, ("entity_id",)),
+    Tool("web_search", "Search the web. Returns titles, URLs and snippets.",
+         {"query": {"type": "string"}}, _web_search, ("query",), network=True),
+    Tool("fetch_url", "Fetch a web page as text (recipes come back as ingredients and steps).",
+         {"url": {"type": "string"}}, _fetch_url, ("url",), network=True),
+    Tool("remember", "Store a fact for later, when the user asks you to remember something.",
+         {"fact": {"type": "string", "description": "self-contained, e.g. 'Grandma's birthday is March 3'"}},
+         _remember, ("fact",)),
+    Tool("memory_search", "Search earlier conversations and remembered facts (not needed for this session's "
+         "recent turns, which you already see).",
+         {"query": {"type": "string"}, "scope": {"type": "string", "enum": ["session", "person", "household"]}},
+         _memory_search, ("query",)),
+    Tool("forget", "Forget remembered facts or past conversation matching some words.",
+         {"what": {"type": "string"}}, _forget, ("what",)),
+    Tool("get_time", "Current local date and time.", {}, _get_time),
+]
+BY_NAME = {t.name: t for t in TOOLS}
+
+
+def offered(private: bool, child: bool = False) -> list[Tool]:
+    return [t for t in TOOLS if not ((private or child) and t.network)]
+
+
+def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> str:
+    """Run one tool call. Never raises: errors come back as text for the model to explain."""
+    t = BY_NAME.get(name)
+    if t is None:
+        return f"error: unknown tool {name!r}"
+    if ctx.private and t.network:
+        return f"refused: {name} is not allowed on a private turn (nothing leaves the house)"
+    if ctx.child and t.network:
+        return f"refused: {name} is not available on a child profile"
+    missing = [k for k in t.required if k not in args]
+    if missing:
+        return f"error: missing argument(s) {missing}"
+    try:
+        out = t.fn(ctx, args)
+    except Exception as e:  # noqa: BLE001 - reported to the model and logged
+        log.warning("tool %s failed: %s", name, e)
+        out = f"error: {name} failed: {type(e).__name__}: {str(e)[:200]}"
+    return out[:RESULT_MAX_CHARS]

@@ -11,6 +11,7 @@ members = [
     "librarian-memory",
     "librarian-providers",
     "librarian-router",
+    "librarian-tools",
     "librarian-voice",
 ]
 requirements = [
@@ -500,6 +501,33 @@ dev = [
 requires-dist = [
     { name = "librarian-providers", editable = "libs/librarian-providers" },
     { name = "numpy", specifier = ">=2.5.5" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-tools"
+version = "0.0.0"
+source = { editable = "libs/librarian-tools" }
+dependencies = [
+    { name = "librarian-memory" },
+    { name = "librarian-providers" },
+    { name = "librarian-router" },
+    { name = "librarian-voice" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "librarian-memory", editable = "libs/librarian-memory" },
+    { name = "librarian-providers", editable = "libs/librarian-providers" },
+    { name = "librarian-router", editable = "libs/librarian-router" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
 ]
 
 [package.metadata.requires-dev]
