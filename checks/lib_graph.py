@@ -1,0 +1,100 @@
+"""The lib dependency graph: documented (docs/STRUCTURE.md table), declared (libs/*/pyproject.toml) and the
+dependency closure a standalone checkout of one lib needs.
+
+    python3 -m checks.lib_graph dirs NAME              # dirs to sparse-check-out for libs/NAME (it + its deps)
+    python3 -m checks.lib_graph affected NAME A..B     # exit 0 if A..B touches libs/NAME, a dep, or the gate
+    python3 -m checks.lib_graph names                  # every lib dir name, one per line
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PREFIX = "librarian-"
+# Files outside libs/ whose change re-runs every standalone lib job (the gate itself and the workspace root).
+GATE = ("scripts/check", "checks/lib_graph.py", "pyproject.toml", "uv.lock", ".github/workflows/ci.yml")
+ROW = re.compile(r"^\|\s*`(librarian-[a-z]+)`[^|]*\|\s*([^|]*)\|")
+
+
+def declared(root: Path = ROOT) -> dict[str, set[str]]:
+    """lib dir name -> internal deps from [project].dependencies (each must also be a workspace source)."""
+    out = {}
+    for py in sorted((root / "libs").glob("*/pyproject.toml")):
+        data = tomllib.loads(py.read_text())
+        deps = {re.split(r"[\s<>=!~\[;]", d, maxsplit=1)[0] for d in data["project"].get("dependencies", [])}
+        internal = {d for d in deps if d.startswith(PREFIX)}
+        sources = data.get("tool", {}).get("uv", {}).get("sources", {})
+        missing = [d for d in internal if sources.get(d) != {"workspace": True}]
+        if missing:
+            raise ValueError(f"{py}: {missing} need `{{ workspace = true }}` in [tool.uv.sources]")
+        out[py.parent.name] = internal
+    return out
+
+
+def documented(root: Path = ROOT) -> dict[str, set[str]]:
+    """lib -> deps from the table in docs/STRUCTURE.md (short names: `router` means librarian-router)."""
+    out = {}
+    for line in (root / "docs" / "STRUCTURE.md").read_text().splitlines():
+        if m := ROW.match(line):
+            cell = m.group(2).strip()
+            out[m.group(1)] = set() if cell in ("-", "") else {PREFIX + d.strip() for d in cell.split(",")}
+    return out
+
+
+def closure(name: str, graph: dict[str, set[str]]) -> list[str]:
+    seen, todo = [], [name]
+    while todo:
+        n = todo.pop()
+        if n not in seen:
+            seen.append(n)
+            todo += sorted(graph[n])
+    return seen
+
+
+def cycle(graph: dict[str, set[str]]) -> list[str] | None:
+    state: dict[str, int] = {}
+
+    def visit(n: str, path: list[str]) -> list[str] | None:
+        state[n] = 1
+        for d in sorted(graph.get(n, ())):
+            if state.get(d) == 1:
+                return path + [n, d]
+            if d not in state and (c := visit(d, path + [n])):
+                return c
+        state[n] = 2
+        return None
+
+    for n in sorted(graph):
+        if n not in state and (c := visit(n, [])):
+            return c
+    return None
+
+
+def affected(name: str, changed: list[str], graph: dict[str, set[str]]) -> bool:
+    dirs = tuple(f"libs/{d}/" for d in closure(name, graph))
+    return any(p.startswith(dirs) or p in GATE for p in changed)
+
+
+def main(argv: list[str]) -> int:
+    graph = declared()
+    if argv[:1] == ["names"]:
+        print("\n".join(graph))
+        return 0
+    if argv[:1] == ["dirs"] and len(argv) == 2:
+        print(" ".join(f"libs/{d}" for d in closure(argv[1], graph)))
+        return 0
+    if argv[:1] == ["affected"] and len(argv) == 3:
+        changed = subprocess.run(["git", "diff", "--no-ext-diff", "--name-only", argv[2]], cwd=ROOT,
+                                 capture_output=True, text=True, check=True).stdout.split()
+        return 0 if affected(argv[1], changed, graph) else 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

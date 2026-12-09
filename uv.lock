@@ -5,6 +5,27 @@ resolution-markers = [
     "platform_system != 'Linux'",
 ]
 
+[manifest]
+members = [
+    "librarian-bench",
+]
+requirements = [
+    { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
+    { name = "mlx-whisper", specifier = ">=0.4.3" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onnxruntime", specifier = ">=1.32.0" },
+    { name = "praat-parselmouth", specifier = ">=0.4.7" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.17.6" },
+    { name = "scipy", specifier = ">=1.18.1" },
+    { name = "sherpa-onnx", specifier = ">=2.0.3" },
+    { name = "soundfile", specifier = ">=0.14.0" },
+    { name = "soxr", specifier = ">=1.2.0" },
+    { name = "torch", specifier = ">=2.15.0" },
+    { name = "torchaudio", specifier = ">=2.11.1" },
+    { name = "transformers", specifier = ">=5.26.0" },
+]
+
 [[package]]
 name = "annotated-doc"
 version = "0.0.7"
@@ -245,59 +266,6 @@ wheels = [
 ]
 
 [[package]]
-name = "household-assistant"
-version = "0.0.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "kaldi-native-fbank" },
-    { name = "mlx-whisper" },
-    { name = "numpy" },
-    { name = "onnxruntime" },
-    { name = "praat-parselmouth" },
-    { name = "sherpa-onnx" },
-    { name = "soundfile" },
-    { name = "soxr" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-prior = [
-    { name = "transformers" },
-]
-redimnet = [
-    { name = "scipy" },
-    { name = "torch" },
-    { name = "torchaudio" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
-    { name = "mlx-whisper", specifier = ">=0.4.3" },
-    { name = "numpy", specifier = ">=2.5.5" },
-    { name = "onnxruntime", specifier = ">=1.32.0" },
-    { name = "praat-parselmouth", specifier = ">=0.4.7" },
-    { name = "sherpa-onnx", specifier = ">=2.0.3" },
-    { name = "soundfile", specifier = ">=0.14.0" },
-    { name = "soxr", specifier = ">=1.2.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8" },
-    { name = "ruff", specifier = ">=0.17.6" },
-]
-prior = [{ name = "transformers", specifier = ">=5.26.0" }]
-redimnet = [
-    { name = "scipy", specifier = ">=1.18.1" },
-    { name = "torch", specifier = ">=2.15.0" },
-    { name = "torchaudio", specifier = ">=2.11.1" },
-]
-
-[[package]]
 name = "httpcore2"
 version = "2.18.0"
 source = { registry = "https://pypi.org/simple" }
@@ -446,6 +414,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/5d/324ea10dca9456f5e315e593ef79278af0e154295072fc42b396344e00ec/kernels-0.19.1-cp315-abi3.abi3t-win_amd64.whl", hash = "sha256:0b048108bbbc2eccb23dc570501b9ad9d8aab5f8bedfb32bcbc8e461374f1a61", size = 2677998 },
     { url = "https://files.pythonhosted.org/packages/87/bf/5d724326026269c19346194e07417cc091a83a5bc8caee30fd4a3953ea3f/kernels-0.19.1-cp315-abi3.abi3t-win_arm64.whl", hash = "sha256:ef17f07c799993bbc6c1a92df14e252e029f9fd35b35f0bf783cc1cf100037f5", size = 2613639 },
 ]
+
+[[package]]
+name = "librarian-bench"
+version = "0.0.0"
+source = { editable = "libs/librarian-bench" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "numpy", specifier = ">=2.5.5" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "llvmlite"
