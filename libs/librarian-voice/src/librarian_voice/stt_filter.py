@@ -1,0 +1,156 @@
+"""STT hallucination and noise filter: a small rule pipeline that runs after any STT backend's final transcript.
+
+Rules, in order (the first that fires decides):
+  a. no speech in the clip (energy gate, or a VAD result the caller passes in)  -> drop "no_speech_energy"
+  b. backend says no speech / low confidence, when the backend reports it       -> drop "backend_*"
+  c. the whole utterance is a known hallucination phrase for this backend AND
+     the speech evidence from (a)/(b) is weak                                   -> drop "known_phrase_weak_speech"
+  d. ... unless the assistant just asked a yes/no question and the phrase is a
+     short affirmative/negative                                                 -> keep "yes_no_context_exempt"
+
+Every decision carries a reason and every drop is logged; nothing is silently swallowed. Pure logic: no model
+calls, so it fits behind the STT interface for any backend.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Literal
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+Evidence = Literal["none", "weak", "strong", "unknown"]
+
+# Seeded from what the models invented when they were given noise.
+DEFAULT_KNOWN_PHRASES: dict[str, list[str]] = {
+    "whisper": ["thank you", "thanks for watching", "thank you for watching", "you", "bye"],
+    "qwen3": ["the", "i'm", "i"],
+    "*": ["mmhmm", "mm hmm", "hmm", "yeah", "uh", "um", "oh", "okay"],
+}
+DEFAULT_YES_NO = ["yeah", "yes", "yep", "no", "nope", "okay", "ok", "sure", "mmhmm", "mm hmm", "uh huh"]
+
+
+@dataclass
+class FilterConfig:
+    known_phrases: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KNOWN_PHRASES.items()})
+    yes_no_phrases: list[str] = field(default_factory=lambda: list(DEFAULT_YES_NO))
+    frame_s: float = 0.03
+    strong_dbfs: float = -35.0  # frame RMS above this counts as strong speech energy
+    weak_dbfs: float = -55.0  # frame RMS above this counts as some signal
+    strong_min_s: float = 0.15  # seconds of strong frames needed for "strong"
+    weak_min_s: float = 0.06
+    no_speech_prob_drop: float = 0.6
+    no_speech_prob_weak: float = 0.2
+    logprob_drop: float = -1.0
+    logprob_weak: float = -0.5
+    # Let backend low-confidence signals mark a known phrase weak even under strong energy. Off by default: on the
+    # a replay it cut Whisper energy-only noise hallucinations 4 -> 1 but falsely dropped correct "Yeah."
+    # and "Okay." outside yes/no context (0 -> 2), which breaks the zero-false-drop result (see voice-models.md).
+    backend_weak_overrides_strong: bool = False
+
+
+@dataclass
+class Utterance:
+    text: str
+    backend: str
+    audio: np.ndarray | None = None
+    sr: int = 16000
+    no_speech_prob: float | None = None
+    avg_logprob: float | None = None
+    vad_speech_s: float | None = None  # seconds of speech from a real VAD, if the caller ran one
+    expecting_yes_no: bool = False
+
+
+@dataclass(frozen=True)
+class Decision:
+    keep: bool
+    reason: str
+    evidence: Evidence
+
+
+def _norm(text: str) -> str:
+    # Curly apostrophes (ASR/LLM output) must match the straight ones in the phrase lists: "I’m." is "i'm".
+    text = text.lower().replace("\u2019", "'").replace("\u2018", "'")
+    # Hyphens and other punctuation become spaces: "mm-hmm" -> "mm hmm".
+    return " ".join(re.sub(r"[^a-z0-9' ]+", " ", text).split())
+
+
+def speech_evidence(audio: np.ndarray, sr: int, cfg: FilterConfig | None = None) -> Evidence:
+    """Energy-based speech evidence. Crude by design: it cannot tell loud noise from speech, only quiet from loud."""
+    cfg = cfg or FilterConfig()
+    if audio.ndim > 2:
+        raise ValueError(f"audio must be 1-D or 2-D (frames, channels), got shape {audio.shape}")
+    if audio.size == 0:
+        return "none"
+    if np.issubdtype(audio.dtype, np.unsignedinteger):
+        # Unsigned PCM (8-bit WAV) is centred on the midpoint: 128 is silence, not -6 dBFS.
+        mid = (int(np.iinfo(audio.dtype).max) + 1) / 2
+        audio = (audio.astype(np.float64) - mid) / mid
+    elif np.issubdtype(audio.dtype, np.integer):
+        # Integer PCM (WAV, Wyoming) is full-scale at the dtype max, not at 1.0.
+        audio = audio.astype(np.float64) / np.iinfo(audio.dtype).max
+    if audio.ndim == 2:
+        # (frames, channels): downmix, so stereo does not count every frame twice.
+        audio = audio.astype(np.float64).mean(axis=1)
+    n = max(1, int(cfg.frame_s * sr))
+    frames = audio[: len(audio) // n * n].reshape(-1, n) if len(audio) >= n else audio.reshape(1, -1)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    dbfs = 20 * np.log10(np.maximum(rms, 1e-10))
+    if (dbfs > cfg.strong_dbfs).sum() * cfg.frame_s >= cfg.strong_min_s:
+        return "strong"
+    if (dbfs > cfg.weak_dbfs).sum() * cfg.frame_s >= cfg.weak_min_s:
+        return "weak"
+    return "none"
+
+
+class SttFilter:
+    def __init__(self, cfg: FilterConfig | None = None) -> None:
+        self.cfg = cfg or FilterConfig()
+
+    def _phrases(self, backend: str) -> set[str]:
+        out = set(self.cfg.known_phrases.get("*", []))
+        for key, phrases in self.cfg.known_phrases.items():
+            if key != "*" and key.lower() in backend.lower():
+                out.update(phrases)
+        return {_norm(p) for p in out}
+
+    def _evidence(self, u: Utterance) -> Evidence:
+        if u.vad_speech_s is not None:
+            c = self.cfg
+            return "strong" if u.vad_speech_s >= c.strong_min_s else "weak" if u.vad_speech_s >= c.weak_min_s else "none"
+        if u.audio is None:
+            return "unknown"
+        return speech_evidence(u.audio, u.sr, self.cfg)
+
+    def _decide(self, u: Utterance) -> Decision:
+        c = self.cfg
+        text = _norm(u.text)
+        if not text:
+            return Decision(False, "empty", "unknown")
+        ev = self._evidence(u)
+        if ev == "none":
+            return Decision(False, "no_speech_energy", ev)
+        if u.no_speech_prob is not None and u.no_speech_prob >= c.no_speech_prob_drop:
+            return Decision(False, "backend_no_speech_prob", ev)
+        if u.avg_logprob is not None and u.avg_logprob < c.logprob_drop:
+            return Decision(False, "backend_low_confidence", ev)
+        if text in self._phrases(u.backend):
+            weak = (ev in ("weak", "unknown") or c.backend_weak_overrides_strong) and (
+                ev == "weak"
+                or (u.no_speech_prob is not None and u.no_speech_prob >= c.no_speech_prob_weak)
+                or (u.avg_logprob is not None and u.avg_logprob < c.logprob_weak))
+            if weak:
+                if u.expecting_yes_no and text in {_norm(p) for p in c.yes_no_phrases}:
+                    return Decision(True, "yes_no_context_exempt", ev)
+                return Decision(False, "known_phrase_weak_speech", ev)
+        return Decision(True, "ok", ev)
+
+    def decide(self, u: Utterance) -> Decision:
+        d = self._decide(u)
+        if not d.keep:
+            log.info("stt_filter drop backend=%s reason=%s evidence=%s text=%r", u.backend, d.reason, d.evidence, u.text)
+        return d

@@ -1,0 +1,32 @@
+[project]
+name = "librarian-voice"
+version = "0.0.0"
+description = "Voice side of the household assistant: STT filter and backends, wake, hands-free, TTS chunking, voices, fx, emphasis"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "scipy>=1.18.1",
+    "soundfile>=0.14.0",
+    "soxr>=1.2.0",
+    "praat-parselmouth>=0.4.7",
+    "sherpa-onnx>=2.0.3",
+    "librarian-providers",
+]
+
+[project.optional-dependencies]
+# Apple-silicon model runtimes, imported lazily (STT backends, emphasis word timings).
+mlx = ["mlx-whisper>=0.4.3"]
+
+[tool.uv.sources]
+librarian-providers = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

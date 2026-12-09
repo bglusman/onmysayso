@@ -10,6 +10,7 @@ members = [
     "librarian-bench",
     "librarian-providers",
     "librarian-router",
+    "librarian-voice",
 ]
 requirements = [
     { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
@@ -483,6 +484,45 @@ dev = [
 requires-dist = [
     { name = "librarian-providers", editable = "libs/librarian-providers" },
     { name = "numpy", specifier = ">=2.5.5" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-voice"
+version = "0.0.0"
+source = { editable = "libs/librarian-voice" }
+dependencies = [
+    { name = "librarian-providers" },
+    { name = "numpy" },
+    { name = "praat-parselmouth" },
+    { name = "scipy" },
+    { name = "sherpa-onnx" },
+    { name = "soundfile" },
+    { name = "soxr" },
+]
+
+[package.optional-dependencies]
+mlx = [
+    { name = "mlx-whisper" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "librarian-providers", editable = "libs/librarian-providers" },
+    { name = "mlx-whisper", marker = "extra == 'mlx'", specifier = ">=0.4.3" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "praat-parselmouth", specifier = ">=0.4.7" },
+    { name = "scipy", specifier = ">=1.18.1" },
+    { name = "sherpa-onnx", specifier = ">=2.0.3" },
+    { name = "soundfile", specifier = ">=0.14.0" },
+    { name = "soxr", specifier = ">=1.2.0" },
 ]
 
 [package.metadata.requires-dev]

@@ -1,0 +1,9 @@
+# Voice packs ship as profile.toml only; reference audio stays local (consent and rights).
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.npy
+*.pth
+*.safetensors
