@@ -4,6 +4,7 @@ dependency closure a standalone checkout of one lib needs.
     python3 -m checks.lib_graph dirs NAME              # dirs to sparse-check-out for libs/NAME (it + its deps)
     python3 -m checks.lib_graph affected NAME A..B     # exit 0 if A..B touches libs/NAME, a dep, or the gate
     python3 -m checks.lib_graph names                  # every lib dir name, one per line
+    python3 -m checks.lib_graph matrix [A..B]          # JSON list of libs to test (all without a range)
 """
 
 from __future__ import annotations
@@ -84,6 +85,15 @@ def main(argv: list[str]) -> int:
     graph = declared()
     if argv[:1] == ["names"]:
         print("\n".join(graph))
+        return 0
+    if argv[:1] == ["matrix"] and len(argv) in (1, 2):
+        import json
+        if len(argv) == 1:
+            print(json.dumps(sorted(graph)))
+            return 0
+        changed = subprocess.run(["git", "diff", "--no-ext-diff", "--name-only", argv[1]], cwd=ROOT,
+                                 capture_output=True, text=True, check=True).stdout.split()
+        print(json.dumps(sorted(n for n in graph if affected(n, changed, graph))))
         return 0
     if argv[:1] == ["dirs"] and len(argv) == 2:
         print(" ".join(f"libs/{d}" for d in closure(argv[1], graph)))
