@@ -1,0 +1,44 @@
+# PTT demo config (--config FILE for another). Flags override it (--memory, --device, --user).
+# Memory, privacy and guest mode: see apps/ptt-demo/README.md.
+
+[memory]
+backend = "log"             # "log" (SQLite + FTS5 event log) | "none" | "package.module:factory" (any MemoryStore)
+recent_n = 12               # session-window events in the agent's context
+session_idle_minutes = 30   # a new session starts after this long without a turn
+profile_max_chars = 1500    # hot profile (remember() facts) always in context
+
+[memory.log]
+path = "~/onmysayso-data/memory/events.sqlite"   # outside the repo, local disk
+
+# Privacy modes: "normal" | "private" (stored, only that person, local model only, no web)
+#              | "off_the_record" (never stored, local model only, no web).
+# A turn's mode is the MOST RESTRICTIVE of the device default, the user default and any phrase in the utterance.
+# Household phrase lists (these are the built-in defaults); user and device phrases ADD to them.
+[privacy]
+default_mode = "normal"
+private_phrases = ["keep this private", "keep that private", "keep it private", "private", "privately"]
+off_the_record_phrases = ["off the record"]
+
+# Known users (anyone else, or no --user, is a guest). Same keys as voices.toml [users.*].
+[users.robin]
+default_mode = "normal"
+private_phrases = ["just between us"]
+# off_the_record_phrases = ["forget I said this"]
+
+# Devices (--device NAME; without it, [devices] default).
+[devices]
+default = "office"
+
+[devices.office]
+default_mode = "normal"
+
+[devices.guest-room]
+default_mode = "off_the_record"   # never stores anything said here
+
+# Guest mode: nothing is stored; every reply starts with a marker (long on a session's first reply, then short).
+[guest]
+first_marker = "Guest mode, I won't remember this."
+marker = "Guest mode:"
+
+[agent]
+max_steps = 4               # LLM calls per turn; the last one is offered no tools, so it must answer

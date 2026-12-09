@@ -8,11 +8,13 @@ resolution-markers = [
 [manifest]
 members = [
     "librarian-bench",
+    "librarian-infra",
     "librarian-memory",
     "librarian-providers",
     "librarian-router",
     "librarian-tools",
     "librarian-voice",
+    "ptt-demo",
 ]
 requirements = [
     { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
@@ -441,6 +443,21 @@ requires-dist = [
     { name = "librarian-router", editable = "libs/librarian-router" },
     { name = "numpy", specifier = ">=2.5.5" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-infra"
+version = "0.0.0"
+source = { editable = "libs/librarian-infra" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
@@ -965,6 +982,41 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/8a/55/b77bda4e5e5f5971fb51b07663694690e9afdb9402136c16a522bd621cad/protobuf-7.36.2-cp310-abi3-win_amd64.whl", hash = "sha256:a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353", size = 456514 },
     { url = "https://files.pythonhosted.org/packages/e4/04/d52c7016b04b6c5108f26691f9d33ec82a9b65d041f1a9c771137693d618/protobuf-7.36.2-py3-none-any.whl", hash = "sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e", size = 179806 },
 ]
+
+[[package]]
+name = "ptt-demo"
+version = "0.0.0"
+source = { editable = "apps/ptt-demo" }
+dependencies = [
+    { name = "librarian-bench" },
+    { name = "librarian-memory" },
+    { name = "librarian-providers" },
+    { name = "librarian-router" },
+    { name = "librarian-tools" },
+    { name = "librarian-voice" },
+    { name = "numpy" },
+    { name = "soundfile" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "librarian-bench", editable = "libs/librarian-bench" },
+    { name = "librarian-memory", editable = "libs/librarian-memory" },
+    { name = "librarian-providers", editable = "libs/librarian-providers" },
+    { name = "librarian-router", editable = "libs/librarian-router" },
+    { name = "librarian-tools", editable = "libs/librarian-tools" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "soundfile", specifier = ">=0.14.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "pycparser"

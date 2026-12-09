@@ -1,0 +1,5 @@
+timer_1min	Librarian, set a timer for one minute.
+office_light_on	Turn on the office light.
+weather	What's the weather like?
+open_question	Why do cats purr?
+private_question	This is private. What should I get my wife for her birthday?

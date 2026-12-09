@@ -60,7 +60,7 @@ def _dial(ip: str, port: int, timeout: float) -> socket.socket:
 
 @dataclass
 class ToolContext:
-    assistant: Any  # demo.ptt.pipeline.Assistant: .timers, .c.ha, ._weather()
+    assistant: Any  # ptt_demo.pipeline.Assistant: .timers, .c.ha, ._weather()
     memory: MemoryPolicy
     user: str
     session: str

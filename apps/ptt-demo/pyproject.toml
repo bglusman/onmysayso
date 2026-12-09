@@ -1,0 +1,34 @@
+[project]
+name = "ptt-demo"
+version = "0.0.0"
+description = "Push-to-talk household voice assistant demo, wiring the librarian libs together"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "soundfile>=0.14.0",
+    "librarian-bench",
+    "librarian-memory",
+    "librarian-providers",
+    "librarian-router",
+    "librarian-tools",
+    "librarian-voice",
+]
+
+[tool.uv.sources]
+librarian-bench = { workspace = true }
+librarian-memory = { workspace = true }
+librarian-providers = { workspace = true }
+librarian-router = { workspace = true }
+librarian-tools = { workspace = true }
+librarian-voice = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

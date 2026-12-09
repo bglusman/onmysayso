@@ -1,0 +1,8 @@
+a1_recipe	Librarian, find me a recipe for lemon chicken.
+a2_recipe_followup	What was that recipe called, and how long does it take?
+a3_remember	Remember that grandma's birthday is March 3.
+a4_general	Why do onions make you cry?
+a5_timer	Set a timer for five minutes.
+a6_timer_followup	Make it ten minutes.
+a7_recall	When is grandma's birthday?
+a8_private	This is private. What should I get my wife for her birthday?

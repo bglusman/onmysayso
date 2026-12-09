@@ -38,7 +38,7 @@ class KwsWake:
 
         import sherpa_onnx
         if not (model_dir / "tokens.txt").exists():
-            raise FileNotFoundError(f"KWS model missing at {model_dir}; see demo/ptt/README.md (Hands-free)")
+            raise FileNotFoundError(f"KWS model missing at {model_dir}; see apps/ptt-demo/README.md (Hands-free)")
         self.score, self.threshold = score, threshold
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
             f.write("\n".join(keyword_lines(phrases, score, threshold, model_dir / "bpe.model")) + "\n")

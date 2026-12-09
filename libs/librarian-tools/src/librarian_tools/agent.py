@@ -15,7 +15,7 @@ LLM clients (all OpenAI tool format inside):
 * ``OpenAIToolChat``: streamed OpenAI-compatible server (oMLX, llama.cpp server).
 * ``OllamaToolChat``: Ollama native ``/api/chat`` with ``tools``, streamed, thinking off.
 
-Probe: ``python -m demo.ptt.probe`` lists Go models and checks each client answers a tool call.
+Probe: ``python -m ptt_demo.probe`` lists Go models and checks each client answers a tool call.
 """
 
 from __future__ import annotations
@@ -326,4 +326,3 @@ class Agent:
 
 def new_turn_id() -> str:
     return uuid.uuid4().hex[:10]
-

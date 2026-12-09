@@ -1,0 +1,21 @@
+# Per-user response voices for the PTT demo (apps/ptt-demo/src/ptt_demo/voices.py). Keyed by user name now; the speaker-ID
+# label will select the same keys later. Unknown or uncertain speakers get [default].
+# The household default is Chatterbox Turbo. Kokoro is not offered (hidden fallback only).
+# Backends: chatterbox-turbo, chatterbox, qwen3-tts-1.7b, qwen3-tts, ming, breeze-tts-2 (personal use only),
+# elevenlabs, openai, gemini (hosted; never a reference voice).
+
+[default]
+backend = "chatterbox-turbo"
+
+[users.robin]
+backend = "qwen3-tts-1.7b"
+voice = "aiden"
+style = "warm"
+
+# A consented clone (keep the wav outside git; paths are relative to this file or absolute):
+# [users.robin]
+# backend = "chatterbox-turbo"
+# reference = "~/onmysayso-data/voices/robin-10s.wav"
+
+# [users.guest]
+# pack = "ship-computer"   # apps/ptt-demo/src/ptt_demo/voices/<pack>/profile.toml (+ reference.wav)
