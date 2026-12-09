@@ -1,0 +1,10 @@
+#!/bin/sh
+# Launch ptt_demo with the speech venv (mlx etc.), which does not have the src-layout packages installed.
+# Usage (from anywhere): apps/ptt-demo/run [ptt_demo args]. Override the interpreter with PTT_PYTHON, the module with PTT_MODULE (e.g. ptt_demo.wake_eval).
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+pp="$root/apps/ptt-demo/src"
+for d in "$root"/libs/*/src; do pp="$pp:$d"; done
+PYTHONPATH="$pp${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+exec "${PTT_PYTHON:-$HOME/onmysayso-data/venv-speech/bin/python}" -m "${PTT_MODULE:-ptt_demo}" "$@"

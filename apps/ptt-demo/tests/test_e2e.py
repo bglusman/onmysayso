@@ -3,7 +3,7 @@
 Needs the speech venv (mlx-audio, sounddevice) and local Ollama, so it is skipped in the default `uv run pytest`
 suite. Run it with:
 
-    PTT_E2E=1 uv run --with pytest python -m pytest apps/ptt-demo/tests/test_e2e.py   # uses ~/onmysayso-data/venv-speech
+    PTT_E2E=1 uv run pytest apps/ptt-demo/tests/test_e2e.py   # uses ~/onmysayso-data/venv-speech
 """
 
 import json
@@ -16,7 +16,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 VENV_PY = Path.home() / "onmysayso-data" / "venv-speech" / "bin" / "python"
-CLIPS = ROOT / "demo" / "ptt" / "clips"
+RUN = ROOT / "apps" / "ptt-demo" / "run"  # the documented launcher: venv-speech python plus src PYTHONPATH
+CLIPS = ROOT / "apps" / "ptt-demo" / "src" / "ptt_demo" / "clips"
 
 pytestmark = pytest.mark.skipif(not os.environ.get("PTT_E2E") or not VENV_PY.exists(),
                                 reason="set PTT_E2E=1 (needs ~/onmysayso-data/venv-speech and Ollama)")
@@ -34,7 +35,7 @@ EXPECT = {  # clip -> (action, reply must contain)
 def test_e2e_local(tmp_path, config):
     out = tmp_path / "turns.jsonl"
     wavs = [str(CLIPS / f"{k}.wav") for k in EXPECT]
-    r = subprocess.run([str(VENV_PY), "-m", "ptt_demo", "--wav", *wavs, "--dry-audio", str(tmp_path / "wav"),
+    r = subprocess.run([str(RUN), "--wav", *wavs, "--dry-audio", str(tmp_path / "wav"),
                         "--ha-dry-run", "--json-out", str(out), "--wait-timers", "3", "--timer-scale", "0.02",
                         *config], cwd=ROOT, capture_output=True, text=True, timeout=600, check=False,
                        env={k: v for k, v in os.environ.items() if k != "UV_ENV_FILE"})
