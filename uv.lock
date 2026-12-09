@@ -8,6 +8,7 @@ resolution-markers = [
 [manifest]
 members = [
     "librarian-bench",
+    "librarian-memory",
     "librarian-providers",
     "librarian-router",
     "librarian-voice",
@@ -439,6 +440,21 @@ requires-dist = [
     { name = "librarian-router", editable = "libs/librarian-router" },
     { name = "numpy", specifier = ">=2.5.5" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-memory"
+version = "0.0.0"
+source = { editable = "libs/librarian-memory" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
