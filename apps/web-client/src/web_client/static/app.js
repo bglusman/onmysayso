@@ -1,0 +1,335 @@
+// Push-to-talk and chat page for the client protocol (docs/interfaces/client-protocol.md, version 1).
+// No build step, no external requests. The device token goes only into the hello message: never into a URL,
+// the DOM, the console or an error line. All text from the server is shown with textContent, never as HTML.
+'use strict';
+
+const PROTOCOL = 1;
+const MAX_TURN_MS = 55000;               // stay under the server's 60 s audio limit
+const MODE_LABEL = { normal: 'Normal', private: 'Private', off_the_record: 'Off the record' };
+const $ = (id) => document.getElementById(id);
+
+const st = {
+  ws: null, ready: false, pairing: null,
+  ctx: null, unlocked: false, mic: null,
+  turn: null,                            // { id, input, capturing, dropFrames }
+  bubbles: new Map(),                    // `${kind}:${turnId}` -> element
+  audio: null, carry: null, nextTime: 0, sources: new Set(),
+  n: 0, maxTimer: null,
+};
+
+// ------------------------------------------------------------------------------------------ small helpers
+const newTurnId = () => `t-${Date.now().toString(36)}-${(st.n++).toString(36)}`;
+
+function setStatus(text) { $('status').textContent = text; }
+
+function addBubble(kind, text, turnId, ghost) {
+  const li = document.createElement('li');
+  li.className = `bubble ${kind}${ghost ? ' ghost' : ''}`;
+  li.textContent = text;
+  $('log').append(li);
+  li.scrollIntoView({ block: 'end' });
+  if (turnId) st.bubbles.set(`${kind}:${turnId}`, li);
+  return li;
+}
+
+function bubbleFor(kind, turnId) {
+  return st.bubbles.get(`${kind}:${turnId}`) || addBubble(kind, '', turnId);
+}
+
+function send(obj) {
+  if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(JSON.stringify(obj));
+}
+
+function setMode(mode, guest, child) {
+  const badge = $('mode-badge');
+  badge.dataset.mode = mode;
+  badge.textContent = `Mode: ${MODE_LABEL[mode] || mode}`;
+  $('guest-marker').hidden = !guest;
+  $('child-marker').hidden = !child;
+}
+
+function setConnected(on) {
+  st.ready = on;
+  for (const id of ['text', 'send', 'mic', 'disconnect']) $(id).disabled = !on;
+  $('ptt').disabled = !(on && st.mic);
+  $('connect').disabled = on;
+}
+
+// ------------------------------------------------------------------------------------------------- audio out
+// iOS Safari only lets an AudioContext make sound after a user gesture: every click and press calls this.
+function unlockAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!st.ctx) st.ctx = new AC();
+  if (st.ctx.state !== 'running') st.ctx.resume().catch(() => {});
+  if (!st.unlocked) {                    // a one-sample silent buffer completes the unlock on older iOS
+    const s = st.ctx.createBufferSource();
+    s.buffer = st.ctx.createBuffer(1, 1, 22050);
+    s.connect(st.ctx.destination);
+    s.start(0);
+    st.unlocked = true;
+  }
+}
+
+function stopPlayback() {
+  for (const s of st.sources) { try { s.stop(); } catch (_) { /* already ended */ } }
+  st.sources.clear();
+  st.nextTime = 0;
+  st.carry = null;
+}
+
+// Server frames are raw PCM16 LE mono at the rate announced by reply.audio; a frame may end mid-sample.
+function playPcm(buf) {
+  if (!st.ctx || !st.audio) return;
+  let bytes = new Uint8Array(buf);
+  if (st.carry !== null) {
+    const joined = new Uint8Array(bytes.length + 1);
+    joined[0] = st.carry; joined.set(bytes, 1);
+    bytes = joined; st.carry = null;
+  }
+  const n = bytes.length >> 1;
+  if (bytes.length & 1) st.carry = bytes[bytes.length - 1];
+  if (n === 0) return;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+  const ab = st.ctx.createBuffer(1, n, st.audio.rate);
+  const ch = ab.getChannelData(0);
+  for (let i = 0; i < n; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+  const src = st.ctx.createBufferSource();
+  src.buffer = ab;
+  src.connect(st.ctx.destination);
+  const now = st.ctx.currentTime;
+  if (st.nextTime < now + 0.02) st.nextTime = now + 0.06;   // small lead so the first frames do not underrun
+  src.start(st.nextTime);
+  st.nextTime += ab.duration;
+  st.sources.add(src);
+  src.onended = () => st.sources.delete(src);
+}
+
+function beep() {
+  if (!st.ctx || st.ctx.state !== 'running') return;
+  const o = st.ctx.createOscillator(), g = st.ctx.createGain();
+  o.frequency.value = 880; g.gain.value = 0.15;
+  o.connect(g); g.connect(st.ctx.destination);
+  o.start(); o.stop(st.ctx.currentTime + 0.3);
+}
+
+// ------------------------------------------------------------------------------------------------ connection
+function connect() {
+  unlockAudio();
+  const deviceId = $('device-id').value.trim();
+  const token = $('token').value;
+  if (!deviceId || !token) { setStatus('enter a device id and token'); return; }
+  st.pairing = { deviceId, token };
+  if ($('remember').checked) localStorage.setItem('librarian.pairing', JSON.stringify({ deviceId, token }));
+  else localStorage.removeItem('librarian.pairing');
+  $('token').value = '';                 // not kept in the DOM; reconnects use st.pairing
+
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${scheme}://${location.host}/ws`);   // no query string: the token is not in the URL
+  ws.binaryType = 'arraybuffer';
+  st.ws = ws;
+  setStatus('connecting');
+  $('connect').disabled = true;
+  ws.onopen = () => send({
+    type: 'hello', protocol: PROTOCOL, device_id: st.pairing.deviceId, token: st.pairing.token,
+    client_kind: 'web',
+    capabilities: { audio_in: ['pcm16le_16k'], audio_out: ['pcm16le'], notify: ['timer', 'announcement'] },
+  });
+  ws.onmessage = (ev) => (typeof ev.data === 'string' ? onJson(ev.data) : playPcm(ev.data));
+  ws.onclose = (ev) => {
+    if (st.ws !== ws) return;
+    endCapture(true);
+    stopPlayback();
+    st.ws = null; st.turn = null; setConnected(false);
+    setStatus(ev.code === 4401 ? 'refused: unknown device or wrong token' : 'disconnected');
+    $('connect').disabled = false;
+  };
+}
+
+function onJson(raw) {
+  let m;
+  try { m = JSON.parse(raw); } catch (_) { return; }
+  switch (m.type) {
+    case 'hello.ok':
+      setMode(m.mode, m.guest, m.child);
+      setConnected(true);
+      setStatus(`connected${m.user ? ` as ${m.user}` : ' as a guest'}`);
+      $('pairing').open = false;
+      break;
+    case 'mode': setMode(m.mode, m.guest, m.child); break;     // the server's word; never show less
+    case 'transcript.partial': {
+      const b = bubbleFor('user', m.turn_id); b.classList.add('ghost'); b.textContent = m.text; break;
+    }
+    case 'transcript.final': {
+      const b = bubbleFor('user', m.turn_id); b.classList.remove('ghost'); b.textContent = m.text; break;
+    }
+    case 'reply.text': bubbleFor('assistant', m.turn_id).textContent += m.delta; break;
+    case 'reply.audio': stopPlayback(); st.audio = { turnId: m.turn_id, rate: m.sample_rate }; break;
+    case 'reply.done':
+      if (st.turn && st.turn.id === m.turn_id) st.turn = null;
+      st.audio = null;
+      break;
+    case 'notify':
+      addBubble('system', m.kind === 'timer' ? `Timer: ${m.text}` : m.text);
+      beep();
+      break;
+    case 'error':
+      addBubble('system', `Error (${m.code}): ${m.message}`);
+      if (m.turn_id && st.turn && st.turn.id === m.turn_id && m.code !== 'busy') st.turn = null;
+      break;
+    default: break;                      // unknown server message types are ignored (protocol rule)
+  }
+}
+
+function disconnect() { if (st.ws) st.ws.close(1000); }
+
+// ---------------------------------------------------------------------------------------------------- text
+function currentHint() {
+  const v = $('hint').value;
+  return v === 'normal' ? undefined : v;
+}
+
+function sendText(text) {
+  if (!st.ready || !text.trim()) return;
+  unlockAudio();
+  if (st.turn) cancelCurrent();
+  const id = newTurnId();
+  st.turn = { id, input: 'text' };
+  addBubble('user', text, id);
+  send({ type: 'turn.start', turn_id: id, input: 'text', text, privacy_hint: currentHint() });
+}
+
+function cancelCurrent() {
+  if (!st.turn) return;
+  endCapture(true);
+  send({ type: 'turn.cancel', turn_id: st.turn.id });
+  stopPlayback();
+  st.turn = null;
+}
+
+// ------------------------------------------------------------------------------------------------ push to talk
+async function enableMic() {
+  unlockAudio();
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus('the microphone needs https or localhost');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    await st.ctx.audioWorklet.addModule('/worklet.js');
+    const node = new AudioWorkletNode(st.ctx, 'pcm-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+    const mute = st.ctx.createGain();    // the node must reach the destination to run on Safari; keep it silent
+    mute.gain.value = 0;
+    st.ctx.createMediaStreamSource(stream).connect(node);
+    node.connect(mute); mute.connect(st.ctx.destination);
+    const track = stream.getAudioTracks()[0];
+    track.enabled = false;               // silent unless the button is held
+    node.port.onmessage = onCapture;
+    st.mic = { stream, node, track };
+    $('mic').textContent = 'Turn microphone off';
+    $('ptt').disabled = !st.ready;
+  } catch (e) {
+    setStatus(e && e.name === 'NotAllowedError' ? 'microphone permission denied' : 'microphone unavailable');
+  }
+}
+
+function disableMic() {
+  if (!st.mic) return;
+  endCapture(true);
+  st.mic.stream.getTracks().forEach((t) => t.stop());
+  st.mic.node.disconnect();
+  st.mic = null;
+  $('mic').textContent = 'Enable microphone';
+  $('ptt').disabled = true;
+}
+
+// Frames arrive in order from the worklet; the {flushed} marker follows the last one.
+function onCapture(ev) {
+  const t = st.turn;
+  if (ev.data && ev.data.flushed) {
+    if (t && t.input === 'audio' && t.ending && !t.dropFrames) send({ type: 'turn.end', turn_id: t.id });
+    return;
+  }
+  if (t && t.input === 'audio' && !t.dropFrames && st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(ev.data);
+}
+
+function pttStart() {
+  if (!st.ready || !st.mic) return;
+  unlockAudio();
+  if (st.turn) cancelCurrent();          // a second press cancels the reply in progress
+  const id = newTurnId();
+  st.turn = { id, input: 'audio', capturing: true, ending: false, dropFrames: false };
+  addBubble('user', '…', id, true);
+  send({ type: 'turn.start', turn_id: id, input: 'audio', privacy_hint: currentHint() });
+  st.mic.track.enabled = true;
+  st.mic.node.port.postMessage('start');
+  $('ptt').classList.add('held');
+  $('ptt').setAttribute('aria-pressed', 'true');
+  st.maxTimer = setTimeout(() => pttStop(false), MAX_TURN_MS);
+}
+
+// cancel: drop the audio and tell the server; otherwise flush the tail, then turn.end.
+function endCapture(cancel) {
+  clearTimeout(st.maxTimer);
+  $('ptt').classList.remove('held');
+  $('ptt').setAttribute('aria-pressed', 'false');
+  const t = st.turn;
+  if (!t || t.input !== 'audio' || !t.capturing) return false;
+  t.capturing = false;
+  t.dropFrames = cancel;
+  if (st.mic) { st.mic.node.port.postMessage('stop'); st.mic.track.enabled = false; }
+  t.ending = !cancel;
+  return true;
+}
+
+function pttStop(cancel) {
+  const t = st.turn;
+  if (!endCapture(cancel)) return;
+  if (cancel) { send({ type: 'turn.cancel', turn_id: t.id }); st.turn = null; }
+}
+
+// ---------------------------------------------------------------------------------------------------- wiring
+function wire() {
+  const ptt = $('ptt');
+  // Pointer events cover mouse, touch and pen. touch-action: none (CSS) stops scroll and zoom gestures; the
+  // contextmenu, selectstart and touchstart handlers stop the iOS long-press callout and text selection.
+  ptt.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    try { ptt.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+    pttStart();
+  });
+  ptt.addEventListener('pointerup', (e) => { e.preventDefault(); pttStop(false); });
+  ptt.addEventListener('pointercancel', () => pttStop(true));
+  ptt.addEventListener('lostpointercapture', () => pttStop(false));
+  for (const ev of ['contextmenu', 'selectstart', 'dragstart']) ptt.addEventListener(ev, (e) => e.preventDefault());
+  ptt.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+  ptt.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat) { e.preventDefault(); pttStart(); } });
+  ptt.addEventListener('keyup', (e) => { if (e.code === 'Space') { e.preventDefault(); pttStop(false); } });
+  window.addEventListener('blur', () => pttStop(true));      // lost focus mid-press: cancel, never keep recording
+
+  $('pair-form').addEventListener('submit', (e) => { e.preventDefault(); connect(); });
+  $('disconnect').addEventListener('click', disconnect);
+  $('mic').addEventListener('click', () => (st.mic ? disableMic() : enableMic()));
+  $('text-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('text');
+    sendText(input.value);
+    input.value = '';
+  });
+
+  const saved = localStorage.getItem('librarian.pairing');
+  if (saved) {
+    try {
+      const p = JSON.parse(saved);
+      $('device-id').value = p.deviceId || '';
+      $('token').value = p.token || '';
+      $('remember').checked = true;
+    } catch (_) { localStorage.removeItem('librarian.pairing'); }
+  }
+  if (!window.isSecureContext) setStatus('not connected (microphone needs https or localhost)');
+}
+
+wire();

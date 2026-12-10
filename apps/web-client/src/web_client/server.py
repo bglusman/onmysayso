@@ -1,0 +1,383 @@
+"""The mock server: a plain ASGI app that speaks docs/interfaces/client-protocol.md with canned behaviour.
+
+It enforces the contract the real core must: origin allowlist, no query string, token only in hello (compared in
+constant time, never logged), size and rate limits, one turn at a time, and server-derived mode, guest and child
+(a client hint can only tighten). It never calls a model, stores audio or text, or opens an outbound connection.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import mimetypes
+import secrets
+import time
+from collections.abc import Awaitable, Callable, MutableMapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from librarian_memory.memory import Privacy, most_restrictive
+from librarian_protocol import messages as m
+from web_client import mock_brain
+from web_client.devices import Device, authenticate, mock_devices
+
+log = logging.getLogger("web_client")
+Scope = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
+Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
+
+STATIC = Path(__file__).with_name("static")
+# The only files served, by URL path. No directory listing, no path joining from the request.
+PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/worklet.js": "worklet.js",
+         "/style.css": "style.css"}
+PUBLIC_LIMITS = ("max_text_chars", "max_audio_frame_bytes", "max_turn_audio_s", "max_control_per_s")
+SECURITY_HEADERS = [
+    (b"content-security-policy", b"default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; "
+                                 b"object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
+    (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"microphone=(self), camera=()"), (b"cache-control", b"no-store"),
+]
+
+
+@dataclass
+class Config:
+    devices: dict[str, Device] = field(default_factory=mock_devices)
+    allowed_origins: frozenset[str] = frozenset({"http://localhost:8765", "http://127.0.0.1:8765"})
+    time_scale: float = 60.0      # a 2 minute timer fires after 2 s
+    delay_s: float = 0.03         # pause between reply deltas, so streaming is visible
+    hello_timeout_s: float = float(m.LIMITS["hello_timeout_s"])
+    limits: dict[str, float] = field(default_factory=lambda: dict(m.LIMITS))
+    clock: Callable[[], float] = time.monotonic
+    transcriber: Callable[[int], str] = mock_brain.canned_transcript  # audio bytes -> final transcript
+
+
+class Bucket:
+    """Token bucket: ``rate`` per second, ``capacity`` burst."""
+
+    def __init__(self, rate: float, capacity: float, clock: Callable[[], float]) -> None:
+        self.rate, self.capacity, self.clock = rate, capacity, clock
+        self.level, self.at = capacity, clock()
+
+    def take(self, n: float = 1) -> bool:
+        now = self.clock()
+        self.level = min(self.capacity, self.level + (now - self.at) * self.rate)
+        self.at = now
+        if self.level < n:
+            return False
+        self.level -= n
+        return True
+
+
+def origin_ok(headers: dict[bytes, bytes], allowed: frozenset[str]) -> bool:
+    """No Origin (a native client) passes here and is held to the token; a browser's must be on the list."""
+    origin = headers.get(b"origin")
+    return origin is None or origin.decode("latin-1") in allowed
+
+
+class Fatal(Exception):
+    def __init__(self, code: str, detail: str, close: str | None = None) -> None:
+        super().__init__(detail)
+        self.code, self.detail, self.close = code, detail, close or code
+
+
+@dataclass
+class AudioTurn:
+    turn_id: str
+    hint: str | None
+    n_bytes: int = 0
+    last_partial: str | None = None
+
+
+class Connection:
+    def __init__(self, cfg: Config, receive: Receive, send: Send) -> None:
+        self.cfg, self._receive, self._send = cfg, receive, send
+        self.lock = asyncio.Lock()
+        self.device: Device | None = None
+        self.caps: dict[str, list[str]] = {}
+        self.audio: AudioTurn | None = None
+        self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
+        self.reply_task: asyncio.Task[None] | None = None
+        self.reply_turn: str | None = None
+        self.timers: set[asyncio.Task[None]] = set()
+        self.notify_n = 0
+        lim = cfg.limits
+        self.control = Bucket(lim["max_control_per_s"], 2 * lim["max_control_per_s"], cfg.clock)
+        self.upload = Bucket(lim["max_audio_bytes_per_s"], 2 * lim["max_audio_bytes_per_s"], cfg.clock)
+
+    # ------------------------------------------------------------------------------------------ sending
+    async def send_msg(self, msg: m.ServerMessage) -> None:
+        async with self.lock:
+            await self._send({"type": "websocket.send", "text": m.encode(msg)})
+
+    async def send_bytes(self, data: bytes) -> None:
+        async with self.lock:
+            await self._send({"type": "websocket.send", "bytes": data})
+
+    async def error(self, code: str, detail: str, fatal: bool = False, turn_id: str | None = None) -> None:
+        await self.send_msg(m.Error(code, detail, fatal=fatal, turn_id=turn_id))
+
+    # --------------------------------------------------------------------------------------------- hello
+    async def handshake(self) -> Device:
+        try:
+            ev = await asyncio.wait_for(self._receive(), self.cfg.hello_timeout_s)
+        except TimeoutError:
+            raise Fatal("bad_message", "no hello in time", close="hello_timeout") from None
+        if ev["type"] == "websocket.disconnect":
+            raise ConnectionError
+        raw = ev.get("text")
+        if raw is None:
+            raise Fatal("bad_message", "the first message must be a hello text frame")
+        if len(raw.encode()) > self.cfg.limits["max_text_frame_bytes"]:
+            raise Fatal("too_large", "frame too large")
+        try:
+            hello = m.parse_client(raw)
+        except m.ProtocolError as e:
+            raise Fatal("bad_message", e.detail) from None
+        if not isinstance(hello, m.Hello):
+            raise Fatal("bad_message", "the first message must be hello")
+        if hello.protocol not in m.SUPPORTED_VERSIONS:
+            raise Fatal("unsupported_protocol", f"supported versions: {list(m.SUPPORTED_VERSIONS)}")
+        dev = authenticate(self.cfg.devices, hello.device_id, hello.token)
+        if dev is None:
+            log.info("auth refused")  # no device id, no token: a log line must not help guess either
+            raise Fatal("unauthorized", "unknown device or wrong token")
+        self.device, self.caps = dev, hello.capabilities
+        log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
+        await self.send_msg(m.HelloOk(
+            protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
+            child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS}))
+        return dev
+
+    # ------------------------------------------------------------------------------------- derive state
+    def derive(self, hint: str | None, text: str = "") -> tuple[str, bool, bool]:
+        """(mode, guest, child), derived here. The hint is the only client input and can only tighten."""
+        assert self.device is not None
+        privacy = Privacy(device_mode=self.device.default_mode)
+        mode = most_restrictive(privacy.resolve(text), m.tighten(self.device.default_mode, hint))
+        return mode, self.device.guest or hint == "guest", self.device.child
+
+    async def send_mode(self, turn_id: str | None, state: tuple[str, bool, bool]) -> None:
+        await self.send_msg(m.Mode(state[0], state[1], state[2], turn_id=turn_id))
+
+    # --------------------------------------------------------------------------------------- main loop
+    async def run(self) -> None:
+        try:
+            await self.handshake()
+        except ConnectionError:
+            return
+        try:
+            while True:
+                ev = await self._receive()
+                if ev["type"] == "websocket.disconnect":
+                    return
+                if ev.get("text") is not None:
+                    await self.on_text(ev["text"])
+                elif ev.get("bytes") is not None:
+                    await self.on_audio(ev["bytes"])
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        for t in [*self.timers, *([self.reply_task] if self.reply_task else [])]:
+            t.cancel()
+        await asyncio.gather(*self.timers, *([self.reply_task] if self.reply_task else []), return_exceptions=True)
+
+    async def on_text(self, raw: str) -> None:
+        if len(raw.encode()) > self.cfg.limits["max_text_frame_bytes"]:
+            raise Fatal("too_large", "frame too large")
+        if not self.control.take():
+            raise Fatal("rate_limited", "too many messages")
+        try:
+            msg = m.parse_client(raw)
+        except m.ProtocolError as e:
+            await self.error(e.code, e.detail)
+            return
+        if isinstance(msg, m.TurnStart):
+            await self.on_turn_start(msg)
+        elif isinstance(msg, m.TurnEnd):
+            await self.on_turn_end(msg)
+        elif isinstance(msg, m.TurnCancel):
+            await self.on_cancel(msg)
+        else:
+            await self.error("bad_message", "hello is only valid once", turn_id=None)
+
+    @property
+    def busy(self) -> bool:
+        return self.audio is not None or self.reply_turn is not None
+
+    async def on_turn_start(self, msg: m.TurnStart) -> None:
+        if self.busy:
+            await self.error("busy", "a turn is already in progress", turn_id=msg.turn_id)
+            return
+        self.capped = None
+        if msg.input == "text":
+            assert msg.text is not None
+            self.start_reply(msg.turn_id, msg.text, msg.privacy_hint)
+            return
+        await self.send_mode(msg.turn_id, self.derive(msg.privacy_hint))
+        self.audio = AudioTurn(msg.turn_id, msg.privacy_hint)
+
+    async def on_audio(self, data: bytes) -> None:
+        if len(data) > self.cfg.limits["max_audio_frame_bytes"]:
+            raise Fatal("too_large", "audio frame too large")
+        if not self.upload.take(len(data)):
+            raise Fatal("rate_limited", "audio arriving too fast")
+        if self.capped is not None:
+            return
+        turn = self.audio
+        if turn is None:
+            await self.error("turn_state", "audio outside an audio turn")
+            return
+        if len(data) % 2:
+            await self.error("bad_message", "audio frames hold whole 16-bit samples", turn_id=turn.turn_id)
+            return
+        turn.n_bytes += len(data)
+        if turn.n_bytes > self.cfg.limits["max_turn_audio_s"] * 32000:
+            await self.error("too_large", "turn audio limit reached; ending the turn", turn_id=turn.turn_id)
+            self.capped = turn.turn_id
+            await self.finish_audio(turn)
+            return
+        partial = mock_brain.partial_for(turn.n_bytes)
+        if partial and partial != turn.last_partial:
+            turn.last_partial = partial
+            await self.send_msg(m.TranscriptPartial(turn.turn_id, partial))
+
+    async def on_turn_end(self, msg: m.TurnEnd) -> None:
+        turn = self.audio
+        if turn is None or turn.turn_id != msg.turn_id:
+            if self.capped == msg.turn_id:
+                self.capped = None
+                return
+            await self.error("turn_state", "no such audio turn", turn_id=msg.turn_id)
+            return
+        await self.finish_audio(turn)
+
+    async def finish_audio(self, turn: AudioTurn) -> None:
+        self.audio = None
+        if turn.n_bytes == 0:
+            await self.error("no_audio", "the turn had no audio", turn_id=turn.turn_id)
+            await self.send_msg(m.ReplyDone(turn.turn_id, "error"))
+            return
+        self.start_reply(turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True)
+
+    async def on_cancel(self, msg: m.TurnCancel) -> None:
+        cur = self.audio.turn_id if self.audio else self.reply_turn if self.busy else None
+        if cur is None:
+            return  # nothing to cancel
+        if msg.turn_id is not None and msg.turn_id != cur:
+            await self.error("turn_state", "no such turn", turn_id=msg.turn_id)
+            return
+        self.audio, self.capped = None, None
+        if self.reply_task and not self.reply_task.done():
+            self.reply_task.cancel()
+            await asyncio.gather(self.reply_task, return_exceptions=True)
+        self.reply_turn = None
+        await self.send_msg(m.ReplyDone(cur, "cancelled"))
+
+    # ------------------------------------------------------------------------------------------- reply
+    def start_reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool = False) -> None:
+        self.reply_turn = turn_id
+        self.reply_task = asyncio.create_task(self.reply(turn_id, text, hint, already_moded))
+
+    async def reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
+        timer = mock_brain.timer_request(text)
+        try:
+            before = self.derive(hint)
+            if not already_moded:
+                await self.send_mode(turn_id, before)
+            await self.send_msg(m.TranscriptFinal(turn_id, text))
+            after = self.derive(hint, text)  # the spoken phrase ("off the record") is judged on the final text
+            if after != before:
+                await self.send_mode(turn_id, after)
+            for i, delta in enumerate(mock_brain.reply_chunks(mock_brain.reply_for(text, after[1], timer))):
+                await self.send_msg(m.ReplyText(turn_id, i, delta))
+                await asyncio.sleep(self.cfg.delay_s)
+            if "pcm16le" in self.caps.get("audio_out", []):
+                await self.send_msg(m.ReplyAudio(turn_id, "pcm16le", mock_brain.TONE_RATE))
+                for frame in mock_brain.frames(mock_brain.tone_pcm()):
+                    await self.send_bytes(frame)
+                    await asyncio.sleep(0)
+            self.reply_turn = None  # free before the client can see reply.done and start the next turn
+            await self.send_msg(m.ReplyDone(turn_id, "complete"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # a bug here must end the turn visibly, not hang the page
+            log.error("reply failed: %s", type(e).__name__)
+            self.reply_turn = None
+            await self.error("internal", "the mock failed to answer", turn_id=turn_id)
+            await self.send_msg(m.ReplyDone(turn_id, "error"))
+        else:
+            if timer:
+                self.schedule_timer(*timer)
+
+    def schedule_timer(self, seconds: int, spoken: str) -> None:
+        self.notify_n += 1
+        nid = f"n-{self.notify_n}"
+        task = asyncio.create_task(self.fire(nid, seconds, spoken))
+        self.timers.add(task)
+        task.add_done_callback(self.timers.discard)
+
+    async def fire(self, nid: str, seconds: int, spoken: str) -> None:
+        await asyncio.sleep(max(0.01, seconds / self.cfg.time_scale))
+        await self.send_msg(m.Notify("timer", nid, f"Your {spoken} timer is done.", duration_s=seconds))
+
+
+# ----------------------------------------------------------------------------------------------- the app
+
+
+def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
+    cfg = cfg or Config()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                ev = await receive()
+                await send({"type": f"lifespan.{ev['type'].split('.')[1]}.complete"})
+                if ev["type"] == "lifespan.shutdown":
+                    return
+        elif scope["type"] == "http":
+            await http(scope, send)
+        elif scope["type"] == "websocket":
+            await websocket(scope, receive, send)
+
+    async def websocket(scope: Scope, receive: Receive, send: Send) -> None:
+        headers = dict(scope["headers"])
+        if scope["path"] != "/ws" or scope["query_string"] or not origin_ok(headers, cfg.allowed_origins):
+            await receive()  # websocket.connect
+            await send({"type": "websocket.close", "code": 1008})  # before accept: HTTP 403
+            return
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        conn = Connection(cfg, receive, send)
+        try:
+            await conn.run()
+        except Fatal as f:
+            try:
+                await conn.error(f.code, f.detail, fatal=True)
+            finally:
+                await send({"type": "websocket.close", "code": m.CLOSE_CODES.get(f.close, 1008)})
+        except ConnectionError:
+            pass
+        finally:
+            await conn.shutdown()
+
+    return app
+
+
+async def http(scope: Scope, send: Send) -> None:
+    method = scope["method"]
+    name = PAGES.get(scope["path"])
+    if method not in ("GET", "HEAD"):
+        status, body, extra = 405, b"method not allowed", [(b"allow", b"GET, HEAD")]
+    elif name is None:
+        status, body, extra = 404, b"not found", []
+    else:
+        body = (STATIC / name).read_bytes()
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        status, extra = 200, [(b"content-type", f"{ctype}; charset=utf-8".encode())]
+    headers = [(b"content-length", str(len(body)).encode()), *SECURITY_HEADERS, *extra]
+    if not any(k == b"content-type" for k, _ in headers):
+        headers.append((b"content-type", b"text/plain; charset=utf-8"))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})

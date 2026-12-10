@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Librarian</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Librarian</h1>
+    <div class="markers">
+      <span id="mode-badge" class="badge" data-mode="normal" role="status">Mode: Normal</span>
+      <span id="guest-marker" class="marker" hidden>Guest mode: I won't remember this.</span>
+      <span id="child-marker" class="marker" hidden>Child profile: answers stay local.</span>
+    </div>
+  </header>
+
+  <details id="pairing" open>
+    <summary>Device <span id="status" role="status">not connected</span></summary>
+    <form id="pair-form" autocomplete="off">
+      <label>Device id <input id="device-id" name="device-id" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="web-alice"></label>
+      <label>Device token <input id="token" name="token" type="password" autocomplete="off" placeholder="from pairing"></label>
+      <label class="inline"><input id="remember" type="checkbox"> Remember on this device</label>
+      <button id="connect" type="submit">Connect</button>
+      <button id="disconnect" type="button" disabled>Disconnect</button>
+    </form>
+  </details>
+
+  <ol id="log" aria-live="polite" aria-label="Conversation"></ol>
+
+  <section class="controls">
+    <label class="inline">Ask for
+      <select id="hint">
+        <option value="normal">normal</option>
+        <option value="private">private</option>
+        <option value="off_the_record">off the record</option>
+        <option value="guest">a guest turn</option>
+      </select>
+    </label>
+    <form id="text-form" autocomplete="off">
+      <input id="text" type="text" maxlength="2000" placeholder="Type a message" aria-label="Message" disabled>
+      <button id="send" type="submit" disabled>Send</button>
+    </form>
+    <div class="ptt-row">
+      <button id="mic" type="button" disabled>Enable microphone</button>
+      <button id="ptt" type="button" disabled aria-pressed="false">Hold to talk</button>
+    </div>
+    <p id="hint-text" class="note">Hold the button (or Space while it is focused) and speak; release to send.</p>
+  </section>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

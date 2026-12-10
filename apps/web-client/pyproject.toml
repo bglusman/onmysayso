@@ -1,0 +1,29 @@
+[project]
+name = "web-client"
+version = "0.0.0"
+description = "Mock server for the client protocol plus the static push-to-talk and chat page"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "uvicorn>=0.40",
+    "websockets>=15",
+    "librarian-memory",
+    "librarian-protocol",
+]
+
+[tool.uv.sources]
+librarian-memory = { workspace = true }
+librarian-protocol = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+web-client = "web_client.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
