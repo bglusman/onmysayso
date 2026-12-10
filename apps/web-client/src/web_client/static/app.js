@@ -117,12 +117,12 @@ function beep() {
 function connect() {
   unlockAudio();
   const deviceId = $('device-id').value.trim();
-  const token = $('token').value;
+  const token = $('token').value || (st.pairing && st.pairing.deviceId === deviceId ? st.pairing.token : '');
   if (!deviceId || !token) { setStatus('enter a device id and token'); return; }
   st.pairing = { deviceId, token };
   if ($('remember').checked) localStorage.setItem('librarian.pairing', JSON.stringify({ deviceId, token }));
   else localStorage.removeItem('librarian.pairing');
-  $('token').value = '';                 // not kept in the DOM; reconnects use st.pairing
+  $('token').value = '';                 // not kept in the DOM; a reconnect reuses st.pairing (memory only)
 
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${scheme}://${location.host}/ws`);   // no query string: the token is not in the URL
@@ -175,7 +175,7 @@ function onJson(raw) {
       break;
     case 'error':
       addBubble('system', `Error (${m.code}): ${m.message}`);
-      if (m.turn_id && st.turn && st.turn.id === m.turn_id && m.code !== 'busy') st.turn = null;
+      if (m.turn_id && st.turn && st.turn.id === m.turn_id && m.code !== 'busy') { endCapture(true); st.turn = null; }
       break;
     default: break;                      // unknown server message types are ignored (protocol rule)
   }
@@ -264,6 +264,7 @@ function pttStart() {
   addBubble('user', '…', id, true);
   send({ type: 'turn.start', turn_id: id, input: 'audio', privacy_hint: currentHint() });
   st.mic.track.enabled = true;
+  st.mic.active = true;
   st.mic.node.port.postMessage('start');
   $('ptt').classList.add('held');
   $('ptt').setAttribute('aria-pressed', 'true');
@@ -275,11 +276,14 @@ function endCapture(cancel) {
   clearTimeout(st.maxTimer);
   $('ptt').classList.remove('held');
   $('ptt').setAttribute('aria-pressed', 'false');
+  if (st.mic) {                          // whatever happened to the turn (a server error may have cleared it)
+    if (st.mic.active) { st.mic.active = false; st.mic.node.port.postMessage('stop'); }
+    st.mic.track.enabled = false;
+  }
   const t = st.turn;
   if (!t || t.input !== 'audio' || !t.capturing) return false;
   t.capturing = false;
   t.dropFrames = cancel;
-  if (st.mic) { st.mic.node.port.postMessage('stop'); st.mic.track.enabled = false; }
   t.ending = !cancel;
   return true;
 }

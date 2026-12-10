@@ -104,3 +104,11 @@ def test_limits_and_codes_are_consistent():
     assert set(m.CLOSE_CODES) >= {"too_large", "unauthorized", "rate_limited", "hello_timeout"}
     assert all(1000 <= c <= 4999 for c in m.CLOSE_CODES.values())
     assert m.LIMITS["max_audio_bytes_per_s"] >= 32000  # at least real time at 16 kHz PCM16
+
+
+@pytest.mark.parametrize("raw", ["[" * 20000, '{"type":' * 20000, "[" * 20000 + "]" * 20000])
+def test_deeply_nested_json_is_a_protocol_error_not_a_crash(raw):
+    for parse in (m.parse_client, m.parse_server):
+        with pytest.raises(m.ProtocolError) as e:
+            parse(raw)
+        assert e.value.code == "bad_message"

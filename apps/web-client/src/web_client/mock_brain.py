@@ -10,6 +10,7 @@ GUEST_MARKER = "Guest mode, I won't remember this. "
 TONE_RATE = 24000
 FRAME_BYTES = 4800  # 100 ms of 24 kHz mono PCM16
 _TIMER = re.compile(r"\btimer\s+for\s+(\d{1,4}|an?|one)\s+(second|minute|hour)s?\b", re.I)
+MAX_TIMER_S = 86400  # a day; well under the protocol's notify duration_s maximum
 _UNIT_S = {"second": 1, "minute": 60, "hour": 3600}
 
 
@@ -20,6 +21,8 @@ def timer_request(text: str) -> tuple[int, str] | None:
         return None
     n = 1 if m.group(1).lower() in ("a", "an", "one") else int(m.group(1))
     unit = m.group(2).lower()
+    if n * _UNIT_S[unit] > MAX_TIMER_S:
+        return None  # refused: the mock never emits a notify the protocol would reject
     return n * _UNIT_S[unit], f"{n} {unit}{'' if n == 1 else 's'}"
 
 

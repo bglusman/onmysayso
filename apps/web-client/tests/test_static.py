@@ -1,6 +1,7 @@
 """The static page is served as-is (no JS runs here), with its security headers; nothing else is reachable."""
 
 import asyncio
+import re
 
 import pytest
 from web_client.server import PAGES, SECURITY_HEADERS, STATIC, create_app
@@ -42,7 +43,7 @@ def test_security_headers_are_on_every_response():
         for name, value in SECURITY_HEADERS:
             assert headers[name] == value
     csp = dict(SECURITY_HEADERS)[b"content-security-policy"].decode()
-    assert "default-src 'self'" in csp and "connect-src 'self';" in csp and "ws:" not in csp and "unsafe-inline" not in csp and "unsafe-eval" not in csp
+    assert "form-action 'none'" in csp and "default-src 'self'" in csp and "connect-src 'self';" in csp and "ws:" not in csp and "unsafe-inline" not in csp and "unsafe-eval" not in csp
     assert b"microphone=(self)" in dict(SECURITY_HEADERS)[b"permissions-policy"]
 
 
@@ -83,3 +84,35 @@ def test_lifespan_starts_and_stops():
         await create_app()({"type": "lifespan"}, q.get, send)
         return out
     assert run(case()) == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+
+
+def test_query_strings_are_refused_and_never_echoed():
+    async def req(path, qs):
+        out = []
+
+        async def send(ev):
+            out.append(ev)
+
+        async def receive():
+            return {"type": "http.request"}
+        await create_app()({"type": "http", "method": "GET", "path": path, "query_string": qs, "headers": []},
+                           receive, send)
+        return out[0]["status"], out[1]["body"]
+    for path in ("/", "/app.js", "/nope"):
+        status, body = run(req(path, b"token=s3cr3t-in-url"))
+        assert status == 400 and b"s3cr3t" not in body and b"token" not in body
+
+
+def test_pairing_form_cannot_put_the_token_in_a_url():
+    html = get("/")[2].decode()
+    for form in re.findall(r"<form[^>]*>", html):
+        assert 'method="post"' in form and "method=\"get\"" not in form
+    # unnamed inputs are not submitted at all, so even a native submit carries no token field
+    assert not re.search(r"<input[^>]*\bname=", html)
+    assert "form-action 'none'" in dict(SECURITY_HEADERS)[b"content-security-policy"].decode()
+
+
+def test_seeded_get_form_or_named_token_input_is_caught():
+    bad = '<form id="x"><input id="token" name="token" type="password"></form>'
+    assert 'method="post"' not in re.findall(r"<form[^>]*>", bad)[0]
+    assert re.search(r"<input[^>]*\bname=", bad)

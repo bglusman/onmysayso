@@ -19,9 +19,9 @@
 
   <details id="pairing" open>
     <summary>Device <span id="status" role="status">not connected</span></summary>
-    <form id="pair-form" autocomplete="off">
-      <label>Device id <input id="device-id" name="device-id" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="web-alice"></label>
-      <label>Device token <input id="token" name="token" type="password" autocomplete="off" placeholder="from pairing"></label>
+    <form id="pair-form" method="post" action="/" autocomplete="off">
+      <label>Device id <input id="device-id" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="web-alice"></label>
+      <label>Device token <input id="token" type="password" autocomplete="off" placeholder="from pairing"></label>
       <label class="inline"><input id="remember" type="checkbox"> Remember on this device</label>
       <button id="connect" type="submit">Connect</button>
       <button id="disconnect" type="button" disabled>Disconnect</button>
@@ -39,7 +39,7 @@
         <option value="guest">a guest turn</option>
       </select>
     </label>
-    <form id="text-form" autocomplete="off">
+    <form id="text-form" method="post" action="/" autocomplete="off">
       <input id="text" type="text" maxlength="2000" placeholder="Type a message" aria-label="Message" disabled>
       <button id="send" type="submit" disabled>Send</button>
     </form>

@@ -254,6 +254,49 @@ def test_a_peer_that_only_sends_stray_frames_is_cut_off_fatally():
     go(case)
 
 
+def audio_turn(hint=None, phrase="hello"):
+    async def case():
+        async with Session(fast_config(transcriber=lambda n: phrase)) as s:
+            await s.hello("web-kid")
+            await s.send({"type": "turn.start", "turn_id": "a1", "input": "audio"} | ({"privacy_hint": hint} if hint else {}))
+            await s.send_bytes(b"\0\0" * 100)
+            await s.send({"type": "turn.end", "turn_id": "a1"})
+            return await s.until("reply.done")
+    return go(case)
+
+
+def alice_audio(hint, phrase="hello", extra=None):
+    async def case():
+        async with Session(fast_config(transcriber=lambda n: phrase)) as s:
+            await s.hello("web-alice")
+            await s.send({"type": "turn.start", "turn_id": "a1", "input": "audio", "privacy_hint": hint} | (extra or {}))
+            await s.send_bytes(b"\0\0" * 100)
+            await s.send({"type": "turn.end", "turn_id": "a1"})
+            return await s.until("reply.done")
+    return go(case)
+
+
+def test_audio_turn_hint_tightens_through_the_whole_turn():
+    msgs = alice_audio("private")
+    modes = [x["mode"] for x in mode_of(msgs)]
+    assert modes[0] == "private" and modes[-1] == "private"  # first message and the last word agree
+    msgs = alice_audio("guest")
+    assert mode_of(msgs)[-1]["guest"] is True and text_of(msgs).startswith(mock_brain.GUEST_MARKER)
+
+
+def test_audio_turn_loosening_hint_and_invented_fields_are_ignored():
+    for hint in ("normal", None):
+        msgs = audio_turn(hint)
+        assert {(x["mode"], x["child"]) for x in mode_of(msgs)} == {("private", True)}
+    msgs = alice_audio("normal", extra={"mode": "normal", "guest": False})
+    assert {x["mode"] for x in mode_of(msgs)} == {"normal"} and mode_of(msgs)[-1]["guest"] is False
+
+
+def test_audio_turn_hint_and_spoken_phrase_take_the_stricter():
+    assert mode_of(alice_audio("private", phrase="off the record"))[-1]["mode"] == "off_the_record"
+    assert mode_of(alice_audio("off_the_record", phrase="keep this private"))[-1]["mode"] == "off_the_record"
+
+
 def test_audio_turn_cap_ends_the_turn_and_drops_later_frames_quietly():
     async def case():
         limits = fast_config().limits | {"max_turn_audio_s": 0.05}  # 1600 bytes
@@ -433,6 +476,19 @@ def test_pending_timer_is_cancelled_when_the_client_leaves():
             await s.until("reply.done")
         await asyncio.sleep(0.05)
         assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    go(case)
+
+
+def test_mock_never_emits_a_notify_the_protocol_rejects():
+    assert mock_brain.timer_request("timer for 9999 hours") is None
+    assert mock_brain.timer_request("timer for 24 hours") == (86400, "24 hours")
+
+    async def case():
+        async with Session() as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "timer for 9999 hours"})
+            msgs = await s.until("reply.done")
+            assert "Timer set" not in text_of(msgs) and await s.quiet(0.1)
     go(case)
 
 

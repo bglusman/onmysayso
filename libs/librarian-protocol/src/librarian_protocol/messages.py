@@ -295,7 +295,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
 def _parse(text: str | bytes, table: dict[str, tuple[type, dict[str, Check]]]) -> Any:
     try:
         obj = json.loads(text)
-    except (ValueError, UnicodeDecodeError) as e:
+    except (ValueError, RecursionError) as e:  # UnicodeDecodeError is a ValueError
         raise ProtocolError("bad_message", "not valid JSON") from e
     if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
         raise ProtocolError("bad_message", "expected a JSON object with a string 'type'")

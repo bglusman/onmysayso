@@ -34,7 +34,7 @@ PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/
 PUBLIC_LIMITS = ("max_text_chars", "max_audio_frame_bytes", "max_turn_audio_s", "max_control_per_s")
 SECURITY_HEADERS = [
     (b"content-security-policy", b"default-src 'self'; connect-src 'self'; img-src 'self' data:; "
-                                 b"object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
+                                 b"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
     (b"permissions-policy", b"microphone=(self), camera=()"), (b"cache-control", b"no-store"),
 ]
@@ -101,6 +101,7 @@ class Connection:
         self.reply_turn: str | None = None
         self.timers: set[asyncio.Task[None]] = set()
         self.notify_n = 0
+        self.sent_mode: tuple[str, bool, bool] | None = None  # the last mode message, to resend if it changes
         lim = cfg.limits
         self.control = Bucket(lim["max_control_per_s"], 2 * lim["max_control_per_s"], cfg.clock)
         self.errors = Bucket(5, 40, cfg.clock)  # non-fatal errors: a peer that only errs is cut off
@@ -163,6 +164,7 @@ class Connection:
         return mode, self.device.guest or hint == "guest", self.device.child
 
     async def send_mode(self, turn_id: str | None, state: tuple[str, bool, bool]) -> None:
+        self.sent_mode = state
         await self.send_msg(m.Mode(state[0], state[1], state[2], turn_id=turn_id))
 
     # --------------------------------------------------------------------------------------- main loop
@@ -288,12 +290,11 @@ class Connection:
     async def reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
         timer = mock_brain.timer_request(text)
         try:
-            before = self.derive(hint)
             if not already_moded:
-                await self.send_mode(turn_id, before)
+                await self.send_mode(turn_id, self.derive(hint))
             await self.send_msg(m.TranscriptFinal(turn_id, text))
             after = self.derive(hint, text)  # the spoken phrase ("off the record") is judged on the final text
-            if after != before:
+            if after != self.sent_mode:
                 await self.send_mode(turn_id, after)
             for i, delta in enumerate(mock_brain.reply_chunks(mock_brain.reply_for(text, after[1], timer))):
                 await self.send_msg(m.ReplyText(turn_id, i, delta))
@@ -373,7 +374,9 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
 async def http(scope: Scope, send: Send) -> None:
     method = scope["method"]
     name = PAGES.get(scope["path"])
-    if method not in ("GET", "HEAD"):
+    if scope.get("query_string"):  # never echoed: a token that landed in a URL must not come back in a page or log
+        status, body, extra = 400, b"query strings are not accepted", []
+    elif method not in ("GET", "HEAD"):
         status, body, extra = 405, b"method not allowed", [(b"allow", b"GET, HEAD")]
     elif name is None:
         status, body, extra = 404, b"not found", []
