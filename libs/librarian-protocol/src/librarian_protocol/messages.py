@@ -42,7 +42,7 @@ LIMITS: dict[str, float] = {
     "max_audio_bytes_per_s": 96000,  # sustained upload; real time is 32000, so 3x covers bursts and catch-up
 }
 
-_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")  # used with fullmatch: "$" would accept a trailing newline
 
 
 class ProtocolError(Exception):
@@ -73,7 +73,7 @@ def _bad(name: str, why: str) -> ProtocolError:
 
 
 def _ident(name: str, v: Any) -> str:
-    if not isinstance(v, str) or not _ID.match(v):
+    if not isinstance(v, str) or not _ID.fullmatch(v):
         raise _bad(name, "expected 1-64 chars of A-Z a-z 0-9 . _ -")
     return v
 

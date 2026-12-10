@@ -33,7 +33,7 @@ PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/
          "/style.css": "style.css"}
 PUBLIC_LIMITS = ("max_text_chars", "max_audio_frame_bytes", "max_turn_audio_s", "max_control_per_s")
 SECURITY_HEADERS = [
-    (b"content-security-policy", b"default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; "
+    (b"content-security-policy", b"default-src 'self'; connect-src 'self'; img-src 'self' data:; "
                                  b"object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
     (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
     (b"permissions-policy", b"microphone=(self), camera=()"), (b"cache-control", b"no-store"),
@@ -103,6 +103,7 @@ class Connection:
         self.notify_n = 0
         lim = cfg.limits
         self.control = Bucket(lim["max_control_per_s"], 2 * lim["max_control_per_s"], cfg.clock)
+        self.errors = Bucket(5, 40, cfg.clock)  # non-fatal errors: a peer that only errs is cut off
         self.upload = Bucket(lim["max_audio_bytes_per_s"], 2 * lim["max_audio_bytes_per_s"], cfg.clock)
 
     # ------------------------------------------------------------------------------------------ sending
@@ -114,7 +115,11 @@ class Connection:
         async with self.lock:
             await self._send({"type": "websocket.send", "bytes": data})
 
-    async def error(self, code: str, detail: str, fatal: bool = False, turn_id: str | None = None) -> None:
+    async def error(self, code: str, detail: str, fatal: bool = False, turn_id: str | None = None,
+                    count: bool = True) -> None:
+        """Send an error. Peer-caused non-fatal errors are rate limited too: a flood ends the connection."""
+        if count and not fatal and not self.errors.take():
+            raise Fatal("rate_limited", "too many errors")
         await self.send_msg(m.Error(code, detail, fatal=fatal, turn_id=turn_id))
 
     # --------------------------------------------------------------------------------------------- hello
@@ -305,7 +310,7 @@ class Connection:
         except Exception as e:  # a bug here must end the turn visibly, not hang the page
             log.error("reply failed: %s", type(e).__name__)
             self.reply_turn = None
-            await self.error("internal", "the mock failed to answer", turn_id=turn_id)
+            await self.error("internal", "the mock failed to answer", turn_id=turn_id, count=False)
             await self.send_msg(m.ReplyDone(turn_id, "error"))
         else:
             if timer:

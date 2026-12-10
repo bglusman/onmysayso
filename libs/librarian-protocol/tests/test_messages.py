@@ -50,6 +50,8 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"   "}',
     '{"type":"turn.start","turn_id":"t1","input":"audio","privacy_hint":"public"}',
     '{"type":"turn.start","turn_id":"../x","input":"audio"}',
+    '{"type":"turn.start","turn_id":"t1\\n","input":"audio"}',
+    '{"type":"turn.end","turn_id":"t1\\n"}',
     json.dumps({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "x" * 2001}),
     '{"type":"turn.end"}',
 ])

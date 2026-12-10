@@ -26,6 +26,8 @@ def is_loopback(host: str) -> bool:
 
 def build_config(host: str, port: int, allow_origin: list[str], time_scale: float) -> Config:
     """Origins default to the page served from this host and port; a non-loopback bind needs them spelled out."""
+    if not time_scale > 0:
+        raise SystemExit("--time-scale must be greater than 0")
     if not allow_origin:
         if not is_loopback(host):
             raise SystemExit("binding beyond loopback needs --allow-origin (exact origin of the page, e.g. "

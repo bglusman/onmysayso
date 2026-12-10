@@ -239,6 +239,21 @@ def test_audio_outside_a_turn_and_odd_frames_are_non_fatal_errors():
     go(case)
 
 
+def test_a_peer_that_only_sends_stray_frames_is_cut_off_fatally():
+    async def case():
+        clock = [0.0]
+        async with Session(fast_config(clock=lambda: clock[0])) as s:
+            await s.hello()
+            for _ in range(41):  # burst of 40 errors, frozen clock, then the 41st is refused
+                await s.send_bytes(b"\0\0")
+            msgs = await s.until("error")
+            while not (isinstance(msgs[-1], dict) and msgs[-1].get("fatal")):
+                msgs += await s.until("error")
+            assert msgs[-1]["code"] == "rate_limited" and await s.recv() == 4429
+            assert sum(1 for x in msgs if isinstance(x, dict) and x["code"] == "turn_state") == 40
+    go(case)
+
+
 def test_audio_turn_cap_ends_the_turn_and_drops_later_frames_quietly():
     async def case():
         limits = fast_config().limits | {"max_turn_audio_s": 0.05}  # 1600 bytes

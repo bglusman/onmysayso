@@ -42,7 +42,7 @@ def test_security_headers_are_on_every_response():
         for name, value in SECURITY_HEADERS:
             assert headers[name] == value
     csp = dict(SECURITY_HEADERS)[b"content-security-policy"].decode()
-    assert "default-src 'self'" in csp and "unsafe-inline" not in csp and "unsafe-eval" not in csp
+    assert "default-src 'self'" in csp and "connect-src 'self';" in csp and "ws:" not in csp and "unsafe-inline" not in csp and "unsafe-eval" not in csp
     assert b"microphone=(self)" in dict(SECURITY_HEADERS)[b"permissions-policy"]
 
 
