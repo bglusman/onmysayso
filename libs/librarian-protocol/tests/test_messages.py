@@ -1,0 +1,104 @@
+"""Parsing, encoding, tightening and the secret rule, with a seeded violation per rule."""
+
+import json
+
+import pytest
+
+from librarian_protocol import messages as m
+
+
+def hello(**kw):
+    base = {"type": "hello", "protocol": 1, "device_id": "web-alice", "token": "t0k3n-value", "client_kind": "web"}
+    return json.dumps(base | kw)
+
+
+def test_hello_roundtrip_and_defaults():
+    msg = m.parse_client(hello(capabilities={"audio_out": ["pcm16le"]}))
+    assert msg == m.Hello(1, "web-alice", "t0k3n-value", "web", {"audio_out": ["pcm16le"]})
+    assert m.parse_client(hello()).capabilities == {}
+
+
+def test_every_message_survives_encode_then_parse():
+    client = [m.TurnStart("t1", "text", text="hi", privacy_hint="private"), m.TurnStart("t2", "audio"),
+              m.TurnEnd("t2"), m.TurnCancel(), m.TurnCancel("t2")]
+    server = [m.HelloOk(1, "s1", "normal", False, False, user="Alice", limits={"max_text_chars": 2000}),
+              m.HelloOk(1, "s2", "normal", True, False), m.Mode("private", True, False, turn_id="t1"),
+              m.TranscriptPartial("t1", "a"), m.TranscriptFinal("t1", "ab"), m.ReplyText("t1", 0, "x"),
+              m.ReplyAudio("t1", "pcm16le", 24000), m.ReplyDone("t1", "cancelled"),
+              m.Notify("timer", "n1", "done", label="pasta", duration_s=120), m.Notify("announcement", "n2", "hi"),
+              m.Error("busy", "in progress", turn_id="t1")]
+    assert [m.parse_client(m.encode(x)) for x in client] == client
+    assert [m.parse_server(m.encode(x)) for x in server] == server
+
+
+def test_unknown_fields_are_ignored_but_unknown_types_are_not():
+    msg = m.parse_client(json.dumps({"type": "turn.start", "turn_id": "t1", "input": "audio", "mode": "normal",
+                                     "guest": False, "child": False, "future": [1]}))
+    assert msg == m.TurnStart("t1", "audio")
+    with pytest.raises(m.ProtocolError) as e:
+        m.parse_client('{"type":"turn.pause"}')
+    assert e.value.code == "bad_message"
+
+
+@pytest.mark.parametrize("raw", [
+    "not json", "[]", '{"no":"type"}', '{"type":5}',
+    hello(protocol="1"), hello(protocol=True), hello(device_id="a b"), hello(device_id="x" * 65),
+    hello(token=""), hello(token="x" * 257), hello(client_kind="toaster"), hello(capabilities=[]),
+    hello(capabilities={"audio_in": "pcm"}),
+    '{"type":"turn.start","turn_id":"t1","input":"video"}',
+    '{"type":"turn.start","turn_id":"t1","input":"text"}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"   "}',
+    '{"type":"turn.start","turn_id":"t1","input":"audio","privacy_hint":"public"}',
+    '{"type":"turn.start","turn_id":"../x","input":"audio"}',
+    json.dumps({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "x" * 2001}),
+    '{"type":"turn.end"}',
+])
+def test_malformed_client_messages_are_rejected(raw):
+    with pytest.raises(m.ProtocolError) as e:
+        m.parse_client(raw)
+    assert e.value.code == "bad_message"
+
+
+def test_missing_required_field_names_the_field():
+    with pytest.raises(m.ProtocolError, match="device_id"):
+        m.parse_client('{"type":"hello","protocol":1,"token":"x","client_kind":"web"}')
+
+
+@pytest.mark.parametrize("derived,hint,expected", [
+    ("normal", None, "normal"), ("normal", "normal", "normal"), ("normal", "private", "private"),
+    ("normal", "off_the_record", "off_the_record"), ("private", "normal", "private"),
+    ("private", "off_the_record", "off_the_record"), ("off_the_record", "private", "off_the_record"),
+    ("off_the_record", "normal", "off_the_record"), ("private", "guest", "private"),
+])
+def test_hint_only_tightens(derived, hint, expected):
+    assert m.tighten(derived, hint) == expected
+
+
+def test_seeded_loosening_is_caught():
+    """A tighten() that returned the hint would let a client lower the mode; these must stay true."""
+    assert m.tighten("private", "normal") != "normal"
+    assert m.tighten("off_the_record", "private") != "private"
+
+
+def test_tighten_rejects_an_unknown_derived_mode():
+    with pytest.raises(ValueError):
+        m.tighten("public", None)
+
+
+def test_token_is_not_in_repr_or_error_text():
+    secret = "s3cr3t-token-value"
+    msg = m.parse_client(hello(token=secret))
+    assert secret not in repr(msg) and secret not in str(msg)
+    with pytest.raises(m.ProtocolError) as e:
+        m.parse_client(hello(token=secret, client_kind="toaster"))
+    assert secret not in str(e.value)
+
+
+def test_modes_run_least_to_most_restrictive():
+    assert m.MODES == ("normal", "private", "off_the_record")
+
+
+def test_limits_and_codes_are_consistent():
+    assert set(m.CLOSE_CODES) >= {"too_large", "unauthorized", "rate_limited", "hello_timeout"}
+    assert all(1000 <= c <= 4999 for c in m.CLOSE_CODES.values())
+    assert m.LIMITS["max_audio_bytes_per_s"] >= 32000  # at least real time at 16 kHz PCM16

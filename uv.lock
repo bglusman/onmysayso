@@ -10,6 +10,7 @@ members = [
     "librarian-bench",
     "librarian-infra",
     "librarian-memory",
+    "librarian-protocol",
     "librarian-providers",
     "librarian-router",
     "librarian-tools",
@@ -467,6 +468,21 @@ dev = [{ name = "pytest", specifier = ">=8" }]
 name = "librarian-memory"
 version = "0.0.0"
 source = { editable = "libs/librarian-memory" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "librarian-protocol"
+version = "0.0.0"
+source = { editable = "libs/librarian-protocol" }
 
 [package.dev-dependencies]
 dev = [
