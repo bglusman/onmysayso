@@ -1,6 +1,6 @@
 """Hands-free backends: sherpa-onnx keyword spotter for "Librarian" and a streaming Silero VAD.
 
-Wake engine (chosen 2026-12-08, see RESULTS.md "Hands-free"): sherpa-onnx 2.0.3 (Apache-2.0, PyPI 2026-11-22)
+Wake engine (chosen 2026-12-08): sherpa-onnx 2.0.3 (Apache-2.0, PyPI 2026-11-22)
 open-vocabulary KWS with the zipformer-gigaspeech-3.3M model (Apache-2.0, kws-models release). The keyword is
 configured as BPE tokens, so "Librarian" needs no training run, no access key and no network. CPU only, one
 thread. Model files live in ~/onmysayso-data/vendor/kws (outside the repo).
