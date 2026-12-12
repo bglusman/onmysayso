@@ -292,9 +292,20 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
 }
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One rule for repeated keys, at every nesting level: reject. Parsers disagree on which copy wins (first, last),
+    and a message that two readers read differently is how a filter and its consumer part ways."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
 def _parse(text: str | bytes, table: dict[str, tuple[type, dict[str, Check]]]) -> Any:
     try:
-        obj = json.loads(text)
+        obj = json.loads(text, object_pairs_hook=_no_duplicate_keys)
     except (ValueError, RecursionError) as e:  # UnicodeDecodeError is a ValueError
         raise ProtocolError("bad_message", "not valid JSON") from e
     if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):

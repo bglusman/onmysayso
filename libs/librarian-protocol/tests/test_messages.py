@@ -54,6 +54,9 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"turn.end","turn_id":"t1\\n"}',
     json.dumps({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "x" * 2001}),
     '{"type":"turn.end"}',
+    '{"type":"turn.end","turn_id":"t1","turn_id":"t2"}',  # duplicate keys are rejected, not "last one wins"
+    '{"type":"hello","type":"turn.end","turn_id":"t1"}',
+    '{"type":"hello","protocol":1,"device_id":"a","token":"t","client_kind":"web","capabilities":{"x":[],"x":[]}}',
 ])
 def test_malformed_client_messages_are_rejected(raw):
     with pytest.raises(m.ProtocolError) as e:

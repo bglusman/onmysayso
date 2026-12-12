@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 import sys
 
 import uvicorn
@@ -42,7 +43,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--allow-origin", action="append", default=[], help="exact Origin allowed to open /ws")
     ap.add_argument("--time-scale", type=float, default=60.0, help="timers run this many times faster")
+    ap.add_argument("--log-level", default="warning", choices=("debug", "info", "warning", "error"),
+                    help="level of the web_client logger (to stderr); the conformance suite runs it at info")
     a = ap.parse_args(argv)
+    logging.basicConfig(level=a.log_level.upper(), format="%(levelname)s %(name)s: %(message)s")
     cfg = build_config(a.host, a.port, a.allow_origin, a.time_scale)
     print(f"mock server on http://{a.host}:{a.port}/  (no models, no storage; see apps/web-client/README.md)")
     uvicorn.run(create_app(cfg), host=a.host, port=a.port, access_log=False, log_level="warning",
