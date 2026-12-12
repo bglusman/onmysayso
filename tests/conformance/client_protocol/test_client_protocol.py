@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 
 import pytest
+from librarian_memory.memory import Privacy
 from librarian_protocol import messages as m
 from websockets.exceptions import InvalidStatus
+from privacy_vectors import VECTORS
 from ws_client import CAPS, TOKENS, Conn, modes_of, open_ws, other_port_origin, text_of, types
 
 SPEC = Path(__file__).resolve().parents[3] / "docs" / "interfaces" / "client-protocol.md"
@@ -518,6 +520,31 @@ def test_spoken_phrase_tightens_after_the_final_transcript_and_the_mode_is_resen
     start_text(c, "t1", "this is off the record")
     modes = modes_of(c.until("reply.done"))
     assert [x["mode"] for x in modes] == ["normal", "off_the_record"]
+
+
+@pytest.mark.parametrize("said,mode", [
+    ("\u201coff the record\u201d", "off_the_record"),   # curly quotes
+    ("off the record\u2026", "off_the_record"),         # ellipsis
+    ("it is private\u2014please", "private"),           # em dash
+    ("keep\u00a0this\u00a0private", "private"),         # no-break spaces
+    ("\u00abprivate\u00bb", "private"),                 # guillemets
+])
+def test_unicode_punctuation_next_to_a_spoken_phrase_still_tightens(connect, said, mode):
+    """Keyboards on phones produce these; a phrase hidden by a curly quote must not lose its privacy mode."""
+    c = connect()
+    c.hello()
+    start_text(c, "t1", said)
+    assert modes_of(c.until("reply.done"))[-1]["mode"] == mode
+
+
+@pytest.mark.parametrize("text", VECTORS, ids=[ascii(v) for v in VECTORS])
+def test_server_names_the_same_spoken_mode_as_the_python_policy(connect, text):
+    """The shared vector list (privacy_vectors.py): the server's spoken-phrase mode equals `Privacy.phrase_mode`."""
+    expected = Privacy().phrase_mode(text)
+    c = connect()
+    c.hello()  # web-alice: a normal device, so the final mode is the phrase's mode
+    start_text(c, "t1", text)
+    assert modes_of(c.until("reply.done"))[-1]["mode"] == expected
 
 
 PHRASES = {"normal": "hi", "private": "keep this private", "off_the_record": "off the record"}
