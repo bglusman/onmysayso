@@ -7,6 +7,7 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "ha-voice-shim",
     "librarian-bench",
     "librarian-infra",
     "librarian-memory",
@@ -258,6 +259,21 @@ sdist = { url = "https://files.pythonhosted.org/packages/01/ee/02a2c011bdab74c6f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl", hash = "sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86", size = 37515 },
 ]
+
+[[package]]
+name = "ha-voice-shim"
+version = "0.0.0"
+source = { editable = "apps/ha-voice-shim" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "hf-xet"

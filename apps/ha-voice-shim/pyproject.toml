@@ -1,0 +1,20 @@
+[project]
+name = "ha-voice-shim"
+version = "0.0.0"
+description = "Ollama-API shim that lets Home Assistant's conversation agent use local oMLX Qwen with an HA tool allowlist"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ha-voice-shim = "ha_voice_shim.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
