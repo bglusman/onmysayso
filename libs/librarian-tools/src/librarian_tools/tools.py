@@ -37,7 +37,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 from librarian_tools.ha import AllowlistError, check_readable
-from librarian_tools.logic import describe_duration, describe_timers
+from librarian_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
 from librarian_memory.memory import Event, MemoryPolicy, Viewer
 
 log = logging.getLogger(__name__)
@@ -97,8 +97,8 @@ class PrivacyRefused(PermissionError):
 
 def _set_timer(c: ToolContext, a: dict[str, Any]) -> str:
     s = int(a["seconds"])
-    if s <= 0 or s > 24 * 3600:
-        return "error: seconds must be between 1 and 86400"
+    if s <= 0 or s > MAX_TIMER_S:
+        return f"error: seconds must be between 1 and {MAX_TIMER_S}"
     c.assistant.timers.set(s, a.get("label") or "")
     return f"Timer set for {describe_duration(s)}."
 

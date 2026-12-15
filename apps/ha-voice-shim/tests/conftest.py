@@ -1,0 +1,103 @@
+import json
+from dataclasses import dataclass, field
+
+import pytest
+from librarian_router.hedged import Routed
+from librarian_router.route import RouteResult
+from librarian_tools.ha import HaClient
+from librarian_tools.logic import TimerManager
+
+from ha_voice_shim.fastpath import FastPath
+from ha_voice_shim.routelog import RouteLog
+from ha_voice_shim.skills import ShimTools, Skills
+
+
+class FakeHA(HaClient):
+    """HA over a recorded fake transport: no network, and every write is visible to the test."""
+
+    def __init__(self, areas=None, states=None, down=False, dry_run=False):
+        super().__init__(token="t-test", url="http://ha.invalid", dry_run=dry_run)
+        self.areas, self.states, self.down, self.sent = areas or {}, states or {}, down, []
+
+    def _req(self, method, path, body=None):
+        if self.down:
+            from librarian_tools.ha import HaError
+            raise HaError("down")
+        if path == "/api/template":
+            room = body["template"].split("| lower == '")[1].split("'")[0]
+            return self.areas.get(room, [])
+        if method == "GET":
+            return self.states[path.rsplit("/", 1)[1]]
+        self.sent.append((method, path, body))
+        return []
+
+
+@dataclass
+class FakeRouter:
+    """Stands in for HedgedRouter: returns the scripted RouteResult and records every call's privacy flag."""
+    skill: str | None = None
+    scores: dict = field(default_factory=lambda: {"timer": 0.96, "ha_device": 0.02})
+    params: dict = field(default_factory=dict)
+    ambiguous: bool = False
+    used: str = "hosted"
+    calls: list = field(default_factory=list)
+    boom: Exception | None = None
+
+    def route(self, text, *, private=False):
+        self.calls.append((text, private))
+        if self.boom:
+            raise self.boom
+        r = RouteResult(self.skill, self.scores, self.params, self.ambiguous, 3.0)
+        return Routed(r, "local" if private else self.used, "private" if private else "hosted ok", 12.0)
+
+
+class FakeMemory:
+    name = "fake"
+
+    def __init__(self):
+        self.events = []
+
+    def session_id(self):
+        return "s1"
+
+    def append(self, e):
+        self.events.append(e)
+
+    def search(self, query, viewer, scope="person", limit=5):
+        return [e for e in self.events if query.split()[0] in e.text]
+
+
+@pytest.fixture
+def ha():
+    return FakeHA(areas={"office": ["light.office_lamp"],
+                         "kitchen": ["light.kitchen_ceiling", "light.kitchen_counter"]},
+                  states={"weather.forecast_home": {"state": "sunny", "attributes": {
+                      "temperature": 71, "temperature_unit": "°F"}}})
+
+
+@pytest.fixture
+def make_fast(ha, tmp_path):
+    def make(router=None, ha_=None, memory=None):
+        client = ha_ or ha
+        timers = TimerManager(lambda label: None)
+        fp = FastPath("hedged", Skills(client, timers), RouteLog(tmp_path / "route.jsonl"), router=router,
+                      tools=ShimTools(client, timers, memory))
+        fp.log_path = tmp_path / "route.jsonl"
+        return fp
+    return make
+
+
+def rows(fp):
+    p = fp.log_path
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+def user(text):
+    return {"messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": text}]}
+
+
+@pytest.fixture
+def kit():
+    """The fakes and helpers (conftest is not importable by name under --import-mode=importlib)."""
+    from types import SimpleNamespace
+    return SimpleNamespace(FakeHA=FakeHA, FakeRouter=FakeRouter, FakeMemory=FakeMemory, rows=rows, user=user)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -20,11 +21,32 @@ PERSONA = (
     "When a request implies an action (\"it's dark in the office\" means turn on the office lights), call the "
     "tool right away instead of asking for confirmation, then say what you did in a few words."
 )
+SHIM_TOOLS_NOTE = " You can also tell the time and read the weather outside."
+SHIM_MEMORY_NOTE = (
+    " You can remember and recall things the household tells you: call remember when asked to remember something, "
+    "and memory_search for a question about something that may have been remembered (where something is, a code, "
+    "a date) before saying you do not know."
+)
 REFUSAL = "Sorry, I can't do that yet."
 
 
-def to_openai_request(body: dict[str, Any], model: str, max_tokens: int = 300) -> dict[str, Any]:
-    """Build an OpenAI chat-completions body from an Ollama /api/chat body, with the tool allowlist applied."""
+def conversation_id(messages: list[dict[str, Any]]) -> str:
+    """HA's Ollama integration sends no conversation id; its history always starts with the same first user turn."""
+    first = next((str(m.get("content") or "") for m in messages if m.get("role") == "user"), "")
+    return "c" + hashlib.sha256(first.encode()).hexdigest()[:11]
+
+
+def new_user_text(messages: list[dict[str, Any]]) -> str | None:
+    """The utterance when the last message is a user message (a new turn), else None (tool-result follow-up)."""
+    if not messages or messages[-1].get("role") != "user":
+        return None
+    return str(messages[-1].get("content") or "").strip() or None
+
+
+def to_openai_request(body: dict[str, Any], model: str, max_tokens: int = 300,
+                      shim_tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Build an OpenAI chat-completions body from an Ollama /api/chat body, with the tool allowlist applied.
+    ``shim_tools`` are extra tool definitions the shim itself runs (never forwarded to HA)."""
     msgs: list[dict[str, Any]] = []
     pending: list[str] = []  # ids of tool calls awaiting their tool result messages
     n = 0
@@ -45,14 +67,16 @@ def to_openai_request(body: dict[str, Any], model: str, max_tokens: int = 300) -
                          "content": m.get("content") or ""})
         elif role in ("system", "user", "assistant"):
             msgs.append({"role": role, "content": m.get("content") or ""})
+    names = {(t.get("function") or {}).get("name") for t in shim_tools or []}
+    persona = PERSONA + (SHIM_TOOLS_NOTE if shim_tools else "") + (SHIM_MEMORY_NOTE if "remember" in names else "")
     if msgs and msgs[0]["role"] == "system":
-        msgs[0] = {"role": "system", "content": f"{PERSONA}\n\n{msgs[0]['content']}"}
+        msgs[0] = {"role": "system", "content": f"{persona}\n\n{msgs[0]['content']}"}
     else:
-        msgs.insert(0, {"role": "system", "content": PERSONA})
+        msgs.insert(0, {"role": "system", "content": persona})
     out: dict[str, Any] = {"model": model, "messages": msgs, "stream": False, "max_tokens": max_tokens,
                            "temperature": 0.3, "reasoning_effort": "off",
                            "chat_template_kwargs": {"enable_thinking": False}}
-    if tools := filter_tools(body.get("tools")):
+    if tools := filter_tools(body.get("tools")) + list(shim_tools or []):
         out["tools"] = tools
     return out
 

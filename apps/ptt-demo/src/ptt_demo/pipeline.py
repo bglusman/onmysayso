@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from librarian_tools.ha import AllowlistError, HaClient
+from librarian_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient
 from librarian_tools.logic import (
     Action,
     TimerManager,
@@ -29,6 +29,7 @@ from librarian_tools.logic import (
     is_followup,
     plan_action,
     strip_wake,
+    weather_say,
 )
 from librarian_memory.memory import Privacy, mode_flags, most_restrictive
 from librarian_router.hedged import HedgedRouter, scores_brief
@@ -271,12 +272,7 @@ class Assistant:
     def _weather(self) -> str:
         """Read-only HA weather entity (weather.forecast_home); stub if HA is unavailable."""
         try:
-            s = self.c.ha.state("weather.forecast_home")
-            a = s.get("attributes", {})
-            temp = a.get("temperature")
-            unit = {"°F": "degrees Fahrenheit", "°C": "degrees Celsius"}.get(a.get("temperature_unit"), "degrees")
-            cond = {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(s.get("state"), str(s.get("state")))
-            return f"It's {cond.replace('-', ' ')} and {temp} {unit} outside."
+            return weather_say(self.c.ha.state(WEATHER_ENTITY))
         except Exception as e:  # noqa: BLE001 - fallback stage, error logged
             log.info("weather stub (%s)", e)
             return "Weather is a stub in this demo: assume it's mild and dry."

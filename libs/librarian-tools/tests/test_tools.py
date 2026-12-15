@@ -103,3 +103,74 @@ def test_redirect_loops_stop(server):
 def test_credentials_in_url_are_refused():
     c = tools.ToolContext(None, MemoryPolicy(NoMemory()), "robin", "s1", resolve=lambda h, p: [PUBLIC])
     assert tools.dispatch("fetch_url", {"url": "http://u:p@pub.test/"}, c).startswith("refused")
+
+
+def test_area_lights_renders_a_template_and_keeps_only_light_entities():
+    from librarian_tools.ha import HaClient, HaError
+
+    class H(HaClient):
+        def _req(self, method, path, body=None):
+            self.seen = (method, path, body)
+            return ["light.kitchen_ceiling", "switch.kitchen_fan", "light.kitchen_ceiling", "lock.front", 7]
+
+    h = H(token="t")
+    assert h.area_lights("kitchen") == ["light.kitchen_ceiling"]
+    assert h.seen[:2] == ("POST", "/api/template") and "lower == 'kitchen'" in h.seen[2]["template"]
+    for bad in ("kitchen' %}{{ states }}{% set x='", "", "Kitchen", "a" * 41):
+        try:
+            h.area_lights(bad)
+        except HaError:
+            continue
+        raise AssertionError(f"{bad!r} must be refused")
+
+
+def test_weather_say_formats_an_ha_weather_state():
+    from librarian_tools.logic import weather_say
+    s = {"state": "partlycloudy", "attributes": {"temperature": 18, "temperature_unit": "°C"}}
+    assert weather_say(s) == "It's partly cloudy and 18 degrees Celsius outside."
+
+
+def test_via_curl_keeps_the_token_and_body_out_of_argv(monkeypatch):
+    import subprocess
+    from librarian_tools.ha import HaClient, HaError
+    seen = {}
+
+    def run(argv, input=None, **kw):
+        seen.update(argv=argv, cfg=input)
+        return subprocess.CompletedProcess(argv, 0, stdout='{"state": "on"}\n200', stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    h = HaClient(token="sekrit-token", url="http://ha.invalid:8123", via_curl=True)
+    assert h._req("POST", "/api/services/light/turn_on", {"entity_id": 'a"b'}) == {"state": "on"}
+    assert "sekrit-token" not in " ".join(seen["argv"]) and "ha.invalid" not in " ".join(seen["argv"])
+    assert "Bearer sekrit-token" in seen["cfg"] and 'request = "POST"' in seen["cfg"] and r'a\\\"b' in seen["cfg"]
+    monkeypatch.setattr(subprocess, "run", lambda a, **k: subprocess.CompletedProcess(a, 0, stdout="\n404", stderr=""))
+    try:
+        h._req("GET", "/api/states/x")
+    except HaError as e:
+        assert "sekrit" not in str(e)
+    else:
+        raise AssertionError("an HTTP error must raise HaError")
+
+
+def test_via_curl_escapes_newlines_and_reports_timeouts(monkeypatch):
+    import subprocess
+    from librarian_tools.ha import HaClient, HaError
+    seen = {}
+
+    def run(argv, input=None, **kw):
+        seen["cfg"] = input
+        return subprocess.CompletedProcess(argv, 0, stdout="\n204", stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    h = HaClient(token="t", url="http://ha.invalid", via_curl=True)
+    assert h._req("POST", "/api/x", {"a": "line1\nline2"}) is None  # empty body
+    assert "\n" not in seen["cfg"].split("data = ", 1)[1].split("\n", 1)[0] and r"\\n" in seen["cfg"]
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("curl", 1)
+    monkeypatch.setattr(subprocess, "run", boom)
+    try:
+        h._req("GET", "/api/states/x")
+    except HaError as e:
+        assert "TimeoutExpired" in str(e)
+    else:
+        raise AssertionError("a curl timeout must raise HaError")

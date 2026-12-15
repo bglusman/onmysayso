@@ -9,13 +9,17 @@ import datetime
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ha_voice_shim.translate import from_openai_response, to_openai_request
+from ha_voice_shim.translate import from_openai_response, new_user_text, to_openai_request
+
+if TYPE_CHECKING:  # the fast path pulls in the librarian libs; the plain shim does not need them
+    from ha_voice_shim.fastpath import FastPath, Turn
 
 log = logging.getLogger("ha_voice_shim")
 MODEL_NAME = "librarian"
@@ -42,29 +46,95 @@ def omlx_upstream(base: str, key: str | None, timeout: float = 45.0) -> Upstream
     return call
 
 
-def chat(body: dict[str, Any], upstream: Upstream, model: str) -> dict[str, Any]:
-    """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology."""
-    try:
-        req = to_openai_request(body, model)
-        raw = upstream(req)
-        message = from_openai_response(raw)
-        if os.environ.get("SHIM_DEBUG"):  # tool names only: never the household content of tool results
-            log.info("debug: sent=%s reply_tools=%s", [(t.get("function") or {}).get("name") for t in body.get("tools") or []],
-                     [c["function"]["name"] for c in message.get("tool_calls", [])])
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
-        log.warning("upstream failed: %s %s", type(e).__name__, getattr(e, "code", ""))
-        message = {"role": "assistant", "content": UNAVAILABLE}
+MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is offered no tools
+
+
+def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None) -> dict[str, Any]:
+    """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology.
+
+    With a fast path, a NEW user turn (the last message is a user message) is routed first and a confident skill is
+    answered without the LLM. A request that carries tool results is the LLM's own follow-up and is never routed."""
+    messages = body.get("messages") or []
+    turn = None
+    if fast is not None and (text := new_user_text(messages)):
+        try:
+            turn = fast.begin(text, messages)
+        except Exception as e:  # noqa: BLE001 - the fast path must never cost a turn; error logged
+            log.error("fast path failed, using the LLM: %s: %s", type(e).__name__, e)
+    error = None
+    llm_ms = None
+    if turn is not None and turn.reply is not None:
+        message = {"role": "assistant", "content": turn.reply}
+    else:
+        t0 = time.perf_counter()
+        try:
+            message = run_llm(body, upstream, model, fast, turn)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+            log.warning("upstream failed: %s %s", type(e).__name__, getattr(e, "code", ""))
+            message, error = {"role": "assistant", "content": UNAVAILABLE}, type(e).__name__
+        llm_ms = (time.perf_counter() - t0) * 1000
     if not message.get("content", "").strip() and not message.get("tool_calls"):
         message = {"role": "assistant", "content": EMPTY}
+    if fast is not None and turn is not None:
+        fast.finish(turn, message.get("content") or "", llm_ms=llm_ms, error=error)
     return {"model": body.get("model", MODEL_NAME), "created_at": _now(), "message": message, "done": True,
             "done_reason": "stop"}
+
+
+def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None, turn: Turn | None) -> dict[str, Any]:
+    """The LLM path: HA's tools (allowlisted) plus the shim's own read tools, which the shim runs and feeds back."""
+    shim = fast.tools if fast is not None else None
+    req = to_openai_request(body, model, shim_tools=shim.schemas if shim is not None else None)
+    raw: dict[str, Any] = {}
+    for step in range(MAX_SHIM_STEPS + 1):
+        raw = upstream(req)
+        msg = (raw.get("choices") or [{}])[0].get("message") or {}
+        calls = msg.get("tool_calls") or []
+        mine = [c for c in calls if shim is not None and (c.get("function") or {}).get("name") in shim.names]
+        if not mine or step == MAX_SHIM_STEPS:
+            break
+        if len(mine) != len(calls):  # HA's tool calls win: the shim's own are dropped below
+            break
+        mode = fast.privacy.resolve(_last_user_text(body)) if fast is not None else "normal"
+        cid = turn.row["conversation_id"] if turn is not None else ""
+        norm = [{"id": c.get("id") or f"shim_{step}_{i}", "type": "function", "function": c["function"]}
+                for i, c in enumerate(calls)]
+        req["messages"].append({"role": "assistant", "content": msg.get("content") or None, "tool_calls": norm})
+        for c in norm:
+            fn = c["function"]
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            out = shim.run(fn["name"], args, private=mode != "normal", no_store=mode == "off_the_record", turn_id=cid)
+            req["messages"].append({"role": "tool", "tool_call_id": c["id"], "content": out})
+        if step == MAX_SHIM_STEPS - 1:
+            req.pop("tools", None)  # the last call has to answer
+    if shim is not None:
+        _strip_shim_calls(raw, shim.names)
+    message = from_openai_response(raw)
+    if os.environ.get("SHIM_DEBUG"):  # tool names only: never the household content of tool results
+        log.info("debug: sent=%s reply_tools=%s", [(t.get("function") or {}).get("name") for t in body.get("tools") or []],
+                 [c["function"]["name"] for c in message.get("tool_calls", [])])
+    return message
+
+
+def _last_user_text(body: dict[str, Any]) -> str:
+    return next((str(m.get("content") or "") for m in reversed(body.get("messages") or []) if m.get("role") == "user"), "")
+
+
+def _strip_shim_calls(raw: dict[str, Any], names: tuple[str, ...]) -> None:
+    """Remove the shim's own tool calls from a reply before it is translated for HA (HA cannot run them)."""
+    msg = ((raw.get("choices") or [{}])[0]).get("message") or {}
+    if msg.get("tool_calls"):
+        msg["tool_calls"] = [c for c in msg["tool_calls"] if (c.get("function") or {}).get("name") not in names]
 
 
 def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
-def make_handler(upstream: Upstream, model: str) -> type[BaseHTTPRequestHandler]:
+def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def _send(self, obj: Any, status: int = 200, ndjson: bool = False) -> None:
             data = (json.dumps(obj) + ("\n" if ndjson else "")).encode()
@@ -103,7 +173,7 @@ def make_handler(upstream: Upstream, model: str) -> type[BaseHTTPRequestHandler]
                 self._send({"error": "bad request body"}, 400)
                 return
             if self.path == "/api/chat":
-                out = chat(body, upstream, model)
+                out = chat(body, upstream, model, fast)
                 self._send(out, ndjson=bool(body.get("stream", True)))
             elif self.path == "/api/show":
                 self._send({"details": {}, "model_info": {}, "capabilities": ["completion", "tools"]})
@@ -118,5 +188,5 @@ def make_handler(upstream: Upstream, model: str) -> type[BaseHTTPRequestHandler]
     return Handler
 
 
-def serve(host: str, port: int, upstream: Upstream, model: str) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(upstream, model))
+def serve(host: str, port: int, upstream: Upstream, model: str, fast: FastPath | None = None) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), make_handler(upstream, model, fast))

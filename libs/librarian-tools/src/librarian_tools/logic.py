@@ -106,6 +106,17 @@ def plan_action(skill: str | None, ambiguous: bool, params: dict[str, Any], text
     return Action("llm")
 
 
+MAX_TIMER_S = 24 * 3600  # longest timer the tools and the shim will set
+
+
+def weather_say(s: dict[str, Any]) -> str:
+    """Spoken sentence for an HA ``weather.*`` state (the demo and the HA voice shim's weather skill)."""
+    a = s.get("attributes", {})
+    unit = {"°F": "degrees Fahrenheit", "°C": "degrees Celsius"}.get(a.get("temperature_unit"), "degrees")
+    cond = {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(s.get("state"), str(s.get("state")))
+    return f"It's {cond.replace('-', ' ')} and {a.get('temperature')} {unit} outside."
+
+
 def describe_duration(seconds: int) -> str:
     if seconds % 3600 == 0 and seconds >= 3600:
         n, unit = seconds // 3600, "hour"

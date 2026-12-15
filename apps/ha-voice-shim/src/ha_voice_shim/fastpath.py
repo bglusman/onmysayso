@@ -1,0 +1,198 @@
+"""The fast path in front of the LLM: route a new user utterance, run a confident skill directly, else fall through.
+
+Per utterance (a request whose last message is a user message; a request carrying tool results is the LLM's
+follow-up and is never routed): ``HedgedRouter.route(text, private=...)``, with hosted Jev raced against the local
+router (text only, never audio), then
+
+* a confident, executable skill: the shim runs it and replies, no LLM call;
+* no skill, an ambiguous result, a skill the shim declines, or any router failure: the LLM, exactly as before.
+
+Every utterance leaves one line in the route log (``routelog.FIELDS``).
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from librarian_memory.memory import Privacy
+from librarian_router.route import extract_params
+
+from ha_voice_shim.routelog import RouteLog
+from ha_voice_shim.skills import Skills
+from ha_voice_shim.translate import conversation_id
+
+log = logging.getLogger("ha_voice_shim")
+REPLY_LOG_CHARS = 300
+RETRY_S = 60.0
+
+
+@dataclass
+class Turn:
+    """One utterance's routing decision, filled in by ``FastPath.begin`` and completed by ``FastPath.finish``."""
+    row: dict[str, Any]
+    t0: float
+    reply: str | None = None  # set when a skill answered: the LLM is skipped
+    private: bool = False
+    no_store: bool = False
+    ts: dict[str, float] = field(default_factory=dict)
+
+
+class FastPath:
+    def __init__(self, mode: str, skills: Skills, log_: RouteLog, router: Any | None = None,
+                 tools: Any | None = None, user: str = "robin") -> None:
+        self.user = user
+        self.mode, self.skills, self.log, self.router, self.tools = mode, skills, log_, router, tools
+        self.privacy = Privacy()
+        self.router_error = ""
+        self._factory: Any = None
+        self._thread: threading.Thread | None = None
+        self._failed_at = 0.0
+
+    # ------------------------------------------------------------------ router lifecycle
+    def start_router(self, factory: Any) -> threading.Thread:
+        """Build the router off the request path (the hosted head refits on first run); until it is ready every
+        utterance goes to the LLM and the log says so."""
+        self._factory = factory
+
+        def run() -> None:
+            try:
+                self.router = factory()
+                log.info("router ready: mode=%s hosted=%s", self.mode, bool(getattr(self.router, "hosted", None)))
+            except Exception as e:  # noqa: BLE001 - startup stage, error logged; turns keep going to the LLM
+                self.router_error = f"{type(e).__name__}: {str(e)[:100]}"
+                self._failed_at = time.monotonic()
+                log.error("router build failed: %s", self.router_error)
+        t = threading.Thread(target=run, daemon=True, name="router-build")
+        t.start()
+        self._thread = t
+        return t
+
+    def _maybe_retry_router(self) -> None:
+        """A failed build is retried on a later utterance, at most once a minute (the LLM answers meanwhile)."""
+        if (self.router is None and self.router_error and self._factory is not None
+                and not (self._thread and self._thread.is_alive()) and time.monotonic() - self._failed_at > RETRY_S):
+            self.router_error = ""
+            self.start_router(self._factory)
+
+    # ------------------------------------------------------------------ one utterance
+    def begin(self, text: str, messages: list[dict[str, Any]]) -> Turn:
+        t0 = time.perf_counter()
+        mode = self.privacy.resolve(text)
+        row: dict[str, Any] = {
+            "ts": datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds"),
+            # An off-the-record turn keeps timings and scores but nothing that could link it to a conversation.
+            "conversation_id": None if mode == "off_the_record" else conversation_id(messages),
+            "user": self.user,
+            "turn": sum(1 for m in messages if m.get("role") == "user"),
+            "text": None if mode == "off_the_record" else text,
+            "privacy_mode": mode, "router_mode": self.mode, "router_used": "none", "hosted_won": False,
+            "decision": "llm", "result": "ok",
+        }
+        turn = Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record")
+        self._maybe_retry_router()
+        r = self.router
+        if r is None:
+            row["router_reason"] = f"router not ready{': ' + self.router_error if self.router_error else ''}"
+            return turn
+        t1 = time.perf_counter()
+        try:
+            routed = self.router.route(text, private=turn.private)
+        except Exception as e:  # noqa: BLE001 - fallback stage, error logged
+            row["router_reason"] = f"router error: {type(e).__name__}: {str(e)[:100]}"
+            row["route_ms"] = _ms(t1)
+            log.warning("%s", row["router_reason"])
+            return turn
+        row["route_ms"] = _ms(t1)
+        res = routed.result
+        row.update(router_used=routed.used, hosted_won=routed.used == "hosted", router_reason=routed.reason,
+                   ambiguous=bool(res.ambiguous))
+        ranked = sorted(res.scores.items(), key=lambda kv: kv[1], reverse=True)[:2]
+        if ranked:
+            row["top_skill"], row["top_score"] = ranked[0][0], round(float(ranked[0][1]), 4)
+        if len(ranked) > 1:
+            row["runner_up"], row["runner_up_score"] = ranked[1][0], round(float(ranked[1][1]), 4)
+        if res.ambiguous:
+            row["decision"] = "ambiguous"
+            return turn
+        if res.skill is None:
+            return turn
+        # The router's params win; the shared rule extractor fills any key it left out (as the demo does).
+        params = {**extract_params(res.skill, text), **(res.params or {})}
+        t2 = time.perf_counter()
+        out = self.skills.run(res.skill, params, text)
+        row["skill_ms"] = _ms(t2)
+        if not out.handled:
+            row["skill_declined"] = None if turn.no_store else f"{out.skill}: {out.note}"
+            return turn
+        row.update(decision="skill", skill=out.skill, result="ok" if out.ok else "error",
+                   error=None if out.ok else out.note)
+        turn.reply = out.reply
+        return turn
+
+    def finish(self, turn: Turn, reply: str, *, llm_ms: float | None = None, error: str | None = None) -> None:
+        """Complete and write the row. ``error`` marks an LLM-path failure (the shim spoke an apology)."""
+        row = turn.row
+        if llm_ms is not None:
+            row["llm_ms"] = round(llm_ms, 1)
+        if error:
+            row["result"], row["error"] = "error", error
+        row["total_ms"] = _ms(turn.t0)
+        row["reply"] = None if turn.no_store else reply[:REPLY_LOG_CHARS]
+        self.log.write(row)
+
+
+def _ms(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000, 1)
+
+
+# ------------------------------------------------------------------------------------------------- wiring
+
+def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log_path: Path | str | None = None,
+                   ha: Any | None = None, memory_db: Path | str | None = None) -> FastPath | None:
+    """The production wiring: the demo's router config (hosted Jev + head raced against the local Qwen router),
+    HA from the environment, the household memory store. ``mode`` off returns None (no fast path at all).
+    Credentials come from the environment (OPENCODE_GO_API_KEY or OPENCODE_API_KEY, HOME_ASSISTANT_TOKEN,
+    OMLX_API_KEY) and are never printed."""
+    if mode == "off":
+        return None
+    from librarian_memory.memory import make_memory
+    from librarian_router.factory import make_hosted_router, make_local_router
+    from librarian_router.hedged import HedgedRouter
+    from librarian_tools.ha import HaClient
+    from librarian_tools.logic import TimerManager
+
+    from ha_voice_shim.skills import ShimTools
+
+    user = (os.environ.get("SHIM_DEFAULT_USER") or "robin").strip().lower()  # no HA identity reaches the shim yet
+    ha = ha or HaClient.from_env(dry_run=os.environ.get("SHIM_HA_DRY_RUN") == "1")
+    timers = TimerManager(lambda label: log.warning("timer done (nothing can ring it yet): %s", label))
+    memory = None
+    try:
+        db = memory_db or os.environ.get("SHIM_MEMORY_DB") or "~/onmysayso-data/memory/events.sqlite"
+        memory = make_memory("log", {"memory": {"log": {"path": str(db)}}})
+    except Exception as e:  # noqa: BLE001 - startup stage: no memory tools, everything else works
+        log.error("memory store unavailable, memory tools off: %s: %s", type(e).__name__, e)
+    fp = FastPath(mode, Skills(ha, timers), RouteLog(log_path), tools=ShimTools(ha, timers, memory, user), user=user)
+    log.info("HA: token=%s url=%s %s", "found" if ha.has_token else "MISSING", ha.url,
+             "DRY-RUN" if ha.dry_run else "REAL")
+
+    def factory() -> HedgedRouter:
+        hosted = None
+        if mode != "local":
+            try:
+                hosted = make_hosted_router()
+            except Exception as e:  # noqa: BLE001 - fallback stage, error logged (as the demo does)
+                log.warning("hosted router unavailable, using local only: %s: %s", type(e).__name__, e)
+        local = make_local_router(model, omlx_base, None)
+        local.route("warm up")  # load the local router now, not on the first utterance
+        return HedgedRouter(mode, hosted, local, timeout)
+
+    fp.start_router(factory)
+    return fp

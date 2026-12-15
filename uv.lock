@@ -298,6 +298,11 @@ dev = [{ name = "pytest", specifier = ">=8" }]
 name = "ha-voice-shim"
 version = "0.0.0"
 source = { editable = "apps/ha-voice-shim" }
+dependencies = [
+    { name = "librarian-memory" },
+    { name = "librarian-router" },
+    { name = "librarian-tools" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -305,6 +310,11 @@ dev = [
 ]
 
 [package.metadata]
+requires-dist = [
+    { name = "librarian-memory", editable = "libs/librarian-memory" },
+    { name = "librarian-router", editable = "libs/librarian-router" },
+    { name = "librarian-tools", editable = "libs/librarian-tools" },
+]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]

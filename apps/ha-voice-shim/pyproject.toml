@@ -1,9 +1,18 @@
 [project]
 name = "ha-voice-shim"
 version = "0.0.0"
-description = "Ollama-API shim that lets Home Assistant's conversation agent use local oMLX Qwen with an HA tool allowlist"
+description = "Ollama-API shim: Home Assistant's conversation agent on local oMLX Qwen, with a router fast path for skills and an HA tool allowlist"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "librarian-memory",
+    "librarian-router",
+    "librarian-tools",
+]
+
+[tool.uv.sources]
+librarian-memory = { workspace = true }
+librarian-router = { workspace = true }
+librarian-tools = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest>=8"]

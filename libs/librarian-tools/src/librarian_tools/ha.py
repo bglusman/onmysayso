@@ -1,8 +1,9 @@
-"""Home Assistant client for the PTT demo, locked to a hard allowlist of office lights.
+"""Home Assistant client for the PTT demo and the HA voice shim, locked to a hard allowlist of lights.
 
 Only ``light.turn_on`` / ``light.turn_off`` on entity IDs in ``OFFICE_LIGHTS`` can ever be sent. Every
 other entity, domain or service is refused in code (``AllowlistError``), whatever the router or LLM says.
-Dry-run is the default: the exact service call is logged and nothing is sent.
+Dry-run is the default: the exact service call is logged and nothing is sent. The shim narrows ``allowlist`` to the
+lights of one named room per command (see ha_voice_shim.skills); ``area_lights`` is the one read-only template call.
 
 Reads (``state``) have their own allowlist, separate from the write allowlist: the weather entity,
 office sensors (``sensor.office_*``), the office light itself, and anything added to ``read_allowlist``. A hard
@@ -20,6 +21,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -31,7 +33,8 @@ log = logging.getLogger(__name__)
 OFFICE_LIGHTS: frozenset[str] = frozenset({"light.office_lamp"})
 OFFICE_LIGHT = "light.office_lamp"  # the one light the office_light skill and tool switch
 ALLOWED_SERVICES: frozenset[str] = frozenset({"turn_on", "turn_off"})
-READ_ALLOWLIST: frozenset[str] = frozenset({"weather.forecast_home"}) | OFFICE_LIGHTS
+WEATHER_ENTITY = "weather.forecast_home"
+READ_ALLOWLIST: frozenset[str] = frozenset({WEATHER_ENTITY}) | OFFICE_LIGHTS
 READ_PATTERNS: tuple[str, ...] = (r"sensor\.office_[a-z0-9_]+",)
 RESTRICTED_READ_DOMAINS: frozenset[str] = frozenset(
     {"lock", "alarm_control_panel", "camera", "person", "device_tracker"})
@@ -78,6 +81,9 @@ class HaClient:
     read_allowlist: frozenset[str] = READ_ALLOWLIST
     office_light: str = OFFICE_LIGHT
     timeout: float = 5.0
+    # macOS Local Network privacy blocks an unsigned launchd Python from reaching LAN hosts (EHOSTUNREACH) while
+    # Apple's /usr/bin/curl is allowed: on the main model server the shim sets HOME_ASSISTANT_VIA_CURL=1 to send requests that way.
+    via_curl: bool = False
     calls: list[dict[str, Any]] = field(default_factory=list)  # every service call attempted (dry or real)
 
     @classmethod
@@ -85,7 +91,8 @@ class HaClient:
         tok = os.environ.get("HOME_ASSISTANT_TOKEN") or os.environ.get("HASS_TOKEN") or None
         url = os.environ.get("HOME_ASSISTANT_URL", DEFAULT_URL)
         # No token -> stay in dry-run whatever the flag says.
-        return cls(token=tok, url=url, dry_run=dry_run or not tok)
+        return cls(token=tok, url=url, dry_run=dry_run or not tok,
+                   via_curl=os.environ.get("HOME_ASSISTANT_VIA_CURL") == "1")
 
     def office_light_id(self) -> str:
         """The office light by name, not by allowlist position (the allowlist may hold more than one entity)."""
@@ -100,6 +107,8 @@ class HaClient:
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if not self.token:
             raise HaError("no Home Assistant token")
+        if self.via_curl:
+            return self._curl(method, path, body)
         req = urllib.request.Request(
             self.url.rstrip("/") + path, method=method,
             data=json.dumps(body).encode() if body is not None else None,
@@ -110,9 +119,40 @@ class HaClient:
         except (urllib.error.URLError, TimeoutError) as e:
             raise HaError(f"{method} {path}: {e}") from e
 
+    def _curl(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
+        """The same request through /usr/bin/curl. The URL, token and body go in a config on stdin, never in argv."""
+        def q(v: str) -> str:
+            return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+        cfg = [f"url = {q(self.url.rstrip('/') + path)}", f"request = {q(method)}",
+               f"header = {q('Authorization: Bearer ' + (self.token or ''))}", 'header = "Content-Type: application/json"']
+        if body is not None:
+            cfg.append(f"data = {q(json.dumps(body))}")
+        try:
+            r = subprocess.run(["/usr/bin/curl", "-sS", "-K", "-", "-m", str(int(self.timeout)), "-w", "\n%{http_code}"],
+                               input="\n".join(cfg), capture_output=True, text=True, timeout=self.timeout + 2)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise HaError(f"{method} {path}: curl {type(e).__name__}") from e
+        out, _, code = r.stdout.rpartition("\n")
+        if r.returncode != 0 or not code.isdigit() or int(code) >= 400:
+            raise HaError(f"{method} {path}: curl exit {r.returncode} http {code or '-'}")
+        return json.loads(out) if out.strip() else None
+
     def state(self, entity_id: str) -> dict[str, Any]:
         """Read-only GET of one entity's state."""
         return self._req("GET", f"/api/states/{entity_id}")
+
+    def area_lights(self, area: str) -> list[str]:
+        """Light entity IDs in the HA area named ``area`` (case-insensitive). Read-only: it renders a template,
+        which changes nothing. The name is a plain lowercase room word, never free text."""
+        if not re.fullmatch(r"[a-z0-9 ]{1,40}", area or ""):
+            raise HaError(f"not a room name: {area!r}")
+        tpl = ("{% set ns = namespace(ids=[]) %}{% for a in areas() %}{% if area_name(a) | lower == '" + area + "' %}"
+               "{% set ns.ids = ns.ids + (area_entities(a) | select('match', 'light[.]') | list) %}{% endif %}"
+               "{% endfor %}{{ ns.ids | tojson }}")
+        ids = self._req("POST", "/api/template", {"template": tpl})
+        if not isinstance(ids, list):
+            raise HaError("template did not return a list")
+        return sorted({i for i in ids if isinstance(i, str) and re.fullmatch(r"light\.[a-z0-9_]+", i)})
 
     def light(self, entity_id: str, on: bool) -> dict[str, Any]:
         service = "turn_on" if on else "turn_off"
