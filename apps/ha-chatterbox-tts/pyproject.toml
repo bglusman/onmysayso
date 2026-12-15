@@ -1,0 +1,33 @@
+[project]
+name = "ha-chatterbox-tts"
+version = "0.0.0"
+description = "Wyoming TTS server that speaks Home Assistant replies in the household Chatterbox Turbo voice"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "wyoming>=1.12.0",
+    "ptt-demo",
+    "librarian-voice",
+]
+
+[project.optional-dependencies]
+# Apple-silicon runtime, imported lazily by ptt_demo.backends.make_tts (pinned to the version the demo was verified on).
+mlx = ["mlx-audio==0.6.9"]
+
+[project.scripts]
+ha-chatterbox-tts = "ha_chatterbox_tts.server:main"
+
+[tool.uv.sources]
+ptt-demo = { workspace = true }
+librarian-voice = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
