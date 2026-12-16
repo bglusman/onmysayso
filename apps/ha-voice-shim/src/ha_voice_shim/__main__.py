@@ -4,6 +4,10 @@ Fast path (route each new utterance, run confident skills without the LLM): SHIM
 hosted | local | off (off = every utterance goes to the LLM, as before the fast path). Credentials are read from the
 environment (OPENCODE_GO_API_KEY or OPENCODE_API_KEY, HOME_ASSISTANT_TOKEN and HOME_ASSISTANT_URL, OMLX_API_KEY)
 and never printed.
+
+Hermes fall-through (off unless HERMES_API_URL is set): a turn starting "ask Hermes" (or a phrase in HERMES_TRIGGERS,
+comma-separated) is answered by Hermes's voice agent: HERMES_API_URL is its API root, HERMES_API_KEY its bearer key
+(environment only), HERMES_TIMEOUT seconds (default 15) before falling back to the local model with a spoken notice.
 """
 
 from __future__ import annotations
@@ -12,7 +16,8 @@ import argparse
 import logging
 import os
 
-from ha_voice_shim.server import omlx_upstream, serve
+from ha_voice_shim.hermes import HermesBackend, parse_prefixes
+from ha_voice_shim.server import hermes_upstream, omlx_upstream, serve
 
 
 def main() -> None:
@@ -34,8 +39,20 @@ def main() -> None:
         from ha_voice_shim.fastpath import build_fastpath
         fast = build_fastpath(a.router_mode, timeout=a.router_timeout, omlx_base=a.omlx, model=a.model,
                               log_path=a.route_log)
-    srv = serve(a.host, a.port, omlx_upstream(a.omlx, os.environ.get("OMLX_API_KEY") or None), a.model, fast)
-    logging.info("ha-voice-shim on %s:%s -> %s model %s router=%s", a.host, a.port, a.omlx, a.model, a.router_mode)
+    hermes = None
+    if os.environ.get("HERMES_API_URL"):
+        if fast is None:
+            logging.warning("HERMES_API_URL is set but the fast path is off: Hermes needs its privacy rules, so it is off")
+        else:
+            timeout = float(os.environ.get("HERMES_TIMEOUT", "15"))
+            if not 0 < timeout < 3600 or not os.environ["HERMES_API_URL"].startswith(("http://", "https://")):
+                raise SystemExit("HERMES_TIMEOUT must be between 0 and 3600 seconds and HERMES_API_URL an http(s) URL")
+            hermes = HermesBackend(hermes_upstream(os.environ["HERMES_API_URL"], os.environ.get("HERMES_API_KEY") or None,
+                                                   timeout=timeout), parse_prefixes(os.environ.get("HERMES_TRIGGERS")),
+                                   timeout=timeout)
+    srv = serve(a.host, a.port, omlx_upstream(a.omlx, os.environ.get("OMLX_API_KEY") or None), a.model, fast, hermes)
+    logging.info("ha-voice-shim on %s:%s -> %s model %s router=%s hermes=%s", a.host, a.port, a.omlx, a.model,
+                 a.router_mode, "on" if hermes else "off")
     srv.serve_forever()
 
 

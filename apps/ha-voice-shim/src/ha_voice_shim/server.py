@@ -6,6 +6,7 @@ The oMLX bearer key comes from the environment (OMLX_API_KEY) and is never logge
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
+from ha_voice_shim.hermes import NOTICE, PRIVATE_NOTICE, HermesBackend, HermesError
 from ha_voice_shim.translate import from_openai_response, new_user_text, to_openai_request
 
 if TYPE_CHECKING:  # the fast path pulls in the librarian libs; the plain shim does not need them
@@ -46,21 +48,91 @@ def omlx_upstream(base: str, key: str | None, timeout: float = 45.0) -> Upstream
     return call
 
 
+HERMES_ERRORS = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, IndexError,
+                 AttributeError, http.client.HTTPException, HermesError)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Hermes answers on the first response: a redirect would re-send the bearer key to another place."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# No ProxyHandler: the bearer key goes straight to HERMES_API_URL, never through an http(s)_proxy from the environment.
+_HERMES_OPENER = urllib.request.OpenerDirector()
+for _h in (_NoRedirect(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(),
+           urllib.request.HTTPErrorProcessor()):
+    _HERMES_OPENER.add_handler(_h)
+
+
+def hermes_upstream(base: str, key: str | None, timeout: float = 15.0, model: str = "voice") -> Callable[[str], str]:
+    """Ask Hermes's voice agent one question over its OpenAI-style API. ``base`` is the agent's API root (the site
+    config supplies it, prefix included); the bearer key comes from the environment and is never logged."""
+    def ask(question: str) -> str:
+        h = {"Content-Type": "application/json"}
+        if key:
+            h["Authorization"] = f"Bearer {key}"
+        body = {"model": model, "messages": [{"role": "user", "content": question}]}
+        req = urllib.request.Request(f"{base.rstrip('/')}/v1/chat/completions", json.dumps(body).encode(), h)
+        with _HERMES_OPENER.open(req, timeout=timeout) as r:
+            content = json.load(r)["choices"][0]["message"]["content"]
+        if not isinstance(content, str):  # a null or content-part list is not speakable: fall back
+            raise ValueError("Hermes content is not text")
+        return content
+    return ask
+
+
 MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is offered no tools
 
 
-def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None) -> dict[str, Any]:
+def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None,
+         hermes: HermesBackend | None = None) -> dict[str, Any]:
     """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology.
 
     With a fast path, a NEW user turn (the last message is a user message) is routed first and a confident skill is
-    answered without the LLM. A request that carries tool results is the LLM's own follow-up and is never routed."""
+    answered without the LLM. A request that carries tool results is the LLM's own follow-up and is never routed.
+
+    A turn that starts with a Hermes trigger ("ask Hermes ...") goes to Hermes first, only when the fast path is on
+    (its privacy rules decide: a private or off-the-record turn never leaves the house). If Hermes fails or is too slow,
+    the turn continues as an ordinary turn with the trigger removed and the reply starts with a spoken notice."""
     messages = body.get("messages") or []
+    note = hermes_ms = hermes_error = None
+    if hermes is not None and fast is not None and (text := new_user_text(messages)):
+        question = hermes.match(text)
+        if question is not None and (fast.privacy.resolve(text) != "normal" or fast.mode == "local"):
+            # Private, off-the-record, or a local-only install: nothing goes to Hermes; answer here and say so.
+            hermes_error, note = "withheld", PRIVATE_NOTICE
+            messages = [*messages[:-1], {**messages[-1], "content": question}]
+            body = {**body, "messages": messages}
+        elif question is not None:
+            t0 = time.perf_counter()
+            try:
+                reply = hermes.answer(question)
+            except Exception as e:  # noqa: BLE001 - any Hermes failure falls back to the local model; type logged
+                hermes_error, note = type(e).__name__, NOTICE
+                log.warning("hermes failed, using the local model: %s", hermes_error)
+                messages = [*messages[:-1], {**messages[-1], "content": question}]
+                body = {**body, "messages": messages}
+            else:
+                hermes_ms = (time.perf_counter() - t0) * 1000
+                try:
+                    fast.log_direct(text, messages, reply, backend="hermes", backend_ms=hermes_ms)
+                except Exception as e:  # noqa: BLE001 - logging must never cost a turn; error logged
+                    log.error("route log failed: %s: %s", type(e).__name__, e)
+                return {"model": body.get("model", MODEL_NAME), "created_at": _now(),
+                        "message": {"role": "assistant", "content": reply}, "done": True, "done_reason": "stop"}
+            hermes_ms = (time.perf_counter() - t0) * 1000
     turn = None
     if fast is not None and (text := new_user_text(messages)):
         try:
             turn = fast.begin(text, messages)
         except Exception as e:  # noqa: BLE001 - the fast path must never cost a turn; error logged
             log.error("fast path failed, using the LLM: %s: %s", type(e).__name__, e)
+    if turn is not None and hermes_error:
+        turn.row["hermes_error"] = hermes_error
+        if hermes_ms is not None:
+            turn.row["hermes_ms"] = round(hermes_ms, 1)
     error = None
     llm_ms = None
     if turn is not None and turn.reply is not None:
@@ -75,6 +147,8 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
         llm_ms = (time.perf_counter() - t0) * 1000
     if not message.get("content", "").strip() and not message.get("tool_calls"):
         message = {"role": "assistant", "content": EMPTY}
+    if note:
+        message = {**message, "content": f"{note} {message.get('content', '')}".strip()}
     if fast is not None and turn is not None:
         fast.finish(turn, message.get("content") or "", llm_ms=llm_ms, error=error)
     return {"model": body.get("model", MODEL_NAME), "created_at": _now(), "message": message, "done": True,
@@ -134,7 +208,8 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
-def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
+                 hermes: HermesBackend | None = None) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def _send(self, obj: Any, status: int = 200, ndjson: bool = False) -> None:
             data = (json.dumps(obj) + ("\n" if ndjson else "")).encode()
@@ -173,7 +248,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None) -
                 self._send({"error": "bad request body"}, 400)
                 return
             if self.path == "/api/chat":
-                out = chat(body, upstream, model, fast)
+                out = chat(body, upstream, model, fast, hermes)
                 self._send(out, ndjson=bool(body.get("stream", True)))
             elif self.path == "/api/show":
                 self._send({"details": {}, "model_info": {}, "capabilities": ["completion", "tools"]})
@@ -188,5 +263,6 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None) -
     return Handler
 
 
-def serve(host: str, port: int, upstream: Upstream, model: str, fast: FastPath | None = None) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(upstream, model, fast))
+def serve(host: str, port: int, upstream: Upstream, model: str, fast: FastPath | None = None,
+          hermes: HermesBackend | None = None) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), make_handler(upstream, model, fast, hermes))

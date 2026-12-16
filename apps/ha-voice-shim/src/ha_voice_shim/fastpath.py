@@ -82,7 +82,7 @@ class FastPath:
             self.start_router(self._factory)
 
     # ------------------------------------------------------------------ one utterance
-    def begin(self, text: str, messages: list[dict[str, Any]]) -> Turn:
+    def _base_turn(self, text: str, messages: list[dict[str, Any]], backend: str) -> Turn:
         t0 = time.perf_counter()
         mode = self.privacy.resolve(text)
         row: dict[str, Any] = {
@@ -93,9 +93,20 @@ class FastPath:
             "turn": sum(1 for m in messages if m.get("role") == "user"),
             "text": None if mode == "off_the_record" else text,
             "privacy_mode": mode, "router_mode": self.mode, "router_used": "none", "hosted_won": False,
-            "decision": "llm", "result": "ok",
+            "decision": "llm", "backend": backend, "result": "ok",
         }
-        turn = Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record")
+        return Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record")
+
+    def log_direct(self, text: str, messages: list[dict[str, Any]], reply: str, *, backend: str,
+                   backend_ms: float) -> None:
+        """Log a turn another backend answered without routing (Hermes). Only a normal-privacy turn is sent there."""
+        turn = self._base_turn(text, messages, backend)
+        turn.row["hermes_ms"] = round(backend_ms, 1)
+        self.finish(turn, reply)
+
+    def begin(self, text: str, messages: list[dict[str, Any]]) -> Turn:
+        turn = self._base_turn(text, messages, "qwen")
+        row = turn.row
         self._maybe_retry_router()
         r = self.router
         if r is None:
@@ -131,7 +142,7 @@ class FastPath:
         if not out.handled:
             row["skill_declined"] = None if turn.no_store else f"{out.skill}: {out.note}"
             return turn
-        row.update(decision="skill", skill=out.skill, result="ok" if out.ok else "error",
+        row.update(decision="skill", backend="skill", skill=out.skill, result="ok" if out.ok else "error",
                    error=None if out.ok else out.note)
         turn.reply = out.reply
         return turn

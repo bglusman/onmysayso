@@ -32,9 +32,12 @@ FIELDS: tuple[str, ...] = (
     "top_skill", "top_score", "runner_up", "runner_up_score",
     "ambiguous",        # the router flagged the utterance as ambiguous
     "decision",         # skill | llm | ambiguous
+    "backend",          # what answered: skill | qwen (the local model) | hermes
     "skill",            # the skill that ran (timer, weather, time, ha_device), when decision is skill
     "skill_declined",   # the router picked a skill the shim would not or could not run: why
     "route_ms", "skill_ms", "llm_ms", "total_ms",
+    "hermes_ms",        # time Hermes took (answered, or failed and fell back to the local model)
+    "hermes_error",     # why a "ask Hermes" turn fell back to the local model (exception type), else null
     "result",           # ok | error
     "error",            # exception type or short reason when result is error
     "reply",            # what was spoken (first 300 characters)
