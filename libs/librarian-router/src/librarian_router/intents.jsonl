@@ -99,3 +99,107 @@
 {"id": 98, "text": "can you check the oven", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
 {"id": 99, "text": "put soccer on", "skill": null, "kind": "ambiguous", "params": {}, "split": "dev"}
 {"id": 100, "text": "make it warmer in here for dinner at six", "skill": null, "kind": "ambiguous", "params": {}, "split": "test"}
+{"id": 101, "text": "shut off the bedroom fan", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 102, "text": "is the front door locked", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 103, "text": "raise the thermostat to 72", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 104, "text": "turn off the lights at ten tonight", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 105, "text": "turn on the porch light if it gets dark", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 106, "text": "turn off the tv in the den", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 107, "text": "start a five minute timer", "skill": "timer", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 108, "text": "timer for thirty seconds", "skill": "timer", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 109, "text": "set an alarm for seven in the morning", "skill": "timer", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 110, "text": "set a timer for ten minutes and then turn off the oven", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 111, "text": "set a timer when the pasta boils", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 112, "text": "remind me to call the dentist tomorrow", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 113, "text": "go to the next step", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 114, "text": "what ingredients do I need", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 115, "text": "go back one step", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 116, "text": "find me a recipe for chicken soup", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 117, "text": "next song", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 118, "text": "can I substitute butter for oil", "skill": null, "kind": "open", "params": {}, "split": "hard_dev"}
+{"id": 119, "text": "what's the temperature outside", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 120, "text": "how many ounces in a pound", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 121, "text": "what is the date today", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 122, "text": "what's the weather and should I bring a coat", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 123, "text": "tell me about the history of rome", "skill": null, "kind": "open", "params": {}, "split": "hard_dev"}
+{"id": 124, "text": "who should I vote for", "skill": null, "kind": "open", "params": {}, "split": "hard_dev"}
+{"id": 125, "text": "what do I have tomorrow", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 126, "text": "add soccer practice thursday at four", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 127, "text": "cancel the dentist on friday", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 128, "text": "move all my meetings to next week", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 129, "text": "schedule a meeting with dad every tuesday", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 130, "text": "remind me to pay the bill when I get home", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 131, "text": "message dad I'm outside", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 132, "text": "let grandpa know we landed", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard_dev"}
+{"id": 133, "text": "tell dad about it tomorrow", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 134, "text": "text mom and dad that we'll be late", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 135, "text": "call grandma", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard_dev"}
+{"id": 136, "text": "switch on the hallway light", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 137, "text": "open the blinds in the office", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 138, "text": "what's the thermostat set to", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 139, "text": "turn the bathroom fan on", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 140, "text": "close the garage door", "skill": "ha_device", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 141, "text": "turn off the lights and lock the door", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 142, "text": "dim the lights when the movie starts", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 143, "text": "if the garage is open close it", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 144, "text": "don't turn off the lights", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 145, "text": "turn off the dishwasher", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 146, "text": "make the house cooler before we get home", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 147, "text": "timer for 45 minutes", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 148, "text": "set an alarm for six thirty", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 149, "text": "cancel my alarm", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 150, "text": "start a timer for two hours", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 151, "text": "stop the timer", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 152, "text": "can you set a ten second timer", "skill": "timer", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 153, "text": "set a timer every morning at eight", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 154, "text": "set a timer for ten minutes if the oven is still on", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 155, "text": "wake me up whenever the baby cries", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 156, "text": "remind me to move the laundry after dinner", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 157, "text": "turn off the lights in ten minutes", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 158, "text": "how long should I boil eggs", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 159, "text": "what's step three", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 160, "text": "how much flour was that", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 161, "text": "read the next step", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 162, "text": "how many eggs", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 163, "text": "what comes after this", "skill": "recipe", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 164, "text": "give me a recipe for lasagna", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 165, "text": "how long do I bake it if I double it", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 166, "text": "play the next episode", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 167, "text": "add flour to the shopping list", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 168, "text": "what should I make for dinner", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 169, "text": "what is a good side dish for this", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 170, "text": "how many days until christmas", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 171, "text": "what's seventy fahrenheit in celsius", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 172, "text": "what does ephemeral mean", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 173, "text": "is it raining right now", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 174, "text": "what day is it", "skill": "fact_lookup", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 175, "text": "what's on tv tonight", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 176, "text": "what's the weather and add an umbrella to the list", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 177, "text": "will it rain on saturday and should we move the party", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 178, "text": "explain how airplanes fly", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 179, "text": "compare electric and gas cars for me", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 180, "text": "what's the best way to learn guitar", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 181, "text": "put piano lessons on wednesday at five", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 182, "text": "do we have anything on sunday", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 183, "text": "delete the dentist appointment", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 184, "text": "when is the school play", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 185, "text": "add a haircut on saturday morning", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 186, "text": "what's planned for tomorrow", "skill": "calendar", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 187, "text": "find a time that works for everyone next week", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 188, "text": "add the party to the calendar and text the guests", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 189, "text": "if the game is cancelled free up saturday", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 190, "text": "book a table at seven", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 191, "text": "show my calendar on the tv", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 192, "text": "what should we do this weekend", "skill": null, "kind": "open", "params": {}, "split": "hard"}
+{"id": 193, "text": "send a text to aunt kate saying thanks", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 194, "text": "tell sam to bring his shoes", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 195, "text": "message the neighbor that the package arrived", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 196, "text": "text jordan I'm five minutes away", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 197, "text": "let mom know I got home", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 198, "text": "send dad a message saying call me", "skill": "send_message", "kind": "skill", "params": {}, "split": "hard"}
+{"id": 199, "text": "text dad when the pizza arrives", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 200, "text": "tell mom I'll be late if the train is delayed", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 201, "text": "read my messages", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 202, "text": "write an email to my boss about vacation", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 203, "text": "send a message to mom at eight tonight", "skill": null, "kind": "ambiguous", "params": {}, "split": "hard"}
+{"id": 204, "text": "what should I text my friend who is mad at me", "skill": null, "kind": "open", "params": {}, "split": "hard"}

@@ -148,3 +148,58 @@ def test_missing_key(monkeypatch):
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
     with pytest.raises(og.MissingKey):
         og.OpenCodeGo()
+
+
+def test_build_choice_body_uses_choice_type_and_criteria():
+    b = og.build_choice("gemini-decision-2", "s", "Which?", {"timer": "set a timer", "none": "else"})
+    assert b["questions"]["choice"] == {"type": "choice", "instructions": "Which?",
+                                        "criteria": {"timer": "set a timer", "none": "else"}}
+
+
+def test_parse_choice_fixture_and_billing():
+    d = fx("systemone_choice_gemini_decision_2.json")
+    probs = og.parse_choice_answer(d, ["timer", "music", "none"])
+    assert probs["timer"] > 0.9 and abs(sum(probs.values()) - 1) < 0.01
+    og.check_billing(og.parse_usage(d))
+
+
+def test_parse_choice_missing_option_raises():
+    d = fx("systemone_choice_gemini_decision_2.json")
+    with pytest.raises(og.OpenCodeGoError):
+        og.parse_choice_answer(d, ["timer", "calendar"])
+    with pytest.raises(og.OpenCodeGoError):
+        og.parse_choice_answer({"answers": {}}, ["timer"])
+
+
+def test_choose_posts_choice_body_and_parses_probabilities(monkeypatch):
+    seen = {}
+
+    def fake(req, timeout):
+        seen["url"], seen["body"] = req.full_url, json.loads(req.data)
+        return _Resp(json.dumps(fx("systemone_choice_gemini_decision_2.json")).encode())
+
+    monkeypatch.setattr(og.urllib.request, "urlopen", fake)
+    c = og.OpenCodeGo(key="test-key")
+    opts = {"timer": "set a timer", "music": "play music", "none": "else"}
+    probs, u, ms = c.choose("gemini-decision-2", "s", "Which?", opts)
+    assert seen["url"] == og.GO_BASE + "/systemone"
+    assert seen["body"] == og.build_choice("gemini-decision-2", "s", "Which?", opts)
+    assert probs["timer"] > 0.9 and u.billing_source == "go" and ms >= 0
+    assert c.calls == 1 and c.list_cost_usd == u.list_cost_usd
+
+
+def test_choose_stops_on_wrong_billing(monkeypatch):
+    d = fx("systemone_choice_gemini_decision_2.json")
+    d["usage"]["opencode"]["billing_source"] = "balance"
+    monkeypatch.setattr(og.urllib.request, "urlopen",
+                        lambda req, timeout: _Resp(json.dumps(d).encode()))
+    with pytest.raises(og.BillingSourceError):
+        og.OpenCodeGo(key="k").choose("gemini-decision-2", "s", "Which?", {"timer": "t"})
+
+
+def test_choose_raises_on_response_without_choice(monkeypatch):
+    d = fx("systemone_jev.json")
+    monkeypatch.setattr(og.urllib.request, "urlopen",
+                        lambda req, timeout: _Resp(json.dumps(d).encode()))
+    with pytest.raises(og.OpenCodeGoError):
+        og.OpenCodeGo(key="k").choose("gemini-decision-2", "s", "Which?", {"timer": "t"})

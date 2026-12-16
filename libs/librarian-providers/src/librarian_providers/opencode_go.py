@@ -117,6 +117,30 @@ def build_systemone(model: str, state: str, questions: dict[str, str]) -> dict[s
             "questions": {k: {"type": "noul", "instructions": v} for k, v in questions.items()}}
 
 
+def build_choice(model: str, state: str, instructions: str,
+                 options: dict[str, str]) -> dict[str, Any]:
+    """One multiple-choice question (``type: "choice"``; ``criteria`` maps option -> description).
+
+    Verified 2026-12-16 on gemini-decision-2: ``multiple_choice``, ``rubric`` and ``categorical``
+    are rejected as unknown question types.
+    """
+    return {"model": model, "state": state,
+            "questions": {"choice": {"type": "choice", "instructions": instructions,
+                                     "criteria": options}}}
+
+
+def parse_choice_answer(d: dict[str, Any], options: list[str]) -> dict[str, float]:
+    """Per-option probabilities of the ``choice`` answer; every option must be present."""
+    a = (d.get("answers") or {}).get("choice") or {}
+    probs = a.get("probabilities")
+    if a.get("type") != "choice" or not isinstance(probs, dict):
+        raise OpenCodeGoError(f"systemone: missing choice answer: {str(a)[:100]}")
+    missing = [o for o in options if o not in probs]
+    if missing:
+        raise OpenCodeGoError(f"systemone: choice answer lacks options {missing}")
+    return {o: float(probs[o]) for o in options}
+
+
 def build_chat(model: str, system: str, user: str, *, max_tokens: int = 600,
                json_schema: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
     """(path, body) for one system+user turn in the model's API mode."""
@@ -217,6 +241,15 @@ class OpenCodeGo:
         ms = (time.perf_counter() - t0) * 1000
         u = self._account(d)
         return parse_noul_answers(d, list(questions)), u, ms
+
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str],
+               ) -> tuple[dict[str, float], Usage, float]:
+        """(per-option probabilities, usage, latency_ms) for one multiple-choice question."""
+        t0 = time.perf_counter()
+        d = self._request("POST", "/systemone", build_choice(model, state, instructions, options))
+        ms = (time.perf_counter() - t0) * 1000
+        u = self._account(d)
+        return parse_choice_answer(d, list(options)), u, ms
 
     def chat(self, model: str, system: str, user: str, *, max_tokens: int = 600,
              json_schema: dict[str, Any] | None = None) -> tuple[str, Usage, float]:

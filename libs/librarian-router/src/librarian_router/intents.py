@@ -1,4 +1,4 @@
-"""The intents dataset (``intents.jsonl``: dev split trains heads, test split scores routers) and its scoring.
+"""The intents dataset (``intents.jsonl``: dev split trains heads, test split scores routers; hard_dev and hard hold the 2026-12-16 boundary cases, tuned on and held out respectively) and its scoring.
 
 Pure: no network, no recording. The eval harness that runs routers and records rows is librarian_bench.router_eval.
 """

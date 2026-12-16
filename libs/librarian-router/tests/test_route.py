@@ -48,9 +48,12 @@ def test_softmax_head_separates_classes():
 def test_intents_file_is_balanced():
     rows = [json.loads(line) for line in INTENTS.read_text().splitlines()]
     kinds = [r["kind"] for r in rows]
-    assert 95 <= len(rows) <= 120
+    assert 200 <= len(rows) <= 240
     assert kinds.count("open") >= 25 and kinds.count("ambiguous") >= 10
-    assert {r["split"] for r in rows} == {"dev", "test"}
+    assert {r["split"] for r in rows} == {"dev", "test", "hard_dev", "hard"}
+    # the 2026-12-16 hard splits hold boundary cases (conditional, deferred, compound, other device)
+    hard = [r for r in rows if r["split"] in ("hard_dev", "hard")]
+    assert len(hard) == 104 and sum(r["kind"] == "skill" for r in hard) == 50
 
 
 def _rows(split: str) -> list[dict]:
