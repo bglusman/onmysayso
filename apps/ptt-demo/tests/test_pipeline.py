@@ -235,7 +235,8 @@ def test_timer_question_answers_without_setting_a_timer():
     assert "no timers" in t.reply.lower()
     a.timers.set(600, "pasta")
     t = a.turn(AUDIO, "q2")
-    assert a.timers.pending == 1 and "10 minutes" in t.reply
+    # The timer is read back a moment after it is set, so under load it may already say 9 minutes 59 seconds.
+    assert a.timers.pending == 1 and ("10 minutes" in t.reply or "9 minutes" in t.reply)
 
 
 def test_timer_list_names_each_timer():
