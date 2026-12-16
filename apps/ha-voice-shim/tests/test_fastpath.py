@@ -229,3 +229,93 @@ def test_a_private_turn_never_calls_the_real_hedged_routers_hosted_arm(kit, make
     chat(kit.user("off the record, my secret"), up, "Q", fp)
     rows = kit.rows(fp)
     assert [r["router_used"] for r in rows] == ["local", "local"] and not any(r["hosted_won"] for r in rows)
+
+
+# ------------------------------------------------------------------ gemini-choice router (hosted mocked)
+
+class SlowOrBoomHosted:
+    name = "mock-choice"
+
+    def __init__(self, result=None, delay=0.0, boom=None):
+        self.result, self.delay, self.boom, self.calls = result, delay, boom, []
+
+    def route(self, text):
+        import time
+        self.calls.append(text)
+        time.sleep(self.delay)
+        if self.boom:
+            raise self.boom
+        return self.result
+
+
+class LocalMock:
+    """A bare local router: returns a RouteResult (HedgedRouter's FakeRouter returns Routed, a different layer)."""
+    name = "local-mock"
+
+    def __init__(self):
+        self.calls = []
+
+    def route(self, text):
+        from librarian_router.route import RouteResult
+        self.calls.append(text)
+        return RouteResult(None, {"time": 0.1}, {}, False, 2.0)
+
+
+def _choice_fast(make_fast, hosted, local, timeout=0.05):
+    from librarian_router.hedged import ChoiceRouter
+    fp = make_fast(ChoiceRouter(hosted, local, timeout))
+    fp.mode = "gemini-choice"
+    return fp
+
+
+def _result(skill, params=None):
+    from librarian_router.route import RouteResult
+    return RouteResult(skill, {"time": 0.95, "none": 0.01}, params or {}, False, 5.0)
+
+
+def test_choice_router_hit_runs_the_skill_and_logs_gemini_choice(make_fast, kit):
+    hosted = SlowOrBoomHosted(_result("timer", {"duration_s": 300}))
+    fp = _choice_fast(make_fast, hosted, LocalMock())
+    up = llm_says("never")
+    out = chat(kit.user("set a timer for five minutes"), up, "Q", fp)
+    assert up.calls == [] and msg(out)
+    row = kit.rows(fp)[0]
+    assert (row["router_used"], row["router_mode"], row["decision"], row["hosted_won"]) == (
+        "gemini-choice", "gemini-choice", "skill", True)
+
+
+def test_choice_router_timeout_falls_through_to_the_llm(make_fast, kit):
+    hosted = SlowOrBoomHosted(_result("time"), delay=0.5)
+    fp = _choice_fast(make_fast, hosted, LocalMock())
+    up = llm_says("It is late.")
+    assert msg(chat(kit.user("what time is it"), up, "Q", fp)) == "It is late."
+    row = kit.rows(fp)[0]
+    assert len(up.calls) == 1 and row["decision"] == "llm" and row["router_used"] == "none"
+    assert "timeout" in row["router_reason"].lower() and row["skill"] is None
+
+
+def test_choice_router_error_falls_through_to_the_llm(make_fast, kit):
+    fp = _choice_fast(make_fast, SlowOrBoomHosted(boom=RuntimeError("go down")), LocalMock())
+    up = llm_says("Hi.")
+    assert msg(chat(kit.user("hello"), up, "Q", fp)) == "Hi."
+    row = kit.rows(fp)[0]
+    assert row["router_used"] == "none" and "RuntimeError" in row["router_reason"] and row["decision"] == "llm"
+
+
+def test_choice_router_private_turns_never_reach_hosted(make_fast, kit):
+    hosted = SlowOrBoomHosted(_result("time"))
+    local = LocalMock()
+    fp = _choice_fast(make_fast, hosted, local)
+    chat(kit.user("keep this private, what is my blood pressure"), llm_says("x"), "Q", fp)
+    chat(kit.user("off the record, tell me a secret"), llm_says("y"), "Q", fp)
+    assert hosted.calls == [] and len(local.calls) == 2
+    assert [r["router_used"] for r in kit.rows(fp)] == ["local", "local"]
+
+
+def test_choice_router_private_without_local_goes_straight_to_the_llm(make_fast, kit):
+    hosted = SlowOrBoomHosted(_result("time"))
+    fp = _choice_fast(make_fast, hosted, None)
+    up = llm_says("ok")
+    assert msg(chat(kit.user("keep this private, hi"), up, "Q", fp)) == "ok"
+    row = kit.rows(fp)[0]
+    assert hosted.calls == [] and row["router_used"] == "none" and len(up.calls) == 1

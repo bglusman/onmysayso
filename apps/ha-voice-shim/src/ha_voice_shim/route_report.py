@@ -71,7 +71,7 @@ def summarize(rows: list[dict[str, Any]], low: float = 0.85) -> dict[str, Any]:
     for d in dec:
         t = [r["total_ms"] for r in rows if r.get("decision") == d and r.get("total_ms") is not None]
         by_dec[str(d)] = {"p50": pct(t, 50), "p95": pct(t, 95)}
-    routed = [r for r in rows if r.get("router_used") in ("hosted", "local")]
+    routed = [r for r in rows if r.get("router_used") in ("hosted", "local", "gemini-choice")]
     return {
         "utterances": n,
         "decisions": dict(dec),

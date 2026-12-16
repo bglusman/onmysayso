@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -69,6 +70,48 @@ class HedgedRouter:
             reason = f"hosted error: {type(e).__name__}: {str(e)[:120]}"
         log.warning("router fallback to local: %s", reason)
         return self._local(text, t0, reason, local_fut)
+
+
+class ChoiceRouter:
+    """The tuned Gemini Decision 2 "choice" router run alone (not raced), with a short budget.
+
+    A hosted turn goes to ``hosted`` (GeminiDecisionRouter, frozen v4 settings). A timeout or any error raises, so
+    the caller sends the turn to the LLM with no skill: there is no local fallback for a normal turn. A private or
+    off-the-record turn never leaves the machine: it routes on ``local`` (as HedgedRouter does), and raises when
+    there is no local router, so it goes straight to the LLM. ``hosted`` may be None (no credentials): normal turns
+    then raise and go to the LLM. Callers give the hosted client a short timeout and no retries.
+    """
+
+    USED = "gemini-choice"
+
+    def __init__(self, hosted: Router | None, local: Router | None, timeout_s: float = 0.4) -> None:
+        self.hosted, self.local, self.timeout = hosted, local, timeout_s
+        self.mode = "gemini-choice"
+        self.pool = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="router-choice")
+        self.slots = threading.BoundedSemaphore(4)  # calls in flight, abandoned ones included
+
+    def route(self, text: str, *, private: bool = False) -> Routed:
+        t0 = time.perf_counter()
+        if private:
+            if self.local is None:
+                raise RuntimeError("no local router (private)")
+            return Routed(self.local.route(text), "local", "private", (time.perf_counter() - t0) * 1000)
+        if self.hosted is None:
+            raise RuntimeError("no hosted router")
+        if not self.slots.acquire(blocking=False):  # hung calls fill every slot: fail fast, the LLM answers
+            raise RuntimeError("choice router busy: all calls in flight")
+        try:
+            fut = self.pool.submit(self.hosted.route, text)
+        except BaseException:
+            self.slots.release()
+            raise
+        fut.add_done_callback(lambda _f: self.slots.release())
+        try:
+            r = fut.result(timeout=self.timeout)
+        except cf.TimeoutError:
+            fut.cancel()
+            raise TimeoutError(f"choice router timeout >{self.timeout}s") from None
+        return Routed(r, self.USED, "choice ok", (time.perf_counter() - t0) * 1000)
 
 
 def scores_brief(r: RouteResult) -> dict[str, Any]:

@@ -25,8 +25,8 @@ FIELDS: tuple[str, ...] = (
     "turn",             # 1-based count of user messages in the request
     "text",             # the utterance (null on an off-the-record turn)
     "privacy_mode",     # normal | private | off_the_record (household phrases; private turns route locally)
-    "router_mode",      # hedged | hosted | local
-    "router_used",      # hosted | local | none (router missing, still loading, or failed)
+    "router_mode",      # hedged | hosted | local | gemini-choice (not comparable with hedged win rates)
+    "router_used",      # hosted | local | gemini-choice | none (router missing, still loading, or failed)
     "hosted_won",       # the hosted answer was used
     "router_reason",    # why that router was used (timeout, error, ...)
     "top_skill", "top_score", "runner_up", "runner_up_score",

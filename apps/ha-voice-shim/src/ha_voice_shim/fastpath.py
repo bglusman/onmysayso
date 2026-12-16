@@ -122,7 +122,7 @@ class FastPath:
             return turn
         row["route_ms"] = _ms(t1)
         res = routed.result
-        row.update(router_used=routed.used, hosted_won=routed.used == "hosted", router_reason=routed.reason,
+        row.update(router_used=routed.used, hosted_won=routed.used in ("hosted", "gemini-choice"), router_reason=routed.reason,
                    ambiguous=bool(res.ambiguous))
         ranked = sorted(res.scores.items(), key=lambda kv: kv[1], reverse=True)[:2]
         if ranked:
@@ -165,17 +165,24 @@ def _ms(t0: float) -> float:
 
 # ------------------------------------------------------------------------------------------------- wiring
 
+CHOICE_TIMEOUT_S = 0.4  # the report's budget for the choice router; past it the turn goes to the LLM
+ROUTERS = ("jev-hedged", "gemini-choice")
+
+
 def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log_path: Path | str | None = None,
-                   ha: Any | None = None, memory_db: Path | str | None = None) -> FastPath | None:
+                   ha: Any | None = None, memory_db: Path | str | None = None,
+                   router: str = "jev-hedged") -> FastPath | None:
     """The production wiring: the demo's router config (hosted Jev + head raced against the local Qwen router),
     HA from the environment, the household memory store. ``mode`` off returns None (no fast path at all).
     Credentials come from the environment (OPENCODE_GO_API_KEY or OPENCODE_API_KEY, HOME_ASSISTANT_TOKEN,
     OMLX_API_KEY) and are never printed."""
     if mode == "off":
         return None
+    if router not in ROUTERS:
+        raise ValueError(f"router must be one of {ROUTERS}, got {router!r}")
     from librarian_memory.memory import make_memory
     from librarian_router.factory import make_hosted_router, make_local_router
-    from librarian_router.hedged import HedgedRouter
+    from librarian_router.hedged import ChoiceRouter, HedgedRouter
     from librarian_tools.ha import HaClient
     from librarian_tools.logic import TimerManager
 
@@ -194,6 +201,23 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
     log.info("HA: token=%s url=%s %s", "found" if ha.has_token else "MISSING", ha.url,
              "DRY-RUN" if ha.dry_run else "REAL")
 
+    def choice_factory() -> ChoiceRouter:
+        from librarian_providers.opencode_go import OpenCodeGo
+        from librarian_router.gemini_decision import GeminiDecisionRouter
+        hosted = None
+        try:  # frozen v4, tau 0.7, nu 0.1; a call past the budget is abandoned, so no retries and a short timeout
+            hosted = GeminiDecisionRouter(client=OpenCodeGo(timeout=CHOICE_TIMEOUT_S * 3, retries=0))
+        except Exception as e:  # noqa: BLE001 - fallback stage, error logged: normal turns go to the LLM
+            log.warning("choice router unavailable, normal turns go to the LLM: %s: %s", type(e).__name__, e)
+        local = None
+        try:
+            local = make_local_router(model, omlx_base, None)
+            local.route("warm up")  # private turns use it: load it now, not on the first one
+        except Exception as e:  # noqa: BLE001 - fallback stage, error logged: private turns go to the LLM
+            log.warning("local router unavailable, private turns go to the LLM: %s: %s", type(e).__name__, e)
+            local = None
+        return ChoiceRouter(hosted, local, CHOICE_TIMEOUT_S)
+
     def factory() -> HedgedRouter:
         hosted = None
         if mode != "local":
@@ -205,5 +229,11 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
         local.route("warm up")  # load the local router now, not on the first utterance
         return HedgedRouter(mode, hosted, local, timeout)
 
-    fp.start_router(factory)
+    if router == "gemini-choice" and mode == "local":
+        log.warning("SHIM_ROUTER=gemini-choice ignored: SHIM_ROUTER_MODE=local never sends text out")
+    if router == "gemini-choice" and mode != "local":
+        fp.mode = "gemini-choice"  # the route log's router_mode
+        fp.start_router(choice_factory)
+    else:
+        fp.start_router(factory)
     return fp
