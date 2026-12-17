@@ -1,0 +1,53 @@
+# Component manifest: what this component installs and how to check and undo it. It is the seed of the setup wizard
+# and doctor: those read these fields and run these steps, so keep them declarative.
+schema = 1
+name = "livekit-voice"
+summary = "LiveKit SFU plus the Librarian room agent (full-duplex voice in a browser room)"
+phase = "P1"                      # LAN only; remote mode is a config switch, off by default
+
+[requires]
+host = "a Linux host with Docker (compose v2) and host networking"
+ports_tcp = [7880, 7881]
+ports_udp = "range from [deploy] udp_start to udp_end"
+services = ["a Wyoming STT server", "a Wyoming TTS server", "an OpenAI-compatible LLM endpoint (apps/ha-voice-shim)"]
+
+[config]                          # keys the site config must provide (file: config.example.toml)
+required = [
+  "livekit.url", "rooms.names", "stt.host", "stt.port", "tts.host", "tts.port", "llm.base_url", "llm.model",
+  "deploy.node_ip", "deploy.udp_start", "deploy.udp_end", "deploy.livekit_image", "deploy.agent_image",
+  "deploy.agent_mem_limit", "deploy.shim_port", "deploy.client_port", "deploy.model_server_url", "deploy.model_name",
+  "deploy.shim_router_mode",  # render.py requires every [deploy] key, even for a profile you do not enable
+]
+optional = ["e2ee.*", "remote.*", "agent.*"]
+
+[secrets]                         # one env file per service (each mode 0600, never in a config file); each service
+                                  # loads only its own, so the server container never holds the E2EE key
+LIVEKIT_KEYS = { file = "server.env", doc = "key: secret pair for the server" }
+LIVEKIT_API_KEY = { file = "agent.env", doc = "same key, for the agent and token minting" }
+LIVEKIT_API_SECRET = { file = "agent.env", doc = "same secret" }
+LIVEKIT_E2EE_KEY = { file = "agent.env", doc = "shared end-to-end encryption key (P1); agent and clients only" }
+OMLX_API_KEY = { file = "shim.env", doc = "model server key, only if it needs one (optional shim profile)" }
+
+[install]
+steps = [
+  "check that the required ports are free (ss -lntu)",
+  "pull the pinned livekit image; build the agent image: docker build -f deploy/livekit/Dockerfile .",
+  "python deploy/livekit/render.py SITE.toml OUTDIR; copy OUTDIR and SITE.toml to the host",
+  "create server.env, agent.env and shim.env (each mode 0600) with the secrets above, each in the file named there",
+  "docker compose up -d",
+]
+
+[health]
+checks = [
+  { name = "server", kind = "http", url = "http://${deploy.node_ip}:7880/", expect_status = 200 },
+  { name = "agent", kind = "log", container = "agent", expect = "registered worker" },
+  { name = "stt", kind = "tcp", host = "${stt.host}", port = "${stt.port}" },
+  { name = "tts", kind = "tcp", host = "${tts.host}", port = "${tts.port}" },
+]
+
+[rollback]
+steps = [
+  "docker compose down (in the project directory); nothing else on the host is touched",
+  "remove the project directory and its images when no longer wanted",
+]
+leaves_behind = "nothing: the component adds no host packages, firewall rules or system services"

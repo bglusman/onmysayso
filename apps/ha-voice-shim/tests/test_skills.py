@@ -336,3 +336,127 @@ def test_real_clock_questions_still_take_the_clock_skill(kit, make_fast, utter):
     fp = make_fast(kit.FakeRouter("fact_lookup", params={}))
     chat(kit.user(utter), llm_script(), "Q", fp)
     assert kit.rows(fp)[0]["skill"] == "time"
+
+
+def test_a_voice_room_session_never_switches_devices(kit, make_fast, ha):
+    from ha_voice_shim.server import openai_chat
+    fp = make_fast(kit.FakeRouter("ha_device", scores={"ha_device": 0.97, "timer": 0.01},
+                                  params={"action": "on", "device": "light", "room": "kitchen"}), ha_=ha)
+    up = llm_script(say("I cannot do that from this room."))
+    out = openai_chat({"messages": [{"role": "user", "content": "turn on the kitchen lights"}]}, up, "Q", fp)
+    assert ha.sent == [] and out["choices"][0]["message"]["content"] == "I cannot do that from this room."
+    assert kit.rows(fp)[0]["decision"] == "llm"  # declined: fell through to the LLM (a room row keeps no detail)
+
+
+# ------------------------------------------------------------------ a voice room is a fixed, read-only policy
+
+def _room(kit, make_fast, memory, router, *replies):
+    from ha_voice_shim.server import openai_chat
+    fp = make_fast(router, memory=memory)
+    up = llm_script(*replies)
+    out = openai_chat({"messages": [{"role": "user", "content": "remember that the safe code is 1234"}]}, up, "Q", fp)
+    return out, up, fp
+
+
+def _offered(request):
+    return [t["function"]["name"] for t in request.get("tools") or []]
+
+
+def test_given_a_room_when_the_llm_is_asked_then_it_is_offered_no_memory_tools(kit, make_fast):
+    memory = kit.FakeMemory()
+    _, up, _ = _room(kit, make_fast, memory, kit.FakeRouter(None), say("ok"))
+    assert set(_offered(up.seen[0])) <= {"get_time", "weather"}
+
+
+@pytest.mark.parametrize("name,args", [("remember", {"text": "the safe code is 1234"}),
+                                       ("memory_search", {"query": "safe"}),
+                                       ("remember", {}), ("not_a_tool", {})])
+def test_given_a_room_when_the_llm_invents_a_shim_call_then_nothing_runs_and_the_store_is_untouched(
+        kit, make_fast, name, args):
+    memory = kit.FakeMemory()
+    out, up, _ = _room(kit, make_fast, memory, kit.FakeRouter(None), call(name, args), say("done"))
+    assert memory.events == []
+    assert len(up.seen) == 1  # the invented call was not executed and fed back
+    assert out["choices"][0]["message"]["content"]  # a spoken fallback, not an empty reply
+
+
+@pytest.mark.parametrize("name,args", [("remember", {"text": "x"}), ("memory_search", {"query": "safe"})])
+def test_given_a_room_when_the_llm_replies_with_a_shim_call_then_the_reply_carries_no_tool_calls(
+        kit, make_fast, name, args):
+    from ha_voice_shim.server import run_llm
+    memory = kit.FakeMemory()
+    fp = make_fast(kit.FakeRouter(None), memory=memory)
+    msg = run_llm({"messages": [{"role": "user", "content": "hi"}]}, llm_script(call(name, args)), "Q", fp, None, room=True)
+    assert not msg.get("tool_calls") and memory.events == []
+
+
+def test_given_a_room_when_the_llm_asks_for_the_clock_then_the_read_only_tool_still_runs(kit, make_fast):
+    memory = kit.FakeMemory()
+    out, up, _ = _room(kit, make_fast, memory, kit.FakeRouter(None), call("get_time", {}), say("It is late."))
+    assert len(up.seen) == 2 and out["choices"][0]["message"]["content"] == "It is late."
+
+
+def test_given_the_ha_session_when_the_llm_is_asked_then_memory_tools_are_still_offered(kit, make_fast):
+    memory = kit.FakeMemory()
+    fp = make_fast(kit.FakeRouter(None), memory=memory)
+    up = llm_script(say("ok"))
+    chat(kit.user("hello"), up, "Q", fp)
+    assert {"memory_search", "remember"} <= set(_offered(up.seen[0]))
+
+
+@pytest.mark.parametrize("skill", ["timer", "ha_device", "memory", "anything_new"])
+def test_given_a_room_when_the_router_names_a_non_room_skill_then_it_is_declined_not_run(kit, make_fast, skill):
+    from ha_voice_shim.server import openai_chat
+    fp = make_fast(kit.FakeRouter(skill, scores={skill: 0.97}, params={"duration_s": 300}))
+    up = llm_script(say("I can't from here."))
+    out = openai_chat({"messages": [{"role": "user", "content": "set a timer for 5 minutes"}]}, up, "Q", fp)
+    assert out["choices"][0]["message"]["content"] == "I can't from here."
+    assert fp.skills.timers.remaining() == []
+    assert kit.rows(fp)[0]["decision"] == "llm"
+
+
+def test_given_the_room_allowlist_then_only_the_read_only_skill_is_in_it():
+    from ha_voice_shim import fastpath, skills
+    assert skills.ROOM_SKILLS == frozenset({"fact_lookup"})
+    assert fastpath.ROOM_SKILLS is skills.ROOM_SKILLS  # one list: widening it cannot go unnoticed
+
+
+def test_given_a_room_when_asked_the_time_then_the_clock_skill_runs(kit, make_fast):
+    from ha_voice_shim.server import openai_chat
+    fp = make_fast(kit.FakeRouter("fact_lookup", params={}))
+    up = llm_script()
+    out = openai_chat({"messages": [{"role": "user", "content": "what time is it"}]}, up, "Q", fp)
+    assert up.seen == [] and kit.rows(fp)[0]["skill"] == "time" and out["choices"][0]["message"]["content"]
+
+
+# ------------------------------------------------------------------ room privacy matrix: a room turn is always private
+
+ROOM_TEXTS = ["what is the weather like", "keep this private, what is the weather", "off the record, hello there",
+              "guest mode", "tell me a joke"]
+
+
+@pytest.mark.parametrize("router_mode", ["local", "hedged", "hosted"])
+@pytest.mark.parametrize("text", ROOM_TEXTS)
+def test_given_a_room_turn_when_routed_then_the_router_is_told_private_and_the_row_keeps_no_words(
+        kit, make_fast, router_mode, text):
+    from ha_voice_shim.server import openai_chat
+    router = kit.FakeRouter(None)
+    fp = make_fast(router)
+    fp.mode = router_mode
+    up = llm_script(say("Sunny."))
+    out = openai_chat({"messages": [{"role": "user", "content": text}]}, up, "Q", fp)
+    assert out["choices"][0]["message"]["content"] == "Sunny."
+    assert router.calls == [(text, True)]  # never private=False: no hosted router for a room
+    (row,) = kit.rows(fp)
+    assert row["text"] is None and row["reply"] is None and row["conversation_id"] is None
+    assert row["user"] != "robin" and row["privacy_mode"] != "normal"
+
+
+def test_given_the_ha_session_when_a_normal_turn_is_routed_then_it_is_not_private_and_is_logged_as_before(
+        kit, make_fast):
+    router = kit.FakeRouter(None)
+    fp = make_fast(router)
+    chat(kit.user("what is the weather like"), llm_script(say("Sunny.")), "Q", fp)
+    assert router.calls == [("what is the weather like", False)]
+    (row,) = kit.rows(fp)
+    assert row["text"] == "what is the weather like" and row["user"] == "robin" and row["privacy_mode"] == "normal"

@@ -217,6 +217,10 @@ class Skills:
 # ---------------------------------------------------------------------------------------- tools for the LLM path
 
 SHIM_TOOLS: tuple[str, ...] = ("get_time", "weather", "memory_search", "remember")  # forget: follow-up, see README
+# A voice room has no per-person identity, so it gets an allowlist, not a denylist: stateless reads only. Memory (which
+# is per person) and the shared timers are never reachable from a room, whatever the router or the LLM names.
+ROOM_SHIM_TOOLS: tuple[str, ...] = ("get_time", "weather")
+ROOM_SKILLS: frozenset[str] = frozenset({"fact_lookup"})  # the clock and the weather outside
 # Offered to the LLM on a NORMAL turn only: a private or off-the-record turn keeps exactly SHIM_TOOLS (the timer tools
 # take a label and persist it, which an off-the-record turn must not do).
 TIMER_TOOLS: tuple[str, ...] = ("set_timer", "query_timer", "list_timers", "cancel_timer")

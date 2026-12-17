@@ -1,0 +1,57 @@
+# Site configuration for apps/livekit-agent. Copy to your own (uncommitted) site directory and fill in.
+# Addresses below are documentation examples (RFC 5737, example.org). Secrets are never written here:
+# this file names the environment variable that holds each one.
+
+[livekit]
+url = "ws://192.0.2.10:7880"        # LAN signalling URL; clients and the agent use it
+api_key_env = "LIVEKIT_API_KEY"
+api_secret_env = "LIVEKIT_API_SECRET"
+token_ttl_seconds = 600
+
+[rooms]
+names = ["house", "house-plain"]    # the agent serves only these rooms
+
+[e2ee]
+default = true                      # rooms are end-to-end encrypted unless listed below
+key_env = "LIVEKIT_E2EE_KEY"        # shared key (P1); Matrix-managed keys come later
+plaintext_rooms = ["house-plain"]   # rooms that opt out of E2EE
+plaintext_identities = ["owner"]    # identities that may be given a token for a plaintext room
+
+[stt]                               # Wyoming speech-to-text (for example Whisper)
+host = "192.0.2.20"
+port = 10300
+language = "en"
+
+[tts]                               # Wyoming text-to-speech (for example Chatterbox)
+host = "192.0.2.20"
+port = 10210
+voice = "librarian"
+sample_rate = 24000
+
+[llm]                               # OpenAI-compatible endpoint: apps/ha-voice-shim serves /v1/chat/completions
+base_url = "http://192.0.2.30:11500/v1"
+model = "librarian"
+api_key_env = ""                    # leave empty when the endpoint needs no key
+# allow_hosted_llm = true           # off by default: base_url must be on the house network, or every room transcript leaves it
+
+[agent]
+name = "librarian-agent"
+min_interruption_duration = 0.5     # seconds of speech before the agent is interrupted (barge-in)
+
+[remote]                            # remote mode: clients outside the house (TURN/TLS and an edge route, added later)
+enabled = false
+public_url = "wss://lk.example.org" # required when enabled
+
+[deploy]                            # read by deploy/livekit/render.py only
+node_ip = "192.0.2.10"              # the Docker host's LAN address, advertised to clients
+udp_start = 50000
+udp_end = 50200
+# placeholder digest: render.py refuses it; replace it with the real pinned digest of the server image
+livekit_image = "docker.io/livekit/livekit-server@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+agent_image = "librarian-livekit:local"
+agent_mem_limit = "1g"
+client_port = 8088                 # only used with `--profile client`: serves the browser page on localhost
+shim_port = 11500                   # only used with `docker compose --profile shim`
+model_server_url = "http://192.0.2.20:18090"
+model_name = "librarian-model"
+shim_router_mode = "local"

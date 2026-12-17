@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Librarian room</title>
+<style>
+  body { font: 16px system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin-top: .75rem; }
+  input { width: 100%; padding: .4rem; box-sizing: border-box; }
+  button { margin-top: 1rem; padding: .5rem 1rem; }
+  #log { white-space: pre-wrap; background: #f4f4f4; padding: .75rem; margin-top: 1rem; min-height: 6rem; }
+  .speaking { font-weight: bold; }
+</style>
+<h1>Librarian room</h1>
+<p>Mint a token with <code>livekit-agent-token</code>, then open this page as
+<code>https://HOST/#url=wss://...&amp;token=...&amp;key=...</code>. The fragment never reaches the server.
+Microphone access needs HTTPS (or localhost).</p>
+<label>Server URL <input id="url" placeholder="ws://192.0.2.10:7880"></label>
+<label>Token <input id="token" autocomplete="off"></label>
+<label>Encryption key <input id="key" type="password" autocomplete="off"></label>
+<label><input id="plaintext" type="checkbox" style="width:auto"> Join without encryption (only for a room configured as plaintext)</label>
+<button id="go">Join</button> <button id="leave" disabled>Leave</button>
+<ul id="people"></ul>
+<div id="log"></div>
+<script src="livekit-client.umd.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (m) => { $("log").textContent += m + "\n"; };
+for (const [k, v] of new URLSearchParams(location.hash.slice(1))) if ($(k)) $(k).value = v;
+history.replaceState(null, "", location.pathname);  // keep the token and key out of the history entry
+let room;
+function renderPeople() {
+  const all = [room.localParticipant, ...room.remoteParticipants.values()];
+  $("people").replaceChildren(...all.map((p) => {
+    const li = document.createElement("li");
+    li.textContent = p.identity + (p === room.localParticipant ? " (you)" : "");
+    li.className = p.isSpeaking ? "speaking" : "";
+    return li;
+  }));
+}
+$("go").onclick = async () => {
+  const L = LivekitClient, key = $("key").value.trim();
+  if (!key && !$("plaintext").checked) { say("refused: enter the encryption key, or tick the plaintext box for a plaintext room"); return; }
+  const opts = { adaptiveStream: true, audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true } };
+  if (key) {
+    const keyProvider = new L.ExternalE2EEKeyProvider();
+    await keyProvider.setKey(key);
+    opts.e2ee = { keyProvider, worker: new Worker("livekit-client.e2ee.worker.js") };
+  }
+  room = new L.Room(opts);
+  room.on(L.RoomEvent.TrackSubscribed, (track) => { if (track.kind === "audio") document.body.appendChild(track.attach()); });
+  room.on(L.RoomEvent.ParticipantConnected, (p) => { say("joined: " + p.identity); renderPeople(); });
+  room.on(L.RoomEvent.ParticipantDisconnected, (p) => { say("left: " + p.identity); renderPeople(); });
+  room.on(L.RoomEvent.ActiveSpeakersChanged, renderPeople);
+  room.on(L.RoomEvent.EncryptionError, (e) => say("encryption error: " + e.message));
+  room.on(L.RoomEvent.Disconnected, () => { say("disconnected"); $("go").disabled = false; $("leave").disabled = true; });
+  try {
+    if (key) await room.setE2EEEnabled(true);
+    await room.connect($("url").value, $("token").value);
+    await room.localParticipant.setMicrophoneEnabled(true);
+    say(`connected to ${room.name} as ${room.localParticipant.identity} (${key ? "end-to-end encrypted" : "PLAINTEXT"})`);
+    $("go").disabled = true; $("leave").disabled = false; renderPeople();
+  } catch (e) { say("failed: " + e.message); }
+};
+$("leave").onclick = () => room && room.disconnect();
+</script>
+</html>

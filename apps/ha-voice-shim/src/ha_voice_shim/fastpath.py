@@ -25,7 +25,7 @@ from librarian_memory.memory import Privacy
 from librarian_router.route import extract_params
 
 from ha_voice_shim.routelog import RouteLog
-from ha_voice_shim.skills import Skills
+from ha_voice_shim.skills import ROOM_SKILLS, Skills
 from ha_voice_shim.timers import DEFAULT_DB, AnnounceConfig, Announcer, TimerScheduler
 from ha_voice_shim.translate import conversation_id
 
@@ -105,9 +105,16 @@ class FastPath:
         turn.row["hermes_ms"] = round(backend_ms, 1)
         self.finish(turn, reply)
 
-    def begin(self, text: str, messages: list[dict[str, Any]]) -> Turn:
+    def begin(self, text: str, messages: list[dict[str, Any]], *, actuate: bool = True) -> Turn:
+        """``actuate=False`` (a voice room) keeps device-changing skills from running: they fall through to the LLM."""
         turn = self._base_turn(text, messages, "qwen")
         row = turn.row
+        if not actuate:
+            # A room has no per-person identity (a child or a guest may be speaking): route locally, never to the
+            # hosted router, and keep neither the words nor the owner's name in the log.
+            turn.private = turn.no_store = True
+            row.update(user="room", text=None, conversation_id=None,
+                       privacy_mode="private" if row["privacy_mode"] == "normal" else row["privacy_mode"])
         self._maybe_retry_router()
         r = self.router
         if r is None:
@@ -137,6 +144,9 @@ class FastPath:
             return turn
         # The router's params win; the shared rule extractor fills any key it left out (as the demo does).
         params = {**extract_params(res.skill, text), **(res.params or {})}
+        if not actuate and res.skill not in ROOM_SKILLS:  # a room runs only the allowlisted read-only skills
+            row["skill_declined"] = None if turn.no_store else f"{res.skill}: this session may not run it"
+            return turn
         t2 = time.perf_counter()
         out = self.skills.run(res.skill, params, text, no_store=turn.no_store, private=turn.private)
         row["skill_ms"] = _ms(t2)

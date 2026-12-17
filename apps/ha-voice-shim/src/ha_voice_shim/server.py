@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from ha_voice_shim.hermes import NOTICE, PRIVATE_NOTICE, HermesBackend, HermesError
+from ha_voice_shim.skills import ROOM_SHIM_TOOLS
 from ha_voice_shim.translate import from_openai_response, new_user_text, to_openai_request
 
 if TYPE_CHECKING:  # the fast path pulls in the librarian libs; the plain shim does not need them
@@ -87,7 +88,7 @@ MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is 
 
 
 def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None,
-         hermes: HermesBackend | None = None) -> dict[str, Any]:
+         hermes: HermesBackend | None = None, actuate: bool = True) -> dict[str, Any]:
     """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology.
 
     With a fast path, a NEW user turn (the last message is a user message) is routed first and a confident skill is
@@ -126,7 +127,7 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
     turn = None
     if fast is not None and (text := new_user_text(messages)):
         try:
-            turn = fast.begin(text, messages)
+            turn = fast.begin(text, messages, actuate=actuate)
         except Exception as e:  # noqa: BLE001 - the fast path must never cost a turn; error logged
             log.error("fast path failed, using the LLM: %s: %s", type(e).__name__, e)
     if turn is not None and hermes_error:
@@ -140,7 +141,7 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
     else:
         t0 = time.perf_counter()
         try:
-            message = run_llm(body, upstream, model, fast, turn)
+            message = run_llm(body, upstream, model, fast, turn, room=not actuate)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
             log.warning("upstream failed: %s %s", type(e).__name__, getattr(e, "code", ""))
             message, error = {"role": "assistant", "content": UNAVAILABLE}, type(e).__name__
@@ -155,16 +156,63 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
             "done_reason": "stop"}
 
 
-def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None, turn: Turn | None) -> dict[str, Any]:
+ROOM_NOTE = (" This is a live voice room, not a home-control session: you have no tools to change devices here, so "
+             "if asked to, say briefly that you cannot from this room.")
+
+
+def _text(content: Any) -> str:
+    """OpenAI message content is a string or a list of parts; keep the text parts."""
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return str(content or "")
+
+
+def openai_chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None) -> dict[str, Any]:
+    """Handle one OpenAI /v1/chat/completions request (the LiveKit agent's LLM entry point).
+
+    Same router fast path and apology handling as ``chat``; no HA tools are offered or returned and the router's
+    device skills are declined (a room session never actuates devices); tools in the request are ignored."""
+    messages = [{"role": m["role"], "content": _text(m.get("content"))} for m in body.get("messages") or []
+                if isinstance(m, dict) and m.get("role") in ("system", "user", "assistant")]
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] += ROOM_NOTE
+    else:
+        messages.insert(0, {"role": "system", "content": ROOM_NOTE.strip()})
+    out = chat({"messages": messages}, upstream, model, fast, actuate=False)
+    text = (out["message"].get("content") or "").strip() or EMPTY
+    return {"id": f"chatcmpl-{int(time.time() * 1000)}", "object": "chat.completion", "created": int(time.time()),
+            "model": body.get("model") or MODEL_NAME,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+
+
+def sse_chunks(completion: dict[str, Any]) -> bytes:
+    """One content chunk, a stop chunk and [DONE]: the whole reply is already known (the router or one LLM call)."""
+    base = {"id": completion["id"], "object": "chat.completion.chunk", "created": completion["created"],
+            "model": completion["model"]}
+    text = completion["choices"][0]["message"]["content"]
+    parts = [{**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
+             {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+    return ("".join(f"data: {json.dumps(p)}\n\n" for p in parts) + "data: [DONE]\n\n").encode()
+
+
+def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None, turn: Turn | None,
+            room: bool = False) -> dict[str, Any]:
     """The LLM path: HA's tools (allowlisted) plus the shim's own read tools, which the shim runs and feeds back."""
     shim = fast.tools if fast is not None else None
     mode = fast.privacy.resolve(_last_user_text(body)) if fast is not None else "normal"
+    if room and mode == "normal":
+        mode = "private"  # a room has no per-person identity: its turns are never normal
+    # A room is offered, and may run, only the stateless read-only tools (no memory, no timers, no device tools).
+    runnable = tuple(n for n in shim.names if not room or n in ROOM_SHIM_TOOLS) if shim is not None else ()
     req = {}
     if shim is not None:  # the timer tools only on a normal turn: private and off-the-record turns gain nothing
         from ha_voice_shim.allowlist import filter_tools
-        ha_names = [(t.get("function") or {}).get("name", "") for t in filter_tools(body.get("tools"))]
-        req = to_openai_request(body, model, shim_tools=shim.schemas_for(mode),
-                                capabilities=shim.capabilities(mode, ha_names))
+        schemas = [s for s in shim.schemas_for(mode) if s["function"]["name"] in runnable]
+        if room:  # the capabilities text would name tools a room does not have
+            req = to_openai_request(body, model, shim_tools=schemas)
+        else:
+            ha_names = [(t.get("function") or {}).get("name", "") for t in filter_tools(body.get("tools"))]
+            req = to_openai_request(body, model, shim_tools=schemas, capabilities=shim.capabilities(mode, ha_names))
     else:
         req = to_openai_request(body, model)
     raw: dict[str, Any] = {}
@@ -172,7 +220,7 @@ def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath
         raw = upstream(req)
         msg = (raw.get("choices") or [{}])[0].get("message") or {}
         calls = msg.get("tool_calls") or []
-        mine = [c for c in calls if shim is not None and (c.get("function") or {}).get("name") in shim.names]
+        mine = [c for c in calls if shim is not None and (c.get("function") or {}).get("name") in runnable]
         if not mine or step == MAX_SHIM_STEPS:
             break
         if len(mine) != len(calls):  # HA's tool calls win: the shim's own are dropped below
@@ -243,6 +291,8 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             if self.path == "/api/tags":
                 self._send({"models": [{"name": MODEL_NAME, "model": MODEL_NAME, "modified_at": _now(), "size": 0,
                                         "digest": "librarian-shim", "details": {}}]})
+            elif self.path == "/v1/models":
+                self._send({"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "librarian"}]})
             elif self.path in ("/", "/api/version"):
                 self._send({"version": "0.6.0"})
             else:
@@ -257,6 +307,17 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             if self.path == "/api/chat":
                 out = chat(body, upstream, model, fast, hermes)
                 self._send(out, ndjson=bool(body.get("stream", True)))
+            elif self.path == "/v1/chat/completions":
+                out = openai_chat(body, upstream, model, fast)
+                if body.get("stream"):
+                    data = sse_chunks(out)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self._send(out)
             elif self.path == "/api/show":
                 self._send({"details": {}, "model_info": {}, "capabilities": ["completion", "tools"]})
             elif self.path == "/api/pull":

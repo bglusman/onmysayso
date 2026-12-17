@@ -1,0 +1,87 @@
+"""The Librarian voice agent: wires config, the Wyoming STT/TTS plugins and the shim's LLM into a LiveKit session."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+from typing import Any
+
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, room_io
+from livekit.agents.types import NOT_GIVEN
+from livekit.plugins import openai as lk_openai
+from livekit.plugins import silero
+
+from livekit_agent.config import Config, ConfigError, load_config, secret
+from livekit_agent.encryption import encryption_for
+from livekit_agent.wyoming_stt import WyomingSTT
+from livekit_agent.wyoming_tts import WyomingTTS
+
+log = logging.getLogger("livekit_agent")
+
+# The persona and tools come from the shim (apps/ha-voice-shim); these instructions only frame the room.
+INSTRUCTIONS = "You are Librarian, speaking in a live voice room. Keep replies to one or two short spoken sentences."
+
+
+def room_options_for(enc: Any) -> Any:
+    """Session room options. The shared key covers media only: transcripts published as ``lk.transcription`` text
+    streams (and text input) are not encrypted by it, so an encrypted room gets neither. A plaintext room keeps the
+    defaults."""
+    if enc is None:
+        return NOT_GIVEN
+    return room_io.RoomOptions(text_output=False, text_input=False)
+
+
+def serves(cfg: Config, room: str) -> bool:
+    return room in cfg.rooms
+
+
+def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = None) -> AgentSession:
+    """Turn detection is VAD with barge-in. Hook a custom detector (DuplexJev) in with turn_detection="manual"."""
+    stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).streaming(vad)
+    tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+    llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
+                        api_key=secret(cfg.llm_api_key_env, environ) or "none")
+    turns = {"turn_detection": "vad", "interruption": {"enabled": True, "min_duration": cfg.min_interruption_duration}}
+    return AgentSession(stt=stt, tts=tts, llm=llm, vad=vad, turn_handling=turns)
+
+
+# Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.
+server = AgentServer()
+
+
+@server.rtc_session()
+async def entrypoint(ctx: JobContext) -> None:
+    cfg = load_config()  # each job reads the site config again (LIVEKIT_AGENT_CONFIG)
+    room = ctx.room.name
+    if not serves(cfg, room):
+        log.info("ignoring room %s: not in [rooms] names", room)
+        ctx.shutdown("room not served")
+        return
+    enc = encryption_for(cfg, room)
+    log.info("joining room %s (%s)", room, "e2ee" if enc else "PLAINTEXT")
+    await ctx.connect(encryption=enc)
+    session = build_session(cfg, silero.VAD.load())
+
+    @session.on("user_input_transcribed")
+    def _heard(ev: Any) -> None:  # metadata only: transcripts are household content and stay out of logs
+        if getattr(ev, "is_final", False):
+            log.info("heard a turn (%d chars) from %s", len(ev.transcript), getattr(ev, "speaker_id", None) or "?")
+
+    await session.start(agent=Agent(instructions=INSTRUCTIONS), room=ctx.room, room_options=room_options_for(enc))
+
+
+def export_worker_env(cfg: Config) -> None:
+    """The LiveKit worker reads LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET; map ours onto them."""
+    creds = {std: secret(name) for std, name in (("LIVEKIT_API_KEY", cfg.api_key_env),
+                                                  ("LIVEKIT_API_SECRET", cfg.api_secret_env))}
+    if missing := [name for std, name in (("LIVEKIT_API_KEY", cfg.api_key_env), ("LIVEKIT_API_SECRET", cfg.api_secret_env))
+                   if creds[std] is None]:
+        # never fall back to a stale LIVEKIT_API_* already in the environment
+        raise ConfigError(f"set {' and '.join(missing)} in the environment (the worker credentials)")
+    os.environ["LIVEKIT_URL"] = cfg.livekit_url  # the validated config wins over anything already in the environment
+    os.environ.update({std: v for std, v in creds.items() if v is not None})
+
+
+def main_config() -> Config:
+    return load_config()
