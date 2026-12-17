@@ -1,0 +1,77 @@
+"""Embedder loading for the live step and the experiment scripts. Heavy imports are lazy.
+
+Weights live outside the repo under ``HA_VENDOR_DIR`` (default ~/onmysayso-data/vendor). ReDimNet2 is loaded with
+``weights_only=True``; its code is the untrusted vendored repo.
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+MODELS = ("redimnet2_b3", "redimnet2_b6", "campplus", "wespeaker_resnet34", "ecapa")
+SHERPA = {"campplus": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+          "wespeaker_resnet34": "wespeaker_en_voxceleb_resnet34.onnx"}
+
+
+def vendor_dir() -> Path:
+    return Path(os.environ.get("HA_VENDOR_DIR", Path.home() / "onmysayso-data" / "vendor"))
+
+
+def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np.ndarray]:
+    if model not in MODELS:
+        raise ValueError(f"unknown model {model!r}; expected one of {MODELS}")
+    v = vendor_dir()
+    if model in SHERPA:
+        import sherpa_onnx
+
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(v / "sherpa-models" / SHERPA[model]), num_threads=num_threads, provider="cpu")
+        sx = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+
+        def run(x: np.ndarray) -> np.ndarray:
+            s = sx.create_stream()
+            s.accept_waveform(sample_rate=16000, waveform=np.asarray(x, dtype=np.float32))
+            s.input_finished()
+            return np.array(sx.compute(s))
+        return run
+    if model == "ecapa":
+        import kaldi_native_fbank as knf
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = num_threads
+        sess = ort.InferenceSession(str(v / "wespeaker-ecapa" / "voxceleb_ECAPA512.onnx"), so,
+                                    providers=["CPUExecutionProvider"])
+
+        def run(x: np.ndarray) -> np.ndarray:
+            o = knf.FbankOptions()
+            o.frame_opts.dither, o.frame_opts.samp_freq, o.mel_opts.num_bins = 0.0, 16000, 80
+            fb = knf.OnlineFbank(o)
+            fb.accept_waveform(16000, (np.asarray(x, dtype=np.float32) * 32768.0).tolist())
+            fb.input_finished()
+            f = np.stack([fb.get_frame(i) for i in range(fb.num_frames_ready)])
+            f = f - f.mean(axis=0, keepdims=True)
+            return sess.run(None, {"feats": f[None].astype(np.float32)})[0][0]
+        return run
+    import torch
+
+    torch.set_num_threads(num_threads)
+    repo = str(v / "redimnet2" / "repo")
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    mod = importlib.import_module("redimnet2.redimnet2")
+    ckpt = torch.load(v / "redimnet2" / f"{model.split('_')[1]}-vox2-lm.pt", map_location="cpu", weights_only=True)
+    net = mod.ReDimNet2Wrap(**ckpt["model_config"])
+    net.load_state_dict(ckpt["state_dict"])
+    net.eval()
+
+    def run(x: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            return net(torch.from_numpy(np.asarray(x, dtype=np.float32))[None]).numpy()[0]
+    return run
