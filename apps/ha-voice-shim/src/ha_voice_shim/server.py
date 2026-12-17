@@ -158,7 +158,15 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
 def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None, turn: Turn | None) -> dict[str, Any]:
     """The LLM path: HA's tools (allowlisted) plus the shim's own read tools, which the shim runs and feeds back."""
     shim = fast.tools if fast is not None else None
-    req = to_openai_request(body, model, shim_tools=shim.schemas if shim is not None else None)
+    mode = fast.privacy.resolve(_last_user_text(body)) if fast is not None else "normal"
+    req = {}
+    if shim is not None:  # the timer tools only on a normal turn: private and off-the-record turns gain nothing
+        from ha_voice_shim.allowlist import filter_tools
+        ha_names = [(t.get("function") or {}).get("name", "") for t in filter_tools(body.get("tools"))]
+        req = to_openai_request(body, model, shim_tools=shim.schemas_for(mode),
+                                capabilities=shim.capabilities(mode, ha_names))
+    else:
+        req = to_openai_request(body, model)
     raw: dict[str, Any] = {}
     for step in range(MAX_SHIM_STEPS + 1):
         raw = upstream(req)
@@ -169,7 +177,6 @@ def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath
             break
         if len(mine) != len(calls):  # HA's tool calls win: the shim's own are dropped below
             break
-        mode = fast.privacy.resolve(_last_user_text(body)) if fast is not None else "normal"
         cid = turn.row["conversation_id"] if turn is not None else ""
         norm = [{"id": c.get("id") or f"shim_{step}_{i}", "type": "function", "function": c["function"]}
                 for i, c in enumerate(calls)]

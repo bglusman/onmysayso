@@ -22,7 +22,8 @@ def test_hedged_wiring_matches_the_demo(monkeypatch, tmp_path, kit):
             t.join(5)
     assert fp.router.mode == "hedged" and fp.router.timeout == 1.5 and fp.router.hosted is built["hosted"]
     assert built["local_args"] == ("Qwen", "http://omlx:1", None)
-    assert fp.tools.names == ("get_time", "weather", "memory_search", "remember")
+    assert fp.tools.base_names == ("get_time", "weather", "memory_search", "remember")
+    assert fp.tools.names == fp.tools.base_names + ("set_timer", "query_timer", "list_timers", "cancel_timer")
 
 
 def test_missing_hosted_credentials_leave_a_local_only_router(monkeypatch, tmp_path, kit):

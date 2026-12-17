@@ -26,6 +26,7 @@ from librarian_router.route import extract_params
 
 from ha_voice_shim.routelog import RouteLog
 from ha_voice_shim.skills import Skills
+from ha_voice_shim.timers import DEFAULT_DB, AnnounceConfig, Announcer, TimerScheduler
 from ha_voice_shim.translate import conversation_id
 
 log = logging.getLogger("ha_voice_shim")
@@ -137,7 +138,7 @@ class FastPath:
         # The router's params win; the shared rule extractor fills any key it left out (as the demo does).
         params = {**extract_params(res.skill, text), **(res.params or {})}
         t2 = time.perf_counter()
-        out = self.skills.run(res.skill, params, text)
+        out = self.skills.run(res.skill, params, text, no_store=turn.no_store, private=turn.private)
         row["skill_ms"] = _ms(t2)
         if not out.handled:
             row["skill_declined"] = None if turn.no_store else f"{out.skill}: {out.note}"
@@ -171,7 +172,7 @@ ROUTERS = ("jev-hedged", "gemini-choice")
 
 def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log_path: Path | str | None = None,
                    ha: Any | None = None, memory_db: Path | str | None = None,
-                   router: str = "jev-hedged") -> FastPath | None:
+                   router: str = "jev-hedged", timer_db: Path | str | None = None) -> FastPath | None:
     """The production wiring: the demo's router config (hosted Jev + head raced against the local Qwen router),
     HA from the environment, the household memory store. ``mode`` off returns None (no fast path at all).
     Credentials come from the environment (OPENCODE_GO_API_KEY or OPENCODE_API_KEY, HOME_ASSISTANT_TOKEN,
@@ -184,13 +185,21 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
     from librarian_router.factory import make_hosted_router, make_local_router
     from librarian_router.hedged import ChoiceRouter, HedgedRouter
     from librarian_tools.ha import HaClient
-    from librarian_tools.logic import TimerManager
 
     from ha_voice_shim.skills import ShimTools
 
     user = (os.environ.get("SHIM_DEFAULT_USER") or "robin").strip().lower()  # no HA identity reaches the shim yet
     ha = ha or HaClient.from_env(dry_run=os.environ.get("SHIM_HA_DRY_RUN") == "1")
-    timers = TimerManager(lambda label: log.warning("timer done (nothing can ring it yet): %s", label))
+    announce = AnnounceConfig.from_env()
+    if not announce.configured:
+        log.warning("timers: no announcement target is set (SHIM_ANNOUNCE_NOTIFY, or SHIM_ANNOUNCE_TTS_ENGINE with "
+                    "SHIM_ANNOUNCE_MEDIA_PLAYER): a finished timer will not be announced anywhere")
+    timers = TimerScheduler(timer_db or os.environ.get("SHIM_TIMER_DB") or DEFAULT_DB,
+                            Announcer(ha, announce) if announce.configured else None, announce,
+                            can_deliver=ha.has_token and not ha.dry_run)
+    if announce.configured and not (ha.has_token and not ha.dry_run):
+        log.warning("timers: announcements are configured but HA is in dry-run or has no token: nothing will be sent")
+    timers.start()  # fires what came due while the service was down (late), then runs the loop
     memory = None
     try:
         db = memory_db or os.environ.get("SHIM_MEMORY_DB") or "~/onmysayso-data/memory/events.sqlite"

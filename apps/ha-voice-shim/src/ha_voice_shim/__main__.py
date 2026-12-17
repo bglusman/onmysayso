@@ -8,6 +8,9 @@ and never printed.
 SHIM_ROUTER jev-hedged (default) | gemini-choice: the tuned Gemini Decision 2 choice router alone with a 400 ms
 budget (a timeout or error sends the turn to the LLM); private and off-the-record turns still route locally.
 
+Timers: SHIM_TIMER_DB (sqlite file) and the announcement targets SHIM_ANNOUNCE_NOTIFY (notify.<service>) and/or
+SHIM_ANNOUNCE_TTS_ENGINE + SHIM_ANNOUNCE_MEDIA_PLAYER (tts.speak); see the README.
+
 Hermes fall-through (off unless HERMES_API_URL is set): a turn starting "ask Hermes" (or a phrase in HERMES_TRIGGERS,
 comma-separated) is answered by Hermes's voice agent: HERMES_API_URL is its API root, HERMES_API_KEY its bearer key
 (environment only), HERMES_TIMEOUT seconds (default 15) before falling back to the local model with a spoken notice.
@@ -43,8 +46,11 @@ def main() -> None:
     fast = None
     if a.router_mode != "off":
         from ha_voice_shim.fastpath import build_fastpath
-        fast = build_fastpath(a.router_mode, timeout=a.router_timeout, omlx_base=a.omlx, model=a.model,
-                              log_path=a.route_log, router=a.router)
+        try:
+            fast = build_fastpath(a.router_mode, timeout=a.router_timeout, omlx_base=a.omlx, model=a.model,
+                                  log_path=a.route_log, router=a.router)
+        except ValueError as e:  # a malformed SHIM_ANNOUNCE_* value: say which, do not start half-configured
+            raise SystemExit(str(e)) from e
     hermes = None
     if os.environ.get("HERMES_API_URL"):
         if fast is None:

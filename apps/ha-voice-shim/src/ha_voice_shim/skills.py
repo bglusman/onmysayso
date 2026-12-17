@@ -16,6 +16,7 @@ import copy
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -33,12 +34,17 @@ from librarian_tools.logic import (
 from librarian_tools.tools import ToolContext, dispatch
 
 from ha_voice_shim.allowlist import vet_call
+from ha_voice_shim.timers import TimerScheduler
 
 log = logging.getLogger("ha_voice_shim")
 
-# Honest about what a timer can do here: it is real and can be queried, but nothing rings on the phone yet.
-# Ringing through HA notify or a Sonos speaker is a follow-up.
-TIMER_NO_RING = "It can't ring through the phone app yet, so ask me how much time is left."
+# The skills this shim runs itself, by router skill name, with the phrase the system prompt uses for each. Skills.run
+# dispatches from this table, so the prompt's "what I can do" list cannot drift from what actually runs.
+SKILL_PHRASES: dict[str, str] = {
+    "timer": "set, check and cancel timers",
+    "fact_lookup": "tell the time and date and read the weather outside",
+    "ha_device": "switch the lights in a named room on or off",
+}
 HA_DOWN = "Sorry, I couldn't reach Home Assistant."
 # Only a plain "what time is it" or "what is the date": "what time does the game start" or "what is the date of the
 # eclipse" are not the clock's questions (they go to the LLM).
@@ -90,19 +96,21 @@ def declined(skill: str, why: str) -> SkillResult:
 
 
 class Skills:
-    def __init__(self, ha: HaClient, timers: TimerManager | None = None) -> None:
+    def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler | None = None) -> None:
         self.ha = ha
         self.timers = timers or TimerManager(lambda label: log.warning("timer done (no way to ring it yet): %s", label))
+        self.handlers: dict[str, Callable[..., SkillResult]] = {
+            "timer": self._timer, "fact_lookup": self._fact, "ha_device": self._device}
 
-    def run(self, skill: str, params: dict[str, Any], text: str) -> SkillResult:
-        """Run the router's skill for this utterance. Never raises."""
+    def run(self, skill: str, params: dict[str, Any], text: str, *, no_store: bool = False,
+            private: bool = False) -> SkillResult:
+        """Run the router's skill for this utterance. Never raises. ``no_store``: an off-the-record turn; ``private``:
+        a private or off-the-record turn (a timer then lives in memory only)."""
         try:
             if skill == "timer":
-                return self._timer(params, text)
-            if skill == "fact_lookup":
-                return self._fact(params, text)
-            if skill == "ha_device":
-                return self._device(params, text)
+                return self._timer(params, text, no_store, private or no_store)
+            if skill in self.handlers:
+                return self.handlers[skill](params, text)
         except HaError as e:
             log.warning("skill %s: HA unreachable: %s", skill, str(e)[:120])
             return SkillResult(True, skill, HA_DOWN, ok=False, note="HaError")
@@ -112,7 +120,8 @@ class Skills:
         return declined(skill, "no shim skill")
 
     # ------------------------------------------------------------------ timers
-    def _timer(self, params: dict[str, Any], text: str) -> SkillResult:
+    def _timer(self, params: dict[str, Any], text: str, no_store: bool = False,
+               ephemeral: bool = False) -> SkillResult:
         a = plan_action("timer", False, params, text)
         if a.kind == "clarify":
             say = a.say + (" Say it in one go, like set a timer for five minutes." if "long" in a.say else "")
@@ -131,8 +140,12 @@ class Skills:
         s = a.params["duration_s"]
         if not 0 < s <= MAX_TIMER_S:
             return SkillResult(True, "timer", "I can set timers from one second up to a day.")
+        if isinstance(self.timers, TimerScheduler):
+            self.timers.set(s, no_store=no_store, ephemeral=ephemeral)
+            return SkillResult(True, "timer", f"Timer set for {describe_duration(s)}. {self.timers.announce_note()}")
         self.timers.set(s)
-        return SkillResult(True, "timer", f"Timer set for {describe_duration(s)}. {TIMER_NO_RING}")
+        return SkillResult(True, "timer", f"Timer set for {describe_duration(s)}. It won't announce itself, so ask me "
+                           "how much time is left.")
 
     # ------------------------------------------------------------------ weather and the clock
     def _fact(self, params: dict[str, Any], text: str) -> SkillResult:
@@ -204,12 +217,15 @@ class Skills:
 # ---------------------------------------------------------------------------------------- tools for the LLM path
 
 SHIM_TOOLS: tuple[str, ...] = ("get_time", "weather", "memory_search", "remember")  # forget: follow-up, see README
+# Offered to the LLM on a NORMAL turn only: a private or off-the-record turn keeps exactly SHIM_TOOLS (the timer tools
+# take a label and persist it, which an off-the-record turn must not do).
+TIMER_TOOLS: tuple[str, ...] = ("set_timer", "query_timer", "list_timers", "cancel_timer")
 
 
 class _ToolHost:
     """What librarian_tools.tools expects of ``ctx.assistant``: timers, the HA client and an honest weather."""
 
-    def __init__(self, ha: HaClient, timers: TimerManager) -> None:
+    def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler) -> None:
         self.timers, self.c = timers, SimpleNamespace(ha=ha, child=False)
 
     def _weather(self) -> str:
@@ -220,19 +236,53 @@ class _ToolHost:
 
 
 class ShimTools:
-    """The read-only tools (plus remember, which writes only to the household memory store) the shim runs itself
-    when the LLM calls them, then feeds the result back for the spoken answer. Tool bodies are librarian_tools'."""
+    """The tools the shim runs itself when the LLM calls them, then feeds the result back for the spoken answer:
+    read-only ones, ``remember`` (household memory store only) and, on a normal turn, the timer tools. Tool bodies are
+    librarian_tools'."""
 
-    def __init__(self, ha: HaClient, timers: TimerManager, memory: Any | None, user: str = "robin") -> None:
+    def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler, memory: Any | None, user: str = "robin") -> None:
         from librarian_tools.tools import BY_NAME
         self.host, self.memory, self.user = _ToolHost(ha, timers), memory, user
-        self.names = tuple(n for n in SHIM_TOOLS if memory is not None or n not in ("memory_search", "remember"))
-        self.schemas = [BY_NAME[n].schema() for n in self.names]
+        base = tuple(n for n in SHIM_TOOLS if memory is not None or n not in ("memory_search", "remember"))
+        self.base_names = base
+        self.names = base + TIMER_TOOLS  # every tool the shim runs (its calls are stripped from replies to HA)
+        self._tools = {n: BY_NAME[n] for n in self.names}
+        self.schemas = [self._tools[n].schema() for n in base]  # what a private or off-the-record turn is offered
+
+    def offered(self, mode: str = "normal") -> list[str]:
+        """Names offered to the LLM for a turn in this privacy mode."""
+        return list(self.names if mode == "normal" else self.base_names)
+
+    def schemas_for(self, mode: str = "normal") -> list[dict[str, Any]]:
+        return [self._tools[n].schema() for n in self.offered(mode)]
+
+    def capabilities(self, mode: str = "normal", ha_tools: list[str] | None = None) -> str:
+        """The "what I can do" section of the system prompt, generated from the skill table, the tool registry
+        (names and descriptions) and the HA tools actually on offer, so it lists exactly what exists."""
+        skills = [v for k, v in SKILL_PHRASES.items() if mode == "normal" or k != "timer"]  # the LLM has no timers then
+        lines = ["What you can do (answer questions about your abilities from this list, and never claim more):",
+                 "Quick skills I run directly: " + "; ".join(skills) + ".",
+                 "Tools you can call: " + " ".join(f"{n} ({self._tools[n].description.rstrip('.')})." for n in self.offered(mode))]
+        if ha_tools:
+            lines.append("Home tools you can call: " + ", ".join(sorted(t.split("__", 1)[-1] for t in ha_tools)) + ".")
+        if mode == "normal" and isinstance(self.host.timers, TimerScheduler):
+            t = self.host.timers
+            how = t.config.channels()
+            lines.append(f"A finished timer is announced by {how}." if t.deliverable else
+                         "Announcements are configured but Home Assistant is in dry-run or has no token, so nothing is sent; "
+                         "say so if asked." if how else
+                         "Nothing is set up to announce a finished timer; say so if asked.")
+        return " ".join(lines)
 
     def run(self, name: str, args: dict[str, Any], *, private: bool = False,
             no_store: bool = False, turn_id: str = "") -> str:
         if name not in self.names:
             return f"error: unknown tool {name!r}"
+        if name in TIMER_TOOLS and (private or no_store):
+            return "refused: timers are not available on a private or off-the-record turn"
         sid = self.memory.session_id() if self.memory is not None else ""
         ctx = ToolContext(self.host, self.memory, self.user, sid, private=private, no_store=no_store, turn_id=turn_id)
-        return dispatch(name, args if isinstance(args, dict) else {}, ctx)
+        out = dispatch(name, args if isinstance(args, dict) else {}, ctx)
+        if name == "set_timer" and out.startswith("Timer set") and isinstance(self.host.timers, TimerScheduler):
+            out = f"{out} {self.host.timers.announce_note()}"
+        return out

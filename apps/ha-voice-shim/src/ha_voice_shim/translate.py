@@ -44,9 +44,10 @@ def new_user_text(messages: list[dict[str, Any]]) -> str | None:
 
 
 def to_openai_request(body: dict[str, Any], model: str, max_tokens: int = 300,
-                      shim_tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                      shim_tools: list[dict[str, Any]] | None = None, capabilities: str = "") -> dict[str, Any]:
     """Build an OpenAI chat-completions body from an Ollama /api/chat body, with the tool allowlist applied.
-    ``shim_tools`` are extra tool definitions the shim itself runs (never forwarded to HA)."""
+    ``shim_tools`` are extra tool definitions the shim itself runs (never forwarded to HA). ``capabilities`` is the
+    generated "what I can do" section (``ShimTools.capabilities``), appended to the persona."""
     msgs: list[dict[str, Any]] = []
     pending: list[str] = []  # ids of tool calls awaiting their tool result messages
     n = 0
@@ -69,6 +70,8 @@ def to_openai_request(body: dict[str, Any], model: str, max_tokens: int = 300,
             msgs.append({"role": role, "content": m.get("content") or ""})
     names = {(t.get("function") or {}).get("name") for t in shim_tools or []}
     persona = PERSONA + (SHIM_TOOLS_NOTE if shim_tools else "") + (SHIM_MEMORY_NOTE if "remember" in names else "")
+    if capabilities:
+        persona = f"{persona}\n\n{capabilities}"
     if msgs and msgs[0]["role"] == "system":
         msgs[0] = {"role": "system", "content": f"{persona}\n\n{msgs[0]['content']}"}
     else:

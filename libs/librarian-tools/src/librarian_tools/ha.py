@@ -60,6 +60,13 @@ def check_allowed(entity_id: str, service: str, allowlist: frozenset[str] = OFFI
         raise AllowlistError(f"service light.{service} is not allowed")
 
 
+def check_announce(path: str) -> None:
+    """Raise AllowlistError unless ``path`` is one announcement service call: notify.<name> or tts.speak. The only
+    non-light write the client makes; the targets themselves come from the site's configuration."""
+    if not re.fullmatch(r"/api/services/(?:notify/[a-z0-9_]{1,80}|tts/speak)", path or ""):
+        raise AllowlistError(f"{path!r} is not an announcement service call")
+
+
 def check_readable(entity_id: str, read_allowlist: frozenset[str] = READ_ALLOWLIST,
                    restricted: bool = False) -> None:
     """Raise AllowlistError unless ``entity_id`` may be read. ``restricted`` (guest or child): the domain
@@ -153,6 +160,32 @@ class HaClient:
         if not isinstance(ids, list):
             raise HaError("template did not return a list")
         return sorted({i for i in ids if isinstance(i, str) and re.fullmatch(r"light\.[a-z0-9_]+", i)})
+
+    def notify(self, service: str, message: str) -> dict[str, Any]:
+        """Send ``message`` through one configured ``notify.<name>`` service (a phone push, say). The caller supplies
+        the service from configuration; it must look like ``notify.<name>``, so this can never reach another domain."""
+        if not re.fullmatch(r"notify\.[a-z0-9_]{1,80}", service or ""):
+            raise AllowlistError(f"{service!r} is not a notify service")
+        return self._announce(f"/api/services/notify/{service.split('.', 1)[1]}", {"message": message})
+
+    def tts_speak(self, tts_entity: str, media_player: str, message: str) -> dict[str, Any]:
+        """Speak ``message`` with ``tts.speak`` through the TTS engine entity on the one configured media player."""
+        if not re.fullmatch(r"tts\.[a-z0-9_]{1,80}", tts_entity or "") or not re.fullmatch(
+                r"media_player\.[a-z0-9_]{1,80}", media_player or ""):
+            raise AllowlistError("tts.speak needs a tts.<engine> entity and a media_player.<name> entity")
+        return self._announce("/api/services/tts/speak", {"entity_id": tts_entity, "media_player_entity_id": media_player,
+                                                          "message": message})
+
+    def _announce(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        check_announce(path)
+        call = {"method": "POST", "path": path, "body": body, "dry_run": self.dry_run}
+        self.calls.append(call)
+        if self.dry_run:
+            log.warning("HA DRY-RUN would call: POST %s", path)  # the message text is household content: not logged
+            return call
+        log.warning("HA REAL call: POST %s", path)  # the message text is household content: not logged
+        self._req("POST", path, body)
+        return call
 
     def light(self, entity_id: str, on: bool) -> dict[str, Any]:
         service = "turn_on" if on else "turn_off"

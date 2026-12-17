@@ -34,11 +34,11 @@ def test_confident_timer_skill_answers_without_the_llm(make_fast, kit):
     assert (row["decision"], row["skill"], row["result"], row["hosted_won"]) == ("skill", "timer", "ok", True)
 
 
-def test_timer_reply_says_it_cannot_ring_on_the_phone(make_fast, kit):
+def test_timer_reply_is_honest_when_nothing_can_announce_it(make_fast, kit):
     FakeRouter, user = kit.FakeRouter, kit.user
     fp = make_fast(FakeRouter("timer", params={"duration_s": 60}))
     reply = msg(chat(user("timer for a minute"), llm_says("x"), "Q", fp))
-    assert "can't ring through the phone app" in reply
+    assert "I'll note it, but nothing is set up to announce it." in reply
 
 
 def test_no_skill_falls_through_to_the_llm(make_fast, kit):

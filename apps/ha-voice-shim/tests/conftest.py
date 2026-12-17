@@ -5,11 +5,11 @@ import pytest
 from librarian_router.hedged import Routed
 from librarian_router.route import RouteResult
 from librarian_tools.ha import HaClient
-from librarian_tools.logic import TimerManager
 
 from ha_voice_shim.fastpath import FastPath
 from ha_voice_shim.routelog import RouteLog
 from ha_voice_shim.skills import ShimTools, Skills
+from ha_voice_shim.timers import AnnounceConfig, Announcer, TimerScheduler
 
 
 class FakeHA(HaClient):
@@ -67,6 +67,14 @@ class FakeMemory:
         return [e for e in self.events if query.split()[0] in e.text]
 
 
+@pytest.fixture(autouse=True)
+def _isolated_timer_env(monkeypatch, tmp_path):
+    """No test touches a real timer file or announces anywhere, whatever the developer's environment holds."""
+    monkeypatch.setenv("SHIM_TIMER_DB", str(tmp_path / "env-timers.sqlite"))
+    for k in ("SHIM_ANNOUNCE_NOTIFY", "SHIM_ANNOUNCE_TTS_ENGINE", "SHIM_ANNOUNCE_MEDIA_PLAYER"):
+        monkeypatch.delenv(k, raising=False)
+
+
 @pytest.fixture
 def ha():
     return FakeHA(areas={"office": ["light.office_lamp"],
@@ -77,12 +85,15 @@ def ha():
 
 @pytest.fixture
 def make_fast(ha, tmp_path):
-    def make(router=None, ha_=None, memory=None):
+    def make(router=None, ha_=None, memory=None, announce=None, clock=None):
         client = ha_ or ha
-        timers = TimerManager(lambda label: None)
+        cfg = announce or AnnounceConfig()
+        timers = TimerScheduler(tmp_path / "timers.sqlite", Announcer(client, cfg) if cfg.configured else None, cfg,
+                                clock=clock or (lambda: 1000.0))
         fp = FastPath("hedged", Skills(client, timers), RouteLog(tmp_path / "route.jsonl"), router=router,
                       tools=ShimTools(client, timers, memory))
         fp.log_path = tmp_path / "route.jsonl"
+        fp.timers = timers
         return fp
     return make
 
