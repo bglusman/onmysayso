@@ -20,7 +20,7 @@ from livekit_agent.config import CONFIG_ENV, Config, ConfigError, _flag, _number
 
 MEMBERSHIPS = ("legacy", "sticky")
 JWT_MODES = ("homeserver", "service")
-ROOM_ID = re.compile(r"![^\s:]+:[^\s]+")
+ROOM_ID = re.compile(r"![^\s:]+(?::[^\s]+)?")
 USER_ID = re.compile(r"@[^\s:]+:[^\s]+")
 
 
@@ -66,7 +66,7 @@ def parse_matrix(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     rooms = tuple(str(r).strip() for r in m.get("rooms") or [])
     if not rooms:
         errors.append("[matrix] rooms must list at least one room id (the allowlist)")
-    errors += [f"[matrix] rooms entry {r!r} is not a room id (!id:server)" for r in rooms if not ROOM_ID.fullmatch(r)]
+    errors += [f"[matrix] rooms entry {r!r} is not a room id (!id:server or v12 !hash)" for r in rooms if not ROOM_ID.fullmatch(r)]
     allow = _flag(m, "allow_unencrypted_rooms", "[matrix] allow_unencrypted_rooms", False, errors)
     membership = (_text(m, "membership") or "legacy").lower()
     if membership not in MEMBERSHIPS:

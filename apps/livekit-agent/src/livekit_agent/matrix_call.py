@@ -103,8 +103,8 @@ class MembershipPublisher:
         try:
             self._delay_id = await self._c.send_delayed_state(self._room, rtc_rules.CALL_MEMBER, self._key, {}, self._m.delayed_leave_ms)
         except MatrixError as e:
-            if e.errcode in ("M_UNRECOGNIZED", "M_UNKNOWN") or e.status in (404, 405, 501):
-                return False  # advertised but not served
+            if e.errcode in ("M_UNRECOGNIZED", "M_UNKNOWN") or e.status in (200, 404, 405, 501):
+                return False  # advertised but not served (200: it answered without a delay id, so nothing is scheduled)
             raise
         return True
 

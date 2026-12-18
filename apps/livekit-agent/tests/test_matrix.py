@@ -11,7 +11,7 @@ from typing import ClassVar
 
 import pytest
 from aiohttp import web
-from fake_homeserver import BOT, DEVICE, ROOM, TOKEN, FakeHomeserver, bodies, event, member, power
+from fake_homeserver import BOT, DEVICE, ROOM, ROOM_V12, TOKEN, FakeHomeserver, bodies, event, member, power
 from lkhelpers import ENV, FakeRoom
 from librarian_voice.speakerid.livekit import ParticipantDirectory
 from librarian_voice.speakerid.policy import Role, Tier
@@ -174,6 +174,53 @@ def test_power_levels_decide_whether_we_may_send_the_membership_event():
     assert R.can_send_state([pl], BOT)
 
 
+def _create(version, sender=BOT, extra=None):
+    content = {"room_version": version, **({"additional_creators": extra} if extra else {})}
+    return event("m.room.create", sender, content)
+
+
+def test_room_v12_creators_may_send_state_without_a_power_levels_entry():
+    assert R.can_send_state([_create("12")], BOT)  # v12: no power-levels event needed, the creator has infinite power
+    assert R.can_send_state([_create("12"), power(0)], BOT)  # their level in the event is irrelevant
+    assert R.can_send_state([_create("12", "@admin:example.test", [BOT])], BOT)  # an additional creator
+    assert not R.can_send_state([_create("12", "@admin:example.test")], BOT)  # not a creator
+    assert not R.can_send_state([_create("12", "@admin:example.test"), power(0)], BOT)
+    assert R.can_send_state([_create("12", "@admin:example.test"), power(50)], BOT)  # power levels still grant power to non-creators
+
+
+@pytest.mark.parametrize("version,creator_power", [
+    ("12", True), ("13", True), ("100", True), ("012", True),
+    ("11", False), ("10", False), ("1", False), ("0", False),  # before v12 a creator is a user like any other
+    (12, False), (None, False), ("", False), ("12 ", False), ("v12", False), ("12.0", False), ("-12", False),  # not a version string
+    ("²", False), ("١٢", False),  # Unicode digits: str.isdigit() is true for them and int() may raise or accept them
+    ("org.matrix.hydra.11", False),
+])
+def test_only_a_room_version_of_12_or_later_gives_its_creator_power(version, creator_power):
+    assert R.can_send_state([_create(version)], BOT) is creator_power
+    assert R.can_send_state([_create(version), power(50)], BOT)  # their own power-levels entry always still counts
+
+
+def test_creator_power_ignores_a_create_event_that_is_not_the_room_create_state_event():
+    odd = event("m.room.create", BOT, {"room_version": "12"}, key="x")
+    assert not R.can_send_state([odd], BOT)
+    assert not R.can_send_state([event("m.room.name", BOT, {"room_version": "12"})], BOT)
+    assert not R.can_send_state([event("m.room.create", BOT, "not a dict")], BOT)
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ([BOT], True), (["@x:example.test", BOT], True), ([None, 5, BOT], True),  # non-strings are skipped, not fatal
+    (BOT, False), ({BOT: 1}, False), ([], False), (None, False), (["@x:example.test"], False),  # not a list of creators
+])
+def test_additional_creators_must_be_a_list_of_ids(extra, expected):
+    create = event("m.room.create", "@admin:example.test", {"room_version": "12", "additional_creators": extra})
+    assert R.can_send_state([create], BOT) is expected
+
+
+def test_the_create_events_sender_counts_as_a_creator_even_without_additional_creators():
+    assert R.can_send_state([_create("12", BOT)], BOT)
+    assert not R.can_send_state([_create("12", BOT)], "@other:example.test")
+
+
 def test_membership_contents_match_what_element_writes():
     c = R.legacy_content(BOT, DEVICE, [{"type": "m.livekit", "livekit_service_url": "wss://s"}], expires_ms=5, created_ts=7)
     assert c["application"] == "m.call" and c["call_id"] == "" and c["device_id"] == DEVICE and c["expires"] == 5
@@ -229,6 +276,15 @@ def test_service_and_sfu_urls_on_the_house_network_may_be_plain():
     assert m.jwt_service_url == "http://192.0.2.5:8080" and m.sfu_url == "ws://192.0.2.5:7880"
 
 
+def test_matrix_rooms_accept_v12_and_legacy_ids_and_reject_invalid_ids():
+    assert mcfg(rooms=[ROOM_V12]).rooms == (ROOM_V12,)
+    assert mcfg(rooms=[ROOM, ROOM_V12]).rooms == (ROOM, ROOM_V12)
+    for bad in ("#alias:x", "", "   ", "!", "!room id", "!room\tid", "!a b:example.test",
+                "room:example.test", "MADE-UP-ROOM-ID_0123456789_abcdefghijklmnop"):
+        with pytest.raises(ConfigError, match="not a room id"):
+            parse_matrix({"matrix": {**RAW_M, "rooms": [bad]}})
+
+
 # ---------------------------------------------------------------------------------------------- client
 
 async def test_client_discovers_transports_and_falls_back_to_the_well_known():
@@ -239,6 +295,54 @@ async def test_client_discovers_transports_and_falls_back_to_the_well_known():
         hs.transports, hs.well_known = None, [{"type": "livekit", "livekit_service_url": "https://svc/livekit/jwt"}]
         assert (await c.rtc_transports())[0]["livekit_service_url"] == "https://svc/livekit/jwt"
         await c.close()
+
+
+async def test_rtc_transports_accepts_stable_tuwunel_shape_and_normalizes_url_field():
+    hs = FakeHomeserver.tuwunel()
+    hs.well_known_status = 404
+    hs.transports = [
+        "not-a-dict",
+        {"type": "other", "url": "wss://ignored.example.test"},
+        {"type": "livekit"},
+        {"type": "livekit", "url": 123},
+        {"type": "livekit", "url": None},
+        {"type": "livekit", "url": "wss://sfu1.example.test"},
+        {"type": "m.livekit", "url": "wss://sfu2.example.test"},
+        {"type": "livekit", "url": "wss://fallback.example.test", "livekit_service_url": "wss://preferred.example.test"},
+    ]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        got = await c.rtc_transports()
+        assert [(t["type"], t["livekit_service_url"]) for t in got] == [
+            ("livekit", "wss://sfu1.example.test"),
+            ("m.livekit", "wss://sfu2.example.test"),
+            ("livekit", "wss://preferred.example.test"),
+        ]
+        assert not [x for x in hs.calls if "well-known" in x["path"]]
+        hs.transports_key = "rtc_transports"
+        hs.transports = [{"type": "livekit", "url": "wss://legacy-key.example.test"}]
+        got_legacy = await c.rtc_transports()
+        assert [t["livekit_service_url"] for t in got_legacy] == ["wss://legacy-key.example.test"]
+        await c.close()
+
+
+@pytest.mark.parametrize("status", [404, 405])
+async def test_rtc_transports_falls_back_to_well_known_on_404_and_405_with_url_field(status):
+    hs = FakeHomeserver()
+    hs.transports, hs.transports_status = None, status
+    hs.well_known = [
+        {"type": "other", "url": "wss://ignored.example.test"},
+        {"type": "m.livekit", "url": "wss://wk-sfu.example.test"},
+        {"type": "livekit", "livekit_service_url": "wss://wk-old.example.test"},
+    ]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        got = await c.rtc_transports()
+        await c.close()
+    assert [(t["type"], t["livekit_service_url"]) for t in got] == [
+        ("m.livekit", "wss://wk-sfu.example.test"),
+        ("livekit", "wss://wk-old.example.test"),
+    ]
 
 
 async def test_client_sends_the_documented_get_token_request_with_a_bearer_token():
@@ -547,6 +651,19 @@ async def test_a_stale_delayed_leave_of_our_own_device_is_cancelled_on_start_and
     assert hs.calls.index(next(x for x in hs.calls if x["path"].endswith("/old1/cancel"))) < first_schedule  # cancelled first
 
 
+async def test_a_200_reply_without_a_delay_id_degrades_instead_of_aborting_the_join(caplog):
+    hs = FakeHomeserver()
+    hs.delay_reply_without_id = True
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, fallback_expires_ms=40_000), ROOM, [], clock=lambda: 10_000.0)
+        with caplog.at_level(logging.WARNING, logger="livekit_agent.matrix"):
+            await pub.start()
+        await pub.stop()
+        await c.close()
+    assert pub.degraded and pub.lifetime_ms == 40_000 and "delayed events" in caplog.text
+
+
 async def test_the_degraded_membership_is_refreshed_as_a_fake_clock_moves():
     hs = FakeHomeserver()
     hs.delayed = "none"
@@ -735,6 +852,39 @@ async def test_no_call_is_joined_without_the_power_level_to_announce_it():
         await asyncio.wait_for(s.run(), 5)
         await c.close()
     assert connected == [] and s.refused  # no power to announce: refused, so the watcher does not keep retrying
+
+
+async def test_a_v12_room_without_a_power_levels_entry_is_joined_by_its_creator():
+    hs = FakeHomeserver()
+    hs.state[ROOM] = [_create("12", BOT)]  # v12: no power-levels event at all; the creator may send state
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        s._build_core = lambda _cfg: QuickCore()  # the call is over at once; what matters is that the join was allowed
+        await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected and s.joined and not s.refused and not s.failed
+
+
+async def test_a_v12_room_without_a_power_levels_entry_refuses_a_non_creator():
+    hs = FakeHomeserver()
+    hs.state[ROOM] = [_create("12", "@admin:example.test")]
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected == [] and s.refused
+
+
+@pytest.mark.parametrize("creator,can", [(BOT, True), ("@admin:example.test", False)])
+async def test_check_credits_a_v12_creator_with_the_power_to_announce(creator, can):
+    hs = FakeHomeserver()
+    hs.state[ROOM] = [_create("12", creator)]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        lines = await check(mcfg(url, allow_unencrypted_rooms=True), c)
+        await c.close()
+    room_line = next(x for x in lines if x.startswith(ROOM))
+    assert (f"; can send {R.CALL_MEMBER}" in room_line) is can and (f"FAIL cannot send {R.CALL_MEMBER}" in room_line) is not can
 
 
 class DyingCore:
@@ -1562,3 +1712,187 @@ async def test_a_microphone_republished_while_the_first_lookup_is_pending_is_ann
     t._new.put_nowait(None)
     announced = [sp async for sp in t.streams()]
     assert len(announced) == 1 and streams[0].closed and not streams[1].closed  # one live stream, the newest
+
+
+# ---------------------------------------------------------------------------------------------- room v12 and Tuwunel MSC4143
+
+async def test_tuwunel_transports_discovery_connects_the_call_session_to_the_advertised_sfu():
+    hs = FakeHomeserver.tuwunel()
+    hs.well_known_status = 404
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if task.done() or any(x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
+                break
+            await asyncio.sleep(0.02)
+        s.stop.set()
+        try:
+            await asyncio.wait_for(task, 5)
+        finally:
+            await c.close()
+    assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
+    (tok,) = bodies(hs, "/rtc/livekit/get_token")
+    assert tok["json"]["url"] == "wss://sfu.example.test"
+    published = [x["json"]["foci_preferred"] for x in hs.calls if x["json"] and x["json"].get("application") == "m.call"]
+    assert published and published[0] == [{"type": "livekit", "livekit_service_url": "wss://sfu.example.test"}]
+
+
+@pytest.mark.parametrize("case", ["wk_wss", "wk_https", "public_ws", "house_ws"])
+async def test_tuwunel_discovered_urls_keep_wss_and_jwt_service_rules(case):
+    hs = FakeHomeserver.tuwunel()
+    hs.well_known_status = 404
+    if case == "wk_wss":
+        hs.transports, hs.well_known_status = None, 200
+        hs.well_known = [{"type": "livekit", "url": "wss://wk-sfu.example.test"}]
+    elif case == "wk_https":
+        hs.transports, hs.well_known_status = None, 200
+        hs.well_known = [{"type": "livekit", "url": "https://svc.example.test/livekit/jwt"}]
+    elif case == "public_ws":
+        hs.transports = [{"type": "livekit", "url": "ws://sfu.public.example"}]
+    else:
+        hs.transports = [{"type": "livekit", "url": "ws://192.0.2.7:7880"}]
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        task = asyncio.create_task(s.run())
+        try:
+            if case in ("wk_wss", "house_ws"):
+                for _ in range(100):
+                    if task.done() or connected:
+                        break
+                    await asyncio.sleep(0.02)
+                s.stop.set()
+                await asyncio.wait_for(task, 5)
+                expected = "wss://wk-sfu.example.test" if case == "wk_wss" else "ws://192.0.2.7:7880"
+                assert connected and connected[0][0] == expected
+            else:
+                match = "jwt_mode = service" if case == "wk_https" else "wss"
+                with pytest.raises(MatrixError, match=match):
+                    await asyncio.wait_for(task, 5)
+                assert connected == [] and not bodies(hs, "/rtc/livekit/get_token")
+        finally:
+            await c.close()
+
+
+@pytest.mark.parametrize("body,want", [
+    # both keys present: the stable `transports` wins over `rtc_transports`
+    ({"transports": [{"type": "livekit", "url": "wss://stable.example.test"}],
+      "rtc_transports": [{"type": "livekit", "livekit_service_url": "wss://unstable.example.test"}]}, ["wss://stable.example.test"]),
+    # an empty or unusable stable list falls through to the other key
+    ({"transports": [], "rtc_transports": [{"type": "livekit", "livekit_service_url": "wss://u.example.test"}]}, ["wss://u.example.test"]),
+    ({"transports": [{"type": "other", "url": "wss://x"}],
+      "rtc_transports": [{"type": "livekit", "url": "wss://u.example.test"}]}, ["wss://u.example.test"]),
+    # livekit_service_url wins over url, unless it is empty or not a string
+    ({"transports": [{"type": "livekit", "livekit_service_url": "wss://a.example.test", "url": "wss://b.example.test"}]}, ["wss://a.example.test"]),
+    ({"transports": [{"type": "livekit", "livekit_service_url": "", "url": "wss://b.example.test"}]}, ["wss://b.example.test"]),
+    ({"transports": [{"type": "m.livekit", "livekit_service_url": 5, "url": "wss://b.example.test"}]}, ["wss://b.example.test"]),
+    # entries without a usable URL or of another type are skipped, order is kept
+    ({"transports": [{"type": "livekit", "url": ""}, "x", {"type": "livekit"}, {"type": "livekit", "url": "wss://1"},
+                     {"type": "m.livekit", "url": "wss://2"}]}, ["wss://1", "wss://2"]),
+])
+async def test_rtc_transports_picks_and_normalizes_the_usable_entries(body, want):
+    hs = FakeHomeserver()
+    hs.transports_body = body
+    hs.well_known_status = 404
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        got = await c.rtc_transports()
+        await c.close()
+    assert [t["livekit_service_url"] for t in got] == want
+
+
+@pytest.mark.parametrize("body", [
+    {"transports": [{"type": "other", "url": "wss://x"}]},   # advertised, but nothing we can use
+    {"transports": [{"type": "livekit", "url": ""}, "junk"]},
+    {"transports": "nope", "rtc_transports": 5},
+    {"transports": []},
+    {},
+])
+async def test_an_endpoint_with_nothing_usable_falls_back_to_the_well_known(body):
+    hs = FakeHomeserver()
+    hs.transports_body = body
+    hs.well_known = [{"type": "livekit", "url": "wss://wk.example.test", "extra": 1}]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        got = await c.rtc_transports()
+        await c.close()
+    assert got == [{"type": "livekit", "url": "wss://wk.example.test", "extra": 1, "livekit_service_url": "wss://wk.example.test"}]
+    assert any("well-known" in x["path"] for x in hs.calls)
+
+
+async def test_a_well_known_that_is_not_a_list_yields_no_transports():
+    hs = FakeHomeserver()
+    hs.transports = None
+    hs.well_known = {"type": "livekit", "url": "wss://x"}
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        got = await c.rtc_transports()
+        await c.close()
+    assert got == []
+
+
+async def test_check_reports_tuwunel_advertised_transport():
+    hs = FakeHomeserver.tuwunel()
+    hs.well_known_status = 404
+    async with serve(hs) as url:
+        m = mcfg(url, allow_unencrypted_rooms=True)
+        c = MatrixClient(url, TOKEN)
+        lines = await check(m, c)
+        await c.close()
+    assert any(x.startswith("ok") and "SFU transports advertised: 1" in x for x in lines)
+    assert not any(x.startswith("FAIL") for x in lines)
+
+
+async def test_a_call_in_a_v12_room_is_joined_and_left_end_to_end():
+    hs = FakeHomeserver()
+    hs.state.pop(ROOM_V12)
+    room, core, connected, sessions = FakeRoom(), StubCore(), [], []
+
+    async def connect(sfu, jwt, enc):
+        connected.append((sfu, jwt, enc))
+        return room
+
+    def factory(cfg, m, c, room_id, ids, build, keys):
+        s = CallSession(cfg, m, c, room_id, ids, lambda _c: core, keys, connect=connect)
+        sessions.append(s)
+        return s
+
+    def alice_calls():
+        hs.state[ROOM_V12].append(member(ALICE, "AD"))
+        return {"next_batch": "s2", "rooms": {"join": {ROOM_V12: {}}}}
+
+    hs.syncs = [{"next_batch": "s1", "rooms": {"invite": {ROOM_V12: {}}}}]
+    async with serve(hs) as url:
+        m = mcfg(url, rooms=[ROOM_V12], allow_unencrypted_rooms=True,
+                 delayed_leave_ms=400, restart_ms=100, resolve_wait_s=0)
+        c = MatrixClient(url, TOKEN)
+        w = Watcher(lk_cfg(), m, c, lambda _c: None, session_factory=factory, clock=time.time)
+        task = asyncio.create_task(w.run())
+        try:
+            for _ in range(150):
+                await asyncio.sleep(0.02)
+                if hs.joins == [ROOM_V12]:
+                    break
+            assert hs.joins == [ROOM_V12]
+            hs.syncs.append(alice_calls)
+            for _ in range(150):
+                await asyncio.sleep(0.02)
+                if sessions and sessions[0].joined:
+                    break
+            assert sessions and sessions[0].joined
+            key = R.state_key(BOT, DEVICE)
+            live = [e for e in hs.state[ROOM_V12] if e["type"] == R.CALL_MEMBER and e["state_key"] == key]
+            assert live and live[0]["content"]["application"] == "m.call"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await c.close()
+    assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
+    first_sync = next(x for x in hs.calls if x["path"].endswith("/sync"))
+    assert json.loads(first_sync["query"]["filter"])["room"]["rooms"] == [ROOM_V12]
+    (tok,) = bodies(hs, "/rtc/livekit/get_token")
+    assert tok["json"]["room_id"] == ROOM_V12
+    assert any(x["path"].endswith(f"/rooms/{ROOM_V12}/state") for x in hs.calls)
+    assert any(f"/rooms/{ROOM_V12}/delayed_event/" in x["path"] for x in hs.calls)
+    after = [e for e in hs.state[ROOM_V12] if e["type"] == R.CALL_MEMBER and e["state_key"] == R.state_key(BOT, DEVICE)]
+    assert after and after[0]["content"] == {} and room.disconnected

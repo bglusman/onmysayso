@@ -1,14 +1,18 @@
 """A fake Matrix homeserver plus lk-jwt-service on loopback, just enough for the adapter: state, delayed events, OpenID,
 get_token, transports, well-known and a scripted /sync. Everything it receives is recorded in ``calls``."""
 
+from __future__ import annotations
+
 import json
 import time
+from typing import Any
 
 from aiohttp import web
 
 TOKEN = "test-token-not-a-secret"
 BOT, DEVICE = "@bot:example.test", "BOTDEVICE"
 ROOM = "!room:example.test"
+ROOM_V12 = "!MADE-UP-ROOM-ID_0123456789_abcdefghijklmnop"
 
 
 def event(type_, sender, content, key="", ts=1_000_000):
@@ -29,12 +33,18 @@ def member(user, device, ts=None, expires=14_400_000, mid=None):
 
 
 class FakeHomeserver:
-    def __init__(self):
-        self.state = {ROOM: [power()]}
+    def __init__(self, *, transports_key: str = "rtc_transports", transports_url_field: str = "livekit_service_url") -> None:
+        self.state = {ROOM: [power()], ROOM_V12: [power()]}
         self.calls, self.syncs = [], []
-        self.transports, self.well_known, self.fail_restart = [{"type": "livekit", "livekit_service_url": "wss://sfu.example.test"}], None, False
+        self.transports_key = transports_key
+        self.transports_status = 404
+        self.transports_body: dict[str, Any] | None = None  # when set, the endpoint answers exactly this body
+        self.transports: list[dict[str, Any]] | None = [{"type": "livekit", transports_url_field: "wss://sfu.example.test"}]
+        self.well_known: list[dict[str, Any]] | None = None
+        self.fail_restart = False
         self.whoami = {"user_id": BOT, "device_id": DEVICE}
         self.delay_n = 0
+        self.delay_reply_without_id = False
         self.pending = {}  # delay_id -> (room, type, state_key, content)
         self.fail_restart_n = 0  # fail this many restarts, then succeed
         self.well_known_status = 200
@@ -45,6 +55,11 @@ class FakeHomeserver:
         self.delayed = "new"
         self.svc_sfu_url = "wss://sfu.example.test"
         self.timeline_types = None
+
+    @classmethod
+    def tuwunel(cls) -> FakeHomeserver:
+        """Tuwunel 2.1.1 / stable MSC4143 transport shape: ``{"transports": [{"type": "livekit", "url": ...}]}``."""
+        return cls(transports_key="transports", transports_url_field="url")
 
     def app(self):
         a = web.Application()
@@ -83,8 +98,10 @@ class FakeHomeserver:
     async def _transports(self, req):
         self._rec(req)
         if self.transports is None:
-            return web.json_response({"errcode": "M_UNRECOGNIZED"}, status=404)
-        return web.json_response({"rtc_transports": self.transports})
+            return web.json_response({"errcode": "M_UNRECOGNIZED"}, status=self.transports_status)
+        if self.transports_body is not None:
+            return web.json_response(self.transports_body)
+        return web.json_response({self.transports_key: self.transports})
 
     async def _well_known(self, req):
         self._rec(req)
@@ -150,6 +167,8 @@ class FakeHomeserver:
         self._rec(req, body)
         if self.delayed != "new":
             return self._unrecognized()
+        if self.delay_reply_without_id:
+            return web.json_response({})  # HTTP 200 and nothing scheduled: some servers answer like this
         self.delay_n += 1
         self.pending[f"delay{self.delay_n}"] = (req.match_info["r"], req.match_info["t"], body["state_key"], body["content"])
         return web.json_response({"delay_id": f"delay{self.delay_n}"})
@@ -205,4 +224,4 @@ def bodies(hs, suffix):
     return [c for c in hs.calls if c["path"].endswith(suffix)]
 
 
-__all__ = ["FakeHomeserver", "TOKEN", "BOT", "DEVICE", "ROOM", "event", "member", "power", "bodies", "json"]
+__all__ = ["FakeHomeserver", "TOKEN", "BOT", "DEVICE", "ROOM", "ROOM_V12", "event", "member", "power", "bodies", "json"]

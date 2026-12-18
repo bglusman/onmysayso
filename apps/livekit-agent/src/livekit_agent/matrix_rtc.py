@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -122,8 +123,22 @@ def is_encrypted(state: Iterable[Mapping[str, Any]]) -> bool:
     return any(ev.get("type") == ENCRYPTION for ev in state)
 
 
+def _creators(state: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Creators of a room version 12 (or later) room: the create event's sender and ``additional_creators``; empty before v12."""
+    create = next((ev for ev in state if ev.get("type") == "m.room.create" and ev.get("state_key") == ""), None)
+    content = create.get("content") if create else None
+    version = content.get("room_version") if isinstance(content, dict) else None
+    if not isinstance(content, dict) or not isinstance(version, str) or not re.fullmatch(r"[0-9]+", version) or int(version) < 12:
+        return set()
+    extra = content.get("additional_creators")
+    sender = create.get("sender") if create else None
+    return {x for x in [sender, *(extra if isinstance(extra, list) else [])] if isinstance(x, str)}
+
+
 def can_send_state(state: Iterable[Mapping[str, Any]], user_id: str, event_type: str = CALL_MEMBER) -> bool:
     """Whether the room's power levels let ``user_id`` send this state event type."""
+    if user_id in _creators(state):
+        return True  # room version 12: creators have infinite power and need no power-levels entry
     pl = next((ev.get("content") for ev in state if ev.get("type") == POWER_LEVELS and ev.get("state_key") == ""), None)
     if not isinstance(pl, dict):
         return False  # no power-levels event: we cannot tell, so do not claim we can

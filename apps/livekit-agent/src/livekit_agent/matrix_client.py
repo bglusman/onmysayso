@@ -40,6 +40,21 @@ def _q(s: str) -> str:
     return quote(s, safe="")
 
 
+def _livekit_entries(found: Any) -> list[dict[str, Any]]:
+    """The usable LiveKit entries of an advertised transports list, each with its URL under ``livekit_service_url``
+    (``url`` is what Tuwunel and the stable MSC4143 shape use; ``livekit_service_url`` wins when both are set)."""
+    out: list[dict[str, Any]] = []
+    for t in found if isinstance(found, list) else ():
+        if not isinstance(t, dict) or t.get("type") not in ("livekit", "m.livekit"):
+            continue
+        url = t.get("livekit_service_url")
+        if not isinstance(url, str) or not url:
+            url = t.get("url")
+        if isinstance(url, str) and url:
+            out.append({**t, "livekit_service_url": url})
+    return out
+
+
 class MatrixClient:
     def __init__(self, base_url: str, token: str, session: aiohttp.ClientSession | None = None,
                  extra_hosts: Iterable[str] = ()) -> None:
@@ -87,24 +102,26 @@ class MatrixClient:
         return await self._call("whoami", "GET", self._cs("v3/account/whoami"))
 
     async def rtc_transports(self) -> list[dict[str, Any]]:
-        """The SFUs this homeserver advertises: ``/rtc/transports`` (MSC4143/4519), else the client well-known's
-        ``org.matrix.msc4143.rtc_foci``. Entries are ``{"type": "livekit", "livekit_service_url": ...}``."""
+        """The SFUs this homeserver advertises: ``/v1/rtc/transports`` (MSC4143/4519: ``transports`` or
+        ``rtc_transports``), else the client well-known's ``org.matrix.msc4143.rtc_foci``. Accepts ``url`` or
+        ``livekit_service_url`` (preferring ``livekit_service_url``) and normalizes each entry so
+        ``entry["livekit_service_url"]`` holds the URL."""
+        out: list[dict[str, Any]] = []
         try:
             body = await self._call("rtc transports", "GET", self._cs("v1/rtc/transports"))
-            found = body.get("rtc_transports") if isinstance(body, dict) else None
+            for key in ("transports", "rtc_transports"):  # the stable key first; a list with nothing usable falls through
+                out = _livekit_entries(body.get(key) if isinstance(body, dict) else None)
+                if out:
+                    return out
         except MatrixError as e:
             if e.status not in (404, 405):
                 raise
-            found = None
-        if not found:
-            try:
-                wk = await self._call("well-known", "GET", f"{self._base}/.well-known/matrix/client", auth=False)
-            except MatrixError as e:
-                log.info("no well-known to discover SFUs from: %s", e)  # none advertised; the caller decides if that is fatal
-                return []
-            found = wk.get("org.matrix.msc4143.rtc_foci") if isinstance(wk, dict) else None
-        return [t for t in found or [] if isinstance(t, dict) and t.get("type") in ("livekit", "m.livekit")
-                and isinstance(t.get("livekit_service_url"), str)]
+        try:
+            wk = await self._call("well-known", "GET", f"{self._base}/.well-known/matrix/client", auth=False)
+        except MatrixError as e:
+            log.info("no well-known to discover SFUs from: %s", e)  # none advertised; the caller decides if that is fatal
+            return []
+        return _livekit_entries(wk.get("org.matrix.msc4143.rtc_foci") if isinstance(wk, dict) else None)
 
     async def openid_token(self, user_id: str) -> dict[str, Any]:
         return await self._call("openid token", "POST", self._cs(f"v3/user/{_q(user_id)}/openid/request_token"), json={})
