@@ -1,9 +1,12 @@
 [project]
 name = "librarian-infra"
 version = "0.0.0"
-description = "Per-install infrastructure config by role (placeholder)"
+description = "Per-install infrastructure: site config, component manifests and the librarian doctor"
 requires-python = ">=3.12,<3.13"
 dependencies = []
+
+[project.scripts]
+librarian = "librarian_infra.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

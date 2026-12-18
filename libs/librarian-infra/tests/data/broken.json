@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "run_id": "run-1",
+  "site": "golden",
+  "started": "2027-01-15T08:00:00Z",
+  "duration_ms": 0,
+  "summary": {
+    "ok": 0,
+    "info": 0,
+    "warn": 1,
+    "fail": 1,
+    "skip": 1,
+    "unreachable": 0,
+    "exit": 1,
+    "spoken": "1 problem in alpha. 1 warning. Some checks were skipped."
+  },
+  "components": [
+    {
+      "id": "alpha",
+      "host": "one",
+      "state": "fail",
+      "checks": [
+        {
+          "name": "server",
+          "title": "server answers",
+          "kind": "http",
+          "severity": "fail",
+          "message": "http://192.0.2.10:7880/ answered 503, expected 200.",
+          "hint": "Start the container.",
+          "fix": null,
+          "ms": 0
+        },
+        {
+          "name": "env",
+          "title": "agent.env is private",
+          "kind": "file",
+          "severity": "warn",
+          "message": "/srv/alpha/agent.env has mode 0644, expected at most 0600.",
+          "hint": "",
+          "fix": null,
+          "ms": 0
+        }
+      ]
+    },
+    {
+      "id": "beta",
+      "host": "one",
+      "state": "skip",
+      "checks": [
+        {
+          "name": "port",
+          "title": "port answers",
+          "kind": "tcp",
+          "severity": "skip",
+          "message": "Not checked: alpha has a problem.",
+          "hint": "",
+          "fix": null,
+          "ms": 0
+        }
+      ]
+    }
+  ],
+  "not_configured": []
+}

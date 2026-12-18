@@ -1,0 +1,32 @@
+# Component manifest (schema 2) for the Home Assistant voice shim. Settings are the shim's SHIM_* variables
+# (apps/ha-voice-shim/README.md); its credentials come from the environment and are not declared here.
+schema = 2
+id = "ha-voice-shim"
+version = "1.0.0"
+summary = "Ollama-API and OpenAI /v1 shim in front of the local model server, with the router fast path and skills"
+
+[[config]]
+key = "port"
+type = "port"
+default = 11500
+doc = "SHIM_PORT"
+[[config]]
+key = "router_mode"
+type = "enum"
+values = ["hedged", "hosted", "local", "off"]
+default = "hedged"
+doc = "SHIM_ROUTER_MODE"
+[[config]]
+key = "identity.mode"
+type = "enum"
+values = ["off", "learn", "enforce"]
+default = "off"
+doc = "SHIM_IDENTITY_MODE; identity stays off unless a site turns it on"
+
+[[health]]
+name = "api"
+title = "Shim answers its model list"
+kind = "http"
+url = "http://${host}:${port}/api/tags"
+expect_status = 200
+hint = "Start the shim (python -m ha_voice_shim) on its host and check its service log."

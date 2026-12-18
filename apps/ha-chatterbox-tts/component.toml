@@ -1,0 +1,18 @@
+# Component manifest (schema 2) for the Wyoming text-to-speech server (Chatterbox voices).
+schema = 2
+id = "wyoming-tts"
+version = "1.0.0"
+summary = "Wyoming text-to-speech server in the household voice"
+
+[[config]]
+key = "port"
+type = "port"
+default = 10210
+doc = "the port of --uri (default tcp://0.0.0.0:10210)"
+
+[[health]]
+name = "port"
+title = "Text-to-speech server accepts connections"
+kind = "tcp"
+port = "${port}"
+hint = "Start the Wyoming TTS server (python -m ha_chatterbox_tts) on its host."

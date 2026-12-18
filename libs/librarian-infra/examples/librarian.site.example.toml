@@ -1,0 +1,49 @@
+# Example site file for `librarian doctor`. Copy to ./librarian.site.toml (uncommitted) and edit. Addresses are
+# documentation examples (RFC 5737). The file holds locations and settings, never a secret: a key that looks like one
+# is refused unless it ends in _env, _file, _path or _dir and points at where the secret lives.
+schema = 1
+site = "example"
+
+[hosts.models]                     # a computer running the speech models and the shim
+transport = "local"                # "local" is this computer; "ssh" hosts are accepted but not probed for files yet
+address = "192.0.2.20"
+
+[hosts.docker]
+transport = "ssh"
+address = "192.0.2.10"
+user = "librarian"
+
+[components.wyoming-stt]
+host = "models"
+
+[components.wyoming-tts]
+host = "models"
+
+[components.ha-voice-shim]
+host = "models"
+
+[components.livekit-voice]
+host = "docker"
+secrets_dir = "/srv/librarian/livekit"   # on that host: server.env, agent.env, shim.env (mode 0600)
+
+[components.livekit-voice.config]
+"livekit.url" = "ws://192.0.2.10:7880"
+"rooms.names" = ["house"]
+"stt.host" = "@wyoming-stt.host"         # follows wherever the speech-to-text component is placed
+"stt.port" = "@wyoming-stt.config.port"
+"tts.host" = "@wyoming-tts.host"
+"tts.port" = "@wyoming-tts.config.port"
+"llm.base_url" = "http://192.0.2.20:11500/v1"
+"llm.model" = "librarian"
+"deploy.node_ip" = "192.0.2.10"
+"deploy.udp_start" = 50000
+"deploy.udp_end" = 50200
+# The digest below is made up so the example validates; replace it with the real pinned digest of your server image.
+"deploy.livekit_image" = "docker.io/livekit/livekit-server@sha256:0f3c8a1d5b7e92c4a6d08f1e3b5c7a9d2e4f60812a3b4c5d6e7f8091a2b3c4d5"
+"deploy.agent_image" = "librarian-livekit:local"
+"deploy.agent_mem_limit" = "1g"
+"deploy.shim_port" = 11500
+"deploy.client_port" = 8088
+"deploy.model_server_url" = "http://192.0.2.20:18090"
+"deploy.model_name" = "librarian-model"
+"deploy.shim_router_mode" = "local"

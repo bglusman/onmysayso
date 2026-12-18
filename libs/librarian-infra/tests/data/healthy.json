@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "run_id": "run-1",
+  "site": "golden",
+  "started": "2027-01-15T08:00:00Z",
+  "duration_ms": 0,
+  "summary": {
+    "ok": 3,
+    "info": 0,
+    "warn": 0,
+    "fail": 0,
+    "skip": 0,
+    "unreachable": 0,
+    "exit": 0,
+    "spoken": "Everything is ok."
+  },
+  "components": [
+    {
+      "id": "alpha",
+      "host": "one",
+      "state": "ok",
+      "checks": [
+        {
+          "name": "server",
+          "title": "server answers",
+          "kind": "http",
+          "severity": "ok",
+          "message": "",
+          "hint": "",
+          "fix": null,
+          "ms": 0
+        },
+        {
+          "name": "env",
+          "title": "agent.env is private",
+          "kind": "file",
+          "severity": "ok",
+          "message": "",
+          "hint": "",
+          "fix": null,
+          "ms": 0
+        }
+      ]
+    },
+    {
+      "id": "beta",
+      "host": "one",
+      "state": "ok",
+      "checks": [
+        {
+          "name": "port",
+          "title": "port answers",
+          "kind": "tcp",
+          "severity": "ok",
+          "message": "",
+          "hint": "",
+          "fix": null,
+          "ms": 0
+        }
+      ]
+    }
+  ],
+  "not_configured": []
+}

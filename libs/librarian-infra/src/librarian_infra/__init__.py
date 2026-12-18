@@ -1,1 +1,1 @@
-"""Installation roles -> per-install config (placeholder; the role-config CLI lands in the infra-config PR)."""
+"""Per-install infrastructure: the site file, component manifests and `librarian doctor` (read-only checks)."""

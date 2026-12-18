@@ -1,0 +1,18 @@
+# Component manifest (schema 2) for the Wyoming speech-to-text server. Any Wyoming-compatible server fits (for example
+# a Whisper implementation); this repo does not ship one, so the manifest only says where it must answer.
+schema = 2
+id = "wyoming-stt"
+version = "1.0.0"
+summary = "Wyoming speech-to-text server (any implementation)"
+
+[[config]]
+key = "port"
+type = "port"
+default = 10300
+
+[[health]]
+name = "port"
+title = "Speech-to-text server accepts connections"
+kind = "tcp"
+port = "${port}"
+hint = "Start your Wyoming speech-to-text server on its host."

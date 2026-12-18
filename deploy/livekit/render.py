@@ -1,41 +1,70 @@
 """Render the compose and LiveKit templates from a site config: python deploy/livekit/render.py SITE.toml OUTDIR.
 
-Reads the [deploy] table (see apps/livekit-agent/config.example.toml), fails on a missing or unknown key, and writes
+The keys, their types and defaults come from component.toml (the `deploy.*` entries of [[config]]), the one source the
+doctor reads too; a site may leave out a key that has a default. Reads the [deploy] table (see
+apps/livekit-agent/config.example.toml), fails on a missing or unknown key or a value of the wrong type, and writes
 docker-compose.yaml and livekit.yaml into OUTDIR (not .env: secrets are written by you, mode 0600, never here).
+The type rules (including what counts as a pinned, non-placeholder image digest) are the doctor's: the one module
+libs/librarian-infra/src/librarian_infra/config_types.py, loaded from this checkout.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import sys
 import tomllib
 from pathlib import Path
 from string import Template
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
-KEYS = ("node_ip", "udp_start", "udp_end", "livekit_image", "agent_image", "agent_mem_limit",
-        "shim_port", "client_port", "model_server_url", "model_name", "shim_router_mode")
-PINNED = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")  # the server image only: agent_image is a local build by design (a tag, not checked)
+
+
+def _load_config_types() -> Any:
+    path = HERE.parents[1] / "libs" / "librarian-infra" / "src" / "librarian_infra" / "config_types.py"
+    spec = importlib.util.spec_from_file_location("librarian_infra_config_types", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+config_types = _load_config_types()
+MANIFEST = tomllib.loads((HERE / "component.toml").read_text())
+
+
+def _entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {e["key"].partition(".")[2]: e for e in manifest["config"] if e["key"].startswith("deploy.")}
+
+
+KEYS = tuple(_entries(MANIFEST))
 PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=~-]*")  # substituted into YAML unquoted: nothing else is safe
 OUT = {"docker-compose.yaml.tmpl": "docker-compose.yaml", "livekit.yaml.tmpl": "livekit.yaml"}
 
 
-def render(site: dict[str, object]) -> dict[str, str]:
+def render(site: dict[str, object], manifest: dict[str, Any] | None = None) -> dict[str, str]:
+    entries = _entries(manifest or MANIFEST)
     deploy = site.get("deploy")
     if not isinstance(deploy, dict):
         raise SystemExit("site config has no [deploy] table")
-    missing = [k for k in KEYS if k not in deploy]
-    unknown = [k for k in deploy if k not in KEYS]
+    merged = {**{k: e["default"] for k, e in entries.items() if "default" in e}, **deploy}
+    missing = [k for k in entries if k not in merged]
+    unknown = [k for k in deploy if k not in entries]
     if missing or unknown:
-        raise SystemExit(f"[deploy] missing keys: {missing or 'none'}; unknown keys: {unknown or 'none'}")
-    image = str(deploy["livekit_image"])
-    if not PINNED.fullmatch(image) or set(image.rsplit(":", 1)[1]) == {"0"}:
-        raise SystemExit("[deploy] livekit_image must be pinned by a full digest (image@sha256:<64 hex>), not the "
-                         "all-zero placeholder")
-    values = {k: str(v) for k, v in deploy.items()}
+        choices = {k: "/".join(map(str, entries[k]["values"])) for k in missing if entries[k].get("type") == "enum"}
+        hint = f" (choose one of: {choices})" if choices else ""
+        raise SystemExit(f"[deploy] missing keys: {missing or 'none'}{hint}; unknown keys: {unknown or 'none'}")
+    image = merged["livekit_image"]
+    if config_types.type_problem("image-digest", (), image) is not None:
+        raise SystemExit("[deploy] livekit_image must be pinned by a full digest (image@sha256:<64 hex>), not a "
+                         "placeholder such as all zeros or one repeated character")
+    values = {k: str(v) for k, v in merged.items()}
     if bad := [k for k, v in values.items() if not PLAIN.fullmatch(v)]:
         raise SystemExit(f"[deploy] values must be plain (start with a letter or digit, then letters, digits and "
                          f". _ : / @ + = ~ -): no newline, space, quote or YAML character: {bad}")
+    for k, e in entries.items():
+        if problem := config_types.type_problem(e["type"], tuple(e.get("values", ())), merged[k]):
+            raise SystemExit(f"[deploy] {k} {problem}")
     return {out: Template((HERE / tmpl).read_text()).substitute(values) for tmpl, out in OUT.items()}
 
 

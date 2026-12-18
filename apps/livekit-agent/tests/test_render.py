@@ -72,7 +72,7 @@ def test_given_the_rendered_compose_when_the_sfu_service_is_read_then_it_never_n
 
 def test_given_the_manifest_when_secrets_are_read_then_each_names_its_file_and_the_e2ee_key_is_agent_only():
     manifest = tomllib.loads((ROOT / "deploy" / "livekit" / "component.toml").read_text())
-    secrets = manifest["secrets"]
+    secrets = {v["name"]: v for v in manifest["secrets"]}
     assert {v["file"] for v in secrets.values()} <= {"server.env", "agent.env", "shim.env"}
     assert secrets["LIVEKIT_E2EE_KEY"]["file"] == "agent.env"
     assert secrets["LIVEKIT_KEYS"]["file"] == "server.env"
@@ -83,10 +83,10 @@ def test_given_the_manifest_when_secrets_are_read_then_each_names_its_file_and_t
 
 def test_manifest_lists_config_keys_the_example_provides():
     manifest = tomllib.loads((ROOT / "deploy" / "livekit" / "component.toml").read_text())
-    for key in manifest["config"]["required"]:
-        section, _, name = key.partition(".")
-        assert name in SITE[section], key
-    assert manifest["rollback"]["steps"] and manifest["health"]["checks"]
+    for entry in manifest["config"]:
+        section, _, name = entry["key"].partition(".")
+        assert name in SITE[section], entry["key"]
+    assert manifest["rollback"]["steps"] and manifest["health"]
 
 
 @pytest.mark.parametrize("value", ["x\nevil: 1", "a: b", "a #c", "'q'", '"q"', "{a}", "[a]", "a, b", "&anchor", "*alias",
@@ -128,7 +128,70 @@ def test_given_the_example_values_when_rendered_then_every_value_is_plain_and_th
     assert yaml.safe_load(out["livekit.yaml"])["rtc"]["node_ip"] == SITE["deploy"]["node_ip"]
 
 
-def test_given_the_manifest_when_required_deploy_keys_are_read_then_they_are_exactly_the_keys_render_requires():
+def test_given_the_manifest_when_the_templates_are_read_then_every_placeholder_is_a_manifest_key():
+    import string
+    names = set()
+    for tmpl in ("docker-compose.yaml.tmpl", "livekit.yaml.tmpl"):
+        text = (ROOT / "deploy" / "livekit" / tmpl).read_text()
+        names |= {m.group("braced") or m.group("named") for m in string.Template.pattern.finditer(text)
+                  if m.group("braced") or m.group("named")}
+    assert names <= set(render_mod.KEYS)
+
+
+def test_given_a_site_without_the_router_mode_when_rendered_then_it_is_refused_not_defaulted():
+    # hedged can send utterance text to a hosted router: the operator must choose it, never inherit it
+    deploy = {k: v for k, v in SITE["deploy"].items() if k != "shim_router_mode"}
+    with pytest.raises(SystemExit) as e:
+        render_mod.render({"deploy": deploy})
+    msg = str(e.value)
+    assert "shim_router_mode" in msg and all(v in msg for v in ("hedged", "hosted", "local", "off"))
     manifest = tomllib.loads((ROOT / "deploy" / "livekit" / "component.toml").read_text())
-    deploy = {k.partition(".")[2] for k in manifest["config"]["required"] if k.startswith("deploy.")}
-    assert deploy == set(render_mod.KEYS)
+    entry = next(e for e in manifest["config"] if e["key"] == "deploy.shim_router_mode")
+    assert entry["required"] is True and "default" not in entry
+
+
+def test_given_a_manifest_default_when_rendered_then_a_site_may_leave_the_key_out():
+    # defaults are still read from the manifest for keys that have one
+    manifest = tomllib.loads((ROOT / "deploy" / "livekit" / "component.toml").read_text())
+    next(e for e in manifest["config"] if e["key"] == "deploy.client_port")["default"] = 8088
+    deploy = {k: v for k, v in SITE["deploy"].items() if k != "client_port"}
+    assert "8088" in render_mod.render({"deploy": deploy}, manifest)["docker-compose.yaml"]
+
+
+def test_given_a_manifest_with_another_required_key_when_rendered_then_the_key_is_required_and_typed():
+    # The manifest is the one source of the required keys: change it and render follows.
+    manifest = tomllib.loads((ROOT / "deploy" / "livekit" / "component.toml").read_text())
+    manifest["config"].append({"key": "deploy.extra_port", "type": "port", "required": True})
+    with pytest.raises(SystemExit, match="extra_port"):
+        render_mod.render(SITE, manifest)
+    ok = {"deploy": {**SITE["deploy"], "extra_port": 80}}
+    assert render_mod.render(ok, manifest)
+    bad = {"deploy": {**SITE["deploy"], "extra_port": 70000}}
+    with pytest.raises(SystemExit, match="extra_port"):
+        render_mod.render(bad, manifest)
+
+
+def test_given_an_unknown_deploy_key_when_rendered_then_it_is_refused_by_name():
+    with pytest.raises(SystemExit, match="surprise"):
+        render_mod.render({"deploy": {**SITE["deploy"], "surprise": "x"}})
+
+
+def test_given_a_wrongly_typed_deploy_value_when_rendered_then_it_is_refused():
+    with pytest.raises(SystemExit, match="udp_start"):
+        render_mod.render({"deploy": {**SITE["deploy"], "udp_start": 70000}})
+    with pytest.raises(SystemExit, match="shim_router_mode"):
+        render_mod.render({"deploy": {**SITE["deploy"], "shim_router_mode": "sometimes"}})
+
+
+@pytest.mark.parametrize("digest", ["a" * 64, "f" * 64, "1" * 64, "0" * 64, "ab" * 31 + "a", "ab" * 32 + "a", "AB" * 32,
+                                    "0123456789abcdef" * 4, "ab12" * 16])
+@pytest.mark.parametrize("repo", ["livekit/x", "", "livekit/x:tag"])
+def test_given_any_image_when_rendered_then_render_refuses_exactly_what_the_doctor_refuses(repo, digest):
+    image = f"{repo}@sha256:{digest}"
+    doctor_refuses = render_mod.config_types.type_problem("image-digest", (), image) is not None
+    try:
+        render_mod.render({"deploy": {**SITE["deploy"], "livekit_image": image}})
+        render_refuses = False
+    except SystemExit:
+        render_refuses = True
+    assert render_refuses == doctor_refuses
