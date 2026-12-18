@@ -15,10 +15,10 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).parent))
-import augment  # noqa: E402
-from family import RUN  # noqa: E402
+import augment
+from family import RUN
 
-from librarian_voice.speakerid.embedders import load_embedder  # noqa: E402
+from librarian_voice.speakerid.embedders import load_embedder
 
 
 LIGHT = ["clean", "far_field", "tv_10db", "living_room", *augment.CROPS]  # model comparison under load

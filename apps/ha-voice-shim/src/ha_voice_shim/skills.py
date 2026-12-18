@@ -108,7 +108,7 @@ class Skills:
         a private or off-the-record turn (a timer then lives in memory only)."""
         try:
             if skill == "timer":
-                return self._timer(params, text, no_store, private or no_store)
+                return self._timer(params, text, no_store=no_store, ephemeral=private or no_store)
             if skill in self.handlers:
                 return self.handlers[skill](params, text)
         except HaError as e:
@@ -120,7 +120,7 @@ class Skills:
         return declined(skill, "no shim skill")
 
     # ------------------------------------------------------------------ timers
-    def _timer(self, params: dict[str, Any], text: str, no_store: bool = False,
+    def _timer(self, params: dict[str, Any], text: str, *, no_store: bool = False,
                ephemeral: bool = False) -> SkillResult:
         a = plan_action("timer", False, params, text)
         if a.kind == "clarify":

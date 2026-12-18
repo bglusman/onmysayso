@@ -25,7 +25,7 @@ def test_tcp_reachable_true_for_a_listener_false_for_a_closed_port():
 
 def test_gemini_session_sends_realtime_audio_and_end():
     class WS:
-        sent: list[str] = []
+        sent: list[str] = []  # noqa: RUF012 - class-level state of a test double, read by the test
 
         async def send(self, m):
             self.sent.append(m)

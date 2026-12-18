@@ -62,7 +62,7 @@ HERMES_ERRORS = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyEr
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Hermes answers on the first response: a redirect would re-send the bearer key to another place."""
 
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002 - urllib override
         return None
 
 
@@ -97,7 +97,7 @@ MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is 
 
 
 def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None,
-         hermes: HermesBackend | None = None, actuate: bool = True,
+         hermes: HermesBackend | None = None, *, actuate: bool = True,
          identity: IdentityRuntime | None = None) -> dict[str, Any]:
     """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology.
 
@@ -260,7 +260,7 @@ def sse_chunks(completion: dict[str, Any]) -> bytes:
 
 
 def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None, turn: Turn | None,
-            room: bool = False, access: TurnAccess | None = None) -> dict[str, Any]:
+            *, room: bool = False, access: TurnAccess | None = None) -> dict[str, Any]:
     """The LLM path: HA's tools (allowlisted) plus the shim's own read tools, which the shim runs and feeds back.
     ``access``: the tier of a tool-result follow-up (no ``turn``); a new turn's own tier is ``turn.access``."""
     shim = fast.tools if fast is not None else None
@@ -340,7 +340,7 @@ def _now() -> str:
 def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
                  hermes: HermesBackend | None = None, identity: IdentityRuntime | None = None) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, obj: Any, status: int = 200, ndjson: bool = False) -> None:
+        def _send(self, obj: Any, status: int = 200, *, ndjson: bool = False) -> None:
             data = (json.dumps(obj) + ("\n" if ndjson else "")).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/x-ndjson" if ndjson else "application/json")
@@ -361,7 +361,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
                 return {}
             return d if isinstance(d, dict) else {}
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/api/tags":
                 self._send({"models": [{"name": MODEL_NAME, "model": MODEL_NAME, "modified_at": _now(), "size": 0,
                                         "digest": "librarian-shim", "details": {}}]})
@@ -372,7 +372,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             else:
                 self._send({"error": "not found"}, 404)
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             try:
                 body = self._body()
             except BadBody:
@@ -399,7 +399,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             else:
                 self._send({"error": "not found"}, 404)
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # no request bodies, no headers
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ARG002 - no request bodies, no headers
             log.info("%s %s", self.command, self.path)
 
     return Handler

@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from librarian_providers.local import studio_key, tcp_reachable  # noqa: F401  (agent and tests use them here)
+from librarian_providers.local import studio_key, tcp_reachable
 from librarian_router.factory import FallbackRouter, make_hosted_router, make_local_router  # noqa: F401  (demo and tests)
 
 log = logging.getLogger(__name__)
@@ -201,7 +201,7 @@ class FallbackLLM:
                 if started:
                     return
                 raise RuntimeError("empty reply")
-            except Exception as e:  # noqa: BLE001 - fallback stage, error logged
+            except Exception as e:
                 if started:
                     raise
                 log.warning("LLM %s failed, using %s: %s", self.primary.name, self.fallback.name, e)

@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-import augment  # noqa: E402
-from family import RUN  # noqa: E402
+import augment
+from family import RUN
 
-from librarian_voice.speakerid.evaluation import Trial, by_tag, calibrate, eer, metrics  # noqa: E402
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role  # noqa: E402
+from librarian_voice.speakerid.evaluation import Trial, by_tag, calibrate, eer, metrics
+from librarian_voice.speakerid.policy import Policy, ProfileStore, Role
 
 ROLES = {"adult1": Role.ADULT, "adult2": Role.ADULT, "child1": Role.CHILD, "child2": Role.CHILD, "teen": Role.TEEN}
 # These trials give every non-household speaker Trial(None, None): there are no unenrolled-child trials, so the
@@ -150,7 +150,7 @@ def run_model(model: str, md: list[str], out: dict, full: bool) -> None:
 def main(models: list[str]) -> None:
     out: dict = {}
     md: list[str] = ["# voice-id synthetic results (auto-generated)\n"]
-    for i, m in enumerate(models):
+    for m in models:
         run_model(m, md, out, full=True)
     (RUN / "results.json").write_text(json.dumps(out, indent=1))
     (RUN / "results.md").write_text("\n".join(md))

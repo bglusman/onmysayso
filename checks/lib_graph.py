@@ -20,6 +20,7 @@ PREFIX = "librarian-"
 # Files outside libs/ whose change re-runs every standalone lib job (the gate itself and the workspace root).
 GATE = ("scripts/check", "checks/lib_graph.py", "pyproject.toml", "uv.lock", ".github/workflows/ci.yml")
 ROW = re.compile(r"^\|\s*`(librarian-[a-z]+)`[^|]*\|\s*([^|]*)\|")
+APP_ROW = re.compile(r"^\|\s*app\s+`([a-z-]+)`[^|]*\|\s*([^|]*)\|")
 
 
 def declared(root: Path = ROOT) -> dict[str, set[str]]:
@@ -44,6 +45,42 @@ def documented(root: Path = ROOT) -> dict[str, set[str]]:
         if m := ROW.match(line):
             cell = m.group(2).strip()
             out[m.group(1)] = set() if cell in ("-", "") else {PREFIX + d.strip() for d in cell.split(",")}
+    return out
+
+
+def _internal(data: dict, py: Path, apps: set[str]) -> set[str]:
+    deps = {re.split(r"[\s<>=!~\[;]", d, maxsplit=1)[0] for d in data["project"].get("dependencies", [])}
+    internal = {d for d in deps if d.startswith(PREFIX) or d in apps}
+    sources = data.get("tool", {}).get("uv", {}).get("sources", {})
+    missing = [d for d in internal if sources.get(d) != {"workspace": True}]
+    if missing:
+        raise ValueError(f"{py}: {missing} need `{{ workspace = true }}` in [tool.uv.sources]")
+    return internal
+
+
+def declared_apps(root: Path = ROOT) -> dict[str, set[str]]:
+    """app dir name -> internal deps (libs and other apps) from [project].dependencies of apps/*/pyproject.toml."""
+    pys = sorted((root / "apps").glob("*/pyproject.toml"))
+    apps = {py.parent.name for py in pys}
+    return {py.parent.name: _internal(tomllib.loads(py.read_text()), py, apps) for py in pys}
+
+
+def documented_apps(root: Path = ROOT) -> dict[str, set[str]]:
+    """app -> deps from the `app` rows of docs/STRUCTURE.md. A short name is a lib (`voice` = librarian-voice) or an
+    app; `none` is no deps and `all libs except X, Y` is every documented lib but those."""
+    libs = documented(root)
+    out = {}
+    for line in (root / "docs" / "STRUCTURE.md").read_text().splitlines():
+        if not (m := APP_ROW.match(line)):
+            continue
+        cell = m.group(2).strip()
+        if cell in ("-", "", "none"):
+            out[m.group(1)] = set()
+        elif cell.startswith("all libs except"):
+            skip = {PREFIX + d.strip() for d in cell.removeprefix("all libs except").split(",")}
+            out[m.group(1)] = set(libs) - skip
+        else:
+            out[m.group(1)] = {PREFIX + d if PREFIX + d in libs else d for d in (x.strip() for x in cell.split(","))}
     return out
 
 

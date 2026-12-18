@@ -56,7 +56,7 @@ def test_upstream_failure_becomes_a_spoken_apology():
 
 
 def test_off_list_tool_call_never_leaves_the_shim():
-    up = lambda b: {"choices": [{"message": {"tool_calls": [  # noqa: E731
+    up = lambda b: {"choices": [{"message": {"tool_calls": [
         {"function": {"name": "cover__HassOpenCover", "arguments": "{}"}}]}}]}
     srv, base = start(up)
     try:

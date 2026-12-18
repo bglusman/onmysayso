@@ -19,10 +19,10 @@ import soundfile as sf
 import soxr
 
 sys.path.insert(0, str(Path(__file__).parent))
-from family import utterances  # noqa: E402
-from real_eval import SR, clips, load_roles  # noqa: E402
+from family import utterances
+from real_eval import SR, clips, load_roles
 
-from librarian_voice.speakerid.policy import assert_outside_git  # noqa: E402
+from librarian_voice.speakerid.policy import assert_outside_git
 
 ENGINES = {"chatterbox": "mlx-community/chatterbox-turbo-4bit", "qwen3": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit"}
 

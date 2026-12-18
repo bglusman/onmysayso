@@ -308,7 +308,7 @@ class Connection:
             await self.send_msg(m.ReplyDone(turn_id, "complete"))
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # a bug here must end the turn visibly, not hang the page
+        except Exception as e:  # noqa: BLE001 - a bug here must end the turn visibly, not hang the page
             log.error("reply failed: %s", type(e).__name__)
             self.reply_turn = None
             await self.error("internal", "the mock failed to answer", turn_id=turn_id, count=False)

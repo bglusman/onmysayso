@@ -22,7 +22,7 @@ def test_offered_tools_are_filtered_to_the_allowlist():
 
 def test_no_lock_climate_cover_or_switch_tool_is_allowed():
     for bad in ("climate__HassClimateSetTemperature", "cover__HassOpenCover", "HassCloseCover", "HassLockUnlock", "todo__HassListAddItem",
-                "intent__HassCancelAllTimers", "assist_satellite__broadcast", "media_player__play_media", "script__reboot_everything"):  # noqa: E501
+                "intent__HassCancelAllTimers", "assist_satellite__broadcast", "media_player__play_media", "script__reboot_everything"):
         assert bad not in ALLOWED_TOOLS
 
 

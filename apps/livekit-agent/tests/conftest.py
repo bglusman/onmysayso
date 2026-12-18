@@ -6,9 +6,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from lkhelpers import ENV, RAW  # noqa: E402
+from lkhelpers import ENV, RAW
 
-from livekit_agent.config import parse_config  # noqa: E402
+from livekit_agent.config import parse_config
 
 
 @pytest.fixture

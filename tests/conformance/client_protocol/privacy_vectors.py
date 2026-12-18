@@ -17,7 +17,7 @@ VECTORS = [
     "(private)", "private.", "private,", "“off the record”", "off the record…", "private—don't", "«private»",
     "keep this private", "off the　record", "off the record", "off the\x85record", "off the\x1frecord",
     # characters that Python treats as boundaries and a naive tokenizer as letters (probes from a review)
-    "keep this private।", "off the record،", "private﻿", "\U0001f512️private", "private​", "​private",
+    "keep this private।", "off the record،", "private﻿", "\U0001f512️private", "private\u200b", "\u200bprivate",
     "privaté", "priv́ate", "́private", "private‍", "private⃣", "private。", "private，", "private؟",
     "private\U0001f512", "\U0001f512private",
     # symbols and unassigned code points that Python's \w calls boundaries (second set of probes)

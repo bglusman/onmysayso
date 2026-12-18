@@ -84,7 +84,7 @@ def test_replay_reproduces_live_decisions_and_honours_new_threshold(monkeypatch,
     sc = [{"timer": 0.75, "recipe": 0.1}, {"timer": 0.65, "recipe": 0.1},
           {"timer": 0.3, "recipe": 0.2}]
     live = []
-    for r, s in zip(rows, sc):
+    for r, s in zip(rows, sc, strict=True):
         skill, amb = decide(s)
         hint = r["kind"] == "ambiguous"
         live.append(RouteResult(skill, s, extract_params(skill, r["text"]), amb or hint, 5.0, 0.0,

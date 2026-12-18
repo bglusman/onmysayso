@@ -108,7 +108,7 @@ class Announcer:
         return False
 
 
-def announcement(label: str, late: bool = False) -> str:
+def announcement(label: str, *, late: bool = False) -> str:
     """The short sentence. An empty label (an off-the-record timer) gives a plain 'Your timer is done.'"""
     name = f"{label} " if label else ""
     return f"Your {name}timer is done{' (late)' if late else ''}."
@@ -133,7 +133,7 @@ class TimerScheduler:
 
     def __init__(self, db_path: Path | str, announce: Callable[[str], Any] | None = None,
                  config: AnnounceConfig | None = None, clock: Callable[[], float] = time.time,
-                 can_deliver: bool = True) -> None:
+                 *, can_deliver: bool = True) -> None:
         self.config = config or AnnounceConfig()
         self.can_deliver = can_deliver  # False: HA is in dry-run or has no token, so nothing would really be sent
         self._announce, self._clock = announce, clock
@@ -220,7 +220,7 @@ class TimerScheduler:
             return db.execute("SELECT id, label FROM timers WHERE state = 'pending' AND due > ? AND due <= ? ORDER BY due",
                               (self._floor(), self._clock())).fetchall()
 
-    def tick(self, late: bool = False) -> int:
+    def tick(self, *, late: bool = False) -> int:
         """Fire every timer that is due. Returns how many this call fired. ``late`` marks the startup catch-up."""
         n = 0
         if late and not self.can_announce:
@@ -233,7 +233,7 @@ class TimerScheduler:
                 if not claimed:
                     continue
                 n += 1
-                text = announcement(label, late)
+                text = announcement(label, late=late)
                 self.fired.append(text)
                 self._send(text)
         return n

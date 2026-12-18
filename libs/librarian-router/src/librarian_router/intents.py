@@ -37,11 +37,11 @@ def params_match(gold: dict[str, Any], pred: dict[str, Any]) -> bool:
 
 
 def score(rows: list[dict[str, Any]], res: list[RouteResult]) -> dict[str, Any]:
-    skill_rows = [(r, o) for r, o in zip(rows, res) if r["kind"] == "skill"]
-    nonskill = [(r, o) for r, o in zip(rows, res) if r["kind"] != "skill"]
-    amb = [(r, o) for r, o in zip(rows, res) if r["kind"] == "ambiguous"]
-    opn = [(r, o) for r, o in zip(rows, res) if r["kind"] == "open"]
-    correct = [o.skill == r["skill"] for r, o in zip(rows, res)]
+    skill_rows = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] == "skill"]
+    nonskill = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] != "skill"]
+    amb = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] == "ambiguous"]
+    opn = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] == "open"]
+    correct = [o.skill == r["skill"] for r, o in zip(rows, res, strict=True)]
     routed_ok = [(r, o) for r, o in skill_rows if o.skill == r["skill"]]
     lat = np.array([o.latency_ms for o in res])
     m = {
@@ -69,8 +69,8 @@ def sweep(rows: list[dict[str, Any]], res: list[RouteResult]) -> dict[str, Any]:
     out = {}
     for th in (0.4, 0.5, 0.6, 0.7, 0.8):
         preds = [decide(o.scores, threshold=th)[0] for o in res]
-        sk = [p == r["skill"] for r, p in zip(rows, preds) if r["kind"] == "skill"]
-        ns = [p is not None for r, p in zip(rows, preds) if r["kind"] != "skill"]
+        sk = [p == r["skill"] for r, p in zip(rows, preds, strict=True) if r["kind"] == "skill"]
+        ns = [p is not None for r, p in zip(rows, preds, strict=True) if r["kind"] != "skill"]
         out[str(th)] = {"skill_recall": round(float(np.mean(sk)), 3),
                         "false_fast_path_rate": round(float(np.mean(ns)), 3)}
     return out

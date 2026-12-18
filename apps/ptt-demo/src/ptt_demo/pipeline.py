@@ -216,7 +216,7 @@ class Assistant:
     def _llm_tokens(self, text: str, private: bool, t: TurnLog, t0: float) -> Iterator[str]:
         llm = self.c.local_llm if private or self.c.llm is None else self.c.llm
         order = [llm] + ([self.c.local_llm] if llm is not self.c.local_llm and self.c.local_llm else [])
-        for i, m in enumerate(order):
+        for m in order:
             if m is None:
                 continue
             try:

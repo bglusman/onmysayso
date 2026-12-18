@@ -16,7 +16,7 @@ import soundfile as sf
 import soxr
 
 sys.path.insert(0, str(Path(__file__).parent))
-from family import REF_TEXT, RUN, SPEAKERS, SR, utterances  # noqa: E402
+from family import REF_TEXT, RUN, SPEAKERS, SR, utterances
 
 DESIGN = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit"
 BASE = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit"

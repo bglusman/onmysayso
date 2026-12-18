@@ -38,9 +38,9 @@ def fast_path(p: dict[str, float], tau: float, nu: float) -> str | None:
 
 
 def rates(rows: list[dict[str, Any]], preds: list[str | None]) -> dict[str, Any]:
-    sk = [(r, p) for r, p in zip(rows, preds) if r["kind"] == "skill"]
-    false_skill = sum(p is not None and p != r["skill"] for r, p in zip(rows, preds))
-    correct = sum(p == r["skill"] for r, p in zip(rows, preds))
+    sk = [(r, p) for r, p in zip(rows, preds, strict=True) if r["kind"] == "skill"]
+    false_skill = sum(p is not None and p != r["skill"] for r, p in zip(rows, preds, strict=True))
+    correct = sum(p == r["skill"] for r, p in zip(rows, preds, strict=True))
     rec = sum(p == r["skill"] for r, p in sk)
     return {"n": len(rows), "false_skill": false_skill, "false_skill_rate": round(false_skill / len(rows), 3),
             "acc": round(correct / len(rows), 3), "acc_ci": wilson(correct, len(rows)),
@@ -66,7 +66,7 @@ def tune(out: str, reuse: bool = False) -> None:
                 grid.append({"variant": v, "tau": tau, "nu": nu, **{k: m[k] for k in
                              ("false_skill", "false_skill_rate", "recall", "acc")}})
     ok = [g for g in grid if g["recall"] >= floor]
-    key = lambda g: (g["false_skill"], -g["recall"], g["tau"], g["nu"])  # noqa: E731
+    key = lambda g: (g["false_skill"], -g["recall"], g["tau"], g["nu"])
     res = {"n_tune_rows": len(rows), "baseline_v0_t0.7_nu1": base, "recall_floor": round(floor, 3),
            "best": min(ok, key=key), "grid": grid,
            "per_variant_best": {v: min([g for g in ok if g["variant"] == v], key=key, default=None)
@@ -98,7 +98,7 @@ def final(variant: str, tau: float, nu: float, runs: int, out: str) -> None:
                 r.fit([x["text"] for x in dev], [x["skill"] for x in dev])
             got = [r.route(x["text"]) for x in ev]
             ms += [g.latency_ms for g in got]
-            sub = {s: [(x, g) for x, g in zip(ev, got) if s == "all" or x["split"] == s]
+            sub = {s: [(x, g) for x, g in zip(ev, got, strict=True) if s == "all" or x["split"] == s]
                    for s in ("test", "hard", "all")}
             run = {s: {**rates([x for x, _ in v], [g.skill for _, g in v]),
                        "metrics": {k: metrics([x for x, _ in v], [g for _, g in v])[k] for k in (
@@ -106,7 +106,7 @@ def final(variant: str, tau: float, nu: float, runs: int, out: str) -> None:
                            "ambiguity_detection", "wrong_skill_rate", "false_fast_path_rate")}}
                    for s, v in sub.items()}
             run["errors"] = [{"text": x["text"], "split": x["split"], "gold": x["skill"], "pred": g.skill}
-                             for x, g in zip(ev, got) if g.skill != x["skill"]]
+                             for x, g in zip(ev, got, strict=True) if g.skill != x["skill"]]
             per_run.append(run)
         res["arms"][name] = {"runs": per_run, "latency": lat(ms)}
         print(name, per_run[0]["all"]["acc"], per_run[0]["all"]["false_skill_rate"], lat(ms), flush=True)

@@ -34,7 +34,7 @@ def cue_z(feats: list[dict[str, float]], words: list[str], fw: bool) -> dict[str
     z = {c: zscores([f[c] for f in feats]) for c in CUES}
     if fw:
         for c in ("dur", "pause"):
-            z[c] = [min(v, 0.0) if w in FUNCTION_WORDS else v for v, w in zip(z[c], words)]
+            z[c] = [min(v, 0.0) if w in FUNCTION_WORDS else v for v, w in zip(z[c], words, strict=False)]
     return z
 
 

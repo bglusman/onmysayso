@@ -25,10 +25,10 @@ import soundfile as sf
 import soxr
 
 sys.path.insert(0, str(Path(__file__).parent))
-from experiments import COLS, bucket, table  # noqa: E402
+from experiments import COLS, bucket, table
 
-from librarian_voice.speakerid.evaluation import Trial, by_tag, metrics  # noqa: E402
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role  # noqa: E402
+from librarian_voice.speakerid.evaluation import Trial, by_tag, metrics
+from librarian_voice.speakerid.policy import Policy, ProfileStore, Role
 
 SR = 16000
 CHUNK_S = 4.0  # long recordings are cut into windows of at most this length (an utterance-sized unit)

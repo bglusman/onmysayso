@@ -113,7 +113,7 @@ async def test_given_a_missing_key_when_the_agent_joins_an_encrypted_room_then_i
 
 
 class _FakeRoom:
-    instances: list = []
+    instances: list = []  # noqa: RUF012 - class-level state of a test double, read by the test
 
     def __init__(self):
         self.connected = []
@@ -180,7 +180,7 @@ def test_given_a_plaintext_room_when_room_options_are_built_then_the_defaults_ar
 
 
 class _FakeSession:
-    instances: list = []
+    instances: list = []  # noqa: RUF012 - class-level state of a test double, read by the test
 
     def __init__(self):
         self.started = []

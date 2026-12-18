@@ -200,10 +200,10 @@ def test_long_replies_are_cut_for_speech():
 # ------------------------------------------------------------------ the HTTP call
 
 class _Fake(http.server.BaseHTTPRequestHandler):
-    seen: list = []
+    seen: list = []  # noqa: RUF012 - class-level state of a test double, read by the test
     mode = "ok"
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         _Fake.seen.append((self.path, self.headers.get("Authorization"), body))
         if _Fake.mode == "redirect":

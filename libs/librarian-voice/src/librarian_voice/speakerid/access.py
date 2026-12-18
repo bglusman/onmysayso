@@ -224,7 +224,7 @@ def _standing(cfg: IdentityConfig, label: str, role: Role) -> str:
     return cfg.standing.get(label) or ROLE_PROFILE[role]
 
 
-def _other_adult_not_owner(cfg: IdentityConfig, d: Decision, adult_pure: bool, roles: Mapping[str, Role]) -> bool:
+def _other_adult_not_owner(cfg: IdentityConfig, d: Decision, *, adult_pure: bool, roles: Mapping[str, Role]) -> bool:
     """A pure match for ANOTHER enrolled adult: the owner is not verified, so owner standing is not kept even when the
     owner's own windows are too noisy to prove a mismatch (continuous speech has no noise floor to read)."""
     return bool(adult_pure and cfg.owner and cfg.owner in roles and d.label != cfg.owner)
@@ -262,7 +262,7 @@ def enforce_access(cfg: IdentityConfig, d: Decision | None, roles: Mapping[str, 
             return TurnAccess(prof, caps, dp, "voice_raise", d.label, "adult_match_pure")
         return base
     # personal device: a voice may only lower
-    if cfg.degrade_on_non_owner and (_owner_clearly_absent(cfg, d, roles, policy) or _other_adult_not_owner(cfg, d, adult_pure, roles)):
+    if cfg.degrade_on_non_owner and (_owner_clearly_absent(cfg, d, roles, policy) or _other_adult_not_owner(cfg, d, adult_pure=adult_pure, roles=roles)):
         # another enrolled adult is a known person but not this device's owner; anyone else is unknown
         return base.lower_to("household" if adult_pure else "unknown", "voice_lower", d.label if adult_pure else None,
                              "clear_non_owner" if not adult_pure else "not_the_owner")
@@ -309,7 +309,7 @@ def restore_via_factor(access: TurnAccess, cfg: IdentityConfig, factor: "Any", *
         return access
     try:
         ok = bool(factor.confirm("restore_device_tier", device=device, person=cfg.owner))
-    except Exception:  # noqa: BLE001 - a broken factor must not restore anything; logged
+    except Exception:
         log.exception("second factor failed while restoring a tier")
         return access
     if not ok:

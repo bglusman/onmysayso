@@ -45,7 +45,7 @@ class SpeakerIdStep:
             return Decision.fail_closed("identity_off"), None
         try:
             r = _windows.assess(samples, self.embed, self.store, self.policy, self.windows, rate)
-        except Exception:  # noqa: BLE001 - a broken model or decision must not leak a guess; logged, then fail closed
+        except Exception:
             log.exception("speaker embedding failed; resolving to restricted")
             return Decision.fail_closed("embed_error"), None
         return r.decision, r.embedding
@@ -64,12 +64,12 @@ class SpeakerIdStep:
         d, emb = self._identify(samples, rate)
         try:
             self.ledger.record(transcript, d, device=self.device)
-        except Exception:  # noqa: BLE001 - no entry means the shim resolves restricted; logged, transcript still flows
+        except Exception:
             log.exception("identity ledger record failed; the turn will resolve to restricted")
         if self.learn is not None:
             try:
                 self.learn.observe(self.mode, d.label, emb)
-            except Exception:  # noqa: BLE001 - learning must never cost a turn; logged
+            except Exception:
                 log.exception("learn hook failed")
         release(transcript)
         return d

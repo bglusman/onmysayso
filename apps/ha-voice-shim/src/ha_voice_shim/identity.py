@@ -81,7 +81,7 @@ class IdentityRuntime:
                 self.remember(messages, access)
                 return access
             return self.recall(messages)
-        except Exception:  # noqa: BLE001 - never guess upward; logged
+        except Exception:
             log.exception("identity failed, restricting the turn")
             return self.restricted("error")
 
@@ -95,7 +95,7 @@ class IdentityRuntime:
             if self.ledger is not None:
                 d = self.ledger.claim(text, device=self.device).decision
             res = resolve_access(self.cfg, d, self.roles, self.policy)
-        except Exception:  # noqa: BLE001 - identity must never cost a turn or guess upward; logged
+        except Exception:
             log.exception("identity resolution failed")
             base = device_access(self.cfg)
             return base if self.cfg.mode == IdentityMode.LEARN else base.lower_to("unknown", "voice_lower", None, "error")

@@ -4,14 +4,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from experiments import COLS, UNENROLLED_CHILD_CAVEAT, Data, table  # noqa: E402
+from experiments import COLS, UNENROLLED_CHILD_CAVEAT, Data, table
 
-from librarian_voice.speakerid.evaluation import calibrate, metrics  # noqa: E402
+from librarian_voice.speakerid.evaluation import calibrate, metrics
 
 model = sys.argv[1] if len(sys.argv) > 1 else "redimnet2_b3"
 D = Data(model)
 st, _ = D.enroll_store(30, 0)
-clean = lambda ts: [t for t in ts if t.tags[0] == "clean"]  # noqa: E731
+clean = lambda ts: [t for t in ts if t.tags[0] == "clean"]
 even, odd = D.trials(st, 0, crops=True), D.trials(st, 1, crops=True)
 rows = {}
 for name, cal in (("pooled calibration", even), ("clean-only calibration", clean(even))):

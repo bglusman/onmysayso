@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # ws_client.py; test dirs have no __init__ (importlib mode)
-from ws_client import LOOPBACK_HOSTS, env_flag, host_of, page_origin  # noqa: E402
+from ws_client import LOOPBACK_HOSTS, env_flag, host_of, page_origin
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

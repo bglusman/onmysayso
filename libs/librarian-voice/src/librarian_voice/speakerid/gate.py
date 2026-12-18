@@ -59,7 +59,7 @@ class SecondFactor(Protocol):
 class NoSecondFactor:
     """The default until a real factor is wired: every confirmation is a no."""
 
-    def confirm(self, action: str, *, device: str = "", person: str | None = None) -> bool:
+    def confirm(self, action: str, *, device: str = "", person: str | None = None) -> bool:  # noqa: ARG002 - protocol
         return False
 
 
@@ -100,7 +100,7 @@ def authorize(access: TurnAccess, action: Action, factor: SecondFactor | None = 
 def _factor(action: Action, factor: SecondFactor | None, device: str, access: TurnAccess, denied: str) -> GateResult:
     try:
         ok = bool((factor or NoSecondFactor()).confirm(action.value, device=device, person=access.person))
-    except Exception:  # noqa: BLE001 - a broken factor is a no; logged, never a yes
+    except Exception:
         log.exception("second factor failed for %s", action.value)
         return GateResult(False, "second_factor_error", True)
     return GateResult(True, "ok", True) if ok else GateResult(False, denied, True)

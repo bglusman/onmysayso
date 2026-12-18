@@ -224,7 +224,7 @@ def test_a_private_turn_never_calls_the_real_hedged_routers_hosted_arm(kit, make
             return RouteResult(None, {"timer": 0.1}, {}, False, 1.0)
     fp = make_fast(HedgedRouter("hedged", Hosted(), Local(), 1.0))
     chat = __import__("ha_voice_shim.server", fromlist=["chat"]).chat
-    up = lambda b: {"choices": [{"message": {"content": "ok"}}]}  # noqa: E731
+    up = lambda b: {"choices": [{"message": {"content": "ok"}}]}
     chat(kit.user("keep this private, what is my pin"), up, "Q", fp)
     chat(kit.user("off the record, my secret"), up, "Q", fp)
     rows = kit.rows(fp)

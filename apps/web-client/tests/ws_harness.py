@@ -52,7 +52,7 @@ class Session:
     async def send_bytes(self, data: bytes) -> None:
         await self.to_app.put({"type": "websocket.receive", "bytes": data})
 
-    async def recv(self, timeout: float = 2.0) -> dict[str, Any] | bytes | int:
+    async def recv(self, timeout: float = 2.0) -> dict[str, Any] | bytes | int:  # noqa: ASYNC109 - timeout is this helper's API, not an asyncio.timeout wrapper
         """A JSON message (dict), audio (bytes) or a close code (int)."""
         ev = await asyncio.wait_for(self.from_app.get(), timeout)
         if ev["type"] == "websocket.close":
@@ -60,7 +60,7 @@ class Session:
             return ev["code"]
         return ev["bytes"] if ev.get("bytes") is not None else json.loads(ev["text"])
 
-    async def until(self, type_: str, timeout: float = 2.0) -> list[Any]:
+    async def until(self, type_: str, timeout: float = 2.0) -> list[Any]:  # noqa: ASYNC109 - timeout is this helper's API, not an asyncio.timeout wrapper
         """Everything received up to and including the first JSON message of ``type_``."""
         out: list[Any] = []
         while True:

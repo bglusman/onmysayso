@@ -185,11 +185,11 @@ def _evaluate(name: str, rows: list[dict[str, Any]], do_record: bool,
     m["fit_cost_usd"] = round(fit_cost, 6)
     m["errors"] = [
         {"text": r["text"], "gold": r["skill"], "pred": o.skill, "amb": o.ambiguous}
-        for r, o in zip(test, full) if o.skill != r["skill"]
+        for r, o in zip(test, full, strict=True) if o.skill != r["skill"]
     ]
     m["param_misses"] = [
         {"text": r["text"], "gold": r["params"], "pred": o.params}
-        for r, o in zip(test, full)
+        for r, o in zip(test, full, strict=True)
         if r["kind"] == "skill" and o.skill == r["skill"] and not params_match(r["params"], o.params)
     ]
     m["spent_usd_uncached"] = round(getattr(router, "spent", 0.0), 6)

@@ -34,14 +34,14 @@ def metrics(rows: list[dict[str, Any]], res: list[RouteResult]) -> dict[str, Any
     m = score(rows, res)
     gold_ft = [r["kind"] != "skill" for r in rows]
     pred_ft = [o.skill is None for o in res]
-    tp = sum(g and p for g, p in zip(gold_ft, pred_ft))
+    tp = sum(g and p for g, p in zip(gold_ft, pred_ft, strict=True))
     m["fallthrough_precision"] = round(tp / max(1, sum(pred_ft)), 3)
     m["fallthrough_recall"] = round(tp / max(1, sum(gold_ft)), 3)
     m["ambiguity_rate"] = round(float(np.mean([o.ambiguous for o in res])), 3)
     m["false_skill_rate"] = round(float(np.mean([o.skill is not None and o.skill != r["skill"]
-                                                 for r, o in zip(rows, res)])), 3)
+                                                 for r, o in zip(rows, res, strict=True)])), 3)
     m["errors"] = [{"text": r["text"], "gold": r["skill"], "pred": o.skill, "amb": o.ambiguous}
-                   for r, o in zip(rows, res) if o.skill != r["skill"]]
+                   for r, o in zip(rows, res, strict=True) if o.skill != r["skill"]]
     return m
 
 
@@ -88,8 +88,8 @@ def main() -> None:
         per_run, all_ms, spent = [], [], 0.0
         for _ in range(a.runs):
             res, r = run_arm(make, rows)
-            tres = [o for o, x in zip(res, rows) if x["split"] == "test"]
-            dres = [o for o, x in zip(res, rows) if x["split"] == "dev"]
+            tres = [o for o, x in zip(res, rows, strict=True) if x["split"] == "test"]
+            dres = [o for o, x in zip(res, rows, strict=True) if x["split"] == "dev"]
             per_run.append({"test": metrics(test, tres),
                             "dev": metrics([x for x in rows if x["split"] == "dev"], dres),
                             "preds": [o.skill for o in res]})
@@ -125,7 +125,7 @@ def main() -> None:
         block["runs"].append({
             "first_wins_test": metrics(test, [win[i] for i in ti]),
             "both_agree_test": metrics(test, [agree[i] for i in ti]),
-            "first_wins_all_acc": round(float(np.mean([w.skill == x["skill"] for w, x in zip(win, rows)])), 3)})
+            "first_wins_all_acc": round(float(np.mean([w.skill == x["skill"] for w, x in zip(win, rows, strict=True)])), 3)})
         allfirst += [g[1] for g in got]
         allboth += [g[2] for g in got]
         for g in got:

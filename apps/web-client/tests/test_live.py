@@ -17,7 +17,7 @@ async def serve():
     server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=0, log_level="error",
                                            access_log=False, ws_max_size=MAX_WS_BYTES))
     task = asyncio.create_task(server.serve())
-    while not server.started:
+    while not server.started:  # noqa: ASYNC110 - uvicorn sets `started` on this loop; there is no Event to await
         await asyncio.sleep(0.01)
     return server, task, server.servers[0].sockets[0].getsockname()[1]
 

@@ -236,7 +236,7 @@ def test_make_synth_maps_every_profile_field_to_make_tts(monkeypatch: pytest.Mon
 
 
 class FakeServer:
-    ran: list[object] = []
+    ran: list[object] = []  # noqa: RUF012 - class-level state of a test double, read by the test
 
     def __init__(self, uri: str) -> None:
         self.uri = uri
