@@ -5,92 +5,23 @@ import asyncio
 import types
 
 import pytest
-from lkhelpers import FakeClient
+from lkhelpers import FakeClient, FakeRoom, FakeSource, FakeStream, audio, participant
 from livekit import rtc
 from librarian_voice.speakerid.livekit import ParticipantDirectory
 from librarian_voice.speakerid.policy import Role, Tier
-from librarian_voice.transport import ceiling_for
 from wyoming.asr import Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import ConfigError, parse_config
-from livekit_agent.lk_transport import LiveKitTransport
+from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
 from livekit_agent.room_agent import build_core
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 from lkhelpers import ENV
 
 DIRECTORY = ParticipantDirectory({"alice": ("alice", Role.ADULT), "kid": ("kid", Role.CHILD)})
-AUDIO, MIC = rtc.TrackKind.KIND_AUDIO, rtc.TrackSource.SOURCE_MICROPHONE
-
-
-class FakeRoom:
-    def __init__(self, existing=()):
-        self.handlers, self.published = {}, []
-        self.remote_participants = {p.identity: p for p in existing}
-        self.local_participant = types.SimpleNamespace(publish_track=self._publish)
-
-    async def _publish(self, track, opts):
-        self.published.append((track, opts))
-
-    def on(self, ev, cb):
-        self.handlers.setdefault(ev, []).append(cb)
-
-    def off(self, ev, cb):
-        self.handlers[ev].remove(cb)
-
-    def emit(self, ev, *args):
-        for cb in list(self.handlers.get(ev, [])):
-            cb(*args)
-
-
-class FakeStream:
-    def __init__(self, track, **kw):
-        self.kw, self.closed, self._q = kw, False, asyncio.Queue()
-        self.track = track
-
-    def feed(self, data: bytes):
-        self._q.put_nowait(types.SimpleNamespace(frame=types.SimpleNamespace(data=memoryview(data))))
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        item = await self._q.get()
-        if item is None:
-            raise StopAsyncIteration
-        return item
-
-    async def aclose(self):
-        self.closed = True
-        self._q.put_nowait(None)
-
-
-class FakeSource:
-    def __init__(self, rate, ch):
-        self.rate, self.frames, self.cleared, self.closed = rate, [], 0, False
-
-    async def capture_frame(self, f):
-        self.frames.append(f)
-
-    async def wait_for_playout(self):
-        pass
-
-    def clear_queue(self):
-        self.cleared += 1
-
-    async def aclose(self):
-        self.closed = True
-
-
-def participant(identity):
-    return types.SimpleNamespace(identity=identity, name="Display Name Says Admin", track_publications={})
-
-
-def audio(src=MIC, kind=AUDIO):
-    track = types.SimpleNamespace(kind=kind)
-    return track, types.SimpleNamespace(source=src, track=track)
+MIC = rtc.TrackSource.SOURCE_MICROPHONE
 
 
 def make(room, streams):
@@ -99,7 +30,7 @@ def make(room, streams):
         streams.append(s)
         return s
 
-    return LiveKitTransport(room, DIRECTORY, agent_identity="librarian-agent", audio_stream=factory,
+    return LiveKitTransport(room, directory_resolver(DIRECTORY), agent_identity="librarian-agent", audio_stream=factory,
                             audio_source=FakeSource, make_track=lambda n, s: ("track", n, s))
 
 
@@ -280,6 +211,30 @@ async def test_tts_synthesize_pcm_streams_chunks_and_reports_start():
     assert [len(c) for c in chunks] == [10, 14] and started == [1]
 
 
+async def test_an_identity_the_resolver_rejects_or_fails_on_is_not_a_speaker_and_its_stream_is_closed():
+    async def resolve(ident):
+        if ident == "boom":
+            raise RuntimeError("lookup failed")
+        return None  # "not a speaker"
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        s = FakeStream(track, **kw)
+        streams.append(s)
+        return s
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    for ident in ("skip", "boom"):
+        room.emit("track_subscribed", *audio(), participant(ident))
+    await asyncio.sleep(0.05)
+    assert len(streams) == 2 and all(s.closed for s in streams)
+    await t.leave()
+    assert [s async for s in t.streams()] == []
+
+
 async def test_unsubscribing_a_camera_or_screen_share_does_not_close_the_microphone_stream():
     room, streams = FakeRoom(), []
     t = make(room, streams)
@@ -342,7 +297,7 @@ async def test_the_core_entrypoint_runs_the_transport_with_the_identity_the_job_
     await room_agent.entrypoint(ctx)
     t = ran["transport"]
     assert t._agent == "job-identity" and t._rate == 22050 and ctx.connects
-    assert ceiling_for("alice", t._directory) == Tier.ADULT and ceiling_for("someone", t._directory) == Tier.RESTRICTED
+    assert (await t._resolve("alice")).ceiling == Tier.ADULT and (await t._resolve("someone")).ceiling == Tier.RESTRICTED
 
 
 @pytest.mark.parametrize("key,value", [("adults", "alice"), ("teens", "bob"), ("children", "kid"), ("shared", "tv")])
@@ -411,3 +366,39 @@ def test_the_echo_guard_is_configurable_and_reaches_the_core(raw, cfg):
     raw["agent"] = {"echo_guard_ms": -1}
     with pytest.raises(ConfigError, match="echo_guard_ms"):
         parse_config(raw, ENV)
+
+
+async def test_reconcile_drops_accounts_that_left_reopens_changed_ones_and_keeps_the_rest():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    cur = {"lk-a": Speaker("@a:x", Tier.ADULT), "lk-b": Speaker("@b:x", Tier.ADULT), "lk-u": Speaker("lk-u", Tier.RESTRICTED),
+           "lk-c": Speaker("lk-c", Tier.RESTRICTED)}
+
+    async def resolve(ident):
+        return cur[ident]
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        s = FakeStream(track, **kw)
+        streams.append(s)
+        return s
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    for ident in cur:
+        room.emit("track_subscribed", *audio(), participant(ident))
+    await asyncio.sleep(0.1)
+    it = t.streams()
+    first = [await asyncio.wait_for(it.__anext__(), 1) for _ in range(4)]
+    assert [s.speaker.identity for s in first] == ["@a:x", "@b:x", "lk-u", "lk-c"]
+    now = {"lk-a": Speaker("@a:x", Tier.ADULT),           # unchanged
+           "lk-b": None,                                  # was an account, its membership is gone: dropped
+           "lk-u": Speaker("@u:x", Tier.TEEN),            # now explained: reopened as that account
+           "lk-c": None}                                  # still unexplained: kept (restricted)
+    await t.reconcile(now.get)
+    await asyncio.sleep(0.05)
+    assert [s.closed for s in streams[:4]] == [False, True, True, False]
+    reopened = await asyncio.wait_for(it.__anext__(), 1)
+    assert (reopened.speaker.identity, reopened.speaker.ceiling) == ("@u:x", Tier.TEEN) and len(streams) == 5 and not streams[4].closed

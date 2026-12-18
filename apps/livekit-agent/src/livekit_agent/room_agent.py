@@ -16,7 +16,7 @@ from librarian_voice.transport import VoiceCore
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, ConfigError, load_config, secret
 from livekit_agent.encryption import encryption_for
-from livekit_agent.lk_transport import LiveKitTransport
+from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 
@@ -76,7 +76,8 @@ async def entrypoint(ctx: JobContext) -> None:
     log.info("joining room %s (%s)", room, "e2ee" if enc else "PLAINTEXT")
     await ctx.connect(encryption=enc)
     if cfg.engine == "core":  # hears every participant (the session below hears one); one reply voice
-        transport = LiveKitTransport(ctx.room, cfg.participants, agent_identity=ctx.room.local_participant.identity, playback_rate=cfg.tts_sample_rate)
+        transport = LiveKitTransport(ctx.room, directory_resolver(cfg.participants), agent_identity=ctx.room.local_participant.identity,
+                                     playback_rate=cfg.tts_sample_rate)
         await build_core(cfg).run(transport)
         return
     session = build_session(cfg, silero.VAD.load())

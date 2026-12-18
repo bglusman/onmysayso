@@ -903,6 +903,7 @@ name = "livekit-agent"
 version = "0.0.0"
 source = { editable = "apps/livekit-agent" }
 dependencies = [
+    { name = "aiohttp" },
     { name = "librarian-voice" },
     { name = "livekit-agents", extra = ["openai", "silero"] },
     { name = "numpy" },
@@ -918,6 +919,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9" },
     { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "livekit-agents", extras = ["openai", "silero"], specifier = "==1.9.3" },
     { name = "numpy", specifier = ">=2.5.5" },

@@ -9,29 +9,39 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from livekit import rtc
 from librarian_voice.speakerid.livekit import ParticipantDirectory
 from librarian_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for
 
+Resolve = Callable[[str], Awaitable[Speaker | None]]  # LiveKit identity -> the speaker it stands for (None: not a speaker)
+
+
+def directory_resolver(directory: ParticipantDirectory) -> Resolve:
+    """The LiveKit path: the token's identity IS the account, and the directory gives its ceiling."""
+    async def resolve(identity: str) -> Speaker | None:
+        return Speaker(identity, ceiling_for(identity, directory))
+    return resolve
+
 log = logging.getLogger("livekit_agent.transport")
 FRAME_MS = 10
 
 
 class LiveKitTransport(Transport):
-    def __init__(self, room: Any, directory: ParticipantDirectory, *, agent_identity: str, playback_rate: int = 24000,
+    def __init__(self, room: Any, resolve: Resolve, *, agent_identity: str, playback_rate: int = 24000,
                  audio_stream: Callable[..., Any] = rtc.AudioStream, audio_source: Callable[..., Any] = rtc.AudioSource,
                  make_track: Callable[[str, Any], Any] = lambda n, s: rtc.LocalAudioTrack.create_audio_track(n, s)) -> None:
-        self._room, self._directory, self._agent = room, directory, agent_identity
+        self._room, self._resolve, self._agent = room, resolve, agent_identity
         self._rate, self._audio_stream, self._audio_source, self._make_track = playback_rate, audio_stream, audio_source, make_track
         self._new: asyncio.Queue[SpeakerStream | None] = asyncio.Queue()
-        self._open: dict[str, tuple[Any, Any]] = {}  # identity -> (its microphone track, its AudioStream)
+        self._open: dict[str, tuple[Any, Any, Speaker | None]] = {}  # identity -> (its microphone track, its AudioStream, who)
         self._source: Any = None
         self._track: Any = None
         self._attached = False
         self._tasks: set[asyncio.Task[None]] = set()
+        self._dropped: dict[str, Any] = {}  # accounts reconcile dropped (left or removed) -> their last microphone track
 
     async def join(self) -> None:
         self._source = self._audio_source(self._rate, 1)
@@ -96,18 +106,86 @@ class LiveKitTransport(Transport):
             return
         if ident == self._agent:
             return  # our own voice must never come back as a speaker
+        if ident in self._dropped:
+            self._dropped[ident] = track  # a removed account is not heard again, not even as an unknown speaker
+            return
         if ident in self._open:
             if self._open[ident][0] is track:
                 return
             self._spawn(self._close(self._open.pop(ident)[1]))  # a republished microphone replaces the old one
         stream = self._audio_stream(track, sample_rate=SAMPLE_RATE, num_channels=1)
-        self._open[ident] = (track, stream)
+        self._open[ident] = (track, stream, None)
+        self._spawn(self._announce(ident, stream))
+
+    async def _announce(self, ident: str, stream: Any) -> None:
+        """Resolve who this LiveKit identity is, then hand the core its stream. An unresolvable or non-speaker identity
+        is dropped (its stream closed)."""
+        try:
+            speaker = await self._resolve(ident)
+        except Exception as e:  # noqa: BLE001 - a failed lookup must not leave an unlabelled stream open; logged
+            log.error("cannot resolve participant: %s", type(e).__name__)
+            speaker = None
+        entry = self._open.get(ident)
+        if speaker is None or entry is None or entry[1] is not stream:
+            # not a speaker, or the participant left or republished while the lookup was pending: this stream is stale
+            if entry is not None and entry[1] is stream:
+                del self._open[ident]
+            await self._close(stream)
+            return
 
         async def frames() -> AsyncIterator[bytes]:
             async for ev in stream:
                 yield bytes(ev.frame.data)
 
-        self._new.put_nowait(SpeakerStream(Speaker(ident, ceiling_for(ident, self._directory)), frames()))
+        self._open[ident] = (entry[0], stream, speaker)
+        self._new.put_nowait(SpeakerStream(speaker, frames()))
+
+    async def reconcile(self, now: Callable[[str], Speaker | None]) -> None:
+        """Re-check who every open microphone belongs to. ``now(identity)`` is the speaker as of now, or None when nothing
+        explains the identity (any longer). An account that was resolved earlier and is explained no more has left: its stream
+        is dropped, and it stays dropped (a republished microphone is ignored) until a membership explains it again. One that
+        changed (a new ceiling, or an unknown identity that is now explained) is reopened as the new speaker. An identity that
+        never was explained stays as it was."""
+        for ident, track in list(self._dropped.items()):
+            if (back := now(ident)) is not None:
+                del self._dropped[ident]
+                self._reopen(ident, track, back)
+        for ident, (track, stream, was) in list(self._open.items()):
+            if was is None:
+                continue  # still being announced
+            new = now(ident)
+            if new is None:
+                if was.identity != ident:
+                    self._open.pop(ident, None)
+                    self._dropped[ident] = track
+                    await self._close(stream)
+            elif new != was:
+                self._open.pop(ident, None)
+                await self._close(stream)
+                self._reopen(ident, track, new)
+
+    def _reopen(self, ident: str, track: Any, speaker: Speaker) -> None:
+        stream = self._audio_stream(track, sample_rate=SAMPLE_RATE, num_channels=1)
+        self._open[ident] = (track, stream, None)
+        self._spawn(self._announce_known(ident, stream, speaker))
+
+    async def _announce_known(self, ident: str, stream: Any, speaker: Speaker) -> None:
+        entry = self._open.get(ident)
+        if entry is None or entry[1] is not stream:  # the participant left or republished meanwhile: this stream is stale
+            await self._close(stream)
+            return
+        self._open[ident] = (entry[0], stream, speaker)
+
+        async def frames() -> AsyncIterator[bytes]:
+            async for ev in stream:
+                yield bytes(ev.frame.data)
+
+        self._new.put_nowait(SpeakerStream(speaker, frames()))
+
+    def _spawn(self, coro: Any) -> None:
+        t = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
 
     @staticmethod
     def _is_microphone(track: Any, pub: Any) -> bool:
@@ -121,16 +199,12 @@ class LiveKitTransport(Transport):
             self._spawn(self._close(self._open.pop(ident)[1]))  # forgotten at once: a resubscribe is not mistaken for it
 
     def _on_left(self, participant: Any) -> None:
+        self._dropped.pop(participant.identity, None)  # it left the call: nothing of it is left to hold back or reopen
         if participant.identity in self._open:
             self._spawn(self._close(self._open.pop(participant.identity)[1]))
 
     def _on_disconnected(self, *_: Any) -> None:
         self._new.put_nowait(None)
-
-    def _spawn(self, coro: Any) -> None:
-        t = asyncio.get_running_loop().create_task(coro)
-        self._tasks.add(t)
-        t.add_done_callback(self._tasks.discard)
 
     @staticmethod
     async def _close(stream: Any) -> None:

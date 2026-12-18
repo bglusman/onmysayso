@@ -48,6 +48,18 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
 # children = []
 # shared = []                       # a room speaker or kiosk (carries many voices): listed above AND here, it stays restricted
 
+[matrix]                            # Element Call adapter (livekit-agent-matrix); omit the whole table to leave it off
+# homeserver_url = "https://matrix.example.org"   # https; http only on the house network (the token is sent to it)
+# user_id = "@librarian:example.org"             # the agent's own Matrix account
+# device_id = "LIBRARIAN"                        # a stable device name for it
+# access_token_env = "MATRIX_ACCESS_TOKEN"       # the token itself only ever lives in this environment variable
+# rooms = ["!room:example.org"]                  # allowlist: calls are joined in these rooms only
+# allow_unencrypted_rooms = false  # keep false. true is a FIRST-TEST switch: joins calls whose audio is not end-to-end encrypted
+# membership = "legacy"            # "legacy" state event (verified) or "sticky" (unverified)
+# fallback_expires_ms = 120000    # membership lifetime if the homeserver has no delayed events (MSC4140): short, since nothing clears it
+# jwt_mode = "homeserver"          # "homeserver" (get_token via the homeserver) or "service" (set jwt_service_url)
+# [participants] below names Matrix user ids (@name:server) for their ceilings; anyone else in the call is restricted
+
 [remote]                            # remote mode: clients outside the house (TURN/TLS and an edge route, added later)
 enabled = false
 public_url = "wss://lk.example.org" # required when enabled

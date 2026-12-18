@@ -1,0 +1,1564 @@
+"""The Matrix (Element Call) adapter against a fake homeserver and jwt service on loopback. No real homeserver, SFU,
+device or network beyond 127.0.0.1; the LiveKit room is a fake."""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import time
+from typing import ClassVar
+
+import pytest
+from aiohttp import web
+from fake_homeserver import BOT, DEVICE, ROOM, TOKEN, FakeHomeserver, bodies, event, member, power
+from lkhelpers import ENV, FakeRoom
+from librarian_voice.speakerid.livekit import ParticipantDirectory
+from librarian_voice.speakerid.policy import Role, Tier
+
+from livekit_agent import matrix_rtc as R
+from livekit_agent.config import ConfigError, parse_config
+from livekit_agent.matrix_call import (
+    CallSession, MatrixIdentities, MembershipPublisher, NoKeyProvider, decide_join,
+)
+from livekit_agent.matrix_client import MatrixClient, MatrixError
+from livekit_agent.matrix_config import doctor_findings, parse_matrix
+from livekit_agent.matrix_main import check
+from livekit_agent.matrix_watcher import Watcher
+
+ALICE, KID = "@alice:example.test", "@kid:example.test"
+RAW_M = {"homeserver_url": "https://matrix.example.test", "user_id": BOT, "device_id": DEVICE, "rooms": [ROOM]}
+
+
+@contextlib.asynccontextmanager
+async def serve(hs: FakeHomeserver):
+    runner = web.AppRunner(hs.app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
+
+
+def mcfg(url="http://127.0.0.1:1", **kw):
+    return parse_matrix({"matrix": {**RAW_M, "homeserver_url": url, **kw}})
+
+
+def lk_cfg(raw_extra=None):
+    from lkhelpers import RAW
+    raw = {**RAW, "participants": {"adults": [ALICE]}, **(raw_extra or {})}
+    return parse_config(raw, ENV)
+
+
+# ---------------------------------------------------------------------------------------------- rules
+
+def sha(parts):
+    import base64
+    return base64.b64encode(hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).digest()).decode().rstrip("=")
+
+
+def test_livekit_identity_is_the_documented_hash_of_user_and_member_id():
+    ids = R.livekit_identities(ALICE, "D1", "mid")
+    assert sha([ALICE, "mid"]) in ids and sha([ALICE, "D1", "mid"]) in ids and f"{ALICE}:D1" in ids
+    assert R._hash(["@a:x", "@a:x:D"]) == "vwtUUWkZhh3xHbhx19FKMiIERwHWNMUFPKuDux6Awk8"  # pinned: a change here breaks every identity lookup
+    assert len(R._hash(["a"])) == 43 and "=" not in R._hash(["a"])  # sha256, unpadded base64
+
+
+def test_members_come_from_authenticated_senders_not_from_content():
+    forged = member(ALICE, "D1")
+    forged["content"]["claimed_user_id"] = "@admin:example.test"
+    forged["sender"] = "@mallory:example.test"
+    left = event(R.CALL_MEMBER, KID, {}, "_k")
+    expired = member("@old:example.test", "D", ts=1_000, expires=10)
+    other_app = event(R.CALL_MEMBER, ALICE, {"application": "m.other", "device_id": "x"}, "k")
+    bad = event(R.CALL_MEMBER, ALICE, {"application": "m.call"}, "k2")  # no device id
+    joins = [event("m.room.member", u, {"membership": "join"}, u) for u in ("@mallory:example.test", ALICE, KID, "@old:example.test")]
+    got = R.parse_members([*joins, forged, left, expired, other_app, bad, member(ALICE, "D2")], now_ms=2_000_000, default_ttl_ms=TTL)
+    assert [(m.user_id, m.device_id) for m in got] == [("@mallory:example.test", "D1"), (ALICE, "D2")]
+
+
+NOW = 5_000_000
+JOINED = [event("m.room.member", ALICE, {"membership": "join"}, ALICE)]
+
+
+def call_event(**content):
+    c = {"application": "m.call", "device_id": "D", **content}
+    return event(R.CALL_MEMBER, ALICE, c, "_k", ts=1_000_000)
+
+
+TTL = 3_600_000  # the default lifetime given to an event that states none
+
+
+@pytest.mark.parametrize("content,active", [
+    ({"expires": 4_000_000}, True),            # ts + expires == now (5_000_000): still valid at the boundary
+    ({"expires": 3_999_999}, False),           # one millisecond past
+    ({"expires": "soon"}, False),              # a stated but unusable value is expired, never endless
+    ({"expires": True}, False),
+    ({"expires": float("inf")}, False),
+    ({"expires": float("nan")}, False),
+    ({"expires": -float("inf")}, False),
+    ({"expires": -5}, False),
+])
+def test_expiry_boundaries_for_a_stated_expires(content, active):
+    assert bool(R.parse_members([*JOINED, call_event(**content)], NOW, default_ttl_ms=TTL)) is active
+
+
+@pytest.mark.parametrize("content", [{}, {"expires": None}])
+def test_an_event_with_no_expires_is_live_for_as_long_as_its_sender_is_joined(content):
+    """matrix-js-sdk types SessionMembershipData.expires as optional (src/matrixrtc/membershipData/session.ts); null counts as
+    absent. A state event is the LATEST from its device by construction (one event per state key), so while the sender is
+    joined it is the device's current membership however old it is: a long call must not read as empty."""
+    ev = call_event(**content)
+    assert R.parse_members([*JOINED, ev], 1_000_000 + 1, default_ttl_ms=TTL)
+    assert R.parse_members([*JOINED, ev], 1_000_000 + 30 * 24 * 3_600_000, default_ttl_ms=TTL)  # a month later, still joined
+    left = [event("m.room.member", ALICE, {"membership": "leave"}, ALICE)]
+    assert not R.parse_members([*left, ev], 1_500_000, default_ttl_ms=TTL)          # kicked or left: gone at once
+
+
+@pytest.mark.parametrize("big", [10**400, -(10**400)])
+def test_a_huge_integer_expires_or_timestamp_is_expired_and_never_crashes_the_parser(big):
+    assert R.parse_members([*JOINED, call_event(expires=big)], NOW, default_ttl_ms=TTL) == []
+    ev = call_event()
+    ev["origin_server_ts"] = big
+    assert R.parse_members([*JOINED, ev], NOW, default_ttl_ms=TTL) == []
+
+
+def test_the_hash_is_over_utf8_json_not_ascii_escaped_json():
+    """Expected values are sha256 over the literal bytes serde_json writes (non-ASCII kept as UTF-8), computed outside this code."""
+    assert R._hash(["@\u00e9:x", "d"]) == "aSlwdko/ytXkUfYCr+ZuV7cINGYdzWfdquNpcD9ywT8"
+    assert R._hash(["@\u00e9:x", "d"]) != "akfKlc5dnD3oZNpB1hVGNvaE4QKQVVdKpHu4d2/Tk1Y"  # the \u00e9-escaped form
+
+
+def test_an_errcode_with_control_characters_is_not_copied_into_the_error():
+    e = MatrixError("x", 400, "M_BAD\n\x1b[31mFORGED log line")
+    assert "\n" not in str(e) and "\x1b" not in str(e) and "FORGED" not in str(e)
+    assert "M_LIMIT_EXCEEDED" in str(MatrixError("x", 429, "M_LIMIT_EXCEEDED"))
+
+
+def test_an_event_without_a_timestamp_is_expired_and_a_sender_who_left_is_ignored():
+    ev = call_event(expires=10**9)
+    del ev["origin_server_ts"]
+    assert R.parse_members([*JOINED, ev], NOW, default_ttl_ms=TTL) == []
+    left = [event("m.room.member", ALICE, {"membership": "leave"}, ALICE)]
+    assert R.parse_members([*left, call_event(expires=10**9)], NOW, default_ttl_ms=TTL) == []
+    assert R.parse_members([call_event(expires=10**9)], NOW, default_ttl_ms=TTL) == []  # no m.room.member at all: not joined as far as we can tell
+
+
+def test_an_account_cannot_claim_another_accounts_hashed_livekit_identity():
+    alice = R.Member(ALICE, "D", "same-mid")
+    mallory = R.Member("@mallory:example.test", "D", "same-mid")  # copies alice's device and membershipID
+    idx = R.identity_index([alice, mallory])
+    for ident in R.livekit_identities(ALICE, "D", "same-mid") - {f"{ALICE}:D"}:
+        assert idx[ident] == ALICE
+    assert idx[sha([ALICE, "same-mid"])] == ALICE and sha(["@mallory:example.test", "same-mid"]) in idx
+
+
+def test_a_plain_livekit_identity_two_accounts_could_both_produce_belongs_to_neither():
+    """The pre-hash form is ``user:device``: "@x:srv" + device "8448:D" and "@x:srv:8448" + device "D" give the same string.
+    An identity that maps to more than one sender is rejected (unknown, restricted), never given to either."""
+    a = R.Member("@x:srv", "8448:D", "m1")
+    b = R.Member("@x:srv:8448", "D", "m2")
+    idx = R.identity_index([a, b])
+    assert "@x:srv:8448:D" not in idx
+    assert idx[sha(["@x:srv", "m1"])] == "@x:srv" and idx[sha(["@x:srv:8448", "m2"])] == "@x:srv:8448"  # their hashes are theirs
+
+
+def test_power_levels_decide_whether_we_may_send_the_membership_event():
+    assert R.can_send_state([power(50)], BOT)
+    assert not R.can_send_state([power(0)], BOT)
+    assert not R.can_send_state([], BOT)  # no power-levels event: not assumed
+    pl = event("m.room.power_levels", "@a:x", {"users": {BOT: 0}, "events": {R.CALL_MEMBER: 0}, "state_default": 50})
+    assert R.can_send_state([pl], BOT)
+
+
+def test_membership_contents_match_what_element_writes():
+    c = R.legacy_content(BOT, DEVICE, [{"type": "m.livekit", "livekit_service_url": "wss://s"}], expires_ms=5, created_ts=7)
+    assert c["application"] == "m.call" and c["call_id"] == "" and c["device_id"] == DEVICE and c["expires"] == 5
+    assert c["foci_preferred"] == [{"type": "livekit", "livekit_service_url": "wss://s"}]  # always the legacy type name
+    assert c["membershipID"] == f"{BOT}:{DEVICE}" and c["created_ts"] == 7
+    assert R.state_key(BOT, DEVICE) == f"_{BOT}_{DEVICE}_m.call"
+    s = R.sticky_content(BOT, DEVICE, [])
+    assert s["msc4354_sticky_key"] == s["member"]["id"] and s["member"]["membership"] == "join"
+
+
+# ---------------------------------------------------------------------------------------------- config
+
+def test_matrix_defaults_are_encrypted_first_and_legacy():
+    m = mcfg()
+    assert m.allow_unencrypted_rooms is False and m.membership == "legacy" and m.jwt_mode == "homeserver"
+    assert doctor_findings(m) == []
+
+
+def test_a_homeserver_without_delayed_events_is_a_doctor_finding():
+    flags = doctor_findings(mcfg(), delayed_events=False)
+    assert len(flags) == 1 and "WARNING" in flags[0] and "delayed events" in flags[0]
+    assert doctor_findings(mcfg(), delayed_events=True) == [] and doctor_findings(mcfg()) == []
+    notes = doctor_findings(mcfg(membership="sticky"), delayed_events=False)
+    assert len(notes) == 1 and notes[0].startswith("NOTE") and "sticky" in notes[0] and "verified default" not in notes[0]
+
+
+def test_allowing_unencrypted_rooms_is_flagged_in_the_doctor_output():
+    flags = doctor_findings(mcfg(allow_unencrypted_rooms=True))
+    assert len(flags) == 1 and "WARNING" in flags[0] and "allow_unencrypted_rooms" in flags[0]
+
+
+@pytest.mark.parametrize("patch,msg", [
+    ({"allow_unencrypted_rooms": "maybe"}, "allow_unencrypted_rooms"),
+    ({"rooms": []}, "at least one room"),
+    ({"rooms": ["#alias:x"]}, "not a room id"),
+    ({"user_id": "alice"}, "user_id"),
+    ({"homeserver_url": "http://matrix.example.org"}, "https"),
+    ({"membership": "other"}, "membership"),
+    ({"jwt_mode": "service"}, "jwt_service_url"),
+    ({"restart_ms": 20_000}, "restart_ms"),
+    ({"sfu_url": "https://x"}, "sfu_url"),
+    ({"fallback_expires_ms": 1000}, "fallback_expires_ms"),
+    ({"jwt_mode": "service", "jwt_service_url": "http://jwt.public.example"}, "jwt_service_url must be https"),
+    ({"sfu_url": "ws://sfu.public.example"}, "sfu_url must be wss"),
+])
+def test_bad_matrix_settings_are_rejected(patch, msg):
+    with pytest.raises(ConfigError, match=msg):
+        parse_matrix({"matrix": {**RAW_M, **patch}})
+
+
+def test_service_and_sfu_urls_on_the_house_network_may_be_plain():
+    m = mcfg(jwt_mode="service", jwt_service_url="http://192.0.2.5:8080", sfu_url="ws://192.0.2.5:7880")
+    assert m.jwt_service_url == "http://192.0.2.5:8080" and m.sfu_url == "ws://192.0.2.5:7880"
+
+
+# ---------------------------------------------------------------------------------------------- client
+
+async def test_client_discovers_transports_and_falls_back_to_the_well_known():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        assert (await c.rtc_transports())[0]["livekit_service_url"] == "wss://sfu.example.test"
+        hs.transports, hs.well_known = None, [{"type": "livekit", "livekit_service_url": "https://svc/livekit/jwt"}]
+        assert (await c.rtc_transports())[0]["livekit_service_url"] == "https://svc/livekit/jwt"
+        await c.close()
+
+
+async def test_client_sends_the_documented_get_token_request_with_a_bearer_token():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        assert await c.livekit_token(ROOM, R.SLOT_ID, "wss://sfu.example.test", "mid") == "jwt-for-test"
+        await c.close()
+    (call,) = bodies(hs, "/rtc/livekit/get_token")
+    assert call["json"] == {"room_id": ROOM, "slot_id": "m.call#ROOM", "url": "wss://sfu.example.test", "member_id": "mid"}
+    assert call["auth"] == f"Bearer {TOKEN}"
+
+
+async def test_service_mode_sends_an_openid_token_to_the_service_not_the_access_token():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        sfu, jwt = await c.service_token(url + "/svc", ROOM, R.SLOT_ID, BOT, DEVICE, "mid")
+        await c.close()
+    assert (sfu, jwt) == ("wss://sfu.example.test", "jwt-for-test")
+    (call,) = bodies(hs, "/svc/get_token")
+    assert call["auth"] is None and call["json"]["openid_token"]["access_token"] == "openid-token"
+    assert call["json"]["member"] == {"id": "mid", "claimed_user_id": BOT, "claimed_device_id": DEVICE}
+
+
+async def test_errors_name_the_call_and_status_but_never_the_token():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        with pytest.raises(MatrixError) as e:
+            await c.room_state("!unknown:example.test")
+        await c.close()
+    assert e.value.status == 403 and "room state" in str(e.value) and TOKEN not in str(e.value)
+    with pytest.raises(MatrixError) as e2:
+        await MatrixClient("http://127.0.0.1:1", TOKEN).whoami()
+    assert e2.value.status == 0 and TOKEN not in str(e2.value)
+
+
+async def test_sync_is_limited_to_the_allowlisted_rooms():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        await c.sync(None, 1000, (ROOM,))
+        await c.close()
+    flt = json.loads(hs.calls[-1]["query"]["filter"])
+    assert flt["room"]["rooms"] == [ROOM] and flt["presence"]["types"] == []
+    wake = {"org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption"}
+    assert set(flt["room"]["timeline"]["types"]) == wake  # chat does not wake us, an encryption change does
+    assert set(flt["room"]["state"]["types"]) == {"org.matrix.msc3401.call.member", "m.room.encryption"}
+
+
+# ---------------------------------------------------------------------------------------------- join decision
+
+class Keys:
+    async def e2ee_options(self, room_id):
+        return object()
+
+
+async def test_join_decision_never_prefers_the_unencrypted_path():
+    assert not (await decide_join(ROOM, True, True, NoKeyProvider())).join  # encrypted, no keys: refused even if allowed
+    assert not (await decide_join(ROOM, False, False, Keys())).join  # unencrypted needs the explicit flag
+    d = await decide_join(ROOM, False, True, NoKeyProvider())
+    assert d.join and d.encryption is None and "UNENCRYPTED" in d.reason
+    d = await decide_join(ROOM, True, False, Keys())
+    assert d.join and d.encryption is not None  # an encrypted room with a key provider joins, flag irrelevant
+
+
+# ---------------------------------------------------------------------------------------------- membership
+
+async def test_membership_schedules_the_delayed_leave_first_then_joins_then_keeps_it_alive_and_clears_on_stop():
+    """Endpoint shapes follow MSC4140 (proposals/4140, "Unstable prefix") and matrix-js-sdk client.ts scheduleDelayedEvent /
+    updateScheduledDelayedEvent (read 2026-12-17): PUT .../unstable/org.matrix.msc4140/rooms/{room}/delayed_event/{type}/{txn}
+    with {delay_ms, content, state_key}; POST .../delayed_events/{delay_id}/{action}."""
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        m = mcfg(url, delayed_leave_ms=200, restart_ms=50)
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, m, ROOM, [{"type": "livekit", "livekit_service_url": "wss://s"}])
+        await pub.start()
+        await asyncio.sleep(0.25)
+        await pub.stop()
+        await c.close()
+    key = R.state_key(BOT, DEVICE)
+    calls = [x for x in hs.calls if "/delayed_event/" in x["path"] or "/state/" in x["path"]]
+    first = calls[0]
+    assert first["path"].startswith("/_matrix/client/unstable/org.matrix.msc4140/rooms/") and "/delayed_event/" in first["path"]
+    assert first["json"] == {"delay_ms": 200, "content": {}, "state_key": key}  # the delayed LEAVE is scheduled before anything else
+    join = calls[1]
+    assert join["path"].endswith("/state/org.matrix.msc3401.call.member/" + key) and join["json"]["application"] == "m.call"
+    actions = [x["path"].rsplit("/", 1)[-1] for x in hs.calls if "/delayed_events/delay1/" in x["path"]]
+    assert actions.count("restart") >= 2
+    assert actions[-1] == "send"  # on stop the homeserver sends the scheduled leave itself, so no stale leave remains
+    assert not pub.lost.is_set() and not pub.degraded
+
+
+async def test_membership_is_reported_lost_after_repeated_keepalive_failures():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, delayed_leave_ms=200, restart_ms=20), ROOM, [])
+        await pub.start()
+        hs.fail_restart = True
+        await asyncio.wait_for(pub.lost.wait(), 3)
+        await pub.stop()
+        await c.close()
+
+
+async def test_sticky_membership_sends_a_sticky_event_and_a_leave():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, membership="sticky"), ROOM, [])
+        await pub.start()
+        await pub.stop()
+        await c.close()
+    sends = [x for x in hs.calls if "/send/m.rtc.member/" in x["path"]]
+    assert [s["json"]["member"].get("membership") for s in sends] == ["join", "leave"]
+    assert all(s["query"]["org.matrix.msc4354.sticky_duration_ms"] == "3600000" for s in sends)
+    assert not [x for x in hs.calls if "delayed" in x["path"]]
+
+
+async def test_the_join_is_refreshed_before_it_expires_and_a_sticky_one_before_its_shorter_lifetime():
+    for membership, expires, advance, sends in (("legacy", 600_000, 301.0, "state"), ("sticky", 14_400_000, 1801.0, "send")):
+        hs = FakeHomeserver()
+        clk = [10_000.0]
+        async with serve(hs) as url:
+            c = MatrixClient(url, TOKEN)
+            m = mcfg(url, membership=membership, membership_expires_ms=expires, delayed_leave_ms=200, restart_ms=20)
+            pub = MembershipPublisher(c, m, ROOM, [], clock=lambda clk=clk: clk[0])
+            await pub.start()
+            await asyncio.sleep(0.15)
+            first = len(joins(hs, membership))
+            clk[0] += advance  # past half the membership's lifetime (a sticky one lives at most an hour)
+            await asyncio.sleep(0.15)
+            await pub.stop()
+            await c.close()
+        assert first == 1 and len(joins(hs, membership)) >= 2, (membership, sends)
+        if membership == "legacy":
+            stamps = [x["json"]["created_ts"] for x in joins(hs, membership)]
+            assert stamps[1] > stamps[0]
+
+
+def joins(hs, membership):
+    if membership == "legacy":
+        return [x for x in hs.calls if x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call"]
+    return [x for x in hs.calls if "/send/m.rtc.member/" in x["path"] and x["json"]["member"].get("membership") == "join"]
+
+
+async def test_the_sticky_event_is_sent_with_a_lifetime_no_longer_than_the_membership_expiry_or_an_hour():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, membership="sticky", membership_expires_ms=900_000), ROOM, [])
+        await pub.start()
+        await pub.stop()
+        await c.close()
+    assert {x["query"]["org.matrix.msc4354.sticky_duration_ms"] for x in hs.calls if "/send/" in x["path"]} == {"900000"}
+
+
+async def test_two_failed_restarts_are_survived_and_three_in_a_row_lose_the_membership():
+    async def go(pattern):
+        hs = FakeHomeserver()
+        async with serve(hs) as url:
+            c = MatrixClient(url, TOKEN)
+            pub = MembershipPublisher(c, mcfg(url, delayed_leave_ms=200, restart_ms=20), ROOM, [])
+            await pub.start()
+            for fails in pattern:
+                hs.fail_restart_n = fails
+                for _ in range(100):
+                    await asyncio.sleep(0.02)
+                    if hs.fail_restart_n == 0 or pub.lost.is_set():
+                        break
+                await asyncio.sleep(0.08)  # at least one successful restart after the failures
+            lost = pub.lost.is_set()
+            await pub.stop()
+            await c.close()
+            return lost
+
+    assert await go([2]) is False
+    assert await go([2, 2, 2]) is False  # a success in between resets the count
+    assert await go([3]) is True
+
+
+async def test_an_older_server_that_only_knows_the_delay_query_parameter_is_driven_the_older_way():
+    """matrix-js-sdk falls back on M_UNRECOGNIZED to PUT {v3 state path}?org.matrix.msc4140.delay=N and to
+    POST .../delayed_events/{id} with {"action": ...} in the body."""
+    hs = FakeHomeserver()
+    hs.delayed = "legacy"
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, delayed_leave_ms=200, restart_ms=20), ROOM, [])
+        await pub.start()
+        await asyncio.sleep(0.1)
+        await pub.stop()
+        await c.close()
+    sched = [x for x in hs.calls if x["query"].get("org.matrix.msc4140.delay")]
+    assert sched and sched[0]["path"].startswith("/_matrix/client/v3/rooms/") and sched[0]["json"] == {}
+    acts = [x["json"] for x in hs.calls if x["path"].endswith("/delayed_events/delay1")]
+    assert {"action": "restart"} in acts and acts[-1] == {"action": "send"} and not pub.degraded
+
+
+async def test_a_homeserver_without_delayed_events_gets_a_plain_short_lived_join_and_a_loud_warning(caplog):
+    hs = FakeHomeserver()
+    hs.delayed = "none"
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        m = mcfg(url, membership_expires_ms=14_400_000, fallback_expires_ms=40_000)
+        pub = MembershipPublisher(c, m, ROOM, [], clock=lambda: 10_000.0)
+        with caplog.at_level(logging.WARNING, logger="livekit_agent.matrix"):
+            await pub.start()
+        joins_sent = [x for x in hs.calls if x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call"]
+        await pub.stop()
+        await c.close()
+    assert pub.degraded and pub.lifetime_ms == 40_000 and joins_sent[0]["json"]["expires"] == 40_000
+    assert "WARNING" in caplog.text and "delayed events" in caplog.text
+    assert not [x for x in hs.calls if "delayed" in x["path"] and x["method"] != "GET"]  # nothing was scheduled
+    assert [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER][0]["content"] == {}  # still cleared on stop
+
+
+async def test_a_server_that_advertises_delayed_events_but_rejects_the_call_also_falls_back():
+    hs = FakeHomeserver()
+    hs.delayed = "legacy"
+    orig = hs._put_state
+
+    async def reject(req):
+        if "org.matrix.msc4140.delay" in req.query:
+            return web.json_response({"errcode": "M_UNRECOGNIZED"}, status=404)
+        return await orig(req)
+
+    hs._put_state = reject
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url), ROOM, [])
+        await pub.start()
+        await pub.stop()
+        await c.close()
+    assert pub.degraded
+
+
+async def test_a_delayed_leave_that_cannot_be_sent_on_stop_is_cancelled_with_retries_after_the_plain_leave():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, delayed_leave_ms=2000, restart_ms=500), ROOM, [])
+        await pub.start()
+        hs.fail_restart_n = 3  # "send" fails, then the first two "cancel" attempts fail, the third succeeds
+        await pub.stop()
+        await c.close()
+    acts = [x["path"].rsplit("/", 1)[-1] for x in hs.calls if "/delayed_events/delay1/" in x["path"]]
+    assert acts[-4:] == ["send", "cancel", "cancel", "cancel"]
+    key = R.state_key(BOT, DEVICE)
+    assert [e for e in hs.state[ROOM] if e["state_key"] == key][0]["content"] == {}  # the plain leave was sent in between
+
+
+async def test_the_client_talks_only_to_the_homeserver_and_the_configured_jwt_service():
+    hs, other = FakeHomeserver(), FakeHomeserver()
+    async with serve(hs) as url, serve(other) as other_url:
+        c = MatrixClient(url, TOKEN, extra_hosts=[other_url])  # the configured jwt service host is allowed
+        await c.whoami()
+        with pytest.raises(MatrixError, match="refusing"):
+            await c.service_token("http://evil.example/svc", ROOM, R.SLOT_ID, BOT, DEVICE, "mid")
+        with pytest.raises(MatrixError, match="refusing"):
+            await c._call("x", "GET", "http://127.0.0.1:1/_matrix/client/v3/account/whoami")  # another port is another host
+        await c.close()
+    assert not other.calls
+
+
+async def test_a_redirect_is_an_error_and_the_token_is_never_sent_to_the_target():
+    target = FakeHomeserver()
+    async with serve(target) as target_url:
+        async def redirect(req):
+            raise web.HTTPTemporaryRedirect(target_url + "/_matrix/client/v3/account/whoami")
+
+        class Redirecting:
+            def app(self):
+                a = web.Application()
+                a.add_routes([web.get("/_matrix/client/v3/account/whoami", redirect)])
+                return a
+
+        async with serve(Redirecting()) as url:
+            c = MatrixClient(url, TOKEN)
+            with pytest.raises(MatrixError) as e:
+                await c.whoami()
+            await c.close()
+    assert e.value.status == 307 and not target.calls
+
+
+async def test_a_stale_delayed_leave_of_our_own_device_is_cancelled_on_start_and_other_ones_are_left_alone():
+    hs = FakeHomeserver()
+    key = R.state_key(BOT, DEVICE)
+    hs.pending["old1"] = (ROOM, R.CALL_MEMBER, key, {})                      # ours, left by a crashed run
+    hs.pending["other"] = (ROOM, R.CALL_MEMBER, "_@x:srv_Y_m.call", {})       # someone else's device
+    hs.pending["msg"] = (ROOM, "m.room.message", "", {"body": "x"})           # not a membership at all
+    hs.pending["otherroom"] = ("!other:example.test", R.CALL_MEMBER, key, {})   # the same key in another room
+    hs.pending["othertype"] = (ROOM, "org.example.call.member", key, {})        # the same key under another event type
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url), ROOM, [])
+        await pub.start()
+        await pub.stop()
+        await c.close()
+    assert "old1" not in hs.pending and {"other", "msg", "otherroom", "othertype"} <= set(hs.pending)
+    cancels = [x["path"] for x in hs.calls if x["path"].endswith("/delayed_events/old1/cancel")]
+    assert len(cancels) == 1
+    first_schedule = next(i for i, x in enumerate(hs.calls) if "/delayed_event/" in x["path"])
+    assert hs.calls.index(next(x for x in hs.calls if x["path"].endswith("/old1/cancel"))) < first_schedule  # cancelled first
+
+
+async def test_the_degraded_membership_is_refreshed_as_a_fake_clock_moves():
+    hs = FakeHomeserver()
+    hs.delayed = "none"
+    clk = [10_000.0]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url, fallback_expires_ms=40_000, restart_ms=20, delayed_leave_ms=100),
+                                  ROOM, [], clock=lambda: clk[0])
+        await pub.start()
+        await asyncio.sleep(0.1)
+        assert len(joins(hs, "legacy")) == 1
+        clk[0] += 19.0  # still inside the first half of the 40 s lifetime
+        await asyncio.sleep(0.1)
+        assert len(joins(hs, "legacy")) == 1
+        clk[0] += 2.0   # past half of it
+        await asyncio.sleep(0.1)
+        assert len(joins(hs, "legacy")) == 2 and pub.degraded
+        stamps = [x["json"]["created_ts"] for x in joins(hs, "legacy")]
+        assert stamps[1] > stamps[0] and all(x["json"]["expires"] == 40_000 for x in joins(hs, "legacy"))
+        await pub.stop()
+        await c.close()
+
+
+async def test_a_versions_endpoint_that_fails_is_treated_as_no_delayed_events_not_a_crash(caplog):
+    hs = FakeHomeserver()
+
+    async def broken(req):
+        return web.json_response({"errcode": "M_UNKNOWN"}, status=500)
+
+    hs._versions = broken
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        pub = MembershipPublisher(c, mcfg(url), ROOM, [])
+        with caplog.at_level(logging.WARNING, logger="livekit_agent.matrix"):
+            await pub.start()
+        await pub.stop()
+        await c.close()
+    assert pub.degraded and "delayed events" in caplog.text
+
+
+# ---------------------------------------------------------------------------------------------- identities
+
+async def test_a_participant_is_the_account_its_membership_names_never_its_display_name():
+    hs = FakeHomeserver()
+    hs.state[ROOM] += [member(ALICE, "AD", mid="alice-mid"), member(KID, "KD")]
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        ids = MatrixIdentities(c, ROOM, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), (BOT, DEVICE), wait_s=0)
+        await ids.refresh()
+        a = await ids.resolve(sha([ALICE, "alice-mid"]))
+        k = await ids.resolve(sha([KID, f"{KID}:KD"]))
+        stranger = await ids.resolve("not-in-any-membership")
+        own = await ids.resolve(sha([BOT, f"{BOT}:{DEVICE}"]))
+        await c.close()
+    assert (a.identity, a.ceiling) == (ALICE, Tier.ADULT)
+    assert (k.identity, k.ceiling) == (KID, Tier.RESTRICTED)  # a member who is not in [participants] is unknown
+    assert (stranger.identity, stranger.ceiling) == ("not-in-any-membership", Tier.RESTRICTED)
+    assert own is None
+
+
+async def test_a_participant_that_joins_before_its_membership_event_is_resolved_once_it_appears():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        ids = MatrixIdentities(c, ROOM, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), (BOT, DEVICE), wait_s=3)
+        task = asyncio.create_task(ids.resolve(sha([ALICE, f"{ALICE}:AD"])))
+        await asyncio.sleep(0.2)
+        hs.state[ROOM].append(member(ALICE, "AD"))
+        s = await asyncio.wait_for(task, 5)
+        await c.close()
+    assert (s.identity, s.ceiling) == (ALICE, Tier.ADULT)
+
+
+async def test_a_legacy_well_known_service_url_is_never_used_as_the_sfu_in_homeserver_mode():
+    hs = FakeHomeserver()
+    hs.transports, hs.well_known = None, [{"type": "livekit", "livekit_service_url": "https://svc.example.test/livekit/jwt"}]
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        with pytest.raises(MatrixError, match="jwt_mode = service"):
+            await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected == [] and not bodies(hs, "/rtc/livekit/get_token")
+
+
+async def test_the_published_transport_is_the_sfu_url_clients_discover_and_an_explicit_sfu_url_needs_no_discovery():
+    hs = FakeHomeserver()
+    hs.transports, hs.well_known_status = None, 404  # nothing advertised at all
+    async with serve(hs) as url:
+        s, _, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True, sfu_url="wss://override.example.test")
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if connected:
+                break
+            await asyncio.sleep(0.02)
+        s.stop.set()
+        await asyncio.wait_for(task, 5)
+        await c.close()
+    assert connected[0][0] == "wss://override.example.test"
+    assert not [x for x in hs.calls if "transports" in x["path"] or "well-known" in x["path"]]  # no discovery attempted
+    published = [x["json"]["foci_preferred"] for x in hs.calls if x["json"] and x["json"].get("application") == "m.call"]
+    assert published[0] == [{"type": "livekit", "livekit_service_url": "wss://override.example.test"}]
+
+
+async def test_a_homeserver_advertising_nothing_is_an_error_naming_the_override():
+    hs = FakeHomeserver()
+    hs.transports, hs.well_known_status = None, 404
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        with pytest.raises(MatrixError, match="matrix.sfu_url"):
+            await s.run()
+        await c.close()
+
+
+# ---------------------------------------------------------------------------------------------- the call
+
+class StubCore:
+    def __init__(self):
+        self.transports = []
+
+    async def run(self, transport):
+        self.transports.append(transport)
+        await transport.join()
+        await asyncio.Event().wait()
+
+
+def session_for(url, hs, **kw):
+    room, core = FakeRoom(), StubCore()
+    cfg, m = lk_cfg(), mcfg(url, **{"delayed_leave_ms": 400, "restart_ms": 100, "resolve_wait_s": 0, **kw})
+    connected = []
+
+    async def connect(sfu, jwt, enc):
+        connected.append((sfu, jwt, enc))
+        return room
+
+    c = MatrixClient(url, TOKEN)
+    ids = MatrixIdentities(c, ROOM, cfg.participants, (BOT, DEVICE), 0)
+    return CallSession(cfg, m, c, ROOM, ids, lambda _cfg: core, connect=connect), room, core, connected, c
+
+
+async def test_an_unencrypted_call_is_joined_when_allowed_publishes_membership_and_clears_it_on_stop():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if any(x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
+                break
+            await asyncio.sleep(0.02)
+        assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
+        assert core.transports and room.published  # the core runs on the LiveKit transport
+        live = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
+        assert live and live[0]["content"]["application"] == "m.call"
+        s.stop.set()
+        await asyncio.wait_for(task, 5)
+        after = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
+        assert after[0]["content"] == {} and room.disconnected
+        await c.close()
+
+
+async def test_by_default_no_call_is_joined_and_nothing_is_written():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs)
+        await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected == [] and core.transports == [] and s.refused and not s.failed
+    assert not [x for x in hs.calls if x["method"] in ("PUT", "POST")]
+    assert not [x for x in hs.calls if "get_token" in x["path"]]  # not even an SFU token was requested
+
+
+async def test_an_encrypted_room_is_refused_while_no_key_provider_exists_even_if_unencrypted_is_allowed():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(event("m.room.encryption", "@admin:example.test", {"algorithm": "m.megolm.v1.aes-sha2"}))
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected == [] and not [x for x in hs.calls if x["method"] in ("PUT", "POST")]
+
+
+async def test_no_call_is_joined_without_the_power_level_to_announce_it():
+    hs = FakeHomeserver()
+    hs.state[ROOM] = [power(bot_level=0)]
+    async with serve(hs) as url:
+        s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected == [] and s.refused  # no power to announce: refused, so the watcher does not keep retrying
+
+
+class DyingCore:
+    async def run(self, transport):
+        await transport.join()
+        raise ConnectionError("stt down: secret words")
+
+
+async def test_a_core_that_dies_ends_the_call_is_logged_by_type_only_and_clears_the_membership(caplog):
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, _, _, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        s._build_core = lambda _cfg: DyingCore()
+        with caplog.at_level(logging.INFO, logger="livekit_agent.matrix"):
+            await asyncio.wait_for(s.run(), 5)
+        after = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
+        await c.close()
+    assert s.failed and s.joined and room.disconnected and after[0]["content"] == {}
+    assert "ConnectionError" in caplog.text and "secret words" not in caplog.text
+
+
+async def test_a_lost_membership_ends_the_call_and_marks_it_failed():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, core, _, c = session_for(url, hs, allow_unencrypted_rooms=True, delayed_leave_ms=200, restart_ms=20)
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
+                break
+            await asyncio.sleep(0.02)
+        hs.fail_restart = True
+        await asyncio.wait_for(task, 5)
+        await c.close()
+    assert s.failed and room.disconnected
+
+
+class QuickCore(StubCore):
+    async def run(self, transport):
+        await transport.join()  # returns at once: the call was over on the transport's side
+
+
+async def test_a_core_that_returns_normally_ends_the_call_cleanly_clears_the_membership_and_is_not_a_failure():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, _, _, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        s._build_core = lambda _cfg: QuickCore()
+        await asyncio.wait_for(s.run(), 5)
+        after = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
+        await c.close()
+    assert s.joined and not s.failed and not s.refused and room.disconnected and after[0]["content"] == {}
+
+
+async def test_a_membership_that_cannot_be_published_ends_the_session_with_an_error_and_leaves_nothing_behind():
+    hs = FakeHomeserver()
+
+    async def deny(req):
+        if req.method == "PUT" and "org.matrix.msc4140.delay" not in req.query and (await req.json()):
+            return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+        return await orig(req)
+
+    orig = hs._put_state
+    hs._put_state = deny
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        with pytest.raises(MatrixError):
+            await asyncio.wait_for(s.run(), 5)
+        await c.close()
+    assert connected and room.disconnected and not s.joined  # the call was connected, then torn down again
+    assert all(e["content"] == {} for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER)  # never announced (only the leave)
+
+
+async def test_the_session_refreshes_who_may_be_heard_when_the_membership_changes():
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+    hs = FakeHomeserver()
+    alice_lk = sha([ALICE, "alice-mid"])
+    hs.state[ROOM] += [member(ALICE, "AD", mid="alice-mid")]
+    streams = []
+
+    def stream_factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        s._transport_kwargs = {"audio_stream": stream_factory, "audio_source": FakeSource, "make_track": lambda n, src: ("t", n, src)}
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if room.handlers.get("track_subscribed"):
+                break
+            await asyncio.sleep(0.02)
+        room.emit("track_subscribed", *audio(), participant(alice_lk))
+        await asyncio.sleep(0.2)
+        assert len(streams) == 1 and not streams[0].closed
+        await s.refresh()
+        assert not streams[0].closed  # nothing changed: nothing happens
+        hs.state[ROOM] = [e for e in hs.state[ROOM] if e["type"] != R.CALL_MEMBER]  # alice leaves the call...
+        hs.left.add(ALICE)
+        hs.state[ROOM].append(event("m.room.member", ALICE, {"membership": "leave"}, ALICE))
+        await s.refresh()
+        assert streams[0].closed  # ...and her stream is dropped
+        s.stop.set()
+        await asyncio.wait_for(task, 5)
+        await c.close()
+
+
+# ---------------------------------------------------------------------------------------------- watcher
+
+class SpySession:
+    created: ClassVar[list] = []
+    ends = "stop"  # how run() ends: "stop" (waits for stop), "refuse" (returns at once), "crash" (raises)
+    teardown_s = 0.0  # how long clearing the membership and disconnecting takes after stop
+
+    def __init__(self, cfg, m, c, room_id, ids, build, keys):
+        self.room_id, self.stop, self.failed, self.refused = room_id, asyncio.Event(), False, False
+        self.refreshes = 0
+        SpySession.created.append(self)
+
+    async def refresh(self):
+        self.refreshes += 1
+
+    async def run(self):
+        if SpySession.ends == "refuse":
+            self.refused = True
+            return
+        if SpySession.ends == "crash":
+            raise RuntimeError("boom")
+        await self.stop.wait()
+        await asyncio.sleep(SpySession.teardown_s)
+
+
+def watcher(url, cooldown_s=60.0, sleep=asyncio.sleep, **kw):
+    SpySession.created, SpySession.ends, SpySession.teardown_s = [], "stop", 0.0
+    return Watcher(lk_cfg(), mcfg(url, **kw), MatrixClient(url, TOKEN), lambda c: None, session_factory=SpySession,
+                   clock=lambda: 2_000.0, cooldown_s=cooldown_s, sleep=sleep)
+
+
+async def test_a_call_starting_in_an_allowlisted_room_is_joined_and_left_when_empty():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        w = watcher(url)
+        await w.evaluate(ROOM)
+        assert SpySession.created == []  # nobody in a call
+        hs.state[ROOM].append(member(ALICE, "AD"))
+        await w.evaluate(ROOM)
+        await asyncio.sleep(0)
+        assert [s.room_id for s in SpySession.created] == [ROOM] and w.in_calls == {ROOM}
+        await w.evaluate(ROOM)
+        assert len(SpySession.created) == 1  # not joined twice
+        hs.state[ROOM] = [e for e in hs.state[ROOM] if e["type"] != R.CALL_MEMBER] + [event(R.CALL_MEMBER, ALICE, {}, "k")]
+        await w.evaluate(ROOM)
+        assert SpySession.created[0].stop.is_set()
+        await w.shutdown()
+
+
+async def test_our_own_membership_does_not_count_as_somebody_in_the_call():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(BOT, DEVICE))
+    async with serve(hs) as url:
+        w = watcher(url)
+        await w.evaluate(ROOM)
+        assert SpySession.created == []
+
+
+async def test_a_room_outside_the_allowlist_is_never_joined():
+    hs = FakeHomeserver()
+    other = "!other:example.test"
+    hs.state[other] = [power(), member(ALICE, "AD")]
+    async with serve(hs) as url:
+        w = watcher(url)
+        await w.evaluate(other)
+        assert SpySession.created == [] and not [c for c in hs.calls if other in c["path"]]
+
+
+async def test_the_sync_loop_joins_only_after_a_sync_names_the_room_and_ignores_other_rooms():
+    hs = FakeHomeserver()
+    other = "!other:example.test"
+    hs.state[other] = [power(), member(ALICE, "AD")]
+
+    seen = {}
+
+    def call_starts():
+        seen["before_naming"] = len(SpySession.created)
+        hs.state[ROOM].append(member(ALICE, "AD"))
+        return {"next_batch": "s2", "rooms": {"join": {other: {}}}}  # a sync that names only ANOTHER room
+
+    def names_the_room():
+        seen["after_other_room_sync"] = len(SpySession.created)
+        return {"next_batch": "s3", "rooms": {"join": {ROOM: {}}}}
+
+    hs.syncs = [{"next_batch": "s1"}, call_starts, names_the_room]
+    async with serve(hs) as url:
+        w = watcher(url)
+        task = asyncio.create_task(w.run())
+        await asyncio.sleep(0.25)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert seen == {"before_naming": 0, "after_other_room_sync": 0}  # the member existed but no sync had named the room
+    assert [s.room_id for s in SpySession.created] == [ROOM]
+    assert not [c for c in hs.calls if "!other:" in c["path"]]  # a room outside the allowlist is never even read
+    reads = [i for i, c in enumerate(hs.calls) if c["path"].endswith(f"/rooms/{ROOM}/state")]
+    syncs = [i for i, c in enumerate(hs.calls) if c["path"].endswith("/sync")]
+    assert reads and syncs[0] < reads[0]  # the first sync (invites) comes before the first look at the rooms
+    assert all(s.stop.is_set() for s in SpySession.created)
+
+
+async def test_an_invite_to_an_allowlisted_room_is_accepted_and_one_to_any_other_room_is_ignored(caplog):
+    hs = FakeHomeserver()
+    hs.state.pop(ROOM)  # not joined yet: reading it is forbidden
+    hs.syncs = [{"next_batch": "s1", "rooms": {"invite": {ROOM: {}, "!stranger:example.test": {}}}}]
+    async with serve(hs) as url:
+        w = watcher(url)
+        with caplog.at_level(logging.INFO, logger="livekit_agent.matrix"):
+            task = asyncio.create_task(w.run())
+            await asyncio.sleep(0.3)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert hs.joins == [ROOM] and "accepted the invite to allowlisted room" in caplog.text
+    assert not [c for c in hs.calls if "stranger" in c["path"]]
+
+
+async def test_a_failed_call_is_retried_when_the_cooldown_ends_without_any_new_event_but_a_refused_one_is_not():
+    for ends, retried in (("crash", True), ("refuse", False)):
+        hs = FakeHomeserver()
+        hs.state[ROOM].append(member(ALICE, "AD"))
+        async with serve(hs) as url:
+            w = watcher(url, cooldown_s=0.2)
+            w._clock = time.time  # a real clock: the cooldown is real time here
+            SpySession.ends = ends
+            await w.evaluate(ROOM)
+            await asyncio.sleep(0.1)
+            assert len(SpySession.created) == 1
+            SpySession.ends = "stop"
+            await asyncio.sleep(0.5)  # no sync event, no evaluate() call: only the watcher's own retry can start a session
+            assert (len(SpySession.created) == 2) is retried, ends
+            await w.shutdown()
+
+
+async def test_a_call_that_starts_while_the_previous_one_is_tearing_down_is_joined_afterwards():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    async with serve(hs) as url:
+        w = watcher(url)
+        SpySession.teardown_s = 0.3
+        await w.evaluate(ROOM)
+        first = SpySession.created[0]
+        hs.state[ROOM] = [e for e in hs.state[ROOM] if e["type"] != R.CALL_MEMBER]
+        await w.evaluate(ROOM)  # everyone left: the first session is asked to end
+        hs.state[ROOM].append(member(KID, "KD"))  # a new call starts while the old session is still unwinding
+        await w.evaluate(ROOM)
+        assert len(SpySession.created) == 1  # the old one is still counted as running
+        await asyncio.sleep(0.5)
+        assert first.stop.is_set() and len(SpySession.created) == 2  # joined once the old one finished, with no new event
+        await w.shutdown()
+
+
+@pytest.mark.parametrize("ends", ["crash", "refuse"])
+async def test_a_failed_or_refused_join_is_not_retried_on_every_event_until_the_cooldown_passes(ends):
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    now = [2_000.0]
+    async with serve(hs) as url:
+        w = watcher(url, cooldown_s=60)
+        w._clock = lambda: now[0]
+        SpySession.ends = ends
+        await w.evaluate(ROOM)
+        await asyncio.sleep(0.05)
+        for _ in range(5):  # a burst of room events right after
+            await w.evaluate(ROOM)
+        assert len(SpySession.created) == 1
+        now[0] += 61
+        await w.evaluate(ROOM)
+        assert len(SpySession.created) == 2
+        await w.shutdown()
+
+
+async def test_check_reports_each_room_and_flags_the_unencrypted_switch():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        m = mcfg(url, allow_unencrypted_rooms=True)
+        c = MatrixClient(url, TOKEN)
+        lines = await check(m, c)
+        hs.whoami = {"user_id": "@other:example.test", "device_id": DEVICE}
+        bad = await check(m, c)
+        await c.close()
+    assert any("WARNING" in x for x in lines) and any("would join" in x and "UNENCRYPTED" in x for x in lines)
+    assert not any(x.startswith("FAIL") for x in lines)
+    assert any(x.startswith("FAIL") and "different account" in x for x in bad)
+    assert TOKEN not in "\n".join(lines + bad)
+
+
+async def test_check_says_how_to_proceed_for_a_room_the_agent_has_not_joined_and_skips_discovery_with_an_sfu_url():
+    hs = FakeHomeserver()
+    hs.state.pop(ROOM)
+    hs.transports, hs.well_known_status = None, 404
+    async with serve(hs) as url:
+        c = MatrixClient(url, TOKEN)
+        lines = await check(mcfg(url, sfu_url="wss://sfu.example.test"), c)
+        await c.close()
+    assert any("not joined yet" in x for x in lines) and not any(x.startswith("FAIL") for x in lines)
+    assert any("matrix.sfu_url" in x for x in lines) and not [x for x in hs.calls if "transports" in x["path"]]
+
+
+async def test_a_call_already_running_when_the_agent_starts_is_joined_by_the_first_pass():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    async with serve(hs) as url:
+        w = watcher(url)
+        task = asyncio.create_task(w.run())
+        await asyncio.sleep(0.3)
+        assert [s.room_id for s in SpySession.created] == [ROOM]  # no sync event named the room: only the first pass saw it
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_service_mode_goes_through_the_call_session_with_an_openid_token_and_publishes_the_service_url():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True, jwt_mode="service", jwt_service_url=url + "/svc")
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
+                break
+            await asyncio.sleep(0.02)
+        s.stop.set()
+        await asyncio.wait_for(task, 5)
+        await c.close()
+    assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
+    (svc,) = bodies(hs, "/svc/get_token")
+    assert svc["auth"] is None and svc["json"]["openid_token"]["access_token"] == "openid-token"
+    assert not bodies(hs, "/rtc/livekit/get_token") and not [x for x in hs.calls if "transports" in x["path"]]
+    published = [x["json"]["foci_preferred"] for x in hs.calls if x["json"] and x["json"].get("application") == "m.call"]
+    assert published[0] == [{"type": "livekit", "livekit_service_url": url + "/svc"}]
+
+
+@pytest.mark.parametrize("how", ["discovered", "service", "override_ok"])
+async def test_a_cleartext_sfu_url_off_the_house_network_is_refused_wherever_it_comes_from(how):
+    hs = FakeHomeserver()
+    kw = {"allow_unencrypted_rooms": True}
+    if how == "discovered":
+        hs.transports = [{"type": "livekit", "livekit_service_url": "ws://sfu.public.example"}]
+    elif how == "service":
+        hs.svc_sfu_url = "ws://sfu.public.example"
+    async with serve(hs) as url:
+        if how == "service":
+            kw.update(jwt_mode="service", jwt_service_url=url + "/svc")
+        if how == "override_ok":
+            hs.transports = [{"type": "livekit", "livekit_service_url": "ws://192.0.2.7:7880"}]  # house network: plain is fine
+        s, _, _, connected, c = session_for(url, hs, **kw)
+        task = asyncio.create_task(s.run())
+        if how == "override_ok":
+            for _ in range(100):
+                if connected:
+                    break
+                await asyncio.sleep(0.02)
+            s.stop.set()
+            await asyncio.wait_for(task, 5)
+            assert connected[0][0] == "ws://192.0.2.7:7880"
+        else:
+            with pytest.raises(MatrixError, match="wss"):
+                await asyncio.wait_for(task, 5)
+            assert connected == []
+        await c.close()
+
+
+def write_site(tmp_path, url, **matrix):
+    from lkhelpers import RAW
+    lines = [f"[{sec}]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in vals.items())
+             for sec, vals in {**RAW, "matrix": {**RAW_M, "homeserver_url": url, **matrix}}.items()]
+    p = tmp_path / "site.toml"
+    p.write_text("\n".join(lines))
+    return str(p)
+
+
+async def test_the_access_token_comes_only_from_the_named_environment_variable(tmp_path, monkeypatch, capsys):
+    from livekit_agent import matrix_main
+    from livekit_agent.matrix_config import load_matrix
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        site = write_site(tmp_path, url, access_token_env="MY_MATRIX_TOKEN")
+        for k, v in ENV.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("MY_MATRIX_TOKEN", raising=False)
+        monkeypatch.delenv("MATRIX_ACCESS_TOKEN", raising=False)
+        with pytest.raises(ConfigError, match="MY_MATRIX_TOKEN"):
+            load_matrix(site)
+        monkeypatch.setenv("MATRIX_ACCESS_TOKEN", "the-wrong-variable")  # the default name must not be consulted
+        with pytest.raises(ConfigError, match="MY_MATRIX_TOKEN"):
+            load_matrix(site)
+        monkeypatch.setenv("MY_MATRIX_TOKEN", TOKEN)
+        assert await matrix_main._run("check", site) == 0
+    assert {c["auth"] for c in hs.calls if c["auth"]} == {f"Bearer {TOKEN}"}
+    out = capsys.readouterr().out
+    assert "would NOT join" in out and TOKEN not in out  # default config: unencrypted rooms are not joined
+
+
+async def test_sigterm_ends_the_run_cleanly_through_the_watchers_shutdown():
+    import os
+    import signal
+
+    from livekit_agent.matrix_main import run_until_signal
+    state = {}
+
+    async def work():
+        try:
+            await asyncio.sleep(30)
+        finally:
+            state["cleaned"] = True
+
+    async def poke():
+        await asyncio.sleep(0.1)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, lambda *a: state.setdefault("unhandled", True))  # never kill the test runner
+    try:
+        poker = asyncio.create_task(poke())
+        assert await asyncio.wait_for(run_until_signal(work()), 5) == 0
+        await poker
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert state == {"cleaned": True}
+
+
+async def test_the_session_stops_the_core_before_it_clears_the_membership_and_leaves_the_call():
+    hs = FakeHomeserver()
+    order = []
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        orig_stop = MembershipPublisher.stop
+
+        async def spy_stop(self):
+            order.append("membership cleared")
+            await orig_stop(self)
+
+        async def disconnect():
+            order.append("disconnected")
+
+        class Core(StubCore):
+            async def run(self, transport):
+                try:
+                    await super().run(transport)
+                finally:
+                    order.append("core stopped")
+
+        s._build_core = lambda _cfg: Core()
+        room.disconnect = disconnect
+        MembershipPublisher.stop = spy_stop
+        try:
+            task = asyncio.create_task(s.run())
+            for _ in range(100):
+                if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
+                    break
+                await asyncio.sleep(0.02)
+            s.stop.set()
+            await asyncio.wait_for(task, 5)
+        finally:
+            MembershipPublisher.stop = orig_stop
+        await c.close()
+    assert order == ["core stopped", "membership cleared", "disconnected"]
+
+
+async def test_a_running_call_is_asked_to_refresh_who_is_in_it_on_every_wake_up_for_its_room():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    async with serve(hs) as url:
+        w = watcher(url)
+        await w.evaluate(ROOM)
+        await w.evaluate(ROOM)
+        await w.evaluate(ROOM)
+        assert SpySession.created[0].refreshes == 2  # the first evaluate started it; the next two refreshed
+        await w.shutdown()
+
+
+async def test_failed_attempts_are_retried_with_a_growing_delay_up_to_a_cap():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    delays, clk = [], [2_000.0]
+
+    async def fake_sleep(d):
+        if d > 0:
+            delays.append(d)
+            clk[0] += d  # the retry delay passes on the watcher's clock
+            await asyncio.sleep(0.01)
+
+    async with serve(hs) as url:
+        w = watcher(url, cooldown_s=10.0, sleep=fake_sleep)
+        w._clock = lambda: clk[0]
+        w._max_backoff_s = 50.0
+        SpySession.ends = "crash"
+        await w.evaluate(ROOM)
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if len(delays) >= 6:
+                break
+        await w.shutdown()
+    assert delays[:6] == [10.0, 20.0, 40.0, 50.0, 50.0, 50.0]
+
+
+async def test_a_room_that_could_not_be_read_is_retried_and_joined_without_a_new_event():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    real_get = hs._get_state
+    fails = {"n": 2}
+
+    async def flaky(req):
+        if fails["n"] > 0:
+            fails["n"] -= 1
+            return web.json_response({"errcode": "M_UNKNOWN"}, status=500)
+        return await real_get(req)
+
+    hs._get_state = flaky
+    async with serve(hs) as url:
+        async def quick(d):
+            await asyncio.sleep(0.01)
+
+        w = watcher(url, cooldown_s=0.01, sleep=quick)
+        await w.evaluate(ROOM)
+        assert SpySession.created == []
+        await asyncio.sleep(0.3)
+        assert [s.room_id for s in SpySession.created] == [ROOM]
+        await w.shutdown()
+
+
+async def test_an_unreadable_room_is_retried_with_a_doubling_delay_up_to_the_cap():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+
+    async def forbidden(req):
+        return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+
+    hs._get_state = forbidden
+    delays = []
+
+    async def fake_sleep(d):
+        delays.append(d)
+        await asyncio.sleep(0.005)
+
+    async with serve(hs) as url:
+        w = watcher(url, cooldown_s=10.0, sleep=fake_sleep)
+        w._max_backoff_s = 50.0
+        await w.evaluate(ROOM)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if len(delays) >= 6:
+                break
+        await w.shutdown()
+    assert delays[:6] == [10.0, 20.0, 40.0, 50.0, 50.0, 50.0]
+
+
+async def test_a_failure_in_one_room_never_stops_the_watcher_or_the_other_rooms():
+    other = "!other:example.test"
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))
+    hs.state[other] = [power(), member(ALICE, "AD")]
+    async with serve(hs) as url:
+        w = watcher(url)
+        w._m = mcfg(url, rooms=[ROOM, other])
+        real = R.parse_members
+
+        calls = []
+
+        def boom(state, now, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OverflowError("int too large")  # the first room's parse blows up
+            return real(state, now, **kw)
+
+        R.parse_members = boom
+        try:
+            await w.evaluate_all()  # the first room blows up; the second must still be evaluated
+        finally:
+            R.parse_members = real
+        await asyncio.sleep(0)
+        assert [s.room_id for s in SpySession.created] == [other]  # the second room was still evaluated and joined
+        await w.shutdown()
+
+
+async def test_a_room_that_becomes_encrypted_mid_call_ends_the_call_when_no_key_provider_exists():
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
+        task = asyncio.create_task(s.run())
+        for _ in range(100):
+            if s.joined:
+                break
+            await asyncio.sleep(0.02)
+        await s.refresh()
+        assert not s.stop.is_set()  # still unencrypted: the call goes on
+        hs.state[ROOM].append(event("m.room.encryption", "@admin:example.test", {"algorithm": "m.megolm.v1.aes-sha2"}))
+        await s.refresh()
+        assert s.stop.is_set() and s.refused
+        await asyncio.wait_for(task, 5)
+        await c.close()
+    assert room.disconnected
+
+
+async def test_a_dropped_account_is_not_heard_again_when_its_microphone_comes_back_until_a_membership_explains_it():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+    from livekit_agent.lk_transport import LiveKitTransport
+    explained = {"lk-a": Speaker("@a:x", Tier.ADULT)}
+
+    async def resolve(ident):
+        return explained.get(ident) or Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    mic = audio()
+    room.emit("track_subscribed", *mic, participant("lk-a"))
+    await asyncio.sleep(0.05)
+    await t.reconcile({}.get)  # a's membership is gone: dropped
+    await asyncio.sleep(0.05)
+    assert streams[0].closed
+    room.emit("track_subscribed", *audio(), participant("lk-a"))  # the microphone comes back (republished)
+    await asyncio.sleep(0.05)
+    assert len(streams) == 1  # not heard again, not even as an unknown restricted speaker
+    await t.reconcile(explained.get)  # the account is a member again
+    await asyncio.sleep(0.05)
+    assert len(streams) == 2 and not streams[1].closed
+
+
+async def test_a_reopened_stream_whose_participant_leaves_before_it_is_announced_is_closed_not_leaked():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+    from livekit_agent.lk_transport import LiveKitTransport
+
+    async def resolve(ident):
+        return Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    room.emit("track_subscribed", *audio(), participant("lk-u"))
+    await asyncio.sleep(0.05)
+    await t.reconcile({"lk-u": Speaker("@u:x", Tier.ADULT)}.get)  # reopen as @u ...
+    room.emit("participant_disconnected", participant("lk-u"))    # ... and the participant leaves before it is announced
+    await asyncio.sleep(0.1)
+    assert all(s.closed for s in streams)                            # nothing leaked, no KeyError
+    got = []
+    it = t.streams()
+    t._new.put_nowait(None)
+    async for sp in it:
+        got.append(sp)
+    assert [g.speaker.identity for g in got] == ["lk-u"]  # only the original announcement; no second stream for a gone participant
+
+
+async def test_a_stale_reopened_stream_is_closed_and_never_announced_when_the_microphone_is_republished_first():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+
+    from livekit_agent.lk_transport import LiveKitTransport
+
+    async def resolve(ident):
+        return Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    room.emit("track_subscribed", *audio(), participant("lk-u"))
+    await asyncio.sleep(0.05)
+    await t.reconcile({"lk-u": Speaker("@u:x", Tier.ADULT)}.get)   # reopens (stream 2), announce pending
+    room.emit("track_subscribed", *audio(), participant("lk-u"))   # the mic is republished before that announce runs (stream 3)
+    await asyncio.sleep(0.1)
+    assert streams[1].closed and not streams[2].closed             # the stale reopened stream is closed
+    t._new.put_nowait(None)
+    announced = [sp.speaker.identity async for sp in t.streams()]
+    assert announced.count("@u:x") == 0 and len(announced) == 2    # the original and the republished one; never the stale one
+
+
+async def test_an_encryption_event_alone_wakes_the_running_call_and_makes_it_leave():
+    hs = FakeHomeserver()
+    hs.state[ROOM].append(member(ALICE, "AD"))  # somebody else is in the call, so it is "running and present"
+    room, core = FakeRoom(), StubCore()
+    sessions = []
+
+    async def connect(sfu, jwt, enc):
+        return room
+
+    def factory(cfg, m, c, room_id, ids, build, keys):
+        s = CallSession(cfg, m, c, room_id, ids, lambda _c: core, keys, connect=connect)
+        sessions.append(s)
+        return s
+
+    def becomes_encrypted():
+        hs.state[ROOM].append(event("m.room.encryption", "@admin:example.test", {"algorithm": "m.megolm.v1.aes-sha2"}))
+        return {"next_batch": "s2", "rooms": {"join": {ROOM: {}}}}  # the ONLY thing that changed in the room
+
+    hs.syncs = [{"next_batch": "s1"}]
+    async with serve(hs) as url:
+        w = Watcher(lk_cfg(), mcfg(url, allow_unencrypted_rooms=True, delayed_leave_ms=400, restart_ms=100, resolve_wait_s=0),
+                    MatrixClient(url, TOKEN), lambda c: None, session_factory=factory, clock=time.time)
+        task = asyncio.create_task(w.run())
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if sessions and sessions[0].joined:
+                break
+        hs.syncs.append(becomes_encrypted)  # only now: the call is running when the room turns encrypted
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if sessions and sessions[0].stop.is_set():
+                break
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert sessions and sessions[0].joined and sessions[0].stop.is_set() and sessions[0].refused
+    assert room.disconnected
+
+
+async def test_a_participant_that_leaves_while_its_identity_is_being_resolved_is_never_announced():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+
+    from livekit_agent.lk_transport import LiveKitTransport
+    release = asyncio.Event()
+
+    async def slow_resolve(ident):
+        await release.wait()
+        return Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, slow_resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    room.emit("track_subscribed", *audio(), participant("lk-u"))
+    await asyncio.sleep(0.05)
+    room.emit("participant_disconnected", participant("lk-u"))  # gone while the lookup is still pending
+    release.set()
+    await asyncio.sleep(0.1)
+    t._new.put_nowait(None)
+    assert [sp async for sp in t.streams()] == [] and streams[0].closed
+
+
+async def test_a_dropped_account_that_leaves_the_call_is_forgotten_so_a_later_join_is_not_blocked_or_resurrected():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+
+    from livekit_agent.lk_transport import LiveKitTransport
+    explained = {"lk-a": Speaker("@a:x", Tier.ADULT)}
+
+    async def resolve(ident):
+        return explained.get(ident) or Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    room.emit("track_subscribed", *audio(), participant("lk-a"))
+    await asyncio.sleep(0.05)
+    await t.reconcile({}.get)                                   # dropped: its membership is gone
+    room.emit("participant_disconnected", participant("lk-a"))  # and it leaves the call for good
+    assert t._dropped == {}
+    await t.reconcile(explained.get)                            # a later explanation must not resurrect a dead track
+    await asyncio.sleep(0.05)
+    assert len(streams) == 1
+    room.emit("track_subscribed", *audio(), participant("lk-a"))  # a fresh join is a fresh participant
+    await asyncio.sleep(0.05)
+    assert len(streams) == 2 and not streams[1].closed
+
+
+async def test_a_microphone_republished_while_the_first_lookup_is_pending_is_announced_once():
+    from librarian_voice.speakerid.policy import Tier
+    from librarian_voice.transport import Speaker
+    from lkhelpers import FakeSource, FakeStream, audio, participant
+
+    from livekit_agent.lk_transport import LiveKitTransport
+    release = asyncio.Event()
+
+    async def slow_resolve(ident):
+        await release.wait()
+        return Speaker(ident, Tier.RESTRICTED)
+
+    room, streams = FakeRoom(), []
+
+    def factory(track, **kw):
+        st = FakeStream(track, **kw)
+        streams.append(st)
+        return st
+
+    t = LiveKitTransport(room, slow_resolve, agent_identity="x", audio_stream=factory, audio_source=FakeSource,
+                         make_track=lambda n, s: ("track", n, s))
+    await t.join()
+    room.emit("track_subscribed", *audio(), participant("lk-u"))
+    await asyncio.sleep(0.05)
+    room.emit("track_subscribed", *audio(), participant("lk-u"))  # republished before the first lookup finished
+    release.set()
+    await asyncio.sleep(0.1)
+    t._new.put_nowait(None)
+    announced = [sp async for sp in t.streams()]
+    assert len(announced) == 1 and streams[0].closed and not streams[1].closed  # one live stream, the newest

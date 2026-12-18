@@ -8,6 +8,7 @@ dependencies = [
     "wyoming>=1.12.0",
     "numpy>=2.5.5",
     "librarian-voice",
+    "aiohttp>=3.9",  # the Matrix client (already pulled in by livekit-agents)
 ]
 
 [tool.uv.sources]
@@ -17,6 +18,7 @@ librarian-voice = { workspace = true }
 livekit-agent = "livekit_agent.__main__:main"
 livekit-agent-token = "livekit_agent.token:main"
 livekit-agent-probe = "livekit_agent.room_probe:main"
+livekit-agent-matrix = "livekit_agent.matrix_main:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pyyaml>=6", "pyjwt>=2"]
