@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from librarian_voice.speakerid.access import ALL as _ALL
-from librarian_voice.speakerid.access import Cap, TurnAccess
+from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, IdentityConfig, TurnAccess, device_access
 
 from ha_voice_shim.allowlist import READ_ONLY_TOOLS, STATE_CHANGING_TOOLS
 from ha_voice_shim.identity import acts_as_device_owner
@@ -98,7 +98,7 @@ MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is 
 
 def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | None = None,
          hermes: HermesBackend | None = None, *, actuate: bool = True,
-         identity: IdentityRuntime | None = None) -> dict[str, Any]:
+         identity: IdentityRuntime | None = None, profile: Any = None) -> dict[str, Any]:
     """Handle one Ollama /api/chat request; any upstream failure becomes a short spoken apology.
 
     With a fast path, a NEW user turn (the last message is a user message) is routed first and a confident skill is
@@ -125,12 +125,15 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
         if tools and not acts_as_device_owner(access):  # HA's context tool reads every exposed entity: owner only
             tools = [t for t in tools if (t.get("function") or {}).get("name") not in OWNER_ONLY_TOOLS]
         body = {**body, "messages": messages, **({"tools": tools} if tools is not None else {})}
+    if not actuate:  # a room turn: the transport's profile may only LOWER what the turn may do
+        base = access if access is not None else device_access(ident.cfg if ident is not None else IdentityConfig())
+        access = room_access(base, profile)
     if access is not None and ident is not None and (text := new_user_text(messages)):
         refused = _refuse_directive(ident, access, text)
         if refused is not None:
             if fast is not None:
                 try:
-                    fast.log_direct(text, messages, refused, backend="gate", backend_ms=0.0, access=access)
+                    fast.log_direct(text, messages, refused, backend="gate", backend_ms=0.0, access=access, room=not actuate)
                 except Exception as e:  # noqa: BLE001 - logging must never cost a turn; error logged
                     log.error("route log failed: %s: %s", type(e).__name__, e)
             return {"model": body.get("model", MODEL_NAME), "created_at": _now(),
@@ -206,6 +209,18 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
             "done_reason": "stop"}
 
 
+def room_access(base: TurnAccess, profile: Any) -> TurnAccess:
+    """A room request names the profile of the account that spoke (the ``user`` field of the OpenAI request, set by the voice
+    transport from its ceiling and any voice result). It can only lower the turn: ``base`` (the identity layer's access, or the
+    device default) is intersected with the named profile. A missing, non-string or unknown name is the ``unknown`` profile
+    (never the device default), and a name that would raise the base changes nothing."""
+    name = profile.strip().lower() if isinstance(profile, str) else ""
+    lowered = base.lower_to(name if name in PROFILES else "unknown", "request_profile", None, "room_profile")
+    # A room is a shared channel: never more than a shared device may do (no high-harm capability), whoever spoke.
+    return TurnAccess(lowered.profile, lowered.caps & DeviceProfile.SHARED.ceiling, DeviceProfile.SHARED, lowered.basis, None,
+                      lowered.reason)
+
+
 DIRECTIVE_REFUSED = "Sorry, I can't change that from here."
 
 
@@ -242,7 +257,7 @@ def openai_chat(body: dict[str, Any], upstream: Upstream, model: str, fast: Fast
         messages[0]["content"] += ROOM_NOTE
     else:
         messages.insert(0, {"role": "system", "content": ROOM_NOTE.strip()})
-    out = chat({"messages": messages}, upstream, model, fast, actuate=False, identity=identity)
+    out = chat({"messages": messages}, upstream, model, fast, actuate=False, identity=identity, profile=body.get("user"))
     text = (out["message"].get("content") or "").strip() or EMPTY
     return {"id": f"chatcmpl-{int(time.time() * 1000)}", "object": "chat.completion", "created": int(time.time()),
             "model": body.get("model") or MODEL_NAME,

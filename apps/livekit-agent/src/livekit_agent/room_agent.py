@@ -11,9 +11,12 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, room_io
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
+from librarian_voice.transport import VoiceCore
 
+from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, ConfigError, load_config, secret
 from livekit_agent.encryption import encryption_for
+from livekit_agent.lk_transport import LiveKitTransport
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 
@@ -46,6 +49,17 @@ def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = Non
     return AgentSession(stt=stt, tts=tts, llm=llm, vad=vad, turn_handling=turns)
 
 
+def build_core(cfg: Config, environ: Mapping[str, str] | None = None) -> VoiceCore:
+    """The transport-neutral core on this site's Wyoming STT/TTS and the shim's LLM endpoint. Every transport (the LiveKit
+    room here, Matrix and others) runs the same core; mute-while-playing is the default echo policy."""
+    stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
+    tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+    llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
+                        api_key=secret(cfg.llm_api_key_env, environ) or "none")
+    return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS), guard_s=cfg.echo_guard_s,
+                     drain_timeout_s=cfg.playout_timeout_s)
+
+
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.
 server = AgentServer()
 
@@ -61,6 +75,10 @@ async def entrypoint(ctx: JobContext) -> None:
     enc = encryption_for(cfg, room)
     log.info("joining room %s (%s)", room, "e2ee" if enc else "PLAINTEXT")
     await ctx.connect(encryption=enc)
+    if cfg.engine == "core":  # hears every participant (the session below hears one); one reply voice
+        transport = LiveKitTransport(ctx.room, cfg.participants, agent_identity=ctx.room.local_participant.identity, playback_rate=cfg.tts_sample_rate)
+        await build_core(cfg).run(transport)
+        return
     session = build_session(cfg, silero.VAD.load())
 
     @session.on("user_input_transcribed")

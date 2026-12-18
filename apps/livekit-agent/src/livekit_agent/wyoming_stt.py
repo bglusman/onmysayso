@@ -58,14 +58,16 @@ class WyomingSTT(stt.STT):
     async def _recognize_impl(self, buffer: utils.AudioBuffer, *, language: NotGivenOr[str] = NOT_GIVEN,
                               conn_options: APIConnectOptions) -> stt.SpeechEvent:
         lang = language if isinstance(language, str) else self._language
-        frame = utils.combine_frames(buffer)
-        pcm = to_wire_pcm(frame)
-        try:
-            text = await asyncio.wait_for(self._transcribe(pcm, lang), timeout=self._timeout)
-        except (OSError, asyncio.TimeoutError, EOFError) as e:
-            raise APIConnectionError(f"Wyoming STT {self._host}:{self._port} failed: {type(e).__name__}") from e
+        text = await self.transcribe(to_wire_pcm(utils.combine_frames(buffer)), lang)
         return stt.SpeechEvent(type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                                alternatives=[stt.SpeechData(language=lang, text=text)])
+
+    async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
+        """16 kHz mono 16-bit PCM -> text, bounded by the timeout. Also the transport core's ``Transcriber``."""
+        try:
+            return await asyncio.wait_for(self._transcribe(pcm, language or self._language), timeout=self._timeout)
+        except (OSError, asyncio.TimeoutError, EOFError) as e:
+            raise APIConnectionError(f"Wyoming STT {self._host}:{self._port} failed: {type(e).__name__}") from e
 
     async def _transcribe(self, pcm: bytes, language: str) -> str:
         client = self._client_factory(self._host, self._port)

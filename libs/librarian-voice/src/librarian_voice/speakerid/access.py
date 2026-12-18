@@ -190,8 +190,9 @@ class TurnAccess:
 
     @property
     def logs_text(self) -> bool:
-        """Only a full-adult turn keeps the utterance text in logs; every lower tier is logged without text."""
-        return self.profile == "adult"
+        """Only a full-adult turn keeps the utterance text in logs; every lower tier is logged without text. A room turn
+        (basis ``request_profile``) is never logged with its text, whoever spoke: a room has no per-person identity."""
+        return self.profile == "adult" and self.basis != "request_profile"
 
     @property
     def certain_adult(self) -> bool:

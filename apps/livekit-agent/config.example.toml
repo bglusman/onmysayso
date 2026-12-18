@@ -37,6 +37,16 @@ api_key_env = ""                    # leave empty when the endpoint needs no key
 [agent]
 name = "librarian-agent"
 min_interruption_duration = 0.5     # seconds of speech before the agent is interrupted (barge-in)
+# playout_timeout_s = 30            # engine core: a reply still playing after this long is cut (frees the one reply voice)
+# echo_guard_ms = 300               # engine core: keep the mic muted this long after a reply was heard (room echo)
+# engine = "session"                # "session": LiveKit AgentSession (hears one participant). "core": the transport core
+                                    # (hears every participant, one reply voice, mute-while-speaking, simple energy VAD)
+
+[participants]                      # authenticated identity -> the most that account may do (a ceiling; a voice only lowers it)
+# adults = ["alice"]                # identities the token service minted. Anyone not listed is restricted (a guest)
+# teens = []
+# children = []
+# shared = []                       # a room speaker or kiosk (carries many voices): listed above AND here, it stays restricted
 
 [remote]                            # remote mode: clients outside the house (TURN/TLS and an edge route, added later)
 enabled = false

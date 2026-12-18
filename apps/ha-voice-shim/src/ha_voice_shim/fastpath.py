@@ -116,10 +116,21 @@ class FastPath:
         }
         return Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record", access=access)
 
+    @staticmethod
+    def _redact_room(turn: Turn) -> None:
+        """A room has no per-person identity (a child or a guest may be speaking): route locally, never to the hosted router,
+        and keep neither the words nor the owner's name (nor an id derived from the words) in the log."""
+        turn.private = turn.no_store = True
+        turn.row.update(user="room", text=None, conversation_id=None,
+                        privacy_mode="private" if turn.row["privacy_mode"] == "normal" else turn.row["privacy_mode"])
+
     def log_direct(self, text: str, messages: list[dict[str, Any]], reply: str, *, backend: str,
-                   backend_ms: float, access: TurnAccess | None = None) -> None:
-        """Log a turn another backend answered without routing (Hermes). Only a normal-privacy turn is sent there."""
+                   backend_ms: float, access: TurnAccess | None = None, room: bool = False) -> None:
+        """Log a turn another backend answered without routing (Hermes, or a refused directive). Only a normal-privacy turn is
+        sent to Hermes. ``room``: the turn came from a voice room and gets the same redaction as ``begin`` gives it."""
         turn = self._base_turn(text, messages, backend, access)
+        if room:
+            self._redact_room(turn)
         turn.row["hermes_ms"] = round(backend_ms, 1)
         self.finish(turn, reply)
 
@@ -130,11 +141,7 @@ class FastPath:
         turn = self._base_turn(text, messages, "qwen", access)
         row = turn.row
         if not actuate:
-            # A room has no per-person identity (a child or a guest may be speaking): route locally, never to the
-            # hosted router, and keep neither the words nor the owner's name in the log.
-            turn.private = turn.no_store = True
-            row.update(user="room", text=None, conversation_id=None,
-                       privacy_mode="private" if row["privacy_mode"] == "normal" else row["privacy_mode"])
+            self._redact_room(turn)
         self._maybe_retry_router()
         r = self.router
         if r is None:

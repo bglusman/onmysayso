@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from livekit.agents import APIConnectionError, APIConnectOptions, tts
@@ -40,38 +40,49 @@ class WyomingTTS(tts.TTS):
     def synthesize(self, text: str, *, conn_options: APIConnectOptions | None = None) -> _Stream:
         return _Stream(tts=self, input_text=text, conn_options=conn_options or APIConnectOptions())
 
+    async def synthesize_pcm(self, text: str, on_start: Callable[[], None] | None = None) -> AsyncIterator[bytes]:
+        """The reply as raw mono 16-bit PCM chunks at ``sample_rate`` as the server streams them. ``on_start`` runs once
+        the server's AudioStart has been checked against the configured format. Also the core's ``Synthesizer``."""
+        voice = SynthesizeVoice(name=self._voice) if self._voice else None
+        try:
+            async with contextlib.AsyncExitStack() as stack:  # connect and every read are bounded: a stalled host fails
+                client = await asyncio.wait_for(stack.enter_async_context(self._client_factory(self._host, self._port)),
+                                                self._timeout)
+                await client.write_event(Synthesize(text=text, voice=voice).event())
+                started = False
+                while (event := await asyncio.wait_for(client.read_event(), self._timeout)) is not None:
+                    if AudioStart.is_type(event.type):
+                        start = AudioStart.from_event(event)
+                        if (start.rate, start.channels, start.width) != (self.sample_rate, 1, 2):
+                            raise APIConnectionError(
+                                f"Wyoming TTS sent {start.rate} Hz/{start.channels} ch/{start.width * 8}-bit; "
+                                f"configured {self.sample_rate} Hz mono 16-bit (set [tts] sample_rate)", retryable=False)
+                        if on_start is not None:
+                            on_start()
+                        started = True
+                    elif AudioChunk.is_type(event.type) and started:
+                        yield AudioChunk.from_event(event).audio
+                    elif Error.is_type(event.type):
+                        raise APIConnectionError(f"Wyoming TTS error: {Error.from_event(event).text}")
+                    elif AudioStop.is_type(event.type):
+                        return
+        except TimeoutError as e:
+            raise APIConnectionError(f"Wyoming TTS {self._host}:{self._port} timed out after {self._timeout:g}s") from e
+        except OSError as e:
+            raise APIConnectionError(f"Wyoming TTS {self._host}:{self._port} failed: {type(e).__name__}") from e
+        raise APIConnectionError("Wyoming TTS closed before AudioStop")
+
 
 class _Stream(tts.ChunkedStream):
     _tts: WyomingTTS
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         t = self._tts
-        voice = SynthesizeVoice(name=t._voice) if t._voice else None
-        try:
-            async with contextlib.AsyncExitStack() as stack:  # connect and every read are bounded: a stalled host fails
-                client = await asyncio.wait_for(stack.enter_async_context(t._client_factory(t._host, t._port)),
-                                                t._timeout)
-                await client.write_event(Synthesize(text=self.input_text, voice=voice).event())
-                started = False
-                while (event := await asyncio.wait_for(client.read_event(), t._timeout)) is not None:
-                    if AudioStart.is_type(event.type):
-                        start = AudioStart.from_event(event)
-                        if (start.rate, start.channels, start.width) != (t.sample_rate, 1, 2):
-                            raise APIConnectionError(
-                                f"Wyoming TTS sent {start.rate} Hz/{start.channels} ch/{start.width * 8}-bit; "
-                                f"configured {t.sample_rate} Hz mono 16-bit (set [tts] sample_rate)", retryable=False)
-                        output_emitter.initialize(request_id=uuid.uuid4().hex, sample_rate=t.sample_rate, num_channels=1,
-                                                  mime_type="audio/pcm")
-                        started = True
-                    elif AudioChunk.is_type(event.type) and started:
-                        output_emitter.push(AudioChunk.from_event(event).audio)
-                    elif Error.is_type(event.type):
-                        raise APIConnectionError(f"Wyoming TTS error: {Error.from_event(event).text}")
-                    elif AudioStop.is_type(event.type):
-                        output_emitter.flush()
-                        return
-        except TimeoutError as e:
-            raise APIConnectionError(f"Wyoming TTS {t._host}:{t._port} timed out after {t._timeout:g}s") from e
-        except OSError as e:
-            raise APIConnectionError(f"Wyoming TTS {t._host}:{t._port} failed: {type(e).__name__}") from e
-        raise APIConnectionError("Wyoming TTS closed before AudioStop")
+
+        def start() -> None:
+            output_emitter.initialize(request_id=uuid.uuid4().hex, sample_rate=t.sample_rate, num_channels=1,
+                                      mime_type="audio/pcm")
+
+        async for chunk in t.synthesize_pcm(self.input_text, start):
+            output_emitter.push(chunk)
+        output_emitter.flush()

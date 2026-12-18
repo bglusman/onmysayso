@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from librarian_voice.speakerid.livekit import ParticipantDirectory
+from librarian_voice.speakerid.policy import Role
+
 CONFIG_ENV = "LIVEKIT_AGENT_CONFIG"
 PREFIX = "LIVEKIT_AGENT_"
 
@@ -57,6 +60,10 @@ class Config:
     remote_public_url: str | None    # wss:// URL clients use in remote mode
     token_ttl_seconds: int
     min_interruption_duration: float  # seconds of speech before the agent is interrupted
+    playout_timeout_s: float         # core engine: a reply still playing after this long is cut (a stalled playout frees the voice)
+    echo_guard_s: float              # core engine: keep the mic muted this long after a reply was heard
+    engine: str                      # "session" (LiveKit AgentSession, one participant) or "core" (transport core, many)
+    participants: ParticipantDirectory  # identity -> role: the CEILING of each authenticated identity; unlisted = restricted
     extras: dict[str, Any] = field(default_factory=dict)
 
     def e2ee_for(self, room: str) -> bool:
@@ -112,8 +119,40 @@ def _number(raw: dict[str, Any], key: str, name: str, default: int | float, kind
 
 # Settings that are lists: decided by name, not by what the file happens to hold, so an override of a key the file
 # leaves out is still split on commas (a bare string would otherwise become a set of single characters).
-LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintext_identities")}
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent"}
+LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintext_identities"),
+             ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
+             ("participants", "shared")}
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants"}
+ENGINES = ("session", "core")
+ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
+
+
+def _participants(raw: dict[str, Any], errors: list[str]) -> ParticipantDirectory:
+    """[participants] adults / teens / children / shared: authenticated identities and their ceiling. An identity that
+    is not listed (or is listed as shared) is restricted: a missing table means everyone is."""
+    section = raw.get("participants") or {}
+    if not isinstance(section, dict):
+        errors.append("[participants] must be a table of lists (adults, teens, children, shared)")
+        return ParticipantDirectory({}, frozenset())
+    for key in ("adults", "teens", "children", "shared"):
+        if key in section and not isinstance(section[key], list):  # a bare string would be read one character at a time
+            errors.append(f"[participants] {key} must be a list of identities, got {type(section[key]).__name__}")
+            section = {k: v for k, v in section.items() if k != key}
+    if unknown := sorted(set(section) - set(ROLE_KEYS) - {"shared"}):
+        errors.append(f"[participants] unknown key(s): {', '.join(unknown)}")
+    members: dict[str, tuple[str, Role]] = {}
+    for key, role in ROLE_KEYS.items():
+        for ident in (str(i).strip() for i in section.get(key) or []):
+            if not ident:
+                errors.append(f"[participants] {key} has a blank identity")
+            elif ident in members:
+                errors.append(f"[participants] identity {ident!r} is listed twice")
+            else:
+                members[ident] = (ident, role)
+    shared = frozenset(str(i).strip() for i in section.get("shared") or [] if str(i).strip())
+    if unlisted := sorted(shared - set(members)):
+        errors.append(f"[participants] shared identities must also be in adults, teens or children: {', '.join(unlisted)}")
+    return ParticipantDirectory(members, shared)
 
 
 def _apply_env(raw: dict[str, Any], environ: Mapping[str, str]) -> None:
@@ -250,8 +289,14 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if not 30 <= ttl <= 3600 and not any("token_ttl_seconds" in e for e in errors):
         errors.append(f"[livekit] token_ttl_seconds must be 30-3600, got {ttl}")
     sample_rate = _number(tts, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
+    playout = _number(agent, "playout_timeout_s", "[agent] playout_timeout_s", 30.0, float, errors, positive=True)
+    guard_ms = _number(agent, "echo_guard_ms", "[agent] echo_guard_ms", 300, int, errors, minimum=0)
     interruption = _number(agent, "min_interruption_duration", "[agent] min_interruption_duration", 0.5, float, errors,
                            minimum=0)
+    engine = str(agent.get("engine") or "session").strip().lower()
+    if engine not in ENGINES:
+        errors.append(f"[agent] engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    directory = _participants(raw, errors)
     if errors:
         raise ConfigError("invalid LiveKit agent configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -265,7 +310,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "librarian-agent"),
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
-        min_interruption_duration=interruption)
+        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout, engine=engine, participants=directory)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

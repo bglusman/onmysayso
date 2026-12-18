@@ -41,8 +41,8 @@ SKILL_CAP: dict[str, Cap] = {"timer": Cap.TIMERS, "fact_lookup": Cap.LOCAL_ANSWE
 
 def acts_as_device_owner(access: TurnAccess | None) -> bool:
     """Only a turn the DEVICE itself makes an adult (or identity off) acts as the device owner. A voice-raised adult on a
-    shared device is the matched person, limited by the ceiling, and every lower tier is that person or the household."""
-    return access is None or (access.profile == "adult" and access.basis != "voice_raise")
+    shared device, and an adult a room request names, are the matched person, limited by the ceiling, and every lower tier is that person or the household."""
+    return access is None or (access.profile == "adult" and access.basis not in ("voice_raise", "request_profile"))
 
 
 @dataclass

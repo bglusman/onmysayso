@@ -1,0 +1,558 @@
+"""The transport boundary, the segmenter, the access rule and the core, driven through the in-memory FakeTransport.
+Audio is synthetic and seeded; nothing here opens a socket or a device."""
+
+import array
+import asyncio
+import logging
+import random
+
+import pytest
+
+from librarian_voice.speakerid.access import PROFILES, DeviceProfile
+from librarian_voice.speakerid.livekit import ParticipantDirectory
+from librarian_voice.speakerid.policy import Decision, Role, Tier
+from librarian_voice.transport import (
+    EnergyVad, MuteWhilePlaying, Segmenter, Speaker, VoiceCore, access_for, ceiling_for,
+)
+from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+
+SEED = 20261217
+ADULT, CHILD = Speaker("acct-adult", Tier.ADULT), Speaker("acct-child", Tier.RESTRICTED)
+
+
+def pcm(ms: int, amp: int, seed: int = SEED) -> bytes:
+    rnd = random.Random(seed)
+    n = 16 * ms
+    return array.array("h", (rnd.randint(-amp, amp) for _ in range(n))).tobytes()
+
+
+LOUD, QUIET = lambda ms: pcm(ms, 8000), lambda ms: pcm(ms, 20)
+
+
+def run(coro):
+    return asyncio.run(asyncio.wait_for(coro, 10))
+
+
+# ---------------------------------------------------------------------------------------------- Speaker
+
+def test_a_speaker_needs_an_identity_and_a_tier():
+    with pytest.raises(ValueError):
+        Speaker("  ", Tier.ADULT)
+    with pytest.raises(TypeError):
+        Speaker("a", None)  # type: ignore[arg-type]  # no defaulted ceiling
+    with pytest.raises(TypeError):
+        Speaker("a", 2)  # type: ignore[arg-type]  # a bare int is not a Tier
+
+
+# ---------------------------------------------------------------------------------------------- access
+
+def test_ceiling_is_the_directory_role_and_unknown_is_restricted():
+    d = ParticipantDirectory({"@a:x": ("a", Role.ADULT), "@t:x": ("t", Role.TEEN), "@kiosk:x": ("k", Role.ADULT)},
+                             shared=frozenset({"@kiosk:x"}))
+    assert ceiling_for("@a:x", d) == Tier.ADULT
+    assert ceiling_for("@t:x", d) == Tier.TEEN
+    assert ceiling_for("@guest:x", d) == Tier.RESTRICTED
+    assert ceiling_for("@kiosk:x", d) == Tier.RESTRICTED  # a shared device needs a voice to rise, which it cannot
+
+
+def test_a_voice_can_lower_the_ceiling_and_never_raise_it():
+    child_voice = Decision(None, Tier.RESTRICTED, 0.9, 0.5, "ok")
+    adult_voice = Decision("mum", Tier.ADULT, 0.9, 0.5, "ok")
+    assert access_for(Tier.ADULT, child_voice).profile == "unknown"
+    assert access_for(Tier.ADULT, child_voice).basis == "voice_lower"
+    assert access_for(Tier.RESTRICTED, adult_voice).profile == "unknown"  # a guest account stays unknown
+    assert access_for(Tier.TEEN, adult_voice).profile == "teen"
+    assert access_for(Tier.ADULT, None).profile == "adult"
+
+
+def test_a_room_turn_never_holds_a_high_harm_capability():
+    a = access_for(Tier.ADULT, None)
+    assert a.device_profile == DeviceProfile.SHARED
+    assert a.caps == PROFILES["adult"] & DeviceProfile.SHARED.ceiling
+    assert not a.caps & (PROFILES["adult"] & ~DeviceProfile.SHARED.ceiling)
+
+
+# ---------------------------------------------------------------------------------------------- segmenter
+
+def segs(*chunks: bytes) -> list[bytes]:
+    s, out = Segmenter(EnergyVad()), []
+    for c in chunks:
+        out += s.push(c)
+    return out
+
+
+def test_speech_then_silence_makes_one_utterance_trimmed_of_the_hang():
+    out = segs(QUIET(300), LOUD(600), QUIET(900))
+    assert len(out) == 1
+    assert 600 * 32 <= len(out[0]) <= (600 + 150) * 32  # speech plus at most the lead-in, no trailing silence
+
+
+def test_two_phrases_are_two_utterances_and_a_click_is_none():
+    assert len(segs(LOUD(500), QUIET(900), LOUD(500), QUIET(900))) == 2
+    assert segs(QUIET(100), LOUD(60), QUIET(900)) == []  # shorter than min_ms
+
+
+def test_chunk_size_does_not_change_the_result():
+    audio = QUIET(300) + LOUD(600) + QUIET(900)
+    whole = segs(audio)
+    odd = segs(*[audio[i:i + 777] for i in range(0, len(audio), 777)])  # not frame aligned
+    assert whole == odd
+
+
+def test_max_length_cuts_a_never_ending_utterance():
+    s = Segmenter(EnergyVad(), max_s=1.0)
+    assert len(s.push(LOUD(2500))) >= 2
+
+
+def test_flush_returns_the_utterance_in_progress():
+    s = Segmenter(EnergyVad())
+    assert s.push(LOUD(500)) == [] and s.speaking
+    assert s.flush() is not None and not s.speaking
+
+
+# ---------------------------------------------------------------------------------------------- core
+
+def make(brain=None, stt=None, policy=None, voice_id=None, play_seconds=0.0, chunks=1):
+    t = FakeTransport(play_seconds)
+    brain = brain or StubBrain("hello there")
+    stt = stt or StubTranscriber("what time is it")
+    tts = StubSynthesizer(chunks)
+    return t, brain, stt, tts, VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, policy=policy, voice_id=voice_id, guard_s=0)
+
+
+async def speak(t: FakeTransport, who: Speaker, ms: int = 600) -> None:
+    t.feed(who.identity, QUIET(300) + LOUD(ms) + QUIET(900))
+    await asyncio.sleep(0.05)
+
+
+async def drive(core, t, script):
+    task = asyncio.create_task(core.run(t))
+    await script()
+    t.close()
+    await task
+
+
+def test_one_turn_goes_through_every_stage_and_is_played():
+    t, brain, stt, tts, core = make(chunks=2)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert len(stt.heard) == 1
+    assert brain.asked[0][0] == "what time is it" and brain.asked[0][2].profile == "adult"
+    assert tts.said == ["hello there"]
+    assert t.played == [(bytes([1]) * 8, 24_000), (bytes([2]) * 8, 24_000)]
+    assert t.joined and t.left and t.stops >= 1  # lifecycle: join first, then stop and leave at the end
+
+
+def test_the_ceiling_not_the_words_sets_the_access():
+    t, brain, _, _, core = make(stt=StubTranscriber("unlock the front door", "hi"))
+
+    async def script():
+        t.add_speaker(CHILD)
+        await speak(t, CHILD)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked[0][2].profile == "unknown"
+
+
+def test_a_voice_result_lowers_the_turn_before_the_brain():
+    class Voice:
+        async def identify(self, pcm_):
+            return Decision(None, Tier.RESTRICTED, 0.9, 0.5, "ok")
+
+    t, brain, _, _, core = make(voice_id=Voice())
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked[0][2].profile == "unknown" and brain.asked[0][2].basis == "voice_lower"
+
+
+def test_two_speakers_are_served_separately_with_their_own_access_and_history():
+    t, brain, _, tts, core = make(stt=StubTranscriber("adult question", "child question"))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(CHILD)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        await speak(t, CHILD)
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    by_text = {a[0]: a for a in brain.asked}
+    assert by_text["adult question"][2].profile == "adult"
+    assert by_text["child question"][2].profile == "unknown"
+    assert by_text["child question"][1] == []  # the adult's turn is not in the child's history
+
+
+def test_history_is_kept_per_speaker_and_bounded():
+    t, brain, _, _, core = make(stt=StubTranscriber(*[f"q{i}" for i in range(6)]))
+
+    async def script():
+        t.add_speaker(ADULT)
+        for _ in range(6):
+            await speak(t, ADULT)
+            await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert len(brain.asked) == 6
+    assert brain.asked[1][1] == [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "hello there"}]
+    assert max(len(a[1]) for a in brain.asked) == 6
+
+
+def test_silence_and_an_empty_transcript_make_no_turn():
+    t, brain, _, tts, core = make(stt=StubTranscriber(""))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(2000))
+        await speak(t, ADULT)  # transcribed as nothing
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked == [] and tts.said == [] and t.played == []
+
+
+def test_mute_while_playing_drops_audio_heard_during_the_reply():
+    t, brain, stt, _, core = make(stt=StubTranscriber("first", "echo of the reply"), play_seconds=0.4)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)  # reply starts playing (0.4 s)
+        assert core.playing
+        await speak(t, ADULT)  # the echo arrives while it plays
+        await asyncio.sleep(0.6)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first"]
+    assert len(stt.heard) == 1
+
+
+def test_a_barge_in_policy_cuts_playback_and_hears_the_interruption():
+    class Barge(MuteWhilePlaying):
+        def listen(self, speaker, *, playing):
+            return True
+
+        def barge_in(self, speaker, *, playing, speaking):
+            return speaking
+
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "stop"), policy=Barge(), play_seconds=5.0, chunks=3)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        stops = t.stops
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+        assert t.stops > stops
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first", "stop"]
+    assert len(t.played) == 6 and t.drains == 2  # each reply queued its 3 chunks, then was cut while it was being heard
+
+
+def test_a_failing_service_ends_that_turn_only_and_is_logged_without_content(caplog):
+    class Boom:
+        async def reply(self, text, history, access):
+            if text == "secret words":
+                raise RuntimeError("secret words leaked")
+            return "fine"
+
+    t, _, _, _, core = make(brain=Boom(), stt=StubTranscriber("secret words", "next"))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+
+    with caplog.at_level(logging.INFO, logger="librarian_voice.transport"):
+        run(drive(core, t, script))
+    assert len(t.played) == 1  # the second turn still worked
+    assert "RuntimeError" in caplog.text and "secret words" not in caplog.text
+
+
+def test_leaving_stops_playback_and_cancels_running_speakers():
+    t, _, _, _, core = make(play_seconds=30.0)
+
+    async def go():
+        task = asyncio.create_task(core.run(t))
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        t.close()  # the call ends mid-reply
+        await task
+
+    run(go())
+    assert t.stops >= 1 and t.left
+
+
+def test_the_reply_is_queued_chunk_by_chunk_and_drained_once_at_the_end():
+    order = []
+
+    class Spy(FakeTransport):
+        async def play(self, pcm_, sample_rate):
+            order.append("play")
+            await super().play(pcm_, sample_rate)
+
+        async def drain(self):
+            order.append("drain")
+            await super().drain()
+
+    t = Spy()
+    core = VoiceCore(transcriber=StubTranscriber("hi"), synthesizer=StubSynthesizer(3), brain=StubBrain("yo"), guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert order == ["play", "play", "play", "drain"]  # never drained between chunks
+
+
+def test_one_reply_voice_two_replies_never_interleave():
+    order = []
+
+    class Spy(FakeTransport):
+        async def play(self, pcm_, sample_rate):
+            order.append("play")
+            await asyncio.sleep(0)  # a real transport yields here
+            await super().play(pcm_, sample_rate)
+
+        async def drain(self):
+            order.append("drain")
+            await asyncio.sleep(0.05)
+
+    t = Spy()
+    core = VoiceCore(transcriber=StubTranscriber("one", "two"), synthesizer=StubSynthesizer(2), brain=StubBrain("yo"), guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(CHILD)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        t.feed(CHILD.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await asyncio.sleep(0.5)
+
+    run(drive(core, t, script))
+    assert order == ["play", "play", "drain"] * 2  # the second reply waited for the first to be heard
+
+
+def test_speech_still_going_when_the_stream_ends_is_a_turn():
+    t, brain, _, _, core = make()
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600))  # no trailing silence: the speaker left mid-word
+        await asyncio.sleep(0.05)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["what time is it"]
+
+
+def test_utterances_beyond_the_queue_are_dropped_and_said_so(caplog):
+    from librarian_voice.transport import core as core_mod
+
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm_):
+            await asyncio.sleep(0.3)
+            return await super().transcribe(pcm_)
+
+    t, brain, _, _, core = make(stt=Slow(*[f"q{i}" for i in range(20)]))
+
+    async def script():
+        t.add_speaker(ADULT)
+        for _ in range(core_mod.QUEUE + 4):
+            t.feed(ADULT.identity, QUIET(300) + LOUD(400) + QUIET(900))
+        await asyncio.sleep(0.2)
+
+    with caplog.at_level(logging.WARNING, logger="librarian_voice.transport"):
+        run(drive(core, t, script))
+    assert "dropped an utterance" in caplog.text
+    assert len(brain.asked) <= core_mod.QUEUE + 1
+
+
+def test_a_reply_that_was_cut_before_it_was_heard_is_not_in_the_history():
+    class Barge(MuteWhilePlaying):
+        def listen(self, speaker, *, playing):
+            return True
+
+        def barge_in(self, speaker, *, playing, speaking):
+            return speaking
+
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "second"), policy=Barge(), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        await speak(t, ADULT)  # interrupts the first reply
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert brain.asked[1][1] == [{"role": "user", "content": "first"}]  # what was asked stays, the unsaid answer does not
+
+
+def test_a_speakers_history_survives_their_stream_being_replaced():
+    t, brain, _, _, core = make(stt=StubTranscriber("q0", "q1"))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        t.end_speaker(ADULT.identity)  # the microphone is republished: the old stream ends, a new one opens
+        await asyncio.sleep(0.05)
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked[1][1] == [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "hello there"}]
+
+
+def test_a_turn_at_a_lower_tier_never_sees_earlier_turns_held_at_a_higher_one():
+    class Voice:
+        calls = 0
+
+        async def identify(self, pcm_):
+            Voice.calls += 1
+            if Voice.calls == 2:  # the second turn is a child on the parent's account
+                return Decision(None, Tier.RESTRICTED, 0.9, 0.5, "ok")
+            return None
+
+    t, brain, _, _, core = make(stt=StubTranscriber("adult secret", "child asks", "adult again"), voice_id=Voice())
+
+    async def script():
+        t.add_speaker(ADULT)
+        for _ in range(3):
+            await speak(t, ADULT)
+            await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked[1][2].profile == "unknown" and brain.asked[1][1] == []  # the adult's turn is cut for the child
+    assert [m["content"] for m in brain.asked[2][1]] == ["adult secret", "hello there", "child asks", "hello there"]  # an adult sees all
+
+
+def test_the_mic_stays_muted_for_a_guard_after_the_reply_was_heard_then_listens_again():
+    t = FakeTransport(0.1)
+    brain = StubBrain("yo")
+    core = VoiceCore(transcriber=StubTranscriber("first", "echo", "later"), synthesizer=StubSynthesizer(1), brain=brain, guard_s=0.4)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)  # the reply (0.1 s) has just been drained: inside the guard
+        assert not core.playing
+        await speak(t, ADULT)  # the room's echo of the reply: dropped
+        await asyncio.sleep(0.6)  # past the guard
+        await speak(t, ADULT)
+        await asyncio.sleep(0.3)
+
+    run(drive(core, t, script))
+    # the second utterance (inside the guard) was never transcribed, so the transcriber's script served "first" and then "echo"
+    # for the third one: exactly two turns happened, the second after the guard
+    assert len(brain.asked) == 2 and brain.asked[1][0] == "echo"
+
+
+def test_two_adults_at_the_same_tier_never_see_each_others_turns():
+    other = Speaker("acct-adult-2", Tier.ADULT)
+    t, brain, _, _, core = make(stt=StubTranscriber("first adult secret", "second adult asks"))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(other)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        await speak(t, other)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert brain.asked[1][0] == "second adult asks" and brain.asked[1][1] == []  # another account's turn is not theirs to see
+
+
+def test_a_playout_that_never_finishes_is_cut_after_the_timeout_and_does_not_hold_the_reply_lock():
+    class Stuck(FakeTransport):
+        stalled = True
+
+        async def drain(self):
+            if Stuck.stalled:
+                Stuck.stalled = False  # only the first reply stalls
+                await asyncio.sleep(3600)
+            await super().drain()
+
+    Stuck.stalled = True
+    t = Stuck()
+    brain = StubBrain("yo")
+    core = VoiceCore(transcriber=StubTranscriber("one", "two"), synthesizer=StubSynthesizer(1), brain=brain, guard_s=0, drain_timeout_s=0.3)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(CHILD)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.6)  # the first reply stalls, and is cut at 0.3 s
+        assert not core.playing
+        await speak(t, CHILD)
+        await asyncio.sleep(0.4)
+
+    run(drive(core, t, script))
+    assert t.stops >= 2 and len(t.played) == 2  # the stalled reply was cut, and the second speaker still got their answer
+    assert brain.asked[0][1] == [] and len(brain.asked) == 2
+
+
+def test_a_tts_failure_in_the_middle_of_a_reply_cuts_the_audio_already_queued():
+    class Breaks(StubSynthesizer):
+        async def synthesize_pcm(self, text):
+            yield b"\x01" * 8
+            raise ConnectionError("tts gone")
+
+    t = FakeTransport(5.0)
+    core = VoiceCore(transcriber=StubTranscriber("hi"), synthesizer=Breaks(), brain=StubBrain("yo"), guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+        assert not core.playing
+        assert t.stops >= 1  # cut while the call is still running (not merely by the final stop on leaving)
+
+    run(drive(core, t, script))
+    assert len(t.played) == 1
+
+
+def test_audio_dropped_while_muted_does_not_glue_a_half_spoken_utterance_to_what_follows():
+    class Gate(MuteWhilePlaying):
+        open = True
+
+        def listen(self, speaker, *, playing):
+            return Gate.open
+
+    Gate.open = True
+    t, brain, stt, _, core = make(policy=Gate(), stt=StubTranscriber("whole"))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(400))  # half an utterance, then the mic is muted
+        await asyncio.sleep(0.05)
+        Gate.open = False
+        t.feed(ADULT.identity, LOUD(2000))              # dropped
+        await asyncio.sleep(0.05)
+        Gate.open = True
+        t.feed(ADULT.identity, LOUD(400) + QUIET(900))  # the speaker starts again
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert len(stt.heard) == 1 and len(stt.heard[0]) <= (400 + 150) * 32  # only the second part: nothing carried over the mute
