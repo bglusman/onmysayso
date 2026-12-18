@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,18 +42,65 @@ class Policy:
     """Per-embedder thresholds (cosine scales differ per model; never share them).
 
     ``threshold``: best score must reach it. ``margin``: every profile within ``margin`` of the best is a plausible
-    speaker, and the lowest tier among them wins. Clips shorter than ``min_seconds`` never resolve above
+    speaker, and the lowest tier among them wins. Clips shorter than ``min_seconds`` (default 1 s) never resolve above
     RESTRICTED; clips shorter than ``short_seconds`` need ``short_bonus`` more score.
     """
 
     threshold: float = 0.5
     margin: float = 0.05
-    min_seconds: float = 0.0
+    min_seconds: float = 1.0  # a clip shorter than this never resolves above RESTRICTED (so is never adult_pure)
     short_seconds: float = 2.0
     short_bonus: float = 0.0
+    # Two same-tier adults inside the margin are "an adult, name unknown". That is a confident-sounding result for a
+    # guest or an unenrolled child who merely sounds like both, so it resolves to RESTRICTED unless this is set.
+    allow_unlabelled_adult: bool = False
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Policy":
+        """The ONE place the thresholds are read, for the STT-side step and the shim alike: SHIM_IDENTITY_THRESHOLD,
+        SHIM_IDENTITY_MARGIN, SHIM_IDENTITY_MIN_SECONDS, SHIM_IDENTITY_SHORT_SECONDS, SHIM_IDENTITY_SHORT_BONUS. A value that
+        is not a finite number is an error (a NaN threshold would make every comparison false)."""
+        import math
+        import os
+        e = os.environ if env is None else env
+        kw: dict[str, float] = {}
+        for key, name in (("threshold", "SHIM_IDENTITY_THRESHOLD"), ("margin", "SHIM_IDENTITY_MARGIN"),
+                          ("min_seconds", "SHIM_IDENTITY_MIN_SECONDS"), ("short_seconds", "SHIM_IDENTITY_SHORT_SECONDS"),
+                          ("short_bonus", "SHIM_IDENTITY_SHORT_BONUS")):
+            if e.get(name):
+                try:
+                    v = float(e[name])
+                except ValueError:
+                    raise ValueError(f"{name} must be a number, got {e[name]!r}") from None
+                if not math.isfinite(v) or v < 0:
+                    raise ValueError(f"{name} must be a finite number >= 0, got {e[name]!r}")
+                kw[key] = v
+        return cls(**kw)
 
     def threshold_for(self, seconds: float) -> float:
         return self.threshold + (self.short_bonus if seconds < self.short_seconds else 0.0)
+
+
+@dataclass(frozen=True)
+class WindowEvidence:
+    """One analysed window of the clip: its score against every profile, loudness, and length (never the audio)."""
+
+    scores: tuple[tuple[str, float], ...]
+    rms: float
+    seconds: float
+    snr_db: float = 0.0  # window level over the clip's quietest frames; 0 when unknown (counts as noisy)
+
+    def score(self, name: str) -> float | None:
+        return dict(self.scores).get(name)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """What the windowed analysis saw. ``adult_pure``: every speech window cleared the adult threshold with a margin
+    over the best other profile, all for the same adult."""
+
+    windows: tuple[WindowEvidence, ...] = ()
+    adult_pure: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +111,7 @@ class Decision:
     margin_to_next: float
     reason: str  # ok | no_profiles | too_short | below_threshold | ambiguous_lower_tier | ambiguous_same_tier | no_audio | no_evidence | bad_scores
     plausible: tuple[str, ...] = ()
+    evidence: Evidence | None = None
 
     @property
     def restricted(self) -> bool:
@@ -138,6 +187,9 @@ def decide(scores: dict[str, float], roles: dict[str, Role], seconds: float, pol
     tier = min(ROLE_TIER[roles[n]] for n in plausible)
     if tier < ROLE_TIER[roles[best]]:
         return Decision(None, tier, top, gap, "ambiguous_lower_tier", plausible)
+    if len(plausible) > 1 and tier == Tier.ADULT and not policy.allow_unlabelled_adult:
+        # "an adult, I don't know which" is how a guest or a visiting child scoring near two adults would pass
+        return Decision(None, Tier.RESTRICTED, top, gap, "ambiguous_adult_unlabelled", plausible)
     if len(plausible) > 1:  # several same-tier profiles are plausible: the tier is safe, the person is not known
         return Decision(None, tier, top, gap, "ambiguous_same_tier", plausible)
     return Decision(best, tier, top, gap, "ok", plausible)

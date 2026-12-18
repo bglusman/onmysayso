@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from librarian_voice.speakerid import Decision, IdentityLedger, Policy, ProfileStore, Role, Tier, decide
+from librarian_voice.speakerid.access import IdentityMode
 from librarian_voice.speakerid.evaluation import Trial, calibrate, metrics
 from librarian_voice.speakerid.livekit import ParticipantDirectory, from_participant
 from librarian_voice.speakerid.stt_step import SpeakerIdStep
@@ -157,21 +158,21 @@ def test_step_records_identity_and_embed_error_fails_closed(caplog):
     st = ProfileStore()
     st.enroll("mum", Role.ADULT, [np.array([1.0, 0.0])])
     lg = IdentityLedger(clock=Clock())
-    ok = SpeakerIdStep(lambda x: np.array([1.0, 0.0]), st, Policy(0.5, 0.05), lg)
-    assert ok.on_transcript(np.zeros(16000 * 2, np.float32), "stop").label == "mum"
+    ok = SpeakerIdStep(lambda x: np.array([1.0, 0.0]), st, Policy(0.5, 0.05), lg, mode=IdentityMode.ENFORCE)
+    assert ok.on_transcript(np.full(16000 * 2, 0.1, np.float32), "stop").label == "mum"
     assert lg.claim("stop").decision.label == "mum"
 
     def boom(_):
         raise RuntimeError("model gone")
 
-    bad = SpeakerIdStep(boom, st, Policy(0.5, 0.05), lg)
-    d = bad.on_transcript(np.zeros(16000 * 2, np.float32), "pause")
+    bad = SpeakerIdStep(boom, st, Policy(0.5, 0.05), lg, mode=IdentityMode.ENFORCE)
+    d = bad.on_transcript(np.full(16000 * 2, 0.1, np.float32), "pause")
     assert d.restricted and d.reason == "embed_error" and "embedding failed" in caplog.text
     assert lg.claim("pause").decision.reason == "embed_error"
 
 
 def test_step_rejects_wrong_sample_rate():
-    step = SpeakerIdStep(lambda x: x, ProfileStore(), POL, IdentityLedger(clock=Clock()))
+    step = SpeakerIdStep(lambda x: x, ProfileStore(), POL, IdentityLedger(clock=Clock()), mode=IdentityMode.ENFORCE)
     with pytest.raises(ValueError, match="16000"):
         step.identify(np.zeros(100, np.float32), 48000)
 
@@ -208,10 +209,22 @@ def test_decide_fails_closed_on_nan_and_missing_role():
     assert decide({"stranger": 0.9}, ROLES, 3.0, POL).reason == "unknown_profile_role"
 
 
-def test_two_same_tier_profiles_within_margin_give_tier_but_no_name():
+def test_two_same_tier_adults_within_margin_do_not_give_an_unlabelled_adult_tier():
+    """A guest or visiting child scoring near two adults used to get ADULT with no name."""
     roles = {"mum": Role.ADULT, "dad": Role.ADULT}
     d = decide({"mum": 0.71, "dad": 0.70}, roles, 3.0, POL)
+    assert d.label is None and d.tier == Tier.RESTRICTED and d.reason == "ambiguous_adult_unlabelled"
+
+
+def test_unlabelled_adult_tier_only_when_explicitly_configured():
+    roles = {"mum": Role.ADULT, "dad": Role.ADULT}
+    d = decide({"mum": 0.71, "dad": 0.70}, roles, 3.0, Policy(0.5, 0.05, allow_unlabelled_adult=True))
     assert d.label is None and d.tier == Tier.ADULT and d.reason == "ambiguous_same_tier"
+
+
+def test_two_same_tier_children_within_margin_stay_restricted_with_the_old_reason():
+    roles = {"a": Role.CHILD, "b": Role.CHILD}
+    assert decide({"a": 0.71, "b": 0.70}, roles, 3.0, POL).reason == "ambiguous_same_tier"
 
 
 def test_ledger_two_unknowns_with_different_tiers_take_the_lowest():
@@ -251,7 +264,7 @@ def test_step_decide_error_fails_closed_and_still_records(caplog):
     lg = IdentityLedger(clock=Clock())
     st = BadStore()
     st.roles = {"x": Role.ADULT}
-    d = SpeakerIdStep(lambda x: x, st, POL, lg).on_transcript(np.zeros(32000, np.float32), "stop")
+    d = SpeakerIdStep(lambda x: x, st, POL, lg, mode=IdentityMode.ENFORCE).on_transcript(np.zeros(32000, np.float32), "stop")
     assert d.restricted and lg.claim("stop").decision.restricted
 
 
@@ -286,13 +299,68 @@ def test_calibrate_meets_caps_when_separable_and_fails_closed_otherwise():
         trials.append(_trial("kid", Role.CHILD, {"mum": 0.2, "kid": 0.8 + rng.normal(0, .03)}))
         trials.append(_trial(None, None, {"mum": 0.3 + rng.normal(0, .05), "kid": 0.3}))
         trials.append(_trial("teen", Role.TEEN, {"mum": 0.2, "kid": 0.2, "teen": 0.8}))
+        trials.append(_trial(None, Role.CHILD, {"mum": 0.3 + rng.normal(0, .05), "kid": 0.3}))  # visiting child
     p = calibrate(trials, ROLES)
     m = metrics(trials, ROLES, p)
     assert m["child_as_adult"] == 0 and m["guest_as_member"] == 0 and m["adult_correct"] == 1.0
     with pytest.raises(ValueError, match="child"):  # no child trials: a cap on nothing must not pass for free
         calibrate([t for t in trials if t.role != Role.CHILD], ROLES)
+    with pytest.raises(ValueError, match="unenrolled child"):  # nor may the unenrolled-child cap
+        calibrate([t for t in trials if not (t.speaker is None and t.role == Role.CHILD)], ROLES)
     # Unseparable: a child that always scores as mum. Calibration must drive child_as_adult to 0 (restrict everyone).
     bad = [_trial("kid", Role.CHILD, {"mum": 0.8, "kid": 0.7}) for _ in range(20)]
     bad += [_trial("mum", Role.ADULT, {"mum": 0.8, "kid": 0.7}) for _ in range(20)]
-    bad += [_trial(None, None, {"mum": 0.4, "kid": 0.4}), _trial("teen", Role.TEEN, {"mum": 0.1, "teen": 0.9})]
+    bad += [_trial(None, None, {"mum": 0.4, "kid": 0.4}), _trial("teen", Role.TEEN, {"mum": 0.1, "teen": 0.9}),
+            _trial(None, Role.CHILD, {"mum": 0.4, "kid": 0.4})]
     assert metrics(bad, ROLES, calibrate(bad, ROLES))["child_as_adult"] == 0
+
+
+def test_calibrate_default_needs_unenrolled_child_trials_but_an_explicit_opt_out_works_without_them():
+    rng = np.random.default_rng(1)
+    trials = []
+    for _ in range(40):  # the shape scripts/voice_id builds: every non-household speaker is Trial(None, None)
+        trials.append(_trial("mum", Role.ADULT, {"mum": 0.8 + rng.normal(0, .03), "kid": 0.2}))
+        trials.append(_trial("kid", Role.CHILD, {"mum": 0.2, "kid": 0.8 + rng.normal(0, .03)}))
+        trials.append(_trial(None, None, {"mum": 0.3 + rng.normal(0, .05), "kid": 0.3}))
+        trials.append(_trial("teen", Role.TEEN, {"mum": 0.2, "kid": 0.2, "teen": 0.8}))
+    with pytest.raises(ValueError, match="unenrolled child"):  # the strict default is not weakened
+        calibrate(trials, ROLES)
+    p = calibrate(trials, ROLES, max_unenrolled_child_as_adult=None)
+    assert metrics(trials, ROLES, p)["child_as_adult"] == 0
+
+
+def test_the_step_defaults_to_off_the_shipped_default_and_processes_no_voice():
+    calls = []
+    step = SpeakerIdStep(lambda x: calls.append(1) or x, ProfileStore(), POL, IdentityLedger(clock=Clock()))
+    released = []
+    d = step.process(np.zeros(32000, np.float32), "stop", released.append)
+    assert step.mode == IdentityMode.OFF and calls == [] and released == ["stop"] and d.restricted
+
+
+def test_calibrate_with_no_scores_raises_instead_of_returning_a_default_policy():
+    trials = [_trial("kid", Role.CHILD, {}), _trial(None, None, {}), _trial("teen", Role.TEEN, {}),
+              _trial(None, Role.CHILD, {}), _trial("mum", Role.ADULT, {})]
+    with pytest.raises(ValueError, match="no scores"):
+        calibrate(trials, ROLES)
+    with pytest.raises(ValueError, match="no scores"):
+        calibrate(trials, ROLES, allow_unmet_caps=True)  # the opt-out is for unmet caps, never for no evidence
+
+
+def test_policy_from_env_is_the_single_source_and_rejects_non_finite_values():
+    from librarian_voice.speakerid.policy import Policy
+    p = Policy.from_env({"SHIM_IDENTITY_THRESHOLD": "0.61", "SHIM_IDENTITY_SHORT_BONUS": "0.05", "SHIM_IDENTITY_MIN_SECONDS": "1.5"})
+    assert (p.threshold, p.short_bonus, p.min_seconds) == (0.61, 0.05, 1.5) and Policy.from_env({}) == Policy()
+    for bad in ("nan", "inf", "-1", "abc"):
+        with pytest.raises(ValueError, match="SHIM_IDENTITY_THRESHOLD"):
+            Policy.from_env({"SHIM_IDENTITY_THRESHOLD": bad})
+
+
+def test_calibrate_raises_when_no_grid_point_meets_the_caps_unless_the_caller_opts_out():
+    # Every score in the corpus is the same 0.95 (a child scores exactly like mum): the grid's top point still lets the child in.
+    t = [_trial("kid", Role.CHILD, {"mum": 0.95, "kid": 0.1}) for _ in range(20)]
+    t += [_trial("mum", Role.ADULT, {"mum": 0.95, "kid": 0.1}) for _ in range(20)]
+    t += [_trial(None, None, {"mum": 0.2, "kid": 0.2}), _trial("teen", Role.TEEN, {"mum": 0.1, "teen": 0.95}),
+          _trial(None, Role.CHILD, {"mum": 0.2, "kid": 0.2})]
+    with pytest.raises(ValueError, match="no policy meets the caps"):
+        calibrate(t, ROLES)
+    assert isinstance(calibrate(t, ROLES, allow_unmet_caps=True).threshold, float)

@@ -17,6 +17,12 @@ from librarian_voice.speakerid.evaluation import Trial, by_tag, calibrate, eer, 
 from librarian_voice.speakerid.policy import Policy, ProfileStore, Role  # noqa: E402
 
 ROLES = {"adult1": Role.ADULT, "adult2": Role.ADULT, "child1": Role.CHILD, "child2": Role.CHILD, "teen": Role.TEEN}
+# These trials give every non-household speaker Trial(None, None): there are no unenrolled-child trials, so the
+# calibrate() cap on an unenrolled child reaching the adult tier is switched off here, explicitly, and every result says so.
+UNENROLLED_CHILD_CAVEAT = ("caveat: calibrated WITHOUT the unenrolled-child-as-adult cap (no unenrolled-child trials in "
+                           "this corpus) and as a best effort when no policy meets the caps (allow_unmet_caps); the shipped policy "
+                           "calibration must include those trials and must not use either opt-out")
+
 LIGHT = {"clean", "far_field", "tv_10db", "living_room", *augment.CROPS}
 ENROLLED = list(ROLES)
 SIZES = (10, 30, 120)
@@ -88,7 +94,9 @@ def avg(ms: list[dict]) -> dict:
 def run_model(model: str, md: list[str], out: dict, full: bool) -> None:
     D = Data(model)
     lat = float(np.mean(D.ms))
-    out[model] = {"embed_ms_mean": lat, "embed_ms_p95": float(np.percentile(D.ms, 95))}
+    out[model] = {"embed_ms_mean": lat, "embed_ms_p95": float(np.percentile(D.ms, 95)),
+                  "caveats": [UNENROLLED_CHILD_CAVEAT]}
+    md.append(f"_{UNENROLLED_CHILD_CAVEAT}_\n")
     # E1: enrollment size (policy calibrated per draw on even utterances, scored on odd ones)
     e1 = {}
     pols30 = []
@@ -96,7 +104,7 @@ def run_model(model: str, md: list[str], out: dict, full: bool) -> None:
         ms = []
         for d in range(DRAWS):
             st, got = D.enroll_store(size, d)
-            pol = calibrate(D.trials(st, 0, crops=True), st.roles)
+            pol = calibrate(D.trials(st, 0, crops=True), st.roles, max_unenrolled_child_as_adult=None, allow_unmet_caps=True)
             if size == 30:
                 pols30.append((st, pol))
             ms.append(metrics(D.trials(st, 1), st.roles, pol))  # natural conditions only
@@ -109,7 +117,7 @@ def run_model(model: str, md: list[str], out: dict, full: bool) -> None:
     # fixed enrolment (30 s, draw 0) for the rest
     st, pol = pols30[0]
     odd, even = D.trials(st, 1, crops=True), D.trials(st, 0, crops=True)
-    pol_short = calibrate(even, st.roles, min_seconds=1.0, short_bonus=0.05)
+    pol_short = calibrate(even, st.roles, min_seconds=1.0, short_bonus=0.05, max_unenrolled_child_as_adult=None, allow_unmet_caps=True)
     argmax = Policy(-1.0, 0.0)
     variants = {"argmax (no policy)": argmax, "calibrated": pol, "calibrated + min 1 s": pol_short}
     out[model]["policies"] = {"calibrated": pol.__dict__, "short": pol_short.__dict__}

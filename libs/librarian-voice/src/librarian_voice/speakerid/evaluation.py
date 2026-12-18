@@ -12,7 +12,8 @@ from librarian_voice.speakerid.policy import Decision, Policy, Role, Tier, decid
 
 @dataclass(frozen=True)
 class Trial:
-    """One test utterance. ``speaker``/``role`` are None for a speaker outside the household (a guest)."""
+    """One test utterance. ``speaker`` None is a speaker outside the household: ``role`` None is a guest, ``role``
+    CHILD is an unenrolled (visiting) child."""
 
     speaker: str | None
     role: Role | None
@@ -35,6 +36,11 @@ def metrics(trials: list[Trial], roles: dict[str, Role], policy: Policy) -> dict
     c = defaultdict(int)
     for t in trials:
         d: Decision = decide(t.scores, roles, t.seconds, policy)
+        if t.speaker is None and t.role == Role.CHILD:
+            c["unenrolled_child"] += 1
+            c["unenrolled_child_as_adult"] += d.tier == Tier.ADULT
+            c["unenrolled_child_as_member"] += d.label is not None
+            continue
         if t.speaker is None:
             c["guest"] += 1
             c["guest_as_member"] += d.label is not None
@@ -58,7 +64,7 @@ def metrics(trials: list[Trial], roles: dict[str, Role], policy: Policy) -> dict
             c["adult_as_child_or_restricted"] += d.tier == Tier.RESTRICTED
             c["adult_correct"] += d.label == t.speaker
             c["adult_as_other_adult"] += d.label is not None and d.label != t.speaker and roles[d.label] == Role.ADULT
-    n = {k: c[k] for k in ("child", "teen", "adult", "guest")}
+    n = {k: c[k] for k in ("child", "teen", "adult", "guest", "unenrolled_child")}
     return {
         **{f"n_{k}": v for k, v in n.items()},
         "child_as_adult": _rate(c["child_as_adult"], n["child"]),
@@ -72,6 +78,8 @@ def metrics(trials: list[Trial], roles: dict[str, Role], policy: Policy) -> dict
         "adult_correct": _rate(c["adult_correct"], n["adult"]),
         "guest_as_member": _rate(c["guest_as_member"], n["guest"]),
         "guest_as_adult": _rate(c["guest_as_adult"], n["guest"]),
+        "unenrolled_child_as_adult": _rate(c["unenrolled_child_as_adult"], n["unenrolled_child"]),
+        "unenrolled_child_as_member": _rate(c["unenrolled_child_as_member"], n["unenrolled_child"]),
     }
 
 
@@ -85,17 +93,27 @@ def by_tag(trials: list[Trial], roles: dict[str, Role], policy: Policy) -> dict[
 
 def calibrate(trials: list[Trial], roles: dict[str, Role], *, max_child_as_adult: float = 0.0,
               max_child_as_teen: float = 0.0, max_guest_as_member: float = 0.05, max_teen_as_adult: float = 0.05,
-              min_seconds: float = 0.0, short_bonus: float = 0.0) -> Policy:
+              max_guest_as_adult: float | None = 0.0, max_unenrolled_child_as_adult: float | None = 0.0,
+              min_seconds: float = 0.0, short_bonus: float = 0.0, allow_unmet_caps: bool = False) -> Policy:
     """Grid search: among policies meeting the safety caps on ``trials``, pick the one with the fewest adults
-    sent to RESTRICTED. If none meets them, pick the lowest (child_as_adult, child_as_teen, guest_as_member).
-    A capped group with no trials would pass its cap for free, so that raises instead of fitting without evidence."""
-    have = {"child": any(t.role == Role.CHILD for t in trials), "guest": any(t.speaker is None for t in trials),
+    sent to RESTRICTED. If none meets them this RAISES: a policy that misses a cap is not a calibration. With
+    ``allow_unmet_caps=True`` (tooling that only wants a best effort, and says so in its output) it returns the policy
+    with the lowest (child_as_adult, unenrolled_child_as_adult, guest_as_adult, child_as_teen, guest_as_member).
+    No scores at all always raises.
+    A capped group with no trials would pass its cap for free, so that raises instead of fitting without evidence.
+    ``max_guest_as_adult`` and ``max_unenrolled_child_as_adult`` (default 0, ``None`` turns a cap off) cap an outsider
+    who gets the ADULT tier with or without a name, which ``max_guest_as_member`` alone does not (two adults close
+    together give an adult tier with no name)."""
+    have = {"child": any(t.role == Role.CHILD and t.speaker is not None for t in trials),
+            "guest": any(t.speaker is None and t.role is None for t in trials),
             "teen": any(t.role == Role.TEEN for t in trials) or Role.TEEN not in roles.values()}
+    if max_unenrolled_child_as_adult is not None:
+        have["unenrolled child"] = any(t.speaker is None and t.role == Role.CHILD for t in trials)
     if missing := [g for g, ok in have.items() if not ok]:
         raise ValueError(f"calibration needs trials from every capped group; none for: {', '.join(missing)}")
     scores = np.array([s for t in trials for s in t.scores.values()])
     if scores.size == 0:
-        return Policy()
+        raise ValueError("calibration has no scores: nothing to fit a threshold to")
     best: tuple | None = None
     fallback: tuple | None = None
     for thr in np.quantile(scores, np.linspace(0.3, 0.995, 40)):
@@ -104,12 +122,19 @@ def calibrate(trials: list[Trial], roles: dict[str, Role], *, max_child_as_adult
             m = metrics(trials, roles, p)
             ca, ct, gm = (m["child_as_adult"] or 0.0), (m["child_as_teen"] or 0.0), (m["guest_as_member"] or 0.0)
             ta, ar = (m["teen_as_adult"] or 0.0), (m["adult_restricted"] or 0.0)
-            fallback = min(fallback or (9, 9, 9, 9, p), (ca, ct, gm, ar, p), key=lambda x: x[:4])
+            ga, ua = (m["guest_as_adult"] or 0.0), (m["unenrolled_child_as_adult"] or 0.0)
+            fallback = min(fallback or (9, 9, 9, 9, 9, 9, p), (ca, ua, ga, ct, gm, ar, p), key=lambda x: x[:6])
             if ca <= max_child_as_adult and ct <= max_child_as_teen and gm <= max_guest_as_member \
-                    and ta <= max_teen_as_adult:
+                    and ta <= max_teen_as_adult and (max_guest_as_adult is None or ga <= max_guest_as_adult) \
+                    and (max_unenrolled_child_as_adult is None or ua <= max_unenrolled_child_as_adult):
                 if best is None or ar < best[0]:
                     best = (ar, p)
-    return best[1] if best else fallback[4]
+    if best:
+        return best[1]
+    if not allow_unmet_caps:
+        raise ValueError("no policy meets the caps on these trials (child_as_adult, unenrolled_child_as_adult, guest_as_adult, "
+                         "child_as_teen, guest_as_member, teen_as_adult); pass allow_unmet_caps=True for a best effort")
+    return fallback[6]
 
 
 def eer(genuine: np.ndarray, impostor: np.ndarray) -> float:

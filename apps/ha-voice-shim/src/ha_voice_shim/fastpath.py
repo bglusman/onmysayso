@@ -23,7 +23,11 @@ from typing import Any
 
 from librarian_memory.memory import Privacy
 from librarian_router.route import extract_params
+from librarian_voice.speakerid.access import ALL, TurnAccess
+from librarian_voice.speakerid.context import session_key
+from librarian_voice.speakerid.gate import privacy_from_text
 
+from ha_voice_shim.identity import SKILL_CAP, IdentityRuntime, acts_as_device_owner
 from ha_voice_shim.routelog import RouteLog
 from ha_voice_shim.skills import ROOM_SKILLS, Skills
 from ha_voice_shim.timers import DEFAULT_DB, AnnounceConfig, Announcer, TimerScheduler
@@ -42,13 +46,20 @@ class Turn:
     reply: str | None = None  # set when a skill answered: the LLM is skipped
     private: bool = False
     no_store: bool = False
+    access: TurnAccess | None = None  # None: identity mode off, nothing below applies
     ts: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def quiet(self) -> bool:
+        """No utterance text and no reply text in the log: off the record, or a turn below the full-adult tier."""
+        return self.no_store or (self.access is not None and not self.access.logs_text)
 
 
 class FastPath:
     def __init__(self, mode: str, skills: Skills, log_: RouteLog, router: Any | None = None,
-                 tools: Any | None = None, user: str = "robin") -> None:
+                 tools: Any | None = None, user: str = "robin", identity: IdentityRuntime | None = None) -> None:
         self.user = user
+        self.identity = identity
         self.mode, self.skills, self.log, self.router, self.tools = mode, skills, log_, router, tools
         self.privacy = Privacy()
         self.router_error = ""
@@ -83,31 +94,40 @@ class FastPath:
             self.start_router(self._factory)
 
     # ------------------------------------------------------------------ one utterance
-    def _base_turn(self, text: str, messages: list[dict[str, Any]], backend: str) -> Turn:
+    def _base_turn(self, text: str, messages: list[dict[str, Any]], backend: str,
+                   access: TurnAccess | None = None) -> Turn:
         t0 = time.perf_counter()
-        mode = self.privacy.resolve(text)
+        # Text may only tighten: the tier's floor (a turn that may not use hosted models is private) is a minimum.
+        mode = self.privacy.resolve(text) if access is None else privacy_from_text(access.privacy_floor, self.privacy.resolve(text))
+        quiet = mode == "off_the_record" or (access is not None and not access.logs_text)
+        device = self.identity.device if self.identity is not None else ""
         row: dict[str, Any] = {
             "ts": datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds"),
             # An off-the-record turn keeps timings and scores but nothing that could link it to a conversation.
-            "conversation_id": None if mode == "off_the_record" else conversation_id(messages),
-            "user": self.user,
+            # Below the full-adult tier no utterance text is stored; the id is keyed by device and tier.
+            "conversation_id": None if mode == "off_the_record" else (
+                conversation_id(messages) if access is None else session_key(device, access.profile, messages)),
+            "user": self.user if acts_as_device_owner(access) else (access.person or access.profile),
             "turn": sum(1 for m in messages if m.get("role") == "user"),
-            "text": None if mode == "off_the_record" else text,
+            "text": None if quiet else text,
             "privacy_mode": mode, "router_mode": self.mode, "router_used": "none", "hosted_won": False,
             "decision": "llm", "backend": backend, "result": "ok",
+            "access": None if access is None else access.profile,
         }
-        return Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record")
+        return Turn(row, t0, private=mode != "normal", no_store=mode == "off_the_record", access=access)
 
     def log_direct(self, text: str, messages: list[dict[str, Any]], reply: str, *, backend: str,
-                   backend_ms: float) -> None:
+                   backend_ms: float, access: TurnAccess | None = None) -> None:
         """Log a turn another backend answered without routing (Hermes). Only a normal-privacy turn is sent there."""
-        turn = self._base_turn(text, messages, backend)
+        turn = self._base_turn(text, messages, backend, access)
         turn.row["hermes_ms"] = round(backend_ms, 1)
         self.finish(turn, reply)
 
-    def begin(self, text: str, messages: list[dict[str, Any]], *, actuate: bool = True) -> Turn:
-        """``actuate=False`` (a voice room) keeps device-changing skills from running: they fall through to the LLM."""
-        turn = self._base_turn(text, messages, "qwen")
+    def begin(self, text: str, messages: list[dict[str, Any]], *, actuate: bool = True,
+              access: TurnAccess | None = None) -> Turn:
+        """``actuate=False`` (a voice room) keeps device-changing skills from running: they fall through to the LLM.
+        ``access`` (identity on): the tier decided before this call; skills it lacks the capability for fall through."""
+        turn = self._base_turn(text, messages, "qwen", access)
         row = turn.row
         if not actuate:
             # A room has no per-person identity (a child or a guest may be speaking): route locally, never to the
@@ -145,13 +165,16 @@ class FastPath:
         # The router's params win; the shared rule extractor fills any key it left out (as the demo does).
         params = {**extract_params(res.skill, text), **(res.params or {})}
         if not actuate and res.skill not in ROOM_SKILLS:  # a room runs only the allowlisted read-only skills
-            row["skill_declined"] = None if turn.no_store else f"{res.skill}: this session may not run it"
+            row["skill_declined"] = None if turn.quiet else f"{res.skill}: this session may not run it"
+            return turn
+        if access is not None and not access.allows(SKILL_CAP.get(res.skill, ALL)):
+            row["skill_declined"] = None if turn.quiet else f"{res.skill}: not allowed for this speaker"
             return turn
         t2 = time.perf_counter()
         out = self.skills.run(res.skill, params, text, no_store=turn.no_store, private=turn.private)
         row["skill_ms"] = _ms(t2)
         if not out.handled:
-            row["skill_declined"] = None if turn.no_store else f"{out.skill}: {out.note}"
+            row["skill_declined"] = None if turn.quiet else f"{out.skill}: {out.note}"
             return turn
         row.update(decision="skill", backend="skill", skill=out.skill, result="ok" if out.ok else "error",
                    error=None if out.ok else out.note)
@@ -166,7 +189,7 @@ class FastPath:
         if error:
             row["result"], row["error"] = "error", error
         row["total_ms"] = _ms(turn.t0)
-        row["reply"] = None if turn.no_store else reply[:REPLY_LOG_CHARS]
+        row["reply"] = None if turn.quiet else reply[:REPLY_LOG_CHARS]
         self.log.write(row)
 
 

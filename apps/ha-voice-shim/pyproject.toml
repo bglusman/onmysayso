@@ -7,12 +7,14 @@ dependencies = [
     "librarian-memory",
     "librarian-router",
     "librarian-tools",
+    "librarian-voice",
 ]
 
 [tool.uv.sources]
 librarian-memory = { workspace = true }
 librarian-router = { workspace = true }
 librarian-tools = { workspace = true }
+librarian-voice = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest>=8"]

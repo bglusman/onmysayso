@@ -260,13 +260,17 @@ class ShimTools:
     def schemas_for(self, mode: str = "normal") -> list[dict[str, Any]]:
         return [self._tools[n].schema() for n in self.offered(mode)]
 
-    def capabilities(self, mode: str = "normal", ha_tools: list[str] | None = None) -> str:
+    def capabilities(self, mode: str = "normal", ha_tools: list[str] | None = None,
+                     allowed: tuple[str, ...] | None = None) -> str:
         """The "what I can do" section of the system prompt, generated from the skill table, the tool registry
         (names and descriptions) and the HA tools actually on offer, so it lists exactly what exists."""
+        offered = [n for n in self.offered(mode) if allowed is None or n in allowed]
         skills = [v for k, v in SKILL_PHRASES.items() if mode == "normal" or k != "timer"]  # the LLM has no timers then
+        if allowed is not None and not any(n in allowed for n in TIMER_TOOLS):
+            skills = [v for k, v in SKILL_PHRASES.items() if k != "timer"]
         lines = ["What you can do (answer questions about your abilities from this list, and never claim more):",
                  "Quick skills I run directly: " + "; ".join(skills) + ".",
-                 "Tools you can call: " + " ".join(f"{n} ({self._tools[n].description.rstrip('.')})." for n in self.offered(mode))]
+                 "Tools you can call: " + " ".join(f"{n} ({self._tools[n].description.rstrip('.')})." for n in offered)]
         if ha_tools:
             lines.append("Home tools you can call: " + ", ".join(sorted(t.split("__", 1)[-1] for t in ha_tools)) + ".")
         if mode == "normal" and isinstance(self.host.timers, TimerScheduler):
@@ -279,13 +283,33 @@ class ShimTools:
         return " ".join(lines)
 
     def run(self, name: str, args: dict[str, Any], *, private: bool = False,
-            no_store: bool = False, turn_id: str = "") -> str:
+            no_store: bool = False, turn_id: str = "", access: Any | None = None, factor: Any | None = None,
+            device: str = "") -> str:
+        """``access`` (identity on): the turn's tier. A tool its capabilities do not cover is refused here even if the
+        model names it, and reading private memory needs the second factor whatever the tier."""
+        user, child = self.user, False
+        if access is not None:
+            from librarian_voice.speakerid.access import ALL as ALL_CAPS
+            from librarian_voice.speakerid.gate import Action, authorize
+
+            from ha_voice_shim.identity import TOOL_CAP, acts_as_device_owner
+            if name in self.names and not access.allows(TOOL_CAP.get(name, ALL_CAPS)):
+                return "refused: not available to this speaker"
+            if not acts_as_device_owner(access):  # nobody below a device adult acts as the device owner
+                user, child = access.person or "household", access.profile in ("child", "unknown")
+            if access.profile != "adult":
+                if name == "memory_search":
+                    private = False  # a local viewer would read person-private memory: they read household-visible only
+            elif name == "memory_search" and private and not authorize(
+                    access, Action.READ_PRIVATE_MEMORY, factor, device=device).allowed:
+                return "refused: reading private memory needs a second confirmation"
         if name not in self.names:
             return f"error: unknown tool {name!r}"
         if name in TIMER_TOOLS and (private or no_store):
             return "refused: timers are not available on a private or off-the-record turn"
         sid = self.memory.session_id() if self.memory is not None else ""
-        ctx = ToolContext(self.host, self.memory, self.user, sid, private=private, no_store=no_store, turn_id=turn_id)
+        ctx = ToolContext(self.host, self.memory, user, sid, private=private, no_store=no_store, child=child,
+                          turn_id=turn_id)
         out = dispatch(name, args if isinstance(args, dict) else {}, ctx)
         if name == "set_timer" and out.startswith("Timer set") and isinstance(self.host.timers, TimerScheduler):
             out = f"{out} {self.host.timers.announce_note()}"

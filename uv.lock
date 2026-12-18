@@ -473,6 +473,7 @@ dependencies = [
     { name = "librarian-memory" },
     { name = "librarian-router" },
     { name = "librarian-tools" },
+    { name = "librarian-voice" },
 ]
 
 [package.dev-dependencies]
@@ -485,6 +486,7 @@ requires-dist = [
     { name = "librarian-memory", editable = "libs/librarian-memory" },
     { name = "librarian-router", editable = "libs/librarian-router" },
     { name = "librarian-tools", editable = "libs/librarian-tools" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
 ]
 
 [package.metadata.requires-dev]

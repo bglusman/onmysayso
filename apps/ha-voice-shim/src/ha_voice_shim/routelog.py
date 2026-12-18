@@ -1,7 +1,7 @@
 """The route decision log: one JSON line per user utterance (``~/ha-voice/logs/route.jsonl`` on the main model server).
 
 Transcripts are kept: ``text`` is stored, except for an "off the record" turn (``text`` is null:
-nothing said then is stored). The file is created owner-only (0600). A failed write is logged and never breaks the
+nothing said then is stored) and, with identity on, any turn below the full-adult tier (``text`` and ``reply`` null). The file is created owner-only (0600). A failed write is logged and never breaks the
 turn. Summaries and labelling helpers: ``ha_voice_shim.route_report``.
 """
 
@@ -21,7 +21,7 @@ DEFAULT_PATH = Path.home() / "ha-voice" / "logs" / "route.jsonl"
 FIELDS: tuple[str, ...] = (
     "ts",               # UTC ISO-8601, milliseconds
     "conversation_id",  # derived: HA's Ollama integration sends none, so a hash of the first user message
-    "user",             # SHIM_DEFAULT_USER: HA passes no identity yet, so every utterance is this user
+    "user",             # SHIM_DEFAULT_USER (identity off); with identity on, a lowered tier logs its profile name instead
     "turn",             # 1-based count of user messages in the request
     "text",             # the utterance (null on an off-the-record turn)
     "privacy_mode",     # normal | private | off_the_record (household phrases; private turns route locally)
@@ -41,6 +41,7 @@ FIELDS: tuple[str, ...] = (
     "result",           # ok | error
     "error",            # exception type or short reason when result is error
     "reply",            # what was spoken (first 300 characters)
+    "access",           # identity on: the profile the turn ran as (adult, household, child, unknown, ...); else null
 )
 
 
