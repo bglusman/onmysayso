@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # ws_client.py; test dirs have no __init__ (importlib mode)
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from conformance_options import add_server_cmd_option
 from ws_client import LOOPBACK_HOSTS, env_flag, host_of, page_origin
 
 
@@ -34,9 +36,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                      "after the server has stopped (only a server started with --server-cmd or by default is stopped)")
     g.addoption("--slow", action="store_true", default=env_flag("CONFORMANCE_SLOW"),
                 help="also run tests that take 20 s or more (the per-turn audio cap)")
-    g.addoption("--server-cmd", default=os.environ.get("CONFORMANCE_SERVER_CMD"),
-                help="command that starts the server under test, with {port} for a free loopback port "
-                     "(e.g. a packaged binary); the suite starts it, tests it and stops it by PID")
+    add_server_cmd_option(parser)  # no-op when tests/conformance/conftest.py already registered it
     g.addoption("--clean-path", action="store_true",
                 help="start --server-cmd with PATH=/usr/bin:/bin only (a packaged artifact must not need a toolchain)")
     g.addoption("--allow-non-loopback", action="store_true", help="permit a server that is not on loopback")
