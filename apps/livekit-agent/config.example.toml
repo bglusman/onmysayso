@@ -39,6 +39,11 @@ name = "librarian-agent"
 min_interruption_duration = 0.5     # seconds of speech before the agent is interrupted (barge-in)
 # playout_timeout_s = 30            # engine core: a reply still playing after this long is cut (frees the one reply voice)
 # echo_guard_ms = 300               # engine core: keep the mic muted this long after a reply was heard (room echo)
+# barge_in = false                  # engine core: talking over a reply cuts it; only where clients cancel echo (browser calls)
+# barge_in_ms = 250                 # engine core: speech needed to cut a reply when barge_in is on
+                                    # With barge_in on, the mic stays open while a reply plays and after it: echo_guard_ms
+                                    # does not apply. In a shared call any participant, a guest included, can cut
+                                    # another account's reply (the cut reply is not remembered).
 # engine = "session"                # "session": LiveKit AgentSession (hears one participant). "core": the transport core
                                     # (hears every participant, one reply voice, mute-while-speaking, simple energy VAD)
 

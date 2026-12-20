@@ -351,6 +351,36 @@ async def test_a_microphone_unsubscribed_then_resubscribed_before_the_close_runs
     assert streams[0].closed and len(streams) == 2 and not streams[1].closed
 
 
+def test_barge_in_is_off_by_default_and_the_switch_reaches_the_core(raw, cfg):
+    from librarian_voice.transport import BargeIn, MuteWhilePlaying, Speaker
+    SPEAKER = Speaker("a", Tier.ADULT)
+    assert not cfg.barge_in and cfg.barge_in_ms == 250 and isinstance(build_core(cfg, ENV)._policy, MuteWhilePlaying)
+    raw["agent"] = {"barge_in": True, "barge_in_ms": 400}
+    policy = build_core(parse_config(raw, ENV), ENV)._policy
+    assert isinstance(policy, BargeIn)
+    assert not policy.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=390, played_ms=900)  # the configured threshold
+    assert policy.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=420, played_ms=900)
+    raw["agent"] = {"barge_in": True}
+    default = build_core(parse_config(raw, ENV), ENV)._policy
+    assert not default.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=240, played_ms=900)  # 250 ms default
+    assert default.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=270, played_ms=900)
+    raw["agent"] = {"barge_in": True, "barge_in_ms": 0}
+    with pytest.raises(ConfigError, match="barge_in_ms"):
+        parse_config(raw, ENV)
+
+
+def test_barge_in_without_the_core_engine_is_warned_about(raw, caplog):
+    raw["agent"] = {"barge_in": True}
+    with caplog.at_level("WARNING", logger="livekit_agent.config"):
+        parse_config(raw, ENV)
+    assert any("barge_in" in r.message and "session" in r.message for r in caplog.records)
+    caplog.clear()
+    raw["agent"] = {"barge_in": True, "engine": "core"}
+    with caplog.at_level("WARNING", logger="livekit_agent.config"):
+        parse_config(raw, ENV)
+    assert not caplog.records
+
+
 def test_the_echo_guard_is_configurable_and_reaches_the_core(raw, cfg):
     assert cfg.echo_guard_s == 0.3
     raw["agent"] = {"echo_guard_ms": 750}

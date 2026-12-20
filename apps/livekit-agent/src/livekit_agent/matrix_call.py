@@ -283,7 +283,10 @@ class CallSession:
                 raise MatrixError(f"the homeserver advertises a jwt service URL ({url.split('://')[0]}://...) instead of an SFU URL "
                                   "(the legacy layout): set matrix.jwt_mode = service, or set matrix.sfu_url")
         check_sfu_url(url)
-        return url, await self._c.livekit_token(self._room, rtc_rules.SLOT_ID, url, member), [{"type": "livekit", "livekit_service_url": url}]
+        # A native (MSC4143/MSC4512) SFU is published as the homeserver advertises it, ``{"type": "livekit", "url": ...}``: it
+        # is what Element Call writes for itself, and a ``livekit_service_url`` here makes Element treat the ws(s) URL as a
+        # legacy jwt service, so it never finds the agent's media ("waiting for media").
+        return url, await self._c.livekit_token(self._room, rtc_rules.SLOT_ID, url, member), [{"type": "livekit", "url": url}]
 
     async def refresh(self) -> None:
         """The room's membership changed: recompute who each speaker is. An account that left or was removed is dropped from

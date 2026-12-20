@@ -9,6 +9,7 @@ variable that holds each one (``*_env``), and ``secret()`` reads it.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import math
 import os
 import re
@@ -22,6 +23,7 @@ from urllib.parse import urlparse
 from librarian_voice.speakerid.livekit import ParticipantDirectory
 from librarian_voice.speakerid.policy import Role
 
+log = logging.getLogger("livekit_agent.config")
 CONFIG_ENV = "LIVEKIT_AGENT_CONFIG"
 PREFIX = "LIVEKIT_AGENT_"
 
@@ -64,6 +66,8 @@ class Config:
     echo_guard_s: float              # core engine: keep the mic muted this long after a reply was heard
     engine: str                      # "session" (LiveKit AgentSession, one participant) or "core" (transport core, many)
     participants: ParticipantDirectory  # identity -> role: the CEILING of each authenticated identity; unlisted = restricted
+    barge_in: bool = False           # core engine: talking over a reply cuts it (only where clients cancel echo)
+    barge_in_ms: int = 250           # core engine: speech needed to cut a reply when barge_in is on
     extras: dict[str, Any] = field(default_factory=dict)
 
     def e2ee_for(self, room: str) -> bool:
@@ -293,10 +297,14 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     guard_ms = _number(agent, "echo_guard_ms", "[agent] echo_guard_ms", 300, int, errors, minimum=0)
     interruption = _number(agent, "min_interruption_duration", "[agent] min_interruption_duration", 0.5, float, errors,
                            minimum=0)
+    barge = _flag(agent, "barge_in", "[agent] barge_in", False, errors)
+    barge_ms = _number(agent, "barge_in_ms", "[agent] barge_in_ms", 250, int, errors, positive=True)
     engine = str(agent.get("engine") or "session").strip().lower()
     if engine not in ENGINES:
         errors.append(f"[agent] engine must be one of {', '.join(ENGINES)}, got {engine!r}")
     directory = _participants(raw, errors)
+    if barge and engine != "core" and not errors:
+        log.warning("[agent] barge_in is on but engine is %r: only engine = \"core\" reads it, so it has no effect", engine)
     if errors:
         raise ConfigError("invalid LiveKit agent configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -310,7 +318,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "librarian-agent"),
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
-        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout, engine=engine, participants=directory)
+        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout, engine=engine, participants=directory,
+        barge_in=barge, barge_in_ms=barge_ms)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

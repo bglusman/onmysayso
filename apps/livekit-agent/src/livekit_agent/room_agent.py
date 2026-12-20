@@ -11,7 +11,7 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, room_io
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
-from librarian_voice.transport import VoiceCore
+from librarian_voice.transport import BargeIn, VoiceCore
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, ConfigError, load_config, secret
@@ -56,8 +56,9 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None) -> VoiceCo
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
+    policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS), guard_s=cfg.echo_guard_s,
-                     drain_timeout_s=cfg.playout_timeout_s)
+                     drain_timeout_s=cfg.playout_timeout_s, policy=policy)
 
 
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.

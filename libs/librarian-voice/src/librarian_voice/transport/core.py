@@ -71,6 +71,9 @@ class VoiceCore:
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
         self._history: dict[str, list[_Turn]] = {}  # by authenticated account, so a republished microphone keeps its context
         self._playback: asyncio.Task[None] | None = None
+        self._play_start: float | None = None  # loop time the current reply's first chunk was handed to the transport
+        self._play_gen = 0  # counts replies that began playing, so a speaker marks its segmenter once per reply
+        self._ignore_ms = int(getattr(self._policy, "ignore_ms", 0))
 
     @property
     def playing(self) -> bool:
@@ -104,6 +107,7 @@ class VoiceCore:
             except asyncio.QueueFull:
                 log.warning("dropped an utterance from %s: still handling earlier ones", who.identity)
 
+        marked = -1  # the reply (``_play_gen``) whose self-trigger window this speaker's segmenter has already marked
         log.info("speaker %s joined (ceiling %s)", who.identity, who.ceiling.name.lower())
         try:
             async for frame in stream.frames:
@@ -111,10 +115,16 @@ class VoiceCore:
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
                     seg.reset()
                     continue
+                played_ms = self._played_ms(loop_now)
+                if played_ms is not None and played_ms >= self._ignore_ms and marked != self._play_gen:
+                    seg.mark()  # speech heard until now may be the reply's own echo (or began before it): it does not count
+                    marked = self._play_gen
                 done = seg.push(frame)
                 for utt in done:
                     offer(utt)
-                if self._playing and self._policy.barge_in(who, playing=True, speaking=seg.speaking or bool(done)):
+                speech_ms = max([seg.speech_ms, *seg.finished_speech_ms])
+                if played_ms is not None and self._policy.barge_in(
+                        who, playing=True, speaking=seg.speaking or bool(done), speech_ms=speech_ms, played_ms=played_ms):
                     await self._cut(transport)
             if (tail := seg.flush()) is not None:
                 offer(tail)
@@ -124,6 +134,12 @@ class VoiceCore:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
             log.info("speaker %s left", who.identity)
+
+    def _played_ms(self, now: float) -> int | None:
+        """How long the current reply has been audible; None while nothing is playing or it is still being synthesized."""
+        if not self._playing or self._play_start is None:
+            return None
+        return int((now - self._play_start) * 1000)
 
     async def _cut(self, transport: Transport) -> None:
         if self._playback is not None:
@@ -167,6 +183,8 @@ class VoiceCore:
         async def say() -> None:
             try:
                 async for chunk in self._tts.synthesize_pcm(reply):
+                    if self._play_start is None:  # the first audible chunk starts the self-trigger clock, not the synthesis
+                        self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
                     await transport.play(chunk, self._tts.sample_rate)
                 # the reply is "playing" until it has been heard, not until it is queued
                 await asyncio.wait_for(transport.drain(), self._drain_timeout_s)
@@ -178,6 +196,7 @@ class VoiceCore:
                 raise
 
         self._playing = True
+        self._play_start = None
         self._playback = task = asyncio.create_task(say())
         try:
             await task
@@ -188,6 +207,7 @@ class VoiceCore:
             return False
         finally:
             self._playing = False
+            self._play_start = None
             self._playback = None
             self._muted_until = asyncio.get_running_loop().time() + self._guard_s
 

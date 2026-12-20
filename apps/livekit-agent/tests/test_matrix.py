@@ -764,7 +764,8 @@ async def test_the_published_transport_is_the_sfu_url_clients_discover_and_an_ex
     assert connected[0][0] == "wss://override.example.test"
     assert not [x for x in hs.calls if "transports" in x["path"] or "well-known" in x["path"]]  # no discovery attempted
     published = [x["json"]["foci_preferred"] for x in hs.calls if x["json"] and x["json"].get("application") == "m.call"]
-    assert published[0] == [{"type": "livekit", "livekit_service_url": "wss://override.example.test"}]
+    # the shape Element Call itself publishes for a native SFU; livekit_service_url would make Element miss our media
+    assert published[0] == [{"type": "livekit", "url": "wss://override.example.test"}]
 
 
 async def test_a_homeserver_advertising_nothing_is_an_error_naming_the_override():
@@ -1735,7 +1736,7 @@ async def test_tuwunel_transports_discovery_connects_the_call_session_to_the_adv
     (tok,) = bodies(hs, "/rtc/livekit/get_token")
     assert tok["json"]["url"] == "wss://sfu.example.test"
     published = [x["json"]["foci_preferred"] for x in hs.calls if x["json"] and x["json"].get("application") == "m.call"]
-    assert published and published[0] == [{"type": "livekit", "livekit_service_url": "wss://sfu.example.test"}]
+    assert published and published[0] == [{"type": "livekit", "url": "wss://sfu.example.test"}]
 
 
 @pytest.mark.parametrize("case", ["wk_wss", "wk_https", "public_ws", "house_ws"])

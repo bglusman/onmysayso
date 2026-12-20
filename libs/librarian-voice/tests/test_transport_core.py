@@ -243,7 +243,7 @@ def test_a_barge_in_policy_cuts_playback_and_hears_the_interruption():
         def listen(self, speaker, *, playing):
             return True
 
-        def barge_in(self, speaker, *, playing, speaking):
+        def barge_in(self, speaker, *, playing, speaking, **_):
             return speaking
 
     t, brain, _, _, core = make(stt=StubTranscriber("first", "stop"), policy=Barge(), play_seconds=5.0, chunks=3)
@@ -391,7 +391,7 @@ def test_a_reply_that_was_cut_before_it_was_heard_is_not_in_the_history():
         def listen(self, speaker, *, playing):
             return True
 
-        def barge_in(self, speaker, *, playing, speaking):
+        def barge_in(self, speaker, *, playing, speaking, **_):
             return speaking
 
     t, brain, _, _, core = make(stt=StubTranscriber("first", "second"), policy=Barge(), play_seconds=5.0)
@@ -556,3 +556,195 @@ def test_audio_dropped_while_muted_does_not_glue_a_half_spoken_utterance_to_what
 
     run(drive(core, t, script))
     assert len(stt.heard) == 1 and len(stt.heard[0]) <= (400 + 150) * 32  # only the second part: nothing carried over the mute
+
+
+# ---------------------------------------------------------------------------------------------- barge-in policy
+
+def test_the_barge_in_policy_needs_sustained_speech_after_the_self_trigger_window():
+    from librarian_voice.transport import BargeIn
+    p = BargeIn(min_speech_ms=250, ignore_ms=200)
+    assert p.listen(ADULT, playing=True) and p.listen(ADULT, playing=False)  # it hears while the reply plays
+    assert not p.barge_in(ADULT, playing=True, speaking=True, speech_ms=600, played_ms=150)  # maybe our own echo
+    assert not p.barge_in(ADULT, playing=True, speaking=True, speech_ms=120, played_ms=900)  # a cough or a click
+    assert p.barge_in(ADULT, playing=True, speaking=True, speech_ms=270, played_ms=900)
+    assert not p.barge_in(ADULT, playing=False, speaking=True, speech_ms=900, played_ms=900)
+
+
+def test_speech_during_playback_cuts_it_and_becomes_the_next_turn():
+    from librarian_voice.transport import BargeIn
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "wait"), policy=BargeIn(min_speech_ms=250, ignore_ms=100),
+                                play_seconds=5.0, chunks=3)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        await asyncio.sleep(0.15)  # past the self-trigger window
+        stops = t.stops
+        await speak(t, ADULT, ms=600)
+        await asyncio.sleep(0.2)
+        assert t.stops > stops
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first", "wait"]
+    assert brain.asked[1][1] == [{"role": "user", "content": "first"}]  # the unsaid reply is not remembered
+
+
+def test_short_noise_during_playback_does_not_cut_it():
+    from librarian_voice.transport import BargeIn
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "noise"), policy=BargeIn(min_speech_ms=250, ignore_ms=100),
+                                play_seconds=0.6, chunks=3)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        await asyncio.sleep(0.15)
+        stops = t.stops
+        t.feed(ADULT.identity, QUIET(300) + LOUD(90) + QUIET(900))  # a click: too short to be speech
+        await asyncio.sleep(0.1)
+        assert t.stops == stops and core.playing
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first"]
+
+
+class DelayedSynthesizer(StubSynthesizer):
+    """Takes ``delay`` seconds to produce its first chunk, as a real TTS does."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__(1)
+        self._delay = delay
+
+    async def synthesize_pcm(self, text):
+        await asyncio.sleep(self._delay)
+        async for c in super().synthesize_pcm(text):
+            yield c
+
+
+class RecordingPolicy:
+    """Hears while playing, never cuts, and records exactly what the core hands to ``barge_in``."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, int]] = []
+
+    def listen(self, speaker, *, playing):
+        return True
+
+    def barge_in(self, speaker, *, playing, speaking, speech_ms=0, played_ms=0):
+        self.calls.append((speech_ms, played_ms))
+        return False
+
+
+def test_the_core_hands_the_policy_speech_in_whole_frames_and_the_time_played():
+    from librarian_voice.transport.segment import FRAME_MS
+    rec = RecordingPolicy()
+    t, _, _, _, core = make(stt=StubTranscriber("first", "x"), policy=rec, play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing
+        rec.calls.clear()
+        await asyncio.sleep(0.2)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(300) + QUIET(900))  # 300 ms of speech with a lead-in and a pause around it
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    speeches = [s for s, _ in rec.calls]
+    assert max(speeches) == 300 and all(s % FRAME_MS == 0 for s in speeches)  # speech frames, not bytes or lead-in
+    assert all(190 <= p <= 1500 for _, p in rec.calls)  # milliseconds since the reply became audible
+
+
+def _barge(ms=250, ignore=100, **kw):
+    from librarian_voice.transport import BargeIn
+    return BargeIn(min_speech_ms=ms, ignore_ms=ignore, **kw)
+
+
+@pytest.mark.parametrize("burst,threshold,cuts", [(240, 250, False), (270, 250, True), (260, 400, False),
+                                                  (390, 400, False), (420, 400, True)])
+def test_a_finished_utterance_counts_its_speech_not_its_lead_in_and_pauses(burst, threshold, cuts):
+    t, _, _, _, core = make(stt=StubTranscriber("first", "x"), policy=_barge(threshold), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+        stops = t.stops
+        t.feed(ADULT.identity, QUIET(300) + LOUD(burst) + QUIET(900))  # the whole utterance ends inside one feed
+        await asyncio.sleep(0.1)
+        assert (t.stops > stops) is cuts
+
+    run(drive(core, t, script))
+
+
+def test_speech_during_the_self_trigger_window_never_counts_toward_a_cut():
+    t, _, _, _, core = make(stt=StubTranscriber("first"), policy=_barge(250, ignore=500), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        stops = t.stops
+        t.feed(ADULT.identity, LOUD(600))  # the reply's own echo (or the user already talking) at its start
+        await asyncio.sleep(0.1)
+        assert t.stops == stops
+        await asyncio.sleep(0.5)  # now past ignore_ms
+        t.feed(ADULT.identity, LOUD(60))  # the same continuous speech goes on, but only 60 ms of it is new
+        await asyncio.sleep(0.1)
+        assert t.stops == stops
+        t.feed(ADULT.identity, LOUD(300))  # 360 ms heard since the window closed
+        await asyncio.sleep(0.1)
+        assert t.stops > stops
+
+    run(drive(core, t, script))
+
+
+def test_the_same_speech_after_the_window_cuts_it():
+    t, _, _, _, core = make(stt=StubTranscriber("first", "x"), policy=_barge(250, ignore=500), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.6)
+        stops = t.stops
+        t.feed(ADULT.identity, LOUD(600))
+        await asyncio.sleep(0.1)
+        assert t.stops > stops
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("ignore", [0, 200])
+def test_the_self_trigger_clock_starts_at_the_first_audible_chunk_not_at_synthesis(ignore):
+    t, _, _, _, core = make(stt=StubTranscriber("first", "x"), policy=_barge(250, ignore=ignore), play_seconds=5.0)
+    core._tts = DelayedSynthesizer(0.6)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core.playing and not t.played  # the reply is being synthesized: nothing is audible yet
+        stops = t.stops
+        t.feed(ADULT.identity, LOUD(600))
+        await asyncio.sleep(0.1)
+        assert t.stops == stops  # speech before anything was heard cannot cut it
+        await asyncio.sleep(0.6 + ignore / 1000)  # first chunk handed over, then the window passes
+        assert t.played
+        t.feed(ADULT.identity, LOUD(400))
+        await asyncio.sleep(0.1)
+        assert t.stops > stops
+
+    run(drive(core, t, script))
+
+
+def test_a_segmenter_reports_the_speech_of_each_utterance_it_finished_and_can_mark_a_baseline():
+    s = Segmenter(EnergyVad())
+    assert s.push(LOUD(300) + QUIET(900) + LOUD(450) + QUIET(900)) and s.finished_speech_ms == [300, 450]
+    assert s.push(QUIET(60)) == [] and s.finished_speech_ms == []
+    s.push(LOUD(300))
+    s.mark()
+    assert s.speech_ms == 0
+    s.push(LOUD(150))
+    assert s.speech_ms == 150
+    assert len(s.push(QUIET(900))) == 1 and s.finished_speech_ms == [150]
+    s.push(LOUD(300))
+    assert s.speech_ms == 300  # a new utterance starts unmarked

@@ -2,10 +2,10 @@
 
 from librarian_voice.transport.access import access_for, ceiling_for
 from librarian_voice.transport.core import Brain, Synthesizer, Transcriber, VoiceCore, VoiceId
-from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy
+from librarian_voice.transport.policy import BargeIn, MuteWhilePlaying, PlaybackPolicy
 from librarian_voice.transport.segment import EnergyVad, Segmenter, VoiceActivity
 from librarian_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport
 
-__all__ = ["Brain", "EnergyVad", "MuteWhilePlaying", "PlaybackPolicy", "SAMPLE_RATE", "Segmenter", "Speaker",
+__all__ = ["BargeIn", "Brain", "EnergyVad", "MuteWhilePlaying", "PlaybackPolicy", "SAMPLE_RATE", "Segmenter", "Speaker",
            "SpeakerStream", "Synthesizer", "Transcriber", "Transport", "VoiceActivity", "VoiceCore", "VoiceId",
            "access_for", "ceiling_for"]
