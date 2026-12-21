@@ -308,7 +308,9 @@ def test_lower_ceiling_never_sees_higher_context(household: Callable[..., Househ
         f"two child turns must each reach the local brain, saw {len(hh.local_llm.requests)} request(s)")
     assert text_of(msgs_mem).strip() and text_of(msgs_light).strip(), "a child turn must get a non-empty reply"
     for req in hh.local_llm.requests:
-        assert not {"office_light", "remember", "set_timer"} & set(req["tools"]), (
+        # The child tier keeps timers (libs/librarian-voice speakerid/access.py: _CHILD = LOCAL_ANSWER | TIMERS) but has
+        # no device control and no memory.
+        assert not {"office_light", "remember"} & set(req["tools"]), (
             f"a child turn's brain request advertised tools: {req['tools']!r}")
 
     kid_reqs = hh.local_llm.requests + hh.hosted_llm.requests

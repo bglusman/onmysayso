@@ -1,0 +1,254 @@
+"""Abortable OpenAI-compatible streaming chat client built on ``librarian_tools.agent.OpenAIToolChat``.
+
+Uses ``http.client`` so an in-flight streaming or hung HTTP request can be aborted immediately from another thread
+via ``CancelHandle.abort()`` (shutting down the underlying socket and closing response and connection), allowing
+``turn.cancel`` and ``turn_deadline_s`` timeouts to complete well under 200 ms without leaking blocked threads.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import json
+import socket
+import ssl
+import threading
+import urllib.parse
+from collections.abc import Iterator
+from typing import Any
+
+from librarian_tools.agent import OpenAIToolChat, _args, _openai_msgs
+
+from household.config import normalize_llm_base
+
+
+class BrainError(RuntimeError):
+    """Raised when an LLM endpoint fails (HTTP error, connection error, invalid stream) so a turn ends with error."""
+
+
+class TurnCancelled(Exception):
+    """Raised inside the worker thread when a turn is cancelled or timed out."""
+
+
+def _shutdown_sock(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+def _close_quietly(obj: Any) -> None:
+    if obj is None:
+        return
+    with contextlib.suppress(OSError):
+        obj.close()
+
+
+class CancelHandle:
+    """Thread-safe cancellation handle that aborts active HTTP connections immediately."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._conns: list[http.client.HTTPConnection] = []
+        self._resps: list[http.client.HTTPResponse] = []
+        self._socks: list[socket.socket] = []
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def register(
+        self,
+        *,
+        conn: http.client.HTTPConnection | None = None,
+        sock: socket.socket | None = None,
+        resp: http.client.HTTPResponse | None = None,
+    ) -> None:
+        with self._lock:
+            if self._event.is_set():
+                _shutdown_sock(sock)
+                _close_quietly(resp)
+                _close_quietly(conn)
+                raise TurnCancelled("turn cancelled")
+            if conn is not None and conn not in self._conns:
+                self._conns.append(conn)
+            if sock is not None and sock not in self._socks:
+                self._socks.append(sock)
+            if resp is not None and resp not in self._resps:
+                self._resps.append(resp)
+
+    def unregister(
+        self,
+        *,
+        conn: http.client.HTTPConnection | None = None,
+        sock: socket.socket | None = None,
+        resp: http.client.HTTPResponse | None = None,
+    ) -> None:
+        with self._lock:
+            if conn is not None and conn in self._conns:
+                self._conns.remove(conn)
+            if sock is not None and sock in self._socks:
+                self._socks.remove(sock)
+            if resp is not None and resp in self._resps:
+                self._resps.remove(resp)
+
+    def abort(self) -> None:
+        """Signal cancellation and forcibly close every tracked socket/response/connection."""
+        self._event.set()
+        with self._lock:
+            socks, resps, conns = list(self._socks), list(self._resps), list(self._conns)
+            self._socks.clear()
+            self._resps.clear()
+            self._conns.clear()
+        for sock in socks:
+            _shutdown_sock(sock)
+        for resp in resps:
+            _close_quietly(resp)
+        for conn in conns:
+            _close_quietly(conn)
+
+
+class AbortableOpenAIToolChat(OpenAIToolChat):
+    """``OpenAIToolChat`` subclass with ``/v1`` base normalization, explicit HTTP errors, and immediate abort."""
+
+    def __init__(
+        self,
+        model: str,
+        base: str,
+        api_key: str | None = None,
+        timeout: float = 60.0,
+        *,
+        label_prefix: str = "local",
+    ) -> None:
+        super().__init__(model=model, base=normalize_llm_base(base), api_key=api_key, timeout=timeout)
+        self.name = f"{label_prefix}:{model}"
+
+    def _open_connection(self, parsed: urllib.parse.SplitResult) -> http.client.HTTPConnection:
+        host = parsed.hostname
+        if not host:
+            raise BrainError(f"{self.name}: invalid URL host")
+        if parsed.scheme == "https":
+            return http.client.HTTPSConnection(
+                host, parsed.port or 443, timeout=self.timeout, context=ssl.create_default_context()
+            )
+        if parsed.scheme == "http":
+            return http.client.HTTPConnection(host, parsed.port or 80, timeout=self.timeout)
+        raise BrainError(f"{self.name}: unsupported URL scheme {parsed.scheme!r}")
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: CancelHandle | None = None,
+    ) -> Iterator[tuple[str, Any]]:
+        if cancel is not None and cancel.is_set():
+            raise TurnCancelled("turn cancelled")
+
+        parsed = urllib.parse.urlsplit(self.base)
+        path = f"{parsed.path.rstrip('/')}/v1/chat/completions"
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": _openai_msgs(messages),
+            "stream": True,
+            "max_tokens": 400,
+            "temperature": 0.3,
+            "reasoning_effort": "off",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if tools:
+            body["tools"] = tools
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        if self.key:
+            headers["Authorization"] = f"Bearer {self.key}"
+        payload = json.dumps(body).encode("utf-8")
+
+        conn = self._open_connection(parsed)
+        sock: socket.socket | None = None
+        resp: http.client.HTTPResponse | None = None
+        try:
+            conn.connect()
+            sock = conn.sock
+            if cancel is not None:
+                cancel.register(conn=conn, sock=sock)
+            conn.request("POST", path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            if cancel is not None:
+                cancel.register(conn=conn, sock=sock, resp=resp)
+            if resp.status >= 400:
+                resp.read(1024)
+                raise BrainError(f"{self.name}: HTTP {resp.status}")
+
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype and "application/json" in ctype:
+                raw = resp.read(2_000_000)
+                if cancel is not None and cancel.is_set():
+                    raise TurnCancelled("turn cancelled")
+                data = json.loads(raw.decode("utf-8", "replace"))
+                yield from _yield_non_stream(data)
+                return
+
+            acc: dict[int, dict[str, Any]] = {}
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise TurnCancelled("turn cancelled")
+                line = resp.readline()
+                if not line:
+                    break
+                if cancel is not None and cancel.is_set():
+                    raise TurnCancelled("turn cancelled")
+                s = line.decode("utf-8", "replace").strip()
+                if not s.startswith("data:"):
+                    continue
+                chunk_raw = s[5:].strip()
+                if chunk_raw == "[DONE]":
+                    break
+                ch = json.loads(chunk_raw).get("choices") or [{}]
+                delta = ch[0].get("delta") or {}
+                if tok := delta.get("content"):
+                    yield "text", tok
+                for tc in delta.get("tool_calls") or []:
+                    slot = acc.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                    slot["id"] = tc.get("id") or slot["id"]
+                    fn = tc.get("function") or {}
+                    slot["name"] += fn.get("name") or ""
+                    slot["args"] += fn.get("arguments") or ""
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelled("turn cancelled")
+            if acc:
+                yield "tool_calls", [
+                    {"id": v["id"] or f"call_{i}", "name": v["name"], "args": _args(v["args"])}
+                    for i, v in sorted(acc.items())
+                ]
+        except TurnCancelled:
+            raise
+        except BrainError:
+            raise
+        except AttributeError:
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelled("turn cancelled") from None
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelled("turn cancelled") from None
+            raise BrainError(f"{self.name}: {type(e).__name__}") from e
+        finally:
+            if cancel is not None:
+                cancel.unregister(conn=conn, sock=sock, resp=resp)
+            _close_quietly(resp)
+            _close_quietly(conn)
+
+
+def _yield_non_stream(data: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    choices = data.get("choices") or []
+    if not choices:
+        return
+    msg = choices[0].get("message") or {}
+    if msg.get("content"):
+        yield "text", msg["content"]
+    calls = [
+        {"id": c.get("id") or f"call_{i}", "name": c["function"]["name"], "args": _args(c["function"].get("arguments"))}
+        for i, c in enumerate(msg.get("tool_calls") or [])
+    ]
+    if calls:
+        yield "tool_calls", calls

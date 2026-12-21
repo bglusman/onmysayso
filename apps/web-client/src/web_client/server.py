@@ -50,6 +50,7 @@ class Config:
     limits: dict[str, float] = field(default_factory=lambda: dict(m.LIMITS))
     clock: Callable[[], float] = time.monotonic
     transcriber: Callable[[int], str] = mock_brain.canned_transcript  # audio bytes -> final transcript
+    brain: Any | None = None  # optional real brain hook; None keeps the canned mock behaviour
 
 
 class Bucket:
@@ -102,6 +103,7 @@ class Connection:
         self.timers: set[asyncio.Task[None]] = set()
         self.notify_n = 0
         self.sent_mode: tuple[str, bool, bool] | None = None  # the last mode message, to resend if it changes
+        self._brain_connected = False
         lim = cfg.limits
         self.control = Bucket(lim["max_control_per_s"], 2 * lim["max_control_per_s"], cfg.clock)
         self.errors = Bucket(5, 40, cfg.clock)  # non-fatal errors: a peer that only errs is cut off
@@ -153,6 +155,10 @@ class Connection:
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS}))
+        if self.cfg.brain is not None:
+            self._brain_connected = True
+            if hasattr(self.cfg.brain, "on_connect"):
+                await self.cfg.brain.on_connect(dev, self)
         return dev
 
     # ------------------------------------------------------------------------------------- derive state
@@ -189,6 +195,10 @@ class Connection:
         for t in [*self.timers, *([self.reply_task] if self.reply_task else [])]:
             t.cancel()
         await asyncio.gather(*self.timers, *([self.reply_task] if self.reply_task else []), return_exceptions=True)
+        if self._brain_connected and self.cfg.brain is not None and self.device is not None:
+            self._brain_connected = False
+            if hasattr(self.cfg.brain, "on_disconnect"):
+                self.cfg.brain.on_disconnect(self.device, self)
 
     async def on_text(self, raw: str) -> None:
         if len(raw.encode()) > self.cfg.limits["max_text_frame_bytes"]:
@@ -281,6 +291,8 @@ class Connection:
             await asyncio.gather(self.reply_task, return_exceptions=True)
         self.reply_turn = None
         await self.send_msg(m.ReplyDone(cur, "cancelled"))
+        if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_turn_done"):
+            await self.cfg.brain.on_turn_done(self.device, self)
 
     # ------------------------------------------------------------------------------------------- reply
     def start_reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool = False) -> None:
@@ -288,6 +300,9 @@ class Connection:
         self.reply_task = asyncio.create_task(self.reply(turn_id, text, hint, already_moded))
 
     async def reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
+        if self.cfg.brain is not None:
+            await self._reply_brain(turn_id, text, hint, already_moded)
+            return
         timer = mock_brain.timer_request(text)
         try:
             if not already_moded:
@@ -317,6 +332,43 @@ class Connection:
             if timer:
                 self.schedule_timer(*timer)
 
+    async def _reply_brain(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
+        assert self.device is not None and self.cfg.brain is not None
+        try:
+            if not already_moded:
+                await self.send_mode(turn_id, self.derive(hint))
+            await self.send_msg(m.TranscriptFinal(turn_id, text))
+            after = self.derive(hint, text)  # the spoken phrase ("off the record") is judged on the final text
+            if after != self.sent_mode:
+                await self.send_mode(turn_id, after)
+            mode, guest, child = after
+            seq = 0
+            stream = self.cfg.brain.reply(
+                conn=self, device=self.device, turn_id=turn_id, text=text,
+                mode=mode, guest=guest, child=child,
+            )
+            try:
+                async for delta in stream:
+                    if delta:
+                        await self.send_msg(m.ReplyText(turn_id, seq, delta))
+                        seq += 1
+            finally:
+                await stream.aclose()
+            self.reply_turn = None  # free before the client can see reply.done and start the next turn
+            await self.send_msg(m.ReplyDone(turn_id, "complete"))
+        except (asyncio.CancelledError, ConnectionError):
+            raise
+        except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket
+            log.error("reply failed: %s", type(e).__name__)
+            self.reply_turn = None
+            await self.error("internal", "the brain failed to answer", turn_id=turn_id, count=False)
+            await self.send_msg(m.ReplyDone(turn_id, "error"))
+            if hasattr(self.cfg.brain, "on_turn_done"):
+                await self.cfg.brain.on_turn_done(self.device, self)
+        else:
+            if hasattr(self.cfg.brain, "on_turn_done"):
+                await self.cfg.brain.on_turn_done(self.device, self)
+
     def schedule_timer(self, seconds: int, spoken: str) -> None:
         self.notify_n += 1
         nid = f"n-{self.notify_n}"
@@ -339,7 +391,12 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
         if scope["type"] == "lifespan":
             while True:
                 ev = await receive()
-                await send({"type": f"lifespan.{ev['type'].split('.')[1]}.complete"})
+                kind = ev["type"].split(".")[1]
+                if kind == "startup" and cfg.brain is not None and hasattr(cfg.brain, "startup"):
+                    await cfg.brain.startup()
+                elif kind == "shutdown" and cfg.brain is not None and hasattr(cfg.brain, "shutdown"):
+                    await cfg.brain.shutdown()
+                await send({"type": f"lifespan.{kind}.complete"})
                 if ev["type"] == "lifespan.shutdown":
                     return
         elif scope["type"] == "http":

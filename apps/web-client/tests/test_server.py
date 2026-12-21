@@ -11,6 +11,7 @@ from librarian_memory.memory import most_restrictive
 from librarian_protocol import messages as m
 from web_client import mock_brain
 from web_client.devices import mock_devices
+from web_client.server import create_app
 from ws_harness import Session, fast_config, run, text_of, types
 
 ORIGIN = [(b"origin", b"http://localhost:8765")]
@@ -588,3 +589,131 @@ def test_no_token_or_hello_payload_reaches_the_logs(caplog):
 
 def test_device_repr_hides_the_token_digest():
     assert "token" not in repr(mock_devices()["web-alice"]).lower()
+
+
+# ------------------------------------------------------------------------------------- the real-brain hook
+
+
+class RecordingBrain:
+    """A ``Config.brain`` that records what the server hands it, then streams two deltas (or raises, or hangs)."""
+
+    def __init__(self, *, fail: bool = False, hang: bool = False) -> None:
+        self.fail, self.hang = fail, hang
+        self.calls: list[dict] = []
+        self.events: list[str] = []
+
+    async def startup(self) -> None:
+        self.events.append("startup")
+
+    async def shutdown(self) -> None:
+        self.events.append("shutdown")
+
+    async def on_connect(self, device, conn) -> None:
+        self.events.append(f"connect:{device.device_id}")
+
+    def on_disconnect(self, device, conn) -> None:
+        self.events.append(f"disconnect:{device.device_id}")
+
+    async def on_turn_done(self, device, conn) -> None:
+        self.events.append(f"turn_done:{device.device_id}")
+
+    async def reply(self, *, conn, device, turn_id, text, mode, guest, child):
+        self.calls.append({"device": device.device_id, "turn_id": turn_id, "text": text, "mode": mode, "guest": guest,
+                           "child": child})
+        if self.fail:
+            raise RuntimeError("brain exploded")
+        yield "one "
+        if self.hang:
+            await asyncio.sleep(30)
+        yield "two"
+
+
+def _brain_cfg(brain: RecordingBrain):
+    return fast_config(brain=brain)
+
+
+def test_brain_gets_the_effective_guest_child_and_mode_for_each_device_and_hint():
+    brain = RecordingBrain()
+
+    async def case():
+        for device, hint in (("web-alice", None), ("web-alice", "guest"), ("web-alice", "private"),
+                             ("web-kitchen", None), ("web-kid", None)):
+            async with Session(_brain_cfg(brain)) as s:
+                await s.hello(device)
+                await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi",
+                              "privacy_hint": hint})
+                msgs = await s.until("reply.done")
+                assert text_of(msgs) == "one two" and msgs[-1]["reason"] == "complete"
+    go(case)
+    got = [(c["device"], c["mode"], c["guest"], c["child"]) for c in brain.calls]
+    assert got == [
+        ("web-alice", "normal", False, False),
+        ("web-alice", "normal", True, False),   # a guest hint reaches reply as guest=True
+        ("web-alice", "private", False, False),
+        ("web-kitchen", "normal", True, False),  # a shared device is a guest with no hint
+        ("web-kid", "private", False, True),    # the child device is child and private
+    ]
+
+
+def test_a_spoken_off_the_record_phrase_reaches_the_brain_as_the_mode():
+    brain = RecordingBrain()
+
+    async def case():
+        async with Session(_brain_cfg(brain)) as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "off the record, hi"})
+            await s.until("reply.done")
+    go(case)
+    assert brain.calls[0]["mode"] == "off_the_record"
+
+
+def test_a_raising_brain_ends_the_turn_with_error_and_still_marks_the_turn_done():
+    brain = RecordingBrain(fail=True)
+
+    async def case():
+        async with Session(_brain_cfg(brain)) as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi"})
+            msgs = await s.until("reply.done")
+            assert msgs[-1] == {"type": "reply.done", "turn_id": "t1", "reason": "error"}
+            assert [x["code"] for x in msgs if isinstance(x, dict) and x["type"] == "error"] == ["internal"]
+            await s.send({"type": "turn.start", "turn_id": "t2", "input": "text", "text": "again"})
+            assert (await s.until("reply.done"))[-1]["reason"] == "error"  # the connection is free for the next turn
+    go(case)
+    assert brain.events.count("turn_done:web-alice") == 2
+
+
+def test_cancel_and_disconnect_reach_the_brain():
+    brain = RecordingBrain(hang=True)
+
+    async def case():
+        async with Session(_brain_cfg(brain)) as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi"})
+            await s.until("reply.text")
+            await s.send({"type": "turn.cancel", "turn_id": "t1"})
+            assert (await s.until("reply.done"))[-1]["reason"] == "cancelled"
+            for _ in range(20):
+                if "turn_done:web-alice" in brain.events:
+                    break
+                await asyncio.sleep(0.01)
+    go(case)
+    assert brain.events == ["connect:web-alice", "turn_done:web-alice", "disconnect:web-alice"]
+
+
+def test_lifespan_starts_and_stops_the_brain():
+    brain = RecordingBrain()
+
+    async def case():
+        app = create_app(_brain_cfg(brain))
+        to_app: asyncio.Queue = asyncio.Queue()
+        out: asyncio.Queue = asyncio.Queue()
+        task = asyncio.create_task(app({"type": "lifespan"}, to_app.get, out.put))
+        await to_app.put({"type": "lifespan.startup"})
+        assert (await asyncio.wait_for(out.get(), 2))["type"] == "lifespan.startup.complete"
+        assert brain.events == ["startup"]
+        await to_app.put({"type": "lifespan.shutdown"})
+        assert (await asyncio.wait_for(out.get(), 2))["type"] == "lifespan.shutdown.complete"
+        await asyncio.wait_for(task, 2)
+    go(case)
+    assert brain.events == ["startup", "shutdown"]
