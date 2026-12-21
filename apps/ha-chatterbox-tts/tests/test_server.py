@@ -44,7 +44,7 @@ def fake_maker(calls: list[str], fail: bool = False, empty: bool = False):
 
 def book() -> VoiceBook:
     return VoiceBook(VoiceProfile(), {"robin": VoiceProfile(backend="qwen3-tts-1.7b", voice="aiden"),
-                                      "sam": VoiceProfile(backend="chatterbox-turbo")})
+                                      "visitor": VoiceProfile(backend="chatterbox-turbo")})
 
 
 class Handler(ChatterboxHandler):
@@ -67,7 +67,7 @@ def synth_event(text: str, voice: str | None = None) -> Event:
 
 
 def test_servable_offers_household_voice_and_chatterbox_profiles_only() -> None:
-    assert sorted(servable(book())) == ["librarian", "sam"]
+    assert sorted(servable(book())) == ["librarian", "visitor"]
 
 
 def test_servable_skips_a_non_chatterbox_default() -> None:
@@ -87,7 +87,7 @@ def test_describe_returns_info_with_voices() -> None:
     h = handler()
     assert asyncio.run(h.handle_event(Describe().event())) is True
     tts = Info.from_event(h.sent[0]).tts[0]
-    assert [v.name for v in tts.voices] == ["librarian", "sam"]
+    assert [v.name for v in tts.voices] == ["librarian", "visitor"]
     assert tts.supports_synthesize_streaming is False
     assert all(v.installed and v.languages == ["en", "en_US"] for v in tts.voices)
 
@@ -129,9 +129,9 @@ def test_first_audio_is_sent_before_generation_finishes() -> None:
 
 def test_voice_selection_and_unknown_voice_falls_back_to_household() -> None:
     h = handler()
-    asyncio.run(h.handle_event(synth_event("Hi.", "sam")))
+    asyncio.run(h.handle_event(synth_event("Hi.", "visitor")))
     asyncio.run(h.handle_event(synth_event("Hi.", "nobody")))
-    assert list(h.voices._loaded) == ["sam", "librarian"]
+    assert list(h.voices._loaded) == ["visitor", "librarian"]
     assert h.sent[-1].type == "audio-stop"
 
 
@@ -259,8 +259,8 @@ def test_serve_wires_voices_info_and_handler_and_warms_up(monkeypatch: pytest.Mo
     (uri, factory), = FakeServer.ran
     assert uri == "tcp://127.0.0.1:1"
     h = factory(reader=None, writer=None)
-    assert isinstance(h, ChatterboxHandler) and sorted(h.voices.voices) == ["librarian", "sam"]
-    assert [v.name for v in h.info.tts[0].voices] == ["librarian", "sam"]
+    assert isinstance(h, ChatterboxHandler) and sorted(h.voices.voices) == ["librarian", "visitor"]
+    assert [v.name for v in h.info.tts[0].voices] == ["librarian", "visitor"]
 
 
 def test_serve_no_warmup_loads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

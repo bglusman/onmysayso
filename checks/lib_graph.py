@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "librarian-"
 # Files outside libs/ whose change re-runs every standalone lib job (the gate itself and the workspace root).
-GATE = ("scripts/check", "checks/lib_graph.py", "pyproject.toml", "uv.lock", ".github/workflows/ci.yml")
+GATE = ("scripts/check", "scripts/uv-pin-check", "scripts/uv-pin.env", "checks/privacy_scan.py", "checks/privacy_allowlist.toml", "checks/lib_graph.py", "pyproject.toml", "uv.lock", ".github/workflows/ci.yml")
 ROW = re.compile(r"^\|\s*`(librarian-[a-z]+)`[^|]*\|\s*([^|]*)\|")
 APP_ROW = re.compile(r"^\|\s*app\s+`([a-z-]+)`[^|]*\|\s*([^|]*)\|")
 

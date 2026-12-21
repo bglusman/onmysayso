@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fail unless the uv pin (scripts/uv-pin.env), the UV_VERSION in the CI workflow and the local uv all agree.
+#   scripts/uv-pin-check [PIN_ENV [CI_YML]]     (defaults: scripts/uv-pin.env, .github/workflows/ci.yml; tests pass fixtures)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+pin_env=${1:-scripts/uv-pin.env} ci_yml=${2:-.github/workflows/ci.yml}
+UV_PIN=""
+# shellcheck disable=SC1090
+. "$pin_env"
+[ -n "${UV_PIN:-}" ] || { echo "$pin_env must set UV_PIN=X.Y.Z" >&2; exit 1; }
+ci=$(sed -n "s/^ *UV_VERSION: *[\"']\{0,1\}\([0-9][0-9.]*\)[\"']\{0,1\} *\$/\1/p" "$ci_yml")
+have=$(uv --version 2>/dev/null | awk '{print $2}') || have=""
+[ "$ci" = "$UV_PIN" ] || { echo "uv pin mismatch: $pin_env says $UV_PIN, $ci_yml UV_VERSION says ${ci:-unset}" >&2; exit 1; }
+[ "$have" = "$UV_PIN" ] || { echo "uv $UV_PIN is required (found ${have:-none}); uv.lock was written by it and CI uses it." >&2
+  echo "install it: curl -LsSf https://astral.sh/uv/$UV_PIN/install.sh | sh   (or: uv self update $UV_PIN)" >&2; exit 1; }

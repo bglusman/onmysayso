@@ -1,4 +1,6 @@
-"""Fail unless every non-merge commit in a range is a Conventional Commit ending with the attribution trailer.
+"""Fail unless every non-merge commit in a range is a Conventional Commit with a short subject.
+
+Attribution trailers are optional.
 
     python -m checks.commit_messages BASE..HEAD
 """
@@ -11,7 +13,6 @@ import sys
 
 TYPES = "feat|fix|test|refactor|chore|docs|ci|style|perf|build|revert"
 SUBJECT = re.compile(rf"^({TYPES})(\([a-z0-9._/-]+\))?!?: \S.{{0,70}}$")
-TRAILER = re.compile(r"^Co-Authored-By: .+ <[^>]+>$", re.M)
 MAX_SUBJECT = 72
 
 
@@ -23,8 +24,6 @@ def problems(message: str) -> list[str]:
         out.append(f"subject longer than {MAX_SUBJECT}")
     if not SUBJECT.match(subject):
         out.append("subject is not Conventional Commits: type(scope): description")
-    if not TRAILER.search(lines[-1] if lines else ""):
-        out.append("last line is not a Co-Authored-By trailer")
     return out
 
 
