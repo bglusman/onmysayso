@@ -1,0 +1,73 @@
+# Component manifest (schema 2) for a CPU text-to-speech server: wyoming-piper plus piper-tts in its own virtualenv.
+# Versions are pinned (checked on PyPI 2026-12-21); their own dependencies are NOT locked by this manifest.
+schema = 2
+id = "wyoming-piper"
+version = "1.0.0"
+summary = "Wyoming text-to-speech (Piper, CPU)"
+
+[[config]]
+key = "port"
+type = "port"
+default = 10200
+[[config]]
+key = "voice"
+type = "string"
+default = "en_US-lessac-low"
+doc = "Piper voice; downloaded on first start"
+[[config]]
+key = "version"
+type = "string"
+default = "2.5.7"
+doc = "wyoming-piper version"
+[[config]]
+key = "piper_version"
+type = "string"
+default = "1.9.2"
+doc = "piper-tts version"
+[[config]]
+key = "bin_dir"
+type = "path"
+default = "/opt/wyoming-piper"
+[[config]]
+key = "data_dir"
+type = "path"
+default = "/var/lib/wyoming-piper"
+doc = "voice cache; must equal the unit's StateDirectory, which is /var/lib/wyoming-piper"
+
+[[health]]
+name = "port"
+title = "Text-to-speech server accepts connections"
+kind = "tcp"
+port = "${port}"
+timeout_s = 5
+hint = "Start wyoming-piper.service; the first start downloads the voice."
+[[health]]
+name = "process"
+title = "Text-to-speech process is running"
+kind = "process"
+name_contains = "python"
+severity = "warn"
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "ca-certificates"]]
+check = ["dpkg", "-s", "python3-venv", "ca-certificates"]
+undo = "none"
+leaves_behind = "the apt packages python3-venv, ca-certificates"
+timeout = 600
+[[install]]
+id = "venv"
+kind = "run"
+argv = [["python3", "-m", "venv", "${bin_dir}"], ["${bin_dir}/bin/pip", "install", "--quiet", "wyoming-piper==${version}", "piper-tts==${piper_version}"]]
+check = ["sh", "-c", "py=\"$1\"; shift; \"$py\" -c \"import importlib.metadata as m, sys; a = sys.argv[1:]; sys.exit(0 if all(m.version(a[i]) == a[i + 1] for i in range(0, len(a), 2)) else 1)\" \"$@\"", "sh", "${bin_dir}/bin/python", "wyoming-piper", "${version}", "piper-tts", "${piper_version}"]   # done only for exactly these package versions
+undo = ["rm", "-rf", "--", "${bin_dir}"]
+creates = ["${bin_dir}"]
+timeout = 900
+after = ["apt"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "wyoming-piper.service"
+content_file = "wyoming-piper.service.tmpl"
+after = ["venv"]

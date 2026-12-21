@@ -1,0 +1,189 @@
+# Component manifest (schema 2) for the Python household core (core-py/endpoint.py). Settings are its command line and the
+# household JSON file; device tokens appear in that file only as SHA-256 digests. Health checks are read-only.
+schema = 2
+id = "core"
+version = "1.0.0"
+summary = "Household core: gateway, policy, memory, timers (core-py)"
+
+[[config]]
+key = "port"
+type = "port"
+default = 8765
+doc = "endpoint.py --port"
+[[config]]
+key = "config_path"
+type = "path"
+default = "/etc/librarian/household.json"
+doc = "household JSON file given to endpoint.py --config (used when core_args says --config)"
+[[config]]
+key = "app_dir"
+type = "path"
+default = "/opt/librarian"
+doc = "where the pinned source tree is unpacked and its virtualenv is built"
+[[config]]
+key = "tools_dir"
+type = "path"
+default = "/opt/librarian-tools"
+doc = "a small virtualenv that holds the pinned uv"
+[[config]]
+key = "commit"
+type = "git-sha"
+required = true
+doc = "full 40-character git sha of the repository commit to install (a branch name is refused)"
+[[config]]
+key = "uv_version"
+type = "string"
+default = "0.13.8"
+doc = "uv version installed into tools_dir; must read the repository's uv.lock"
+[[config]]
+key = "llm_url"
+type = "url"
+required = true
+doc = "OpenAI-compatible chat endpoint for the core's LOCAL model slot, which carries EVERY turn (private, off-the-record and guest turns too). It must be this machine or a private-network IP address unless llm_remote_ok is set. The core reads no key for this slot from the wizard's file: a keyed endpoint needs a local proxy in front of it."
+[[config]]
+key = "llm_remote_ok"
+type = "bool"
+default = false
+doc = "set true only if you really want every turn, including private ones, sent to an llm_url outside your own network"
+[[config]]
+key = "llm_model"
+type = "string"
+required = true
+doc = "model name sent to the endpoint"
+[[config]]
+key = "device_id"
+type = "string"
+default = "owner-device"
+doc = "id of the first paired device; its token is generated on the host into /etc/librarian/core.env and never shown"
+[[config]]
+key = "device_user"
+type = "string"
+default = "owner"
+doc = "the household member that first device belongs to (an adult)"
+[[config]]
+key = "state_dir"
+type = "path"
+default = "/var/lib/librarian"
+doc = "the core's state directory; must equal the unit's StateDirectory"
+[[config]]
+key = "ha_url"
+type = "url"
+default = "http://127.0.0.1:8123"
+doc = "Home Assistant address. The core currently REQUIRES one; the wizard sets dry_run = true (no calls made) until a site wires a real Home Assistant"
+[[config]]
+key = "turn_deadline_s"
+type = "int"
+default = 20
+doc = "seconds the core waits for a model answer before giving up on a turn; the default suits a small CPU model, a fast model server can use 3"
+[[config]]
+key = "core_args"
+type = "string"
+default = "--config %d/household.json"
+doc = "arguments after --port. The default reads the household file the wizard writes; --fixture-devices instead runs the mock fixture devices (a test install, NOT a household)"
+
+[[health]]
+name = "port"
+title = "Core accepts connections"
+kind = "tcp"
+host = "127.0.0.1"
+on_host = true   # the core binds loopback only (by design), so the host itself must connect
+port = "${port}"
+hint = "Start the core unit on its host (stop then start, never restart) and read its service log."
+
+[[health]]
+name = "process"
+title = "Core process is running"
+kind = "process"
+name_contains = "python"
+severity = "warn"
+hint = "No python process is running: the core unit is stopped."
+
+[[health]]
+name = "household-file"
+title = "Household config exists, is non-empty and is not world-readable"
+kind = "file"
+path = "${config_path}"
+mode_max = "0640"
+non_empty = true
+severity = "warn"
+fix = "tighten-mode"
+hint = "The file holds token digests, not tokens, but keep it private: tighten its mode."
+
+# ---- install (Debian/Ubuntu host, run as root; the service user and hardening are NOT done yet) ----
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "python3-pip", "ca-certificates", "tar"]]
+check = ["dpkg", "-s", "python3-venv", "python3-pip", "ca-certificates"]
+undo = "none"
+leaves_behind = "the apt packages python3-venv, python3-pip, ca-certificates"
+timeout = 600
+[[install]]
+id = "tools-venv"
+kind = "run"
+argv = ["python3", "-m", "venv", "${tools_dir}"]
+check = ["test", "-x", "${tools_dir}/bin/pip"]
+undo = ["rm", "-rf", "--", "${tools_dir}"]
+creates = ["${tools_dir}"]
+after = ["apt"]
+[[install]]
+id = "uv"
+kind = "run"
+argv = ["${tools_dir}/bin/pip", "install", "--quiet", "uv==${uv_version}"]
+check = ["sh", "-c", "[ \"$(\"$1\" --version | cut -d' ' -f2)\" = \"$2\" ]", "sh", "${tools_dir}/bin/uv", "${uv_version}"]   # done only for this uv version
+undo = "none"
+leaves_behind = "uv inside tools_dir (removed with the tools-venv step)"
+timeout = 600
+after = ["tools-venv"]
+[[install]]
+id = "source"
+kind = "tree"
+dest = "${app_dir}"
+commit = "${commit}"
+[[install]]
+id = "venv"
+kind = "run"
+# uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
+# (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "librarian-tools", "--package", "librarian-voice", "--package", "librarian-programs", "--package", "librarian-memory", "--package", "librarian-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
+undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
+creates = ["${app_dir}/.venv"]
+timeout = 1800
+after = ["uv", "source"]
+[[install]]
+id = "etc-dir"
+kind = "dir"
+path = "/etc/librarian"
+mode = "0755"
+[[install]]
+id = "device-token"
+kind = "secret-file"
+path = "/etc/librarian/core.env"
+mode = "0600"
+names = ["CORE_DEVICE_TOKEN"]
+after = ["etc-dir"]
+# The household file holds only the SHA-256 of the device token, computed on the host from the env file; the token itself never leaves it.
+[[install]]
+id = "household-inputs"
+kind = "file"
+path = "/etc/librarian/household.inputs"
+mode = "0644"
+content = "state_dir=${state_dir}\ndevice_id=${device_id}\ndevice_user=${device_user}\nllm_url=${llm_url}\nllm_model=${llm_model}\nha_url=${ha_url}\nturn_deadline_s=${turn_deadline_s}\n"
+after = ["etc-dir"]
+[[install]]
+id = "household"
+kind = "run"
+# One fixed python3 script (a constant reviewed in this file; the values arrive as arguments and are JSON-escaped by json.dumps, never spliced into text). It MERGES into an existing household file: it owns only version, state_dir, turn_deadline_s, the device token digest of its own device (an existing device entry keeps its ceiling, user and any hand-set fields; a new one starts at the adult ceiling), llm.url/llm.model, and ha.url while dry_run is still true or the url is unset; every other key and device is kept. An empty file counts as {}; a file of the wrong shape stops the step with the previous copy kept; the write is a temp file renamed into place. The previous file is also copied aside with a timestamp.
+argv = [["sh", "-c", "[ ! -e \"$1\" ] || cp -p -- \"$1\" \"$1.librarian-prev-$(date +%Y%m%d%H%M%S)\"", "sh", "${config_path}"], ["python3", "-c", "import sys, json, hashlib, os, re, tempfile\nenv, out, state, did, user, url, model, ha, dl = sys.argv[1:10]\ntok = re.search(r'^CORE_DEVICE_TOKEN=(\\S+)$', open(env).read(), re.M).group(1)\nraw = open(out).read() if os.path.exists(out) else ''\nd = json.loads(raw) if raw.strip() else {}\nif not isinstance(d, dict) or not isinstance(d.get('devices', []), list) or not all(isinstance(x, dict) for x in d.get('devices', [])):\n    sys.exit('household file is not the expected shape (a JSON object whose devices are objects); fix or move it, the previous copy is kept')\nd.update({'version': 1, 'state_dir': state, 'turn_deadline_s': int(dl)})\ndevices = d.get('devices', [])\nmine = next((x for x in devices if x.get('device_id') == did), None)\nme = dict(mine) if mine else {'device_id': did, 'user': user, 'ceiling': 'adult'}\nme['token_sha256'] = hashlib.sha256(tok.encode()).hexdigest()\nd['devices'] = [me if x is mine else x for x in devices] if mine else [me] + devices\nllm = dict(d.get('llm') or {})\nllm.update({'url': url, 'model': model})\nd['llm'] = llm\nh = dict(d.get('ha') or {})\nif not h.get('url'):\n    h['url'] = ha\n    h.setdefault('dry_run', True)\nelif h.get('dry_run') is True:\n    h['url'] = ha\nd['ha'] = h\nfd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or '.', prefix='.household-')\nwith os.fdopen(fd, 'w') as f:\n    f.write(json.dumps(d) + '\\n')\n    f.flush()\n    os.fsync(f.fileno())\nos.chmod(tmp, 0o600)\nos.replace(tmp, out)", "/etc/librarian/core.env", "${config_path}", "${state_dir}", "${device_id}", "${device_user}", "${llm_url}", "${llm_model}", "${ha_url}", "${turn_deadline_s}"], ["cp", "/etc/librarian/household.inputs", "/etc/librarian/household.applied"]]
+# done when the file exists, was built from the current inputs (a changed setting makes the inputs file differ) AND holds the digest of the token now in core.env for this device (a regenerated token is merged again)
+check = ["sh", "-c", "test -s \"$1\" && cmp -s \"$2\" \"$3\" && python3 -c \"$4\" \"$5\" \"$1\" \"$6\"", "sh", "${config_path}", "/etc/librarian/household.inputs", "/etc/librarian/household.applied", "import sys, json, hashlib, re\nenv, out, did = sys.argv[1:4]\ntok = re.search(r'^CORE_DEVICE_TOKEN=(\\S+)$', open(env).read(), re.M).group(1)\ndev = [x for x in json.load(open(out)).get('devices', []) if x.get('device_id') == did]\nsys.exit(0 if dev and dev[0].get('token_sha256') == hashlib.sha256(tok.encode()).hexdigest() else 1)", "/etc/librarian/core.env", "${device_id}"]
+undo = ["rm", "-f", "--", "${config_path}", "/etc/librarian/household.applied"]
+creates = ["${config_path}", "/etc/librarian/household.applied"]
+after = ["device-token", "household-inputs"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "librarian-core.service"
+content_file = "librarian-core.service.tmpl"
+after = ["venv", "household"]

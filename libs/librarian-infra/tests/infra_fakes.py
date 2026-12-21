@@ -20,10 +20,19 @@ class FakeProbes:
         reason = self.tcp.get((host, port), "refused")
         return TcpOutcome(ok=reason == "", reason=reason)
 
+    def tcp_connect_on_host(self, host, port, timeout):
+        self.calls.append(("tcp-on-host", host, port))
+        reason = self.tcp.get((host, port), "refused")
+        return TcpOutcome(ok=reason == "", reason=reason)
+
     def http_get(self, url, timeout):
         self.calls.append(("http", url))
         got = self.http.get(url, "refused")
         return HttpOutcome(status=got, reason="") if isinstance(got, int) else HttpOutcome(status=None, reason=got)
+
+    def http_get_on_host(self, url, timeout):
+        self.calls.append(("http-on-host", url))
+        return self.http_get(url, timeout)
 
     def stat(self, path):
         self.calls.append(("stat", path))
@@ -36,3 +45,28 @@ class FakeProbes:
 
 def file_stat(mode=0o600, size=10):
     return FileStat(mode=mode, size=size, is_file=True)
+
+
+def local_ssh_runner(calls=None):
+    """Stands in for ssh: runs the remote command string with the local sh, as sshd would; `stat -c` (GNU only) is
+    answered from Python. `true` (the reachability ping) succeeds. Records each argv in `calls`."""
+    import os
+    import shlex
+    import subprocess
+
+    from librarian_infra.ssh_transport import RunResult
+
+    def run(argv, timeout, input=None):
+        if calls is not None:
+            calls.append(list(argv))
+        remote = argv[-1]
+        parts = shlex.split(remote)
+        if parts[:2] == ["stat", "-c"]:
+            try:
+                st = os.lstat(parts[-1])
+            except FileNotFoundError:
+                return RunResult(1, "")
+            return RunResult(0, f"{st.st_mode:x} {st.st_size}\n")
+        done = subprocess.run(["sh", "-c", remote], input=input, capture_output=True, timeout=10)
+        return RunResult(done.returncode, done.stdout.decode())
+    return run

@@ -36,7 +36,9 @@ class FileStat:
 
 class Probes(Protocol):
     def tcp_connect(self, host: str, port: int, timeout: float) -> TcpOutcome: ...
+    def tcp_connect_on_host(self, host: str, port: int, timeout: float) -> TcpOutcome: ...   # a connect made FROM the host (loopback-only services)
     def http_get(self, url: str, timeout: float) -> HttpOutcome: ...
+    def http_get_on_host(self, url: str, timeout: float) -> HttpOutcome: ...   # a GET made FROM the host (loopback-only services)
     def stat(self, path: str) -> FileStat | None: ...
     def process_names(self) -> list[str]: ...
 
@@ -65,6 +67,9 @@ class LocalProbes:
         except OSError as e:
             return TcpOutcome(False, _reason(e))
 
+    def tcp_connect_on_host(self, host: str, port: int, timeout: float) -> TcpOutcome:
+        return self.tcp_connect(host, port, timeout)   # this machine is the host
+
     def http_get(self, url: str, timeout: float) -> HttpOutcome:
         """One GET; the status is returned and the body is never read. A redirect is reported, not followed, and no
         header is sent beyond the defaults, so no credential can travel with it. TLS is always verified."""
@@ -81,6 +86,9 @@ class LocalProbes:
             return HttpOutcome(None, _reason(e))
         finally:
             conn.close()
+
+    def http_get_on_host(self, url: str, timeout: float) -> HttpOutcome:
+        return self.http_get(url, timeout)   # this machine is the host
 
     def stat(self, path: str) -> FileStat | None:
         try:

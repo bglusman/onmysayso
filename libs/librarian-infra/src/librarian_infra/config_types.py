@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-TYPES = ("string", "int", "bool", "ip", "port", "url", "path", "enum", "duration", "image-digest", "list")
+TYPES = ("string", "int", "bool", "ip", "port", "url", "path", "enum", "duration", "image-digest", "list", "git-sha", "lan-ip")
 _VAR = re.compile(r"\$\{([^}]+)\}")
 _DIGEST = re.compile(r"[^\s@]+@sha256:([0-9a-f]{64})")
 
@@ -49,6 +49,14 @@ def type_problem(typ: str, values: tuple[Any, ...], value: Any) -> str | None:
         except ValueError:  # e.g. an unbalanced IPv6 bracket: a bad value, not a crash
             u = None
         ok = bool(u and u.scheme in ("http", "https", "ws", "wss") and u.netloc)
+    elif typ == "lan-ip":
+        try:
+            a = ipaddress.ip_address(value) if isinstance(value, str) else None
+        except ValueError:
+            a = None
+        ok = a is not None and not (a.is_loopback or a.is_unspecified or a.is_link_local or a.is_multicast)   # an address other devices can reach
+    elif typ == "git-sha":
+        ok = isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None   # a full commit id; a branch or short sha is not pinned
     elif typ == "path":
         ok = isinstance(value, str) and value != ""
     elif typ == "duration":

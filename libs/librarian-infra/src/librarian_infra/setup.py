@@ -1,0 +1,97 @@
+"""Turn a site file and manifests into per-host step lists for the engine."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urlsplit
+
+from librarian_infra.components import order
+from librarian_infra.components import variables as config_variables
+from librarian_infra.config_types import interpolate, type_problem
+from librarian_infra.engine import Step
+from librarian_infra.manifest import Manifest
+from librarian_infra.site import Site, SiteError
+
+
+class SetupError(ValueError):
+    """The site and the manifests cannot be turned into a plan. Names a component and a key, never a value."""
+
+
+def _fill(value: Any, variables: Mapping[str, Any]) -> Any:
+    if isinstance(value, str):
+        return interpolate(value, variables)
+    if isinstance(value, list):
+        return [_fill(v, variables) for v in value]
+    return value
+
+
+def component_variables(site: Site, manifests: Mapping[str, Manifest], cid: str) -> dict[str, Any]:
+    try:
+        return config_variables(site, manifests, cid)
+    except SiteError as e:
+        raise SetupError(str(e)) from e
+
+
+_SAFE = re.compile(r"[A-Za-z0-9._:/@+=,\[\]-]*")   # includes [ ] for IPv6 literals in URLs   # what may appear in a unit file, a config file or an argument unquoted
+
+
+def _local_endpoint(url: str) -> bool:
+    """Loopback or a private/link-local IP literal. A host NAME is not provably local, so it needs the explicit opt-in."""
+    host = urlsplit(url).hostname or ""
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped is not None:   # Python 3.12 calls ::ffff:0:0/96 private whatever it maps; judge the IPv4 inside
+        a = a.ipv4_mapped
+    if isinstance(a, ipaddress.IPv6Address) and (a.sixtofour is not None or a.teredo is not None):
+        return False   # tunnel addresses (6to4, Teredo) embed a routable IPv4: not provably local, so they need the opt-in
+    return a.is_loopback or a.is_private or a.is_link_local
+
+
+def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
+    """Check every setting against its declared type before it is placed in a path, a file or an argument. Names the setting, never its value."""
+    for k in m.config:
+        if k.key not in variables:
+            continue
+        v = variables[k.key]
+        if type_problem(k.type, k.values, v):
+            raise SetupError(f"{cid}: setting {k.key!r} is not a valid {k.type}")
+        if isinstance(v, str) and v != k.default and not _SAFE.fullmatch(v):   # a manifest default is reviewed code; a site value is not
+            raise SetupError(f"{cid}: setting {k.key!r} may use letters, digits and . _ : / @ + = , - only (spaces, quotes, % and $ would change how it is read in a unit or config file)")
+        if isinstance(v, str) and re.search(r"CHANGE-?ME", v, re.I):
+            raise SetupError(f"{cid}: setting {k.key!r} still holds a placeholder; edit the site file")
+        if k.key == "llm_url" and not _local_endpoint(str(v)) and not variables.get("llm_remote_ok"):
+            raise SetupError(f"{cid}: llm_url points outside this machine and the private network, and the core sends EVERY turn there, including private, off-the-record and guest turns. "
+                             "If that is really what you want, set llm_remote_ok = true in the site file.")
+        if k.type == "url":
+            u = urlsplit(str(v))
+            if u.username or u.password or u.query or u.fragment:
+                raise SetupError(f"{cid}: setting {k.key!r} may not carry credentials, a query string or a fragment (they would be written to files other users can read)")
+
+
+def steps_for_host(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[Step]:
+    """Every install step of the components placed on `host`, in dependency order, ids prefixed `component/step`,
+    with `${key}` filled from the component's effective config. An unset key is an error that names it."""
+    ids = [c for c, p in site.components.items() if p.host == host and (not only or c in only)]
+    for c in ids:
+        if c not in manifests:
+            raise SetupError(f"component {c!r} is in the site file but no manifest has that id")
+    steps: list[Step] = []
+    for cid in order(manifests, ids):
+        m = manifests[cid]
+        variables = component_variables(site, manifests, cid)
+        _validate(cid, m, variables)
+        for s in m.install:
+            params = dict(s.params)
+            if "content_file" in params:
+                params["content"] = (m.path.parent / params.pop("content_file")).read_text()
+            try:
+                filled = {k: _fill(v, variables) for k, v in params.items()}
+            except KeyError as e:   # UnresolvedError is a KeyError subclass
+                raise SetupError(f"{cid}: step {s.id!r} uses setting {e.args[0]!r}, which is not set") from None
+            steps.append(Step(f"{cid}/{s.id}", s.kind, filled, tuple(f"{cid}/{a}" for a in s.after)))
+    return steps

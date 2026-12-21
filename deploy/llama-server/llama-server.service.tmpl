@@ -1,0 +1,23 @@
+[Unit]
+Description=Local model server (llama.cpp, CPU)
+After=network-online.target
+
+[Service]
+# Installed build and model (a change here restarts the service): build=${build} model=${model_file}
+Environment=LD_LIBRARY_PATH=${bin_dir}
+ExecStart=${bin_dir}/llama-server --model ${data_dir}/model.gguf --host 127.0.0.1 --port ${port} --threads ${threads} --ctx-size ${context} --reasoning-budget 0
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadOnlyPaths=${data_dir}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

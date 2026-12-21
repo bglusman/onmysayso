@@ -1,0 +1,24 @@
+[Unit]
+Description=LiveKit SFU
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Settings baked into livekit.yaml; a change here changes this unit so the service is restarted: version=${version} port=${port} tcp=${rtc_tcp_port} udp=${udp_start}-${udp_end} node_ip=${node_ip}
+EnvironmentFile=${env_dir}/livekit.env
+# LiveKit wants "key: secret" in LIVEKIT_KEYS; the two values come from the shared env file.
+ExecStart=/bin/sh -c 'LIVEKIT_KEYS="$$LIVEKIT_KEY: $$LIVEKIT_SECRET" exec ${bin_dir}/livekit-server --config ${bin_dir}/livekit.yaml'
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

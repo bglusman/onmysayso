@@ -1,0 +1,26 @@
+[Unit]
+Description=Librarian household core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Source commit installed: ${commit}
+# Inputs baked into the household file; a change here restarts the unit so the core re-reads it: llm=${llm_url} model=${llm_model} deadline=${turn_deadline_s}s ha=${ha_url} device=${device_id}/${device_user}
+WorkingDirectory=${app_dir}
+ExecStart=${app_dir}/.venv/bin/python ${app_dir}/core-py/endpoint.py --port ${port} ${core_args}
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+LoadCredential=household.json:${config_path}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+StateDirectory=librarian
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

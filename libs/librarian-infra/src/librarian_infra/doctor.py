@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from librarian_infra.components import effective_config, order
 from librarian_infra.config_types import UnresolvedError, interpolate, type_problem
 from librarian_infra.manifest import Check, Manifest
 from librarian_infra.probes import Probes
@@ -28,22 +29,6 @@ class _Skip(Exception):
     pass
 
 
-def _order(manifests: dict[str, Manifest], ids: Iterable[str]) -> list[str]:
-    ids = list(ids)
-    out: list[str] = []
-
-    def visit(i: str) -> None:
-        if i in out or i not in ids:
-            return
-        for d in manifests[i].depends_on:
-            visit(d)
-        out.append(i)
-
-    for i in sorted(ids):
-        visit(i)
-    return out
-
-
 def _target(url: str) -> str:
     u = urlsplit(url)
     return f"{u.scheme}://{u.hostname}{':' + str(u.port) if u.port else ''}{u.path}"
@@ -51,8 +36,12 @@ def _target(url: str) -> str:
 
 def run_doctor(site: Site, manifests: dict[str, Manifest], probes: Probes, *, only: list[str] | None = None,
                timeout_cap: float | None = None, clock: Callable[[], float] = time.time,
-               run_id: str | None = None) -> Report:
+               run_id: str | None = None, host_probes: Mapping[str, Any] | None = None) -> Report:
+    """`host_probes` maps an ssh host's name to its probes (with a `ping()`); an ssh host without an entry keeps
+    the old behaviour (its file and process checks are skipped)."""
     started = clock()
+    host_probes = host_probes or {}
+    down: dict[str, str] = {}   # ssh host name -> reason, asked once per host
     for cid in site.components:
         if cid not in manifests:
             raise DoctorConfigError(f"component {cid!r} is in the site file but no manifest has that id")
@@ -61,13 +50,18 @@ def run_doctor(site: Site, manifests: dict[str, Manifest], probes: Probes, *, on
             raise DoctorConfigError(f"component {cid!r} is not in the site file")
     wanted = [c for c in site.components if not only or c in only]
     results: dict[str, ComponentResult] = {}
-    for cid in _order(manifests, wanted):
-        results[cid] = _component(site, manifests, manifests[cid], probes, results, timeout_cap, clock)
+    for cid in order(manifests, wanted):
+        hn = site.components[cid].host
+        if hn in host_probes and hn not in down:
+            ok, why = host_probes[hn].ping()
+            down[hn] = "" if ok else (why or "unreachable")
+        results[cid] = _component(site, manifests, manifests[cid], host_probes.get(hn, probes), results, timeout_cap,
+                                  clock, remote_ok=hn in host_probes, down=down.get(hn, ""))
     done = clock()
     return Report(site=site.name, run_id=run_id or uuid.uuid4().hex[:12],
                   started=datetime.fromtimestamp(started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                   duration_ms=int((done - started) * 1000), host_count=len(site.hosts),
-                  components=[results[c] for c in _order(manifests, wanted)],
+                  components=[results[c] for c in order(manifests, wanted)],
                   not_configured=sorted(set(manifests) - set(site.components)))
 
 
@@ -77,17 +71,16 @@ def _result(check: Check, severity: Severity, message: str = "", ms: int = 0, *,
 
 
 def _component(site: Site, manifests: dict[str, Manifest], m: Manifest, probes: Probes, done: dict[str, ComponentResult],
-               cap: float | None, clock: Callable[[], float]) -> ComponentResult:
+               cap: float | None, clock: Callable[[], float], *, remote_ok: bool = False,
+               down: str = "") -> ComponentResult:
     place = site.components[m.id]
     host = site.hosts[place.host]
+    transport = "local" if remote_ok else host.transport   # an ssh host with probes answers like a local one
     out = ComponentResult(id=m.id, host=host.name)
     try:
-        site_cfg = site.resolved_config(m.id, {i: {k.key: k.default for k in x.config if k.default is not None}
-                                               for i, x in manifests.items()})
+        cfg = effective_config(site, manifests, m.id)
     except SiteError as e:
         raise DoctorConfigError(str(e)) from e
-    cfg: dict[str, Any] = {k.key: k.default for k in m.config if k.default is not None}
-    cfg.update(site_cfg)
     variables = {**cfg, "host": host.address, "secrets_dir": place.secrets_dir, "component": m.id}
 
     def add(name: str, title: str, kind: str, sev: Severity, msg: str = "", hint: str = "") -> None:
@@ -118,10 +111,17 @@ def _component(site: Site, manifests: dict[str, Manifest], m: Manifest, probes: 
     elif m.config:
         add("config", "Settings are complete and valid", "config", Severity.OK)
 
-    if m.secrets:
-        _secrets(m, place.secrets_dir, host.transport, probes, add)
+    if m.secrets and not down:
+        _secrets(m, place.secrets_dir, transport, probes, add)
 
+    if down:
+        add("host", f"Host {host.name} can be reached", "host", Severity.UNREACHABLE,
+            f"Could not ask {host.name} anything ({WHY.get(down, 'connection error')}). Nothing on it was checked.",
+            "Check the host is up, your key is authorised, and its host key was accepted with: librarian site trust " + host.name)
     for check in m.checks:
+        if down:
+            add(check.name, check.title, check.kind, Severity.SKIP, f"Not checked: {host.name} is unreachable.")
+            continue
         if broken_dep:
             add(check.name, check.title, check.kind, Severity.SKIP, f"Not checked: {broken_dep} has a problem.")
             continue
@@ -133,7 +133,7 @@ def _component(site: Site, manifests: dict[str, Manifest], m: Manifest, probes: 
             continue
         t0 = clock()
         try:
-            sev, msg = _run(check, variables, host.transport, probes, cap)
+            sev, msg = _run(check, variables, transport, probes, cap)
         except _Skip as e:
             out.checks.append(_result(check, Severity.SKIP, str(e), hint=False))
             continue
@@ -194,7 +194,7 @@ def _run(check: Check, v: dict[str, Any], transport: str, probes: Probes, cap: f
     if check.kind == "tcp":
         host = interpolate(p["host"], v) if "host" in p else v["host"]
         port = _num(p["port"], v)
-        o = probes.tcp_connect(host, port, timeout)
+        o = (probes.tcp_connect_on_host if p.get("on_host") else probes.tcp_connect)(host, port, timeout)
         if o.ok:
             return Severity.OK, ""
         sev = Severity.UNREACHABLE if o.reason == "unreachable" else Severity.FAIL
@@ -202,7 +202,7 @@ def _run(check: Check, v: dict[str, Any], transport: str, probes: Probes, cap: f
     if check.kind == "http":
         url = interpolate(p["url"], v)
         expect = _num(p.get("expect_status", 200), v)
-        h = probes.http_get(url, timeout)
+        h = (probes.http_get_on_host if p.get("on_host") else probes.http_get)(url, timeout)
         if h.status is None:
             sev = Severity.UNREACHABLE if h.reason == "unreachable" else Severity.FAIL
             return sev, f"No answer from {_target(url)} ({WHY.get(h.reason, 'connection error')})."

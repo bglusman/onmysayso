@@ -1,4 +1,4 @@
-"""`librarian doctor`: read-only health checks for a site. Exit 0 ok, 1 a check failed, 2 the site or a manifest is
+"""`librarian`: doctor (read-only health checks for a site), setup (plan/apply/rollback), repair, site init/trust. For doctor: Exit 0 ok, 1 a check failed, 2 the site or a manifest is
 invalid, 3 the command itself broke (a bug; the error type is printed, never its message)."""
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from librarian_infra.manifest import ManifestError, find_manifests, load_manifes
 from librarian_infra.probes import LocalProbes
 from librarian_infra.doctor_report import render_human, render_json
 from librarian_infra.site import SiteError, find_site_file, load_site
+from librarian_infra import setup_cli, site_init
+from librarian_infra import ssh_transport as ssh
 
 
 def _root(explicit: str | None) -> Path:
@@ -35,6 +37,9 @@ def _positive(text: str) -> float:
     return v
 
 
+RUNNER = ssh.subprocess_runner   # a seam: tests replace it, so no test opens a connection
+
+
 def _doctor(a: argparse.Namespace) -> int:
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     site_path = find_site_file(a.site, os.environ, Path.cwd(), xdg)
@@ -47,12 +52,71 @@ def _doctor(a: argparse.Namespace) -> int:
     try:
         site = load_site(site_path)
         manifests = load_manifests(find_manifests(_root(a.root)))
-        report = run_doctor(site, manifests, LocalProbes(), only=a.component or None, timeout_cap=a.timeout)
-    except (SiteError, ManifestError, DoctorConfigError) as e:
+        ssh_hosts = [h for h in site.hosts.values() if h.transport == "ssh"]
+        host_probes = {}
+        if ssh_hosts:
+            cfg = ssh.write_ssh_config(ssh_hosts, ssh.state_dir(dict(os.environ), Path.home()))
+            host_probes = {h.name: ssh.SshProbes(h, cfg, RUNNER) for h in ssh_hosts}
+        report = run_doctor(site, manifests, LocalProbes(), only=a.component or None, timeout_cap=a.timeout,
+                            host_probes=host_probes)
+    except (SiteError, ManifestError, DoctorConfigError, ValueError) as e:
         print(f"librarian doctor: error: {e}", file=sys.stderr)
         return 2
     sys.stdout.write(render_json(report, a.strict) if a.json else render_human(report, a.strict))
     return report.exit_code(a.strict)
+
+
+def _init(a: argparse.Namespace) -> int:
+    given = {k.replace("-", "_"): getattr(a, k.replace("-", "_")) for k in
+             ("transport", "address", "user", "identity-file", "commit", "llm-url", "llm-model", "host", "channels")
+             if getattr(a, k.replace("-", "_")) is not None}
+
+    def ask(question: str, default: str) -> str:
+        got = input(f"{question} [{default}] ").strip()
+        return got or default
+    try:
+        text = site_init.run_init(given, Path(a.out), ask, force=a.force)
+    except site_init.InitError as e:
+        print(f"librarian site init: error: {e}", file=sys.stderr)
+        return 2
+    print(f"Wrote {a.out} (mode 0600). Next: librarian doctor --site {a.out}, then librarian setup plan --site {a.out}.")
+    if "CHANGE-ME" in text:
+        print("Edit the file: the Matrix server name must be set before planning.")
+    return 0
+
+
+def _trust(a: argparse.Namespace) -> int:
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    site_path = find_site_file(a.site, os.environ, Path.cwd(), xdg)
+    if site_path is None:
+        print("librarian site trust: error: no site file found", file=sys.stderr)
+        return 2
+    try:
+        host = load_site(site_path).hosts.get(a.host)
+        if host is None or host.transport != "ssh":
+            print(f"librarian site trust: error: {a.host!r} is not an ssh host in the site file", file=sys.stderr)
+            return 2
+        state = ssh.state_dir(dict(os.environ), Path.home())
+        keys = ssh.fetch_host_keys(host, state, RUNNER)
+    except (SiteError, ValueError) as e:
+        print(f"librarian site trust: error: {e}", file=sys.stderr)
+        return 2
+    if not keys:
+        print(f"librarian site trust: could not read a host key from {a.host}", file=sys.stderr)
+        return 1
+    print(f"Host {a.host} offers these keys. Compare each fingerprint with one you got another way (on the host: ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub):")
+    for k in keys:
+        print(f"  {k.fingerprint}")
+    if input("Type 'yes' to trust these keys for the doctor: ").strip() != "yes":
+        print("Nothing was trusted.")
+        return 1
+    try:
+        n = ssh.trust_host_keys(keys, state, replace=a.replace)
+    except ssh.HostKeyChanged:
+        print(f"librarian site trust: REFUSED: {a.host} offers a different key than the one already trusted. That can mean the host was reinstalled, or that someone is in the way. Verify the fingerprint another way, then run again with --replace.", file=sys.stderr)
+        return 2
+    print(f"Trusted {n} new key(s) in the doctor's own known_hosts; your ~/.ssh/known_hosts was not touched.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -65,9 +129,25 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--json", action="store_true", help="machine-readable output")
     d.add_argument("--strict", action="store_true", help="warnings also exit non-zero")
     d.add_argument("--timeout", type=_positive, help="cap in seconds for each check (greater than 0)")
+    setup_cli.add_parsers(sub)
+    s = sub.add_parser("site", help="site file helpers")
+    ss = s.add_subparsers(dest="site_command", required=True)
+    ini = ss.add_parser("init", help="write a starter site file from a few plain questions")
+    ini.add_argument("--out", default="librarian.site.toml")
+    ini.add_argument("--force", action="store_true")
+    for k in ("transport", "address", "user", "identity-file", "commit", "llm-url", "llm-model", "host", "channels"):
+        ini.add_argument(f"--{k}")
+    tr = ss.add_parser("trust", help="show an ssh host's key fingerprints and, on your yes, trust them for the doctor")
+    tr.add_argument("host", help="host name from the site file")
+    tr.add_argument("--replace", action="store_true", help="the host's key legitimately changed (reinstalled): replace the trusted key. Compare the fingerprint out of band first.")
+    tr.add_argument("--site", help="site file")
     args = p.parse_args(argv)
     try:
-        return _doctor(args)
+        if args.command in ("setup", "repair"):
+            return setup_cli.run(args, RUNNER)
+        if args.command == "site" and args.site_command == "init":
+            return _init(args)
+        return _trust(args) if args.command == "site" else _doctor(args)
     except Exception as e:  # noqa: BLE001 - last resort: say what broke without echoing a message that could hold a value
         print(f"librarian doctor: internal error ({type(e).__name__})", file=sys.stderr)
         return 3

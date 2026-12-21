@@ -1,0 +1,54 @@
+# Component manifest (schema 2) for the Matrix voice agent (apps/livekit-agent, livekit-agent-matrix). Runs with
+# [agent] brain = "core". Its secrets (Matrix token, LiveKit key pair, E2EE key, core gateway token) live in one env file.
+schema = 2
+channel = "matrix"   # an optional channel: planned only when the site chooses it
+id = "matrix-agent"
+version = "1.0.0"
+summary = "Matrix voice agent (Element Call adapter) using the core as its brain"
+depends_on = ["core", "matrix-homeserver", "lk-jwt"]
+
+[[config]]
+key = "env_file"
+type = "path"
+required = true
+doc = "Absolute path of the agent's env file on its host (mode 0600)"
+[[config]]
+key = "site_file"
+type = "path"
+required = true
+doc = "Absolute path of the agent's site TOML on its host"
+
+[[secrets]]
+name = "MATRIX_ACCESS_TOKEN"
+file = "agent.env"
+consumers = ["matrix-agent"]
+[[secrets]]
+name = "CORE_GATEWAY_TOKEN"
+file = "agent.env"
+consumers = ["matrix-agent"]
+
+[[health]]
+name = "process"
+title = "Agent process is running"
+kind = "process"
+name_contains = "livekit-agent-matrix"
+hint = "Start the agent unit on its host and read its service log."
+
+[[health]]
+name = "env-file"
+title = "Agent env file exists, is non-empty and private"
+kind = "file"
+path = "${env_file}"
+mode_max = "0600"
+non_empty = true
+severity = "warn"
+fix = "tighten-mode"
+hint = "The env file holds secrets: set it to mode 0600."
+
+[[health]]
+name = "site-file"
+title = "Agent site config exists"
+kind = "file"
+path = "${site_file}"
+non_empty = true
+hint = "Create the site config from apps/livekit-agent/config.example.toml."

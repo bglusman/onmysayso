@@ -1,0 +1,24 @@
+[Unit]
+Description=Matrix homeserver (Tuwunel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Settings baked into tuwunel.toml; a change here changes this unit so the service is restarted: version=${version} server_name=${server_name} port=${port}
+Environment=TUWUNEL_CONFIG=/etc/tuwunel/tuwunel.toml
+ExecStart=${bin_dir}/tuwunel
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+StateDirectory=tuwunel
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

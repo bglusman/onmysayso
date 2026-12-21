@@ -1,0 +1,22 @@
+[Unit]
+Description=Wyoming text-to-speech (Piper, CPU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=${bin_dir}/bin/python -m wyoming_piper --voice ${voice} --uri tcp://0.0.0.0:${port} --data-dir ${data_dir} --download-dir ${data_dir}
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+StateDirectory=wyoming-piper
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

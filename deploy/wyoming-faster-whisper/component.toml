@@ -1,0 +1,67 @@
+# Component manifest (schema 2) for a CPU speech-to-text server: wyoming-faster-whisper in its own virtualenv.
+# Versions are pinned (checked on PyPI 2026-12-21); its own dependencies are NOT locked by this manifest.
+schema = 2
+id = "wyoming-faster-whisper"
+version = "1.0.0"
+summary = "Wyoming speech-to-text (faster-whisper, CPU)"
+
+[[config]]
+key = "port"
+type = "port"
+default = 10300
+[[config]]
+key = "model"
+type = "string"
+default = "tiny.en"
+doc = "faster-whisper model name; downloaded on first start. Larger models are better and slower on a CPU."
+[[config]]
+key = "version"
+type = "string"
+default = "3.13.0"
+[[config]]
+key = "bin_dir"
+type = "path"
+default = "/opt/wyoming-faster-whisper"
+[[config]]
+key = "data_dir"
+type = "path"
+default = "/var/lib/wyoming-faster-whisper"
+doc = "model cache; must equal the unit's StateDirectory, which is /var/lib/wyoming-faster-whisper"
+
+[[health]]
+name = "port"
+title = "Speech-to-text server accepts connections"
+kind = "tcp"
+port = "${port}"
+timeout_s = 5
+hint = "Start wyoming-faster-whisper.service; the first start downloads the model and can take a minute."
+[[health]]
+name = "process"
+title = "Speech-to-text process is running"
+kind = "process"
+name_contains = "python"
+severity = "warn"
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "ca-certificates"]]
+check = ["dpkg", "-s", "python3-venv", "ca-certificates"]
+undo = "none"
+leaves_behind = "the apt packages python3-venv, ca-certificates"
+timeout = 600
+[[install]]
+id = "venv"
+kind = "run"
+argv = [["python3", "-m", "venv", "${bin_dir}"], ["${bin_dir}/bin/pip", "install", "--quiet", "wyoming-faster-whisper==${version}"]]
+check = ["sh", "-c", "py=\"$1\"; shift; \"$py\" -c \"import importlib.metadata as m, sys; a = sys.argv[1:]; sys.exit(0 if all(m.version(a[i]) == a[i + 1] for i in range(0, len(a), 2)) else 1)\" \"$@\"", "sh", "${bin_dir}/bin/python", "wyoming-faster-whisper", "${version}"]   # done only for exactly these package versions
+undo = ["rm", "-rf", "--", "${bin_dir}"]
+creates = ["${bin_dir}"]
+timeout = 900
+after = ["apt"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "wyoming-faster-whisper.service"
+content_file = "wyoming-faster-whisper.service.tmpl"
+after = ["venv"]

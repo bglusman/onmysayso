@@ -1,0 +1,23 @@
+[Unit]
+Description=Wyoming speech-to-text (faster-whisper, CPU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=HF_HOME=${data_dir}
+ExecStart=${bin_dir}/bin/python -m wyoming_faster_whisper --model ${model} --uri tcp://0.0.0.0:${port} --data-dir ${data_dir} --download-dir ${data_dir} --device cpu --compute-type int8
+# Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+StateDirectory=wyoming-faster-whisper
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

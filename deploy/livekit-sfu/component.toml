@@ -1,0 +1,140 @@
+# Component manifest (schema 2) for the LiveKit SFU as a native binary (no Docker: Docker runs only in VMs, never in an LXC).
+# The key pair lives in one private env file shared with the token service, so the two cannot disagree by construction.
+schema = 2
+channel = "matrix"   # an optional channel: planned only when the site chooses it
+id = "livekit-sfu"
+version = "1.0.0"
+summary = "LiveKit server (native binary) for MatrixRTC voice calls"
+
+[placement]
+avoid = ["docker"]
+
+[[config]]
+key = "port"
+type = "port"
+default = 7880
+doc = "signalling (HTTP/WebSocket)"
+[[config]]
+key = "node_ip"
+type = "lan-ip"
+required = true
+doc = "the LAN address clients can reach this host on; advertised for media. Never 127.0.0.1: a local host's own address is loopback, which no other device can use"
+[[config]]
+key = "rtc_tcp_port"
+type = "port"
+default = 7881
+[[config]]
+key = "udp_start"
+type = "port"
+default = 50000
+[[config]]
+key = "udp_end"
+type = "port"
+default = 50100
+[[config]]
+key = "version"
+type = "string"
+default = "1.14.1"
+doc = "LiveKit release (checked 2026-12-21, wizard design section 11)"
+[[config]]
+key = "sha256"
+type = "string"
+default = "29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54"
+doc = "SHA-256 of livekit_<version>_linux_amd64.tar.gz, from the project's checksums.txt"
+[[config]]
+key = "bin_dir"
+type = "path"
+default = "/opt/livekit"
+[[config]]
+key = "env_dir"
+type = "path"
+default = "/etc/librarian"
+doc = "holds livekit.env (the key pair), mode 0600, shared with the token service"
+
+[[secrets]]
+name = "LIVEKIT_KEY"
+file = "livekit.env"
+consumers = ["livekit-sfu", "lk-jwt"]
+doc = "API key name"
+[[secrets]]
+name = "LIVEKIT_SECRET"
+file = "livekit.env"
+consumers = ["livekit-sfu", "lk-jwt"]
+doc = "API secret, generated on the host and never shown"
+
+[[health]]
+name = "signalling"
+title = "LiveKit answers on its signalling port"
+kind = "tcp"
+port = "${port}"
+hint = "Start livekit.service on the host and read its log."
+[[health]]
+name = "process"
+title = "LiveKit process is running"
+kind = "process"
+name_contains = "livekit"
+severity = "warn"
+[[health]]
+name = "key-file"
+title = "LiveKit key file exists and is private"
+kind = "file"
+path = "${env_dir}/livekit.env"
+mode_max = "0600"
+non_empty = true
+fix = "tighten-mode"
+hint = "The key file holds the API secret: mode 0600."
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates", "tar"]]
+check = ["dpkg", "-s", "curl", "ca-certificates", "tar"]
+undo = "none"
+leaves_behind = "the apt packages curl, ca-certificates, tar"
+timeout = 600
+[[install]]
+id = "bin-dir"
+kind = "dir"
+path = "${bin_dir}"
+mode = "0755"
+[[install]]
+id = "sums"
+kind = "file"
+path = "${bin_dir}/SHA256SUMS"
+mode = "0644"
+content = "${sha256}  ${bin_dir}/livekit.tar.gz\n"
+after = ["bin-dir"]
+[[install]]
+id = "binary"
+kind = "run"
+argv = [["curl", "-fsSL", "--retry", "3", "-o", "${bin_dir}/livekit.tar.gz", "https://github.com/livekit/livekit/releases/download/v${version}/livekit_${version}_linux_amd64.tar.gz"], ["sha256sum", "--check", "--status", "${bin_dir}/SHA256SUMS"], ["tar", "-xzf", "${bin_dir}/livekit.tar.gz", "-C", "${bin_dir}", "livekit-server"], ["chmod", "0755", "${bin_dir}/livekit-server"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${version}-${sha256}", "${bin_dir}/.installed"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${bin_dir}/livekit-server", "${bin_dir}/.installed", "${version}-${sha256}"]   # done only for this exact version and checksum, so changing either re-installs
+undo = ["rm", "-f", "--", "${bin_dir}/livekit-server", "${bin_dir}/livekit.tar.gz"]
+creates = ["${bin_dir}/livekit-server"]
+timeout = 600
+after = ["apt", "sums"]
+[[install]]
+id = "env-dir"
+kind = "dir"
+path = "${env_dir}"
+mode = "0755"
+[[install]]
+id = "keys"
+kind = "secret-file"
+path = "${env_dir}/livekit.env"
+mode = "0600"
+names = ["LIVEKIT_KEY", "LIVEKIT_SECRET"]
+after = ["env-dir"]
+[[install]]
+id = "config"
+kind = "file"
+path = "${bin_dir}/livekit.yaml"
+mode = "0644"
+content_file = "livekit.yaml.tmpl"
+after = ["bin-dir"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "livekit.service"
+content_file = "livekit.service.tmpl"
+after = ["binary", "keys", "config"]

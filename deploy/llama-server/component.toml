@@ -1,0 +1,118 @@
+# Component manifest (schema 2) for a small CPU model server (llama.cpp's llama-server, OpenAI-compatible) on the same host,
+# so a fresh install works with no key and no other machine. It is the default; any OpenAI-compatible endpoint can replace it
+# (point the core's llm_url elsewhere and leave this component out of the site file). Versions pinned and checked 2026-12-21.
+schema = 2
+id = "llama-server"
+version = "1.0.0"
+summary = "Local OpenAI-compatible model server (llama.cpp, CPU) with a small model"
+
+[[config]]
+key = "port"
+type = "port"
+default = 18090
+[[config]]
+key = "build"
+type = "string"
+default = "b13559"
+doc = "llama.cpp release tag (2026-12-20)"
+[[config]]
+key = "build_sha256"
+type = "string"
+default = "d631ae492143ce7c059d2625c33a729a91aa22a75b2c14392dee2ccea6b79ecb"
+doc = "SHA-256 of llama-<build>-bin-ubuntu-x64.tar.gz, from the release's published digest"
+[[config]]
+key = "model_repo"
+type = "string"
+default = "ggml-org/Qwen3.5-0.8B-GGUF"
+[[config]]
+key = "model_file"
+type = "string"
+default = "Qwen3.5-0.8B-Q8_0.gguf"
+[[config]]
+key = "model_sha256"
+type = "string"
+default = "49738991d8d1441056f9048043a518bf61ff8c83bb51eed9b621358f7797da30"
+doc = "SHA-256 of the model file (the Hugging Face LFS object id)"
+[[config]]
+key = "threads"
+type = "int"
+default = 2
+[[config]]
+key = "context"
+type = "int"
+default = 4096
+[[config]]
+key = "bin_dir"
+type = "path"
+default = "/opt/llama-server"
+[[config]]
+key = "data_dir"
+type = "path"
+default = "/var/lib/llama-server"
+doc = "model directory, root-owned and world-readable; the hardened service only reads it (a DynamicUser StateDirectory would turn it into a symlink)"
+
+[[health]]
+name = "api"
+title = "Model server answers its model list"
+kind = "http"
+url = "http://127.0.0.1:${port}/v1/models"
+expect_status = 200
+on_host = true   # bound to loopback: the host itself must ask
+timeout_s = 10
+hint = "Start llama-server.service; the model takes a few seconds to load."
+[[health]]
+name = "process"
+title = "Model server process is running"
+kind = "process"
+name_contains = "llama-server"
+severity = "warn"
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates", "tar", "libgomp1"]]
+check = ["dpkg", "-s", "curl", "ca-certificates", "tar", "libgomp1"]
+undo = "none"
+leaves_behind = "the apt packages curl, ca-certificates, tar, libgomp1"
+timeout = 600
+[[install]]
+id = "bin-dir"
+kind = "dir"
+path = "${bin_dir}"
+mode = "0755"
+[[install]]
+id = "data-dir"
+kind = "dir"
+path = "${data_dir}"
+mode = "0755"
+[[install]]
+id = "sums"
+kind = "file"
+path = "${bin_dir}/SHA256SUMS"
+mode = "0644"
+content = "${build_sha256}  ${bin_dir}/llama.tar.gz\n${model_sha256}  ${data_dir}/model.gguf\n"
+after = ["bin-dir", "data-dir"]
+[[install]]
+id = "binary"
+kind = "run"
+argv = [["curl", "-fsSL", "--retry", "3", "-o", "${bin_dir}/llama.tar.gz", "https://github.com/ggml-org/llama.cpp/releases/download/${build}/llama-${build}-bin-ubuntu-x64.tar.gz"], ["sh", "-c", "grep ' '\"$1\"'/llama.tar.gz$' \"$2\" | sha256sum --check --status", "sh", "${bin_dir}", "${bin_dir}/SHA256SUMS"], ["tar", "-xzf", "${bin_dir}/llama.tar.gz", "-C", "${bin_dir}", "--strip-components=1"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${build}-${build_sha256}", "${bin_dir}/.installed"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${bin_dir}/llama-server", "${bin_dir}/.installed", "${build}-${build_sha256}"]   # done only for this exact version and checksum, so changing either re-installs
+undo = ["rm", "-f", "--", "${bin_dir}/llama.tar.gz"]
+creates = ["${bin_dir}/llama.tar.gz"]
+timeout = 600
+after = ["apt", "sums"]
+[[install]]
+id = "model"
+kind = "run"
+argv = [["curl", "-fsSL", "--retry", "3", "-o", "${data_dir}/model.gguf", "https://huggingface.co/${model_repo}/resolve/main/${model_file}"], ["sh", "-c", "grep 'model.gguf$' \"$1\" | sha256sum --check --status", "sh", "${bin_dir}/SHA256SUMS"]]
+check = ["sh", "-c", "test -s \"$2\" && grep 'model.gguf$' \"$1\" | sha256sum --check --status", "sh", "${bin_dir}/SHA256SUMS", "${data_dir}/model.gguf"]   # done only when the file's checksum verifies, so a failed or interrupted download is retried
+undo = ["rm", "-f", "--", "${data_dir}/model.gguf"]
+creates = ["${data_dir}/model.gguf"]
+timeout = 1800
+after = ["apt", "sums"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "llama-server.service"
+content_file = "llama-server.service.tmpl"
+after = ["binary", "model"]

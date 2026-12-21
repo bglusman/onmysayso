@@ -1,0 +1,19 @@
+# Component manifest (schema 2) for the Matrix-to-LiveKit token service. It must hold the same key pair as the LiveKit server.
+schema = 2
+channel = "matrix"   # an optional channel: planned only when the site chooses it
+id = "lk-jwt"
+version = "1.0.0"
+summary = "Token service that turns a Matrix identity into a LiveKit room token"
+
+[[config]]
+key = "port"
+type = "port"
+required = true
+doc = "Port the token service listens on (no default: set by the site)"
+
+[[health]]
+name = "port"
+title = "Token service accepts connections"
+kind = "tcp"
+port = "${port}"
+hint = "Start the token-service unit on its host and check it uses the same key pair as the LiveKit server."

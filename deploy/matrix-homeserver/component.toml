@@ -1,0 +1,93 @@
+# Component manifest (schema 2) for the Matrix homeserver (Tuwunel). The versions endpoint is a standard, unauthenticated client API.
+schema = 2
+channel = "matrix"   # an optional channel: planned only when the site chooses it
+id = "matrix-homeserver"
+version = "1.0.0"
+summary = "Matrix homeserver with MatrixRTC support (Tuwunel)"
+
+[[config]]
+key = "port"
+type = "port"
+default = 6167
+doc = "[global.http.listen] port"
+[[config]]
+key = "server_name"
+type = "string"
+required = true
+doc = "Matrix server name (permanent for a homeserver: it is part of every user and room id)"
+[[config]]
+key = "version"
+type = "string"
+default = "2.1.1"
+doc = "Tuwunel release installed (checked 2026-12-21, see the wizard design section 11)"
+[[config]]
+key = "sha256"
+type = "string"
+default = "0e8ae951cd07d2badca4a09d5cd93149b6058aafdec3ae34cbb612ca31bd0ce5"
+doc = "SHA-256 of the x86_64-v1 .zst asset for `version`; changing version means changing this, taken from the project's SHA256SUMS"
+[[config]]
+key = "bin_dir"
+type = "path"
+default = "/opt/tuwunel"
+[[config]]
+key = "data_dir"
+type = "path"
+default = "/var/lib/tuwunel"
+
+[[health]]
+name = "client-api"
+title = "Homeserver answers its client versions list"
+kind = "http"
+url = "http://${host}:${port}/_matrix/client/versions"
+expect_status = 200
+hint = "Start the homeserver unit on its host and read its log; check the database path is writable."
+
+# ---- install (Debian/Ubuntu host, x86_64, root; the service user and hardening are NOT done yet) ----
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates", "zstd"]]
+check = ["dpkg", "-s", "curl", "ca-certificates", "zstd"]
+undo = "none"
+leaves_behind = "the apt packages curl, ca-certificates, zstd"
+timeout = 600
+[[install]]
+id = "bin-dir"
+kind = "dir"
+path = "${bin_dir}"
+mode = "0755"
+[[install]]
+id = "sums"
+kind = "file"
+path = "${bin_dir}/SHA256SUMS"
+mode = "0644"
+content = "${sha256}  ${bin_dir}/tuwunel.zst\n"
+after = ["bin-dir"]
+[[install]]
+id = "binary"
+kind = "run"
+argv = [["curl", "-fsSL", "--retry", "3", "-o", "${bin_dir}/tuwunel.zst", "https://github.com/matrix-construct/tuwunel/releases/download/v${version}/v${version}-release-default-x86_64-v1-linux-gnu-tuwunel.zst"], ["sha256sum", "--check", "--status", "${bin_dir}/SHA256SUMS"], ["zstd", "-d", "-q", "-f", "${bin_dir}/tuwunel.zst", "-o", "${bin_dir}/tuwunel"], ["chmod", "0755", "${bin_dir}/tuwunel"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${version}-${sha256}", "${bin_dir}/.installed"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${bin_dir}/tuwunel", "${bin_dir}/.installed", "${version}-${sha256}"]   # done only for this exact version and checksum, so changing either re-installs
+undo = ["rm", "-f", "--", "${bin_dir}/tuwunel", "${bin_dir}/tuwunel.zst"]
+creates = ["${bin_dir}/tuwunel"]
+timeout = 900
+after = ["apt", "sums"]
+# (no data-dir step: the unit's StateDirectory creates and owns /var/lib/tuwunel for its DynamicUser)
+[[install]]
+id = "config-dir"
+kind = "dir"
+path = "/etc/tuwunel"
+mode = "0755"
+[[install]]
+id = "config"
+kind = "file"
+path = "/etc/tuwunel/tuwunel.toml"
+mode = "0644"
+content_file = "tuwunel.toml.tmpl"
+after = ["config-dir"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "tuwunel.service"
+content_file = "tuwunel.service.tmpl"
+after = ["binary", "config"]

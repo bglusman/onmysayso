@@ -13,14 +13,14 @@ from librarian_infra.config_types import TYPES
 
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
-TOP = {"schema", "id", "version", "summary", "phase", "depends_on", "placement", "resources", "ports", "config",
+TOP = {"schema", "id", "version", "summary", "phase", "channel", "depends_on", "placement", "resources", "ports", "config",
        "secrets", "health", "install", "update", "rollback"}
 BASE_CHECK = {"name", "title", "kind", "severity", "requires", "timeout_s", "hint", "fix"}
 # kind -> (required parameters, optional parameters). The doctor runs tcp, http, file and process; the rest are
 # accepted so a manifest can be written ahead, and are reported as skipped.
 KINDS: dict[str, tuple[set[str], set[str]]] = {
-    "tcp": ({"port"}, {"host"}),
-    "http": ({"url"}, {"expect_status"}),
+    "tcp": ({"port"}, {"host", "on_host"}),
+    "http": ({"url"}, {"expect_status", "on_host"}),
     "file": ({"path"}, {"mode_max", "non_empty"}),
     "process": ({"name_contains"}, set()),
     "log": ({"container", "expect"}, set()),
@@ -54,6 +54,26 @@ class SecretDecl:
     doc: str = ""
 
 
+# install step kind -> (required parameters, optional parameters); the kinds themselves live in engine.KINDS
+INSTALL_PARAMS: dict[str, tuple[set[str], set[str]]] = {
+    "dir": ({"path", "mode"}, set()),
+    "file": ({"path", "mode"}, {"content", "content_file"}),
+    "secret-file": ({"path", "mode", "names"}, set()),
+    "unit": ({"name"}, {"content", "content_file"}),
+    "tree": ({"dest", "commit"}, set()),
+    "run": ({"argv", "check", "undo"}, {"leaves_behind", "timeout", "creates"}),
+}
+STEP_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+@dataclass(frozen=True)
+class InstallStep:
+    id: str
+    kind: str
+    params: dict[str, Any]
+    after: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class Check:
     name: str
@@ -63,6 +83,7 @@ class Check:
     requires: tuple[str, ...] = ()
     timeout_s: float = 3
     hint: str = ""
+    fix: str = ""
     params: dict[str, Any] = field(default_factory=dict)
 
 
@@ -76,6 +97,8 @@ class Manifest:
     config: tuple[ConfigKey, ...] = ()
     secrets: tuple[SecretDecl, ...] = ()
     checks: tuple[Check, ...] = ()
+    install: tuple[InstallStep, ...] = ()
+    channel: str = ""   # a way in (matrix, ...) this component belongs to; empty for the core and its required services
 
 
 def _only(table: dict[str, Any], allowed: set[str], where: str) -> None:
@@ -117,7 +140,57 @@ def _check(raw: dict[str, Any], where: str) -> Check:
         raise ManifestError(f"{where}: mode_max must be an octal string such as \"0600\"")
     params = {k: raw[k] for k in (req | opt) if k in raw}
     return Check(name=name, kind=kind, title=str(raw.get("title", name)), severity=severity,
-                 requires=tuple(requires), timeout_s=timeout, hint=str(raw.get("hint", "")), params=params)
+                 requires=tuple(requires), timeout_s=timeout, hint=str(raw.get("hint", "")),
+                 fix=str(raw.get("fix", "")), params=params)
+
+
+def _install(raw: list[dict[str, Any]], where: str, base: Path) -> tuple[InstallStep, ...]:
+    out: list[InstallStep] = []
+    for r in raw:
+        if "kind" not in r and "doc" in r and set(r) <= {"id", "doc"}:
+            continue   # a prose note (the schema-1 era seed): documentation only, never run
+        sid = r.get("id")
+        if not isinstance(sid, str) or not STEP_ID.match(sid):
+            raise ManifestError(f"{where}: install step id {sid!r} is missing or malformed")
+        w = f"{where} install {sid!r}"
+        kind = r.get("kind")
+        if kind not in INSTALL_PARAMS:
+            raise ManifestError(f"{w}: unknown kind {kind!r} (one of {', '.join(sorted(INSTALL_PARAMS))})")
+        req, opt = INSTALL_PARAMS[kind]
+        _only(r, {"id", "kind", "after", "doc"} | req | opt, w)
+        missing = sorted(req - set(r))
+        if missing:
+            raise ManifestError(f"{w}: kind {kind} needs {missing[0]}")
+        if "content" in opt and ("content" in r) == ("content_file" in r):
+            raise ManifestError(f"{w}: give exactly one of content or content_file")
+        if "content_file" in r:
+            cf = r["content_file"]
+            if not isinstance(cf, str) or cf.startswith("/") or ".." in Path(cf).parts or not (base / cf).is_file():
+                raise ManifestError(f"{w}: content_file must be a relative file next to the manifest")
+        if kind == "run":
+            def _is_argv(v: Any) -> bool:
+                return isinstance(v, list) and bool(v) and all(isinstance(a, str) for a in v)
+            if not (_is_argv(r["argv"]) or (isinstance(r["argv"], list) and r["argv"] and all(_is_argv(c) for c in r["argv"]))):
+                raise ManifestError(f"{w}: argv must be a non-empty list of strings, or a list of such lists (never a shell string)")
+            if not _is_argv(r["check"]):
+                raise ManifestError(f"{w}: check must be a non-empty list of strings (an argv, never a shell string)")
+            if "creates" in r and not (isinstance(r["creates"], list) and all(isinstance(c, str) for c in r["creates"])):
+                raise ManifestError(f"{w}: creates must be a list of paths")
+            u = r["undo"]
+            if u != "none" and not (isinstance(u, list) and u and all(isinstance(a, str) for a in u)):
+                raise ManifestError(f"{w}: undo must be an argv list or \"none\"")
+            if u == "none" and not r.get("leaves_behind"):
+                raise ManifestError(f"{w}: undo = \"none\" needs a leaves_behind note")
+        after = r.get("after", [])
+        if not isinstance(after, list) or not all(isinstance(a, str) for a in after):
+            raise ManifestError(f"{w}: after must be a list of step ids")
+        if any(s.id == sid for s in out):
+            raise ManifestError(f"{w}: duplicate step id")
+        for a in after:
+            if a not in [s.id for s in out]:
+                raise ManifestError(f"{w}: after {a!r} is unknown or declared later")
+        out.append(InstallStep(sid, kind, {k: r[k] for k in (req | opt) if k in r}, tuple(after)))
+    return tuple(out)
 
 
 def _config(raw: dict[str, Any], where: str) -> ConfigKey:
@@ -186,7 +259,9 @@ def load_manifest(path: Path) -> Manifest:
                 raise ManifestError(f"{where}: check {c.name!r} requires {r!r}, which is declared later (checks run in order)")
     return Manifest(id=cid, version=raw["version"], summary=raw["summary"], path=path, depends_on=tuple(deps),
                     config=tuple(_config(c, where) for c in _list(raw, "config", where)),
-                    secrets=tuple(_secret(s, where) for s in _list(raw, "secrets", where)), checks=checks)
+                    secrets=tuple(_secret(s, where) for s in _list(raw, "secrets", where)), checks=checks,
+                    install=_install(_list(raw, "install", where), where, path.parent),
+                    channel=str(raw.get("channel", "")))
 
 
 def load_manifests(paths: list[Path]) -> dict[str, Manifest]:

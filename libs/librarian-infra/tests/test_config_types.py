@@ -48,3 +48,15 @@ def test_interpolate():
     assert interpolate("plain", {}) == "plain"
     with pytest.raises(UnresolvedError, match="port"):
         interpolate("${port}", {})
+
+
+
+
+@pytest.mark.parametrize("typ,value,ok", [
+    ("lan-ip", "192.0.2.10", True), ("lan-ip", "10.1.2.3", True), ("lan-ip", "127.0.0.1", False), ("lan-ip", "0.0.0.0", False),
+    ("lan-ip", "169.254.1.1", False), ("lan-ip", "224.0.0.1", False), ("lan-ip", "::1", False), ("lan-ip", "not-an-ip", False), ("lan-ip", 5, False),
+    ("git-sha", "a" * 40, True), ("git-sha", "A" * 40, False), ("git-sha", "a" * 39, False), ("git-sha", "a" * 41, False),
+    ("git-sha", "main", False), ("git-sha", 7, False),
+])
+def test_lan_ip_and_git_sha_boundaries(typ, value, ok):
+    assert (type_problem(typ, (), value) is None) is ok
