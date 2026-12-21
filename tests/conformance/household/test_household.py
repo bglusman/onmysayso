@@ -18,6 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client_protocol"))
+from household_fakes import BURST_WORDS
 from household_harness import OFFICE_LIGHT_ENTITY, Household
 from ws_client import modes_of, text_of
 
@@ -256,6 +257,15 @@ def test_cancel_mid_reply(household: Callable[..., Household]) -> None:
     msgs = hh.exchange(conn, "good morning", timeout=10.0)
     _assert_done(msgs, "complete")
     assert "STUB-BRAIN heard: good morning" in text_of(msgs)
+
+
+def test_fast_stream_is_delivered_whole(household: Callable[..., Household]) -> None:
+    """A burst of one-word deltas inside the turn deadline is relayed complete: reply.done complete, nothing dropped."""
+    hh = household()
+    conn = hh.connect("hh-alice")
+    msgs = hh.exchange(conn, "word burst please", timeout=10.0)
+    _assert_done(msgs, "complete")
+    assert text_of(msgs).split() == [f"w{i}" for i in range(BURST_WORDS)]
 
 
 # ------------------------------------------------------------------------------------ 8. lower ceiling isolation

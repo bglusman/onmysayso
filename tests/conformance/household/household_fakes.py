@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 FAKE_HA_TOKEN = "fake-ha-token-not-a-secret"
+BURST_WORDS = 400  # "word burst": more one-word deltas than a 15 ms-per-delta reader can drain in a 3 s turn
 
 _TIMER_RE = re.compile(r"\b(\d+)\s+seconds?\s+timer\b|\btimer\s+for\s+(\d+)\s+seconds?\b", re.IGNORECASE)
 _REMEMBER_RE = re.compile(r"\bremember\s+that\s+(.+)", re.IGNORECASE)
@@ -294,6 +295,10 @@ class _FakeLLMHandler(_QuietHandler):
             self._reply_long_story(model, stream=stream)
             return
 
+        if "word burst" in lower:
+            self._reply_burst(model, stream=stream)
+            return
+
         self._reply_text(model, f"{owner.name} heard: {user_text}", stream=stream)
 
     def _begin_sse(self) -> None:
@@ -396,6 +401,38 @@ class _FakeLLMHandler(_QuietHandler):
         try:
             self.wfile.write(frame)
             self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def _reply_burst(self, model: str, *, stream: bool) -> None:
+        """``BURST_WORDS`` one-word deltas written back to back: a fast local model, or a buffered upstream."""
+        words = [f"w{i} " for i in range(BURST_WORDS)]
+        if not stream:
+            self._reply_text(model, "".join(words), stream=False)
+            return
+        now = int(time.time())
+        self._begin_sse()
+        frames = [
+            _sse_data({
+                "id": "chatcmpl-stub",
+                "object": "chat.completion.chunk",
+                "created": now,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"content": w}, "finish_reason": None}],
+            })
+            for w in words
+        ]
+        frames.append(_sse_data({
+            "id": "chatcmpl-stub",
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }))
+        frames.append(b"data: [DONE]\n\n")
+        try:
+            self.wfile.write(b"".join(frames))
             self.wfile.flush()
         except OSError:
             pass
