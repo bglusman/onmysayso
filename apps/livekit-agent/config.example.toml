@@ -44,8 +44,20 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # With barge_in on, the mic stays open while a reply plays and after it: echo_guard_ms
                                     # does not apply. In a shared call any participant, a guest included, can cut
                                     # another account's reply (the cut reply is not remembered).
-# engine = "session"                # "session": LiveKit AgentSession (hears one participant). "core": the transport core
+# engine = "core"                   # "session": LiveKit AgentSession (hears one participant). "core": the transport core
                                     # (hears every participant, one reply voice, mute-while-speaking, simple energy VAD)
+# brain = "core"                    # "core" requires engine = "core" and [core]; legacy "shim" is explicit
+
+[core]                              # core-py gateway client; house-network URL only
+url = "ws://127.0.0.1:8765/ws"      # no query string; no hosted opt-out
+device_id = "matrix-gw"
+token_env = "CORE_GATEWAY_TOKEN"    # env var holding the gateway device token (never write the token here)
+# connect_timeout_s = 5
+# turn_timeout_s = 20
+# reidentify_min_score = 0.6
+# voice_check = "off"               # "off" (scores are null) or "windows" (not yet wired to live models)
+# [core.voice_labels]
+# "@alice:example.org" = "alice"
 
 [participants]                      # authenticated identity -> the most that account may do (a ceiling; a voice only lowers it)
 # adults = ["alice"]                # identities the token service minted. Anyone not listed is restricted (a guest)

@@ -1,0 +1,153 @@
+"""Opt-in diagnostic capture of incoming microphone PCM before VAD or playback muting."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+from pathlib import Path
+import stat as stat_module
+import time
+import uuid
+import wave
+
+from librarian_voice.transport.types import SAMPLE_RATE
+
+log = logging.getLogger(__name__)
+
+RETENTION_S = 7 * 86400
+KEEP_MARKER = "keep"  # a file of this name in a call directory holds it until removed (e.g. training not finished)
+# The names this module creates. Retention deletes nothing else, whatever the configured directory also holds.
+_RECORDED = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}"
+_CALL_DIR = re.compile(_RECORDED)
+_CALL_WAV = re.compile(_RECORDED + r"\.wav")
+
+
+def prune_old_calls(root: Path) -> None:
+    """Delete this user's call directories (not symlinks) under ``root`` older than the retention period.
+    A missing ``root`` means nothing was ever recorded."""
+    cutoff = time.time() - RETENTION_S
+    if not root.is_dir():
+        return
+    for old in root.iterdir():
+        if not _CALL_DIR.fullmatch(old.name):
+            continue
+        try:
+            info = old.lstat()
+            if (stat_module.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime < cutoff
+                    and not (old / KEEP_MARKER).exists()):
+                shutil.rmtree(old)
+        except FileNotFoundError:
+            continue  # another call pruned it first
+        except OSError as exc:
+            log.warning("could not prune old call directory %s: %s", old.name, exc)
+
+
+def expire_at_startup(directory: str | None) -> None:
+    """Apply the retention period when the agent starts, whether or not recording is still on."""
+    if not directory:
+        return
+    try:
+        prune_old_calls(Path(directory))
+    except OSError as exc:
+        log.warning("could not prune old recordings: %s", exc)
+
+
+class RawAudioCapture:
+    def __init__(self, directory: str, identity: str, sample_rate: int = SAMPLE_RATE) -> None:
+        root = Path(directory)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stat = root.lstat()
+        if not stat_module.S_ISDIR(stat.st_mode) or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+            raise PermissionError("raw audio directory must be private and owned by this user")
+        cutoff = time.time() - RETENTION_S
+        for old in root.glob("*.wav"):
+            if not _CALL_WAV.fullmatch(old.name):
+                continue
+            try:
+                info = old.lstat()
+                if stat_module.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime < cutoff:
+                    old.unlink()
+            except FileNotFoundError:
+                continue
+        name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex + ".wav"
+        self.path = root / name
+        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        # wave does not close a file object it was handed, so this class owns and closes it.
+        self._file = os.fdopen(fd, "wb")
+        try:
+            self._stream = wave.open(self._file, "wb")
+            self._stream.setnchannels(1)
+            self._stream.setsampwidth(2)
+            self._stream.setframerate(sample_rate)
+        except BaseException:
+            self._file.close()
+            raise
+        self._bytes = 0
+        self.failed = False
+        log.warning("raw audio capture started identity=%s path=%s", identity, self.path)
+
+    def write(self, pcm: bytes) -> None:
+        """Best effort: a full disk stops the capture and never the call."""
+        if self.failed:
+            return
+        data = pcm[: len(pcm) - len(pcm) % 2]
+        try:
+            self._stream.writeframesraw(data)
+        except OSError as exc:
+            self.failed = True
+            log.warning("raw audio write failed, capture stopped path=%s: %s", self.path, exc)
+            return
+        self._bytes += len(data)
+
+    def close(self) -> None:
+        try:
+            self._stream.close()
+        except OSError as exc:
+            log.warning("raw audio header not finalized path=%s: %s", self.path, exc)
+        finally:
+            self._file.close()
+        log.warning("raw audio capture saved path=%s bytes=%d", self.path, self._bytes)
+
+    @property
+    def bytes_written(self) -> int:
+        return self._bytes
+
+
+class CallAudioLog:
+    """Private per-call directory containing all microphone tracks, replies, and timing events."""
+
+    def __init__(self, parent: str, reply_rate: int) -> None:
+        root = Path(parent)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = root.lstat()
+        if not stat_module.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("raw audio directory must be private and owned by this user")
+        prune_old_calls(root)
+        self.path = root / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex)
+        self.path.mkdir(mode=0o700)
+        fd = os.open(self.path / "events.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        self._events = os.fdopen(fd, "w", encoding="utf-8")
+        try:
+            self.reply = RawAudioCapture(str(self.path), "assistant", reply_rate)
+        except BaseException:
+            self._events.close()
+            raise
+        self.event("call_start", reply_file=self.reply.path.name, reply_rate=reply_rate)
+
+    def event(self, kind: str, **details: object) -> None:
+        """Best effort, like the audio: a failed log write is reported and never reaches the call."""
+        try:
+            self._events.write(json.dumps({"time_ns": time.time_ns(), "event": kind, **details}) + "\n")
+            self._events.flush()
+        except OSError as exc:
+            log.warning("call event log write failed (%s): %s", kind, exc)
+
+    def close(self) -> None:
+        self.event("call_end")
+        try:
+            self.reply.close()
+        finally:
+            self._events.close()

@@ -7,6 +7,8 @@ via ``CancelHandle.abort()`` (shutting down the underlying socket and closing re
 
 from __future__ import annotations
 
+from household.speech import SpeechFilter
+
 import contextlib
 import http.client
 import json
@@ -45,7 +47,7 @@ def _close_quietly(obj: Any) -> None:
 
 
 class CancelHandle:
-    """Thread-safe cancellation handle that aborts active HTTP connections immediately."""
+    """Thread-safe cancellation handle that aborts active HTTP connections and notifies listeners immediately."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
@@ -53,9 +55,25 @@ class CancelHandle:
         self._conns: list[http.client.HTTPConnection] = []
         self._resps: list[http.client.HTTPResponse] = []
         self._socks: list[socket.socket] = []
+        self._listeners: list[threading.Event] = []
 
     def is_set(self) -> bool:
         return self._event.is_set()
+
+    def add_listener(self, event: threading.Event) -> None:
+        """Set ``event`` immediately when (or if already) this handle is aborted."""
+        with self._lock:
+            if self._event.is_set():
+                event.set()
+                return
+            if event not in self._listeners:
+                self._listeners.append(event)
+
+    def remove_listener(self, event: threading.Event) -> None:
+        """Stop notifying ``event`` on future aborts."""
+        with self._lock:
+            if event in self._listeners:
+                self._listeners.remove(event)
 
     def register(
         self,
@@ -93,13 +111,21 @@ class CancelHandle:
                 self._resps.remove(resp)
 
     def abort(self) -> None:
-        """Signal cancellation and forcibly close every tracked socket/response/connection."""
+        """Signal cancellation, notify listeners, and forcibly close every tracked socket/response/connection."""
         self._event.set()
         with self._lock:
-            socks, resps, conns = list(self._socks), list(self._resps), list(self._conns)
+            socks, resps, conns, listeners = (
+                list(self._socks),
+                list(self._resps),
+                list(self._conns),
+                list(self._listeners),
+            )
             self._socks.clear()
             self._resps.clear()
             self._conns.clear()
+            self._listeners.clear()
+        for ev in listeners:
+            ev.set()
         for sock in socks:
             _shutdown_sock(sock)
         for resp in resps:
@@ -189,6 +215,8 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 return
 
             acc: dict[int, dict[str, Any]] = {}
+            speech = SpeechFilter()
+            complete = False
             while True:
                 if cancel is not None and cancel.is_set():
                     raise TurnCancelled("turn cancelled")
@@ -202,11 +230,15 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                     continue
                 chunk_raw = s[5:].strip()
                 if chunk_raw == "[DONE]":
+                    complete = True
                     break
                 ch = json.loads(chunk_raw).get("choices") or [{}]
+                if ch[0].get("finish_reason") is not None:
+                    complete = True
                 delta = ch[0].get("delta") or {}
                 if tok := delta.get("content"):
-                    yield "text", tok
+                    if spoken := speech.feed(tok):
+                        yield "text", spoken
                 for tc in delta.get("tool_calls") or []:
                     slot = acc.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
                     slot["id"] = tc.get("id") or slot["id"]
@@ -215,6 +247,10 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                     slot["args"] += fn.get("arguments") or ""
             if cancel is not None and cancel.is_set():
                 raise TurnCancelled("turn cancelled")
+            if not complete:
+                raise BrainError(f"{self.name}: incomplete stream")
+            if spoken := speech.feed("", final=True):
+                yield "text", spoken
             if acc:
                 yield "tool_calls", [
                     {"id": v["id"] or f"call_{i}", "name": v["name"], "args": _args(v["args"])}
@@ -245,7 +281,8 @@ def _yield_non_stream(data: dict[str, Any]) -> Iterator[tuple[str, Any]]:
         return
     msg = choices[0].get("message") or {}
     if msg.get("content"):
-        yield "text", msg["content"]
+        if spoken := SpeechFilter().feed(msg["content"], final=True):
+            yield "text", spoken
     calls = [
         {"id": c.get("id") or f"call_{i}", "name": c["function"]["name"], "args": _args(c["function"].get("arguments"))}
         for i, c in enumerate(msg.get("tool_calls") or [])

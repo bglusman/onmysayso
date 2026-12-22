@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from household.authority import (
+    REFUSED_PRIVATE_PROGRAM,
+    REFUSED_PRIVATE_TIMER,
+    TIMER_TOOLS,
     TOOL_CAP,
     ProfileName,
     access_for_turn,
@@ -12,16 +15,30 @@ from household.authority import (
     offered_tools,
 )
 from household.brain import HouseholdAgent, HouseholdBrain, build_household_config
-from household.config import DeviceRecord, HAConfig, HouseholdConfig, LLMEndpoint, load_config, normalize_llm_base
+from household.config import (
+    AnnounceMode,
+    CoreAnnounceConfig,
+    DeviceRecord,
+    HAConfig,
+    HouseholdConfig,
+    LLMEndpoint,
+    ProgramsConfig,
+    load_config,
+    normalize_llm_base,
+)
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.memory_view import MAX_HISTORY_TURNS, ConnectionHistory, HistoryTurn, NoMemoryView, TurnMemoryView
-from household.timers import DeviceTimers, PersistentTimerScheduler
+from household.programs import CoreHostTools, TurnPrograms, program_key, require_programs_runtime
+from household.timers import UNKNOWN_OWNER, DeviceTimers, PersistentTimerScheduler, timer_scope
 
 __all__ = [
     "AbortableOpenAIToolChat",
+    "AnnounceMode",
     "BrainError",
     "CancelHandle",
     "ConnectionHistory",
+    "CoreAnnounceConfig",
+    "CoreHostTools",
     "DeviceRecord",
     "DeviceTimers",
     "HAConfig",
@@ -34,9 +51,15 @@ __all__ = [
     "NoMemoryView",
     "PersistentTimerScheduler",
     "ProfileName",
+    "ProgramsConfig",
+    "REFUSED_PRIVATE_PROGRAM",
+    "REFUSED_PRIVATE_TIMER",
+    "TIMER_TOOLS",
     "TOOL_CAP",
     "TurnCancelled",
     "TurnMemoryView",
+    "TurnPrograms",
+    "UNKNOWN_OWNER",
     "access_for_turn",
     "build_household_config",
     "cap_for_tool",
@@ -45,4 +68,7 @@ __all__ = [
     "may_use_hosted",
     "normalize_llm_base",
     "offered_tools",
+    "program_key",
+    "require_programs_runtime",
+    "timer_scope",
 ]

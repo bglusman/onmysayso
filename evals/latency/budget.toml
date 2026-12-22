@@ -1,0 +1,10 @@
+# Proposed targets from the verification design. A failed measured SLO is a finding.
+slo_ms = 1500
+slack_ms = 100
+
+[stages]
+endpoint = 650
+stt = 180
+policy = 120
+llm = 300
+tts = 150

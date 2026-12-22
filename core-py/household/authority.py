@@ -13,10 +13,18 @@ Follows AGENTS.md authority patterns 1-5:
 from __future__ import annotations
 
 import enum
-from typing import Any, assert_never
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, assert_never
 
+from librarian_programs.schema import PROGRAM_TOOL, program_schema
+from librarian_programs.types import ProgramLimits
+from librarian_tools.home import HOME_TOOL, HomeTool
 from librarian_tools.tools import BY_NAME, Tool, ToolContext, dispatch, offered
 from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+
+if TYPE_CHECKING:
+    from household.policy import TurnDecision
+    from household.questions import RoomQuestions
 
 
 class ProfileName(enum.Enum):
@@ -46,7 +54,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
     capabilities to ``guest`` and clear ``person``.
     """
     prof = parse_profile(ceiling)
-    ceiling_caps = PROFILES[prof.value]
+    ceiling_caps = PROFILES[prof.value] & ~Cap.WEB_EGRESS if prof is ProfileName.TEEN else PROFILES[prof.value]
     if prof is ProfileName.ADULT and user is None:
         prof = ProfileName.HOUSEHOLD  # an adult ceiling needs a named person; nobody linked is a shared device
     # Only a ceiling that belongs to one person carries that person; shared, guest and unknown ceilings never do.
@@ -81,7 +89,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
 
     base = TurnAccess(
         profile=prof.value,
-        caps=PROFILES[prof.value],
+        caps=ceiling_caps,
         device_profile=dp,
         basis="device",
         person=person,
@@ -99,7 +107,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
     return base
 
 
-# Capability required by every tool in librarian_tools.tools.BY_NAME. Tested equal to BY_NAME.keys().
+# Capability required by every tool in librarian_tools.tools.BY_NAME plus HOME_TOOL and PROGRAM_TOOL.
 TOOL_CAP: dict[str, Cap] = {
     "set_timer": Cap.TIMERS,
     "query_timer": Cap.TIMERS,
@@ -107,6 +115,8 @@ TOOL_CAP: dict[str, Cap] = {
     "cancel_timer": Cap.TIMERS,
     "office_light": Cap.DEVICE_CONTROL,
     "ha_state": Cap.DEVICE_CONTROL,
+    HOME_TOOL: Cap.DEVICE_CONTROL,
+    PROGRAM_TOOL: Cap.DEVICE_CONTROL,
     "weather": Cap.LOCAL_ANSWER,
     "web_search": Cap.WEB_EGRESS,
     "fetch_url": Cap.WEB_EGRESS,
@@ -114,7 +124,11 @@ TOOL_CAP: dict[str, Cap] = {
     "memory_search": Cap.MEMORY_READ,
     "forget": Cap.MEMORY_WRITE,
     "get_time": Cap.LOCAL_ANSWER,
+    "questions_game": Cap.LOCAL_ANSWER,
 }
+TIMER_TOOLS: frozenset[str] = frozenset(name for name, cap in TOOL_CAP.items() if cap == Cap.TIMERS)
+REFUSED_PRIVATE_TIMER = "refused: timers are not available on a private or off-the-record turn"
+REFUSED_PRIVATE_PROGRAM = "refused: programs are not available on a private or off-the-record turn"
 
 
 def cap_for_tool(name: str) -> Cap:
@@ -122,20 +136,117 @@ def cap_for_tool(name: str) -> Cap:
     return TOOL_CAP.get(name, Cap.LOCKS)
 
 
-def offered_tools(*, access: TurnAccess, private: bool, child: bool) -> list[Tool]:
+class _HomeToolOffer:
+    """Offered tool adapter for ``HomeTool`` matching the ``.name`` / ``.schema()`` surface of ``Tool``."""
+
+    name: str = HOME_TOOL
+
+    def __init__(self, home: HomeTool, *, allow_locks: bool, allow_people: bool) -> None:
+        self._home = home
+        self._allow_locks = allow_locks
+        self._allow_people = allow_people
+
+    def schema(self) -> dict[str, Any]:
+        return self._home.schema(allow_locks=self._allow_locks, allow_people=self._allow_people)
+
+
+class _QuestionsOffer:
+    name: str = "questions_game"
+
+    def schema(self) -> dict[str, Any]:
+        from household.questions import QUESTION_SCHEMA
+        return QUESTION_SCHEMA
+
+
+class _ProgramToolOffer:
+    """Offered tool adapter for ``run_program`` matching the ``.name`` / ``.schema()`` surface of ``Tool``."""
+
+    name: str = PROGRAM_TOOL
+
+    def __init__(self, limits: ProgramLimits) -> None:
+        self._limits = limits
+
+    def schema(self) -> dict[str, Any]:
+        return program_schema(self._limits.max_runtime_s, self._limits.max_tool_calls)
+
+
+def offered_tools(
+    *,
+    decision: TurnDecision,
+    home: HomeTool | None = None,
+    programs: ProgramLimits | None = None,
+    questions: RoomQuestions | None = None,
+) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer]:
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
-    return [t for t in offered(private, child) if access.allows(cap_for_tool(t.name))]
+    out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer] = [
+        t for t in offered(decision.private, decision.child)
+        if decision.allows(cap_for_tool(t.name)) and not (decision.private and t.name in TIMER_TOOLS)
+    ]
+    if home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
+        out.append(_HomeToolOffer(home, allow_locks=decision.allows(Cap.LOCKS),
+                                  allow_people=not (decision.guest or decision.child)))
+    if programs is not None and not decision.private and decision.allows(cap_for_tool(PROGRAM_TOOL)):
+        out.append(_ProgramToolOffer(programs))
+    if questions is not None and not decision.private and not decision.guest:
+        out.append(_QuestionsOffer())
+    return out
 
 
-def dispatch_tool(name: str, args: dict[str, Any], ctx: ToolContext, *, access: TurnAccess) -> str:
-    """Check ``TurnAccess`` again at call time before delegating to ``librarian_tools.tools.dispatch``."""
+def _always_valid() -> bool:
+    return True
+
+
+def dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    decision: TurnDecision,
+    still_valid: Callable[[], bool] = _always_valid,
+) -> str:
+    """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
+    if name == "questions_game":
+        if decision.private or decision.guest or not still_valid():
+            return "refused: game requires a verified player on a normal turn"
+        game = getattr(ctx.assistant, "questions", None)
+        return game.run(args) if game is not None else "refused: no verified game room"
+    if name == HOME_TOOL:
+        cap = cap_for_tool(name)
+        if not decision.allows(cap):
+            return f"refused: {name} is not permitted for this turn"
+        if cap != Cap.LOCAL_ANSWER and not still_valid():
+            return "refused: speaker identity was withdrawn"
+        home: HomeTool | None = getattr(ctx.assistant, "home", None)
+        if home is None:
+            return f"error: unknown tool {name!r}"
+        return home.run(args, allow_locks=decision.allows(Cap.LOCKS), allow_people=not (decision.guest or decision.child))
+    if name == PROGRAM_TOOL:
+        cap = cap_for_tool(name)
+        if not decision.allows(cap):
+            return f"refused: {name} is not permitted for this turn"
+        if cap != Cap.LOCAL_ANSWER and not still_valid():
+            return "refused: speaker identity was withdrawn"
+        if decision.private:
+            return REFUSED_PRIVATE_PROGRAM
+        prog = getattr(ctx.assistant, "programs", None)
+        if prog is None:
+            return f"error: unknown tool {name!r}"
+        code = args.get("code") if isinstance(args, dict) else None
+        if not isinstance(code, str) or not code.strip():
+            return "error: missing argument(s) ['code']"
+        return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
     if name not in BY_NAME:
         return f"error: unknown tool {name!r}"
-    if not access.allows(cap_for_tool(name)):
+    cap = cap_for_tool(name)
+    if not decision.allows(cap):
         return f"refused: {name} is not permitted for this turn"
+    if cap != Cap.LOCAL_ANSWER and not still_valid():
+        return "refused: speaker identity was withdrawn"
+    if name in TIMER_TOOLS and decision.private:
+        return REFUSED_PRIVATE_TIMER
     return dispatch(name, args, ctx)
 
 
-def may_use_hosted(*, access: TurnAccess, mode: str, guest: bool, prefer_hosted: bool) -> bool:
-    """True only when hosted is preferred, mode is normal, not guest, and ``TurnAccess`` grants HOSTED_MODELS."""
-    return bool(prefer_hosted and mode == "normal" and not guest and access.allows(Cap.HOSTED_MODELS))
+def may_use_hosted(*, decision: TurnDecision, prefer_hosted: bool) -> bool:
+    """True only when hosted is preferred and the decision allows a hosted model (normal mode, not guest, cap)."""
+    return bool(prefer_hosted and decision.hosted_allowed)

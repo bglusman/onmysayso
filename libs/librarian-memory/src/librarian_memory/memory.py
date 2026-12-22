@@ -394,6 +394,10 @@ class MemoryPolicy:
         return self._session
 
     # ------------------------------------------------------------------ writes
+    def can_store(self, event: Event) -> bool:
+        check = getattr(self.backend, "can_store", None)
+        return check is None or check(event)
+
     def append(self, event: Event) -> None:
         self._window.append(event)
         if not (event.no_store or event.guest):

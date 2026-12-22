@@ -13,6 +13,7 @@ RAW = {
     "stt": {"host": "192.0.2.20", "port": 10300},
     "tts": {"host": "192.0.2.20", "port": 10210, "voice": "librarian"},
     "llm": {"base_url": "http://192.0.2.30:11500/v1", "model": "librarian"},
+    "agent": {"engine": "session", "brain": "shim"},
 }
 ENV = {"LIVEKIT_E2EE_KEY": "test-shared-key", "LIVEKIT_API_KEY": "devkey", "LIVEKIT_API_SECRET": "x" * 40}
 

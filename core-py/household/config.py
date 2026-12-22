@@ -7,15 +7,61 @@ SHA-256 digests for constant-time authentication. Token digests and API credenti
 
 from __future__ import annotations
 
+import enum
 import json
+import logging
 import math
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from librarian_memory.memory import MODES, most_restrictive
-from librarian_voice.speakerid.access import PROFILES, Cap
+from librarian_memory.memory import MODES
+from librarian_programs.types import DEFAULT_LIMITS, ProgramLimits
+from librarian_tools.announce import AnnounceConfig
+from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
+
+from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+
+gw_log = logging.getLogger("core_py.gateway")
+
+_GATEWAY_KEYS = frozenset({
+    "attested_adult_caps",
+    "demote_below",
+    "demote_after_consecutive",
+    "demote_hard_below",
+    "identify_min_score",
+})
+_MEMORY_KEYS = frozenset({
+    "zones_path",
+    "people_path",
+    "allow_honcho",
+})
+_ANNOUNCE_KEYS = frozenset({
+    "mode",
+    "notify",
+    "tts_engine",
+    "media_player",
+    "when_busy",
+    "media_interrupt",
+    "late_after_s",
+})
+_PROGRAMS_KEYS = frozenset({
+    "max_runtime_s",
+    "max_tool_calls",
+    "max_sleep_s",
+    "max_instructions",
+})
+
+
+class AnnounceMode(enum.StrEnum):
+    """Closed vocabulary of timer announcement delivery modes (no ``both`` mode)."""
+
+    WS_ONLY = "ws_only"
+    WS_THEN_HA = "ws_then_ha"
+    HA_ONLY = "ha_only"
 
 
 def normalize_llm_base(url: str) -> str:
@@ -49,6 +95,80 @@ def _positive_float(value: Any, name: str) -> float:
     return out
 
 
+def _non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative number")
+    out = float(value)
+    if not (math.isfinite(out) and out >= 0):
+        raise ValueError(f"{name} must be finite and >= 0")
+    return out
+
+
+def _unit_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number in 0..1")
+    out = float(value)
+    if not (math.isfinite(out) and 0.0 <= out <= 1.0):
+        raise ValueError(f"{name} must be finite and in 0..1")
+    return out
+
+
+def _non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0")
+    return value
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be an integer > 0")
+    return value
+
+
+@dataclass(frozen=True)
+class AttestedAccount:
+    """One account that a gateway device may attest to."""
+
+    person: str
+    ceiling: str
+    caps: str | tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.person, str) or not self.person.strip():
+            raise ValueError("attested account person must be a non-empty string")
+        if self.ceiling not in PROFILES:
+            raise ValueError(f"unknown attested account ceiling {self.ceiling!r}")
+        if self.caps is not None:
+            validate_caps_grant(self.caps)
+
+
+@dataclass(frozen=True)
+class GatewayConfig:
+    """Gateway speaker attestation thresholds and default capability grant."""
+
+    attested_adult_caps: str | tuple[str, ...] = "all_but_high_harm"
+    demote_below: float = 0.15
+    demote_after_consecutive: int = 2
+    demote_hard_below: float | None = None
+    identify_min_score: float = 0.0
+
+    def __post_init__(self) -> None:
+        validate_caps_grant(self.attested_adult_caps)
+        demote = _unit_float(self.demote_below, "gateway.demote_below")
+        _unit_float(self.identify_min_score, "gateway.identify_min_score")
+        if isinstance(self.demote_after_consecutive, bool) or not isinstance(self.demote_after_consecutive, int):
+            raise ValueError("gateway.demote_after_consecutive must be an integer >= 1")
+        if self.demote_after_consecutive < 1:
+            raise ValueError("gateway.demote_after_consecutive must be >= 1")
+        if self.demote_after_consecutive > MAX_TURN_WINDOW:
+            # The per-slot history holds the last MAX_TURN_WINDOW turns, so a longer streak could never be seen.
+            raise ValueError(f"gateway.demote_after_consecutive must be <= {MAX_TURN_WINDOW}")
+        if self.demote_hard_below is not None:
+            hard = _unit_float(self.demote_hard_below, "gateway.demote_hard_below")
+            if not (0.0 <= hard < demote <= 1.0):
+                raise ValueError("gateway requires 0 <= demote_hard_below < demote_below <= 1")
+
+
 @dataclass(frozen=True)
 class DeviceRecord:
     """One paired device entry from the household config."""
@@ -58,6 +178,8 @@ class DeviceRecord:
     user: str | None
     ceiling: str
     default_mode: str = "normal"
+    gateway: bool = False
+    attested_accounts: Mapping[str, AttestedAccount] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.device_id:
@@ -66,20 +188,34 @@ class DeviceRecord:
             raise ValueError("token_sha256 must be 32 bytes")
         if self.default_mode not in MODES:
             raise ValueError(f"unknown default_mode {self.default_mode!r}")
-        # A shared or guest device is nobody's: a linked user there would widen authority to that person's memory.
+        if self.user is not None and not self.user.strip():
+            raise ValueError(f"device {self.device_id!r}: user must be a non-empty name or null")
+        if self.ceiling not in PROFILES:
+            raise ValueError(f"device {self.device_id!r}: unknown ceiling {self.ceiling!r}")
         if self.ceiling in ("household", "guest") and self.user is not None:
             raise ValueError(f"device {self.device_id!r}: a {self.ceiling} ceiling must not name a user")
         if self.ceiling == "adult" and self.user is None:
             raise ValueError(f"device {self.device_id!r}: an adult ceiling needs a user")
+        if not isinstance(self.gateway, bool):
+            raise ValueError("gateway must be boolean")
+        if self.gateway:
+            if self.user is not None:
+                raise ValueError(f"gateway device {self.device_id!r} requires user=null")
+            if self.ceiling != "unknown":
+                raise ValueError(f"gateway device {self.device_id!r} requires ceiling='unknown'")
+            if not self.attested_accounts:
+                raise ValueError(f"gateway device {self.device_id!r} requires non-empty attested_accounts")
+            for acct in self.attested_accounts:
+                if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
+                        or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
+                    raise ValueError(f"gateway device {self.device_id!r}: account keys must be lowercase 1..128 chars")
+        elif self.attested_accounts:
+            raise ValueError(f"non-gateway device {self.device_id!r} must not set attested_accounts")
 
     def to_web_device(self) -> Device:
         """Convert to ``web_client.devices.Device`` for protocol handshake and constant-time auth."""
         shared = self.ceiling == "guest" or self.user is None
         mode = self.default_mode
-        if not shared and Cap.HOSTED_MODELS not in PROFILES[self.ceiling]:
-            # A person's turn that may not use hosted models is at least private (AccessPolicy.privacy_floor): teens,
-            # children and unknown voices. A guest turn follows the guest rules instead (local, nothing stored).
-            mode = most_restrictive(mode, "private")
         return Device(
             device_id=self.device_id,
             token_sha256=self.token_sha256,
@@ -87,6 +223,7 @@ class DeviceRecord:
             shared=shared,
             child=self.ceiling == "child",
             default_mode=mode,
+            gateway=self.gateway,
         )
 
 
@@ -111,6 +248,60 @@ class HAConfig:
     url: str
     token: str | None = field(default=None, repr=False)
     dry_run: bool = False
+    via_curl: bool = False  # a launchd Python may be refused the LAN by macOS; /usr/bin/curl can (HaClient._curl)
+    home_tool: bool = False
+    home_refresh_s: float = 600.0
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    """Memory zones and household roster file paths (paths only, no secrets)."""
+
+    zones_path: Path
+    people_path: Path
+    allow_honcho: bool = False
+
+    def __post_init__(self) -> None:
+        if not str(self.zones_path).strip():
+            raise ValueError("memory.zones_path must be a non-empty path")
+        if not str(self.people_path).strip():
+            raise ValueError("memory.people_path must be a non-empty path")
+        if not isinstance(self.allow_honcho, bool):
+            raise ValueError("memory.allow_honcho must be boolean")
+
+
+@dataclass(frozen=True)
+class CoreAnnounceConfig:
+    """Validated core ``announce`` section: delivery mode, HA targets, and late threshold."""
+
+    mode: AnnounceMode = AnnounceMode.WS_THEN_HA
+    targets: AnnounceConfig = field(default_factory=AnnounceConfig)
+    late_after_s: float = 30.0
+
+
+@dataclass(frozen=True)
+class ProgramsConfig:
+    """Validated core ``programs`` section (sandboxed Lua program execution limits)."""
+
+    max_runtime_s: float = DEFAULT_LIMITS.max_runtime_s
+    max_tool_calls: int = DEFAULT_LIMITS.max_tool_calls
+    max_sleep_s: float = DEFAULT_LIMITS.max_sleep_s
+    max_instructions: int = DEFAULT_LIMITS.max_instructions
+
+    def __post_init__(self) -> None:
+        _positive_float(self.max_runtime_s, "programs.max_runtime_s")
+        _non_negative_int(self.max_tool_calls, "programs.max_tool_calls")
+        _positive_float(self.max_sleep_s, "programs.max_sleep_s")
+        _positive_int(self.max_instructions, "programs.max_instructions")
+
+    def to_limits(self) -> ProgramLimits:
+        """Build a ``ProgramLimits`` instance using these validated overrides."""
+        return ProgramLimits(
+            max_runtime_s=self.max_runtime_s,
+            max_tool_calls=self.max_tool_calls,
+            max_sleep_s=self.max_sleep_s,
+            max_instructions=self.max_instructions,
+        )
 
 
 @dataclass(frozen=True)
@@ -125,6 +316,11 @@ class HouseholdConfig:
     llm: LLMEndpoint
     hosted: LLMEndpoint | None
     ha: HAConfig
+    gateway: GatewayConfig = field(default_factory=GatewayConfig)
+    memory: MemoryConfig | None = None
+    announce: CoreAnnounceConfig | None = None
+    programs: ProgramsConfig | None = None
+    questions_judge: str = "local"
 
     def web_devices(self) -> dict[str, Device]:
         return {d.device_id: d.to_web_device() for d in self.devices}
@@ -133,7 +329,24 @@ class HouseholdConfig:
         return {d.device_id: d for d in self.devices}
 
 
-def _parse_endpoint(raw: Any, *, name: str) -> LLMEndpoint:
+def _secret(raw: dict[str, Any], literal: str, env_key: str, *, name: str, environ: Mapping[str, str]) -> str | None:
+    """A secret is either a literal (the household suite's fakes) or the NAME of an env var, never both. A named variable
+    that is unset or empty is a startup error, so a deployed core cannot silently run without its key. Values never
+    appear in an error."""
+    lit, env_name = raw.get(literal), raw.get(env_key)
+    if lit and env_name:
+        raise ValueError(f"{name}: set {literal} or {env_key}, not both")
+    if env_name is None:
+        return str(lit) if lit else None
+    if not isinstance(env_name, str) or not env_name.strip():
+        raise ValueError(f"{name}.{env_key} must be an environment variable name")
+    value = environ.get(env_name.strip(), "")
+    if not value:
+        raise ValueError(f"{name}.{env_key}: environment variable {env_name.strip()!r} is unset or empty")
+    return value
+
+
+def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEndpoint:
     if not isinstance(raw, dict):
         raise ValueError(f"{name} must be an object")
     url = str(raw.get("url") or "").strip()
@@ -144,12 +357,144 @@ def _parse_endpoint(raw: Any, *, name: str) -> LLMEndpoint:
     prefer = raw.get("prefer", False)
     if not isinstance(prefer, bool):
         raise ValueError(f"{name}.prefer must be boolean")
-    api_key = raw.get("api_key")
-    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=str(api_key) if api_key else None)
+    api_key = _secret(raw, "api_key", "api_key_env", name=name, environ=environ)
+    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=api_key)
 
 
-def parse_config(raw: dict[str, Any]) -> HouseholdConfig:
-    """Validate a decoded household JSON object into a ``HouseholdConfig``."""
+def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("announce must be an object")
+    extra = set(raw) - _ANNOUNCE_KEYS
+    if extra:
+        raise ValueError(f"unknown announce config key(s): {sorted(extra)}")
+    if "mode" not in raw:
+        mode = AnnounceMode.WS_THEN_HA
+    else:
+        raw_mode = raw["mode"]
+        if not isinstance(raw_mode, str):
+            raise ValueError("announce.mode must be 'ws_only', 'ws_then_ha', or 'ha_only'")
+        try:
+            mode = AnnounceMode(raw_mode.strip().lower())
+        except ValueError:
+            raise ValueError("announce.mode must be 'ws_only', 'ws_then_ha', or 'ha_only'") from None
+    late_after_s = _non_negative_float(raw.get("late_after_s", 30.0), "announce.late_after_s")
+    targets = AnnounceConfig.from_dict(raw)
+    if mode != AnnounceMode.WS_ONLY and not ha.dry_run and not ha.token:
+        raise ValueError("announce requires ha.token or ha.token_env when ha.dry_run is false")
+    return CoreAnnounceConfig(mode=mode, targets=targets, late_after_s=late_after_s)
+
+
+def _parse_programs(raw: Any, *, turn_deadline_s: float) -> ProgramsConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("programs must be an object")
+    extra = set(raw) - _PROGRAMS_KEYS
+    if extra:
+        raise ValueError(f"unknown programs config key(s): {sorted(extra)}")
+    max_runtime_s = (
+        _positive_float(raw["max_runtime_s"], "programs.max_runtime_s")
+        if "max_runtime_s" in raw
+        else DEFAULT_LIMITS.max_runtime_s
+    )
+    max_runtime_s = min(max_runtime_s, turn_deadline_s)
+    max_tool_calls = (
+        _non_negative_int(raw["max_tool_calls"], "programs.max_tool_calls")
+        if "max_tool_calls" in raw
+        else DEFAULT_LIMITS.max_tool_calls
+    )
+    max_sleep_s = (
+        _positive_float(raw["max_sleep_s"], "programs.max_sleep_s")
+        if "max_sleep_s" in raw
+        else DEFAULT_LIMITS.max_sleep_s
+    )
+    max_instructions = (
+        _positive_int(raw["max_instructions"], "programs.max_instructions")
+        if "max_instructions" in raw
+        else DEFAULT_LIMITS.max_instructions
+    )
+    return ProgramsConfig(
+        max_runtime_s=max_runtime_s,
+        max_tool_calls=max_tool_calls,
+        max_sleep_s=max_sleep_s,
+        max_instructions=max_instructions,
+    )
+
+
+def _parse_memory(raw: Any) -> MemoryConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("memory must be an object")
+    extra = set(raw) - _MEMORY_KEYS
+    if extra:
+        raise ValueError(f"unknown memory config key(s): {sorted(extra)}")
+    zones_raw = raw.get("zones_path")
+    if not isinstance(zones_raw, str) or not zones_raw.strip():
+        raise ValueError("memory.zones_path must be a non-empty path string")
+    people_raw = raw.get("people_path")
+    if not isinstance(people_raw, str) or not people_raw.strip():
+        raise ValueError("memory.people_path is required when memory.zones_path is set")
+    allow_honcho = raw.get("allow_honcho", False)
+    if not isinstance(allow_honcho, bool):
+        raise ValueError("memory.allow_honcho must be boolean")
+    return MemoryConfig(
+        zones_path=Path(zones_raw.strip()),
+        people_path=Path(people_raw.strip()),
+        allow_honcho=allow_honcho,
+    )
+
+
+def _parse_gateway(raw: Any) -> GatewayConfig:
+    if raw is None:
+        return GatewayConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("gateway must be an object")
+    extra = set(raw) - _GATEWAY_KEYS
+    if extra:
+        raise ValueError(f"unknown gateway config key(s): {sorted(extra)}")
+    grant = validate_caps_grant(raw.get("attested_adult_caps", "all_but_high_harm"))
+    demote_below = _unit_float(raw.get("demote_below", 0.15), "gateway.demote_below")
+    consecutive = raw.get("demote_after_consecutive", 2)
+    hard_raw = raw.get("demote_hard_below")
+    hard = None if hard_raw is None else _unit_float(hard_raw, "gateway.demote_hard_below")
+    identify_min = _unit_float(raw.get("identify_min_score", 0.0), "gateway.identify_min_score")
+    return GatewayConfig(
+        attested_adult_caps=grant,
+        demote_below=demote_below,
+        demote_after_consecutive=consecutive,
+        demote_hard_below=hard,
+        identify_min_score=identify_min,
+    )
+
+
+def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAccount]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"gateway device {dev_id!r} requires a non-empty attested_accounts object")
+    out: dict[str, AttestedAccount] = {}
+    for acct, spec in raw.items():
+        if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
+                or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
+            raise ValueError(f"gateway device {dev_id!r}: account keys must be lowercase 1..128 chars")
+        if not isinstance(spec, dict):
+            raise ValueError(f"gateway device {dev_id!r}: attested account entry must be an object")
+        person = spec.get("person")
+        if not isinstance(person, str) or not person.strip():
+            raise ValueError(f"gateway device {dev_id!r}: attested account requires non-empty person")
+        ceiling = str(spec.get("ceiling") or "").strip().lower()
+        if ceiling not in PROFILES:
+            raise ValueError(f"gateway device {dev_id!r}: unknown attested account ceiling {ceiling!r}")
+        caps_raw = spec.get("caps")
+        caps = None if caps_raw is None else validate_caps_grant(caps_raw)
+        out[acct] = AttestedAccount(person=person.strip(), ceiling=ceiling, caps=caps)
+    return out
+
+
+def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = None) -> HouseholdConfig:
+    """Validate a decoded household JSON object into a ``HouseholdConfig``. ``environ`` defaults to ``os.environ``."""
+    env = os.environ if environ is None else environ
     version = raw.get("version")
     if version != 1:
         raise ValueError(f"unsupported household config version: {version!r}")
@@ -158,6 +503,12 @@ def parse_config(raw: dict[str, Any]) -> HouseholdConfig:
         raise ValueError("state_dir must be a non-empty path string")
     turn_deadline_s = _positive_float(raw.get("turn_deadline_s", 3.0), "turn_deadline_s")
     time_scale = _positive_float(raw.get("time_scale", 1.0), "time_scale")
+    gateway = _parse_gateway(raw.get("gateway"))
+    memory = _parse_memory(raw.get("memory"))
+    programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
+    questions_judge = raw.get("questions_judge", "local")
+    if questions_judge not in ("local", "gemini-decision-2"):
+        raise ValueError("questions_judge must be local or gemini-decision-2")
 
     raw_devices = raw.get("devices")
     if not isinstance(raw_devices, list):
@@ -174,23 +525,30 @@ def parse_config(raw: dict[str, Any]) -> HouseholdConfig:
         user_val = entry.get("user")
         if user_val is not None and not isinstance(user_val, str):
             raise ValueError(f"device {dev_id!r}: user must be string or null")
-        if user_val is not None and not user_val.strip():
-            raise ValueError(f"device {dev_id!r}: user must be a non-empty name or null")
         ceiling = str(entry.get("ceiling") or "unknown").strip().lower()
-        if ceiling not in PROFILES:
-            raise ValueError(f"device {dev_id!r}: unknown ceiling {ceiling!r}; expected one of {sorted(PROFILES)}")
         default_mode = str(entry.get("default_mode") or "normal").strip()
+        is_gateway = entry.get("gateway", False)
+        if not isinstance(is_gateway, bool):
+            raise ValueError(f"device {dev_id!r}: gateway must be boolean")
+        if is_gateway:
+            attested = _parse_attested_accounts(entry.get("attested_accounts"), dev_id=dev_id)
+        else:
+            if "attested_accounts" in entry and entry["attested_accounts"] is not None:
+                raise ValueError(f"non-gateway device {dev_id!r} must not set attested_accounts")
+            attested = {}
         devices.append(DeviceRecord(
             device_id=dev_id,
             token_sha256=_parse_sha256_hex(entry.get("token_sha256", "")),
             user=user_val,
             ceiling=ceiling,
             default_mode=default_mode,
+            gateway=is_gateway,
+            attested_accounts=attested,
         ))
 
-    llm = _parse_endpoint(raw.get("llm"), name="llm")
+    llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
     hosted_raw = raw.get("hosted")
-    hosted = _parse_endpoint(hosted_raw, name="hosted") if hosted_raw is not None else None
+    hosted = _parse_endpoint(hosted_raw, name="hosted", environ=env) if hosted_raw is not None else None
 
     ha_raw = raw.get("ha")
     if not isinstance(ha_raw, dict):
@@ -198,11 +556,35 @@ def parse_config(raw: dict[str, Any]) -> HouseholdConfig:
     ha_url = str(ha_raw.get("url") or "").strip()
     if not ha_url:
         raise ValueError("ha.url must not be empty")
-    ha_tok = ha_raw.get("token")
+    ha_tok = _secret(ha_raw, "token", "token_env", name="ha", environ=env)
     ha_dry = ha_raw.get("dry_run", False)
     if not isinstance(ha_dry, bool):
         raise ValueError("ha.dry_run must be boolean")
-    ha = HAConfig(url=ha_url, token=str(ha_tok) if ha_tok else None, dry_run=ha_dry)
+    ha_curl = ha_raw.get("via_curl", False)
+    if not isinstance(ha_curl, bool):
+        raise ValueError("ha.via_curl must be boolean")
+    ha_home_tool = ha_raw.get("home_tool", False)
+    if not isinstance(ha_home_tool, bool):
+        raise ValueError("ha.home_tool must be boolean")
+    ha_home_refresh_s = _positive_float(ha_raw.get("home_refresh_s", 600.0), "ha.home_refresh_s")
+    ha = HAConfig(
+        url=ha_url,
+        token=ha_tok,
+        dry_run=ha_dry,
+        via_curl=ha_curl,
+        home_tool=ha_home_tool,
+        home_refresh_s=ha_home_refresh_s,
+    )
+    announce = _parse_announce(raw.get("announce"), ha=ha)
+
+    granted_high_harm: Cap = caps_for(gateway.attested_adult_caps, "adult") & HIGH_HARM
+    for dev in devices:
+        if dev.gateway:
+            for spec in dev.attested_accounts.values():
+                grant = spec.caps if spec.caps is not None else gateway.attested_adult_caps
+                granted_high_harm |= caps_for(grant, spec.ceiling) & HIGH_HARM
+    if granted_high_harm:
+        gw_log.warning("gateway config grants high-harm capabilities: %s", ", ".join(high_harm_names(granted_high_harm)))
 
     return HouseholdConfig(
         version=1,
@@ -213,12 +595,17 @@ def parse_config(raw: dict[str, Any]) -> HouseholdConfig:
         llm=llm,
         hosted=hosted,
         ha=ha,
+        gateway=gateway,
+        memory=memory,
+        announce=announce,
+        programs=programs,
+        questions_judge=questions_judge,
     )
 
 
-def load_config(path: Path | str) -> HouseholdConfig:
-    """Load and validate a household JSON config file."""
+def load_config(path: Path | str, *, environ: Mapping[str, str] | None = None) -> HouseholdConfig:
+    """Load and validate a household JSON config file (secrets named by ``*_env`` come from ``environ``)."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("household config root must be a JSON object")
-    return parse_config(data)
+    return parse_config(data, environ=environ)

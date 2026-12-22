@@ -8,6 +8,7 @@ fields, so adding an optional field never breaks an older peer. Secrets: ``Hello
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields
@@ -17,13 +18,18 @@ PROTOCOL_VERSION = 1
 SUPPORTED_VERSIONS = (1,)
 
 CLIENT_KINDS = ("web", "ios", "watch", "satellite")
-INPUTS = ("audio", "text")
+INPUTS = ("audio", "text", "game_timeout")
 MODES = ("normal", "private", "off_the_record")  # least to most restrictive (same order as librarian_memory)
-HINTS = ("normal", "private", "off_the_record", "guest")  # a client may ask for more; "normal" asks for nothing
+# A gateway's own ceiling for the speaker, sent with the turn: it lowers what the server grants and never raises it.
+SPEAKER_LIMITS = ("teen", "restricted")
+HINTS = ("normal", "private", "off_the_record", "guest", *SPEAKER_LIMITS)  # "normal" asks for nothing
 NOTIFY_KINDS = ("timer", "announcement")
 DONE_REASONS = ("complete", "cancelled", "error")
 AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
+SPEAKER_METHODS = ("account", "voice", "both")
+SPEAKER_STATES = ("identified", "unknown")
+SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
                "turn_state", "no_audio", "internal")
@@ -141,6 +147,55 @@ def _opt(check: Check) -> Check:
     return lambda v: None if v is None else check(v)
 
 
+def _account(v: Any) -> str:
+    if (not isinstance(v, str) or not 1 <= len(v) <= 128 or not v.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)):
+        raise _bad("account", "expected a printable string of 1-128 chars")
+    return v
+
+
+def _room(v: Any) -> str:
+    if (not isinstance(v, str) or not 1 <= len(v) <= 128 or not v.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)):
+        raise _bad("room", "expected a printable string of 1-128 chars")
+    return v
+
+
+def _unit_float(name: str) -> Check:
+    def check(v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise _bad(name, "expected a finite number in 0..1")
+        out = float(v)
+        if not (math.isfinite(out) and 0.0 <= out <= 1.0):
+            raise _bad(name, "expected a finite number in 0..1")
+        return out
+    return check
+
+
+def _features(v: Any) -> list[str]:
+    if not isinstance(v, list) or len(v) > 16 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
+        raise _bad("features", "expected a list of up to 16 short strings")
+    return list(v)
+
+
+def _inline_check(v: Any) -> InlineSpeakerCheck:
+    if not isinstance(v, dict):
+        raise _bad("speaker.check", "expected an object")
+    score = _opt(_unit_float("speaker.check.score"))(v.get("score"))
+    mixed = _bool("speaker.check.mixed")(v["mixed"]) if "mixed" in v else False
+    return InlineSpeakerCheck(score=score, mixed=mixed)
+
+
+def _speaker(v: Any) -> TurnSpeaker:
+    if not isinstance(v, dict):
+        raise _bad("speaker", "expected an object")
+    if "account" not in v:
+        raise _bad("speaker.account", "required")
+    account = _account(v["account"])
+    check = None if v.get("check") is None else _inline_check(v["check"])
+    return TurnSpeaker(account=account, check=check)
+
+
 # ------------------------------------------------------------------------------------------------ messages
 
 
@@ -152,7 +207,20 @@ class Hello:
     token: str = field(repr=False)
     client_kind: str
     capabilities: dict[str, list[str]] = field(default_factory=dict)
+    room: str | None = None
     type: str = "hello"
+
+
+@dataclass(frozen=True)
+class InlineSpeakerCheck:
+    score: float | None = None
+    mixed: bool = False
+
+
+@dataclass(frozen=True)
+class TurnSpeaker:
+    account: str
+    check: InlineSpeakerCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +229,25 @@ class TurnStart:
     input: str
     text: str | None = None
     privacy_hint: str | None = None
+    speaker: TurnSpeaker | None = None
     type: str = "turn.start"
+
+
+@dataclass(frozen=True)
+class SpeakerIdentify:
+    account: str
+    method: str
+    score: float | None = None
+    type: str = "speaker.identify"
+
+
+@dataclass(frozen=True)
+class SpeakerCheck:
+    turn_id: str
+    account: str
+    score: float | None = None
+    mixed: bool = False
+    type: str = "speaker.check"
 
 
 @dataclass(frozen=True)
@@ -185,6 +271,7 @@ class HelloOk:
     child: bool
     user: str | None = None  # display name; absent for a guest
     limits: dict[str, float] = field(default_factory=dict)
+    features: list[str] | None = None
     type: str = "hello.ok"
 
 
@@ -249,6 +336,14 @@ class Notify:
 
 
 @dataclass(frozen=True)
+class SpeakerState:
+    account: str
+    state: str
+    reason: str
+    type: str = "speaker.state"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -257,24 +352,31 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | Error)
+                 | Notify | SpeakerState | Error)
 
 # type -> (class, {field: check}) ; fields not listed are absent from the wire. Required = no dataclass default.
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
-                      "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps}),
+                      "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
+                      "room": _opt(_room)}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
-                               "privacy_hint": _opt(_enum("privacy_hint", HINTS))}),
+                               "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
+                               "speaker": _opt(_speaker)}),
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
+    "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),
+                                           "method": _enum("method", SPEAKER_METHODS)}),
+    "speaker.check": (SpeakerCheck, {"turn_id": _ident_check("turn_id"), "account": _account,
+                                     "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
-                           "guest": _bool("guest"), "child": _bool("child"), "limits": _limits}),
+                           "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,
+                           "features": _opt(_features)}),
     "mode": (Mode, {"turn_id": _opt(_ident_check("turn_id")), "mode": _enum("mode", MODES),
                     "guest": _bool("guest"), "child": _bool("child")}),
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
@@ -287,6 +389,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7))}),
+    "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
+                                     "reason": _enum("reason", SPEAKER_REASONS)}),
     "error": (Error, {"code": _enum("code", ERROR_CODES), "message": _text("message", 500),
                       "fatal": _bool("fatal"), "turn_id": _opt(_ident_check("turn_id"))}),
 }
@@ -329,6 +433,8 @@ def parse_client(text: str | bytes) -> ClientMessage:
     msg = _parse(text, _CLIENT)
     if isinstance(msg, TurnStart) and msg.input == "text" and not (msg.text or "").strip():
         raise _bad("text", "required and non-empty when input is 'text'")
+    if isinstance(msg, TurnStart) and msg.input == "game_timeout" and msg.text is not None:
+        raise _bad("text", "not permitted when input is 'game_timeout'")
     return msg
 
 
@@ -337,13 +443,27 @@ def parse_server(text: str | bytes) -> ServerMessage:
     return _parse(text, _SERVER)
 
 
+def _encode_value(v: Any) -> Any:
+    if isinstance(v, TurnSpeaker):
+        out: dict[str, Any] = {"account": v.account}
+        if v.check is not None:
+            out["check"] = _encode_value(v.check)
+        return out
+    if isinstance(v, InlineSpeakerCheck):
+        out = {"mixed": v.mixed}
+        if v.score is not None:
+            out["score"] = v.score
+        return out
+    return v
+
+
 def to_dict(msg: ClientMessage | ServerMessage) -> dict[str, Any]:
     """Wire form: ``type`` first, None fields omitted."""
     out: dict[str, Any] = {"type": msg.type}
     for f in fields(msg):
         v = getattr(msg, f.name)
         if f.name != "type" and v is not None:
-            out[f.name] = v
+            out[f.name] = _encode_value(v)
     return out
 
 

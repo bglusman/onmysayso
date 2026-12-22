@@ -131,10 +131,10 @@ async def test_play_before_join_is_an_error():
 
 # ---------------------------------------------------------------------------------------------- wiring and config
 
-def test_core_engine_and_participants_parse_and_default_to_the_session_and_nobody(raw):
+def test_explicit_legacy_engine_and_participants_parse(raw):
     c = parse_config(raw, ENV)
     assert c.engine == "session" and c.participants.members == {} and c.participants.shared == frozenset()
-    raw["agent"] = {"engine": "core"}
+    raw["agent"] = {"engine": "core", "brain": "shim"}
     raw["participants"] = {"adults": ["alice"], "children": ["kid"], "shared": ["kid"]}
     c = parse_config(raw, ENV)
     assert c.engine == "core" and c.participants.members["alice"][1] == Role.ADULT
@@ -163,6 +163,7 @@ def test_build_core_wires_the_site_services(cfg):
     core = build_core(cfg, ENV)
     assert core._stt._host == "192.0.2.20" and core._tts._voice == "librarian"
     assert isinstance(core._brain, ShimBrain)
+    assert core._brain._room == "" and build_core(cfg, ENV, room="!r:matrix.example")._brain._room == "!r:matrix.example"
 
 
 async def test_brain_sends_history_and_the_profile_and_joins_the_streamed_text():
@@ -191,6 +192,11 @@ async def test_brain_sends_history_and_the_profile_and_joins_the_streamed_text()
     assert out == "It is noon."
     assert seen["roles"] == [("system", "be brief"), ("user", "hi"), ("assistant", "hello"), ("user", "time?")]
     assert seen["extra"] == {"user": "teen"}
+    import dataclasses
+    await ShimBrain(LLM(), "be brief").reply("time?", [], dataclasses.replace(access_for(Tier.TEEN, None), person="@kid:matrix.example"))
+    assert seen["extra"] == {"user": "teen"}
+    await ShimBrain(LLM(), "be brief", "!room1:matrix.example").reply("time?", [], access_for(Tier.TEEN, None))
+    assert seen["extra"] == {"user": "teen", "metadata": {"room": "!room1:matrix.example"}}  # one memory session per room
 
 
 # ---------------------------------------------------------------------------------------------- raw PCM entry points
@@ -291,7 +297,7 @@ async def test_the_core_entrypoint_runs_the_transport_with_the_identity_the_job_
     core_cfg = dataclasses.replace(cfg, engine="core", tts_sample_rate=22050,
                                    participants=ParticipantDirectory({"alice": ("alice", Role.ADULT)}))
     monkeypatch.setattr(room_agent, "load_config", lambda *a, **k: core_cfg)
-    monkeypatch.setattr(room_agent, "build_core", lambda c: Core())
+    monkeypatch.setattr(room_agent, "build_core", lambda c, **_: Core())
     monkeypatch.setattr(room_agent.silero.VAD, "load", lambda: (_ for _ in ()).throw(AssertionError("session engine started")))
     ctx = Ctx()
     await room_agent.entrypoint(ctx)
@@ -355,12 +361,12 @@ def test_barge_in_is_off_by_default_and_the_switch_reaches_the_core(raw, cfg):
     from librarian_voice.transport import BargeIn, MuteWhilePlaying, Speaker
     SPEAKER = Speaker("a", Tier.ADULT)
     assert not cfg.barge_in and cfg.barge_in_ms == 250 and isinstance(build_core(cfg, ENV)._policy, MuteWhilePlaying)
-    raw["agent"] = {"barge_in": True, "barge_in_ms": 400}
+    raw["agent"] = {"brain": "shim", "barge_in": True, "barge_in_ms": 400}
     policy = build_core(parse_config(raw, ENV), ENV)._policy
     assert isinstance(policy, BargeIn)
     assert not policy.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=390, played_ms=900)  # the configured threshold
     assert policy.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=420, played_ms=900)
-    raw["agent"] = {"barge_in": True}
+    raw["agent"] = {"brain": "shim", "barge_in": True}
     default = build_core(parse_config(raw, ENV), ENV)._policy
     assert not default.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=240, played_ms=900)  # 250 ms default
     assert default.barge_in(SPEAKER, playing=True, speaking=True, speech_ms=270, played_ms=900)
@@ -370,12 +376,12 @@ def test_barge_in_is_off_by_default_and_the_switch_reaches_the_core(raw, cfg):
 
 
 def test_barge_in_without_the_core_engine_is_warned_about(raw, caplog):
-    raw["agent"] = {"barge_in": True}
+    raw["agent"] = {"brain": "shim", "engine": "session", "barge_in": True}
     with caplog.at_level("WARNING", logger="livekit_agent.config"):
         parse_config(raw, ENV)
     assert any("barge_in" in r.message and "session" in r.message for r in caplog.records)
     caplog.clear()
-    raw["agent"] = {"barge_in": True, "engine": "core"}
+    raw["agent"] = {"brain": "shim", "barge_in": True, "engine": "core"}
     with caplog.at_level("WARNING", logger="livekit_agent.config"):
         parse_config(raw, ENV)
     assert not caplog.records
@@ -383,11 +389,11 @@ def test_barge_in_without_the_core_engine_is_warned_about(raw, caplog):
 
 def test_the_echo_guard_is_configurable_and_reaches_the_core(raw, cfg):
     assert cfg.echo_guard_s == 0.3
-    raw["agent"] = {"echo_guard_ms": 750}
+    raw["agent"] = {"brain": "shim", "echo_guard_ms": 750}
     c = parse_config(raw, ENV)
     assert c.echo_guard_s == 0.75 and build_core(c, ENV)._guard_s == 0.75
     assert cfg.playout_timeout_s == 30.0 and build_core(cfg, ENV)._drain_timeout_s == 30.0
-    raw["agent"] = {"playout_timeout_s": 12}
+    raw["agent"] = {"brain": "shim", "playout_timeout_s": 12}
     assert build_core(parse_config(raw, ENV), ENV)._drain_timeout_s == 12.0
     raw["agent"] = {"playout_timeout_s": 0}
     with pytest.raises(ConfigError, match="playout_timeout_s"):

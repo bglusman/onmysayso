@@ -1,6 +1,7 @@
 """Every committed component manifest loads, and none carries an installation value (REVIEW.md: a private address,
 .local or .ts.net name in a committed manifest is a finding; infra_literals is report-only, so this test enforces it)."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -408,3 +409,28 @@ def test_every_secret_file_has_a_mode_check_that_repair_can_act_on():
         checked = {c["path"] for c in data.get("health", []) if c.get("fix") == "tighten-mode" and c.get("mode_max") == "0600"}
         missing += [s["path"] for s in data.get("install", []) if s["kind"] == "secret-file" and s["path"] not in checked]
     assert missing == []
+
+
+def test_the_core_venv_syncs_every_workspace_library_the_core_imports():
+    """The other direction: a library core-py imports but the install step omits starts fine in the repo and not on a host."""
+    root = Path(__file__).resolve().parents[1]
+    libraries = {p.parent.name for p in root.glob("libs/*/pyproject.toml")}
+    imported = set()
+    for source in root.glob("core-py/**/*.py"):
+        if "tests" in source.parts or ".venv" in source.parts:
+            continue
+        for module in re.findall(r"^\s*(?:from|import) (librarian_[a-z]+)", source.read_text(), re.M):
+            imported.add(module.replace("_", "-"))
+    data = tomllib.loads((root / "deploy/core/component.toml").read_text())
+    synced = {w for s in data["install"] if s["id"] == "venv" for argv in s["argv"] for i, w in enumerate(argv[1:], 1) if argv[i - 1] == "--package"}
+    # uv sync also installs what each selected member depends on: follow those edges
+    requires = {}
+    for project in [*root.glob("libs/*/pyproject.toml"), *root.glob("apps/*/pyproject.toml")]:
+        meta = tomllib.loads(project.read_text())["project"]
+        requires[meta["name"]] = {re.split(r"[\[<>=!~; ]", d, maxsplit=1)[0] for d in meta.get("dependencies", [])}
+    todo = list(synced)
+    while todo:
+        for dep in requires.get(todo.pop(), set()) - synced:
+            synced.add(dep)
+            todo.append(dep)
+    assert imported and (imported & libraries) - synced == set()

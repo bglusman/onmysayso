@@ -4,6 +4,7 @@ Site config: ``LIVEKIT_AGENT_CONFIG`` (a ``[matrix]`` section beside the rest); 
 
 from __future__ import annotations
 
+import os
 import argparse
 import asyncio
 import logging
@@ -12,6 +13,7 @@ import sys
 from collections.abc import Coroutine
 from typing import Any
 
+from librarian_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
 from livekit_agent.config import ConfigError, secret
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
@@ -76,6 +78,7 @@ async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> int:
 
 async def _run(mode: str, path: str | None) -> int:
     cfg, mcfg = load_matrix(path)
+    build_core(cfg)  # a missing token or unusable voice profiles stops the start, not the first call
     client = MatrixClient(mcfg.homeserver_url, secret(mcfg.access_token_env) or "",
                           extra_hosts=[mcfg.jwt_service_url] if mcfg.jwt_service_url else [])
     try:
@@ -95,6 +98,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", default=None, help="site config (default $LIVEKIT_AGENT_CONFIG)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    expire_at_startup(os.environ.get("LIBRARIAN_RAW_AUDIO_DIR"))
     try:
         sys.exit(asyncio.run(_run(a.mode, a.config)))
     except (ConfigError, MatrixError) as e:

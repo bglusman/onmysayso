@@ -67,6 +67,7 @@ class ToolContext:
     private: bool = False  # private turn: local LLM, no network tools, person visibility
     no_store: bool = False  # "off the record"
     guest: bool = False  # guest mode: nothing persisted, own session window only
+    person_visibility: bool = False
     child: bool = False  # child profile: guest HA read denylist, and no network tools (issue #2)
     turn_id: str = ""
     opener: Callable[..., Any] = urllib.request.urlopen  # web_search only; injectable for tests
@@ -354,15 +355,18 @@ def _remember(c: ToolContext, a: dict[str, Any]) -> str:
         return "This turn is off the record, so nothing was stored."
     if c.memory.name == "none":
         return "Memory is turned off (--memory none); nothing was stored."
-    vis = "person" if c.private else "household"
-    c.memory.append(Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id,
-                          visibility=vis))
-    return f"Remembered{' just for you' if c.private else ''}: {fact}"
+    vis = "person" if c.private or c.person_visibility else "household"
+    event = Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id, visibility=vis)
+    can_store = getattr(c.memory, "can_store", None)
+    if can_store is not None and not can_store(event):
+        return "I can't save that here, so nothing was stored."
+    c.memory.append(event)
+    return f"Remembered{' just for you' if c.private or c.person_visibility else ''}: {fact}"
 
 
 def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
     scope = a.get("scope") if a.get("scope") in ("session", "person", "household") else "person"
-    hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private, guest=c.guest), scope=scope, limit=5)
+    hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest), scope=scope, limit=5)
     if not hits:
         return "Nothing relevant found in memory."
     return json.dumps([{"kind": e.kind, "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.ts)),
@@ -372,7 +376,7 @@ def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
 def _forget(c: ToolContext, a: dict[str, Any]) -> str:
     what = str(a["what"])
     # local=c.private: a hosted turn may only forget (and so only learn of) household-visible items.
-    n = c.memory.forget({"query": what}, Viewer(c.user, local=c.private, guest=c.guest))
+    n = c.memory.forget({"query": what}, Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest))
     return f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}." if n else f"Nothing matched {what!r}."
 
 

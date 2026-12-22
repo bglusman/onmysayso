@@ -801,7 +801,10 @@ def session_for(url, hs, **kw):
 
     c = MatrixClient(url, TOKEN)
     ids = MatrixIdentities(c, ROOM, cfg.participants, (BOT, DEVICE), 0)
-    return CallSession(cfg, m, c, ROOM, ids, lambda _cfg: core, connect=connect), room, core, connected, c
+    def build(_cfg, **kw):
+        core.built_with = kw
+        return core
+    return CallSession(cfg, m, c, ROOM, ids, build, connect=connect), room, core, connected, c
 
 
 async def test_an_unencrypted_call_is_joined_when_allowed_publishes_membership_and_clears_it_on_stop():
@@ -815,6 +818,7 @@ async def test_an_unencrypted_call_is_joined_when_allowed_publishes_membership_a
             await asyncio.sleep(0.02)
         assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
         assert core.transports and room.published  # the core runs on the LiveKit transport
+        assert core.built_with == {"room": ROOM}  # the brain gets the room id (metadata.room: one memory session per room)
         live = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
         assert live and live[0]["content"]["application"] == "m.call"
         s.stop.set()
@@ -860,7 +864,7 @@ async def test_a_v12_room_without_a_power_levels_entry_is_joined_by_its_creator(
     hs.state[ROOM] = [_create("12", BOT)]  # v12: no power-levels event at all; the creator may send state
     async with serve(hs) as url:
         s, _, _, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
-        s._build_core = lambda _cfg: QuickCore()  # the call is over at once; what matters is that the join was allowed
+        s._build_core = lambda _cfg, **_: QuickCore()  # the call is over at once; what matters is that the join was allowed
         await asyncio.wait_for(s.run(), 5)
         await c.close()
     assert connected and s.joined and not s.refused and not s.failed
@@ -898,7 +902,7 @@ async def test_a_core_that_dies_ends_the_call_is_logged_by_type_only_and_clears_
     hs = FakeHomeserver()
     async with serve(hs) as url:
         s, room, _, _, c = session_for(url, hs, allow_unencrypted_rooms=True)
-        s._build_core = lambda _cfg: DyingCore()
+        s._build_core = lambda _cfg, **_: DyingCore()
         with caplog.at_level(logging.INFO, logger="livekit_agent.matrix"):
             await asyncio.wait_for(s.run(), 5)
         after = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
@@ -931,7 +935,7 @@ async def test_a_core_that_returns_normally_ends_the_call_cleanly_clears_the_mem
     hs = FakeHomeserver()
     async with serve(hs) as url:
         s, room, _, _, c = session_for(url, hs, allow_unencrypted_rooms=True)
-        s._build_core = lambda _cfg: QuickCore()
+        s._build_core = lambda _cfg, **_: QuickCore()
         await asyncio.wait_for(s.run(), 5)
         after = [e for e in hs.state[ROOM] if e["type"] == R.CALL_MEMBER]
         await c.close()
@@ -1330,7 +1334,7 @@ async def test_the_session_stops_the_core_before_it_clears_the_membership_and_le
                 finally:
                     order.append("core stopped")
 
-        s._build_core = lambda _cfg: Core()
+        s._build_core = lambda _cfg, **_: Core()
         room.disconnect = disconnect
         MembershipPublisher.stop = spy_stop
         try:
@@ -1590,7 +1594,7 @@ async def test_an_encryption_event_alone_wakes_the_running_call_and_makes_it_lea
         return room
 
     def factory(cfg, m, c, room_id, ids, build, keys):
-        s = CallSession(cfg, m, c, room_id, ids, lambda _c: core, keys, connect=connect)
+        s = CallSession(cfg, m, c, room_id, ids, lambda _c, **_: core, keys, connect=connect)
         sessions.append(s)
         return s
 
@@ -1854,7 +1858,7 @@ async def test_a_call_in_a_v12_room_is_joined_and_left_end_to_end():
         return room
 
     def factory(cfg, m, c, room_id, ids, build, keys):
-        s = CallSession(cfg, m, c, room_id, ids, lambda _c: core, keys, connect=connect)
+        s = CallSession(cfg, m, c, room_id, ids, lambda _c, **_: core, keys, connect=connect)
         sessions.append(s)
         return s
 

@@ -1,0 +1,458 @@
+"""Unit tests for ``librarian_tools.home`` (extracted home_assistant tool and 3-layer lock/cover gating)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any
+
+import pytest
+from librarian_tools.ha import AllowlistError, HaClient, HaError, check_conversation
+from librarian_tools.home import (
+    HOME_NAME_LIMIT,
+    HOME_TOOL,
+    LOCK_DOMAINS,
+    LOCK_WORDS,
+    REFUSED_LOCKS,
+    HomeTool,
+    closest_name,
+    home_schema,
+    rewrite_with_name,
+)
+
+STATES = [
+    {"entity_id": "sensor.garage_temp", "attributes": {"friendly_name": "Garage Temp"}},
+    {"entity_id": "climate.hallway", "attributes": {"friendly_name": "Hallway Thermostat"}},
+    {"entity_id": "light.office", "attributes": {"friendly_name": "Office Light"}},
+    {"entity_id": "light.kitchen", "attributes": {"friendly_name": "Kitchen Light"}},
+    {"entity_id": "cover.garage_door", "attributes": {"friendly_name": "Garage Door"}},
+    {"entity_id": "cover.sunroom_shade", "attributes": {"friendly_name": "Sunroom Shade"}},
+    {"entity_id": "lock.front_door", "attributes": {"friendly_name": "Front Door"}},
+    {"entity_id": "camera.porch", "attributes": {"friendly_name": "Porch Cam"}},
+    {"entity_id": "light.hidden", "attributes": {}},
+]
+
+NO_MATCH = {
+    "response": {
+        "response_type": "error",
+        "data": {"code": "no_intent_match"},
+        "speech": {"plain": {"speech": "Sorry, I couldn't understand that"}},
+    }
+}
+NO_TARGETS = {
+    "response": {
+        "response_type": "error",
+        "data": {"code": "no_valid_targets"},
+        "speech": {"plain": {"speech": "No valid targets"}},
+    }
+}
+
+
+class FakeHA(HaClient):
+    """In-memory HaClient subclass that records every ``_req`` call without network I/O."""
+
+    def __init__(
+        self,
+        *,
+        states: list[dict[str, Any]] | None = None,
+        replies: list[dict[str, Any]] | None = None,
+        fail_states: Exception | None = None,
+        fail_converse: Exception | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        super().__init__(token="ha-tok", url="http://127.0.0.1:18123", dry_run=dry_run)
+        self._states = list(STATES if states is None else states)
+        self._replies = iter(
+            replies
+            if replies is not None
+            else [
+                {
+                    "response": {
+                        "response_type": "action_done",
+                        "speech": {"plain": {"speech": "Done"}},
+                        "data": {"success": []},
+                    }
+                }
+            ]
+        )
+        self._fail_states = fail_states
+        self._fail_converse = fail_converse
+        self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        self.requests.append((method, path, body))
+        if method == "GET" and path == "/api/states":
+            if self._fail_states is not None:
+                raise self._fail_states
+            return self._states
+        if self._fail_converse is not None:
+            raise self._fail_converse
+        return next(self._replies)
+
+
+# -------------------------------------------------------------------- pure helpers (moved from skills.py)
+
+
+def test_closest_name_and_rewrite_with_name() -> None:
+    names = ["Hallway Thermostat", "Office Light", "Kitchen Light"]
+    assert closest_name("what is the thermostat set to?", names) == "Hallway Thermostat"
+    assert closest_name("turn on the office", names) == "Office Light"
+    # Tie (both contain "light") -> None; zero overlap -> None.
+    assert closest_name("turn on the light", names) is None
+    assert closest_name("open the pod bay doors", names) is None
+    assert closest_name("the of to in", names) is None
+
+    assert rewrite_with_name("what is the thermostat set to?", "Hallway Thermostat") == (
+        "what is the Hallway Thermostat set to?"
+    )
+    assert rewrite_with_name("turn on office light please", "Office Light") == "turn on Office Light please"
+    assert rewrite_with_name("nothing matches here", "Office Light") == "nothing matches here"
+
+
+def test_home_schema_puts_devices_at_end_with_stable_prefix() -> None:
+    base = home_schema()
+    assert base["type"] == "function"
+    assert base["function"]["name"] == HOME_TOOL
+    assert base["function"]["parameters"]["required"] == ["request"]
+    with_devs = home_schema("Hallway Thermostat; Office Light")
+    base_desc = base["function"]["description"]
+    with_desc = with_devs["function"]["description"]
+    assert with_desc.startswith(base_desc)
+    assert with_desc.endswith("Devices: Hallway Thermostat; Office Light.")
+
+
+# -------------------------------------------------------------------- refresh & background thread
+
+
+def test_refresh_keeps_old_list_on_failure_and_caps_at_limit(caplog: pytest.LogCaptureFixture) -> None:
+    ha = FakeHA()
+    tool = HomeTool(ha)
+    assert tool.refresh() == 6  # climate, 2 lights, 2 covers, 1 sensor; excludes lock, camera, unnamed
+    before = list(tool.names)
+    assert ("Hallway Thermostat", "climate") in before
+    assert ("Garage Door", "cover") in before
+    assert all(d not in ("lock", "camera") for _, d in before)
+
+    ha._fail_states = HaError("ha-tok secret-details")
+    with caplog.at_level(logging.WARNING):
+        assert tool.refresh() == 0
+    assert tool.names == before
+    assert "HaError" in caplog.text
+    assert "secret-details" not in caplog.text
+
+    many = [{"entity_id": f"light.l{i:03d}", "attributes": {"friendly_name": f"Lamp {i:03d}"}} for i in range(300)]
+    ha_many = FakeHA(states=many)
+    tool_many = HomeTool(ha_many)
+    assert tool_many.refresh() == HOME_NAME_LIMIT
+    assert len(tool_many.names) == HOME_NAME_LIMIT
+
+
+def test_start_refresh_runs_on_daemon_thread_and_stops_cleanly() -> None:
+    ha = FakeHA()
+    tool = HomeTool(ha)
+    stop = threading.Event()
+    th = tool.start_refresh(every=60.0, stop=stop)
+    assert th.daemon is True
+    deadline = time.monotonic() + 2.0
+    while not tool.names and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(tool.names) == 6
+    stop.set()
+    th.join(timeout=2.0)
+    assert not th.is_alive()
+
+
+# -------------------------------------------------------------------- run behavior, truncation, retries, errors
+
+
+def test_run_validates_request_truncates_and_handles_errors() -> None:
+    ha = FakeHA(
+        replies=[
+            {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "OK"}}, "data": {}}},
+            {"response": {"response_type": "error", "speech": {"plain": {"speech": "No such device"}}, "data": {}}},
+        ]
+    )
+    tool = HomeTool(ha)
+
+    for bad in ({}, {"request": ""}, {"request": "   "}, {"request": 123}, "not-a-dict"):
+        out = tool.run(bad, allow_locks=True)  # type: ignore[arg-type]
+        assert out == "error: missing argument(s) ['request']"
+    assert ha.requests == []
+
+    long_req = "turn on " + ("a" * 600)
+    assert tool.run({"request": long_req}, allow_locks=True) == "done: OK"
+    assert len(ha.requests) == 1
+    sent_body = ha.requests[0][2]
+    assert sent_body is not None and len(sent_body["text"]) == 500
+
+    assert tool.run({"request": "turn on mystery"}, allow_locks=True) == "failed: No such device"
+
+    ha_fail = FakeHA(fail_converse=HaError("sensitive-payload-and-token"))
+    tool_fail = HomeTool(ha_fail)
+    err_out = tool_fail.run({"request": "turn on office light"}, allow_locks=True)
+    assert err_out == "error: Home Assistant did not answer: HaError"
+    assert "sensitive-payload" not in err_out
+
+
+@pytest.mark.parametrize("miss_reply", [NO_MATCH, NO_TARGETS])
+def test_run_retries_once_on_name_miss_and_never_more_than_once(miss_reply: dict[str, Any]) -> None:
+    ha = FakeHA(
+        replies=[
+            miss_reply,
+            {"response": {"response_type": "query_answer", "speech": {"plain": {"speech": "It is 68"}}, "data": {}}},
+        ]
+    )
+    tool = HomeTool(ha)
+    tool.refresh()
+    out = tool.run({"request": "what is the thermostat set to?"}, allow_locks=False)
+    posts = [b["text"] for m, _, b in ha.requests if m == "POST" and b is not None]
+    assert posts == ["what is the thermostat set to?", "what is the Hallway Thermostat set to?"]
+    assert out == "done: It is 68"
+
+    # Never retries more than once even if second attempt also misses.
+    ha2 = FakeHA(replies=[miss_reply, miss_reply, miss_reply])
+    tool2 = HomeTool(ha2)
+    tool2.refresh()
+    out2 = tool2.run({"request": "what is the thermostat set to"}, allow_locks=False)
+    posts2 = [b["text"] for m, _, b in ha2.requests if m == "POST" and b is not None]
+    assert len(posts2) == 2
+    assert out2.startswith("failed:")
+
+
+# -------------------------------------------------------------------- Layer 1: schema offer gating
+
+
+def test_schema_hides_cover_and_lock_names_when_allow_locks_is_false() -> None:
+    assert LOCK_DOMAINS == ("lock", "cover")
+    ha = FakeHA()
+    tool = HomeTool(ha)
+    tool.refresh()
+
+    restricted_desc = tool.schema(allow_locks=False)["function"]["description"]
+    assert "Hallway Thermostat" in restricted_desc
+    assert "Office Light" in restricted_desc
+    assert "Kitchen Light" in restricted_desc
+    assert "Garage Temp" in restricted_desc
+    assert "Garage Door" not in restricted_desc
+    assert "Sunroom Shade" not in restricted_desc
+
+    full_desc = tool.schema(allow_locks=True)["function"]["description"]
+    assert "Garage Door" in full_desc
+    assert "Sunroom Shade" in full_desc
+    assert "Hallway Thermostat" in full_desc
+
+
+# -------------------------------------------------------------------- Layer 2: pre-screen (fail closed)
+
+
+EXPECTED_LOCK_WORDS = (
+    "lock", "unlock", "locked", "deadbolt", "door", "doors", "garage", "gate",
+    "cover", "covers", "shutter", "shutters", "blind", "blinds", "curtain", "curtains",
+    "awning", "open", "close", "shut",
+)
+
+
+def test_lock_words_constant_matches_design() -> None:
+    assert set(EXPECTED_LOCK_WORDS) == set(LOCK_WORDS)
+
+
+@pytest.mark.parametrize("word", EXPECTED_LOCK_WORDS)
+def test_prescreen_refuses_every_lock_word_without_calling_ha(word: str) -> None:
+    ha = FakeHA()
+    tool = HomeTool(ha)
+    tool.refresh()
+    ha.requests.clear()
+
+    out = tool.run({"request": f"please check the {word} now"}, allow_locks=False)
+    assert out == REFUSED_LOCKS
+    assert ha.requests == []
+
+
+def test_prescreen_refuses_cover_friendly_name_without_calling_ha_and_allows_when_permitted() -> None:
+    ha = FakeHA(
+        replies=[
+            {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Raised"}}, "data": {}}},
+            {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Opened"}}, "data": {}}},
+            {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Light on"}}, "data": {}}},
+        ]
+    )
+    tool = HomeTool(ha)
+    tool.refresh()
+    ha.requests.clear()
+
+    # Full cover friendly name ("Sunroom Shade") uses no words from LOCK_WORDS -> still refused.
+    assert tool.run({"request": "raise the sunroom shade"}, allow_locks=False) == REFUSED_LOCKS
+    # Partial unique token overlap ("shade") with exposed cover -> still refused.
+    assert tool.run({"request": "raise the shade"}, allow_locks=False) == REFUSED_LOCKS
+    # Zero HA conversation calls on refusals.
+    assert ha.requests == []
+
+    # With allow_locks=True, both cover name and lock words pass through to HA.
+    assert tool.run({"request": "raise the sunroom shade"}, allow_locks=True) == "done: Raised"
+    assert tool.run({"request": "open the garage door"}, allow_locks=True) == "done: Opened"
+    assert len(ha.requests) == 2
+
+    # Normal light request with allow_locks=False still reaches HA.
+    assert tool.run({"request": "turn on the kitchen light"}, allow_locks=False) == "done: Light on"
+    assert len(ha.requests) == 3
+
+
+def test_prescreen_allows_kitchen_light_even_when_kitchen_cover_exists() -> None:
+    states = [
+        {"entity_id": "light.kitchen", "attributes": {"friendly_name": "Kitchen Light"}},
+        {"entity_id": "cover.kitchen_shade", "attributes": {"friendly_name": "Kitchen Shade"}},
+    ]
+    ha = FakeHA(
+        states=states,
+        replies=[
+            {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Kitchen light on"}}, "data": {}}}
+        ],
+    )
+    tool = HomeTool(ha)
+    tool.refresh()
+    ha.requests.clear()
+
+    assert tool.run({"request": "turn on the kitchen light"}, allow_locks=False) == "done: Kitchen light on"
+    assert len(ha.requests) == 1
+    assert tool.run({"request": "raise the kitchen shade"}, allow_locks=False) == REFUSED_LOCKS
+    assert len(ha.requests) == 1
+
+
+# -------------------------------------------------------------------- Layer 3: post-check detection
+
+
+@pytest.mark.parametrize("entity_id", ["lock.front_door", "cover.garage_door"])
+def test_postcheck_warns_without_leaking_and_fails_on_restricted_target(
+    entity_id: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    reply = {
+        "response": {
+            "response_type": "action_done",
+            "speech": {"plain": {"speech": "Activated secret latch"}},
+            "data": {
+                "success": [
+                    {"name": "Target", "type": "entity", "id": entity_id},
+                    {"name": "Hallway", "type": "area", "id": "hallway"},
+                ]
+            },
+        }
+    }
+    ha = FakeHA(replies=[reply])
+    tool = HomeTool(ha)
+    with caplog.at_level(logging.WARNING):
+        out = tool.run({"request": "trigger the hallway entry"}, allow_locks=False)
+
+    assert out.startswith("failed:")
+    assert "do not retry" in out.lower()
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "home_lock_bypass" in r.getMessage()]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "1" in msg
+    assert entity_id not in msg
+    assert "hallway entry" not in msg
+    assert "secret latch" not in msg
+
+
+def test_postcheck_allows_light_targets_and_allows_locks_when_permitted(caplog: pytest.LogCaptureFixture) -> None:
+    light_reply = {
+        "response": {
+            "response_type": "action_done",
+            "speech": {"plain": {"speech": "Turned on"}},
+            "data": {"success": [{"name": "Kitchen Light", "type": "entity", "id": "light.kitchen"}]},
+        }
+    }
+    lock_reply = {
+        "response": {
+            "response_type": "action_done",
+            "speech": {"plain": {"speech": "Unlocked"}},
+            "data": {"success": [{"name": "Front Door", "type": "entity", "id": "lock.front_door"}]},
+        }
+    }
+    ha = FakeHA(replies=[light_reply, lock_reply])
+    tool = HomeTool(ha)
+    with caplog.at_level(logging.WARNING):
+        assert tool.run({"request": "turn on the kitchen light"}, allow_locks=False) == "done: Turned on"
+        assert tool.run({"request": "unlock the front door"}, allow_locks=True) == "done: Unlocked"
+    assert "home_lock_bypass" not in caplog.text
+
+
+# -------------------------------------------------------------------- HaClient.converse guard
+
+
+def test_check_conversation_pins_exact_path_and_agent_and_converse_extracts_targets() -> None:
+    check_conversation("/api/conversation/process", "conversation.home_assistant")
+    for bad_path, bad_agent in (
+        ("/api/conversation/process", "conversation.librarian"),
+        ("/api/services/lock/unlock", "conversation.home_assistant"),
+        ("/api/conversation/process/", "conversation.home_assistant"),
+    ):
+        with pytest.raises(AllowlistError):
+            check_conversation(bad_path, bad_agent)
+
+    ha = FakeHA(
+        replies=[
+            {
+                "response": {
+                    "response_type": "action_done",
+                    "speech": {"plain": {"speech": "Done"}},
+                    "data": {
+                        "code": None,
+                        "success": [
+                            {"type": "entity", "id": "light.office"},
+                            {"type": "area", "id": "office"},
+                        ],
+                    },
+                }
+            }
+        ]
+    )
+    res = ha.converse("turn on office light")
+    assert res["ok"] is True
+    assert res["speech"] == "Done"
+    assert res["targets"] == ["light.office"]
+    assert ha.requests == [
+        (
+            "POST",
+            "/api/conversation/process",
+            {"text": "turn on office light", "language": "en", "agent_id": "conversation.home_assistant"},
+        )
+    ]
+
+    dry = FakeHA(dry_run=True)
+    dry_res = dry.converse("turn on office light")
+    assert dry_res["ok"] is True and dry_res["targets"] == []
+    assert dry.requests == [] and len(dry.calls) == 1
+
+
+def test_refresh_screens_restricted_names_it_never_offers() -> None:
+    states = [
+        {"entity_id": "lock.front_bolt", "attributes": {"friendly_name": "Front Bolt"}},
+        {"entity_id": "person.alex", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "device_tracker.phone", "attributes": {"friendly_name": "Sam phone"}},
+        {"entity_id": "light.alex_lamp", "attributes": {"friendly_name": "Alex lamp"}},
+    ]
+    ha = FakeHA(states=states)
+    tool = HomeTool(ha)
+    tool.refresh()
+    for request in ("turn off the front bolt", "release the front bolt"):
+        assert tool.run({"request": request}, allow_locks=False).startswith("refused"), request
+    for request in ("where is Alex", "where is Sam's phone"):
+        assert tool.run({"request": request}, allow_locks=False, allow_people=False).startswith("refused"), request
+    assert [r for r in ha.requests if r[0] == "POST"] == []
+    assert not tool.run({"request": "turn on the Alex lamp"}, allow_locks=False, allow_people=False).startswith("refused")
+    assert tool.run({"request": "is Alex near the lamp"}, allow_locks=False, allow_people=False).startswith("refused")
+    both = {"request": "turn on the Alex lamp and find Alex"}
+    assert tool.run(both, allow_locks=False, allow_people=False).startswith("refused")
+    description = tool.schema(allow_locks=True)["function"]["description"]
+    assert "Alex lamp" in description and "Front Bolt" not in description and "Sam phone" not in description
+
+
+def test_nothing_restricted_is_forwarded_before_the_names_are_known() -> None:
+    ha = FakeHA(fail_states=HaError("still booting"))
+    tool = HomeTool(ha)
+    assert tool.refresh() == 0
+    assert tool.run({"request": "is Alex home"}, allow_locks=False, allow_people=False).startswith("refused")
+    assert [r for r in ha.requests if r[0] == "POST"] == []
+    ha._fail_states = None
+    assert not tool.run({"request": "turn on the office light"}, allow_locks=False).startswith("refused")

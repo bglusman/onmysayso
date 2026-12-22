@@ -40,6 +40,15 @@ class SpeakerStream:
     frames: AsyncIterator[bytes]
 
 
+@dataclass(frozen=True)
+class TurnCheck:
+    """Per-turn voice check result. ``pcm`` is the audio to transcribe (filtered when ``mixed``)."""
+
+    score: float | None
+    mixed: bool
+    pcm: bytes
+
+
 class Transport(ABC):
     """A call the core talks in. One reply voice out, one stream per speaker in."""
 

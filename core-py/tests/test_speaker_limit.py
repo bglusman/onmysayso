@@ -1,0 +1,84 @@
+"""A gateway's speaker ceiling lowers the core's and never raises it; guests and children get no home questions."""
+import sys
+from pathlib import Path
+
+import pytest
+
+from librarian_tools.home import HomeTool
+from librarian_voice.speakerid.access import PROFILES, Cap
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from household.authority import dispatch_tool, offered_tools
+from household.gateway import SlotState, SlotView
+from household.policy import decide_turn
+from household.timers import DeviceTimers, PersistentTimerScheduler, timer_scope
+
+
+def _decide(ceiling: str, limit: str | None, *, guest_hint: bool = False):
+    slot = SlotView(account="@a:example.org", state=SlotState.IDENTIFIED, person="Alex", ceiling=ceiling,
+                    caps=PROFILES["adult"])
+    return decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=guest_hint, speaker=slot, limit=limit)
+
+
+@pytest.mark.parametrize("ceiling", ["adult", "teen", "child", "household", "guest", "unknown"])
+@pytest.mark.parametrize("limit", ["teen", "restricted"])
+def test_a_limit_never_adds_a_capability(ceiling: str, limit: str) -> None:
+    before, after = _decide(ceiling, None), _decide(ceiling, limit)
+    assert after.access.caps & ~before.access.caps == Cap(0)
+    assert after.guest or not before.guest
+
+
+def test_what_each_limit_leaves() -> None:
+    restricted = _decide("adult", "restricted")
+    assert restricted.access.caps == PROFILES["unknown"] and restricted.child and restricted.person == "Alex"
+    teen = _decide("adult", "teen")
+    assert teen.access.profile == "teen" and not teen.allows(Cap.WEB_EGRESS)
+
+
+@pytest.mark.parametrize("decision", [_decide("adult", None, guest_hint=True), _decide("child", None)],
+                         ids=["guest", "child"])
+def test_guest_and_child_home_questions_are_refused_at_dispatch(decision) -> None:
+    class Ha:
+        def __init__(self) -> None:
+            self.asked: list[str] = []
+
+        def converse(self, request):
+            self.asked.append(request)
+            return {"ok": True, "speech": "ok", "targets": []}
+
+    ha = Ha()
+    home = HomeTool(ha)
+    home.names = [("Office light", "light"), ("Alex", "person"), ("Porch", "camera")]
+    home.screen_names = []
+    ctx = type("Ctx", (), {"assistant": type("A", (), {"home": home})()})()
+    out = dispatch_tool("home_assistant", {"request": "where is Alex"}, ctx, decision=decision)
+    assert out.startswith("refused") and ha.asked == []
+    offered = [t for t in offered_tools(decision=decision, home=home) if t.name == "home_assistant"]
+    assert decision.allows(Cap.DEVICE_CONTROL) == bool(offered)
+    if offered:
+        described = offered[0].schema()["function"]["description"]
+        assert "Alex" not in described and "Porch" not in described
+    control = _decide("adult", None)
+    assert dispatch_tool("home_assistant", {"request": "where is Alex"}, ctx, decision=control).startswith("done")
+
+
+def test_an_adult_lowered_to_teen_gets_no_private_memory_a_teen_does() -> None:
+    assert not _decide("adult", "teen").own_private_reader
+    assert timer_scope(decision=_decide("adult", "teen")) == ("alex", True), "no sight of the adult's timer labels"
+    assert timer_scope(decision=_decide("teen", "teen")) == ("alex", False)
+    assert _decide("teen", "teen").own_private_reader and _decide("teen", None).own_private_reader
+
+
+def test_a_quiet_view_neither_reads_nor_cancels_a_fuller_views_timers(tmp_path: Path) -> None:
+    scheduler = PersistentTimerScheduler(tmp_path / "t.sqlite")
+    scheduler.set_timer("d", 600, "private errand", owner="alex", quiet=False)
+    quiet = DeviceTimers(scheduler, "d", "alex", True)
+    assert quiet.remaining() and "errand" not in str(quiet.remaining())
+    assert quiet.cancel_all() == 0 and scheduler.pending_ids("d", owner="alex")
+    assert DeviceTimers(scheduler, "d", "alex", False).cancel_all() == 1
+
+
+@pytest.mark.parametrize("hint", ["teen", "restricted"])
+def test_a_speaker_limit_from_a_device_record_is_a_guest_turn(hint: str) -> None:
+    decision = decide_turn(ceiling="adult", user="Alex", mode="normal", guest_hint=False, limit=hint)
+    assert decision.guest and not decision.allows(Cap.MEMORY_READ)

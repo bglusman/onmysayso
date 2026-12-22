@@ -61,10 +61,23 @@ def check_allowed(entity_id: str, service: str, allowlist: frozenset[str] = OFFI
 
 
 def check_announce(path: str) -> None:
-    """Raise AllowlistError unless ``path`` is one announcement service call: notify.<name> or tts.speak. The only
-    non-light write the client makes; the targets themselves come from the site's configuration."""
-    if not re.fullmatch(r"/api/services/(?:notify/[a-z0-9_]{1,80}|tts/speak)", path or ""):
+    """Raise AllowlistError unless ``path`` is one announcement service call: notify.<name>, tts.speak, or
+    media_player.media_pause/media_play. The only non-light writes the client makes; the targets themselves come
+    from the site's configuration."""
+    if not re.fullmatch(r"/api/services/(?:notify/[a-z0-9_]{1,80}|tts/speak|media_player/media_(?:pause|play))",
+                        path or ""):
         raise AllowlistError(f"{path!r} is not an announcement service call")
+
+
+CONVERSATION_PATH = "/api/conversation/process"
+CONVERSATION_AGENT = "conversation.home_assistant"
+
+
+def check_conversation(path: str, agent_id: str) -> None:
+    """Raise AllowlistError unless this is the one conversation call the client makes: Home Assistant's own built-in agent
+    (never an agent that calls back into the shim) at the exact conversation path."""
+    if path != CONVERSATION_PATH or agent_id != CONVERSATION_AGENT:
+        raise AllowlistError(f"{path!r} with agent {agent_id!r} is not the Home Assistant conversation call")
 
 
 def check_readable(entity_id: str, read_allowlist: frozenset[str] = READ_ALLOWLIST,
@@ -148,6 +161,66 @@ class HaClient:
         """Read-only GET of one entity's state."""
         return self._req("GET", f"/api/states/{entity_id}")
 
+    def converse(self, text: str) -> dict[str, Any]:
+        """Hand one request to Home Assistant's own built-in conversation agent (never an agent that calls back into the
+        shim). Returns ``{"ok": bool, "speech": str, "code": Any, "targets": list[str]}``. Dry run sends nothing."""
+        check_conversation("/api/conversation/process", "conversation.home_assistant")
+        if self.dry_run:
+            self.calls.append({"path": "/api/conversation/process", "dry_run": True})
+            return {"ok": True, "speech": "(dry run: nothing was sent to Home Assistant)", "code": None, "targets": []}
+        out = self._req("POST", "/api/conversation/process", {"text": text, "language": "en",
+                                                                    "agent_id": "conversation.home_assistant"})
+        resp = (out or {}).get("response") if isinstance(out, dict) else None
+        if not isinstance(resp, dict):
+            raise HaError("conversation reply had no response")
+        speech = (((resp.get("speech") or {}).get("plain") or {}).get("speech")) or ""
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        code = data.get("code")
+        success = data.get("success")
+        targets = [
+            item["id"]
+            for item in (success if isinstance(success, list) else [])
+            if isinstance(item, dict) and item.get("type") == "entity" and isinstance(item.get("id"), str)
+        ]
+        return {
+            "ok": resp.get("response_type") in ("action_done", "query_answer"),
+            "speech": str(speech),
+            "code": code,
+            "targets": targets,
+        }
+
+    EXPOSED_DOMAINS = ("climate", "light", "cover", "media_player", "switch", "scene", "fan", "sensor")  # locks, cameras, people: never
+
+    def exposed_names(self, limit: int = 150) -> list[tuple[str, str]]:
+        """(friendly name, domain) of the devices the voice agent may be told about, in a fixed order (domain priority, then
+        name), at most ``limit``. A read-only GET of every state; names only, never states or attributes."""
+        states = self._req("GET", "/api/states")
+        if not isinstance(states, list):
+            raise HaError("states did not return a list")
+        found = []
+        for st in states:
+            eid = st.get("entity_id", "") if isinstance(st, dict) else ""
+            domain = eid.split(".", 1)[0]
+            name = ((st.get("attributes") or {}).get("friendly_name") or "").strip() if isinstance(st, dict) else ""
+            if domain in self.EXPOSED_DOMAINS and name:
+                found.append((self.EXPOSED_DOMAINS.index(domain), name, domain))
+        return [(n, d) for _, n, d in sorted(found)[:limit]]
+
+    def restricted_names(self) -> list[tuple[str, str]]:
+        """(friendly name, domain) of locks, covers, the alarm, cameras and people. For screening requests only: these
+        names are never offered to a model."""
+        states = self._req("GET", "/api/states")
+        if not isinstance(states, list):
+            raise HaError("states did not return a list")
+        found = []
+        for st in states:
+            eid = st.get("entity_id", "") if isinstance(st, dict) else ""
+            domain = eid.split(".", 1)[0]
+            name = ((st.get("attributes") or {}).get("friendly_name") or "").strip() if isinstance(st, dict) else ""
+            if domain in RESTRICTED_READ_DOMAINS | {"cover"} and name:
+                found.append((name, domain))
+        return found
+
     def area_lights(self, area: str) -> list[str]:
         """Light entity IDs in the HA area named ``area`` (case-insensitive). Read-only: it renders a template,
         which changes nothing. The name is a plain lowercase room word, never free text."""
@@ -175,6 +248,18 @@ class HaClient:
             raise AllowlistError("tts.speak needs a tts.<engine> entity and a media_player.<name> entity")
         return self._announce("/api/services/tts/speak", {"entity_id": tts_entity, "media_player_entity_id": media_player,
                                                           "message": message})
+
+    def media_pause(self, media_player: str) -> dict[str, Any]:
+        """Pause ``media_player`` (``media_player.<name>``) before a spoken announcement."""
+        if not re.fullmatch(r"media_player\.[a-z0-9_]{1,80}", media_player or ""):
+            raise AllowlistError(f"{media_player!r} is not a media_player entity")
+        return self._announce("/api/services/media_player/media_pause", {"entity_id": media_player})
+
+    def media_play(self, media_player: str) -> dict[str, Any]:
+        """Resume ``media_player`` (``media_player.<name>``) after a spoken announcement."""
+        if not re.fullmatch(r"media_player\.[a-z0-9_]{1,80}", media_player or ""):
+            raise AllowlistError(f"{media_player!r} is not a media_player entity")
+        return self._announce("/api/services/media_player/media_play", {"entity_id": media_player})
 
     def _announce(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         check_announce(path)

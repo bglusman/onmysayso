@@ -1,0 +1,572 @@
+"""CoreBrain: gateway WebSocket client of ``core-py``.
+
+One WebSocket connection per ``(room, account)``, opened lazily on the account's first turn and closed when the
+speaker leaves. The core owns identity, policy, history, memory and tools; ``history`` passed into ``reply()`` is
+ignored. Speaks the client protocol v1 over ``aiohttp``. Logs only ids, hashed account prefixes, scores, outcomes, and error types — never utterance or
+reply text, clear account strings, or tokens.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import ipaddress
+import json
+import logging
+from typing import Any
+
+import aiohttp
+from librarian_protocol import messages as m
+from librarian_voice.speakerid.access import TurnAccess
+from librarian_voice.speakerid.policy import Tier
+from librarian_voice.transport.access import access_for
+from librarian_voice.transport.types import TurnCheck
+
+from livekit_agent.config import CoreConfig, _ip_on_house_network
+
+log = logging.getLogger("livekit_agent.core_brain")
+
+DEFAULT_MAX_TEXT_FRAME_BYTES = 16384
+_WS_MAX_MSG_BYTES = 65536
+
+SPOKEN_ERRORS: dict[str, str] = {
+    "core_down": "I can't reach the Librarian core right now.",
+    "core_error": "Sorry, the Librarian core had trouble answering that.",
+    "core_old": "The Librarian core needs an update before I can answer here.",
+    "not_identified": "I couldn't verify your account with the Librarian core.",
+}
+
+
+class CoreProtocolError(RuntimeError):
+    """Raised when the core does not advertise required gateway features (e.g. ``speaker_attestation``)."""
+
+
+class _CoreConnectionError(RuntimeError):
+    """Transport failure or malformed/oversize server frame on a core connection."""
+
+
+class _CoreNotIdentifiedError(RuntimeError):
+    """The core refused ``speaker.identify`` for this account."""
+
+
+def account_tag(account: str) -> str:
+    """First 12 hex chars of SHA-256 of ``account`` for privacy-preserving logs."""
+    return hashlib.sha256(account.encode("utf-8")).hexdigest()[:12]
+
+
+def _require_local_peer(response: Any) -> None:
+    connection = getattr(response, "connection", None)
+    transport = getattr(connection, "transport", None)
+    peer = transport.get_extra_info("peername") if transport is not None else None
+    try:
+        address = ipaddress.ip_address(peer[0])
+    except (ValueError, TypeError, IndexError):
+        raise _CoreConnectionError("core WebSocket peer address unavailable") from None
+    if not _ip_on_house_network(address):
+        raise _CoreConnectionError("core WebSocket peer is outside the house network")
+
+
+FULL_CAPS = access_for(Tier.ADULT, None).caps
+
+
+def _limit_for(access: TurnAccess) -> str | None:
+    """The ceiling to send with the turn: the core grants an attested account its own, so what [participants] (or this
+    voice) withholds has to travel with the turn."""
+    if access.caps & FULL_CAPS == FULL_CAPS:
+        return None
+    return "teen" if access.profile == "teen" else "restricted"
+
+
+class _CoreClient:
+    """One persistent gateway WebSocket connection for one ``(room, account)`` pair."""
+
+    def __init__(
+        self,
+        cfg: CoreConfig,
+        token: str,
+        room: str,
+        account: str,
+        get_session: Any,
+    ) -> None:
+        self._cfg = cfg
+        self._token = token
+        self._room = room
+        self._account = account
+        self._get_session = get_session
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._turn_lock = asyncio.Lock()
+        self._state_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._turn_q: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._active_turn_id: str | None = None
+        self._turn_seq = 0
+        self._last_turn_id: str | None = None
+        self._demoted = False
+        self._identified = False
+        self._limit: str | None = "restricted"  # until a turn says otherwise
+        self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
+
+    @property
+    def last_turn_id(self) -> str | None:
+        return self._last_turn_id
+
+    async def close(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None and not ws.closed:
+            with contextlib.suppress(aiohttp.ClientError, OSError):
+                await ws.close()
+        task = self._reader_task
+        self._reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _drain_state_q(self) -> None:
+        while not self._state_q.empty():
+            try:
+                self._state_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
+        await self.close()
+        self._identified = False
+        self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
+        self._drain_state_q()
+
+        session: aiohttp.ClientSession = self._get_session()
+        timeout_s = self._cfg.connect_timeout_s
+        ws = await asyncio.wait_for(
+            session.ws_connect(self._cfg.url, max_msg_size=_WS_MAX_MSG_BYTES, autoping=True),
+            timeout=timeout_s,
+        )
+        try:
+            # aiohttp can follow redirects during the WebSocket handshake.
+            # Check before sending the gateway token, including for injected
+            # sessions that do not have our redirect-rejection trace.
+            response = getattr(ws, "_response", None)
+            if response is None or getattr(response, "history", None) is None or response.history:
+                raise _CoreConnectionError("redirected or unverifiable WebSocket handshake")
+            _require_local_peer(response)
+            hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
+                            client_kind="satellite", room=self._room or None)
+            await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
+
+            raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
+            if raw_msg.type != aiohttp.WSMsgType.TEXT:
+                raise _CoreConnectionError("expected text hello.ok frame")
+            raw_text = raw_msg.data
+            if len(raw_text.encode("utf-8")) > self._max_text_bytes:
+                raise _CoreConnectionError("oversize hello.ok frame")
+            try:
+                data = json.loads(raw_text)
+            except ValueError as exc:
+                raise _CoreConnectionError("malformed JSON in hello.ok") from exc
+            if not isinstance(data, dict):
+                raise _CoreConnectionError("hello.ok must be an object")
+            if data.get("type") == "error":
+                raise _CoreConnectionError(f"hello rejected: {data.get('code')}")
+            if data.get("type") != "hello.ok":
+                raise _CoreConnectionError("expected hello.ok")
+
+            features = data.get("features")
+            if not isinstance(features, list) or "speaker_attestation" not in features:
+                raise CoreProtocolError("core does not support speaker attestation (upgrade core-py)")
+
+            limits = data.get("limits")
+            if isinstance(limits, dict):
+                lim_text = limits.get("max_text_frame_bytes")
+                if isinstance(lim_text, (int, float)) and not isinstance(lim_text, bool) and lim_text >= 256:
+                    self._max_text_bytes = min(int(lim_text), _WS_MAX_MSG_BYTES)
+        except Exception:
+            await ws.close()
+            raise
+
+        self._ws = ws
+        self._reader_task = asyncio.create_task(self._reader(ws))
+        if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
+            ok = await self._identify(score=check.score, method="voice", timeout_s=timeout_s)
+        else:
+            ok = await self._identify(score=None, method="account", timeout_s=timeout_s)
+        if not ok:
+            await self.close()
+            raise _CoreNotIdentifiedError("speaker.identify refused")
+
+    async def _identify(self, *, score: float | None, method: str, timeout_s: float) -> bool:
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise _CoreConnectionError("socket not open for identify")
+        self._drain_state_q()
+        frame = m.SpeakerIdentify(account=self._account, score=score, method=method)
+        await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=timeout_s)
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise TimeoutError("timed out waiting for speaker.state")
+            item = await asyncio.wait_for(self._state_q.get(), timeout=rem)
+            if item is None:
+                raise _CoreConnectionError("connection closed during speaker.identify")
+            if item.get("type") == "error":
+                raise _CoreConnectionError(f"error during speaker.identify: {item.get('code')}")
+            if item.get("type") == "speaker.state" and item.get("account") == self._account:
+                state = item.get("state")
+                reason = item.get("reason")
+                if state == "identified" and reason != "identify_refused":
+                    self._identified = True
+                    self._demoted = False
+                    log.info(
+                        "core identify acct=%s method=%s score=%s outcome=identified",
+                        account_tag(self._account),
+                        method,
+                        score,
+                    )
+                    return True
+                log.warning(
+                    "core identify acct=%s method=%s score=%s outcome=%s",
+                    account_tag(self._account),
+                    method,
+                    score,
+                    reason,
+                )
+                return False
+
+    async def _reader(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    raw = msg.data
+                    if len(raw.encode("utf-8")) > self._max_text_bytes:
+                        log.warning("core oversize frame acct=%s: closing", account_tag(self._account))
+                        await ws.close()
+                        return
+                    try:
+                        data = json.loads(raw)
+                    except ValueError:
+                        log.warning("core malformed JSON frame acct=%s: closing", account_tag(self._account))
+                        await ws.close()
+                        return
+                    if not isinstance(data, dict) or not isinstance(data.get("type"), str):
+                        log.warning("core invalid frame shape acct=%s: closing", account_tag(self._account))
+                        await ws.close()
+                        return
+                    if not self._dispatch_server_msg(data):
+                        log.warning("core malformed message acct=%s: closing", account_tag(self._account))
+                        await ws.close()
+                        return
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    return
+                else:
+                    log.warning("core unexpected frame type=%s acct=%s: closing", msg.type, account_tag(self._account))
+                    await ws.close()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, OSError) as exc:
+            log.warning("core reader error acct=%s: %s", account_tag(self._account), type(exc).__name__)
+        finally:
+            if self._ws is ws:
+                self._ws = None
+            self._state_q.put_nowait(None)
+            if self._turn_q is not None:
+                self._turn_q.put_nowait(None)
+
+    def _dispatch_server_msg(self, data: dict[str, Any]) -> bool:
+        mtype = data["type"]
+        if mtype == "speaker.state":
+            acct = data.get("account")
+            state = data.get("state")
+            reason = data.get("reason")
+            if not isinstance(acct, str) or state not in ("identified", "unknown") or not isinstance(reason, str):
+                return False
+            if acct == self._account:
+                if state == "unknown":
+                    self._demoted = True
+                    self._identified = False
+                    log.info("core speaker.state acct=%s state=unknown reason=%s", account_tag(self._account), reason)
+                else:
+                    self._demoted = False
+                    self._identified = True
+                self._state_q.put_nowait(data)
+            return True
+        if mtype == "reply.text":
+            if not isinstance(data.get("turn_id"), str) or not isinstance(data.get("delta"), str):
+                return False
+            if self._turn_q is not None and data["turn_id"] == self._active_turn_id:
+                self._turn_q.put_nowait(data)
+            return True
+        if mtype == "reply.done":
+            if not isinstance(data.get("turn_id"), str) or not isinstance(data.get("reason"), str):
+                return False
+            if self._turn_q is not None and data["turn_id"] == self._active_turn_id:
+                self._turn_q.put_nowait(data)
+            return True
+        if mtype == "error":
+            if not isinstance(data.get("code"), str):
+                return False
+            if data.get("fatal"):
+                self._state_q.put_nowait(data)
+                if self._turn_q is not None:
+                    self._turn_q.put_nowait(data)
+            elif self._turn_q is not None and data.get("turn_id") in (self._active_turn_id, None):
+                self._turn_q.put_nowait(data)
+            return True
+        # Other server messages (mode, transcript.final, notify, future types) are ignored.
+        return True
+
+    async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
+                   limit: str | None = "keep") -> str:
+        """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
+        async with self._turn_lock:
+            if limit != "keep":  # under the lock: a queued turn must not change the one being sent
+                self._limit = limit
+            if self._ws is None or self._ws.closed:
+                try:
+                    await self._connect_and_identify(check)
+                except _CoreNotIdentifiedError:
+                    return SPOKEN_ERRORS["not_identified"]
+
+            if self._demoted:
+                if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
+                    ok = await self._identify(
+                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s
+                    )
+                    if not ok:
+                        return SPOKEN_ERRORS["not_identified"]
+
+            ws = self._ws
+            if ws is None or ws.closed:
+                raise _CoreConnectionError("connection closed before turn.start")
+
+            self._turn_seq += 1
+            turn_id = f"t-{self._turn_seq}"
+            self._last_turn_id = turn_id
+
+            speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
+                score=check.score, mixed=bool(check.mixed)) if check is not None else None)
+            start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
+                                      text=None if game_timeout else text, speaker=speaker_block,
+                                      privacy_hint=self._limit)
+
+            turn_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            self._active_turn_id = turn_id
+            self._turn_q = turn_q
+            parts: list[str] = []
+            try:
+                await asyncio.wait_for(
+                    ws.send_str(m.encode(start_frame)),
+                    timeout=self._cfg.turn_timeout_s,
+                )
+                deadline = asyncio.get_running_loop().time() + self._cfg.turn_timeout_s
+                while True:
+                    rem = deadline - asyncio.get_running_loop().time()
+                    if rem <= 0:
+                        raise TimeoutError("turn_timeout_s exceeded")
+                    item = await asyncio.wait_for(turn_q.get(), timeout=rem)
+                    if item is None:
+                        raise _CoreConnectionError("connection closed mid-turn")
+                    mtype = item["type"]
+                    if mtype == "reply.text":
+                        parts.append(item["delta"])
+                    elif mtype == "reply.done":
+                        reason = item["reason"]
+                        log.info(
+                            "core turn=%s acct=%s done=%s score=%s",
+                            turn_id,
+                            account_tag(self._account),
+                            reason,
+                            check.score if check is not None else None,
+                        )
+                        if reason == "complete":
+                            # A completed game turn can deliberately contain no reply.text:
+                            # the umpire stays silent after a valid question.
+                            return "".join(parts).strip()
+                        return SPOKEN_ERRORS["core_error"]
+                    elif mtype == "error":
+                        if item.get("fatal"):
+                            await self.close()
+                            raise _CoreConnectionError(f"fatal error mid-turn: {item.get('code')}")
+                        log.warning(
+                            "core turn=%s acct=%s error=%s",
+                            turn_id,
+                            account_tag(self._account),
+                            item.get("code"),
+                        )
+                        if item.get("code") != "internal":
+                            return SPOKEN_ERRORS["core_error"]
+            except TimeoutError:
+                log.warning("core turn=%s acct=%s timed out after %gs", turn_id, account_tag(self._account), self._cfg.turn_timeout_s)
+                await self._cancel_turn(ws, turn_id, turn_q)
+                return SPOKEN_ERRORS["core_error"]
+            finally:
+                self._active_turn_id = None
+                self._turn_q = None
+
+    async def _cancel_turn(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        turn_id: str,
+        turn_q: asyncio.Queue[dict[str, Any] | None],
+    ) -> None:
+        if ws.closed:
+            return
+        try:
+            cancel_frame = m.TurnCancel(turn_id=turn_id)
+            await asyncio.wait_for(ws.send_str(m.encode(cancel_frame)), timeout=1.0)
+            # Drain until reply.done{cancelled} arrives so the socket stays clean for the next turn.
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while True:
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    await self.close()
+                    return
+                item = await asyncio.wait_for(turn_q.get(), timeout=rem)
+                if item is None or item.get("type") == "reply.done":
+                    return
+        except (aiohttp.ClientError, OSError, TimeoutError):
+            await self.close()
+
+    async def send_check(self, turn_id: str, check: TurnCheck) -> None:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return
+        frame = m.SpeakerCheck(turn_id=turn_id, account=self._account,
+                               score=check.score, mixed=bool(check.mixed))
+        try:
+            await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=self._cfg.connect_timeout_s)
+            log.info(
+                "core speaker.check turn=%s acct=%s score=%s mixed=%s",
+                turn_id,
+                account_tag(self._account),
+                check.score,
+                bool(check.mixed),
+            )
+        except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+            log.warning("core speaker.check failed turn=%s acct=%s: %s", turn_id, account_tag(self._account), type(exc).__name__)
+
+
+class CoreBrain:
+    """``Brain`` implementation backed by ``core-py`` over gateway WebSockets (one connection per ``(room, account)``)."""
+
+    accepts_check = True
+
+    def __init__(
+        self,
+        core_cfg: CoreConfig,
+        token: str,
+        room: str = "",
+        *,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self._cfg = core_cfg
+        self._token = token
+        self._room = room
+        self._session = session
+        self._owns_session = session is None
+        self._clients: dict[str, _CoreClient] = {}
+        self._last_turns: dict[str, tuple[str, str]] = {}
+
+    def __repr__(self) -> str:
+        room_tag = account_tag(self._room) if self._room else "-"
+        return f"CoreBrain(url={self._cfg.url!r}, device_id={self._cfg.device_id!r}, room_tag={room_tag!r})"
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            trace = aiohttp.TraceConfig()
+
+            async def refuse_redirect(_session: Any, _context: Any, _params: Any) -> None:
+                raise _CoreConnectionError("core WebSocket redirect refused")
+
+            trace.on_request_redirect.append(refuse_redirect)
+            self._session = aiohttp.ClientSession(trace_configs=[trace], trust_env=False)
+            self._owns_session = True
+        if self._session.trust_env or getattr(self._session, "_default_proxy", None) is not None:
+            raise _CoreConnectionError("core WebSocket sessions cannot use a proxy")
+        return self._session
+
+    def _client_for(self, account_key: str) -> _CoreClient:
+        client = self._clients.get(account_key)
+        if client is None:
+            client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session)
+            self._clients[account_key] = client
+        return client
+
+    def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
+        return self._last_turns.get(identity.strip().lower())
+
+    async def reply(
+        self,
+        text: str,
+        history: list[dict[str, str]],
+        access: TurnAccess,
+        *,
+        check: TurnCheck | None = None,
+    ) -> str:
+        del history  # core-py owns conversation history
+        account_key = (access.person or "").strip().lower()
+        if not account_key:
+            log.warning("core turn rejected: missing authenticated account")
+            return SPOKEN_ERRORS["not_identified"]
+
+        client = self._client_for(account_key)
+        try:
+            out = await client.turn(text, check, limit=_limit_for(access))
+        except CoreProtocolError as exc:
+            log.error("core protocol error at %s: %s", self._cfg.url, exc)
+            return SPOKEN_ERRORS["core_old"]
+        except _CoreNotIdentifiedError:
+            return SPOKEN_ERRORS["not_identified"]
+        except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
+            log.warning("core unreachable acct=%s: %s", account_tag(account_key), type(exc).__name__)
+            await client.close()
+            return SPOKEN_ERRORS["core_down"]
+
+        if client.last_turn_id is not None:
+            self._last_turns[account_key] = (account_key, client.last_turn_id)
+        return out
+
+    async def game_timeout(self, identity: str) -> str:
+        """Report a completed silence interval on an existing gateway connection."""
+        account_key = identity.strip().lower()
+        client = self._clients.get(account_key)
+        if client is None:
+            return ""
+        try:
+            result = await client.turn("", None, game_timeout=True)
+            return "" if result in SPOKEN_ERRORS.values() else result
+        except (CoreProtocolError, _CoreNotIdentifiedError, _CoreConnectionError,
+                aiohttp.ClientError, OSError, TimeoutError) as exc:
+            log.warning("game timeout unavailable acct=%s: %s", account_tag(account_key), type(exc).__name__)
+            await client.close()
+            return ""
+
+    async def late_check(self, turn_ref: tuple[str, str], check: TurnCheck) -> None:
+        account_key, turn_id = turn_ref
+        client = self._clients.get(account_key)
+        if client is not None:
+            await client.send_check(turn_id, check)
+
+    async def speaker_left(self, identity: str) -> None:
+        key = identity.strip().lower()
+        self._last_turns.pop(key, None)
+        client = self._clients.pop(key, None)
+        if client is not None:
+            await client.close()
+
+    async def close(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        self._last_turns.clear()
+        for client in clients:
+            await client.close()
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None

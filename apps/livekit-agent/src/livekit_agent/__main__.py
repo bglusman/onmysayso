@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from livekit.agents import cli
 
+from librarian_voice.transport.raw_audio import expire_at_startup
 from livekit_agent.room_agent import export_worker_env, main_config, server
 from livekit_agent.config import ConfigError
 
 
 def main() -> None:
+    expire_at_startup(os.environ.get("LIBRARIAN_RAW_AUDIO_DIR"))
     try:
         cfg = main_config()
         export_worker_env(cfg)

@@ -19,6 +19,7 @@ class Device:
     shared: bool = False
     child: bool = False
     default_mode: str = "normal"
+    gateway: bool = False
 
     def __post_init__(self) -> None:
         if self.default_mode not in MODES:

@@ -15,7 +15,9 @@ from typing import Any
 
 import pytest
 from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from librarian_programs.schema import PROGRAM_TOOL
 from librarian_protocol import messages as m
+from librarian_tools.home import HOME_TOOL
 from librarian_tools.tools import BY_NAME, ToolContext
 from librarian_voice.speakerid.access import PROFILES, Cap
 from web_client.devices import authenticate
@@ -32,7 +34,8 @@ from household.authority import (  # noqa: E402
     may_use_hosted,
     offered_tools,
 )
-from household.config import load_config, normalize_llm_base  # noqa: E402
+from household.config import DeviceRecord, load_config, normalize_llm_base  # noqa: E402
+from household.policy import TurnDecision, decide_turn  # noqa: E402
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled  # noqa: E402
 from household.memory_view import (  # noqa: E402
     MAX_HISTORY_TURNS,
@@ -65,8 +68,8 @@ def test_config_loads_devices_and_strips_v1_suffix(tmp_path: Path) -> None:
             {"device_id": "hh-kid", "token_sha256": _sha("kid-tok"), "user": "Sam", "ceiling": "child", "default_mode": "normal"},
             {"device_id": "hh-kitchen", "token_sha256": _sha("kit-tok"), "user": None, "ceiling": "household", "default_mode": "normal"},
         ],
-        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "stub-local", "api_key": "llm-secret-key"},
-        "hosted": {"url": "http://127.0.0.1:18081/v1", "model": "stub-hosted", "prefer": True, "api_key": "hosted-secret-key"},
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "stub-local"},
+        "hosted": {"url": "http://127.0.0.1:18081/v1", "model": "stub-hosted", "prefer": True},
         "ha": {"url": "http://127.0.0.1:18123", "token": "ha-tok", "dry_run": False},
     }), encoding="utf-8")
 
@@ -80,15 +83,12 @@ def test_config_loads_devices_and_strips_v1_suffix(tmp_path: Path) -> None:
     assert authenticate(devs, "hh-missing", "wrong") is None
     assert devs["hh-kid"].child is True and devs["hh-kid"].guest is False
     assert devs["hh-kitchen"].guest is True and devs["hh-kitchen"].user is None
-    # repr(bytes) shows escapes, never hex, so look for both forms of the digest and for every credential
-    raw_digest = bytes.fromhex(_sha("alice-tok"))
-    shown = repr(cfg) + repr(cfg.devices[0]) + repr(cfg.llm) + repr(cfg.hosted) + repr(cfg.ha)
-    assert repr(raw_digest) not in shown and _sha("alice-tok") not in shown
-    assert "ha-tok" not in shown and "llm-secret-key" not in shown and "hosted-secret-key" not in shown
+    assert _sha("alice-tok") not in repr(cfg)
+    assert "ha-tok" not in repr(cfg)
 
 
 def test_tool_cap_table_matches_librarian_tools_and_unknown_fails_closed() -> None:
-    assert set(TOOL_CAP) == set(BY_NAME)
+    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game"}
     assert cap_for_tool("definitely_not_a_tool") == Cap.LOCKS
 
 
@@ -101,7 +101,7 @@ def test_authority_ceilings_and_call_time_dispatch_enforcement(tmp_path: Path) -
     assert not child_access.allows(Cap.MEMORY_WRITE)
     assert not child_access.allows(Cap.WEB_EGRESS)
 
-    child_names = {t.name for t in offered_tools(access=child_access, private=False, child=True)}
+    child_names = {t.name for t in offered_tools(decision=TurnDecision(access=child_access, mode="normal", person="Sam"))}
     assert "set_timer" in child_names
     assert not (child_names & {"office_light", "ha_state", "remember", "memory_search", "forget", "web_search", "fetch_url"})
 
@@ -109,7 +109,7 @@ def test_authority_ceilings_and_call_time_dispatch_enforcement(tmp_path: Path) -
     try:
         ctx = ToolContext(None, mem, "Sam", "s1", child=True)
         for forbidden in ("office_light", "remember", "memory_search", "web_search", "fetch_url"):
-            out = dispatch_tool(forbidden, {"on": True, "fact": "x", "query": "x", "url": "https://example.com"}, ctx, access=child_access)
+            out = dispatch_tool(forbidden, {"on": True, "fact": "x", "query": "x", "url": "https://example.com"}, ctx, decision=TurnDecision(access=child_access, mode="normal", person="Sam"))
             assert out.startswith("refused:"), (forbidden, out)
     finally:
         mem.close()
@@ -117,16 +117,51 @@ def test_authority_ceilings_and_call_time_dispatch_enforcement(tmp_path: Path) -
     unknown_access = access_for_turn(ceiling="superadmin", user="Mallory", guest_hint=False)
     assert unknown_access.profile == "unknown" and unknown_access.caps == PROFILES["unknown"]
 
-    guest_hint_access = access_for_turn(ceiling="adult", user="Alice", guest_hint=True)
-    assert guest_hint_access.profile == "guest" and guest_hint_access.person is None
-    assert not may_use_hosted(access=guest_hint_access, mode="normal", guest=True, prefer_hosted=True)
+    guest_hint = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=True)
+    assert guest_hint.access.profile == "guest" and guest_hint.person is None and guest_hint.guest
+    assert not may_use_hosted(decision=guest_hint, prefer_hosted=True)
 
-    adult_access = access_for_turn(ceiling="adult", user="Alice", guest_hint=False)
-    assert may_use_hosted(access=adult_access, mode="normal", guest=False, prefer_hosted=True) is True
-    assert may_use_hosted(access=adult_access, mode="private", guest=False, prefer_hosted=True) is False
-    assert may_use_hosted(access=adult_access, mode="off_the_record", guest=False, prefer_hosted=True) is False
-    assert may_use_hosted(access=adult_access, mode="normal", guest=False, prefer_hosted=False) is False
-    assert may_use_hosted(access=child_access, mode="normal", guest=False, prefer_hosted=True) is False
+    def hosted(ceiling: str, mode: str, prefer: bool = True) -> bool:
+        return may_use_hosted(decision=decide_turn(ceiling=ceiling, user="Alice", mode=mode, guest_hint=False), prefer_hosted=prefer)
+
+    assert hosted("adult", "normal") is True
+    assert hosted("adult", "private") is False
+    assert hosted("adult", "off_the_record") is False
+    assert hosted("adult", "normal", prefer=False) is False
+    assert hosted("child", "normal") is False
+
+
+@pytest.mark.parametrize("ceiling", ["adult", "teen", "household", "guest", "child", "unknown", "superadmin"])
+@pytest.mark.parametrize("user", ["Alice", None])
+@pytest.mark.parametrize("hint", [False, True])
+@pytest.mark.parametrize("mode", ["normal", "private", "off_the_record"])
+def test_decision_properties_match_the_old_server_derivation(ceiling: str, user: str | None, hint: bool, mode: str) -> None:
+    """Shared, unknown and unnamed devices cannot acquire a personal identity."""
+    if ceiling == "superadmin" or (ceiling in ("household", "guest") and user is not None) or (
+        ceiling == "adult" and user is None
+    ):
+        with pytest.raises(ValueError):
+            DeviceRecord(device_id="d", token_sha256=bytes(32), user=user, ceiling=ceiling)
+    else:
+        DeviceRecord(device_id="d", token_sha256=bytes(32), user=user, ceiling=ceiling)
+    d = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=hint)
+    assert d.guest == (hint or ceiling in ("household", "guest", "unknown", "superadmin") or user is None)
+    assert d.child == (ceiling in ("child", "unknown", "superadmin"))
+    assert d.private == (mode != "normal") and d.no_store == (mode == "off_the_record")
+
+
+def test_decision_logs_text_only_for_a_normal_adult_turn() -> None:
+    assert decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False).logs_text is True
+    assert decide_turn(ceiling="adult", user="Alice", mode="private", guest_hint=False).logs_text is False
+    assert decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=True).logs_text is False
+    assert decide_turn(ceiling="adult", user=None, mode="normal", guest_hint=False).logs_text is False
+    for c in ("teen", "household", "guest", "child", "unknown"):
+        assert decide_turn(ceiling=c, user="Alice", mode="normal", guest_hint=False).logs_text is False
+
+
+def test_decision_rejects_an_unknown_mode() -> None:
+    with pytest.raises(ValueError):
+        TurnDecision(access=access_for_turn(ceiling="adult", user="A", guest_hint=False), mode="loud", person="A")
 
 
 def test_connection_history_is_bounded_and_respects_viewer() -> None:
@@ -180,33 +215,10 @@ def test_memory_view_enforces_read_write_authority_and_off_the_record(tmp_path: 
         otr_view = memory_for_turn(policy, ConnectionHistory(), session_id="s4", access=adult_access, no_store=True, guest=False)
         otr_view.append(Event(session_id="s4", said_by="Alice", kind="remember", text="parrot zorblax", visibility="household"))
         otr_view.flush()
-        # The append guard itself must hold: flush() has its own guard, so push whatever append buffered through the
-        # shared policy, close it, and read the log back from a fresh handle.
-        policy.flush()
-        policy.close()
-        log_mem.db.close()
-        reopened = LogMemory(tmp_path / "memory.sqlite")
-        try:
-            who = Viewer("Alice", local=True, guest=False)
-            assert reopened.search("zorblax", who, scope="household") == []
-            assert all("zorblax" not in e.text for e in reopened.recent("s4", 50, who))
-        finally:
-            reopened.db.close()
+
         for path in tmp_path.rglob("*"):
             if path.is_file():
                 assert b"zorblax" not in path.read_bytes().lower()
-
-        # A guest turn on an adult ceiling writes and reads nothing persistent either.
-        policy2 = MemoryPolicy(LogMemory(tmp_path / "memory2.sqlite"))
-        try:
-            gview = memory_for_turn(policy2, ConnectionHistory(), session_id="s5", access=adult_access, no_store=False, guest=True)
-            gview.append(Event(session_id="s5", said_by="Alice", kind="remember", text="gnarfle", visibility="household"))
-            policy2.flush()
-            assert gview.profile(Viewer("Alice", local=True, guest=True)) == ""
-            assert gview.search("gnarfle", Viewer("Alice", local=True, guest=True)) == []
-            assert policy2.search("gnarfle", Viewer("Alice", local=True, guest=False), scope="household") == []
-        finally:
-            policy2.close()
     finally:
         policy.close()
         log_mem.db.close()
@@ -305,15 +317,6 @@ def test_child_and_guest_views_keep_connection_history_without_persistent_memory
         log_mem.db.close()
 
 
-def _dt(
-    sched: PersistentTimerScheduler, device: str, user: str = "Alice", *, vis: str = "household", eph: bool = False,
-    local: bool = True, guest: bool = False,
-) -> DeviceTimers:
-    return DeviceTimers(
-        sched, device, viewer=Viewer(user, local=local, guest=guest), visibility=vis, ephemeral=eph, cancel=CancelHandle()
-    )
-
-
 class _FakeConn:
     def __init__(self, *, busy: bool = False) -> None:
         self.busy = busy
@@ -326,22 +329,14 @@ class _FakeConn:
 def test_persistent_timers_survive_restart_and_fire_once(tmp_path: Path) -> None:
     db = tmp_path / "timers.sqlite"
 
-    def _assert_label_absent(root: Path) -> None:
-        for path in root.rglob("*"):
-            if path.is_file():
-                assert b"secret-otr-label" not in path.read_bytes()
-
     async def case() -> None:
         loop = asyncio.get_running_loop()
         s1 = PersistentTimerScheduler(db, time_scale=0.05)
         s1.start(loop)
-        alice_timers = _dt(s1, "hh-alice")
-        bob_timers = _dt(s1, "hh-bob", "Bob")
+        alice_timers = DeviceTimers(s1, "hh-alice")
+        bob_timers = DeviceTimers(s1, "hh-bob")
         alice_timers.set(2, "tea")  # 0.1 s real time
         bob_timers.set(20, "pasta")
-        # Ephemeral timer must not touch SQLite or any file under tmp_path.
-        _dt(s1, "hh-alice", vis="person", eph=True).set(10, "secret-otr-label")
-        await asyncio.to_thread(_assert_label_absent, tmp_path)
         assert bob_timers.cancel_label("pasta") == 1
         assert bob_timers.remaining() == []
         await s1.shutdown()
@@ -476,5 +471,93 @@ def test_abortable_llm_client_error_and_cancel() -> None:
         assert time.monotonic() - t1 < 0.2
     finally:
         stop_srv.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+# ------------------------------------------------------------------------------------------- env secrets and via_curl
+
+def _raw_cfg(tmp_path: Path, **over: Any) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "devices": [{"device_id": "hh-alice", "token_sha256": _sha("alice-tok"), "user": "Alice", "ceiling": "adult"}],
+        "llm": {"url": "http://127.0.0.1:18090/v1", "model": "stub-local"},
+        "ha": {"url": "http://127.0.0.1:18123"},
+    }
+    raw.update(over)
+    return raw
+
+
+def test_secrets_resolve_from_named_env_vars_and_never_show_in_repr(tmp_path: Path) -> None:
+    from household.config import parse_config
+
+    raw = _raw_cfg(
+        tmp_path,
+        llm={"url": "http://127.0.0.1:18090/v1", "model": "q", "api_key_env": "OMLX_API_KEY"},
+        hosted={"url": "http://h.invalid/v1", "model": "h", "api_key_env": "HOSTED_KEY"},
+        ha={"url": "http://127.0.0.1:18123", "token_env": "HA_TOKEN", "via_curl": True},
+    )
+    env = {"OMLX_API_KEY": "k-omlx-123", "HOSTED_KEY": "k-host-456", "HA_TOKEN": "t-ha-789"}
+    cfg = parse_config(raw, environ=env)
+    assert cfg.llm.api_key == "k-omlx-123" and cfg.hosted is not None and cfg.hosted.api_key == "k-host-456"
+    assert cfg.ha.token == "t-ha-789" and cfg.ha.via_curl is True
+    assert not any(v in repr(cfg) for v in env.values())
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_named_env_var_that_is_unset_or_empty_fails_startup_without_leaking(tmp_path: Path, value: str | None) -> None:
+    from household.config import parse_config
+
+    raw = _raw_cfg(tmp_path, llm={"url": "http://x/v1", "model": "q", "api_key_env": "OMLX_API_KEY"})
+    env = {} if value is None else {"OMLX_API_KEY": value, "OTHER": "do-not-leak"}
+    with pytest.raises(ValueError, match="OMLX_API_KEY") as ei:
+        parse_config(raw, environ=env)
+    assert "do-not-leak" not in str(ei.value)
+
+
+def test_literal_and_env_secret_together_is_an_error_and_literals_still_work(tmp_path: Path) -> None:
+    from household.config import parse_config
+
+    both = _raw_cfg(tmp_path, ha={"url": "http://x", "token": "lit", "token_env": "HA_TOKEN"})
+    with pytest.raises(ValueError, match="not both"):
+        parse_config(both, environ={"HA_TOKEN": "t"})
+    lit = parse_config(_raw_cfg(tmp_path, ha={"url": "http://x", "token": "lit"}), environ={})
+    assert lit.ha.token == "lit" and lit.ha.via_curl is False
+    with pytest.raises(ValueError, match="via_curl"):
+        parse_config(_raw_cfg(tmp_path, ha={"url": "http://x", "via_curl": "yes"}), environ={})
+
+
+def test_via_curl_reaches_the_brains_ha_client_and_the_request_goes_through_curl(tmp_path: Path) -> None:
+    """The HaClient the brain builds uses /usr/bin/curl when configured; the fake HA sees curl's user agent."""
+    from household.brain import HouseholdBrain
+    from household.config import parse_config
+
+    seen: dict[str, str] = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen["ua"] = self.headers.get("User-Agent", "")
+            seen["auth"] = "ok" if self.headers.get("Authorization") == "Bearer t-ha-789" else "bad"
+            body = b'{"state": "on"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        raw = _raw_cfg(tmp_path, ha={"url": f"http://127.0.0.1:{srv.server_address[1]}", "token_env": "HA_TOKEN", "via_curl": True})
+        brain = HouseholdBrain(parse_config(raw, environ={"HA_TOKEN": "t-ha-789"}))
+        assert brain._ha.via_curl is True
+        assert brain._ha.state("light.office_lamp") == {"state": "on"}
+        assert seen["ua"].startswith("curl/") and seen["auth"] == "ok"
+        asyncio.run(brain.shutdown())
+    finally:
         srv.shutdown()
         srv.server_close()

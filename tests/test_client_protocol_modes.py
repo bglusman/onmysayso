@@ -22,8 +22,13 @@ def test_guest_hint_never_changes_the_mode(derived):
     assert m.tighten(derived, "guest") == derived  # guest is a flag, not a mode; children are set by the device only
 
 
-def test_every_hint_is_a_mode_or_guest():
-    assert set(m.HINTS) == set(memory.MODES) | {memory.GUEST}
+@pytest.mark.parametrize("derived", memory.MODES)
+def test_a_speaker_limit_never_changes_the_mode(derived):
+    assert [m.tighten(derived, limit) for limit in m.SPEAKER_LIMITS] == [derived] * len(m.SPEAKER_LIMITS)
+
+
+def test_every_hint_is_a_mode_guest_or_a_speaker_limit():
+    assert set(m.HINTS) == set(memory.MODES) | {memory.GUEST} | set(m.SPEAKER_LIMITS)
 
 
 def test_seeded_mismatch_is_caught():

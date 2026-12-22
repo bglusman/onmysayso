@@ -448,7 +448,8 @@ def test_final_mode_is_the_most_restrictive_input_and_flags_come_from_the_device
         hint_mode = hint if hint in m.MODES else "normal"
         assert last["mode"] == most_restrictive(dev.default_mode, hint_mode, phrase)
         assert last["mode"] != "normal" or (dev.default_mode, hint_mode, phrase) == ("normal",) * 3
-        assert last["guest"] == (dev.guest or hint == "guest") and last["child"] == dev.child
+        lowered = hint in ("guest", *m.SPEAKER_LIMITS)  # a speaker limit from a non-gateway device asks for less
+        assert last["guest"] == (dev.guest or lowered) and last["child"] == dev.child
     go(case)
 
 

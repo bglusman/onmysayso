@@ -8,6 +8,7 @@ constant time, never logged), size and rate limits, one turn at a time, and serv
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import mimetypes
 import secrets
@@ -76,6 +77,19 @@ def origin_ok(headers: dict[bytes, bytes], allowed: frozenset[str]) -> bool:
     return origin is None or origin.decode("latin-1") in allowed
 
 
+def _is_loopback_peer(client: Any) -> bool:
+    """True only when ASGI ``scope['client']`` names a loopback IP address."""
+    if not isinstance(client, (tuple, list)) or not client or not isinstance(client[0], str):
+        return False
+    host = client[0].strip()
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class Fatal(Exception):
     def __init__(self, code: str, detail: str, close: str | None = None) -> None:
         super().__init__(detail)
@@ -88,14 +102,26 @@ class AudioTurn:
     hint: str | None
     n_bytes: int = 0
     last_partial: str | None = None
+    speaker: m.TurnSpeaker | None = None
 
 
 class Connection:
-    def __init__(self, cfg: Config, receive: Receive, send: Send) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        receive: Receive,
+        send: Send,
+        *,
+        has_origin: bool = False,
+        peer: Any = None,
+    ) -> None:
         self.cfg, self._receive, self._send = cfg, receive, send
+        self.has_origin = has_origin
+        self.peer = peer
         self.lock = asyncio.Lock()
         self.device: Device | None = None
         self.caps: dict[str, list[str]] = {}
+        self.room: str | None = None
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -147,14 +173,16 @@ class Connection:
         if hello.protocol not in m.SUPPORTED_VERSIONS:
             raise Fatal("unsupported_protocol", f"supported versions: {list(m.SUPPORTED_VERSIONS)}")
         dev = authenticate(self.cfg.devices, hello.device_id, hello.token)
-        if dev is None:
+        if dev is None or (dev.gateway and (self.has_origin or not _is_loopback_peer(self.peer))):
             log.info("auth refused")  # no device id, no token: a log line must not help guess either
             raise Fatal("unauthorized", "unknown device or wrong token")
         self.device, self.caps = dev, hello.capabilities
+        self.room = hello.room if dev.gateway else None
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
-            child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS}))
+            child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
+            features=["speaker_attestation"] if dev.gateway else None))
         if self.cfg.brain is not None:
             self._brain_connected = True
             if hasattr(self.cfg.brain, "on_connect"):
@@ -167,7 +195,9 @@ class Connection:
         assert self.device is not None
         privacy = Privacy(device_mode=self.device.default_mode)
         mode = most_restrictive(privacy.resolve(text), m.tighten(self.device.default_mode, hint))
-        return mode, self.device.guest or hint == "guest", self.device.child
+        # A speaker limit is a gateway's; from any other device it asks for less, which here means a guest turn.
+        lowered = hint == "guest" or (not self.device.gateway and hint in m.SPEAKER_LIMITS)
+        return mode, self.device.guest or lowered, self.device.child
 
     async def send_mode(self, turn_id: str | None, state: tuple[str, bool, bool]) -> None:
         self.sent_mode = state
@@ -216,6 +246,12 @@ class Connection:
             await self.on_turn_end(msg)
         elif isinstance(msg, m.TurnCancel):
             await self.on_cancel(msg)
+        elif isinstance(msg, (m.SpeakerIdentify, m.SpeakerCheck)):
+            if (self.device is None or not self.device.gateway
+                    or self.cfg.brain is None or not hasattr(self.cfg.brain, "on_speaker_message")):
+                await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
+            else:
+                await self.cfg.brain.on_speaker_message(self.device, self, msg)
         else:
             await self.error("bad_message", "hello is only valid once", turn_id=None)
 
@@ -227,13 +263,26 @@ class Connection:
         if self.busy:
             await self.error("busy", "a turn is already in progress", turn_id=msg.turn_id)
             return
+        if msg.input == "game_timeout" and (
+            self.device is None or not self.device.gateway or self.cfg.brain is None
+            or not hasattr(self.cfg.brain, "game_timeout") or msg.speaker is None
+        ):
+            await self.error("bad_message", "game timeout requires an authenticated gateway", turn_id=msg.turn_id)
+            return
         self.capped = None
+        speaker = msg.speaker if (self.device is not None and self.device.gateway) else None
+        if (self.device is not None and self.device.gateway
+                and self.cfg.brain is not None and hasattr(self.cfg.brain, "on_turn_start")):
+            await self.cfg.brain.on_turn_start(self.device, self, msg.turn_id, speaker)
         if msg.input == "text":
             assert msg.text is not None
-            self.start_reply(msg.turn_id, msg.text, msg.privacy_hint)
+            self.start_reply(msg.turn_id, msg.text, msg.privacy_hint, speaker=speaker)
+            return
+        if msg.input == "game_timeout":
+            self.start_reply(msg.turn_id, "", msg.privacy_hint, speaker=speaker, game_timeout=True)
             return
         await self.send_mode(msg.turn_id, self.derive(msg.privacy_hint))
-        self.audio = AudioTurn(msg.turn_id, msg.privacy_hint)
+        self.audio = AudioTurn(msg.turn_id, msg.privacy_hint, speaker=speaker)
 
     async def on_audio(self, data: bytes) -> None:
         if len(data) > self.cfg.limits["max_audio_frame_bytes"]:
@@ -276,7 +325,9 @@ class Connection:
             await self.error("no_audio", "the turn had no audio", turn_id=turn.turn_id)
             await self.send_msg(m.ReplyDone(turn.turn_id, "error"))
             return
-        self.start_reply(turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True)
+        self.start_reply(
+            turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True, speaker=turn.speaker
+        )
 
     async def on_cancel(self, msg: m.TurnCancel) -> None:
         cur = self.audio.turn_id if self.audio else self.reply_turn if self.busy else None
@@ -295,13 +346,32 @@ class Connection:
             await self.cfg.brain.on_turn_done(self.device, self)
 
     # ------------------------------------------------------------------------------------------- reply
-    def start_reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool = False) -> None:
+    def start_reply(
+        self,
+        turn_id: str,
+        text: str,
+        hint: str | None,
+        already_moded: bool = False,
+        speaker: m.TurnSpeaker | None = None,
+        game_timeout: bool = False,
+    ) -> None:
         self.reply_turn = turn_id
-        self.reply_task = asyncio.create_task(self.reply(turn_id, text, hint, already_moded))
+        self.reply_task = asyncio.create_task(self.reply(turn_id, text, hint, already_moded, speaker, game_timeout))
 
-    async def reply(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
+    async def reply(
+        self,
+        turn_id: str,
+        text: str,
+        hint: str | None,
+        already_moded: bool,
+        speaker: m.TurnSpeaker | None = None,
+        game_timeout: bool = False,
+    ) -> None:
         if self.cfg.brain is not None:
-            await self._reply_brain(turn_id, text, hint, already_moded)
+            if game_timeout:
+                await self._reply_game_timeout(turn_id, hint, speaker)
+                return
+            await self._reply_brain(turn_id, text, hint, already_moded, speaker)
             return
         timer = mock_brain.timer_request(text)
         try:
@@ -332,7 +402,40 @@ class Connection:
             if timer:
                 self.schedule_timer(*timer)
 
-    async def _reply_brain(self, turn_id: str, text: str, hint: str | None, already_moded: bool) -> None:
+    async def _reply_game_timeout(
+        self, turn_id: str, hint: str | None, speaker: m.TurnSpeaker | None,
+    ) -> None:
+        assert self.device is not None and self.cfg.brain is not None and speaker is not None
+        try:
+            state = self.derive(hint)
+            await self.send_mode(turn_id, state)
+            result = await self.cfg.brain.game_timeout(
+                conn=self, device=self.device, turn_id=turn_id, mode=state[0],
+                guest=state[1], child=state[2], speaker=speaker, privacy_hint=hint,
+            )
+            if result:
+                await self.send_msg(m.ReplyText(turn_id, 0, result))
+            self.reply_turn = None
+            await self.send_msg(m.ReplyDone(turn_id, "complete"))
+        except (asyncio.CancelledError, ConnectionError):
+            raise
+        except Exception as e:  # noqa: BLE001 - timeout failures must not strand the client turn
+            log.error("game timeout failed: %s", type(e).__name__)
+            self.reply_turn = None
+            await self.error("internal", "the game timeout failed", turn_id=turn_id, count=False)
+            await self.send_msg(m.ReplyDone(turn_id, "error"))
+        finally:
+            if hasattr(self.cfg.brain, "on_turn_done"):
+                await self.cfg.brain.on_turn_done(self.device, self)
+
+    async def _reply_brain(
+        self,
+        turn_id: str,
+        text: str,
+        hint: str | None,
+        already_moded: bool,
+        speaker: m.TurnSpeaker | None = None,
+    ) -> None:
         assert self.device is not None and self.cfg.brain is not None
         try:
             if not already_moded:
@@ -343,9 +446,13 @@ class Connection:
                 await self.send_mode(turn_id, after)
             mode, guest, child = after
             seq = 0
+            extra: dict[str, Any] = {}
+            if self.device.gateway:
+                extra["speaker"] = speaker
+                extra["privacy_hint"] = hint
             stream = self.cfg.brain.reply(
                 conn=self, device=self.device, turn_id=turn_id, text=text,
-                mode=mode, guest=guest, child=child,
+                mode=mode, guest=guest, child=child, **extra,
             )
             try:
                 async for delta in stream:
@@ -405,14 +512,14 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
             await websocket(scope, receive, send)
 
     async def websocket(scope: Scope, receive: Receive, send: Send) -> None:
-        headers = dict(scope["headers"])
+        headers = {k.lower(): v for k, v in scope["headers"]}
         if scope["path"] != "/ws" or scope["query_string"] or not origin_ok(headers, cfg.allowed_origins):
             await receive()  # websocket.connect
             await send({"type": "websocket.close", "code": 1008})  # before accept: HTTP 403
             return
         await receive()  # websocket.connect
         await send({"type": "websocket.accept"})
-        conn = Connection(cfg, receive, send)
+        conn = Connection(cfg, receive, send, has_origin=b"origin" in headers, peer=scope.get("client"))
         try:
             await conn.run()
         except Fatal as f:

@@ -28,7 +28,7 @@ MAX_BACKOFF_S = 900.0
 
 
 class Watcher:
-    def __init__(self, cfg: Config, mcfg: MatrixConfig, client: MatrixClient, build_core: Callable[[Config], VoiceCore],
+    def __init__(self, cfg: Config, mcfg: MatrixConfig, client: MatrixClient, build_core: Callable[..., VoiceCore],
                  keys: KeyProvider | None = None, session_factory: Callable[..., CallSession] = CallSession,
                  clock: Callable[[], float] = time.time, cooldown_s: float = COOLDOWN_S,
                  sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:

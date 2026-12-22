@@ -1,0 +1,858 @@
+"""Game of Questions, with room-scoped players, a local umpire and tennis scoring."""
+from __future__ import annotations
+
+import logging
+import json
+import math
+import re
+from random import Random, SystemRandom
+from dataclasses import dataclass, field
+from time import monotonic
+from threading import Lock
+from typing import Callable
+
+Judge = Callable[[str, str], str | None]
+Opponent = Callable[[str], str | None]
+_AI = "__librarian_opponent__"
+_SHARED = "__shared_device_player_2__"
+GAME_DESCRIPTION = ("Game of Questions, inspired by Tom Stoppard’s Rosencrantz and Guildenstern Are Dead. "
+                    "Players answer questions with related questions. The Librarian can umpire or play. "
+                    "Two humans can share one microphone by taking turns as Player 1 and Player 2. "
+                    "Faults use tennis scoring.")
+_RULES = ("Player 1 serves with any question. Answer each question with a related question. "
+          "Statements, repetition within a tennis game, clear rhetorical assertions, hesitation and off topic replies "
+          "are faults. A fault awards your opponent a tennis point. We play to two sets. Are you ready?")
+_STOP_COMMANDS = {"stop", "stop game", "stop the game", "stop this game", "stop the game of questions",
+                  "end game", "end the game", "end this game", "end the game of questions",
+                  "quit", "quit game", "quit the game", "cancel game", "stop playing",
+                  "break game", "librarian break", "librarian stop", "librarian stop game",
+                  "let s stop", "lets stop", "can we stop", "i want to stop", "i m done",
+                  "i am done", "we re done", "we are done", "end the questions game",
+                  "stop playing the game", "stop playing questions", "exit the game"}
+_QUESTION = re.compile(r"^(?:who|what|when|where|why|how|which|whose|whom|is|are|am|was|were|"
+                       r"do|does|did|can|could|would|will|shall|should|may|might|have|has|had|"
+                       r"must|isn.t|aren.t|don.t|doesn.t|didn.t|won.t|wouldn.t|can.t|couldn.t|"
+                       r"shouldn.t|wasn.t|weren.t|haven.t|hasn.t|hadn.t)\b", re.I)
+
+
+def _normalize(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def is_invitation(text: str) -> bool:
+    """Recognize a direct invitation that serves as the first solo question."""
+    return bool(re.fullmatch(
+        r"(?:would you like to|do you want to|want to|can you) play (?:a |the )?game of questions(?: with me)?",
+        _normalize(text),
+    ))
+
+
+def is_clear_question(text: str) -> bool:
+    """Identify spoken question forms even when transcription omits punctuation."""
+    clean = text.strip()
+    if re.search(r"[?!.]\s*\S", clean) or clean.count("?") > 1:
+        return False
+    words = _normalize(clean)
+    if len(words.split()) < 3:
+        return False
+    if re.match(r"^(?:do|does|did) (?:it|this|that|the|a|an|your|my)\b|^have (?:a|an|the|your|my)\b", words):
+        return False
+    return bool(
+        re.match(r"^(?:who|what|when|where|why|how|which|whose|whom) "
+                 r"(?:am|is|are|was|were|do|does|did|can|could|would|will|should|may|might|have|has|had|"
+                 r"would|might|makes|made|happened|caused)\b", words)
+        or re.match(r"^(?:am|is|are|was|were|do|does|did|can|could|would|will|should|have|has|had) "
+                    r"(?:i|you|he|she|it|we|they|the|a|an|this|that|there|your|my)\b", words)
+    )
+
+
+def _shared_start(normalized: str) -> bool:
+    """Recognize an explicit request for two humans sharing one microphone."""
+    if not re.match(r"^(?:please |can we |could we |let s |lets |i want to |we want to )?"
+                    r"(?:start|restart|play|begin)\b", normalized):
+        return False
+    if not re.search(r"\b(?:game of questions|questions game|question game|play questions)\b", normalized):
+        return False
+    people = re.search(r"\b(?:(?:two|2|both) (?:people|players|humans)|both of us|two of us)\b", normalized)
+    device = re.search(r"\b(?:this|one|same|single|a) (?:phone|device|microphone|mic)\b", normalized)
+    return bool(people and device)
+
+
+def _fault(text: str, used: set[str]) -> str | None:
+    clean = text.strip()
+    normalized = _normalize(clean)
+    if not normalized:
+        return "silence"
+    if re.match(r"^(?:um+|uh+|erm+|er+|hmm+)\b", clean, re.I):
+        return "hesitation"
+    if normalized in used:
+        return "repetition"
+    if len(re.findall(r"\?+", clean)) > 1:
+        return "more than one question"
+    # Speech recognition often omits question marks and adds punctuation. Let the
+    # umpire decide whether an ambiguous utterance is a question.
+    return None
+
+
+def parse_generated_question(raw: str) -> str | None:
+    """Accept a JSON question or a single plain question from a local player model."""
+    clean = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        value = json.loads(clean)
+        question = value.get("question") if isinstance(value, dict) else None
+    except ValueError:
+        match = re.search(r'"question"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', clean)
+        try:
+            question = json.loads('"' + match.group(1) + '"') if match else None
+        except ValueError:
+            question = None
+        if not isinstance(question, str) or not question.endswith("?"):
+            partial = re.search(r'"question"\s*:\s*"([^?"\n]{1,499}\?)', clean)
+            question = partial.group(1) if partial else (clean if not clean.startswith("{") else None)
+    if not isinstance(question, str):
+        return None
+    question = question.strip()
+    if question.count("?") == 1 and question.partition("?")[2].strip(' .!"\'”') == "":
+        question = question.partition("?")[0] + "?"
+    if len(question) > 500 or question.count("?") != 1 or not question.endswith("?"):
+        return None
+    return question
+
+
+
+def ai_question(previous: str, generate: Opponent, wait: Callable[[float], None], *,
+                rng: Random | None = None) -> str | None:
+    """Give the AI a variable pause and occasional playable mistakes."""
+    rng = rng or SystemRandom()
+    wait(rng.uniform(0.35, 1.5))
+    if rng.random() < 0.20:
+        slip = rng.choice(("repeat", "statement", "hesitation", "nonsequitur"))
+        if slip == "repeat":
+            return previous
+        if slip == "statement":
+            return "I haven't the faintest idea."
+        if slip == "hesitation":
+            return "Um, what do you think?"
+        return "How many legs does a chair have?"
+    return generate(previous)
+
+
+@dataclass
+class TennisScore:
+    """Two-player best-of-three sets, with a seven-point tiebreak at six-all."""
+    points: list[int] = field(default_factory=lambda: [0, 0])
+    games: list[int] = field(default_factory=lambda: [0, 0])
+    sets: list[int] = field(default_factory=lambda: [0, 0])
+    set_scores: list[tuple[int, int]] = field(default_factory=list)
+    server: int = 0
+    tiebreak_server: int | None = None
+
+    @property
+    def tiebreak(self) -> bool:
+        return self.tiebreak_server is not None
+
+    @property
+    def finished(self) -> bool:
+        return max(self.sets) >= 2
+
+    def point(self, winner: int) -> str:
+        if self.finished:
+            raise ValueError("Match already finished")
+        loser = 1 - winner
+        self.points[winner] += 1
+        target = 7 if self.tiebreak else 4
+        if self.points[winner] < target or self.points[winner] - self.points[loser] < 2:
+            if self.tiebreak:
+                total = sum(self.points)
+                self.server = self.tiebreak_server if total % 4 in (0, 3) else 1 - self.tiebreak_server
+            return "point"
+        was_tiebreak = self.tiebreak
+        first_server = self.tiebreak_server
+        self.games[winner] += 1
+        self.points = [0, 0]
+        self.server = 1 - first_server if was_tiebreak else 1 - self.server
+        self.tiebreak_server = None
+        if was_tiebreak or (self.games[winner] >= 6 and self.games[winner] - self.games[loser] >= 2):
+            self.set_scores.append(tuple(self.games))
+            self.sets[winner] += 1
+            self.games = [0, 0]
+            return "match" if self.finished else "set"
+        if self.games == [6, 6]:
+            self.tiebreak_server = self.server
+        return "game"
+
+    def points_text(self, names: list[str]) -> str:
+        a, b = self.points
+        if self.tiebreak:
+            return f"Tiebreak {names[0]} {a}, {names[1]} {b}"
+        if min(a, b) >= 3:
+            if a == b:
+                return "Deuce"
+            return f"Advantage {names[0 if a > b else 1]}"
+        labels = ("love", "fifteen", "thirty", "forty")
+        return f"{labels[a]} to {labels[b]}"
+
+    def describe(self, names: list[str]) -> str:
+        points = self.points_text(names)
+        if not self.tiebreak and min(self.points) < 3:
+            a, b = points.split(" to ")
+            points = f"{names[0]} {a}, {names[1]} {b}"
+        last = f" Last set {self.set_scores[-1][0]} to {self.set_scores[-1][1]}." if self.set_scores else ""
+        return (f"{points}. Games {self.games[0]} to {self.games[1]}. "
+                f"Sets {self.sets[0]} to {self.sets[1]}.{last}")
+
+
+@dataclass
+class _Game:
+    players: list[str]
+    touched: float
+    turn: str
+    solo: bool
+    phase: str
+    previous: str = ""
+    used: set[str] = field(default_factory=set)
+    ready: set[str] = field(default_factory=set)
+    score: TennisScore = field(default_factory=TennisScore)
+    revision: int = 0
+    review_requested: bool = False
+    consent: set[str] = field(default_factory=set)
+    exchanges: list[dict] = field(default_factory=list)
+    review_sent: bool = False
+    shared_account: str | None = None
+    shared_ready: int = 0
+    direct_requested: bool = False
+    recent_moves: list[dict] = field(default_factory=list)
+    announcement_made: bool = False
+
+    def names(self) -> list[str]:
+        return ["Librarian" if p == _AI else f"Player {i + 1}" for i, p in enumerate(self.players)] + (
+            ["opponent"] if len(self.players) == 1 else [])
+
+    def label(self, player: str) -> str:
+        return self.names()[self.players.index(player)]
+
+    def opening(self) -> str:
+        return f"{self.label(self.turn)}, serve with a question."
+
+
+class Questions:
+    """Bounded, ephemeral state shared by authenticated players in one gateway room."""
+
+    def __init__(self, clock: Callable[[], float] = monotonic,
+                 review_sink: Callable[[list[dict]], None] | None = None,
+                 hesitation_s: float = 8.0) -> None:
+        if not math.isfinite(hesitation_s) or hesitation_s <= 0:
+            raise ValueError("hesitation_s must be positive and finite")
+        self._clock = clock
+        self._review_sink = review_sink
+        self.hesitation_s = hesitation_s
+        self._games: dict[tuple[str, str], _Game] = {}
+        self._lock = Lock()
+
+    def _hesitation_notice(self) -> str:
+        seconds = f"{self.hesitation_s:g}"
+        unit = "second" if self.hesitation_s == 1 else "seconds"
+        return f"You have {seconds} {unit} to start speaking on your turn before hesitation is called."
+
+    def _starting(self, game: _Game) -> str:
+        game.announcement_made = True
+        return self._hesitation_notice() + " " + game.opening()
+
+    def _get(self, key: tuple[str, str]) -> _Game | None:
+        game = self._games.get(key)
+        if game is not None and self._clock() - game.touched > 3600:
+            del self._games[key]
+            return None
+        return game
+
+    def exists(self, key: tuple[str, str]) -> bool:
+        with self._lock:
+            return self._get(key) is not None
+
+    def end_for_disconnect(self, key: tuple[str, str], accounts: set[str]) -> None:
+        """End a room game when a participating voice connection closes."""
+        exchanges = None
+        with self._lock:
+            game = self._get(key)
+            if game is not None and any(account in game.players for account in accounts):
+                exchanges = self._take_review(game)
+                del self._games[key]
+        self._send_review(exchanges)
+
+    def control(self, key: tuple[str, str], player: str, action: str, *, solo: bool = False,
+                direct: bool = False, review: bool = False, shared: bool = False,
+                replace_existing: bool = False) -> str:
+        if not all(key) or not player:
+            return "A verified room and player are required."
+        if action == "stop":
+            with self._lock:
+                game = self._get(key)
+                if game is None:
+                    return "No game is active. Say start the game of questions."
+                if player not in game.players:
+                    return "Only a player can stop this game."
+                exchanges = self._take_review(game)
+                del self._games[key]
+            self._send_review(exchanges)
+            return "Game stopped."
+        with self._lock:
+            now = self._clock()
+            for expired in [k for k, g in self._games.items() if now - g.touched > 3600]:
+                del self._games[expired]
+            game = self._get(key)
+            if action == "start":
+                if game is not None and not game.score.finished:
+                    if (not (shared or solo or replace_existing)) or player not in game.players:
+                        return "The game is already active. What would you like to do?"
+                if len(self._games) >= 128 and key not in self._games:
+                    del self._games[min(self._games, key=lambda k: self._games[k].touched)]
+                players = [player, _AI] if solo else [player, _SHARED] if shared else [player]
+                if review and self._review_sink is None:
+                    return "Cloud review is unavailable on this instance."
+                phase = "consent" if review else "presence_direct" if shared and direct else "presence" if shared \
+                    else "playing" if solo and direct else "lobby" if solo else "setup"
+                self._games[key] = _Game(players, now, player, solo, phase, review_requested=review,
+                                         shared_account=player if shared else None, direct_requested=direct)
+                if review:
+                    return ("May the first few game exchanges be sent to a cloud model for review after play? "
+                            "Each player can say I agree or no.")
+                if shared:
+                    return "Player 2, please say I'm here to join the game."
+                if not solo:
+                    return ("Who is playing? Say one with Librarian, two on this phone, "
+                            "or two on separate devices.")
+                if direct:
+                    return self._starting(self._games[key])
+                return ("Do you know the rules, or should I explain?" if solo
+                        else "Do both players know the rules, or should I explain?" if shared
+                        else "Does everyone know the rules, or should I explain?")
+            if game is None:
+                return "No game is active. Say start the game of questions."
+            if action == "status":
+                return f"{', '.join(game.names())}. {game.score.describe(game.names())}"
+            return "Unknown game action."
+
+    def active(self, key: tuple[str, str]) -> bool:
+        with self._lock:
+            game = self._get(key)
+            return game is not None and not game.score.finished
+
+    def phase(self, key: tuple[str, str]) -> str | None:
+        with self._lock:
+            game = self._get(key)
+            return game.phase if game is not None and not game.score.finished else None
+
+    def timeout(self, key: tuple[str, str], reporter: str) -> str:
+        """Score silence only for a playing game with a human due to speak."""
+        exchanges = None
+        with self._lock:
+            game = self._get(key)
+            if (game is None or game.phase != "playing" or game.score.finished or len(game.players) < 2
+                    or reporter not in game.players or game.turn not in game.players
+                    or game.turn == _AI):
+                return ""
+            player = game.turn
+            previous = game.previous
+            games_before = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+            result = self._award(game, player, "hesitation")
+            # A timeout has no opponent generator attached. Give the human the next serve.
+            if game.solo and not game.score.finished and game.turn == _AI:
+                game.turn = next(p for p in game.players if p != _AI)
+            if not game.score.finished and game.turn in game.players:
+                result += " " + game.opening()
+            games_after = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+            if games_after > games_before:
+                game.recent_moves.clear()
+            else:
+                game.recent_moves.append({"previous": previous[:180], "reply": "", "fault": "hesitation"})
+                del game.recent_moves[:-8]
+            exchanges = self._take_review(game) if game.score.finished else None
+            game.revision += 1
+            game.touched = self._clock()
+        self._send_review(exchanges)
+        return result
+
+    def is_solo(self, key: tuple[str, str]) -> bool:
+        with self._lock:
+            game = self._get(key)
+            return game is not None and game.solo
+
+    def judge_facts(self, key: tuple[str, str]) -> dict:
+        """Ephemeral, bounded context for one umpire decision; no identity or raw audio."""
+        with self._lock:
+            game = self._get(key)
+            if game is None:
+                return {}
+            return {
+                "game_questions": sorted(game.used),
+                "recent_moves": list(game.recent_moves[-8:]),
+                "score": {"points": list(game.score.points), "games": list(game.score.games),
+                          "sets": list(game.score.sets)},
+                "hesitation_evidence": None,
+            }
+
+    def invitation(self, key: tuple[str, str], player: str, text: str, judge: Judge | None,
+                   opponent: Opponent | None, guard: Callable[[], None]) -> str:
+        """The invitation itself is the first question of a solo rally."""
+        self.control(key, player, "start", solo=True, direct=True)
+        notice = self._hesitation_notice()
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.solo:
+                return "The game is already active."
+            game.previous, game.used, game.turn = text, {_normalize(text)}, _AI
+            game.revision += 1
+        guard()
+        question = opponent(text) if opponent is not None else None
+        if question is None:
+            self._recover_ai(key, game, player)
+            return notice + " The AI player is unavailable. " + game.opening()
+        ruling = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
+        if ruling and ("could not judge" in ruling or "game changed" in ruling.lower()):
+            self._recover_ai(key, game, player)
+            return notice + " The AI could not be judged. Please restart the rally. " + game.opening()
+        return " ".join(part for part in (notice, "Librarian asks, " + question, ruling) if part)
+
+    def skip_lobby(self, key: tuple[str, str], player: str, normalized: str) -> bool:
+        if normalized not in ("start now", "start directly", "skip the rules", "let s just play", "lets just play",
+                              "start the game of questions now", "just play the game of questions"):
+            return False
+        with self._lock:
+            game = self._get(key)
+            if game is None or game.phase != "lobby" or player not in game.players:
+                return False
+            game.phase, game.turn, game.touched = "playing", game.players[0], self._clock()
+            game.revision += 1
+            return True
+
+    def lobby(self, key: tuple[str, str], player: str, text: str) -> str | None:
+        """Return a lobby reply, or start play and let a question through as the first move."""
+        normalized = _normalize(text)
+        with self._lock:
+            game = self._get(key)
+            if game is None or game.phase == "playing":
+                return None
+            if game.phase == "setup":
+                if player != game.players[0]:
+                    return "Player 1 is choosing the game mode."
+                if normalized in ("one", "one player", "one person", "one human", "one with librarian",
+                                  "one human with librarian", "play with librarian",
+                                  "just me and librarian", "solo", "librarian and me"):
+                    game.players, game.solo = [player, _AI], True
+                    game.phase = "playing" if game.direct_requested else "lobby"
+                    game.touched = self._clock()
+                    game.revision += 1
+                    return self._starting(game) if game.phase == "playing" else "Do you know the rules, or should I explain?"
+                if normalized in ("two on this phone", "two people on this phone", "two players on this phone",
+                                  "two on one phone", "two on this device", "two on one device",
+                                  "two people one device", "two players one device") or (
+                    re.search(r"\b(?:two|2|both) (?:people|players|humans)\b", normalized)
+                    and re.search(r"\b(?:this|one|same|single) (?:phone|device|microphone|mic)\b", normalized)
+                ):
+                    game.players, game.shared_account = [player, _SHARED], player
+                    was_review = game.review_requested
+                    if game.review_requested:
+                        game.review_requested = False
+                        game.consent.clear()
+                    game.phase = "presence_direct" if game.direct_requested else "presence"
+                    game.touched = self._clock()
+                    game.revision += 1
+                    return ("Cloud review skipped for a shared phone. " if was_review else "") + \
+                        "Player 2, please say I'm here to join the game."
+                if normalized in ("two on separate devices", "two separate devices", "two matrix accounts",
+                                  "two on different devices", "two devices"):
+                    game.phase = "consent" if game.review_requested else "playing" if game.direct_requested else "lobby"
+                    game.touched = self._clock()
+                    game.revision += 1
+                    return ("Does the other player agree to a cloud model reviewing the exchanges?" if game.phase == "consent"
+                            else self._starting(game) if game.phase == "playing"
+                            else "Does everyone know the rules, or should I explain?")
+                return "Say one with Librarian, two on this phone, or two on separate devices."
+            if player not in game.players:
+                if game.solo or len(game.players) >= 2:
+                    return "This game already has two players."
+                game.players.append(player)
+            if game.phase in ("presence", "presence_direct"):
+                acknowledged = normalized in ("here", "player two here", "player 2 here", "i am player two",
+                                              "i m player two", "ready player two", "player two ready",
+                                              "ready player 2", "player 2 ready") or bool(re.match(
+                    r"^(?:(?:yes|yeah|hi|hello|okay|ok) )?(?:i m here|i am here|player (?:two|2) here)\b",
+                    normalized,
+                ))
+                if acknowledged:
+                    game.phase, game.touched = ("playing" if game.phase == "presence_direct" else "lobby"), self._clock()
+                    game.revision += 1
+                    if game.phase == "playing":
+                        return self._starting(game)
+                    return "Do both players know the rules, or should I explain?"
+                return "Player 2, please say I'm here to join the game."
+            if game.phase == "consent":
+                if normalized in ("no", "no thanks", "skip review"):
+                    game.review_requested = False
+                    game.phase = "lobby" if game.solo else "setup"
+                    return ("No review will be sent. Do you know the rules, or should I explain?" if game.solo
+                            else "No review will be sent. Who is playing? Say one with Librarian, two on this phone, "
+                                 "or two on separate devices.")
+                if normalized in ("i agree", "yes", "i consent"):
+                    game.consent.add(player)
+                    if len(game.players) == 1 and not game.solo:
+                        game.phase = "setup"
+                        return "Who is playing? Say one with Librarian, two on this phone, or two on separate devices."
+                    if all(p in game.consent or p == _AI for p in game.players) and (game.solo or len(game.players) == 2):
+                        game.phase = "lobby"
+                        return "Does everyone know the rules, or should I explain?"
+                    return "Does the other player agree to a cloud model reviewing the exchanges?"
+                return "Do you agree to a cloud model reviewing the first few exchanges after play?"
+            if normalized in ("explain", "explain the rules", "please explain", "no", "i don t know the rules",
+                              "we don t know the rules", "rules", "what are the rules", "how do we play",
+                              "how do you play", "can you explain the rules", "could you explain the rules",
+                              "would you explain the rules", "please explain the rules", "tell us the rules"):
+                game.ready.clear()
+                game.shared_ready = 0
+                game.touched = self._clock()
+                return _RULES
+            everyone = normalized in ("we know the rules", "we both know the rules", "everyone knows the rules",
+                                      "we re ready", "we are ready", "start now", "skip the rules", "we re good",
+                                      "we are good", "we know how to play")
+            individual = normalized in ("yes", "i know the rules", "i know", "ready", "i m ready", "i am ready",
+                                        "i already know the rules", "i know how to play", "i ve played before",
+                                        "i already know how to play", "got it", "no need to explain",
+                                        "no thanks let s play", "we don t need the rules")
+            individual = individual or bool(re.fullmatch(
+                r"(?:yeah |yes |okay )?i (?:already )?know (?:the )?rules(?: already)?", normalized))
+            if everyone or individual:
+                if everyone:
+                    game.phase = "playing"
+                    game.turn = game.players[0]
+                    game.touched = self._clock()
+                    game.revision += 1
+                    return self._starting(game)
+                if game.shared_account is not None:
+                    game.shared_ready += 1
+                    game.touched = self._clock()
+                    if game.shared_ready < 2:
+                        return "Does Player 2 know the rules, or would they like an explanation?"
+                    game.phase, game.turn = "playing", game.players[0]
+                    game.revision += 1
+                    return self._starting(game)
+                game.ready.add(player)
+                game.touched = self._clock()
+                if game.solo or (len(game.players) == 2 and all(p in game.ready for p in game.players)):
+                    game.phase, game.turn = "playing", game.players[0]
+                    game.revision += 1
+                    return self._starting(game)
+                return "Does the other player know the rules, or would they like an explanation?"
+            # A player's question can serve immediately after the rules check.
+            question = re.sub(r"^(?:well|so|wait)[, ]+", "", text.strip(), flags=re.I)
+            if question.endswith("?") or _QUESTION.match(question):
+                game.phase, game.turn, game.touched = "playing", game.players[0], self._clock()
+                game.revision += 1
+                return None
+            return "Would you like me to explain the rules, or shall we play?"
+
+    def move(self, key: tuple[str, str], player: str, text: str, judge: Judge | None,
+             opponent: Opponent | None, expected: _Game | None = None,
+             guard: Callable[[], None] = lambda: None) -> str | None:
+        with self._lock:
+            game = self._get(key)
+            if expected is not None and game is not expected:
+                return "The game changed. Please try again."
+            if game is None or game.phase != "playing" or game.score.finished:
+                return None
+            if player not in game.players:
+                if game.solo or len(game.players) >= 2:
+                    return "This game already has two players."
+                game.players.append(player)
+            if game.shared_account == player:
+                player = game.turn
+            if game.turn == "*":
+                if len(game.players) < 2:
+                    return "Wait for the other player's turn."
+                game.turn = player
+            if player != game.turn:
+                return "Wait for the other player's turn."
+            previous, used, revision = game.previous, set(game.used), game.revision
+        fault = _fault(text, used)
+        if fault is None:
+            verdict = judge(previous, text) if judge is not None else "ok"
+            with self._lock:
+                if self._get(key) is not game or game.revision != revision:
+                    return ""
+            if verdict == "statement":
+                # A clear interrogative can still be off topic, but must not lose a point for being a statement.
+                fault = None if is_clear_question(text) else "a statement"
+            elif verdict == "non sequitur":
+                fault = "a non sequitur"
+            elif verdict == "hesitation":
+                fault = "hesitation"
+            elif verdict == "repetition":
+                # Exact repeats are checked against the whole tennis game by _fault.
+                # A model's semantic similarity judgment is too broad for this rule.
+                fault = None
+            elif verdict == "rhetoric":
+                fault = "rhetoric"
+            elif verdict != "ok":
+                return "The umpire could not judge that exchange. Please try again."
+        guard()
+        with self._lock:
+            if self._get(key) is not game or game.revision != revision:
+                return "The game changed. Please try again."
+            games_before = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+            if fault:
+                result = self._award(game, player, fault)
+            else:
+                game.previous = text
+                game.used.add(_normalize(text))
+                game.turn = next((p for p in game.players if p != player), "*")
+                result = ""
+            games_after = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+            if games_after > games_before:
+                game.recent_moves.clear()
+            else:
+                game.recent_moves.append({"previous": previous[:180], "reply": text[:180], "fault": fault})
+                del game.recent_moves[:-8]
+            if game.review_requested and len(game.exchanges) < 24 and sum(sum(s) for s in game.score.set_scores) + sum(game.score.games) < 3:
+                game.exchanges.append({
+                    "player": game.players.index(player) + 1, "role": "ai" if player == _AI else "human",
+                    "previous": previous[:500], "reply": text[:500], "fault": fault,
+                    "points": list(game.score.points), "games": list(game.score.games), "sets": list(game.score.sets),
+                })
+            exchanges = self._take_review(game) if game.score.finished else None
+            game.revision += 1
+            game.touched = self._clock()
+            # After an AI fault the next human opens the rally, including at game boundaries.
+            if player == _AI and not game.score.finished and game.turn == _AI:
+                game.turn = next(p for p in game.players if p != _AI)
+            if fault and not game.score.finished and game.turn in game.players:
+                result += " " + game.opening()
+            if not game.announcement_made:
+                game.announcement_made = True
+                result = " ".join(part for part in (self._hesitation_notice(), result) if part)
+            needs_ai = game.solo and not game.score.finished and game.turn == _AI and player != _AI
+            ai_previous = game.previous
+        self._send_review(exchanges)
+        if needs_ai:
+            try:
+                question = opponent(ai_previous) if opponent is not None else None
+                if question is None:
+                    self._recover_ai(key, game, player)
+                    return " ".join(part for part in (result, "The AI player is unavailable. Restarting the rally.",
+                                                       game.opening()) if part)
+                with self._lock:
+                    if self._get(key) is not game:
+                        return ""
+                ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
+            except Exception:
+                self._recover_ai(key, game, player)
+                raise
+            if ai_result and ("could not judge" in ai_result or "game changed" in ai_result.lower()):
+                self._recover_ai(key, game, player)
+                return "The AI could not be judged. Please restart the rally. " + game.opening()
+            return " ".join(part for part in (result, "Librarian asks, " + question, ai_result) if part)
+        return result
+
+    @staticmethod
+    def _take_review(game: _Game) -> list[dict] | None:
+        if game.review_requested and not game.review_sent and game.exchanges:
+            game.review_sent = True
+            return list(game.exchanges)
+        return None
+
+    def _send_review(self, exchanges: list[dict] | None) -> None:
+        if exchanges and self._review_sink is not None:
+            try:
+                self._review_sink(exchanges)
+            except OSError:
+                logging.getLogger(__name__).warning("Could not queue game review")
+
+    def _recover_ai(self, key: tuple[str, str], game: _Game, player: str) -> None:
+        with self._lock:
+            if self._games.get(key) is game and game.turn == _AI:
+                game.turn = player
+                game.previous = ""
+                game.revision += 1
+
+    @staticmethod
+    def _award(game: _Game, player: str, fault: str) -> str:
+        spoken_fault = "off topic" if fault == "a non sequitur" else fault
+        other = next((p for p in game.players if p != player), None)
+        if other is None:
+            game.previous, game.turn = "", "*"
+            return f"Fault, {spoken_fault}. Waiting for the other player."
+        outcome = game.score.point(game.players.index(other))
+        game.previous = ""
+        if outcome in ("game", "set", "match"):
+            game.used.clear()
+        game.turn = game.players[game.score.server]
+        message = f"Fault, {spoken_fault}. Point to {game.label(other)}. {game.score.describe(game.names())}"
+        if outcome == "match":
+            return message + f" {game.label(other)} wins the match."
+        return message
+
+
+QUESTION_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "questions_game",
+        "description": GAME_DESCRIPTION + " Start a rules check, start directly, play solo with the AI, "
+                       "play two humans on one microphone with turn-based player labels, "
+                       "show the tennis score, or stop. Players speak their own questions.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "solo", "shared", "start_now", "solo_now",
+                                                    "shared_now", "status", "stop"]},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class RoomQuestions:
+    games: Questions
+    device: str
+    room: str
+    player: str
+    review_allowed: bool = False
+
+    def active(self) -> bool:
+        return self.games.active((self.device, self.room))
+
+    def phase(self) -> str | None:
+        return self.games.phase((self.device, self.room))
+
+    def judge_facts(self) -> dict:
+        return self.games.judge_facts((self.device, self.room))
+
+    def is_solo(self) -> bool:
+        return self.games.is_solo((self.device, self.room))
+
+    def run(self, args: dict) -> str:
+        action = args.get("action")
+        if action not in ("start", "solo", "shared", "start_now", "solo_now", "shared_now", "status", "stop"):
+            return "Invalid game action."
+        start = action in ("start", "solo", "shared", "start_now", "solo_now", "shared_now")
+        return self.games.control((self.device, self.room), self.player, "start" if start else action,
+                                  solo=action in ("solo", "solo_now"), shared=action in ("shared", "shared_now"),
+                                  direct=action in ("start_now", "solo_now", "shared_now"))
+
+    def command(self, text: str, judge: Judge | None = None, opponent: Opponent | None = None,
+                guard: Callable[[], None] = lambda: None, intent: str | None = None) -> str | None:
+        guard()
+        normalized = _normalize(text)
+        invitation = is_invitation(text)
+        phase = self.phase()
+        if phase is not None and normalized in _STOP_COMMANDS:
+            return self.run({"action": "stop"})
+        if invitation and phase is None:
+            return self.games.invitation((self.device, self.room), self.player, text, judge, opponent, guard)
+        if intent == "stop" and phase is not None:
+            return self.run({"action": "stop"})
+        if intent == "score" and phase is not None:
+            return self.run({"action": "status"})
+        if intent == "start_shared":
+            return self.run({"action": "shared"})
+        if intent == "start_solo" and not invitation:
+            return self.run({"action": "solo"})
+        if intent == "start_two_device":
+            result = self.games.control((self.device, self.room), self.player, "start", replace_existing=True)
+            if "Who is playing" in result:
+                return self.command("Two on separate devices", judge, opponent, guard)
+            return result
+        if intent == "start_unknown" and phase is None:
+            return self.run({"action": "start"})
+        if intent == "presence_confirm" and phase in ("presence", "presence_direct"):
+            return self.games.lobby((self.device, self.room), self.player, "I'm here")
+        if intent == "rules_known" and phase == "lobby":
+            return self.games.lobby((self.device, self.room), self.player, "I know the rules")
+        if intent == "rules_known_all" and phase == "lobby":
+            return self.games.lobby((self.device, self.room), self.player, "We both know the rules")
+        if intent == "rules_explain" and phase == "lobby":
+            return self.games.lobby((self.device, self.room), self.player, "Explain the rules")
+        if phase == "setup" and intent in ("choose_solo", "choose_shared", "choose_two_device"):
+            choice = {"choose_solo": "One with Librarian", "choose_shared": "Two on this phone",
+                      "choose_two_device": "Two on separate devices"}[intent]
+            return self.games.lobby((self.device, self.room), self.player, choice)
+        starts = ("start the game of questions", "let s play the game of questions", "lets play the game of questions",
+                  "play the game of questions", "start game of questions", "play questions",
+                  "start the question game", "let s play questions", "lets play questions",
+                  "let s play a game of questions", "lets play a game of questions", "can we play a game of questions",
+                  "can we play the game of questions", "game of questions")
+        solos = ("play the question game with me", "play the game of questions with me", "start a solo game of questions")
+        shared = ("play the game of questions with two people on this device",
+                  "play a game of questions with two people on this device",
+                  "play the game of questions with two people on this phone",
+                  "play a game of questions with two people on this phone",
+                  "start a two player game of questions on this device",
+                  "start a two player game of questions on this phone",
+                  "play questions with two people on this device",
+                  "play questions with two people on this phone")
+        shared_direct = ("start a two player game of questions on this device now",
+                         "start a two player game of questions on this phone now",
+                         "play the game of questions with two people on this phone now",
+                         "play the game of questions with two people on this device now")
+        direct = ("start the game of questions now", "just play the game of questions", "skip the rules and play",
+                  "start directly", "skip the rules", "let s just play", "lets just play")
+        key = (self.device, self.room)
+        if not self.review_allowed:
+            with self.games._lock:
+                current = self.games._get(key)
+                if current is not None and current.review_requested:
+                    return "Cloud review is unavailable for this account."
+        if self.games.active(key):
+            if normalized in _STOP_COMMANDS:
+                return self.run({"action": "stop"})
+            if normalized in shared or normalized in shared_direct or _shared_start(normalized):
+                return self.run({"action": "shared_now" if normalized in shared_direct or normalized.endswith(" now")
+                                 else "shared"})
+            if normalized in ("withdraw review", "cancel review"):
+                with self.games._lock:
+                    game = self.games._get(key)
+                    if game is None or self.player not in game.players:
+                        return "Only a player can withdraw review."
+                    if game.review_sent:
+                        return "The review was already submitted."
+                    game.review_requested = False
+                    game.exchanges.clear()
+                return "Review withdrawn. No further exchanges will be sent."
+            if normalized in ("game score", "what is the score", "what s the score"):
+                return self.run({"action": "status"})
+            if self.games.skip_lobby(key, self.player, normalized):
+                with self.games._lock:
+                    return self.games._starting(self.games._get(key))
+            lobby = self.games.lobby(key, self.player, text)
+            if lobby is not None:
+                return lobby
+            return self.games.move(key, self.player, text, judge, opponent, guard=guard)
+        if self.games.exists(key) and normalized in ("game score", "what is the score", "what s the score"):
+            return self.run({"action": "status"})
+        if self.games.exists(key) and normalized in _STOP_COMMANDS:
+            return self.run({"action": "stop"})
+        if normalized in ("start the game of questions playtest", "start a playtest game of questions"):
+            if not self.review_allowed:
+                return "Cloud review is unavailable for this account."
+            return self.games.control(key, self.player, "start", review=True)
+        if normalized in ("playtest the game of questions with me", "start a solo questions playtest"):
+            if not self.review_allowed:
+                return "Cloud review is unavailable for this account."
+            return self.games.control(key, self.player, "start", solo=True, review=True)
+        if invitation:
+            return self.games.invitation(key, self.player, text, judge, opponent, guard)
+        if normalized in solos:
+            return self.run({"action": "solo"})
+        if normalized in shared_direct:
+            return self.run({"action": "shared_now"})
+        if normalized in shared or _shared_start(normalized):
+            return self.run({"action": "shared_now" if normalized.endswith(" now") else "shared"})
+        if normalized in ("what is the game of questions", "explain the game of questions",
+                          "tell me about the game of questions"):
+            return GAME_DESCRIPTION + " " + _RULES
+        if normalized in starts:
+            return self.run({"action": "start"})
+        if normalized in direct:
+            return self.run({"action": "start_now"})
+        if normalized in ("play the game of questions with me now", "start solo game of questions now"):
+            return self.run({"action": "solo_now"})
+        return None

@@ -183,7 +183,7 @@ def expect_reply_to(c: Conn, msg: dict) -> None:
         mode = next(x for x in got if isinstance(x, dict) and x["type"] == "mode")
         final = next(x for x in got if isinstance(x, dict) and x["type"] == "transcript.final")
         done = got[-1]
-        assert mode["turn_id"] == tid and mode["mode"] == msg["privacy_hint"], mode
+        assert mode["turn_id"] == tid and mode["mode"] == msg.get("privacy_hint", "normal"), mode
         assert final["turn_id"] == tid and final["text"] == msg["text"], final
         assert done["turn_id"] == tid and done["reason"] in ("complete", "cancelled", "error"), done
     elif kind == ("turn.start", "audio"):
@@ -194,6 +194,13 @@ def expect_reply_to(c: Conn, msg: dict) -> None:
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "turn_state", err
         assert not err["fatal"] and err.get("turn_id") == tid, err
+    elif kind == ("turn.start", "game_timeout"):  # gateway-only: a plain device is refused without closing
+        err = c.recv(timeout=5)
+        assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
+        assert err.get("turn_id") == tid, err
+    elif kind[0] in ("speaker.identify", "speaker.check"):  # gateway-only: a plain device gets what an unknown type gets
+        err = c.recv(timeout=5)
+        assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
     elif kind[0] == "turn.cancel":  # nothing to cancel: no reply, and the connection stays open
         assert c.quiet(0.5), "turn.cancel of an unknown turn is not answered and does not close"
     else:
@@ -369,6 +376,11 @@ def test_audio_turn_cap_ends_the_turn_and_drops_later_frames_quietly(connect):
         assert sent <= 60 * 32000 * 1.1, "the cap never fired"
     assert err["code"] == "too_large" and not err["fatal"] and time.monotonic() - start > 10
     c.until("reply.done")
+    # Refusing a gateway-only request must not discard the capped turn's grace period.
+    c.send({"type": "turn.start", "turn_id": "g1", "input": "game_timeout",
+            "speaker": {"account": "@alice:example.org"}})
+    err = c.recv()
+    assert err["code"] == "bad_message" and not err["fatal"] and err.get("turn_id") == "g1"
     c.send_bytes(b"\0\0" * 100)
     c.send({"type": "turn.end", "turn_id": "a1"})
     assert c.quiet()
@@ -560,7 +572,8 @@ def test_final_mode_is_the_most_restrictive_input_and_flags_come_from_the_device
     expected = max(base["mode"], hint_mode, phrase, key=RANK.__getitem__)
     assert last["mode"] == expected
     assert RANK[last["mode"]] >= RANK[base["mode"]]  # never below what the device alone says
-    assert last["guest"] == (base["guest"] or hint == "guest") and last["child"] == base["child"]
+    lowered = hint in ("guest", *m.SPEAKER_LIMITS)  # a speaker limit from a non-gateway device asks for less
+    assert last["guest"] == (base["guest"] or lowered) and last["child"] == base["child"]
 
 
 # ---------------------------------------------------------------------------------------------- notify

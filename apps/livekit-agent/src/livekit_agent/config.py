@@ -39,6 +39,20 @@ class Endpoint:
 
 
 @dataclass(frozen=True)
+class CoreConfig:
+    url: str                         # ws:// or wss:// URL of core-py on the house network (no query string)
+    device_id: str                   # gateway device id configured in core-py
+    token_env: str                   # environment variable holding the gateway device token (never the token)
+    connect_timeout_s: float = 5.0
+    turn_timeout_s: float = 20.0
+    reidentify_min_score: float = 0.6
+    voice_check: str = "off"         # "off" or "windows"
+    voice_labels: Mapping[str, str] = field(default_factory=dict)  # lowercase account -> enrolled voice label
+    voice_model: str | None = None
+    voice_profiles: str | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     livekit_url: str                 # ws:// or wss:// URL of the LiveKit server
     api_key_env: str                 # names of the environment variables holding the API key and secret
@@ -66,8 +80,10 @@ class Config:
     echo_guard_s: float              # core engine: keep the mic muted this long after a reply was heard
     engine: str                      # "session" (LiveKit AgentSession, one participant) or "core" (transport core, many)
     participants: ParticipantDirectory  # identity -> role: the CEILING of each authenticated identity; unlisted = restricted
-    barge_in: bool = False           # core engine: talking over a reply cuts it (only where clients cancel echo)
-    barge_in_ms: int = 250           # core engine: speech needed to cut a reply when barge_in is on
+    brain: str = "core"              # "shim" (ha-voice-shim) or "core" (core-py gateway WebSocket)
+    core: CoreConfig | None = None
+    barge_in: bool = False
+    barge_in_ms: int = 250
     extras: dict[str, Any] = field(default_factory=dict)
 
     def e2ee_for(self, room: str) -> bool:
@@ -126,9 +142,95 @@ def _number(raw: dict[str, Any], key: str, name: str, default: int | float, kind
 LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintext_identities"),
              ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
              ("participants", "shared")}
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants"}
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core"}
 ENGINES = ("session", "core")
+BRAINS = ("shim", "core")
+VOICE_CHECKS = ("off", "windows")
+_CORE_KEYS = frozenset({
+    "url", "device_id", "token_env", "connect_timeout_s", "turn_timeout_s",
+    "reidentify_min_score", "voice_check", "voice_labels", "voice_model", "voice_profiles",
+})
 ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
+
+
+def _core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
+    """Validate optional ``[core]`` section (gateway WebSocket client settings; house-network URL only, no opt-out)."""
+    if "core" not in raw or raw["core"] is None:
+        return None
+    sec = raw["core"]
+    if not isinstance(sec, dict):
+        errors.append("[core] must be a table")
+        return None
+    if "token" in sec:
+        errors.append("[core] token must not appear in config; set [core] token_env to an environment variable name")
+    if unknown := sorted(set(sec) - _CORE_KEYS - {"token"}):
+        errors.append(f"[core] unknown key(s): {', '.join(unknown)}")
+    try:
+        url = _url(sec.get("url"), "[core] url", ("ws", "wss"), errors, hide_value=True)
+    except ValueError:
+        errors.append("[core] url is malformed")
+        url = ""
+    if url:
+        u = urlparse(url)
+        if u.username is not None or u.password is not None:
+            errors.append("[core] url must not contain user information")
+        if u.query or u.fragment:
+            errors.append("[core] url must not contain a query string or fragment")
+        if u.scheme in ("ws", "wss") and u.hostname and not _on_house_network(url):
+            errors.append(
+                "[core] url is not on the house network (loopback, private address, .local or "
+                "a single-label name; 100.64.0.0/10 CGNAT counts as private)"
+            )
+    device_id = str(sec.get("device_id") or "").strip()
+    if not device_id:
+        errors.append("[core] device_id is required")
+    token_env = str(sec.get("token_env") or "").strip()
+    if not token_env:
+        errors.append("[core] token_env is required (name of the environment variable holding the gateway token)")
+    connect_timeout_s = _number(sec, "connect_timeout_s", "[core] connect_timeout_s", 5.0, float, errors, positive=True)
+    turn_timeout_s = _number(sec, "turn_timeout_s", "[core] turn_timeout_s", 20.0, float, errors, positive=True)
+    reid_min = _number(sec, "reidentify_min_score", "[core] reidentify_min_score", 0.6, float, errors, minimum=0)
+    if reid_min > 1.0 and not any("reidentify_min_score" in e for e in errors):
+        errors.append(f"[core] reidentify_min_score must be in 0..1, got {reid_min}")
+    voice_check = str(sec.get("voice_check") or "off").strip().lower()
+    if voice_check not in VOICE_CHECKS:
+        errors.append(f"[core] voice_check must be one of {', '.join(VOICE_CHECKS)}, got {voice_check!r}")
+    voice_model = sec.get("voice_model")
+    voice_profiles = sec.get("voice_profiles")
+    voice_model = voice_model.strip() if isinstance(voice_model, str) else None
+    voice_profiles = voice_profiles.strip() if isinstance(voice_profiles, str) else None
+    if voice_check == "windows":
+        from librarian_voice.speakerid.embedders import MODELS
+
+        if voice_model not in MODELS:
+            errors.append(f"[core] voice_model must be one of {', '.join(MODELS)} for windows")
+        if not isinstance(voice_profiles, str) or not voice_profiles.strip():
+            errors.append("[core] voice_profiles is required for windows")
+    labels_raw = sec.get("voice_labels")
+    voice_labels: dict[str, str] = {}
+    if labels_raw is not None:
+        if not isinstance(labels_raw, dict):
+            errors.append("[core.voice_labels] must be a table mapping account -> voice label")
+        else:
+            for k, v in labels_raw.items():
+                ks = str(k).strip().lower()
+                vs = str(v).strip() if isinstance(v, str) else ""
+                if not ks or not vs:
+                    errors.append("[core.voice_labels] entries must map non-empty accounts to non-empty voice labels")
+                else:
+                    voice_labels[ks] = vs
+    return CoreConfig(
+        url=url,
+        device_id=device_id,
+        token_env=token_env,
+        connect_timeout_s=connect_timeout_s,
+        turn_timeout_s=turn_timeout_s,
+        reidentify_min_score=reid_min,
+        voice_check=voice_check,
+        voice_labels=voice_labels,
+        voice_model=voice_model if isinstance(voice_model, str) else None,
+        voice_profiles=voice_profiles if isinstance(voice_profiles, str) else None,
+    )
 
 
 def _participants(raw: dict[str, Any], errors: list[str]) -> ParticipantDirectory:
@@ -186,11 +288,12 @@ def _endpoint(raw: dict[str, Any], section: str, errors: list[str]) -> Endpoint:
     return Endpoint(host, port_n)
 
 
-def _url(value: Any, name: str, schemes: tuple[str, ...], errors: list[str]) -> str:
+def _url(value: Any, name: str, schemes: tuple[str, ...], errors: list[str], *, hide_value: bool = False) -> str:
     v = str(value or "").strip()
     u = urlparse(v)
     if not v or u.scheme not in schemes or not u.hostname:
-        errors.append(f"{name} must be a URL starting with {' or '.join(s + '://' for s in schemes)}, got {v!r}")
+        detail = "" if hide_value else f", got {v!r}"
+        errors.append(f"{name} must be a URL starting with {' or '.join(s + '://' for s in schemes)}{detail}")
     return v
 
 
@@ -261,6 +364,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     errors: list[str] = []
     lk, rooms, e2ee = raw.get("livekit") or {}, raw.get("rooms") or {}, raw.get("e2ee") or {}
     llm, remote, agent = raw.get("llm") or {}, raw.get("remote") or {}, raw.get("agent") or {}
+    brain = str(agent.get("brain") or "core").strip().lower()
     tts = raw.get("tts") or {}
     url = _url(lk.get("url"), "[livekit] url", ("ws", "wss"), errors)
     names = tuple(str(r) for r in rooms.get("names") or [])
@@ -274,13 +378,14 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if any(e2ee_default and r not in plain for r in names) and not secret(e2ee_env, environ):
         errors.append(f"E2EE is on for at least one room but the environment variable {e2ee_env} (shared key) is not set")
     stt, tts_ep = _endpoint(raw, "stt", errors), _endpoint(raw, "tts", errors)
-    base = _url(llm.get("base_url"), "[llm] base_url", ("http", "https"), errors)
+    base = (_url(llm.get("base_url"), "[llm] base_url", ("http", "https"), errors)
+            if llm or brain == "shim" else "")
     allow_hosted = _flag(llm, "allow_hosted_llm", "[llm] allow_hosted_llm", False, errors)
     if base and not allow_hosted and not _on_house_network(base):
         errors.append(f"[llm] base_url {base!r} is not on the house network (loopback, private address, .local or "
                       "a single-label name; 100.64.0.0/10 CGNAT counts as private): every room transcript would be sent to it, bypassing the shim's room "
                       "rules; set [llm] allow_hosted_llm = true only if that is intended")
-    if not str(llm.get("model") or "").strip():
+    if (llm or brain == "shim") and not str(llm.get("model") or "").strip():
         errors.append("[llm] model is required")
     remote_on = _flag(remote, "enabled", "[remote] enabled", False, errors)
     public = str(remote.get("public_url") or "").strip() or None
@@ -299,12 +404,20 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
                            minimum=0)
     barge = _flag(agent, "barge_in", "[agent] barge_in", False, errors)
     barge_ms = _number(agent, "barge_in_ms", "[agent] barge_in_ms", 250, int, errors, positive=True)
-    engine = str(agent.get("engine") or "session").strip().lower()
+    engine = str(agent.get("engine") or "core").strip().lower()
     if engine not in ENGINES:
         errors.append(f"[agent] engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    if brain not in BRAINS:
+        errors.append(f"[agent] brain must be one of {', '.join(BRAINS)}, got {brain!r}")
+    core_cfg = _core_section(raw, errors)
+    if brain == "core":
+        if engine != "core":
+            errors.append("[agent] brain = 'core' requires [agent] engine = 'core'")
+        if core_cfg is None and not any("[core]" in e for e in errors):
+            errors.append("[agent] brain = 'core' requires the [core] section")
     directory = _participants(raw, errors)
     if barge and engine != "core" and not errors:
-        log.warning("[agent] barge_in is on but engine is %r: only engine = \"core\" reads it, so it has no effect", engine)
+        log.warning("[agent] barge_in is on but engine is %r: only core reads it", engine)
     if errors:
         raise ConfigError("invalid LiveKit agent configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -314,11 +427,12 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         plaintext_identities=frozenset(str(i) for i in e2ee.get("plaintext_identities") or []),
         e2ee_key_env=e2ee_env, stt=stt, stt_language=str((raw.get("stt") or {}).get("language") or "en"),
         tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None, tts_sample_rate=sample_rate,
-        llm_base_url=base, allow_hosted_llm=allow_hosted, llm_model=str(llm.get("model")),
+        llm_base_url=base, allow_hosted_llm=allow_hosted, llm_model=str(llm.get("model") or ""),
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "librarian-agent"),
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
-        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout, engine=engine, participants=directory,
+        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout,
+        engine=engine, participants=directory, brain=brain, core=core_cfg,
         barge_in=barge, barge_in_ms=barge_ms)
 
 

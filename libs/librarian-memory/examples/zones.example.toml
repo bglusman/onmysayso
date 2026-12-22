@@ -1,0 +1,71 @@
+# Example memory zones config (FAKE DATA ONLY).
+# retention_days must be 0: expiry is not implemented yet.
+# Real zones files live in site config (e.g. /etc/librarian/zones.toml) and are NEVER committed to the repository.
+
+default_zone = "home"
+seed_file = "/etc/librarian/seed.toml"
+
+[zones.home]
+engine = "log"
+retention_days = 0
+readers = ["alex", "sam", "kid"]
+cross_zone_read = []
+allow_person_private = true
+
+[zones.home.location]
+kind = "local"
+path = "/var/lib/librarian/zones/home.db"
+
+[zones.work]
+engine = "log"
+retention_days = 0
+readers = ["alex"]
+cross_zone_read = []
+allow_person_private = false
+
+[zones.work.location]
+kind = "azure_blob"
+account_url = "https://acmeworkmem.blob.core.windows.net"
+container = "librarian-memory"
+prefix = "zones/work"
+local_cache_path = "/var/lib/librarian/cache/work.db"
+encryption = "aes-gcm"
+key_env = "LIBRARIAN_WORK_KEY"
+
+[zones.demo]
+engine = "log"
+retention_days = 0
+readers = ["alex"]
+cross_zone_read = []
+allow_person_private = false
+
+[zones.demo.location]
+kind = "local"
+path = "/var/lib/librarian/zones/demo.db"
+
+[[rules]]
+zone = "work"
+phrase = ["work mode", "switch to work"]
+exit_phrase = ["exit work mode"]
+ttl_minutes = 60
+
+[[rules]]
+zone = "home"
+phrase = ["home mode"]
+
+[[rules]]
+zone = "work"
+matrix_accounts = ["@alex:corp.example"]
+
+[[rules]]
+zone = "work"
+devices = ["desk-work-mic"]
+
+[[rules]]
+zone = "work"
+rooms = ["office"]
+time_window = { days = ["Mon", "Tue", "Wed", "Thu", "Fri"], start = "09:00", end = "17:30", tz = "America/New_York" }
+
+[[rules]]
+zone = "demo"
+devices = ["livingroom-demo-puck"]

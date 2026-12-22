@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from librarian_memory.memory import Event, MemoryPolicy, Viewer
@@ -89,7 +89,7 @@ class NoMemoryView:
         history: ConnectionHistory | None = None,
         *,
         session_id: str = "",
-        open_items_fn: Callable[[Viewer], list[str]] | None = None,
+        open_items_fn: Callable[[], list[str]] | None = None,
     ) -> None:
         self._history = history
         self._session = session_id
@@ -99,7 +99,7 @@ class NoMemoryView:
         return ""
 
     def open_items(self, viewer: Viewer) -> list[str]:
-        return self._open_items_fn(viewer) if self._open_items_fn else []
+        return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
         if self._history is None:
@@ -122,6 +122,15 @@ class NoMemoryView:
         return None
 
 
+def _is_remote(policy: MemoryPolicy) -> bool:
+    """True unless the backend says it is local: a remote zone, or a backend that does not say."""
+    zone = getattr(policy.backend, "zone", None)
+    if zone is not None and zone.config.is_remote:
+        return True
+    capabilities = getattr(policy.backend, "capabilities", None)
+    return capabilities is None or capabilities().get("remote", True)
+
+
 class TurnMemoryView:
     """Per-turn facade over ``MemoryPolicy`` and ``ConnectionHistory`` gated by ``TurnAccess``."""
 
@@ -134,8 +143,12 @@ class TurnMemoryView:
         access: TurnAccess,
         no_store: bool,
         guest: bool,
-        open_items_fn: Callable[[Viewer], list[str]] | None = None,
+        open_items_fn: Callable[[], list[str]] | None = None,
+        private_reader: str | None = None,
+        private: bool = False,
     ) -> None:
+        self._private = private
+        self._private_reader = private_reader
         self._policy = policy
         self._history = history
         self._session = session_id
@@ -143,6 +156,16 @@ class TurnMemoryView:
         self._no_store = no_store
         self._guest = guest
         self._open_items_fn = open_items_fn
+
+    def _viewer(self, viewer: Viewer) -> Viewer:
+        # Tool implementations may request a local view on private turns. The capability remains authoritative.
+        return replace(viewer, local=viewer.local and (
+            self._access.allows(Cap.READ_PRIVATE_MEMORY) or viewer.profile == self._private_reader
+        ))
+
+    def mark_private(self) -> None:
+        """This turn turned out to hold private context after the view was built."""
+        self._private = True
 
     @property
     def name(self) -> str:
@@ -152,13 +175,13 @@ class TurnMemoryView:
         if self._guest or viewer.guest or not self._access.allows(Cap.MEMORY_READ):
             return ""
         self._policy.flush()
-        return self._policy.profile(viewer)
+        return self._policy.profile(self._viewer(viewer))
 
     def open_items(self, viewer: Viewer) -> list[str]:
-        return self._open_items_fn(viewer) if self._open_items_fn else []
+        return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        events = self._history.events(self._session, viewer)
+        events = self._history.events(self._session, self._viewer(viewer))
         if n is None:
             return events
         return events[-n:] if n > 0 else []
@@ -166,7 +189,14 @@ class TurnMemoryView:
     def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:
         if self._guest or viewer.guest or not self._access.allows(Cap.MEMORY_READ):
             return []
-        return self._policy.search(query, viewer, scope=scope, limit=limit)
+        if (self._private or self._no_store) and _is_remote(self._policy):
+            return []  # the query is what was just said: on a private turn it does not leave the house
+        return self._policy.search(query, self._viewer(viewer), scope=scope, limit=limit)
+
+    def can_store(self, event: Event) -> bool:
+        if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
+            return False
+        return self._policy.can_store(event)
 
     def append(self, event: Event) -> None:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
@@ -178,7 +208,9 @@ class TurnMemoryView:
     def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
             return 0
-        return self._policy.forget(selector, viewer)
+        if self._private and selector.get("query") and _is_remote(self._policy):
+            return 0  # matching remotely would send or store the words; forgetting by id still works
+        return self._policy.forget(selector, self._viewer(viewer))
 
     def flush(self) -> None:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
@@ -194,7 +226,9 @@ def memory_for_turn(
     access: TurnAccess,
     no_store: bool,
     guest: bool,
-    open_items_fn: Callable[[Viewer], list[str]] | None = None,
+    open_items_fn: Callable[[], list[str]] | None = None,
+    private_reader: str | None = None,
+    private: bool = False,
 ) -> NoMemoryView | TurnMemoryView:
     """Build the memory view for one turn.
 
@@ -211,4 +245,6 @@ def memory_for_turn(
         no_store=no_store,
         guest=guest,
         open_items_fn=open_items_fn,
+        private_reader=private_reader,
+        private=private,
     )

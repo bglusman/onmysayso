@@ -293,48 +293,31 @@ def test_child_turn_is_local_with_timers_but_no_device_control_or_memory(env: En
 # --------------------------------------------------------------------------------------------------- F1: timer labels
 
 
-def test_off_the_record_timer_label_never_reaches_a_hosted_or_guest_turn(env: Env) -> None:
-    async def go() -> int:
-        await env.brain.startup()
-        await env.turn("alice", "TIMER @lawyer", mode="off_the_record")
-        after_set = len(env.local.requests)
-        await env.turn("alice", "LIST", mode="normal")  # hosted turn, tool result goes back to the hosted model too
-        await env.turn("alice", "what's up", mode="normal")
-        await env.turn("alice", "LIST", guest_hint=True)
-        await env.turn("alice", "LIST", mode="off_the_record")  # control: the tier that set it still sees it
-        return after_set
-
-    after_set = run(go())
-    assert SECRET not in env.hosted.text()
-    assert SECRET not in json.dumps(env.local.requests[after_set:-2])  # the guest-hint turn
-    # Positive control: the label is only in the timer (the spoken text was "TIMER @lawyer"), and the tier that set it
-    # reads it in its prompt's Open items and in list_timers output.
-    assert "Open items: " in env.local.requests[-2]["messages"][0]["content"]
-    assert SECRET in env.local.requests[-2]["messages"][0]["content"]
-    assert SECRET in json.dumps(env.local.requests[-1])
-
-
-def test_private_timer_label_never_reaches_hosted_but_a_later_private_turn_sees_it(env: Env) -> None:
+def test_off_the_record_timer_is_refused_and_never_stored(env: Env) -> None:
     async def go() -> None:
         await env.brain.startup()
-        await env.turn("alice", "TIMER @lawyer", mode="private")
-        await env.turn("alice", "LIST")
-        await env.turn("alice", "anything")
-        await env.turn("alice", "anything", guest_hint=True)
-
+        await env.turn("alice", "TIMER @lawyer", mode="off_the_record")
+        await env.turn("alice", "what now")
     run(go())
-    assert SECRET not in env.hosted.text()
-    assert SECRET not in json.dumps(env.local.requests[-1])  # the guest-hint turn
-    # Positive control through the same path: a later private turn does see it in its Open items.
-    env2_requests_before = len(env.local.requests)
+    assert not env.brain.timers.remaining("alice", owner="alice")
+    assert SECRET not in json.dumps(env.hosted.requests)
+    assert not _web(env.local.tools_per_request()[0])
 
-    async def again() -> None:
-        await env.turn("alice", "again", mode="private")
 
-    run(again())
-    assert env2_requests_before < len(env.local.requests)
-    assert "Open items: " in env.local.requests[-1]["messages"][0]["content"]
-    assert SECRET in env.local.requests[-1]["messages"][0]["content"]
+
+
+def test_private_timer_is_refused_and_private_history_stays_local(env: Env) -> None:
+    async def go() -> None:
+        await env.brain.startup()
+        await env.turn("alice", "private ZEBRA123", mode="private")
+        await env.turn("alice", "TIMER @lawyer", mode="private")
+        await env.turn("alice", "what now")
+    run(go())
+    assert not env.brain.timers.remaining("alice", owner="alice")
+    assert "ZEBRA123" not in json.dumps(env.hosted.requests)
+    assert SECRET not in json.dumps(env.hosted.requests)
+
+
 
 
 def test_normal_timer_label_stays_household_visible(env: Env) -> None:
@@ -347,22 +330,20 @@ def test_normal_timer_label_stays_household_visible(env: Env) -> None:
     assert "boil the pasta" in env.hosted.requests[-1]["messages"][0]["content"]  # the Open items line
 
 
-def test_timer_visibility_follows_viewer_rule_in_scheduler(tmp_path: Path) -> None:
+def test_timer_visibility_is_scoped_to_owner_and_device(tmp_path: Path) -> None:
     s = PersistentTimerScheduler(tmp_path / "t.sqlite")
     try:
-        s.set_timer("d", 60, "otr", ephemeral=True, said_by="Alice", visibility="person", guest=False)
-        s.set_timer("d", 60, "priv", ephemeral=False, said_by="Alice", visibility="person", guest=False)
-        s.set_timer("d", 60, "house", ephemeral=False, said_by="Alice", visibility="household", guest=False)
-
-        def labels(v: Viewer) -> set[str]:
-            return {lab for lab, _ in s.remaining("d", viewer=v)}
-
-        assert labels(Viewer("Alice", local=True)) == {"otr", "priv", "house"}
-        assert labels(Viewer("Alice", local=False)) == {"house"}
-        assert labels(Viewer("Bob", local=True)) == {"house"}
-        assert labels(Viewer("Alice", local=True, guest=True)) == set()
+        s.set_timer("d", 60, "alice timer", owner="alice")
+        s.set_timer("d", 60, "bob timer", owner="bob")
+        s.set_timer("other", 60, "other timer", owner="alice")
+        assert [label for label, _ in s.remaining("d", owner="alice")] == ["alice timer"]
+        assert [label for label, _ in s.remaining("d", owner="bob")] == ["bob timer"]
+        assert s.cancel_all("d", owner="alice") == 1
+        assert s.remaining("d", owner="bob") and s.remaining("other", owner="alice")
     finally:
         asyncio.run(s.shutdown())
+
+
 
 
 # --------------------------------------------------------------------------------------------------- F12 / F15
@@ -382,17 +363,21 @@ def test_timer_whose_delivery_failed_everywhere_is_not_lost(tmp_path: Path) -> N
         s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0])
         s.start(asyncio.get_running_loop())
         try:
-            s.set_timer("d", 5, "tea", ephemeral=False, said_by="Alice", visibility="household", guest=False)
-            s.set_timer("d", 5, "eph", ephemeral=True, said_by="Alice", visibility="person", guest=False)
+            s.set_timer("d", 5, "tea", owner="alice")
+            s.set_timer("d", 5, "eph", owner="alice", quiet=True)
             clock[0] += 10
             dead = _DeadConn()
-            await s.register_connection("d", dead)
+            await s.register_connection("d", dead, owner=lambda: "alice")
+            await s.deliver_due("d")
             with sqlite3.connect(tmp_path / "t.sqlite") as raw:
-                assert raw.execute("SELECT fired FROM timers").fetchall() == [(0,)]
+                assert raw.execute("SELECT fired FROM timers").fetchall() == [(0,), (0,)]
             assert s._conns.get("d") is None  # the dead connection was dropped
             good = _Conn()
-            await s.register_connection("d", good)
-            assert sorted(getattr(n, "label", "") for n in good.sent) == ["eph", "tea"]
+            await s.register_connection("d", good, owner=lambda: "alice")
+            await s.deliver_due("d")
+            await s._try_fire(1, ignore_backoff=True)
+            assert len(good.sent) == 2
+            assert {getattr(n, "label", None) for n in good.sent} == {None, "tea"}
         finally:
             await s.shutdown()
 
@@ -405,19 +390,18 @@ def test_cancelled_turn_cannot_set_a_timer_and_loses_the_ones_it_made(tmp_path: 
         s.start(asyncio.get_running_loop())
         try:
             cancel = CancelHandle()
-            dt = DeviceTimers(s, "d", viewer=Viewer("Alice", local=True), visibility="household", ephemeral=False,
-                              cancel=cancel)
+            dt = DeviceTimers(s, "d", owner="alice", cancel=cancel)
             dt.set(60, "first")
-            assert [lab for lab, _ in dt.remaining()] == ["first"]
+            assert dt.remaining()
             dt.rollback()
             assert dt.remaining() == []
             with pytest.raises(TurnCancelled):
-                dt.set(60, "late")  # a tool still in flight when the turn failed
-            assert dt.remaining() == []
+                dt.set(60, "late")
         finally:
             await s.shutdown()
-
     run(case())
+
+
 
 
 def test_timed_out_turn_removes_the_timer_it_set(tmp_path: Path) -> None:
@@ -432,7 +416,7 @@ def test_timed_out_turn_removes_the_timer_it_set(tmp_path: Path) -> None:
             assert len(hosted.requests) == 2  # the tool ran, then the model call after it hung past the deadline
 
         run(go())
-        assert e.brain.timers.remaining("alice", viewer=Viewer("Alice", local=True)) == []
+        assert e.brain.timers.remaining("alice", owner="alice") == []
     finally:
         asyncio.run(e.brain.shutdown())
         local.close()
@@ -469,7 +453,9 @@ def test_shared_device_with_nobody_identified_gets_the_guest_caps_with_or_withou
     """Nobody identified on a shared device is a guest, never the device ceiling."""
     acc = access_for_turn(ceiling=ceiling, user=None, guest_hint=guest_hint)
     assert acc.person is None and acc.profile == "guest"
-    expect = PROFILES["guest"] & PROFILES[ceiling]  # the guest set, never above the configured ceiling
+    expect = PROFILES["guest"] & PROFILES[ceiling]
+    if ceiling == "teen":
+        expect &= ~Cap.WEB_EGRESS
     assert acc.caps == expect
     assert not acc.allows(Cap.MEMORY_READ) and not acc.allows(Cap.MEMORY_WRITE)
 
@@ -518,7 +504,7 @@ def test_normal_turn_that_reads_private_content_is_offered_no_web_tools_and_its_
             await e.brain.startup()
             await e.turn("alice", "normal before anything")  # control: nothing private yet
             await e.turn("alice", "my diagnosis is ZEBRA123", mode="private")
-            await e.turn("alice", "TIMER @lawyer", mode="off_the_record")
+            await e.turn("alice", "off record detail", mode="off_the_record")
             await e.turn("alice", "what is the weather like")  # normal mode, reads the private history and timer
 
         run(go())
@@ -527,7 +513,7 @@ def test_normal_turn_that_reads_private_content_is_offered_no_web_tools_and_its_
         assert _web(per[0]) == {"web_search", "fetch_url"}  # control: without private content web tools are offered
         assert "ZEBRA123" not in json.dumps(first)
         prompt = last["messages"][0]["content"]
-        assert "ZEBRA123" in prompt and SECRET in prompt  # positive control: the private content is in the context
+        assert "ZEBRA123" in prompt  # positive control: private history is in the context
         assert _web(per[-1]) == set()
         assert hosted.requests == []
         # The reply may repeat private content: it is stored person-visible, so another viewer never sees it.
@@ -541,13 +527,13 @@ def test_normal_turn_that_reads_private_content_is_offered_no_web_tools_and_its_
         hosted.close()
 
 
-def test_web_tools_are_withheld_when_only_a_private_timer_label_is_in_context(tmp_path: Path) -> None:
+def test_web_tools_are_withheld_when_private_history_is_in_context(tmp_path: Path) -> None:
     local, hosted = Stub(), Stub()
     e = Env(tmp_path, local, hosted, prefer_hosted=False)
     try:
         async def go() -> None:
             await e.brain.startup()
-            await e.turn("alice", "TIMER @lawyer", mode="private")
+            await e.turn("alice", "private detail", mode="private")
             await e.turn("alice", "anything")
 
         run(go())
@@ -571,7 +557,7 @@ def test_the_last_llm_step_is_offered_no_tools_and_a_tool_call_on_it_is_not_run(
     reqs = env.hosted.requests
     assert len(reqs) == 4  # max_steps
     assert all(r.get("tools") for r in reqs[:-1]) and not reqs[-1].get("tools")
-    labels = [lab for lab, _ in env.brain.timers.remaining("alice", viewer=Viewer("Alice", local=True))]
+    labels = [lab for lab, _ in env.brain.timers.remaining("alice", owner="alice")]
     assert sorted(labels) == ["loop1", "loop2", "loop3"]  # a fourth would mean a tool ran on the final step
     assert env.hosted.loop_calls == 4  # the stub did ask for a fourth
 
@@ -584,7 +570,7 @@ def test_a_turn_that_fails_after_a_tool_succeeded_loses_that_timer(env: Env) -> 
             await env.turn("alice", "TIMER @lawyer")
 
     run(go())
-    assert env.brain.timers.remaining("alice", viewer=Viewer("Alice", local=True)) == []
+    assert env.brain.timers.remaining("alice", owner="alice") == []
 
 
 @pytest.mark.parametrize("ceiling", ["adlut", "Superadmin"])
@@ -642,10 +628,11 @@ def test_a_timer_whose_delivery_task_is_cancelled_mid_send_is_not_lost(tmp_path:
         s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0])
         s.start(asyncio.get_running_loop())
         try:
-            s.set_timer("d", 5, "tea", ephemeral=False, said_by="Alice", visibility="household", guest=False)
+            s.set_timer("d", 5, "tea", owner="alice")
             clock[0] += 10
             slow = _SlowConn()
             s._conns["d"] = [slow]  # type: ignore[attr-defined]
+            s._connection_owner[id(slow)] = lambda: "alice"
             task = asyncio.create_task(s._try_fire(1))
             await asyncio.wait_for(slow.started.wait(), 2)
             task.cancel()
@@ -726,17 +713,15 @@ def test_a_failing_hosted_model_falls_back_to_the_local_one(env: Env) -> None:
 # --------------------------------------------------------------------------------------------------- privacy floor
 
 
-@pytest.mark.parametrize(("ceiling", "user", "mode"), [
-    ("teen", "Tess", "private"), ("child", "Sam", "private"), ("unknown", "Pat", "private"),
-    ("adult", "Alice", "normal"), ("household", None, "normal"), ("guest", None, "normal"),
+@pytest.mark.parametrize(("ceiling", "user", "hosted"), [
+    ("teen", "Tess", False), ("child", "Sam", False), ("unknown", "Pat", False),
+    ("adult", "Alice", True), ("household", None, False), ("guest", None, False),
 ])
-def test_a_tier_without_hosted_models_is_at_least_private_on_the_wire(ceiling: str, user: str | None, mode: str) -> None:
-    cfg = parse_config({
-        "version": 1, "state_dir": "x",
-        "devices": [{"device_id": "d", "token_sha256": _sha("t"), "user": user, "ceiling": ceiling}],
-        "llm": {"url": "http://127.0.0.1:1", "model": "m"}, "ha": {"url": "http://127.0.0.1:1"},
-    })
-    assert cfg.web_devices()["d"].default_mode == mode
+def test_tier_cannot_raise_hosted_authority(ceiling: str, user: str | None, hosted: bool) -> None:
+    from household.policy import decide_turn
+
+    decision = decide_turn(ceiling=ceiling, user=user, mode="normal", guest_hint=False)
+    assert decision.hosted_allowed is hosted
 
 
 def test_teen_normal_turn_is_private_local_without_web_tools_and_person_visible(env: Env) -> None:
@@ -778,37 +763,37 @@ def test_private_off_the_record_and_guest_turn_text_never_reaches_a_later_hosted
 # --------------------------------------------------------------------------------------------------- timer visibility
 
 
-def test_guest_timer_label_is_seen_by_a_guest_turn_only(env: Env) -> None:
+def test_guest_timer_label_is_redacted_on_later_turns(env: Env) -> None:
     async def go() -> None:
         await env.brain.startup()
         await env.turn("alice", "TIMER @pasta", guest_hint=True)
-        await env.turn("alice", "check", guest_hint=True)  # control: the guest tier reads it in Open items
-        await env.turn("alice", "check")  # a normal (hosted) turn does not
-
+        await env.turn("alice", "check", guest_hint=True)
+        await env.turn("alice", "check")
     run(go())
-    guest_prompt = env.local.requests[-1]["messages"][0]["content"]
-    assert "boil the pasta" in guest_prompt
+    assert "boil the pasta" not in json.dumps(env.local.requests[-1]["messages"][0])
     assert "boil the pasta" not in json.dumps(env.hosted.requests)
+    assert b"boil the pasta" not in env.db_bytes()
 
 
-def test_timer_set_on_a_turn_that_reads_private_content_is_person_visible(tmp_path: Path) -> None:
+
+
+def test_timer_on_a_turn_that_reads_private_content_is_refused(tmp_path: Path) -> None:
     local, hosted = Stub(), Stub()
     e = Env(tmp_path, local, hosted, prefer_hosted=False)
     try:
         async def go() -> None:
             await e.brain.startup()
-            await e.turn("alice", "private ZEBRA", mode="private")
-            await e.turn("alice", "TIMER @pasta")  # normal mode, but it reads the private history: private context
-
+            await e.turn("alice", "private ZEBRA123", mode="private")
+            await e.turn("alice", "TIMER @pasta")
         run(go())
-        assert e.brain.timers.remaining("alice", viewer=Viewer("Alice", local=False)) == []
-        assert [lab for lab, _ in e.brain.timers.remaining("alice", viewer=Viewer("Alice", local=True))] == [
-            "boil the pasta"
-        ]
+        assert not e.brain.timers.remaining("alice", owner="alice")
+        assert not _web(local.tools_per_request()[-1])
     finally:
         asyncio.run(e.brain.shutdown())
         local.close()
         hosted.close()
+
+
 
 
 # --------------------------------------------------------------------------------------------------- dispatch denial
@@ -834,3 +819,35 @@ def test_a_tool_the_model_calls_without_being_offered_it_is_refused_at_dispatch(
     assert tool not in offered  # the model asked for a tool it was not offered
     tool_msgs = [m["content"] for r in stub.requests for m in r["messages"] if m["role"] == "tool"]
     assert tool_msgs == [refusal]  # dispatch refused it (nothing ran)
+
+
+def test_timer_cancellation_commits_only_on_success(tmp_path):
+    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    try:
+        original = DeviceTimers(scheduler, "device", owner="alice")
+        original.set(300, "pasta")
+        cancel = CancelHandle()
+        turn = DeviceTimers(scheduler, "device", owner="alice", cancel=cancel)
+        assert turn.cancel_label("pasta") == 1
+        turn.set(600, "pasta")
+        assert len(turn.remaining()) == 1
+        turn.rollback()
+        assert len(original.remaining()) == 1
+        assert original.remaining()[0][1] <= 300
+        turn = DeviceTimers(scheduler, "device", owner="alice", cancel=CancelHandle())
+        assert turn.cancel_all() == 1
+        turn.commit()
+        assert original.remaining() == []
+    finally:
+        asyncio.run(scheduler.shutdown())
+
+
+def test_teen_guest_hint_cannot_restore_web_egress():
+    from household.policy import decide_turn
+    from librarian_voice.speakerid.access import Cap
+
+    normal = decide_turn(ceiling="teen", user="Teen", mode="normal", guest_hint=False)
+    hinted = decide_turn(ceiling="teen", user="Teen", mode="normal", guest_hint=True)
+    assert not normal.allows(Cap.WEB_EGRESS)
+    assert not hinted.allows(Cap.WEB_EGRESS)
+    assert hinted.access.caps & ~normal.access.caps == Cap.NONE

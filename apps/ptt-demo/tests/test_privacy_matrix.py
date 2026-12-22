@@ -67,3 +67,76 @@ def test_child_dispatch_refuses_network_tools_even_if_called():
     ctx = tools.ToolContext(None, MemoryPolicy(LogMemory(":memory:")), "kid", "s", child=True)
     for name in sorted(NETWORK):
         assert tools.dispatch(name, {"query": "x", "url": "https://example.com"}, ctx).startswith("refused:")
+
+
+def test_question_review_requires_explicit_playtest_consent(monkeypatch):
+    """Normal play and a declined playtest must never enqueue dialogue for review."""
+    from pathlib import Path
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.questions import Questions, RoomQuestions
+
+    saved = []
+    game = RoomQuestions(Questions(review_sink=saved.append), "g", "r", "p")
+    game.command("Start the game of questions now")
+    game.command("Why do you ask?", lambda a, b: "ok")
+    game.command("Stop the game")
+    game.command("Start a playtest game of questions")
+    game.command("No")
+    game.command("I know the rules")
+    game.command("Why do you ask?", lambda a, b: "ok")
+    game.command("Stop the game")
+    assert saved == []
+
+    # Positive control establishes that this path can actually enqueue a review.
+    # Consent must come from each player before any exchange is saved.
+    saved = []
+    games = Questions(review_sink=saved.append)
+    first = RoomQuestions(games, "g", "r", "a", review_allowed=True)
+    second = RoomQuestions(games, "g", "r", "b", review_allowed=True)
+    first.command("Start a playtest game of questions")
+    first.command("I agree")
+    first.command("Two on separate devices")
+    second.command("I agree")
+    first.command("We know the rules")
+    first.command("Why do you ask?", lambda *_: "ok")
+    first.command("Stop the game")
+    assert len(saved) == 1
+
+
+def test_question_review_never_writes_private_queue_without_consent(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.questions import Questions, RoomQuestions
+    from household.reviews import review_sink
+
+    queue = tmp_path / "queue"
+    game = RoomQuestions(Questions(review_sink=review_sink(str(queue))), "g", "r", "p")
+    game.command("Start a solo questions playtest")
+    game.command("No")
+    game.command("I know the rules")
+    game.command("Why do you ask?", lambda a, b: "ok")
+    game.command("Stop the game")
+    assert not queue.exists()
+
+
+def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
+    from pathlib import Path
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.policy import decide_turn
+
+    for ceiling, mode, guest_hint in itertools.product(
+        ("adult", "child", "guest", "household"), MODES, (False, True)
+    ):
+        decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
+        assert decision.hosted_allowed == (ceiling == "adult" and mode == "normal" and not guest_hint)

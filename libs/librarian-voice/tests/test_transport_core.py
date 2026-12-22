@@ -4,7 +4,11 @@ Audio is synthetic and seeded; nothing here opens a socket or a device."""
 import array
 import asyncio
 import logging
+import os
+import json
 import random
+import time
+import wave
 
 import pytest
 
@@ -12,12 +16,38 @@ from librarian_voice.speakerid.access import PROFILES, DeviceProfile
 from librarian_voice.speakerid.livekit import ParticipantDirectory
 from librarian_voice.speakerid.policy import Decision, Role, Tier
 from librarian_voice.transport import (
-    EnergyVad, MuteWhilePlaying, Segmenter, Speaker, VoiceCore, access_for, ceiling_for,
+    BargeIn, EnergyVad, MuteWhilePlaying, Segmenter, Speaker, VoiceCore, access_for, ceiling_for,
 )
 from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from librarian_voice.transport.child_training import ChildTraining
+from librarian_voice.transport.raw_audio import CallAudioLog
+from librarian_voice.transport.types import TurnCheck
 
 SEED = 20261217
 ADULT, CHILD = Speaker("acct-adult", Tier.ADULT), Speaker("acct-child", Tier.RESTRICTED)
+
+
+def test_turn_telemetry_records_success_and_failure(caplog):
+    caplog.set_level(logging.INFO, logger="librarian_voice.transport")
+    voice = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=StubSynthesizer(), brain=StubBrain())
+    run(voice._turn(FakeTransport(), ADULT, LOUD(600)))
+    records = [json.loads(r.getMessage().split("voice_turn ", 1)[1])
+               for r in caplog.records if r.getMessage().startswith("voice_turn ")]
+    assert records[-1]["outcome"] == "heard"
+    stamps = records[-1]["timestamps_ms"]
+    assert stamps["stt_start"] <= stamps["stt_end"] <= stamps["brain_start"]
+    assert stamps["tts_start"] <= stamps["tts_first_audio"] <= stamps["tts_first_queued"]
+
+    class Broken:
+        async def transcribe(self, pcm):
+            raise RuntimeError("synthetic failure")
+
+    voice._stt = Broken()
+    with pytest.raises(RuntimeError):
+        run(voice._turn(FakeTransport(), ADULT, LOUD(600)))
+    record = json.loads([r.getMessage() for r in caplog.records if r.getMessage().startswith("voice_turn ")][-1]
+                        .split("voice_turn ", 1)[1])
+    assert record["outcome"] == "error" and record["heard"] is False
 
 
 def pcm(ms: int, amp: int, seed: int = SEED) -> bytes:
@@ -112,12 +142,13 @@ def test_flush_returns_the_utterance_in_progress():
 
 # ---------------------------------------------------------------------------------------------- core
 
-def make(brain=None, stt=None, policy=None, voice_id=None, play_seconds=0.0, chunks=1):
+def make(brain=None, stt=None, policy=None, voice_id=None, play_seconds=0.0, chunks=1, **voice_options):
     t = FakeTransport(play_seconds)
     brain = brain or StubBrain("hello there")
     stt = stt or StubTranscriber("what time is it")
     tts = StubSynthesizer(chunks)
-    return t, brain, stt, tts, VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, policy=policy, voice_id=voice_id, guard_s=0)
+    return t, brain, stt, tts, VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, policy=policy, voice_id=voice_id,
+                                         guard_s=0, **voice_options)
 
 
 async def speak(t: FakeTransport, who: Speaker, ms: int = 600) -> None:
@@ -147,6 +178,184 @@ def test_one_turn_goes_through_every_stage_and_is_played():
     assert tts.said == ["hello there"]
     assert t.played == [(bytes([1]) * 8, 24_000), (bytes([2]) * 8, 24_000)]
     assert t.joined and t.left and t.stops >= 1  # lifecycle: join first, then stop and leave at the end
+
+
+def test_game_silence_starts_after_reply_playout_and_cancels_on_speech():
+    class GameBrain(StubBrain):
+        def __init__(self):
+            super().__init__("Your serve.")
+            self.timeouts = []
+
+        async def game_timeout(self, identity):
+            self.timeouts.append(identity)
+            return "Fault, hesitation."
+
+    async def scenario():
+        brain = GameBrain()
+        transport = FakeTransport(play_seconds=0.08)
+        tts = StubSynthesizer()
+        core = VoiceCore(transcriber=StubTranscriber("start", "next"), synthesizer=tts,
+                         brain=brain, guard_s=0, game_timeout_s=0.04)
+        turn = asyncio.create_task(core._turn(transport, ADULT, LOUD(600)))
+        await asyncio.sleep(0.055)
+        assert brain.timeouts == []  # countdown must wait for drain
+        await turn
+        await asyncio.sleep(0.055)
+        assert brain.timeouts == [ADULT.identity]
+        assert "Fault, hesitation." in tts.said
+        core._cancel_game_timer()  # the VAD speech-onset path calls this before the next turn
+        await asyncio.sleep(0.06)
+        assert brain.timeouts == [ADULT.identity]
+
+    run(scenario())
+
+
+def test_speech_does_not_cancel_an_umpire_announcement_already_playing():
+    class GameBrain(StubBrain):
+        async def game_timeout(self, identity):
+            return "Fault, hesitation."
+
+    async def scenario():
+        transport = FakeTransport(play_seconds=0.15)
+        tts = StubSynthesizer()
+        core = VoiceCore(transcriber=StubTranscriber("start"), synthesizer=tts, brain=GameBrain("Go."),
+                         guard_s=0, game_timeout_s=0.02)
+        core._arm_game_timer(transport, ADULT.identity)
+        await asyncio.sleep(0.06)  # the countdown has fired and the announcement is playing
+        core._cancel_game_timer()  # speech onset: playback is the barge-in policy's business
+        await asyncio.sleep(0.2)
+        assert "Fault, hesitation." in tts.said
+        core._cancel_game_timer(force=True)
+
+    run(scenario())
+
+
+def test_empty_noise_from_another_speaker_keeps_the_players_countdown():
+    async def scenario():
+        core = VoiceCore(transcriber=StubTranscriber(""), synthesizer=StubSynthesizer(), brain=StubBrain("x"),
+                         guard_s=0, game_timeout_s=5)
+        core._brain.game_timeout = lambda identity: ""
+        transport = FakeTransport()
+        core._arm_game_timer(transport, ADULT.identity)
+        await core._turn(transport, CHILD, LOUD(300))  # transcribes to nothing
+        assert core._game_timer_identity == ADULT.identity
+        core._cancel_game_timer(force=True)
+
+    run(scenario())
+
+
+def test_raw_call_log_contains_incoming_and_assistant_audio(tmp_path):
+    t, brain, stt, tts, core = make(chunks=2, raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+    incoming = QUIET(300) + LOUD(600) + QUIET(900)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, incoming)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    assert {event["event"] for event in events} >= {"microphone_start", "microphone_end", "reply_start", "reply_drained"}
+    incoming_path = call / next(event["file"] for event in events if event["event"] == "microphone_start")
+    with wave.open(str(incoming_path)) as recorded:
+        assert recorded.getframerate() == 16000
+        assert recorded.readframes(recorded.getnframes()) == incoming
+    with wave.open(str(call / events[0]["reply_file"])) as recorded:
+        assert recorded.getframerate() == 24000
+        assert recorded.readframes(recorded.getnframes()) == b"".join(chunk for chunk, _ in t.played)
+
+
+def test_call_recording_requires_one_consented_adult_account(tmp_path):
+    t, _, _, _, core = make(raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+
+    async def script():
+        t.add_speaker(CHILD)
+        t.feed(CHILD.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        t.end_speaker(CHILD.identity)
+        await asyncio.sleep(0.1)
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_recording_stops_when_another_account_joins(tmp_path):
+    t, _, _, _, core = make(raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+    other = Speaker("other-adult", Tier.ADULT)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        t.add_speaker(other)
+        await asyncio.sleep(0.1)
+        assert core._recording_stopped
+        await speak(t, ADULT)
+        await speak(t, other)
+        t.end_speaker(ADULT.identity)
+        t.end_speaker(other.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    assert [e["identity"] for e in events if e["event"] == "microphone_start"] == [ADULT.identity]
+    assert len([e for e in events if e["event"] == "reply_start"]) <= 1
+
+
+def test_blank_recording_account_never_creates_files(tmp_path):
+    t, _, _, _, core = make(raw_audio_dir=str(tmp_path), raw_audio_account="   ")
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_parent_guided_child_training_records_attempt_and_correction(tmp_path):
+    call = CallAudioLog(str(tmp_path), 24000)
+    training = ChildTraining(call)
+    assert "Which child" in training.handle("parent", Tier.ADULT, "start child training", b"")
+    assert "Did I hear alex" in training.handle("parent", Tier.ADULT, "Alex", b"")
+    assert "Can you say your name" in training.handle("parent", Tier.ADULT, "yes", b"")
+    assert "I heard seven" in training.handle("parent", Tier.ADULT, "seven", LOUD(500))
+    assert "what you think" in training.handle("parent", Tier.ADULT, "no", b"")
+    assert "Can you say, stop" in training.handle("parent", Tier.ADULT, "Alex", b"")
+    assert training.handle("parent", Tier.ADULT, "stop child training", b"") == "Child training stopped."
+    call.close()
+    events = [json.loads(line) for line in (call.path / "events.jsonl").read_text().splitlines()]
+    assert [event["event"] for event in events].count("training_attempt") == 1
+    attempt = next(event for event in events if event["event"] == "training_attempt")
+    with wave.open(str(call.path / attempt["file"])) as recorded:
+        assert recorded.readframes(recorded.getnframes()) == LOUD(500)
+    assert next(event for event in events if event["event"] == "training_correction")["parent_words"] == "Alex"
+
+
+def test_child_training_voice_turns_do_not_reach_normal_brain(tmp_path):
+    stt = StubTranscriber("start child training", "Alex", "yes", "seven")
+    t, brain, _, _, core = make(stt=stt, raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+
+    async def script():
+        t.add_speaker(ADULT)
+        for _ in range(4):
+            await speak(t, ADULT)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert len(stt.heard) == 4
+    assert brain.asked == []
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    assert any(event["event"] == "training_attempt" and event["transcript"] == "seven" for event in events)
 
 
 def test_the_ceiling_not_the_words_sets_the_access():
@@ -558,10 +767,60 @@ def test_audio_dropped_while_muted_does_not_glue_a_half_spoken_utterance_to_what
     assert len(stt.heard) == 1 and len(stt.heard[0]) <= (400 + 150) * 32  # only the second part: nothing carried over the mute
 
 
-# ---------------------------------------------------------------------------------------------- barge-in policy
+def test_the_brain_is_told_the_authenticated_account_of_the_speaker():
+    t, brain, stt, tts, core = make()
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+    run(drive(core, t, script))
+    assert brain.asked[0][2].person == ADULT.identity
+
+
+def test_old_call_directories_are_pruned_and_new_ones_kept(tmp_path):
+    import os
+    import time
+
+    old = tmp_path / f"20200101T000000Z-{'d' * 32}"
+    old.mkdir(mode=0o700)
+    (old / "events.jsonl").write_text("{}")
+    stamp = time.time() - 8 * 86400
+    os.utime(old, (stamp, stamp))
+    recent = tmp_path / "recent-call"
+    recent.mkdir(mode=0o700)
+    call = CallAudioLog(str(tmp_path), 24000)
+    call.close()
+    assert not old.exists()
+    assert recent.exists() and call.path.exists()
+
+
+def test_a_failed_audio_write_stops_the_capture_but_not_the_call(tmp_path, monkeypatch):
+    call = CallAudioLog(str(tmp_path), 24000)
+
+    def full_disk(_data):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(call.reply._stream, "writeframesraw", full_disk)
+    call.reply.write(LOUD(100))  # does not raise
+    assert call.reply.failed
+    call.close()
+
+
+def test_child_training_ends_when_its_owner_leaves_and_ignores_silence_from_others(tmp_path):
+    call = CallAudioLog(str(tmp_path), 24000)
+    training = ChildTraining(call)
+    training.handle("parent", Tier.ADULT, "start child training", b"")
+    assert training.handle("someone-else", Tier.ADULT, "", b"") is None
+    assert "same microphone" in training.handle("someone-else", Tier.ADULT, "hello", b"")
+    training.reset_if_owner("someone-else")
+    assert training.phase == "name"
+    training.reset_if_owner("parent")
+    assert training.phase == "idle" and training.owner is None
+    assert training.handle("someone-else", Tier.ADULT, "hello", b"") is None
+    call.close()
+
 
 def test_the_barge_in_policy_needs_sustained_speech_after_the_self_trigger_window():
-    from librarian_voice.transport import BargeIn
     p = BargeIn(min_speech_ms=250, ignore_ms=200)
     assert p.listen(ADULT, playing=True) and p.listen(ADULT, playing=False)  # it hears while the reply plays
     assert not p.barge_in(ADULT, playing=True, speaking=True, speech_ms=600, played_ms=150)  # maybe our own echo
@@ -571,7 +830,6 @@ def test_the_barge_in_policy_needs_sustained_speech_after_the_self_trigger_windo
 
 
 def test_speech_during_playback_cuts_it_and_becomes_the_next_turn():
-    from librarian_voice.transport import BargeIn
     t, brain, _, _, core = make(stt=StubTranscriber("first", "wait"), policy=BargeIn(min_speech_ms=250, ignore_ms=100),
                                 play_seconds=5.0, chunks=3)
 
@@ -591,7 +849,6 @@ def test_speech_during_playback_cuts_it_and_becomes_the_next_turn():
 
 
 def test_short_noise_during_playback_does_not_cut_it():
-    from librarian_voice.transport import BargeIn
     t, brain, _, _, core = make(stt=StubTranscriber("first", "noise"), policy=BargeIn(min_speech_ms=250, ignore_ms=100),
                                 play_seconds=0.6, chunks=3)
 
@@ -657,7 +914,6 @@ def test_the_core_hands_the_policy_speech_in_whole_frames_and_the_time_played():
 
 
 def _barge(ms=250, ignore=100, **kw):
-    from librarian_voice.transport import BargeIn
     return BargeIn(min_speech_ms=ms, ignore_ms=ignore, **kw)
 
 
@@ -748,3 +1004,83 @@ def test_a_segmenter_reports_the_speech_of_each_utterance_it_finished_and_can_ma
     assert len(s.push(QUIET(900))) == 1 and s.finished_speech_ms == [150]
     s.push(LOUD(300))
     assert s.speech_ms == 300  # a new utterance starts unmarked
+
+
+def test_old_recordings_expire_without_a_new_recording(tmp_path):
+    from librarian_voice.transport.raw_audio import RETENTION_S, prune_old_calls
+
+    old, new = tmp_path / f"20200101T000000Z-{'a' * 32}", tmp_path / f"20200101T000000Z-{'b' * 32}"
+    held = tmp_path / f"20200101T000000Z-{'c' * 32}"
+    other = tmp_path / "profiles"  # not a recording: retention must leave it alone
+    other.mkdir()
+    os.utime(other, (time.time() - RETENTION_S - 60,) * 2)
+    old.mkdir()
+    new.mkdir()
+    held.mkdir()
+    (held / "keep").touch()
+    stale = time.time() - RETENTION_S - 60
+    os.utime(old, (stale, stale))
+    os.utime(held, (stale, stale))
+    prune_old_calls(tmp_path)
+    prune_old_calls(tmp_path / "never-created")
+    assert not old.exists() and new.exists() and held.exists() and other.exists()
+
+
+def test_noise_after_speech_onset_returns_the_countdown_to_the_player_who_is_due():
+    async def scenario():
+        core = VoiceCore(transcriber=StubTranscriber(""), synthesizer=StubSynthesizer(), brain=StubBrain("x"),
+                         guard_s=0, game_timeout_s=5)
+        core._brain.game_timeout = lambda identity: ""
+        transport = FakeTransport()
+        core._arm_game_timer(transport, ADULT.identity)
+        core._cancel_game_timer()  # another microphone's voice detector fires
+        await core._turn(transport, CHILD, LOUD(300))  # and it was only noise
+        assert core._game_timer_identity == ADULT.identity
+        core._cancel_game_timer(force=True)
+
+    run(scenario())
+
+
+def test_a_ruling_the_core_already_scored_is_spoken_even_if_someone_talks_meanwhile():
+    async def scenario():
+        release = asyncio.Event()
+
+        class GameBrain(StubBrain):
+            async def game_timeout(self, identity):
+                await release.wait()
+                return "Fault, hesitation."
+
+        tts = StubSynthesizer()
+        core = VoiceCore(transcriber=StubTranscriber("x"), synthesizer=tts, brain=GameBrain("x"), guard_s=0,
+                         game_timeout_s=0.01)
+        core._arm_game_timer(FakeTransport(), ADULT.identity)
+        await asyncio.sleep(0.04)  # the request is in flight
+        core._cancel_game_timer()
+        release.set()
+        await asyncio.sleep(0.05)
+        assert "Fault, hesitation." in tts.said
+        core._cancel_game_timer(force=True)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_a_mixed_turn_gets_no_whole_clip_second_look(mixed):
+    looked, late = [], []
+
+    class Checker:
+        async def second_look(self, who, pcm):
+            looked.append(who.identity)
+            return TurnCheck(score=0.1, mixed=False, pcm=pcm)
+
+    class Brain(StubBrain):
+        async def late_check(self, ref, check):
+            late.append(ref)
+
+    async def scenario():
+        core = VoiceCore(transcriber=StubTranscriber(""), synthesizer=StubSynthesizer(), brain=Brain("x"),
+                         turn_checker=Checker(), guard_s=0)
+        await core._run_second_look(ADULT, LOUD(300), TurnCheck(score=0.9, mixed=mixed, pcm=b""), "ref")
+
+    run(scenario())
+    assert (looked, late) == (([], []) if mixed else ([ADULT.identity], ["ref"]))

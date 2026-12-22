@@ -8,11 +8,13 @@ dependencies = [
     "wyoming>=1.12.0",
     "numpy>=2.5.5",
     "librarian-voice",
+    "librarian-protocol",
     "aiohttp>=3.9",  # the Matrix client (already pulled in by livekit-agents)
 ]
 
 [tool.uv.sources]
 librarian-voice = { workspace = true }
+librarian-protocol = { workspace = true }
 
 [project.scripts]
 livekit-agent = "livekit_agent.__main__:main"

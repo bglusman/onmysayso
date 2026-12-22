@@ -250,7 +250,7 @@ class CallSession:
     """Join one call and stay until ``stop`` is set, the room disconnects or the membership is lost."""
 
     def __init__(self, cfg: Config, mcfg: MatrixConfig, client: MatrixClient, room_id: str, identities: MatrixIdentities,
-                 build_core: Callable[[Config], VoiceCore], keys: KeyProvider | None = None,
+                 build_core: Callable[..., VoiceCore], keys: KeyProvider | None = None,
                  connect: ConnectRoom = connect_livekit) -> None:
         self._cfg, self._m, self._c, self._room, self._ids = cfg, mcfg, client, room_id, identities
         self._build_core, self._keys, self._connect = build_core, keys or NoKeyProvider(), connect
@@ -326,7 +326,7 @@ class CallSession:
         try:
             transport = self._transport = LiveKitTransport(room, self._ids.resolve, agent_identity=self._cfg.agent_name,
                                                            playback_rate=self._cfg.tts_sample_rate, **self._transport_kwargs)
-            core_task = asyncio.create_task(self._build_core(self._cfg).run(transport))
+            core_task = asyncio.create_task(self._build_core(self._cfg, room=self._room).run(transport))
             await publisher.start()  # visible in the call only once we can hear and speak
             self.joined = True
             log.info("joined the call in %s", self._room)

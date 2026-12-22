@@ -39,13 +39,14 @@ class Segmenter:
         self._hang, self._min = hang_ms // FRAME_MS, max(1, min_ms // FRAME_MS)
         self._max, self._lead = int(max_s * 1000) // FRAME_MS, lead_ms // FRAME_MS
         self._carry = b""
+        self.end_silence_ms: list[int] = []
         self._finished: list[int] = []
         self._reset_state()
 
     def _reset_state(self) -> None:
         self._utt: list[bytes] = []
         self._speech = 0
-        self._base = 0  # speech frames of the utterance in progress that do not count (see ``mark``)
+        self._base = 0
         self._quiet = 0
         self._recent: list[bytes] = []
 
@@ -55,17 +56,13 @@ class Segmenter:
 
     @property
     def speech_ms(self) -> int:
-        """Speech (not the lead-in or pauses) in the utterance in progress, since ``mark`` if it was called."""
         return (self._speech - self._base) * FRAME_MS
 
     @property
     def finished_speech_ms(self) -> list[int]:
-        """Speech (not the lead-in or pauses) of each utterance the last ``push`` returned, in the same order."""
         return list(self._finished)
 
     def mark(self) -> None:
-        """Stop counting the speech heard so far in the utterance in progress (``speech_ms`` and ``finished_speech_ms``
-        count what follows). Used to ignore what was heard while a reply's own echo could still be arriving."""
         self._base = self._speech
 
     def reset(self) -> None:
@@ -73,8 +70,9 @@ class Segmenter:
         self._reset_state()
 
     def push(self, pcm: bytes) -> list[bytes]:
-        data, out = self._carry + pcm, []
+        self.end_silence_ms = []
         self._finished = []
+        data, out = self._carry + pcm, []
         n = len(data) // FRAME_BYTES * FRAME_BYTES
         self._carry = data[n:]
         for i in range(0, n, FRAME_BYTES):
@@ -85,6 +83,7 @@ class Segmenter:
     def flush(self) -> bytes | None:
         """The utterance in progress when the stream ends (None if too short or none)."""
         u = self._finish()
+        self.end_silence_ms = [self._quiet * FRAME_MS] if u is not None else []
         self.reset()
         return u
 
@@ -114,6 +113,7 @@ class Segmenter:
     def _end(self) -> bytes | None:
         u = self._finish()
         if u is not None:
+            self.end_silence_ms.append(self._quiet * FRAME_MS)
             self._finished.append((self._speech - self._base) * FRAME_MS)
         self._reset_state()
         return u

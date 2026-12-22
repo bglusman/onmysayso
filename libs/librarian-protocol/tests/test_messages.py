@@ -20,15 +20,34 @@ def test_hello_roundtrip_and_defaults():
 
 def test_every_message_survives_encode_then_parse():
     client = [m.TurnStart("t1", "text", text="hi", privacy_hint="private"), m.TurnStart("t2", "audio"),
+              m.TurnStart("timeout", "game_timeout", speaker=m.TurnSpeaker("@alice:example.org")),
+              m.TurnStart("t3", "text", text="hi", speaker=m.TurnSpeaker("@alice:example.org")),
+              m.TurnStart("t4", "text", text="hi", speaker=m.TurnSpeaker(
+                  "@alice:example.org", m.InlineSpeakerCheck(score=0.82, mixed=False))),
+              m.TurnStart("t5", "text", text="hi", speaker=m.TurnSpeaker(
+                  "@alice:example.org", m.InlineSpeakerCheck(score=None, mixed=True))),
+              m.SpeakerIdentify("@alice:example.org", "both", score=0.91),
+              m.SpeakerIdentify("@alice:example.org", "account", score=None),
+              m.SpeakerCheck("t4", "@alice:example.org", score=0.12, mixed=False),
+              m.SpeakerCheck("t5", "@alice:example.org", score=None, mixed=True),
               m.TurnEnd("t2"), m.TurnCancel(), m.TurnCancel("t2")]
     server = [m.HelloOk(1, "s1", "normal", False, False, user="Alice", limits={"max_text_chars": 2000}),
-              m.HelloOk(1, "s2", "normal", True, False), m.Mode("private", True, False, turn_id="t1"),
+              m.HelloOk(1, "s2", "normal", True, False),
+              m.HelloOk(1, "s3", "normal", True, False, features=["speaker_attestation"]),
+              m.Mode("private", True, False, turn_id="t1"),
               m.TranscriptPartial("t1", "a"), m.TranscriptFinal("t1", "ab"), m.ReplyText("t1", 0, "x"),
               m.ReplyAudio("t1", "pcm16le", 24000), m.ReplyDone("t1", "cancelled"),
               m.Notify("timer", "n1", "done", label="pasta", duration_s=120), m.Notify("announcement", "n2", "hi"),
+              m.SpeakerState("@alice:example.org", "identified", "identified"),
+              m.SpeakerState("@alice:example.org", "unknown", "demoted"),
+              m.SpeakerState("@alice:example.org", "unknown", "identify_refused"),
               m.Error("busy", "in progress", turn_id="t1")]
     assert [m.parse_client(m.encode(x)) for x in client] == client
     assert [m.parse_server(m.encode(x)) for x in server] == server
+    assert "features" not in m.to_dict(m.HelloOk(1, "s2", "normal", True, False))
+    assert m.to_dict(m.HelloOk(1, "s3", "normal", True, False, features=["speaker_attestation"]))["features"] == [
+        "speaker_attestation"
+    ]
 
 
 def test_unknown_fields_are_ignored_but_unknown_types_are_not():
@@ -48,6 +67,7 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"turn.start","turn_id":"t1","input":"video"}',
     '{"type":"turn.start","turn_id":"t1","input":"text"}',
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"   "}',
+    '{"type":"turn.start","turn_id":"t1","input":"game_timeout","text":"hello"}',
     '{"type":"turn.start","turn_id":"t1","input":"audio","privacy_hint":"public"}',
     '{"type":"turn.start","turn_id":"../x","input":"audio"}',
     '{"type":"turn.start","turn_id":"t1\\n","input":"audio"}',
@@ -57,10 +77,49 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"turn.end","turn_id":"t1","turn_id":"t2"}',  # duplicate keys are rejected, not "last one wins"
     '{"type":"hello","type":"turn.end","turn_id":"t1"}',
     '{"type":"hello","protocol":1,"device_id":"a","token":"t","client_kind":"web","capabilities":{"x":[],"x":[]}}',
+    '{"type":"speaker.identify","account":"","score":0.5,"method":"voice"}',
+    '{"type":"speaker.identify","account":"   ","score":0.5,"method":"voice"}',
+    json.dumps({"type": "speaker.identify", "account": "a" * 129, "score": 0.5, "method": "voice"}),
+    '{"type":"speaker.identify","account":"@a:b\\n","score":0.5,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":-0.01,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":1.01,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":NaN,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":Infinity,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":true,"method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":"0.5","method":"voice"}',
+    '{"type":"speaker.identify","account":"@a:b","score":0.5,"method":"magic"}',
+    '{"type":"speaker.identify","account":"@a:b","score":0.5}',
+    '{"type":"speaker.identify","account":"@a:b","account":"@c:d","score":0.5,"method":"voice"}',
+    '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":1.5,"mixed":false}',
+    '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":NaN,"mixed":false}',
+    '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":0.5,"mixed":"no"}',
+    '{"type":"speaker.check","turn_id":"t1","account":"","score":0.5,"mixed":false}',
+    '{"type":"speaker.check","account":"@a:b","score":0.5,"mixed":false}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":"@a:b"}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{}}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","check":"bad"}}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","check":{"score":2.0,"mixed":false}}}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","check":{"score":0.5,"mixed":1}}}',
+    '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","account":"@c:d"}}',
 ])
 def test_malformed_client_messages_are_rejected(raw):
     with pytest.raises(m.ProtocolError) as e:
         m.parse_client(raw)
+    assert e.value.code == "bad_message"
+
+
+@pytest.mark.parametrize("raw", [
+    '{"type":"speaker.state","account":"","state":"identified","reason":"identified"}',
+    '{"type":"speaker.state","account":"@a:b","state":"guest","reason":"identified"}',
+    '{"type":"speaker.state","account":"@a:b","state":"unknown","reason":"expired"}',
+    '{"type":"speaker.state","account":"@a:b","state":"unknown"}',
+    '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":"speaker_attestation"}',
+    '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":[""]}',
+    '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":[1]}',
+])
+def test_malformed_server_speaker_messages_are_rejected(raw):
+    with pytest.raises(m.ProtocolError) as e:
+        m.parse_server(raw)
     assert e.value.code == "bad_message"
 
 

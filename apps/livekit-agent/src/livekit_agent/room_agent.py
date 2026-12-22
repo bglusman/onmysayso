@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -15,6 +16,7 @@ from librarian_voice.transport import BargeIn, VoiceCore
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, ConfigError, load_config, secret
+from livekit_agent.core_brain import CoreBrain
 from livekit_agent.encryption import encryption_for
 from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
 from livekit_agent.wyoming_stt import WyomingSTT
@@ -49,15 +51,60 @@ def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = Non
     return AgentSession(stt=stt, tts=tts, llm=llm, vad=vad, turn_handling=turns)
 
 
-def build_core(cfg: Config, environ: Mapping[str, str] | None = None) -> VoiceCore:
-    """The transport-neutral core on this site's Wyoming STT/TTS and the shim's LLM endpoint. Every transport (the LiveKit
-    room here, Matrix and others) runs the same core; mute-while-playing is the default echo policy."""
+def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: str = "") -> VoiceCore:
+    """The transport-neutral core on this site's Wyoming STT/TTS and configured brain (``ShimBrain`` by default, or
+    ``CoreBrain`` when ``[agent] brain = "core"``). Every transport (LiveKit room, Matrix and others) runs the same
+    core; mute-while-playing is the default echo policy."""
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+    policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
+    if cfg.brain == "core":
+        if cfg.core is None:
+            raise ConfigError("[agent] brain = 'core' requires the [core] section")
+        checker = None
+        if cfg.core.voice_check == "windows":
+            from pathlib import Path
+
+            from librarian_voice.speakerid.embedders import load_embedder
+            from librarian_voice.speakerid.policy import ProfileStore
+            from librarian_voice.speakerid.turn_check import WindowTurnChecker
+
+            if not cfg.core.voice_model or not cfg.core.voice_profiles:
+                raise ConfigError("[core] voice_model and voice_profiles are required for windows")
+            try:
+                import numpy as np
+
+                profiles = ProfileStore.load(Path(cfg.core.voice_profiles).expanduser())
+                if not profiles.roles:
+                    raise ValueError("no enrolled profiles")
+                if any(label not in profiles.roles for label in cfg.core.voice_labels.values()):
+                    raise ValueError("configured voice label is not enrolled")
+                embed = load_embedder(cfg.core.voice_model)
+                # Check model/profile compatibility at startup, before accepting calls.
+                probe = np.random.default_rng(0).normal(0, .02, 32000)
+                if not all(math.isfinite(score) for score in profiles.scores(embed(probe)).values()):
+                    raise ValueError("invalid voice profile scores")
+                checker = WindowTurnChecker(embed, profiles, voice_labels=cfg.core.voice_labels)
+            except Exception as exc:  # fail closed if the local model or profiles cannot load
+                raise ConfigError(f"could not load core voice checker ({type(exc).__name__})") from exc
+        token = secret(cfg.core.token_env, environ)
+        if token is None:
+            raise ConfigError(f"set {cfg.core.token_env} in the environment (the core gateway device token)")
+        brain = CoreBrain(cfg.core, token, room=room)
+        try:
+            timeout_s = float((os.environ if environ is None else environ).get("LIBRARIAN_QUESTIONS_HESITATION_S", "8"))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("LIBRARIAN_QUESTIONS_HESITATION_S must be positive") from exc
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ConfigError("LIBRARIAN_QUESTIONS_HESITATION_S must be positive")
+        return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, guard_s=cfg.echo_guard_s,
+                         drain_timeout_s=cfg.playout_timeout_s, keep_history=False,
+                         raw_audio_dir=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_DIR"),
+                         raw_audio_account=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_ACCOUNT"),
+                         game_timeout_s=timeout_s, policy=policy)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
-    policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
-    return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS), guard_s=cfg.echo_guard_s,
+    return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
                      drain_timeout_s=cfg.playout_timeout_s, policy=policy)
 
 
@@ -79,7 +126,7 @@ async def entrypoint(ctx: JobContext) -> None:
     if cfg.engine == "core":  # hears every participant (the session below hears one); one reply voice
         transport = LiveKitTransport(ctx.room, directory_resolver(cfg.participants), agent_identity=ctx.room.local_participant.identity,
                                      playback_rate=cfg.tts_sample_rate)
-        await build_core(cfg).run(transport)
+        await build_core(cfg, room=room).run(transport)
         return
     session = build_session(cfg, silero.VAD.load())
 
