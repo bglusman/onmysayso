@@ -8,6 +8,7 @@ For every combination, one tool-agent turn whose (scripted) model tries a web se
 """
 
 import itertools
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -140,3 +141,4 @@ def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
     ):
         decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
         assert decision.hosted_allowed == (ceiling == "adult" and mode == "normal" and not guest_hint)
+        assert not replace(decision, context_private=True).hosted_allowed, "earlier private content is in the prompt"

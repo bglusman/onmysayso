@@ -534,11 +534,11 @@ def test_cloud_judge_is_only_for_a_solo_game():
     games = Questions()
     solo = RoomQuestions(games, "g", "solo-room", "@alice:s")
     solo.command("Start solo game of questions now")
-    assert solo.is_solo()
+    assert solo.hosted_judge_facts() is not None
     shared = RoomQuestions(games, "g", "shared-room", "@alice:s")
     shared.command("Start a shared game of questions now")
-    assert not shared.is_solo()
-    assert not RoomQuestions(games, "g", "no-game-room", "@alice:s").is_solo()
+    assert shared.hosted_judge_facts() is None
+    assert RoomQuestions(games, "g", "no-game-room", "@alice:s").hosted_judge_facts() is None
 
 
 def test_direct_invitation_wins_over_ambiguous_routing_and_starts_solo():
@@ -547,7 +547,7 @@ def test_direct_invitation_wins_over_ambiguous_routing_and_starts_solo():
     reply = room.command("Would you like to play a game of questions?", related,
                          lambda previous: "Why would you ask me that?", intent="start_unknown")
     assert "Librarian asks, Why would you ask me that?" in reply
-    assert room.is_solo() and room.phase() == "playing"
+    assert room.hosted_judge_facts() is not None and room.phase() == "playing"
 
 
 def test_clear_questions_are_never_scored_as_statements():

@@ -129,6 +129,8 @@ TOOL_CAP: dict[str, Cap] = {
 TIMER_TOOLS: frozenset[str] = frozenset(name for name, cap in TOOL_CAP.items() if cap == Cap.TIMERS)
 REFUSED_PRIVATE_TIMER = "refused: timers are not available on a private or off-the-record turn"
 REFUSED_PRIVATE_PROGRAM = "refused: programs are not available on a private or off-the-record turn"
+REFUSED_PRIVATE_NETWORK = "refused: this conversation holds private content, so nothing may leave the house"
+UNNAMED_TIMER = " It has no name, so refer to it by its length."
 
 
 def cap_for_tool(name: str) -> Cap:
@@ -179,15 +181,15 @@ def offered_tools(
 ) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer]:
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
     out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer] = [
-        t for t in offered(decision.private, decision.child)
-        if decision.allows(cap_for_tool(t.name)) and not (decision.private and t.name in TIMER_TOOLS)
+        t for t in offered(decision.holds_private, decision.child)
+        if decision.allows(cap_for_tool(t.name)) and not (decision.private_turn and t.name in TIMER_TOOLS)
     ]
     if home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
         out.append(_HomeToolOffer(home, allow_locks=decision.allows(Cap.LOCKS),
                                   allow_people=not (decision.guest or decision.child)))
-    if programs is not None and not decision.private and decision.allows(cap_for_tool(PROGRAM_TOOL)):
+    if programs is not None and not decision.private_turn and decision.allows(cap_for_tool(PROGRAM_TOOL)):
         out.append(_ProgramToolOffer(programs))
-    if questions is not None and not decision.private and not decision.guest:
+    if questions is not None and not decision.private_turn and not decision.guest:
         out.append(_QuestionsOffer())
     return out
 
@@ -206,7 +208,7 @@ def dispatch_tool(
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     if name == "questions_game":
-        if decision.private or decision.guest or not still_valid():
+        if decision.private_turn or decision.guest or not still_valid():
             return "refused: game requires a verified player on a normal turn"
         game = getattr(ctx.assistant, "questions", None)
         return game.run(args) if game is not None else "refused: no verified game room"
@@ -226,7 +228,7 @@ def dispatch_tool(
             return f"refused: {name} is not permitted for this turn"
         if cap != Cap.LOCAL_ANSWER and not still_valid():
             return "refused: speaker identity was withdrawn"
-        if decision.private:
+        if decision.private_turn:
             return REFUSED_PRIVATE_PROGRAM
         prog = getattr(ctx.assistant, "programs", None)
         if prog is None:
@@ -242,11 +244,17 @@ def dispatch_tool(
         return f"refused: {name} is not permitted for this turn"
     if cap != Cap.LOCAL_ANSWER and not still_valid():
         return "refused: speaker identity was withdrawn"
-    if name in TIMER_TOOLS and decision.private:
+    if cap == Cap.WEB_EGRESS and decision.holds_private:
+        return REFUSED_PRIVATE_NETWORK
+    if name in TIMER_TOOLS and decision.private_turn:
         return REFUSED_PRIVATE_TIMER
+    if name == "set_timer" and decision.holds_private and args.get("label"):
+        # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
+        out = dispatch(name, {**args, "label": ""}, ctx)
+        return out if out.startswith("error") else out + UNNAMED_TIMER
     return dispatch(name, args, ctx)
 
 
 def may_use_hosted(*, decision: TurnDecision, prefer_hosted: bool) -> bool:
-    """True only when hosted is preferred and the decision allows a hosted model (normal mode, not guest, cap)."""
+    """True only when hosted is preferred and the decision allows a hosted model (nothing private, not guest, cap)."""
     return bool(prefer_hosted and decision.hosted_allowed)

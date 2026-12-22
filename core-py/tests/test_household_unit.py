@@ -147,7 +147,7 @@ def test_decision_properties_match_the_old_server_derivation(ceiling: str, user:
     d = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=hint)
     assert d.guest == (hint or ceiling in ("household", "guest", "unknown", "superadmin") or user is None)
     assert d.child == (ceiling in ("child", "unknown", "superadmin"))
-    assert d.private == (mode != "normal") and d.no_store == (mode == "off_the_record")
+    assert d.private_turn == d.holds_private == (mode != "normal") and d.no_store == (mode == "off_the_record")
 
 
 def test_decision_logs_text_only_for_a_normal_adult_turn() -> None:

@@ -39,6 +39,23 @@ def _normalize(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
+def is_stop(text: str) -> bool:
+    return _normalize(text) in _STOP_COMMANDS
+
+
+def _means_to_join(normalized: str, text: str, game: _Game) -> bool:
+    """Whether a newcomer's words are aimed at a game with a free seat. With a review pending this only decides whether
+    they are told why they cannot join."""
+    if normalized in ("yes", "yeah", "no", "no thanks", "i consent", "skip review", "got it", "we re good",
+                      "we are good"):
+        return True
+    if {"agree", "here", "join", "game", "rules", "explain", "know", "ready", "play"} & set(normalized.split()):
+        return True
+    # Once play has started, the second player joins with a move, which is a question.
+    return not game.review_requested and game.phase == "playing" and bool(
+        text.strip().endswith("?") or _QUESTION.match(text.strip()))
+
+
 def is_invitation(text: str) -> bool:
     """Recognize a direct invitation that serves as the first solo question."""
     return bool(re.fullmatch(
@@ -223,6 +240,7 @@ class _Game:
     direct_requested: bool = False
     recent_moves: list[dict] = field(default_factory=list)
     announcement_made: bool = False
+    local_only: bool = False  # a move was made with private content in context: no hosted judge, no cloud review
 
     def names(self) -> list[str]:
         return ["Librarian" if p == _AI else f"Player {i + 1}" for i, p in enumerate(self.players)] + (
@@ -281,7 +299,7 @@ class Questions:
 
     def control(self, key: tuple[str, str], player: str, action: str, *, solo: bool = False,
                 direct: bool = False, review: bool = False, shared: bool = False,
-                replace_existing: bool = False) -> str:
+                replace_existing: bool = False, local_only: bool = False) -> str:
         if not all(key) or not player:
             return "A verified room and player are required."
         if action == "stop":
@@ -312,7 +330,8 @@ class Questions:
                 phase = "consent" if review else "presence_direct" if shared and direct else "presence" if shared \
                     else "playing" if solo and direct else "lobby" if solo else "setup"
                 self._games[key] = _Game(players, now, player, solo, phase, review_requested=review,
-                                         shared_account=player if shared else None, direct_requested=direct)
+                                         shared_account=player if shared else None, direct_requested=direct,
+                                         local_only=local_only)
                 if review:
                     return ("May the first few game exchanges be sent to a cloud model for review after play? "
                             "Each player can say I agree or no.")
@@ -372,29 +391,54 @@ class Questions:
         self._send_review(exchanges)
         return result
 
-    def is_solo(self, key: tuple[str, str]) -> bool:
+    def keep_local(self, key: tuple[str, str], player: str) -> tuple[str, bool]:
+        """Keep every move of ``player``'s game in the house from now on. If that withdrew a cloud review, what to say
+        about it, and whether the question about the review was still open (what to say then ends with the next one)."""
         with self._lock:
             game = self._get(key)
-            return game is not None and game.solo
+            if game is None or player not in game.players:
+                return "", False
+            game.local_only = True
+            withdrawn = game.review_requested and not game.review_sent
+            mode_chosen = game.solo or len(game.players) == 2 or bool(game.consent)  # consent is asked again after it
+            game.review_requested = False
+            game.consent.clear()
+            game.exchanges.clear()
+            notice = "Cloud review is off for this game."
+            asked = withdrawn and game.phase == "consent"
+            if asked:
+                game.phase = "lobby" if mode_chosen else "setup"
+                notice += (" Do you know the rules, or should I explain?" if game.solo
+                           else " Does everyone know the rules, or should I explain?" if mode_chosen
+                           else " Who is playing? Say one with Librarian, two on this phone, or two on separate devices.")
+            return (notice, asked) if withdrawn else ("", False)
+
+    def hosted_judge_facts(self, key: tuple[str, str]) -> dict | None:
+        """``judge_facts`` for a judge outside the house, or None if this game may not leave it. One lock for the check
+        and the facts, so a move made with private context cannot slip in between."""
+        with self._lock:
+            game = self._get(key)
+            return self._facts(game) if game is not None and game.solo and not game.local_only else None
 
     def judge_facts(self, key: tuple[str, str]) -> dict:
         """Ephemeral, bounded context for one umpire decision; no identity or raw audio."""
         with self._lock:
             game = self._get(key)
-            if game is None:
-                return {}
-            return {
-                "game_questions": sorted(game.used),
-                "recent_moves": list(game.recent_moves[-8:]),
-                "score": {"points": list(game.score.points), "games": list(game.score.games),
-                          "sets": list(game.score.sets)},
-                "hesitation_evidence": None,
-            }
+            return self._facts(game) if game is not None else {}
+
+    @staticmethod
+    def _facts(game: _Game) -> dict:
+        return {
+            "game_questions": sorted(game.used),
+            "recent_moves": list(game.recent_moves[-8:]),
+            "score": {"points": list(game.score.points), "games": list(game.score.games), "sets": list(game.score.sets)},
+            "hesitation_evidence": None,
+        }
 
     def invitation(self, key: tuple[str, str], player: str, text: str, judge: Judge | None,
-                   opponent: Opponent | None, guard: Callable[[], None]) -> str:
+                   opponent: Opponent | None, guard: Callable[[], None], local_only: bool = False) -> str:
         """The invitation itself is the first question of a solo rally."""
-        self.control(key, player, "start", solo=True, direct=True)
+        self.control(key, player, "start", solo=True, direct=True, local_only=local_only)
         notice = self._hesitation_notice()
         with self._lock:
             game = self._get(key)
@@ -716,6 +760,8 @@ class RoomQuestions:
     room: str
     player: str
     review_allowed: bool = False
+    local_only: bool = False  # this turn holds private content: a game it starts never leaves the house
+    review_refusal: str = "Cloud review is unavailable for this account."
 
     def active(self) -> bool:
         return self.games.active((self.device, self.room))
@@ -726,8 +772,11 @@ class RoomQuestions:
     def judge_facts(self) -> dict:
         return self.games.judge_facts((self.device, self.room))
 
-    def is_solo(self) -> bool:
-        return self.games.is_solo((self.device, self.room))
+    def keep_local(self) -> tuple[str, bool]:
+        return self.games.keep_local((self.device, self.room), self.player)
+
+    def hosted_judge_facts(self) -> dict | None:
+        return self.games.hosted_judge_facts((self.device, self.room))
 
     def run(self, args: dict) -> str:
         action = args.get("action")
@@ -736,7 +785,8 @@ class RoomQuestions:
         start = action in ("start", "solo", "shared", "start_now", "solo_now", "shared_now")
         return self.games.control((self.device, self.room), self.player, "start" if start else action,
                                   solo=action in ("solo", "solo_now"), shared=action in ("shared", "shared_now"),
-                                  direct=action in ("start_now", "solo_now", "shared_now"))
+                                  direct=action in ("start_now", "solo_now", "shared_now"),
+                                  local_only=self.local_only)
 
     def command(self, text: str, judge: Judge | None = None, opponent: Opponent | None = None,
                 guard: Callable[[], None] = lambda: None, intent: str | None = None) -> str | None:
@@ -747,7 +797,8 @@ class RoomQuestions:
         if phase is not None and normalized in _STOP_COMMANDS:
             return self.run({"action": "stop"})
         if invitation and phase is None:
-            return self.games.invitation((self.device, self.room), self.player, text, judge, opponent, guard)
+            return self.games.invitation((self.device, self.room), self.player, text, judge, opponent, guard,
+                                         self.local_only)
         if intent == "stop" and phase is not None:
             return self.run({"action": "stop"})
         if intent == "score" and phase is not None:
@@ -757,7 +808,8 @@ class RoomQuestions:
         if intent == "start_solo" and not invitation:
             return self.run({"action": "solo"})
         if intent == "start_two_device":
-            result = self.games.control((self.device, self.room), self.player, "start", replace_existing=True)
+            result = self.games.control((self.device, self.room), self.player, "start", replace_existing=True,
+                                        local_only=self.local_only)
             if "Who is playing" in result:
                 return self.command("Two on separate devices", judge, opponent, guard)
             return result
@@ -796,11 +848,18 @@ class RoomQuestions:
         direct = ("start the game of questions now", "just play the game of questions", "skip the rules and play",
                   "start directly", "skip the rules", "let s just play", "lets just play")
         key = (self.device, self.room)
+        if self.local_only:
+            with self.games._lock:
+                current = self.games._get(key)
+                if current is not None and not current.score.finished and self.player not in current.players and (
+                        current.solo or len(current.players) >= 2
+                        or not _means_to_join(normalized, text, current)):
+                    return None  # no seat, or no wish for one: an ordinary turn, not a move or a refusal
         if not self.review_allowed:
             with self.games._lock:
                 current = self.games._get(key)
-                if current is not None and current.review_requested:
-                    return "Cloud review is unavailable for this account."
+                if current is not None and current.review_requested and not current.score.finished:
+                    return self.review_refusal
         if self.games.active(key):
             if normalized in _STOP_COMMANDS:
                 return self.run({"action": "stop"})
@@ -832,14 +891,14 @@ class RoomQuestions:
             return self.run({"action": "stop"})
         if normalized in ("start the game of questions playtest", "start a playtest game of questions"):
             if not self.review_allowed:
-                return "Cloud review is unavailable for this account."
+                return self.review_refusal
             return self.games.control(key, self.player, "start", review=True)
         if normalized in ("playtest the game of questions with me", "start a solo questions playtest"):
             if not self.review_allowed:
-                return "Cloud review is unavailable for this account."
+                return self.review_refusal
             return self.games.control(key, self.player, "start", solo=True, review=True)
         if invitation:
-            return self.games.invitation(key, self.player, text, judge, opponent, guard)
+            return self.games.invitation(key, self.player, text, judge, opponent, guard, self.local_only)
         if normalized in solos:
             return self.run({"action": "solo"})
         if normalized in shared_direct:

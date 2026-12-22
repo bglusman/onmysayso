@@ -72,7 +72,7 @@ class CoreHostTools:
 
     def names(self) -> frozenset[str]:
         """Tool names allowed for this turn (excluding ``run_program``); empty if programs are not permitted."""
-        if self._decision.private or not self._decision.allows(cap_for_tool(PROGRAM_TOOL)):
+        if self._decision.private_turn or not self._decision.allows(cap_for_tool(PROGRAM_TOOL)):
             return frozenset()
         return frozenset(
             t.name

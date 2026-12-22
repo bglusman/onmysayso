@@ -777,7 +777,7 @@ def test_guest_timer_label_is_redacted_on_later_turns(env: Env) -> None:
 
 
 
-def test_timer_on_a_turn_that_reads_private_content_is_refused(tmp_path: Path) -> None:
+def test_timer_on_a_turn_that_reads_private_content_is_set_without_its_label(tmp_path: Path) -> None:
     local, hosted = Stub(), Stub()
     e = Env(tmp_path, local, hosted, prefer_hosted=False)
     try:
@@ -786,7 +786,8 @@ def test_timer_on_a_turn_that_reads_private_content_is_refused(tmp_path: Path) -
             await e.turn("alice", "private ZEBRA123", mode="private")
             await e.turn("alice", "TIMER @pasta")
         run(go())
-        assert not e.brain.timers.remaining("alice", owner="alice")
+        assert [label for label, _ in e.brain.timers.remaining("alice", owner="alice")] == ["10 minutes"]
+        assert [r[0] for r in e.brain.timers._db.execute("SELECT label FROM timers")] == ["10 minutes"]
         assert not _web(local.tools_per_request()[-1])
     finally:
         asyncio.run(e.brain.shutdown())

@@ -48,7 +48,7 @@ from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_tur
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.programs import TurnPrograms, program_key, require_programs_runtime
-from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, parse_generated_question
+from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
 from household.skills import skill_listing
 from household.socratic import CHILD_PROMPT, PROMPT, SocraticSession, directive
@@ -161,16 +161,15 @@ def _holds_private(memory: Any, viewer: Viewer, command: str) -> bool:
         return False
     public = Viewer(viewer.profile, local=False, guest=viewer.guest)
 
-    def seen(v: Viewer) -> tuple[Any, ...]:
-        hits = [] if v.guest else memory.search(command, v, "person", 3)
-        return (
-            memory.profile(v),
-            tuple(memory.open_items(v)),
-            tuple((e.kind, e.text) for e in memory.recent(v)),
-            tuple((e.kind, e.text) for e in hits),
-        )
+    def texts(events: list[Any]) -> list[tuple[str, str]]:
+        return [(e.kind, e.text) for e in events]
 
-    return seen(viewer) != seen(public)
+    if (memory.profile(viewer) != memory.profile(public) or memory.open_items(viewer) != memory.open_items(public)
+            or texts(memory.recent(viewer)) != texts(memory.recent(public))):
+        return True
+    # Last, because a remote backend is sent the words: a turn already known to hold private content never asks it.
+    return not viewer.guest and texts(memory.search(command, viewer, "person", 3)) != texts(
+        memory.search(command, public, "person", 3))
 
 
 
@@ -188,7 +187,6 @@ class HouseholdAgent(Agent):
         still_valid: Callable[[], bool] = _always_valid,
     ) -> Iterator[str]:
         t0 = time.perf_counter()
-        private = decision.private
         no_store = decision.no_store
         guest = decision.guest
         child = decision.child
@@ -196,6 +194,26 @@ class HouseholdAgent(Agent):
             raise TurnCancelled("turn cancelled")
         game: RoomQuestions | None = getattr(self.assistant, "questions", None)
         socratic: SocraticSession | None = getattr(self.assistant, "socratic", None)
+        review_notice, asked_review = "", False
+        use_hosted = may_use_hosted(decision=decision, prefer_hosted=self.hosted is not None)
+        # Hosted turns never see person-private events; local turns see own private memories if allowed.
+        viewer = Viewer(
+            self.user,
+            local=not use_hosted and (decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader),
+            guest=guest,
+        )
+        if _holds_private(self.memory, viewer, command):
+            # A local prompt may include private history. Network tools go; timers, programs and the game stay.
+            decision = replace(decision, context_private=True)
+            turn_log.private_context = True
+            mark_private = getattr(self.memory, "mark_private", None)
+            if mark_private is not None:  # a memory query built from this prompt must not leave the house either
+                mark_private()
+            if game is not None:  # before any path that can end, start or play the game
+                game = replace(game, local_only=True, review_allowed=False, review_refusal=(
+                    "Cloud review is unavailable while this conversation holds private content."))
+                self.assistant.questions = game
+                review_notice, asked_review = game.keep_local()
         # Explicit mode controls take priority over game moves. Bare stop ends the active activity.
         mode_directive = directive(command)
         if mode_directive is not None and mode_directive.generic and (socratic is None or not socratic.active):
@@ -216,7 +234,7 @@ class HouseholdAgent(Agent):
             if mode_directive.action == "stop":
                 turn_log.socratic_action = "stop"
                 turn_log.route["tools"] = []
-                yield "Socratic dialogue is off."
+                yield f"Socratic dialogue is off. {review_notice}".strip()
                 return
             if game is not None and game.active():
                 stopped = game.run({"action": "stop"})
@@ -229,21 +247,6 @@ class HouseholdAgent(Agent):
                 yield "Socratic dialogue is on. What would you like to explore?"
                 return
             socratic_starting = True
-        use_hosted = may_use_hosted(decision=decision, prefer_hosted=self.hosted is not None)
-        # Hosted turns never see person-private events; local turns see own private memories if allowed.
-        viewer = Viewer(
-            self.user,
-            local=not use_hosted and (decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader),
-            guest=guest,
-        )
-        if _holds_private(self.memory, viewer, command):
-            # A local prompt may include private history or timer labels. Do not offer network tools on that turn.
-            decision = replace(decision, context_private=True)
-            turn_log.private_context = True
-            private = True
-            mark_private = getattr(self.memory, "mark_private", None)
-            if mark_private is not None:  # a memory query built from this prompt must not leave the house either
-                mark_private()
         order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
         if not order:
             raise BrainError("no LLM endpoint configured")
@@ -253,7 +256,7 @@ class HouseholdAgent(Agent):
             self.memory,
             self.user,
             self.memory._session or "",
-            private=private,
+            private=decision.holds_private,
             no_store=no_store,
             turn_id=turn_id,
             guest=guest,
@@ -278,6 +281,11 @@ class HouseholdAgent(Agent):
         explicit_game = bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE))
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
+            if review_notice and asked_review and not is_stop(command):
+                turn_log.route["tools"] = ["questions_game"]
+                yield review_notice  # "yes" or "no" was about the review: never read it as an answer about the rules
+                return
+
             def check_game_access() -> None:
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("game access withdrawn")
@@ -307,10 +315,10 @@ class HouseholdAgent(Agent):
             def judge(previous: str, current: str) -> str | None:
                 decision_judge: DecisionQuestionsJudge | None = getattr(self.assistant, "questions_judge", None)
                 # The hosted judge sees the previous move too, which may be another player's words, so it is
-                # used only when the one human in the game is this turn's speaker.
-                if decision_judge is not None and decision.hosted_allowed and game.is_solo():
+                # used only when the one human in the game is this turn's speaker and no move held private content.
+                if decision_judge is not None and decision.hosted_allowed and (facts := game.hosted_judge_facts()) is not None:
                     check_game_access()
-                    result = decision_judge.judge(previous, current, game.judge_facts())
+                    result = decision_judge.judge(previous, current, facts)
                     check_game_access()
                     if result is not None:
                         return result
@@ -397,9 +405,15 @@ class HouseholdAgent(Agent):
                              "choose_solo", "choose_shared", "choose_two_device", "presence_confirm",
                              "rules_known", "rules_known_all", "rules_explain", "score", "stop"):
                     intent = value
-            response = game.command(command, judge, opponent, guard=check_game_access, intent=intent)
+            try:
+                response = game.command(command, judge, opponent, guard=check_game_access, intent=intent)
+            finally:
+                if decision.holds_private:
+                    game.keep_local()  # also a game started on another connection meanwhile
             if response is not None:
                 check_game_access()
+                if review_notice and not asked_review:
+                    response = f"{review_notice} {response}"
                 turn_log.route["tools"] = ["questions_game"]
                 yield response
                 return
@@ -884,7 +898,7 @@ class HouseholdBrain:
             return ""
         decision = decide_turn(ceiling=rec.ceiling, user=None, mode=mode,
                                guest_hint=privacy_hint == "guest", speaker=slot, limit=_speaker_limit(privacy_hint))
-        if (not still_valid() or decision.private or decision.guest or slot.state != SlotState.IDENTIFIED
+        if (not still_valid() or decision.private_turn or decision.guest or slot.state != SlotState.IDENTIFIED
                 or not decision.allows(Cap.LOCAL_ANSWER)):
             return ""
         return self.questions.timeout((device.device_id, room), slot.account)
@@ -1024,7 +1038,7 @@ class HouseholdBrain:
             no_store=no_store,
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
-            private=decision.private,
+            private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
             ),
@@ -1050,7 +1064,7 @@ class HouseholdBrain:
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS))
             if rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
-            and attested_acct and not decision.private and not decision.guest else None
+            and attested_acct and not decision.private_turn and not decision.guest else None
         )
         device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, timer_quiet, cancel=cancel)
         assistant = _AssistantAdapter(
@@ -1187,7 +1201,7 @@ class HouseholdBrain:
                 socratic_session.active = False
 
         reply_text = "".join(chunks)
-        vis = "person" if decision.private or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
+        vis = "person" if decision.private_turn or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
         said_by = agent_user
         if not still_valid() or cancel.is_set():
             return

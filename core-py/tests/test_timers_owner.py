@@ -365,7 +365,7 @@ def test_private_and_otr_refuse_all_four_timer_tools_and_write_nothing(tmp_path:
         assert not (offered_names & TIMER_TOOLS)
 
         timers = DeviceTimers(sched, "hh-alice", owner="alice", quiet=False)
-        ctx = ToolContext(_FakeAssistant(timers), mem, "Alice", "s1", private=dec.private, no_store=dec.no_store)
+        ctx = ToolContext(_FakeAssistant(timers), mem, "Alice", "s1", private=dec.holds_private, no_store=dec.no_store)
 
         for name, args in (
             ("set_timer", {"seconds": 30, "label": "secret-private-timer"}),

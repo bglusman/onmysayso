@@ -47,9 +47,15 @@ class TurnDecision:
         return self.profile == ProfileName.TEEN and not self.lowered_adult
 
     @property
-    def private(self) -> bool:
-        """Any mode but ``normal`` is private: local models only, no timers, no web egress offered."""
-        return self.mode != "normal" or self.context_private
+    def private_turn(self) -> bool:
+        """The speaker asked for this turn to be private or off the record: no timers, programs or game either."""
+        return self.mode != "normal"
+
+    @property
+    def holds_private(self) -> bool:
+        """The prompt may carry private content, from this turn or an earlier one: nothing may leave the house, and what
+        is said or stored is this person's alone. Local tools are only withheld by ``private_turn``."""
+        return self.private_turn or self.context_private
 
     @property
     def no_store(self) -> bool:
@@ -71,16 +77,16 @@ class TurnDecision:
 
     @property
     def hosted_allowed(self) -> bool:
-        """A hosted model may see this turn: normal mode, not a guest, and the caps include hosted models."""
-        return not self.private and not self.guest and self.access.allows(Cap.HOSTED_MODELS)
+        """A hosted model may see this turn: nothing private in it, not a guest, and the caps include hosted models."""
+        return not self.holds_private and not self.guest and self.access.allows(Cap.HOSTED_MODELS)
 
     @property
     def logs_text(self) -> bool:
-        """Only a full-adult non-gateway turn may keep utterance text in a log, and a private turn never does."""
+        """Only a full-adult non-gateway turn may keep utterance text in a log, and a turn holding private content never does."""
         return (
             self.access.logs_text
             and self.access.basis != "gateway_attestation"
-            and not self.private
+            and not self.holds_private
             and not self.guest
         )
 
