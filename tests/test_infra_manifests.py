@@ -1,6 +1,7 @@
 """Every committed component manifest loads, and none carries an installation value (REVIEW.md: a private address,
 .local or .ts.net name in a committed manifest is a finding; infra_literals is report-only, so this test enforces it)."""
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -380,3 +381,30 @@ def test_a_remote_model_endpoint_needs_the_explicit_opt_in(tmp_path):
                 steps_for_host(load_site(site), load_manifests(PATHS), "h", ["core"])
             site.write_text(site.read_text() + "llm_remote_ok = true\n")
             assert steps_for_host(load_site(site), load_manifests(PATHS), "h", ["core"])
+
+
+def test_every_package_a_manifest_syncs_is_a_workspace_member():
+    """A `uv sync --package` naming a package this tree lacks fails only on a real host, halfway through an install."""
+    root = Path(__file__).resolve().parents[1]
+    members = set()
+    for project in [*root.glob("libs/*/pyproject.toml"), *root.glob("apps/*/pyproject.toml"), *root.glob("core*/pyproject.toml")]:
+        members.add(tomllib.loads(project.read_text())["project"]["name"])
+    wanted = []
+    for manifest in root.glob("deploy/*/component.toml"):
+        for step in tomllib.loads(manifest.read_text()).get("install", []):
+            for argv in step.get("argv", []):
+                if isinstance(argv, list):
+                    wanted += [(manifest.parent.name, argv[i + 1]) for i, word in enumerate(argv) if word == "--package"]
+    assert wanted, "no manifest syncs a package: this test has nothing to check"
+    assert [w for w in wanted if w[1] not in members] == []
+
+
+def test_every_secret_file_has_a_mode_check_that_repair_can_act_on():
+    """A secret left world-readable must be reported and fixable, not only created with the right mode."""
+    root = Path(__file__).resolve().parents[1]
+    missing = []
+    for manifest in root.glob("deploy/core/component.toml"):
+        data = tomllib.loads(manifest.read_text())
+        checked = {c["path"] for c in data.get("health", []) if c.get("fix") == "tighten-mode" and c.get("mode_max") == "0600"}
+        missing += [s["path"] for s in data.get("install", []) if s["kind"] == "secret-file" and s["path"] not in checked]
+    assert missing == []

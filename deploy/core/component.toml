@@ -109,6 +109,17 @@ severity = "warn"
 fix = "tighten-mode"
 hint = "The file holds token digests, not tokens, but keep it private: tighten its mode."
 
+[[health]]
+name = "token-file"
+title = "Device token file is readable by its owner only"
+kind = "file"
+path = "/etc/librarian/core.env"
+mode_max = "0600"
+non_empty = true
+severity = "fail"
+fix = "tighten-mode"
+hint = "This file holds the device token in the clear: tighten its mode, and consider the token exposed if others could log in."
+
 # ---- install (Debian/Ubuntu host, run as root; the service user and hardening are NOT done yet) ----
 [[install]]
 id = "apt"
@@ -145,7 +156,7 @@ id = "venv"
 kind = "run"
 # uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
 # (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
-argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "librarian-tools", "--package", "librarian-voice", "--package", "librarian-programs", "--package", "librarian-memory", "--package", "librarian-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "librarian-tools", "--package", "librarian-voice", "--package", "librarian-memory", "--package", "librarian-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
 undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
 creates = ["${app_dir}/.venv"]
