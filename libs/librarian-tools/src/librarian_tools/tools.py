@@ -401,7 +401,8 @@ def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 TOOLS: list[Tool] = [
-    Tool("set_timer", "Start a countdown timer. The assistant announces it aloud by itself when it is done, so never say you cannot alert the user or offer to check on it.", {
+    Tool("set_timer", "Start a countdown timer. The assistant announces it aloud by itself when it is done, so never say you cannot alert the user or offer to check on it. "
+         "That is all it does: it cannot switch or change anything when it is done.", {
         "seconds": {"type": "integer", "description": "duration in seconds"},
         "label": {"type": "string", "description": "optional name, e.g. 'pasta'"}}, _set_timer, ("seconds",), changes=True),
     Tool("query_timer", "How long is left on the running timers.", {}, _list_timers),

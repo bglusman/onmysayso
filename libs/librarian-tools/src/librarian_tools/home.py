@@ -340,6 +340,10 @@ class HomeTool:
         can = {(d.name, d.domain): f" ({', '.join(d.can)})" for d in self._offered(allow_locks, allow_people) if d.can}
         return home_schema("; ".join(n + can.get((n, d), "") for n, d in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)))
 
+    def about_locks(self, request: str) -> bool:
+        """Whether ``request`` would be refused to a turn without the right to locks and covers. Over-refuses, see the class."""
+        return self._is_lock_or_cover_request(request)
+
     def _is_lock_or_cover_request(self, request: str) -> bool:
         raw_tokens = set(_tokens(request))
         if raw_tokens & LOCK_WORDS:

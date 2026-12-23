@@ -544,6 +544,22 @@ def test_a_timer_label_is_not_read_to_a_listener_who_has_published_no_microphone
     assert tts3.said == ["Your surprise party timer is done."]
 
 
+@pytest.mark.parametrize(("roster", "said"), [
+    ([ADULT], "The surprise party is at eight."), ([ADULT, None], "Something you asked me for earlier has ended.")])
+def test_what_came_of_an_earlier_request_is_told_only_among_adults(roster, said):
+    brain = VoiceBrain("ok")
+    t, tts, core = build([], brain)
+    t.roster_of = roster
+
+    async def script():
+        await asyncio.sleep(0.05)
+        brain.sink("acct-adult", "announcement", "The surprise party is at eight.", None, None)
+        await asyncio.sleep(0.15)
+
+    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    assert tts.said == [said]
+
+
 def test_a_timer_label_is_scrubbed_for_a_listener_who_joined_after_the_roster_was_taken():
     brain = VoiceBrain("ok")
     t, tts, core = build([], brain)

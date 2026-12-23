@@ -13,7 +13,7 @@ import logging
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,15 @@ _PROGRAMS_KEYS = frozenset({
     "max_tool_calls",
     "max_sleep_s",
     "max_instructions",
+    "foreground_s",
+    "background_s",
+    "background_per_person",
 })
+
+
+DEFAULT_FOREGROUND_S = 4.0
+DEFAULT_BACKGROUND_S = 600.0
+DEFAULT_PER_PERSON = 2
 
 
 class AnnounceMode(enum.StrEnum):
@@ -290,8 +298,14 @@ class ProgramsConfig:
     max_tool_calls: int = DEFAULT_LIMITS.max_tool_calls
     max_sleep_s: float = DEFAULT_LIMITS.max_sleep_s
     max_instructions: int = DEFAULT_LIMITS.max_instructions
+    foreground_s: float = DEFAULT_FOREGROUND_S  # a program that takes longer goes on after the turn ...
+    background_s: float = DEFAULT_BACKGROUND_S  # ... for at most this long in all, its sleeps included; 0: it ends with the turn
+    background_per_person: int = DEFAULT_PER_PERSON
 
     def __post_init__(self) -> None:
+        _positive_float(self.foreground_s, "programs.foreground_s")
+        _non_negative_float(self.background_s, "programs.background_s")
+        _positive_int(self.background_per_person, "programs.background_per_person")
         _positive_float(self.max_runtime_s, "programs.max_runtime_s")
         _non_negative_int(self.max_tool_calls, "programs.max_tool_calls")
         _positive_float(self.max_sleep_s, "programs.max_sleep_s")
@@ -305,6 +319,12 @@ class ProgramsConfig:
             max_sleep_s=self.max_sleep_s,
             max_instructions=self.max_instructions,
         )
+
+    def background_limits(self) -> ProgramLimits | None:
+        """For a program that may go on after its turn, its time within the turn included; None: none may."""
+        if self.background_s == 0:
+            return None
+        return replace(self.to_limits(), max_runtime_s=self.background_s, max_sleep_s=self.background_s)
 
 
 @dataclass(frozen=True)
@@ -563,6 +583,9 @@ def _parse_programs(raw: Any, *, turn_deadline_s: float) -> ProgramsConfig | Non
         max_tool_calls=max_tool_calls,
         max_sleep_s=max_sleep_s,
         max_instructions=max_instructions,
+        foreground_s=_positive_float(raw.get("foreground_s", DEFAULT_FOREGROUND_S), "programs.foreground_s"),
+        background_s=_non_negative_float(raw.get("background_s", DEFAULT_BACKGROUND_S), "programs.background_s"),
+        background_per_person=_positive_int(raw.get("background_per_person", DEFAULT_PER_PERSON), "programs.background_per_person"),
     )
 
 

@@ -17,7 +17,9 @@ import logging
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, assert_never
 
@@ -43,6 +45,7 @@ TIMER_FIRED = 1
 TIMER_GAVE_UP = 2
 DEFAULT_MAX_ATTEMPTS = 6
 DEFAULT_LATE_AFTER_S = 30.0
+NOTICE_KEPT_S = 3600.0  # a notice nobody could hear for this long is old news
 
 
 def default_backoff_s(attempts: int) -> float:
@@ -94,6 +97,16 @@ class NotifyTarget(Protocol):
     def busy(self) -> bool: ...
 
     async def send_msg(self, msg: m.ServerMessage) -> None: ...
+
+
+@dataclass(frozen=True)
+class _Notice:
+    """One sentence for ``owner``, kept for a connection of theirs. In memory only."""
+
+    device_id: str
+    owner: str
+    text: str
+    at: float
 
 
 class PersistentTimerScheduler:
@@ -149,6 +162,7 @@ class PersistentTimerScheduler:
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._in_flight: set[int] = set()
         self._next_try: dict[int, float] = {}
+        self._notices: list[_Notice] = []  # not heard yet; event loop only
         self._waiting_on_tool: set[int] = set()  # id() of voice connections whose turn is only waiting for a tool
 
     def _migrate(self) -> None:
@@ -248,6 +262,42 @@ class PersistentTimerScheduler:
     def _owners_of(self, conn: NotifyTarget) -> tuple[str | None, ...]:
         mine = self._connection_owner.get(id(conn), lambda: None)()
         return mine if isinstance(mine, tuple) else (mine,)
+
+    def tell(self, device_id: str, owner: str, text: str) -> None:
+        """Say ``text`` to ``owner`` on a connection of theirs: now, or once they are connected and idle. Never on the house speaker,
+        whatever the mode: it is about what this person asked for. Thread-safe."""
+        loop = self._loop
+        if loop is None or self._closed or loop.is_closed():
+            return
+        notice = _Notice(device_id, owner, text, self._clock())
+
+        def queue() -> None:
+            self._notices.append(notice)
+            self.schedule_deliver_due(device_id)
+
+        try:
+            loop.call_soon_threadsafe(queue)
+        except RuntimeError:
+            return
+
+    async def _deliver_notices(self, device_id: str) -> None:
+        for notice in [n for n in self._notices if n.device_id == device_id]:
+            if notice not in self._notices:
+                continue  # another delivery has it
+            self._notices.remove(notice)
+            if self._clock() - notice.at > NOTICE_KEPT_S:
+                continue
+            heard = False
+            msg = m.Notify(kind="announcement", notify_id=f"notice-{uuid.uuid4().hex[:12]}", text=notice.text)
+            for target in self._idle_targets(device_id, notice.owner):
+                try:
+                    await target.send_msg(msg)
+                    heard = True
+                except (ConnectionError, OSError, RuntimeError):
+                    log.warning("notice delivery failed device=%s", device_id)
+                    self.unregister_connection(device_id, target)
+            if not heard:
+                self._notices.append(notice)
 
     # --------------------------------------------------------------------------------- thread-safe tool API
 
@@ -430,6 +480,7 @@ class PersistentTimerScheduler:
         """Deliver due, unfired timers belonging to ``device_id`` according to ``self.mode``."""
         if self._closed:
             return
+        await self._deliver_notices(device_id)
         if self.mode == AnnounceMode.WS_ONLY and not self._idle_targets(device_id):
             return
         now = self._clock()

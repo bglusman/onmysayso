@@ -5,23 +5,34 @@ Every nested tool call from a Lua program flows through ``dispatch_tool`` with t
 demotion withdrawal, timer owner/quiet rules, and private refusals apply identically to nested calls.
 
 Cancellation is scoped per connection session and turn id (``f"{conn_session}:{turn_id}"``), never per device.
+
+A program of an identified person goes on after the turn (``GoesOn``, ``BackgroundPrograms``) when it starts a sleep that is too
+long to wait for, or is still busy when the turn has to end. It then runs in its own thread, in memory only: it is gone when the core restarts, and it ends when the
+connection it was asked on closes. Each later step is decided anew, without the right to locks and covers, and the first step
+that fails or is refused ends it. One that only looked something up tells what it printed.
 """
 
 from __future__ import annotations
 
 import importlib
+import re
 import threading
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from librarian_programs.registry import ActiveProgramRegistry
 from librarian_programs.schema import PROGRAM_TOOL
-from librarian_programs.types import ClockFn, ProgramLimits, WaitFn
-from librarian_tools.home import HomeTool
-from librarian_tools.outcome import Failed, Looked, Malformed, Outcome, Untried
+from librarian_programs.types import ClockFn, ProgramLimits, ProgramResult, WaitFn
+from librarian_tools.home import HOME_TOOL, HomeTool
+from librarian_tools.logic import describe_duration
+from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, Unsure, Untried, went_wrong
 from librarian_tools.tools import ToolContext
+from librarian_voice.speakerid.access import Cap
 
-from household.authority import cap_for_tool, dispatch_tool, offered_tools
+from household.authority import ProgramTerms, cap_for_tool, dispatch_tool, offered_tools
+from household.config import DEFAULT_FOREGROUND_S
 
 if TYPE_CHECKING:
     from household.llm import CancelHandle
@@ -55,6 +66,142 @@ def require_programs_runtime() -> None:
         ) from exc
 
 
+REPLY_S = 2.0  # what a program leaves of the turn for the reply
+TOLD_MAX_CHARS = 400  # of what a program printed, said without being asked for
+STARTED = "Okay, I've started that. Say stop to end it."
+_STARTED_TOO = "the rest has started, and you can say stop to end it"  # the same beside a failure
+_STARTED_RESULT = ("started: the program goes on by itself after this reply. The user has been told that it started and how to stop it. "
+                   "It is not finished, so do not say that it is, and do not start it again.")
+REFUSED_LATER_LOCKS = Failed("refused: a program may not touch locks or covers after the turn that asked for it",
+                             "I only move locks and covers right when you ask, not later")
+WITHDRAWN = Failed("refused: speaker identity was withdrawn", "I can't tell any more that it was you who asked")
+STEP_FAILED = Failed("error (step_failed): a step had failed, so the program was ended", "that stopped before it was finished")
+DISCONNECTED = "we were disconnected"
+INTERRUPTED = "the answer in which I started it was interrupted"
+MAY_BE_PRIVATE = "I finished what you asked me to look up. It may be private, so ask me again if you want to hear it."
+
+_POLITE = r"(?:(?:hey|ok|okay|librarian|please|just|now|no|can you|could you|would you|right now|thanks|thank you|for me) )*"
+_STOP = re.compile(rf"{_POLITE}(?P<verb>stop|cancel|quit|halt|abort) (?:(?:it|that|this) )?{_POLITE}")  # it names nothing
+
+
+def _words(text: str) -> set[str]:
+    return {w.removesuffix("s") for w in re.findall(r"[a-z0-9]+", text.lower())}
+
+
+def _texts(code: str) -> list[str]:
+    """The string literals of a program: tool names and (parts of) requests."""
+    return [t for pair in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', code) for t in pair if t]
+
+
+def why_ended(result: ProgramResult, limits: ProgramLimits) -> str:
+    """Why a program did not get to its end, in words that can be said after "because" or a colon; "" when it did or was
+    stopped on purpose."""
+    if result.ok or result.error_code == "cancelled":
+        return ""
+    if result.error_code in ("runtime_limit", "sleep_limit"):
+        return f"I can only keep something going for {describe_duration(int(limits.max_runtime_s))}"
+    if result.error_code == "tool_call_limit":
+        return "it took more steps than I may do"
+    return "something in it didn't work"
+
+
+@dataclass(eq=False)
+class _Job:
+    """One run of a program that may go on after its turn. ``lock`` guards ``result``, ``later``, ``refused``, ``why`` and
+    ``quiet``."""
+
+    owner: str  # the person, wherever they are speaking
+    session: str  # the connection it was asked on
+    device: str
+    asked: str  # their words, "" when they may not be repeated
+    zone: str | None  # the memory zone they were said in: only a turn of the same one is told them
+    cancel: threading.Event = field(default_factory=threading.Event)
+    wake: threading.Event = field(default_factory=threading.Event)  # for the turn: it need not wait any more
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    thread: threading.Thread | None = None
+    result: ProgramResult | None = None
+    later: ToolContext | None = None  # set once it has left the turn
+    refused: Failed | None = None  # why it could not leave the turn, and so was ended
+    started: float = 0.0
+    why: str = ""  # why it was ended early
+    quiet: bool = False  # ended by the person, by its turn or by the shutdown: there is nothing to tell
+
+    def end(self, why: str = "") -> None:
+        """No step begins after this. Without ``why`` nobody is told."""
+        with self.lock:
+            if why:
+                self.why = self.why or why
+            else:
+                self.quiet = True
+        self.cancel.set()
+
+
+class BackgroundPrograms:
+    """The programs that go on after their turn. Thread-safe."""
+
+    def __init__(self, *, limits: ProgramLimits, per_person: int, tell: Callable[[str, str, str], None],
+                 clock: ClockFn = time.monotonic) -> None:
+        """``tell(device, owner, text)`` brings one sentence to a connection of this person, now or later."""
+        self.limits, self.per_person, self.tell, self.clock = limits, per_person, tell, clock
+        self._lock = threading.Lock()
+        self._jobs: list[_Job] = []
+
+    def admit(self, job: _Job) -> bool:
+        with self._lock:
+            if sum(j.owner == job.owner and not j.cancel.is_set() for j in self._jobs) >= self.per_person:
+                return False
+            job.started = self.clock()
+            self._jobs.append(job)
+            return True
+
+    def drop(self, job: _Job) -> None:
+        with self._lock:
+            if job in self._jobs:
+                self._jobs.remove(job)
+
+    def of(self, owner: str, session: str) -> list[_Job]:
+        """This person's, and those asked for on this connection: whoever holds it may stop them, also with fewer rights."""
+        with self._lock:
+            return [j for j in self._jobs if (j.owner == owner or j.session == session) and not j.cancel.is_set()]
+
+    def end_session(self, session: str) -> None:
+        """The connection closed: nobody could stop these or lose the right to them any more."""
+        with self._lock:
+            jobs = [j for j in self._jobs if j.session == session]
+        for job in jobs:
+            job.end(DISCONNECTED)
+
+    def shutdown(self, wait_s: float = 2.0) -> None:
+        with self._lock:
+            jobs = list(self._jobs)
+        for job in jobs:
+            job.end()
+        until = time.monotonic() + wait_s
+        for job in jobs:
+            if job.thread is not None:
+                job.thread.join(max(0.0, until - time.monotonic()))
+
+
+@dataclass(frozen=True)
+class GoesOn:
+    """What a program needs to go on after its turn. Built for an identified person on a normal turn only."""
+
+    programs: BackgroundPrograms
+    owner: str
+    session: str
+    device: str
+    asked: str
+    assistant: Callable[[], Any]  # the tools' surroundings without what belongs to the turn
+    decide: Callable[[], TurnDecision | None]  # what the person may do now; None: it is no longer sure who they are
+
+
+def lowered(asked: TurnDecision, now: TurnDecision | None) -> TurnDecision | None:
+    """What a later step may do: no more than the turn that asked, no more than now, and never a lock or a cover."""
+    if now is None or now.guest or now.private_turn or now.person != asked.person:
+        return None
+    return replace(asked, access=replace(asked.access, caps=asked.access.caps & now.access.caps & ~Cap.LOCKS))
+
+
 class CoreHostTools:
     """``HostTools`` implementation delegating every nested call through ``dispatch_tool``."""
 
@@ -66,8 +213,13 @@ class CoreHostTools:
         home: HomeTool | None = None,
         still_valid: Callable[[], bool] = _always_valid,
         made: list[tuple[str, dict[str, Any], str]] | None = None,
+        job: _Job | None = None,
+        decide: Callable[[], TurnDecision | None] = lambda: None,
     ) -> None:
-        """``made``: gets every nested call with its result, for judging what the program really changed."""
+        """``made``: gets every nested call with its result, for judging what the program really changed. ``job``, ``decide``: for a
+        program that may go on after the turn, see ``GoesOn``."""
+        self._job, self._decide = job, decide
+        self.requests: set[str] = set()  # to the home, made already or being made
         self._made = made
         self._ctx = ctx
         self._decision = decision
@@ -84,11 +236,28 @@ class CoreHostTools:
             if t.name != PROGRAM_TOOL
         )
 
+    def locks_to_come(self, code: str) -> bool:
+        """Whether a request to a lock or a cover is written in ``code`` that was not made yet."""
+        return self._home is not None and any(self._home.about_locks(t) for t in _texts(code) if " " in t.strip() and t not in self.requests)
+
+    def may_tell(self, printed: str) -> str:
+        """What may be said, unasked and maybe much later, of what a program printed."""
+        now = lowered(self._decision, self._decide())
+        if now is None or now.access.caps != self._decision.access.caps & ~Cap.LOCKS:
+            return f"I can't tell you what came of something you asked for: {WITHDRAWN.said}."
+        if self._decision.holds_private or any(name == "memory_search" for name, _, _ in self._made or ()):
+            return MAY_BE_PRIVATE
+        text = " ".join(printed.split())
+        return text if len(text) <= TOLD_MAX_CHARS else text[:TOLD_MAX_CHARS].rsplit(" ", 1)[0] + " and so on."
+
     def call(self, name: str, args: dict[str, Any]) -> str:
         """Execute a nested tool call through ``dispatch_tool`` using the turn's own ``ToolContext``."""
         if name == PROGRAM_TOOL:
             return "refused: run_program cannot call itself"
-        out = dispatch_tool(
+        if name == HOME_TOOL:
+            self.requests.add(str(args.get("request")))
+        later = self._job.later if self._job is not None else None
+        out = self._call_later(name, args, later) if later is not None else dispatch_tool(
             name,
             args,
             self._ctx,
@@ -97,7 +266,22 @@ class CoreHostTools:
         )
         if self._made is not None:
             self._made.append((name, args, out))
+        if self._job is not None and self._job.later is not None and went_wrong(out):  # also a call that was running when the turn ended
+            said = out.tell(lambda name: _words(name) <= _words(self._job.asked if self._job else "")) if isinstance(out, Failed) else Failed.said
+            self._job.end(said.removesuffix(" on this turn"))
         return out
+
+    def _call_later(self, name: str, args: dict[str, Any], ctx: ToolContext) -> str:
+        """A step after the turn: who asked and what they may do is looked up again, each time."""
+        assert self._job is not None
+        if self._job.cancel.is_set():
+            return Failed("refused: the program was stopped")
+        decision = lowered(self._decision, self._decide())
+        if decision is None:
+            return WITHDRAWN
+        if name == HOME_TOOL and self._home is not None and self._home.about_locks(str(args.get("request"))):
+            return REFUSED_LATER_LOCKS
+        return dispatch_tool(name, args, ctx, decision=decision, still_valid=lambda: self._decide() is not None)
 
 
 class TurnPrograms:
@@ -112,15 +296,33 @@ class TurnPrograms:
         cancel: CancelHandle | None = None,
         clock: ClockFn | None = None,
         wait_fn: WaitFn | None = None,
+        foreground_s: float = DEFAULT_FOREGROUND_S,
+        turn_s: float = float("inf"),
     ) -> None:
-        self.limits = limits
+        """``turn_s``: how long the turn may take from now. ``foreground_s``: a sleep that ends later than this is not waited for
+        when the program can go on without the turn; twice this when it has only looked something up so far."""
+        self._limits = limits
         self.registry = registry
         self.key = key
         self._cancel = cancel
-        self._clock = clock
+        self._clock = clock if clock is not None else time.monotonic
         self._wait_fn = wait_fn
+        self._foreground_s = foreground_s
+        self._turn_ends = self._clock() + turn_s
+        self.goes_on: GoesOn | None = None  # None: a program ends with its turn
+        self.may_stop: Callable[[], list[_Job]] = list  # what runs now that this turn may stop, also when it may start nothing
+        self.started: list[_Job] = []  # those of this turn that went on
         self.made: list[tuple[str, dict[str, Any], str]] = []  # the nested calls of this turn's programs, until taken
         self.on_sleep: Callable[[float], None] | None = None  # hears each sleep as it starts
+
+    @property
+    def limits(self) -> ProgramLimits:
+        """What the model is offered."""
+        if self.goes_on is None:
+            return self._limits
+        bg = self.goes_on.programs.limits
+        return ProgramTerms(max_sleep_s=bg.max_sleep_s, max_runtime_s=bg.max_runtime_s, max_tool_calls=bg.max_tool_calls,
+                            max_instructions=bg.max_instructions, goes_on=True, running=bool(self.running()))
 
     def take_made(self) -> list[tuple[str, dict[str, Any], str]]:
         made, self.made = self.made, []
@@ -129,6 +331,9 @@ class TurnPrograms:
     def _wait(self, event: threading.Event, seconds: float) -> bool:
         if self.on_sleep is not None and not event.is_set():
             self.on_sleep(seconds)
+        return self._sleep(event, seconds)
+
+    def _sleep(self, event: threading.Event, seconds: float) -> bool:
         return event.wait(seconds) if self._wait_fn is None else self._wait_fn(event, seconds)
 
     def run(
@@ -139,32 +344,161 @@ class TurnPrograms:
         decision: TurnDecision,
         still_valid: Callable[[], bool] = _always_valid,
     ) -> str:
-        """Run ``code`` under ``self.limits`` with per-channel/per-turn cancellation; return tool result string."""
+        """Run ``code`` with per-channel/per-turn cancellation; return the tool result string. ``Changed`` with ``STARTED``: it goes on."""
+        if self.goes_on is not None and not decision.guest and not decision.private_turn:
+            return self._run_or_go_on(code, self.goes_on, ctx=ctx, decision=decision, still_valid=still_valid)
         from librarian_programs.runner import run_program
 
-        host = CoreHostTools(
-            ctx,
-            decision=decision,
-            home=getattr(ctx.assistant, "home", None),
-            still_valid=still_valid,
-            made=self.made,
-        )
+        made: list[tuple[str, dict[str, Any], str]] = []
+        host = CoreHostTools(ctx, decision=decision, still_valid=still_valid, made=made)
         cancel_event = threading.Event()
         if self._cancel is not None:
             self._cancel.add_listener(cancel_event)
         token = self.registry.register(self.key, cancel_event)
         try:
-            kw: dict[str, Any] = {}
-            if self._clock is not None:
-                kw["clock"] = self._clock
-            result = run_program(code, host, self.limits, cancel_event, wait_fn=self._wait, **kw)
+            result = run_program(code, host, self._limits, cancel_event, wait_fn=self._wait, clock=self._clock)
         finally:
             self.registry.unregister(self.key, token)
             if self._cancel is not None:
                 self._cancel.remove_listener(cancel_event)
+            self.made.extend(made)
+        return self._told(result, self._limits, made)
+
+    @staticmethod
+    def _told(result: ProgramResult, limits: ProgramLimits, made: list[tuple[str, dict[str, Any], str]]) -> str:
         text = result.to_tool_result()
         if result.ok:
             return Looked(text)  # what it changed is known from its own calls
-        tried = any(isinstance(out, Outcome) and not isinstance(out, Untried) for _, _, out in self.made)
+        tried = any(isinstance(out, Outcome) and not isinstance(out, Untried) for _, _, out in made)
         kind = Failed if tried else Malformed if result.error_code == "syntax_error" else Untried
-        return kind(text, "that stopped before it was finished")
+        limited = result.error_code in ("runtime_limit", "sleep_limit") and limits.max_runtime_s >= 60
+        return kind(text, why_ended(result, limits) if limited else "that stopped before it was finished")
+
+    def _run_or_go_on(self, code: str, on: GoesOn, *, ctx: ToolContext, decision: TurnDecision, still_valid: Callable[[], bool]) -> str:
+        """The program runs in a thread of its own, and the turn waits for it: until it is done, until it starts a sleep that is too
+        long to wait for, or until the turn has to end."""
+        from librarian_programs.runner import run_program
+
+        now = self._clock()
+        left = max(0.0, self._turn_ends - now)
+        soon, last = now + min(self._foreground_s, left / 2), now + max(left / 2, left - REPLY_S)
+        answer = min(last, now + 2 * self._foreground_s)  # after a look and before any change, the person waits for an answer
+        limits = on.programs.limits
+        job = _Job(owner=on.owner, session=on.session, device=on.device, asked="" if decision.holds_private else on.asked,
+                   zone=decision.memory_zone)
+        made: list[tuple[str, dict[str, Any], str]] = []
+        host = CoreHostTools(ctx, decision=decision, still_valid=still_valid, made=made, job=job, decide=on.decide)
+        if self._cancel is not None:
+            self._cancel.add_listener(job.cancel)
+        token = self.registry.register(self.key, job.cancel)
+
+        def changed() -> bool:
+            return any(isinstance(out, (Changed, Unsure)) for _, _, out in made)
+
+        def leave(*, must: bool) -> None:
+            """The program goes on without the turn, or is ended because it may not. Not ``must``: then it stays in the turn."""
+            with job.lock:
+                if job.result is not None or job.later is not None or job.refused is not None:
+                    return
+                refused = self._may_go_on(code, job, on, host, made)
+                if refused is None:
+                    job.later = replace(ctx, assistant=on.assistant())
+                    self.registry.unregister(self.key, token)  # from here on ``turn_over`` decides
+                    self.started.append(job)
+                elif must:
+                    job.refused = refused
+                    job.cancel.set()
+                else:
+                    return
+            job.wake.set()
+
+        def wait(event: threading.Event, seconds: float) -> bool:
+            if job.later is None:
+                ends = self._clock() + seconds
+                if ends > (answer if made and not changed() else soon):
+                    leave(must=ends > last)
+            return self._wait(event, seconds) if job.later is None else event.is_set() or self._sleep(event, seconds)
+
+        def work() -> None:
+            try:
+                result = run_program(code, host, limits, job.cancel, wait_fn=wait, clock=self._clock)
+            finally:
+                self.registry.unregister(self.key, token)
+            with job.lock:
+                job.result = result
+                why = "" if job.later is None or job.quiet else job.why or why_ended(result, limits)
+                printed = result.output if job.later is not None and not job.quiet and result.ok and not changed() else ""
+            on.programs.drop(job)
+            job.wake.set()
+            if why:
+                on.programs.tell(on.device, on.owner, f"I stopped something I was doing for you before it was finished: {why}.")
+            elif printed.strip():
+                on.programs.tell(on.device, on.owner, host.may_tell(printed))
+
+        job.thread = threading.Thread(target=work, daemon=True, name=f"hh-program-{self.key}")
+        job.thread.start()
+        if not job.wake.wait(max(0.0, last - self._clock())):
+            leave(must=True)
+        if job.later is None:
+            job.thread.join(1.0)
+            if self._cancel is not None:
+                self._cancel.remove_listener(job.cancel)
+        self.made.extend(made)
+        if job.later is not None:
+            return Changed(_STARTED_RESULT, _STARTED_TOO)
+        if job.refused is not None:
+            return job.refused
+        return self._told(job.result, limits, made) if job.result is not None else STEP_FAILED
+
+    @staticmethod
+    def _may_go_on(code: str, job: _Job, on: GoesOn, host: CoreHostTools, made: list[tuple[str, dict[str, Any], str]]) -> Failed | None:
+        """None when it may. What is refused later anyway is refused now, while the person is listening."""
+        if job.cancel.is_set() or any(went_wrong(out) for _, _, out in made):
+            return STEP_FAILED
+        if host.locks_to_come(code):
+            return REFUSED_LATER_LOCKS
+        if not on.programs.admit(job):
+            n = on.programs.per_person
+            return Failed(f"refused: {n} programs of this person are running already; one has to be stopped first",
+                          "I'm already doing as much for you as I can at once, and you can say stop to end it")
+        return None
+
+    def turn_over(self, *, reply: str, failed: bool, ended: str = "") -> None:
+        """The turn ended, and what it started no longer ends with it. A program that the person was not told of in ``reply`` is
+        ended when the turn ``failed``. ``ended``: why the turn was ended on purpose, which ends its programs too."""
+        told = any(text.lower() in reply.lower() for text in (STARTED, _STARTED_TOO))
+        for job in self.started:
+            if self._cancel is not None:
+                self._cancel.remove_listener(job.cancel)
+            if ended or (failed and not told):
+                job.end(ended if told else "")
+
+    def running(self) -> list[_Job]:
+        return self.may_stop()
+
+    def stop(self, jobs: list[_Job] | None = None) -> str:
+        """End ``jobs`` (None: all that this turn may stop). Things stay as the last step left them."""
+        jobs = self.running() if jobs is None else jobs
+        for job in jobs:
+            job.end()
+        return Changed("stopped: nothing more of it will be done", "I stopped what was running") if jobs else Untried(
+            "nothing is running in the background", "nothing was running")
+
+    def stop_asked(self, text: str, *, timers: bool) -> str | None:
+        """The reply when ``text`` is a plain "stop" that names nothing and something is running; else None, and nothing was done: what
+        "stop the ..." is about is for the model to say. ``timers``: the person has timers, so "cancel" is not clear."""
+        jobs = self.running()
+        m = _STOP.fullmatch(" ".join(re.findall(r"[a-z0-9]+", text.lower())) + " ") if jobs else None
+        if m is None or (timers and m["verb"] == "cancel"):
+            return None
+        self.stop(jobs)
+        return "Okay, I stopped that." + (" Your timer is still running." if timers else "")
+
+    def note(self, *, words: bool, zone: str | None) -> str:
+        """For the prompt: what is running now. ``words``: this turn, in memory zone ``zone``, may be told what the person said there."""
+        if self.goes_on is None:
+            return ""
+        now = self.goes_on.programs.clock()
+        told = [f"one started {describe_duration(max(1, round(now - j.started)))} ago"
+                + (f' when the user said "{j.asked[:200]}"' if words and j.asked and j.zone == zone and j.owner == self.goes_on.owner else "") for j in self.running()]
+        return "Programs running in the background right now: " + ("; ".join(told) or "none") + "."

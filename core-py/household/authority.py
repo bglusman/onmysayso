@@ -15,6 +15,7 @@ from __future__ import annotations
 import enum
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, assert_never
 
 from librarian_programs.schema import PROGRAM_TOOL, program_schema
@@ -223,6 +224,14 @@ def may_set_listening(decision: TurnDecision) -> bool:
             and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
 
 
+@dataclass(frozen=True)
+class ProgramTerms(ProgramLimits):
+    """The limits of a turn's programs, and what else the model is told about them: see ``program_schema``."""
+
+    goes_on: bool = False
+    running: bool = False
+
+
 class _ProgramToolOffer:
     """Offered tool adapter for ``run_program`` matching the ``.name`` / ``.schema()`` surface of ``Tool``."""
 
@@ -232,7 +241,10 @@ class _ProgramToolOffer:
         self._limits = limits
 
     def schema(self) -> dict[str, Any]:
-        return program_schema(self._limits.max_runtime_s, self._limits.max_tool_calls)
+        if not isinstance(self._limits, ProgramTerms):
+            return program_schema(self._limits.max_runtime_s, self._limits.max_tool_calls)
+        return program_schema(self._limits.max_runtime_s, self._limits.max_tool_calls, max_sleep_s=self._limits.max_sleep_s,
+                              goes_on=self._limits.goes_on, running=self._limits.running)
 
 
 def offered_tools(
@@ -367,7 +379,12 @@ def _checked_dispatch(
             return f"error: unknown tool {name!r}"
         # Model output: the guard stays for a caller that did not parse it into a dict.
         code = args.get("code") if isinstance(args, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] - untrusted input
-        if not isinstance(code, str) or not code.strip():
+        no_code = not isinstance(code, str) or not code.strip()
+        if isinstance(args, dict) and args.get("stop") is True:  # pyright: ignore[reportUnnecessaryIsInstance] - untrusted input
+            stopped = prog.stop()
+            if no_code:
+                return stopped
+        if no_code:
             return "error: missing argument(s) ['code']"
         return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
     if name not in BY_NAME:

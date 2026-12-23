@@ -10,6 +10,8 @@ tools, and tool dispatch.
 from __future__ import annotations
 
 import asyncio
+import copy
+import functools
 import itertools
 import json
 import logging
@@ -28,6 +30,7 @@ from librarian_memory.people import PersonId, Roster, load_people_config
 from librarian_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
 from librarian_memory.zones import TurnContext, ZoneRegistry, load_zones_config
 from librarian_programs.registry import ActiveProgramRegistry
+from librarian_programs.schema import PROGRAM_TOOL
 from librarian_programs.types import ClockFn, ProgramLimits, WaitFn
 from librarian_protocol import messages as m
 from librarian_tools.agent import FILLERS, Agent
@@ -37,7 +40,7 @@ from librarian_tools.ha import Device as HomeDevice
 from librarian_tools.audiobookshelf import AbsClient, AbsError
 from librarian_tools.home import HOME_TOOL, HomeTool
 from librarian_tools.media import MEDIA_TOOL, MediaTool
-from librarian_tools.outcome import Failed
+from librarian_tools.outcome import Changed, Failed, Outcome
 from librarian_tools.recipes import RecipeTool
 from librarian_tools.spotify import SpotifyClient
 from librarian_tools.logic import weather_say
@@ -51,7 +54,7 @@ from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW
 from household.authority import (
     ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, offered_tools,
 )
-from household.config import AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
+from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
@@ -59,7 +62,7 @@ from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_tur
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
-from household.programs import TurnPrograms, program_key, require_programs_runtime
+from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.listening import ListeningRequest, listening_directive, spoken_result
 from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
@@ -146,6 +149,10 @@ class _AssistantAdapter:
         except HaError as e:
             return f"error: could not read weather: {type(e).__name__}: {str(e)[:120]}"
 
+
+# What the model is told when programs can go on after a turn.
+NO_EMPTY_PROMISES = ("Never say that you will do something later, or go on doing it, unless a tool call of this turn has set that up: "
+                     "a timer only announces, run_program acts.")
 
 # After one of these, "it" is no longer the light of an earlier turn. The routes without a model run them too.
 _NOT_THE_HOME = frozenset({MEDIA_TOOL, "recipe", "questions_game", "set_listening_mode"})
@@ -297,6 +304,16 @@ class HouseholdAgent(Agent):
                 review_notice, asked_review = game.keep_local()
         if game is not None:
             game.heard(command)
+        # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
+        # paused game has stopped already. "Stop the ..." is for the model: it is told what runs, and can stop it.
+        prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
+        if prog is not None and prog.running():
+            busy = (game is not None and game.active()) or (socratic is not None and socratic.active)
+            halted = None if busy else prog.stop_asked(command, timers=bool(self.assistant.timers.remaining()))
+            if halted is not None:
+                turn_log.route["tools"] = [PROGRAM_TOOL]
+                yield halted
+                return
         # Explicit mode controls take priority over game moves. Bare stop is for the active activity.
         mode_directive = directive(command)
         if mode_directive is not None and mode_directive.generic and (socratic is None or not socratic.active):
@@ -355,7 +372,6 @@ class HouseholdAgent(Agent):
         home: HomeTool | None = getattr(self.assistant, "home", None)
         media: MediaTool | None = getattr(self.assistant, "media", None)
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
-        prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
         if still_valid() and not cancel.is_set():
@@ -387,7 +403,7 @@ class HouseholdAgent(Agent):
                 turn_log.acted_on = tuple(dict.fromkeys([*(turn_log.acted_on or ()), *acted]))
             elif name == "office_light" and not isinstance(out, Failed):
                 turn_log.acted_on = (OFFICE_LIGHT,)
-            elif turn_log.acted_on is None and name != HOME_TOOL and may_change(name, args):
+            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args):
                 turn_log.acted_on = ()
 
         switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
@@ -626,6 +642,8 @@ class HouseholdAgent(Agent):
                 } else "")
              + (f" {note}" if game is not None and "questions_game" in names and (note := game.paused_note()) else "")
              + (" " + extra if (extra := capability_prompt(names)) else "")
+             + (f"\n\n{NO_EMPTY_PROMISES} {prog.note(words=not decision.lowered_adult, zone=decision.memory_zone)}"
+                if prog is not None and prog.goes_on is not None and PROGRAM_TOOL in names else "")
              + ("\n\n" + READ_NOW.format(now="; ".join(now)) if now else "")},
             {"role": "user", "content": command},
         ]
@@ -679,7 +697,7 @@ class HouseholdAgent(Agent):
                           and not home.negated(command) and home.only_about(command, about) and home.only_about(request, meant, one_thing=True))
             return asks, request if understood else ""
 
-        filler_done = False
+        filler_done = told_started = False
         llm = order.pop(0)
         step = 0
         attempt = 0
@@ -843,6 +861,14 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
+            if prog is not None and prog.started and not facts.failed and not told_started:
+                # The core says that it has started: the model would say that it is done. With a failure, ``report`` says it.
+                told_started = True
+                others = [o for n, _, o in turn_log.tool_results if n != PROGRAM_TOOL]
+                yield from out_loud(" ".join([*(f"{o.said[0].upper()}{o.said[1:]}." for o in others
+                                                if isinstance(o, Changed) and o.said != Changed.said), STARTED]), first=True)
+                if all(isinstance(o, Outcome) for o in others):
+                    break  # nothing else to answer
 
         turn_log.route["steps"] = step
         if not facts.spoken:
@@ -942,6 +968,10 @@ class HouseholdBrain:
         self._home_thread: threading.Thread | None = None
         self._program_limits: ProgramLimits | None = cfg.programs.to_limits() if cfg.programs is not None else None
         self.program_registry = ActiveProgramRegistry()
+        later = cfg.programs.background_limits() if cfg.programs is not None else None
+        self._background = BackgroundPrograms(limits=later, per_person=cfg.programs.background_per_person,
+                                              tell=self.timers.tell,
+                                              clock=lambda: (self._program_clock or time.monotonic)()) if later is not None and cfg.programs is not None else None
         self.questions = Questions(
             review_sink=review_sink(os.environ.get("LIBRARIAN_QUESTIONS_REVIEW_DIR")),
             hesitation_s=float(os.environ.get("LIBRARIAN_QUESTIONS_HESITATION_S", "8")),
@@ -1053,6 +1083,8 @@ class HouseholdBrain:
         return problems
 
     async def shutdown(self) -> None:
+        if self._background is not None:
+            await asyncio.to_thread(self._background.shutdown)
         self.program_registry.cancel_all()
         self._expiry.stop()
         if self._home_stop is not None:
@@ -1144,6 +1176,8 @@ class HouseholdBrain:
             for key in list(state.active_program_keys):
                 self.program_registry.cancel(key)
             state.active_program_keys.clear()
+            if self._background is not None:
+                self._background.end_session(state.session_id)
         if state is not None and self._zone_registry is not None:
             router = self._zone_registry.router
             rec = self._records.get(device.device_id)
@@ -1409,6 +1443,8 @@ class HouseholdBrain:
                 cancel=cancel,
                 clock=self._program_clock,
                 wait_fn=self._program_wait_fn,
+                foreground_s=self._cfg.programs.foreground_s if self._cfg.programs is not None else DEFAULT_FOREGROUND_S,
+                turn_s=self._cfg.turn_deadline_s,
             )
             if self._program_limits is not None
             else None
@@ -1456,6 +1492,25 @@ class HouseholdBrain:
             books_offered=history.just_offered_books(),
             last_devices=history.last_devices,
         )
+        if turn_programs is not None and self._background is not None:
+            turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
+        if turn_programs is not None and self._background is not None and not guest and not decision.private_turn:
+            def assistant_later() -> _AssistantAdapter:
+                """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
+                out = copy.copy(assistant)
+                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
+                out.programs = out.questions = out.listening = None
+                return out
+
+            def decide_now() -> TurnDecision | None:
+                if not still_valid():
+                    return None
+                slot = state.gateway.view_for(acct) if state.gateway is not None else None
+                return decide_turn(ceiling=ceiling, user=user if slot is None else None, mode="normal", guest_hint=guest_hint,
+                                   speaker=slot, limit=_speaker_limit(privacy_hint))
+
+            turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
+                                           asked=text, assistant=assistant_later, decide=decide_now)
         agent = HouseholdAgent(
             hosted=self._hosted_llm,
             local=self._local_llm,
@@ -1621,6 +1676,9 @@ class HouseholdBrain:
             log.info("core_turn %s", json.dumps({"version": 1, "outcome": outcome, "ms": timings,
                                                 "timestamps_ms": {k: round(v, 3) for k, v in turn_log.timestamps.items()}},
                                                 separators=(",", ":"), sort_keys=True))
+            if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
+                turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
+                                        ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
             if outcome != "complete" or not still_valid():
                 device_timers.rollback()
             else:

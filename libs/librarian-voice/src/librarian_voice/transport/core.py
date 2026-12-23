@@ -1091,24 +1091,24 @@ class VoiceCore:
 
     async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str) -> str:
         """The core leaves the label out for a guest, child or unknown owner. Anyone else in the call who is not an adult
-        also hears it, so a label (a private errand) is not read out to them either. Judged at the moment of speaking, from
+        also hears it, so a label (a private errand) is not read out to them either, nor what came of something that was asked for
+        earlier. Judged at the moment of speaking, from
         the call's roster when the transport has one (a listener who has published no microphone is still in the room), and
         an unknown participant counts as not an adult."""
-        if kind != "timer":
-            return text
+        least = "A timer is done." if kind == "timer" else "Something you asked me for earlier has ended."
         try:
             roster = await transport.roster()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - when the room cannot be read, say the least
             log.warning("announcement roster failed: %s", type(e).__name__)
-            return "A timer is done."
+            return least
         # Everyone the call has heard from, plus (when the transport can say) everyone in the room: a listener who has
         # published no microphone, or who joined while the roster was being read, still counts.
         others: list[Speaker | None] = [s for k, s in self._speakers.items() if k != account.lower()]
         others += [s for s in (roster or []) if s is None or s.identity.lower() != account.lower()]
         if any(s is None or s.ceiling != Tier.ADULT for s in others):
-            return "A timer is done."
+            return least
         return text
 
     async def _announce(self, transport: Transport, account: str, kind: str, text: str) -> None:

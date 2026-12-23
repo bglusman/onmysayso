@@ -384,6 +384,7 @@ def _make_endpoint(
             "max_tool_calls": 15,
             "max_sleep_s": 5.0,
             "max_instructions": 100_000,
+            "foreground_s": 5.0,  # the sleeps of these tests end within the turn
         }
     hh_cfg = parse_config(raw)
     cfg = build_household_config(hh_cfg, host="127.0.0.1", port=8765)
@@ -576,7 +577,7 @@ def test_cancel_on_conn_a_same_device_leaves_conn_b_running(tmp_path: Path) -> N
     )
     llm = _StubProgramLLM({"run-a": code_a, "run-b": code_b})
     ha = _StubProgramHA()
-    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=6.0)
+    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=12.0)
 
     async def case() -> None:
         await cfg.brain.startup()
@@ -634,7 +635,7 @@ def test_cancelling_t1_does_not_touch_later_t2(tmp_path: Path) -> None:
     )
     llm = _StubProgramLLM({"first-turn": code_1, "second-turn": code_2})
     ha = _StubProgramHA()
-    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=6.0)
+    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=12.0)
 
     async def case() -> None:
         await cfg.brain.startup()
@@ -682,7 +683,7 @@ def test_disconnect_of_conn_a_cancels_only_conn_a(tmp_path: Path) -> None:
     )
     llm = _StubProgramLLM({"disc-a": code_a, "disc-b": code_b})
     ha = _StubProgramHA()
-    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=6.0)
+    app, cfg = _make_endpoint(tmp_path, llm, ha, turn_deadline_s=12.0)
 
     async def case() -> None:
         await cfg.brain.startup()
@@ -735,7 +736,8 @@ def test_turn_deadline_ends_program_with_error_and_no_leaked_thread(tmp_path: Pa
         llm,
         ha,
         turn_deadline_s=0.45,
-        programs={"max_runtime_s": 5.0, "max_tool_calls": 10, "max_sleep_s": 5.0, "max_instructions": 100_000},
+        programs={"max_runtime_s": 5.0, "max_tool_calls": 10, "max_sleep_s": 5.0, "max_instructions": 100_000,
+                  "background_s": 0},  # programs end with their turn
     )
 
     async def case() -> None:
