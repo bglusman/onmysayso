@@ -1,0 +1,60 @@
+# One satellite. Copy to ~/.config/librarian/satellite.toml (or name it in LOCAL_SATELLITE_CONFIG) and never commit your copy:
+# account names, rooms, devices and addresses belong to one installation.
+
+[device]
+input = "Example Microphone"          # a name from `local-satellite devices`, or "default". Never a number: USB numbers change
+output = "Example Speakers"           # may be a different device from the microphone
+
+[room]
+name = "office"                       # the room this device is in, sent to the core with every turn
+# "private": a room only one person uses. WHOEVER SPEAKS IS TREATED AS THAT PERSON, with their memory and permissions.
+# "shared":  nobody is identified, and every speaker gets guest permissions only.
+kind = "private"
+account = "office-owner"              # the account in this device's own entry in the core's config (attested_accounts)
+
+[core]
+url = "ws://127.0.0.1:18765/ws"       # the core listens on loopback only: reach it through an ssh tunnel (see the README)
+device_id = "office-satellite"        # this device's own id, never another gateway's
+token_env = "LIBRARIAN_SATELLITE_TOKEN"  # the NAME of the environment variable that holds this device's own token
+
+[stt]                                 # Wyoming speech-to-text
+host = "127.0.0.1"
+port = 10300
+language = "en"
+
+[tts]                                 # Wyoming text-to-speech
+host = "127.0.0.1"
+port = 10210
+voice = "librarian"
+sample_rate = 24000
+
+[listening]
+# "acoustic":   a small detector on this machine listens for the phrase; nothing said before it leaves memory.
+# "transcript": EVERYTHING said is sent to the speech-to-text server to look for the phrase; needs
+#               allow_pre_wake_transcription = true.
+# "off":        answers everything it hears.
+wake = "acoustic"
+phrases = ["librarian", "hey librarian"]
+idle_s = 20                           # after an answer, follow-ups need no phrase for this long
+conversation_max_s = 300              # and after this long without the phrase it is needed again, so a TV cannot keep a talk going
+tone = true                           # a short quiet tone when it wakes
+# threshold = 0.15                    # wake sensitivity: lower wakes more easily (and more often by mistake)
+# models_dir = "~/.local/share/librarian/models"  # holds kws/ and silero-vad/ (see the README, Models)
+
+[echo]
+# "mute":     does not listen while it speaks (always safe; you cannot interrupt by voice, but the s key works).
+# "device":   the hardware cancels its own sound: a USB speakerphone, or a microphone array playing through its own jack.
+# "software": cancels the echo here (WebRTC), for a separate microphone and speaker.
+mode = "mute"
+# The next four are not used in "mute". Speech over a reply is transcribed while the reply plays on, and cuts it only when it is a
+# voice and holds enough words. "Stop", "that's all" and the wake phrase always cut.
+barge_in_ms = 250                     # how much sound over a reply is looked at at all
+barge_in_min_words = 2                # how many real words cut it (0: sound alone cuts, nothing is checked)
+barge_in_verify_ms = 700              # how much is captured before it is first transcribed
+barge_in_voice_ms = 240               # how much of it the speech model must call a voice (0: not asked)
+guard_ms = 400                        # keep ignoring the microphone this long after a reply (only in "mute")
+
+[reply]
+target_max_words = 40
+detail_max_words = 75
+stream_first_sentence = true          # start speaking before the whole answer is written

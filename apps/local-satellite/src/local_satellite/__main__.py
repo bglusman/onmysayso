@@ -1,0 +1,193 @@
+"""``local-satellite``: Librarian on this computer's microphone and speaker.
+
+    local-satellite devices          list the audio devices by name (opens none of them)
+    local-satellite check            check config, models, devices, the core and the speech servers (no microphone, no sound)
+    local-satellite run              talk to it (m: mute, s: stop talking, q: quit)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import sys
+
+from librarian_client.core_brain import CoreBrain
+from librarian_client.settings import ConfigError, secret
+from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
+from librarian_voice.transport import SAMPLE_RATE
+from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
+from local_satellite.audio_io import DeviceNotFound, Resampler, SoundDeviceBackend, find_device
+from local_satellite.config import Config, load_config
+from local_satellite.session import CORE_PROBLEMS, Session, build_spotter, recording_check, silero_model
+
+log = logging.getLogger("local_satellite")
+
+
+class StateLine:
+    """One line that is rewritten on a terminal, or one log line per change without one (a service)."""
+
+    def __init__(self) -> None:
+        self._tty = sys.stdout.isatty()
+        self._last = ""
+
+    def show(self, line: str) -> None:
+        if line == self._last:
+            return
+        self._last = line
+        print(f"\r\x1b[2K{line}" if self._tty else line, end="" if self._tty else "\n", flush=True)
+
+
+@contextlib.contextmanager
+def keys(on_key):
+    """Single key presses from the terminal, without Enter. Does nothing when there is no terminal."""
+    if not sys.stdin.isatty():
+        yield
+        return
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    loop = asyncio.get_running_loop()
+
+    def pressed() -> None:
+        data = os.read(fd, 1)
+        if data:
+            on_key(data.decode("ascii", "ignore").lower())
+        else:  # the terminal is gone: always "readable" from now on
+            loop.remove_reader(fd)
+
+    try:
+        tty.setcbreak(fd)
+        loop.add_reader(fd, pressed)
+        yield
+    finally:
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+async def run(cfg: Config) -> None:
+    line = StateLine()
+    session = Session(cfg, SoundDeviceBackend(), on_change=lambda: line.show(session.state_line()))
+    tasks: set[asyncio.Task[None]] = set()
+
+    def go(coro) -> None:
+        t = asyncio.create_task(coro)
+        tasks.add(t)
+        t.add_done_callback(tasks.discard)
+
+    def key(k: str) -> None:
+        if k == "m":
+            go(session.set_mute(not session.muted))
+        elif k == "s":
+            go(session.interrupt())
+        elif k == "q":
+            session.quit()
+
+    async def refresh() -> None:  # a conversation window closes by time, with no event
+        while True:
+            line.show(session.state_line())
+            await asyncio.sleep(0.5)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, session.quit)
+    loop.add_signal_handler(signal.SIGUSR1, lambda: key("m"))  # mute from another terminal: kill -USR1 <pid>
+    go(refresh())
+    with keys(key):
+        try:
+            await session.run()
+        finally:
+            for t in list(tasks):
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    print()
+
+
+async def check(cfg: Config) -> int:
+    """Everything that can be checked without listening or making a sound."""
+    bad = 0
+
+    def report(ok: bool, what: str) -> None:
+        nonlocal bad
+        bad += not ok
+        print(("ok       " if ok else "PROBLEM  ") + what)
+
+    devices = SoundDeviceBackend().devices()
+    for name, output in ((cfg.input, False), (cfg.output, True)):
+        try:
+            d = find_device(devices, name, output=output)
+            report(True, f"{'output' if output else 'input'} device {d.name!r} at {d.rate} Hz")
+        except DeviceNotFound as e:
+            report(False, str(e))
+    for what in (lambda: f"wake word: {cfg.wake}" if build_spotter(cfg) or cfg.wake != "acoustic" else "",
+                 lambda: silero_model(cfg) and "voice activity model",
+                 lambda: "recording is ON" if recording_check(cfg) else "recording is off"):
+        try:
+            report(True, str(what()))
+        except ConfigError as e:
+            report(False, str(e))
+    token = secret(cfg.core.token_env)
+    if token is None:
+        report(False, f"set {cfg.core.token_env} in the environment (this device's own token)")
+    else:
+        brain = CoreBrain(cfg.core, token, room=cfg.room)
+        # The core hands over an overdue timer once, to whoever connects: show it here, or nobody hears of it.
+        brain.set_notify_sink(lambda account, kind, text, label, duration: print(f"note     the core just announced: {text}"))
+        try:
+            problem = await brain.ensure_connected(cfg.account)
+            await asyncio.sleep(0.5 if problem is None else 0)
+        finally:
+            await brain.close()
+        report(problem is None, "the core knows this device and its account" if problem is None else
+               f"{CORE_PROBLEMS[problem]} at {cfg.core.url} (is the tunnel up? is the device entry in the core's config?)")
+    try:
+        tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        speech = b"".join([c async for c in tts.synthesize_pcm("Librarian is ready.")])
+        report(bool(speech), "text to speech answers")
+        heard = await WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).transcribe(
+            Resampler(cfg.tts_sample_rate, SAMPLE_RATE).push(speech, last=True))
+        report("ready" in heard.lower(), "speech to text understands the text-to-speech voice")
+    except WyomingError as e:
+        report(False, str(e))
+    return 1 if bad else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="local-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", help="satellite TOML file (default: $LOCAL_SATELLITE_CONFIG or ~/.config/librarian/satellite.toml)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("devices", help="list audio devices by name")
+    sub.add_parser("check", help="check the setup without listening or making a sound")
+    sub.add_parser("run", help="start the satellite")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        if a.command == "devices":
+            for d in SoundDeviceBackend().devices():
+                uses = " and ".join(w for w, n in (("input", d.inputs), ("output", d.outputs)) if n)
+                print(f"{d.name!r}: {uses}, {d.rate} Hz" + (", default input" if d.default_input else "")
+                      + (", default output" if d.default_output else ""))
+            return 0
+        cfg = load_config(a.config)
+        if a.command == "check":
+            return asyncio.run(check(cfg))
+        expire_at_startup(os.environ.get(DIR_ENV))
+        print(cfg.who_line())
+        if cfg.wake != "acoustic":
+            print({"off": "WAKE WORD OFF: it answers everything it hears.",
+                   "transcript": "TRANSCRIPT WAKE: everything said here is sent to the speech-to-text server."}[cfg.wake])
+        print("Keys: m mute, s stop talking, q quit.")
+        asyncio.run(run(cfg))
+        return 0
+    except (ConfigError, DeviceNotFound) as e:
+        print(e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

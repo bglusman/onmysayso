@@ -140,6 +140,40 @@ async def test_1b_wire_sequence_sends_speaker_identify_at_connect() -> None:
     assert seen[2]["speaker"] == {"account": "@alice:example.org"}
 
 
+async def test_a_client_can_connect_before_anyone_speaks_and_is_told_why_it_could_not() -> None:
+    seen: list[str] = []
+    features, state, reason = ["speaker_attestation"], "identified", "identified"
+
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            seen.append(data["type"])
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": features})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": state,
+                                    "reason": reason})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url, heartbeat_s=20.0), GW_TOKEN)
+        try:
+            assert await brain.ensure_connected(ALICE.identity) is None
+            assert await brain.ensure_connected(ALICE.identity) is None  # still up: nothing is sent again
+            assert seen == ["hello", "speaker.identify"]
+            state, reason = "unknown", "identify_refused"
+            assert await brain.ensure_connected(BOB.identity) == "not_identified"
+            features = []
+            assert await brain.ensure_connected("@carol:example.org") == "core_old"
+        finally:
+            await brain.close()
+    down = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN)  # the server is gone
+    assert await down.ensure_connected(ALICE.identity) == "core_down"
+    await down.close()
+
+
 async def test_game_timeout_uses_existing_gateway_connection_without_text() -> None:
     seen: list[dict[str, Any]] = []
 

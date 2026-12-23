@@ -1,0 +1,257 @@
+"""Wires one satellite: devices, microphone gate, echo policy, and the shared ``VoiceCore`` with ``CoreBrain``. No voice loop here."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from librarian_client.core_brain import CoreBrain
+from librarian_client.recording import check_recording_env
+from librarian_client.settings import ConfigError, secret
+from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
+from librarian_voice.transport import (
+    BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
+)
+from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, expire_at_startup
+from librarian_voice.wakeword import KwsWake, StreamVad
+from local_satellite.audio_io import Backend
+from local_satellite.config import Config, RoomKind
+from local_satellite.echo import SoftwareEcho
+from local_satellite.mic_gate import Block, MicGate, WakeSpotter
+from local_satellite.transport import GatedPolicy, LocalTransport, wake_tone
+
+log = logging.getLogger("local_satellite")
+HEARTBEAT_S = 20.0
+RECONNECT_S = 10.0
+PRUNE_S = 3600.0
+SETTLE_MS = 500  # an echo canceller needs the start of a reply to adapt: speech in it does not cut
+REFUSED_RETRY_S = 60.0
+OWN_VOICE_MAX_S = 600.0  # longer than any reply, whose end is always reported: this only bounds a bug
+CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
+
+
+class SileroFrames:
+    """Silero as the core's ``VoiceActivity`` (one stream each)."""
+
+    def __init__(self, model: Path) -> None:
+        self._vad = StreamVad(model=model)
+
+    def is_speech(self, frame: bytes) -> bool:
+        return self._vad.feed(np.frombuffer(frame, "<i2").astype(np.float32) / 32768)
+
+
+def build_spotter(cfg: Config) -> WakeSpotter | None:
+    if cfg.wake != "acoustic":
+        return None
+    phrases = tuple(dict.fromkeys([p.upper() for p in cfg.phrases] + (["LIBRARIANS"] if "librarian" in cfg.phrases else [])))
+    model = cfg.models_dir / "kws" / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+    try:
+        return KwsWake(score=cfg.wake_score, threshold=cfg.wake_threshold, phrases=phrases, model_dir=model)
+    except FileNotFoundError as e:
+        raise ConfigError(f"the wake word model is not at {model} (see the README, Models)") from e
+    except ImportError as e:
+        raise ConfigError(f"[listening] phrases {', '.join(cfg.phrases)}: a phrase other than \"librarian\" or \"hey librarian\" "
+                          "needs the sentencepiece package") from e
+
+
+def silero_model(cfg: Config) -> Path:
+    path = cfg.models_dir / "silero-vad" / "silero_vad.onnx"
+    if not path.exists():
+        raise ConfigError(f"the voice activity model is not at {path} (see the README, Models)")
+    return path
+
+
+def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bool:
+    """The recorder's start-up rules: refuse a setup that is on but could not record what the owner expects."""
+    env = os.environ if environ is None else environ
+    status = check_recording_env(env, log=log)
+    if status.enabled:
+        if cfg.wake != "acoustic":
+            raise ConfigError("recording is on but [listening] wake is not \"acoustic\": everything said in the room would be "
+                              f"recorded, all day. Unset {DIR_ENV}")
+        if cfg.kind is not RoomKind.PRIVATE:
+            raise ConfigError("recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset "
+                              f"{DIR_ENV}")
+        if (env.get(ACCOUNT_ENV) or "").strip() != cfg.account:
+            raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
+                              "to this device's account")
+    return status.enabled
+
+
+class Session:
+    """One running satellite. ``on_change`` is called when ``state_line`` may read differently."""
+
+    def __init__(self, cfg: Config, backend: Backend, *, environ: Mapping[str, str] | None = None,
+                 spotter: WakeSpotter | None = None, stt: Transcriber | None = None, tts: Synthesizer | None = None,
+                 brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
+                 on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0) -> None:
+        env = os.environ if environ is None else environ
+        self.recording = recording_check(cfg, env)
+        self.cfg, self._on_change = cfg, on_change
+        speaker = cfg.speaker()
+        if brain is None:
+            token = secret(cfg.core.token_env, env)
+            if token is None:
+                raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
+            brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room)
+        self._brain = brain
+        if vad_factory is None:
+            silero = silero_model(cfg)
+            vad_factory = lambda: SileroFrames(silero)
+        if spotter is None:
+            spotter = build_spotter(cfg)
+        self.wake_gate = WakeGate(TranscriptWakeDetector(cfg.phrases), mode="always" if cfg.wake == "off" else "wake_word",
+                                  idle_s=cfg.idle_s, switchable=False)  # only the config file decides
+        self._talking: tuple[int, float] | None = None  # (phrases heard so far, when this conversation began)
+        self.gate = MicGate(spotter, vad_factory().is_speech, engaged=self.in_conversation, on_wake=self._woke)
+        self._cancels = cfg.echo != "mute"
+        gated = GatedPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=SETTLE_MS) if self._cancels else MuteWhilePlaying())
+        self.transport = LocalTransport(speaker, backend, input_name=cfg.input, output_name=cfg.output, gate=self.gate,
+                                        echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
+                                        retry_s=retry_s)
+        gated.transport = self.transport
+        self._tone = wake_tone() if cfg.tone else None
+        # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
+        checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
+        voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        self.core = VoiceCore(
+            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
+            synthesizer=voice, brain=brain, policy=gated, vad_factory=vad_factory, keep_history=False, guard_s=cfg.guard_s,
+            raw_audio_dir=env.get(DIR_ENV) if self.recording else None,
+            raw_audio_account=cfg.account if self.recording else None, wake_gate=self.wake_gate,
+            reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
+            stream_first_sentence=cfg.stream_first_sentence, barge_words=cfg.barge_in_min_words,
+            barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms,
+            voice_gate=vad_factory if checks_voice else None, on_event=self._event)
+        self._recordings = env.get(DIR_ENV)
+        self._ready = asyncio.Event()  # announcements can be spoken
+        self.muted = False
+        self._turns = 0
+        self._playing = False
+        self._device_problem: str | None = None
+        self._core_problem = "connecting to the core" if hasattr(brain, "ensure_connected") else None
+
+    # -- what the loop tells us --------------------------------------------------------------------------------------
+    def in_conversation(self) -> bool:
+        """No wake phrase is needed right now. Each follow-up keeps the core's window open, so a television or a meeting could
+        hold a conversation for ever: it ends ``conversation_max_s`` after the phrase was last said."""
+        if self.wake_gate.mode == "always":
+            return True
+        if not self.wake_gate.window_open(self.cfg.account):
+            self._talking = None
+            return False
+        wakes, now = self.wake_gate.counts["wakes"], time.monotonic()
+        if self._talking is None or self._talking[0] != wakes:
+            self._talking = (wakes, now)
+        if now - self._talking[1] < self.cfg.conversation_max_s:
+            return True
+        self.wake_gate.close_window(self.cfg.account)  # also where the core alone decides, from the transcript
+        self._talking = None
+        return False
+
+    @property
+    def busy(self) -> bool:
+        """A turn is being answered, or something is being said."""
+        return self._playing or self._turns > 0
+
+    def _woke(self) -> None:
+        if self._tone is not None:
+            self.transport.tone(self._tone)
+        self._on_change()
+
+    def _event(self, event: str, detail: str) -> None:
+        if event == "ready":
+            self._ready.set()
+        elif event == "turn":
+            if detail == "start":
+                self._turns += 1
+                self.gate.turn_started()
+            else:
+                self._turns -= 1
+                self.gate.turn_ended()
+        elif event == "speech":
+            self._playing = detail == "start"
+            self.gate.speech(self._playing)
+            if not self._cancels:
+                if self._playing:
+                    self.gate.block(Block.OWN_VOICE, OWN_VOICE_MAX_S)
+                else:
+                    self.gate.unblock(Block.OWN_VOICE, self.cfg.guard_s + self.transport.audio.delay_s)
+        self._on_change()
+
+    def _device(self, problem: str | None) -> None:
+        self._device_problem = problem
+        self._on_change()
+
+    # -- state for the owner ---------------------------------------------------------------------------------------
+    def state_line(self) -> str:
+        if self._device_problem is not None:
+            return f"NO AUDIO     {self._device_problem}; waiting for it"
+        if self.muted:
+            state = "MUTED        the microphone is closed"
+        elif self._playing:
+            state = "SPEAKING"
+        elif self._turns:
+            state = "THINKING"
+        elif self.wake_gate.mode == "always":
+            state = "OPEN         answering everything it hears"
+        elif self.cfg.wake == "transcript":
+            state = "LISTENING    everything is transcribed to find the wake phrase"
+        elif self.gate.is_open or self.in_conversation():
+            state = "LISTENING    go ahead, no wake word needed"
+        else:
+            state = f"ASLEEP       say \"{self.cfg.phrases[0].capitalize()}\""
+        if self.transport.microphone_silent and not self.muted:
+            state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
+        return state + (f"   [{self._core_problem}]" if self._core_problem else "") + (
+            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if self.core.recording_stopped else "   [RECORDING]")
+
+    # -- control -----------------------------------------------------------------------------------------------------
+    async def set_mute(self, on: bool) -> None:
+        self.muted = on
+        # What is said after an unmute needs the phrase again. Also closed at the unmute: a turn that was still being
+        # transcribed, or a timer, may have opened it meanwhile.
+        self.wake_gate.close_window(self.cfg.account)
+        await self.transport.mute(on)
+        self._on_change()
+
+    async def interrupt(self) -> None:
+        """Stop talking (the keyboard's "stop", for a setup that cannot hear one)."""
+        await self.core.interrupt()
+
+    def quit(self) -> None:
+        self.transport.hang_up()
+
+    async def _stay_connected(self) -> None:
+        connect = getattr(self._brain, "ensure_connected", None)
+        await self._ready.wait()  # the core hands over a timer that is overdue as soon as it is connected, and only once
+        while connect is not None:
+            problem = await connect(self.cfg.account)
+            shown = CORE_PROBLEMS.get(problem, problem) if problem else None
+            if shown != self._core_problem:
+                self._core_problem = shown
+                self._on_change()
+            await asyncio.sleep(REFUSED_RETRY_S if problem == "not_identified" else RECONNECT_S)
+
+    async def _expire_recordings(self) -> None:
+        while True:
+            await asyncio.sleep(PRUNE_S)
+            await asyncio.to_thread(expire_at_startup, self._recordings)
+
+    async def run(self) -> None:
+        keepers = [asyncio.create_task(self._stay_connected()), asyncio.create_task(self._expire_recordings())]
+        try:
+            await self.core.run(self.transport)
+        finally:
+            for keeper in keepers:
+                keeper.cancel()
+            await asyncio.gather(*keepers, return_exceptions=True)
+            if (close := getattr(self._brain, "close", None)) is not None:
+                await close()  # the voice core closed it, but the keeper may have opened it again, and a failed start never got there

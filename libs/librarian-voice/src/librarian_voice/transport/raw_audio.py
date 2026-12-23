@@ -147,6 +147,7 @@ class CallAudioLog:
     """Private per-call directory containing all microphone tracks, replies, and timing events."""
 
     def __init__(self, parent: str, reply_rate: int) -> None:
+        self.opened = time.monotonic()
         root = Path(parent)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = root.lstat()

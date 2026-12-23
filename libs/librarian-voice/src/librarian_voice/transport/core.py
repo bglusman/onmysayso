@@ -40,6 +40,7 @@ NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
+RECORDING_MAX_S = 86400.0  # one recording covers at most this long
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
 QUEUE = 4  # finished utterances waiting for one speaker; more are dropped (and counted in the log)
 ENGAGED_TTL_S = 30.0  # speech that interrupted a game's countdown counts as the player's answer for this long
@@ -342,7 +343,11 @@ class VoiceCore:
                  reply_target_words: int | None = None, reply_absolute_words: int | None = None,
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
                  stream_first_sentence: bool = False, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
-                 voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS) -> None:
+                 voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
+                 on_event: Callable[[str, str], None] | None = None) -> None:
+        # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
+        # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts. Never any text.
+        self._on_event = on_event
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = transcriber, synthesizer, brain, voice_id
         self._turn_checker, self._keep_history = turn_checker, keep_history
@@ -398,6 +403,14 @@ class VoiceCore:
     @property
     def listening_mode(self) -> str:
         return self._gate.mode
+
+    def _tell(self, event: str, detail: str = "") -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(event, detail)
+        except Exception as e:  # noqa: BLE001 - a failing display must not end the call
+            log.warning("event hook failed: %s", type(e).__name__)
 
     def _cancel_game_timer(self, *, force: bool = False) -> asyncio.Task[None] | None:
         """Make the pending countdown stale. Speech cancels only the waiting phase: once the umpire is announcing,
@@ -502,6 +515,11 @@ class VoiceCore:
         return max(0.0, self._play_start + self._play_s - asyncio.get_running_loop().time())
 
     @property
+    def recording_stopped(self) -> bool:
+        """Asked to record, but it could not start, or somebody joined who has not agreed."""
+        return self._recording_stopped
+
+    @property
     def playing(self) -> bool:
         return self._playing
 
@@ -513,6 +531,7 @@ class VoiceCore:
         self._transport = transport
         if callable(set_sink := getattr(self._brain, "set_notify_sink", None)):
             set_sink(self._on_notify)  # the core announces a due timer: speak it into this call
+        self._tell("ready")
         try:
             async for stream in transport.streams():
                 t = asyncio.create_task(self._serve(transport, stream))
@@ -548,6 +567,37 @@ class VoiceCore:
                 self._prune_recordings()
             self._child_training = None
 
+    def _open_recording(self, directory: str) -> None:
+        try:
+            self._audio_log = CallAudioLog(directory, self._tts.sample_rate)
+            self._child_training = ChildTraining(self._audio_log)
+            log.warning("full call audio capture started path=%s", self._audio_log.path)
+        except OSError as exc:
+            self._recording_stopped = True
+            log.warning("full call audio capture unavailable: %s", exc)
+
+    def _capture(self, who: Speaker) -> RawAudioCapture | None:
+        """``who``'s microphone track in the recording that is open now."""
+        if self._audio_log is None or self._recording_stopped:
+            return None
+        try:
+            capture = RawAudioCapture(str(self._audio_log.path), who.identity)
+        except OSError as exc:
+            log.warning("raw microphone capture unavailable: %s", exc)
+            return None
+        self._audio_log.event("microphone_start", identity=who.identity, file=capture.path.name, rate=16000)
+        return capture
+
+    def _roll_recording(self) -> None:
+        """A device in a room has one "call" that never ends. Retention deletes whole recordings, so one covers a day at most."""
+        old = self._audio_log
+        if (old is None or not self._raw_audio_dir or time.monotonic() - old.opened < RECORDING_MAX_S or self._floor.locked()
+                or (self._child_training is not None and self._child_training.phase != "idle")):
+            return
+        old.close()
+        self._audio_log = self._child_training = None
+        self._open_recording(self._raw_audio_dir)  # which also deletes what is too old
+
     def _prune_recordings(self) -> None:
         if not self._raw_audio_root:
             return
@@ -568,19 +618,8 @@ class VoiceCore:
             self._child_training = None
             log.warning("full call audio capture stopped: unconsented speaker")
         if self._raw_audio_dir and not self._recording_stopped and self._audio_log is None:
-            try:
-                self._audio_log = CallAudioLog(self._raw_audio_dir, self._tts.sample_rate)
-                self._child_training = ChildTraining(self._audio_log)
-                log.warning("full call audio capture started path=%s", self._audio_log.path)
-            except OSError as exc:
-                self._recording_stopped = True
-                log.warning("full call audio capture unavailable: %s", exc)
-        if self._audio_log is not None and not self._recording_stopped:
-            try:
-                capture = RawAudioCapture(str(self._audio_log.path), who.identity)
-                self._audio_log.event("microphone_start", identity=who.identity, file=capture.path.name, rate=16000)
-            except OSError as exc:
-                log.warning("raw microphone capture unavailable: %s", exc)
+            self._open_recording(self._raw_audio_dir)
+        capture, capture_log = self._capture(who), self._audio_log
         queue: asyncio.Queue[_Heard | None] = asyncio.Queue(maxsize=QUEUE)
         bg_tasks: set[asyncio.Task[None]] = set()
         worker = asyncio.create_task(self._work(transport, who, queue, bg_tasks))
@@ -663,6 +702,11 @@ class VoiceCore:
         try:
             async for frame in stream.frames:
                 if capture is not None and not self._recording_stopped:
+                    self._roll_recording()
+                    if capture_log is not self._audio_log:
+                        capture.close()
+                        capture, capture_log = self._capture(who), self._audio_log
+                if capture is not None and not self._recording_stopped:
                     capture.write(frame)  # best effort: a write failure stops the capture, not the call
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
@@ -721,7 +765,7 @@ class VoiceCore:
                 self._game_due = None
             if capture is not None:
                 capture.close()
-                if self._audio_log is not None:
+                if self._audio_log is not None and self._audio_log is capture_log:
                     self._audio_log.event("microphone_end", identity=who.identity, file=capture.path.name)
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -750,7 +794,14 @@ class VoiceCore:
             return None
         return int((now - self._play_start) * 1000)
 
+    async def interrupt(self) -> None:
+        """Cut what is being said (a stop key), as a barge-in would: also what is still to come of a reply that is spoken while the
+        brain writes it. Nothing happens when nothing is being said."""
+        if self._transport is not None:
+            await self._cut_talk(self._transport, self._spoken.talk)
+
     async def _cut(self, transport: Transport) -> None:
+        self._tell("cut")
         if self._playback is not None:
             self._playback.cancel()
         await transport.stop()
@@ -761,7 +812,7 @@ class VoiceCore:
             return
         talk.cut = True
         if self._playing and self._spoken.talk is talk:
-            log.info("speech over the reply holds words: cut")
+            log.info("reply cut")
             await self._cut(transport)
 
     async def _overlap_words(self, who: Speaker, pcm: bytes, replies: Collection[_Spoken]) -> tuple[str | None, int, bool]:
@@ -815,12 +866,14 @@ class VoiceCore:
         marks = {"speech_end_estimate": 0.0, "vad_end": ((endpoint or origin) - origin) * 1000,
                  "processing_start": (time.perf_counter() - origin) * 1000}
         outcome = "error"
+        self._tell("turn", "start")
         try:
             outcome = await self._turn_impl(transport, who, utt, bg_tasks, origin, marks, echo_of, text)
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
         finally:
+            self._tell("turn", outcome)
             log.info("voice_turn %s", json.dumps({"version": 1, "heard": outcome == "heard", "outcome": outcome,
                      "clock_domain": _CLOCK_DOMAIN, "clock_start_ms": round(origin * 1000, 3),
                      "timestamps_ms": {key: round(value, 3) for key, value in marks.items()}}, separators=(",", ":")))
@@ -912,7 +965,8 @@ class VoiceCore:
         if getattr(self._brain, "accepts_check", False):
             kwargs["check"] = check
         if getattr(self._brain, "accepts_voice_context", False):
-            kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
+            if self._gate.switchable:  # without it the core offers no way to change the mode
+                kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
             if self._reply_target is not None:
                 kwargs["reply_max_words"] = self._reply_detail if detail else self._reply_target
         early: _EarlyReply | None = None
@@ -1046,7 +1100,7 @@ class VoiceCore:
         mode = take(who.identity) if callable(take) else None
         if mode is None:
             return
-        if mode not in LISTENING_MODES or access.profile != "adult" or who.ceiling != Tier.ADULT:
+        if not self._gate.switchable or mode not in LISTENING_MODES or access.profile != "adult" or who.ceiling != Tier.ADULT:
             log.warning("listening mode request refused (profile %s)", access.profile)
             return
         self._gate.set_mode(mode, identity=who.identity)
@@ -1103,6 +1157,7 @@ class VoiceCore:
         # the offer to go on is a question we add, not one asked
         self._spoken = spoken = _Spoken(talk or _Talk(), echo_words(reply), "?" in reply.removesuffix(OFFER))
         self._playing = True
+        self._tell("speech", "start")
         self._play_start, self._play_s = None, 0.0
         self._playback = task = asyncio.create_task(say())
         try:
@@ -1117,6 +1172,7 @@ class VoiceCore:
             self._play_start = None
             self._playback = None
             self._muted_until = asyncio.get_running_loop().time() + self._guard_s
+            self._tell("speech", "end")
 
 
 def _report(t: asyncio.Task[None]) -> None:

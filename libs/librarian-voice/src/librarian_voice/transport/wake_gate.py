@@ -171,13 +171,16 @@ class GateDecision:
 
 class WakeGate:
     def __init__(self, detector: WakeDetector | None = None, *, mode: str = ALWAYS, idle_s: float = DEFAULT_IDLE_S,
-                 ack: str = "Yes?", close_ack: str = "Okay.", clock: Callable[[], float] = time.monotonic) -> None:
+                 ack: str = "Yes?", close_ack: str = "Okay.", clock: Callable[[], float] = time.monotonic,
+                 switchable: bool = True) -> None:
+        """``switchable=False``: nobody can change the mode by asking (a device that is always in the room, not one call)."""
         if mode not in LISTENING_MODES:
             raise ValueError(f"listening mode must be one of {LISTENING_MODES}, got {mode!r}")
         if idle_s <= 0:
             raise ValueError("the conversation window needs a positive idle timeout")
         self._detector = detector or TranscriptWakeDetector()
         self._mode, self._idle_s, self._ack, self._close_ack, self._clock = mode, idle_s, ack, close_ack, clock
+        self.switchable = switchable
         self._open_until: dict[str, float] = {}
         self.counts = {"wakes": 0, "bare_wakes": 0, "ignored": 0, "followups": 0, "closed_by_request": 0,
                        "closed_by_timeout": 0, "mode_changes": 0}
@@ -208,6 +211,10 @@ class WakeGate:
         and "snooze" or "stop" should work). Never shortens a window already open; no effect in ``always`` mode."""
         if self._mode == WAKE_WORD and seconds > 0:
             self._open_until[identity] = max(self._open_until.get(identity, 0.0), self._clock() + seconds)
+
+    def close_window(self, identity: str) -> None:
+        """End ``identity``'s conversation without a word (they muted their microphone): the phrase is needed again."""
+        self._open_until.pop(identity, None)
 
     def touch(self, identity: str) -> None:
         """Activity (a reply was heard): an open window restarts its idle timer, so a long answer cannot eat it."""

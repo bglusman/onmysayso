@@ -365,6 +365,19 @@ def test_a_guest_teen_or_unknown_speaker_cannot_switch_the_mode_even_if_the_brai
     assert "listening mode request refused" in caplog.text
 
 
+def test_a_device_with_a_fixed_mode_does_not_report_it_and_ignores_a_change():
+    brain = ToggleBrain("always")
+    t, _, _, core = build("Librarian, switch to always listening", brain=brain)
+    core._gate.switchable = False
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+
+    run(drive(core, t, script))
+    assert core.listening_mode == "wake_word"
+
+
 def test_a_voice_that_lowers_an_adult_account_also_cannot_switch_the_mode():
     from librarian_voice.speakerid.policy import Decision
 
@@ -607,6 +620,15 @@ def test_the_room_repeating_a_whole_question_back_is_still_echo_but_picking_an_o
     assert not VoiceCore._is_echo("the kitchen light", asked)  # an answer: a few of its words
     assert not VoiceCore._is_echo("turn on the kitchen light", asked)
     assert VoiceCore._is_echo("the kitchen light", [_Spoken(_Talk(), question)])  # no question asked: a 3-word repeat is echo as before
+
+
+def test_a_closed_window_needs_the_phrase_again():
+    gate = WakeGate(TranscriptWakeDetector(("librarian",)), mode="wake_word", idle_s=60)
+    gate.open_window(ADULT.identity, 60)
+    gate.open_window(TEEN.identity, 60)
+    gate.close_window(ADULT.identity)
+    gate.close_window(ADULT.identity)  # already closed: nothing happens
+    assert not gate.window_open(ADULT.identity) and gate.window_open(TEEN.identity)
 
 
 @pytest.mark.parametrize("said", ["stop, stop", "Stop! Stop! Stop!", "that's all, that's all", "okay, stop stop"])

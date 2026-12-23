@@ -1,0 +1,331 @@
+"""The whole satellite on a fake room, with the real ``VoiceCore``, wake gate, echo policy and echo canceller."""
+
+import asyncio
+import glob
+import time
+
+import numpy as np
+import pytest
+from satfakes import (
+    ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, Stt, Tts, config, noise, parts, until, wake_and,
+)
+
+from librarian_client.settings import ConfigError
+from librarian_voice.speakerid.access import PROFILES
+from local_satellite.session import Session
+
+
+class Running:
+    def __init__(self, room, cfg=None, **kw):
+        self.room = room
+        self.stt, self.tts, self.brain = kw.pop("stt"), kw.pop("tts", None) or Tts(), kw.pop("brain", None) or Brain()
+        self.s = Session(cfg or config(), room, stt=self.stt, tts=self.tts, brain=self.brain, **parts(**kw))
+
+    async def __aenter__(self):
+        self.task = asyncio.create_task(self.s.run())
+        await until(lambda: self.s.transport.audio.up or self.task.done())
+        await asyncio.sleep(0.05)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.s.quit()
+        await asyncio.wait_for(self.task, 5)
+
+
+async def test_talk_without_the_wake_phrase_is_never_transcribed_and_a_wake_gets_a_tone_and_an_answer():
+    async with Running(FakeRoom(), stt=Stt("Librarian, what time is it?")) as r:
+        r.room.speak(np.concatenate([noise(1.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.room.said_all)
+        await asyncio.sleep(0.2)
+        assert r.stt.heard == [] and r.s.state_line().startswith("ASLEEP")
+        assert not np.abs(r.room.played).max() > 0.001
+        r.room.speak(wake_and())
+        await until(lambda: r.s.gate.wakes == 1)
+        await until(lambda: np.abs(r.room.played).max() > 0.01)  # the tone, before anything was transcribed
+        assert r.stt.heard == []
+        await until(lambda: r.tts.said == ["Here is the answer."] and not r.s._playing)
+        assert r.brain.asked == ["what time is it?"]
+        assert r.s.state_line().startswith("LISTENING")
+
+
+async def test_a_follow_up_needs_no_phrase_until_the_window_closes():
+    async with Running(FakeRoom(), config(listening={"idle_s": 4.0}), stt=Stt("Librarian, one", "two", "three")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.tts.said) == 1 and not r.s._playing)
+        await asyncio.sleep(0.5)
+        r.room.speak(np.concatenate([noise(0.6, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.brain.asked == ["one", "two"] and len(r.tts.said) == 2 and not r.s._playing)
+        await until(lambda: r.s.state_line().startswith("ASLEEP"))
+        r.room.speak(np.concatenate([noise(0.6, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.room.said_all)
+        await asyncio.sleep(0.3)
+        assert r.brain.asked == ["one", "two"]
+
+
+async def test_a_television_cannot_keep_a_conversation_going_for_ever():
+    cfg = config(listening={"idle_s": 6.0, "conversation_max_s": 3.0})
+    async with Running(FakeRoom(), cfg, stt=Stt("Librarian, one", *["and now the news"] * 20), tts=Tts(0.3)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"])
+        tv = np.concatenate([noise(0.8, SPEECH_LEVEL), np.zeros(12000, "<i2")])
+        r.room.speak(np.concatenate([tv] * 8))
+        await until(lambda: r.room.said_all, 20)
+        assert 2 <= len(r.brain.asked) <= 5 and r.s.state_line().startswith("ASLEEP")
+
+
+async def test_nor_where_the_transcript_alone_finds_the_phrase():
+    cfg = config(listening={"idle_s": 6.0, "conversation_max_s": 3.0, "wake": "transcript", "allow_pre_wake_transcription": True})
+    async with Running(FakeRoom(), cfg, stt=Stt("Librarian, one", *["and now the news"] * 20), tts=Tts(0.3), spotter=None) as r:
+        tv = np.concatenate([noise(0.8, SPEECH_LEVEL), np.zeros(12000, "<i2")])
+        r.room.speak(np.concatenate([tv] * 9))
+        await until(lambda: r.room.said_all, 20)
+        assert 2 <= len(r.brain.asked) <= 5 < len(r.stt.heard)
+
+
+async def test_the_core_is_not_connected_before_an_overdue_timer_can_be_spoken():
+    class Connected(Brain):
+        sink = None
+        def __init__(self):
+            super().__init__()
+            self.had_sink = []
+
+        def set_notify_sink(self, sink):
+            self.sink = sink
+
+        async def ensure_connected(self, account):
+            self.had_sink.append(self.sink is not None)
+
+    async with Running(FakeRoom(), stt=Stt(), brain=Connected()) as r:
+        await until(lambda: r.brain.had_sink)
+    assert r.brain.had_sink == [True]
+
+
+async def test_a_false_acoustic_wake_is_dropped_by_the_transcript_check_and_goes_back_to_sleep():
+    async with Running(FakeRoom(), stt=Stt("the library and the barbarian")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.stt.heard) == 1)
+        await until(lambda: r.s.state_line().startswith("ASLEEP"))
+        assert r.brain.asked == [] and r.tts.said == []
+
+
+async def test_mute_mode_never_answers_its_own_loud_echo():
+    room = FakeRoom(echo=1.0)
+    async with Running(room, stt=Stt("Librarian, go", "I heard myself"), tts=Tts(2.0)) as r:
+        room.speak(wake_and())
+        await until(lambda: r.tts.said and not r.s._playing, 12)
+        await asyncio.sleep(1.2)
+        assert len(r.stt.heard) == 1 and r.brain.asked == ["go"]
+
+
+async def test_with_an_echo_cancelling_device_a_spoken_stop_cuts_the_reply():
+    async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", "stop"), tts=Tts(6.0)) as r:
+        r.room.speak(wake_and())
+        cuts = _count_cuts(r)
+        await until(lambda: r.s._playing and r.room.sounding())
+        await asyncio.sleep(0.6)
+        spoke = time.monotonic()
+        r.room.speak(np.concatenate([noise(0.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: cuts)
+        assert time.monotonic() - spoke < 3  # the end of the word, and one transcription; far from the end of the reply
+        await until(lambda: r.tts.said[-1] == "Okay.")  # "stop" was heard as the end of the conversation
+        assert r.brain.asked == ["talk"]
+
+
+async def test_words_cut_a_reply_and_a_murmur_does_not():
+    for said, answers in (("um", ["talk"]), ("what about tomorrow", ["talk", "what about tomorrow"])):
+        async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", said), tts=Tts(4.0)) as r:
+            cuts = _count_cuts(r)
+            r.room.speak(wake_and())
+            await until(lambda r=r: r.s._playing and r.room.sounding())
+            await asyncio.sleep(0.6)
+            r.room.speak(np.concatenate([noise(0.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+            await until(lambda r=r: len(r.stt.heard) == 2)
+            await until(lambda r=r: not r.s.busy, 12)
+            assert r.brain.asked == answers and len(cuts) == len(answers) - 1
+
+
+def test_interruption_uses_the_call_agents_settings_and_asks_the_speech_model_only_where_it_listens():
+    def core(**echo):
+        return Session(config(echo=echo), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts()).core
+
+    device = core(mode="device")
+    assert (device._barge_words, device._barge_verify_ms, device._barge_voice_ms) == (2, 700, 240)
+    assert device._policy._inner._min == 250 and device._voice_gate is not None
+    assert core(mode="mute")._voice_gate is None
+    assert core(mode="device", barge_in_voice_ms=0)._voice_gate is None
+    assert core(mode="device", barge_in_min_words=0)._voice_gate is None
+
+
+async def test_software_echo_cancelling_lets_a_reply_finish_over_its_own_echo():
+    assert await _cuts("device") >= 1  # the same room without cancelling: the reply cuts itself off
+    assert await _cuts("software") == 0
+
+
+def _count_cuts(r):
+    cuts, event = [], r.s.core._on_event
+    r.s.core._on_event = lambda e, d: (cuts.append(e) if e == "cut" else None, event(e, d))
+    return cuts
+
+
+async def _cuts(mode):
+    room = FakeRoom(echo=0.4)
+    async with Running(room, config(echo={"mode": mode, "barge_in_min_words": 0}), stt=Stt("Librarian, talk", "echo"), tts=Tts(3.0)) as r:
+        cuts = _count_cuts(r)
+        room.speak(wake_and())
+        await until(lambda: r.tts.said and not r.s._playing, 12)
+        assert r.brain.asked == ["talk"]
+    return len(cuts)
+
+
+async def test_a_microphone_without_permission_is_said_not_left_a_mystery():
+    async with Running(FakeRoom(), stt=Stt()) as r:
+        assert "only silence" not in r.s.state_line()
+        r.s.transport._heard(bytes(2 * 16000 * 6))
+        assert "only silence" in r.s.state_line()
+        r.s.transport._heard(noise(0.01, 0.01).tobytes())
+        assert "only silence" not in r.s.state_line()
+
+
+async def test_the_stop_key_ends_a_reply_when_the_microphone_cannot():
+    async with Running(FakeRoom(), stt=Stt("Librarian, talk"), tts=Tts(6.0)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.s._playing and r.room.sounding())
+        await r.s.interrupt()
+        await until(lambda: not r.s._playing, 1)
+        await until(lambda: not r.room.sounding(), 1)
+
+
+async def test_mute_closes_the_microphone_and_drops_the_sentence_it_interrupts():
+    async with Running(FakeRoom(), stt=Stt("Librarian, one")) as r:
+        r.room.speak(np.concatenate([noise(0.5, WAKE_LEVEL), noise(3, SPEECH_LEVEL)]))
+        await until(lambda: r.s.gate.is_open)
+        await r.s.set_mute(True)
+        assert r.s.state_line().startswith("MUTED") and r.s.transport.audio._in is None
+        r.room._said = np.zeros(0, np.float32)
+        await r.s.set_mute(False)
+        r.room.speak(np.concatenate([noise(0.6, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.room.said_all)
+        await asyncio.sleep(0.2)
+        assert r.stt.heard == []  # neither the half sentence nor what was said after it: the phrase is needed again
+        assert r.s.state_line().startswith("ASLEEP")
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"])
+
+
+async def test_a_mute_while_the_sentence_is_being_transcribed_still_needs_the_phrase_afterwards():
+    class Slow(Stt):
+        async def transcribe(self, pcm):
+            text = await super().transcribe(pcm)
+            await asyncio.sleep(0.5)
+            return text
+
+    async with Running(FakeRoom(), stt=Slow("Librarian, one", "no phrase here")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.stt.heard)
+        await r.s.set_mute(True)
+        await until(lambda: r.brain.asked == ["one"] and r.tts.said and not r.s.busy)
+        await r.s.set_mute(False)
+        r.room.speak(np.concatenate([noise(0.6, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.room.said_all)
+        await asyncio.sleep(0.2)
+        assert len(r.stt.heard) == 1 and r.s.state_line().startswith("ASLEEP")
+
+
+async def test_unplugging_mid_sentence_loses_only_that_sentence_and_the_session_goes_on():
+    async with Running(FakeRoom(), stt=Stt("Librarian, after")) as r:
+        r.room.speak(np.concatenate([noise(0.5, WAKE_LEVEL), noise(3, SPEECH_LEVEL)]))
+        await until(lambda: r.s.gate.is_open)
+        r.room.plugged.discard("Desk Mic")
+        await until(lambda: r.s.state_line().startswith("NO AUDIO"))
+        r.room._said = np.zeros(0, np.float32)
+        r.room.plugged.add("Desk Mic")
+        await until(lambda: not r.s.state_line().startswith("NO AUDIO"))
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["after"])
+        assert len(r.stt.heard) == 1
+
+
+async def test_a_private_room_is_its_owner_and_a_shared_room_is_nobody():
+    for kind, profile in (("private", "adult"), ("shared", "unknown")):
+        async with Running(FakeRoom(), config(room={"kind": kind}), stt=Stt("Librarian, hi")) as r:
+            r.room.speak(wake_and())
+            await until(lambda r=r: r.brain.asked)
+            assert r.brain.access[0].profile == profile and r.brain.access[0].person == ACCOUNT
+            assert not r.brain.access[0].caps & ~PROFILES[profile]
+
+
+# ---------------------------------------------------------------------------------------------------- the recorder
+
+
+def recorder_env(tmp_path, account=ACCOUNT):
+    return {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": account}
+
+
+async def test_the_recorder_is_off_by_default_and_when_on_holds_nothing_from_before_the_wake(tmp_path):
+    async with Running(FakeRoom(), stt=Stt()) as r:
+        assert not r.s.recording and r.s.core._raw_audio_dir is None
+    async with Running(FakeRoom(), stt=Stt("Librarian, hi"), environ=recorder_env(tmp_path)) as r:
+        assert "RECORDING" in r.s.state_line()
+        r.room.speak(np.concatenate([noise(2.0, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: r.room.said_all)
+        await asyncio.sleep(0.1)
+        (mic,) = [f for f in glob.glob(f"{tmp_path}/raw/*/*.wav") if _is_mic(f, tmp_path)]
+        assert _seconds(mic) < 0.1
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked)
+    assert 1.0 < _seconds(mic) < 10
+
+
+async def test_a_recorder_that_could_not_start_is_not_shown_as_recording(tmp_path):
+    (tmp_path / "raw").mkdir(mode=0o755)
+    async with Running(FakeRoom(), stt=Stt(), environ=recorder_env(tmp_path)) as r:
+        await until(lambda: "NOT RECORDING" in r.s.state_line())
+
+
+async def test_a_recording_covers_a_day_at_most_so_that_old_ones_can_expire(tmp_path):
+    async with Running(FakeRoom(), config(listening={"idle_s": 1.0}), stt=Stt("Librarian, one", "Librarian, two"),
+                       environ=recorder_env(tmp_path)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"] and not r.s.busy and r.s.state_line().startswith("ASLEEP"))
+        first = r.s.core._audio_log
+        first.opened -= 90_000
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one", "two"] and not r.s.busy)
+        assert r.s.core._audio_log.path != first.path
+    days = sorted((tmp_path / "raw").iterdir())
+    assert len(days) == 2
+    for day in days:  # each has its own microphone and reply
+        assert sum(_seconds(f) > 0.4 for f in day.glob("*.wav")) == 2
+
+
+def _is_mic(path, tmp_path):
+    import json
+    from pathlib import Path
+    events = [json.loads(line) for line in next(Path(tmp_path, "raw").glob("*/events.jsonl")).read_text().splitlines()]
+    return any(e["event"] == "microphone_start" and path.endswith(e["file"]) for e in events)
+
+
+def _seconds(path):
+    import os
+    return (os.path.getsize(path) - 44) / 32000
+
+
+def test_a_recorder_never_runs_where_everything_said_would_reach_it(tmp_path):
+    for wake in ({"wake": "off"}, {"wake": "transcript", "allow_pre_wake_transcription": True}):
+        with pytest.raises(ConfigError, match="all day"):
+            Session(config(listening=wake), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=recorder_env(tmp_path)))
+
+
+@pytest.mark.parametrize(("env", "kind", "why"), [
+    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x"}, "private", "LIBRARIAN_RAW_AUDIO_ACCOUNT"),
+    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x", "LIBRARIAN_RAW_AUDIO_ACCOUNT": "someone-else"}, "private", "another account"),
+    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}, "shared", "shared"),
+])
+def test_a_recorder_that_is_set_up_wrong_stops_the_start(env, kind, why):
+    with pytest.raises(ConfigError, match=why):
+        Session(config(room={"kind": kind}), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=env))
+
+
+def test_a_missing_token_stops_the_start():
+    with pytest.raises(ConfigError, match="SAT_TOKEN"):
+        Session(config(), FakeRoom(), stt=Stt(), tts=Tts(), **parts())

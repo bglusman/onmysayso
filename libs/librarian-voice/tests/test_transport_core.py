@@ -1956,6 +1956,43 @@ def test_a_sentence_begun_as_the_reply_ends_survives_a_failed_check():
     assert [a[0] for a in brain.asked] == ["first", "turn off the kitchen light"]
 
 
+def test_an_app_is_told_what_the_loop_does_and_can_cut_a_reply_without_any_text_reaching_it():
+    run(_events_of_a_cut_reply())
+
+
+async def _events_of_a_cut_reply():
+    events = []
+
+    def on_event(event, detail):
+        events.append((event, detail))
+        raise RuntimeError("a broken display")  # must not end the call
+
+    t = FakeTransport(play_seconds=5)
+    vc = VoiceCore(transcriber=StubTranscriber("a secret question"), synthesizer=StubSynthesizer(), brain=StubBrain("a secret answer"),
+                   guard_s=0, on_event=on_event)
+    await vc.interrupt()  # nothing plays: nothing happens
+    who = Speaker("a", Tier.ADULT)
+    task = asyncio.create_task(vc.run(t))
+    t.add_speaker(who)
+    t.feed("a", pcm(300, 20) + pcm(600, 8000) + pcm(900, 20))
+
+    async def seen(event):
+        for _ in range(500):
+            if event in events:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"{event} never came")
+
+    await seen(("speech", "start"))
+    await asyncio.sleep(0.05)
+    await vc.interrupt()
+    await seen(("turn", "cut"))
+    t.end_speaker("a")
+    t.close()
+    await task
+    assert events == [("ready", ""), ("turn", "start"), ("speech", "start"), ("cut", ""), ("speech", "end"), ("turn", "cut")]
+
+
 @pytest.mark.parametrize("reply,heard,cuts", [
     ("Свет на кухне включён", "подожди выключи телевизор", True),
     ("Свет на кухне включён", "на кухне", False),

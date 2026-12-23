@@ -17,16 +17,25 @@ import numpy as np
 SR = 16000
 VENDOR = Path.home() / "onmysayso-data" / "vendor"
 KWS_DIR = VENDOR / "kws" / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+SILERO_VAD = VENDOR / "silero-vad" / "silero_vad.onnx"
 _TAG = "-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
 # Phrases that all mean the wake word. The plural catches the common "Librarians" mishearing; STT confirm
 # (librarian_voice.wake.match_wake) is the second stage either way.
 WAKE_PHRASES = ("LIBRARIAN", "HEY LIBRARIAN", "LIBRARIANS")
 
 
+# The BPE pieces of the usual phrases in this model, so the detector needs no tokenizer package (sentencepiece) for them.
+_PIECES = {"LIBRARIAN": "\u2581LI B RA RI AN", "HEY LIBRARIAN": "\u2581HE Y \u2581LI B RA RI AN",
+           "OK LIBRARIAN": "\u2581O K \u2581LI B RA RI AN", "LIBRARIANS": "\u2581LI B RA RI AN S"}
+
+
 def keyword_lines(phrases: tuple[str, ...], score: float, threshold: float, bpe: Path) -> list[str]:
-    import sentencepiece as spm  # pyright: ignore[reportMissingImports] - only for building keyword files
-    sp = spm.SentencePieceProcessor(model_file=str(bpe))
-    return [f"{' '.join(sp.encode(p, out_type=str))} :{score} #{threshold} @LIBRARIAN" for p in phrases]
+    pieces = dict(_PIECES)
+    if other := [p for p in phrases if p not in pieces]:
+        import sentencepiece as spm  # pyright: ignore[reportMissingImports] - only for phrases outside _PIECES
+        sp = spm.SentencePieceProcessor(model_file=str(bpe))
+        pieces |= {p: " ".join(sp.encode(p, out_type=str)) for p in other}
+    return [f"{pieces[p]} :{score} #{threshold} @{p.replace(' ', '_')}" for p in phrases]
 
 
 class KwsWake:
@@ -50,14 +59,15 @@ class KwsWake:
             keywords_threshold=threshold)
         Path(kw).unlink(missing_ok=True)
         self.s = self.k.create_stream()
+        self.heard = ""  # after a hit: which phrase (its words joined by "_")
 
     def feed(self, x: np.ndarray) -> bool:
         self.s.accept_waveform(SR, np.asarray(x, np.float32))
         hit = False
         while self.k.is_ready(self.s):
             self.k.decode_stream(self.s)
-            if self.k.get_result(self.s):
-                hit = True
+            if found := self.k.get_result(self.s):
+                hit, self.heard = True, found
                 self.k.reset_stream(self.s)
         return hit
 
@@ -68,10 +78,12 @@ class KwsWake:
 class StreamVad:
     """Per-frame Silero VAD speech flag (sherpa-onnx), for end of turn. Frames of any length are re-chunked."""
 
-    def __init__(self, threshold: float = 0.5) -> None:
+    def __init__(self, threshold: float = 0.5, model: Path = SILERO_VAD) -> None:
         import sherpa_onnx
+        if not model.exists():
+            raise FileNotFoundError(f"Silero VAD model missing at {model}")
         cfg = sherpa_onnx.VadModelConfig()
-        cfg.silero_vad.model = str(VENDOR / "silero-vad" / "silero_vad.onnx")
+        cfg.silero_vad.model = str(model)
         cfg.silero_vad.threshold = threshold
         cfg.silero_vad.min_silence_duration = 0.1
         cfg.silero_vad.min_speech_duration = 0.1

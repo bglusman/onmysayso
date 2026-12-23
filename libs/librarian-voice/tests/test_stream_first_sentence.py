@@ -450,6 +450,21 @@ def test_words_said_over_the_first_sentence_drop_the_rest_even_when_their_check_
     assert tts.said == said
 
 
+@pytest.mark.parametrize("in_the_gap", [False, True])
+def test_a_stop_key_ends_a_reply_that_is_still_being_written(in_the_gap):
+    t, tts, core, brain = tool_call(audio_s=0.1 if in_the_gap else 5)
+
+    async def script():
+        await say(t, ADULT, 0.3)
+        assert core.playing is not in_the_gap
+        await core.interrupt()
+        brain.tool.set()
+        await asyncio.sleep(0.3)
+
+    run(core, t, script)
+    assert tts.said == [BEFORE.strip()] and not core._floor.locked()
+
+
 def test_words_still_being_checked_are_a_turn_when_they_end_as_the_rest_of_the_reply_begins():
     class Slow(StubTranscriber):
         async def transcribe(self, pcm_):

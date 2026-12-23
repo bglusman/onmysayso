@@ -1083,14 +1083,16 @@ async def _say(s: _WSSession, tid: str, account: str, text: str, hint: str | Non
 def test_an_identified_adult_switches_the_listening_mode_with_one_frame_before_reply_done(tmp_path: Path) -> None:
     async def scenario(s: _WSSession, local: _StubLLM) -> None:
         await _identify(s, "@alice:example.org")
-        out = await _say(s, "l1", "@alice:example.org", "the listening mode: wake word")
+        out = await _say_in_mode(s, "l1", "@alice:example.org", "the listening mode: wake word", "always")
         assert "set_listening_mode" in local.requests[-1]["tools"]
         frames = [x for x in out if x["type"] == "listening.mode"]
         assert frames == [{"type": "listening.mode", "turn_id": "l1", "mode": "wake_word"}]
         assert out[-1]["type"] == "reply.done" and out.index(frames[0]) < len(out) - 1
         assert m.parse_server(json.dumps(frames[0])) == m.ListeningMode("l1", "wake_word")
-        out = await _say(s, "l2", "@alice:example.org", "the listening mode: always")
+        out = await _say_in_mode(s, "l2", "@alice:example.org", "the listening mode: always", "wake_word")
         assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["always"]
+        out = await _say(s, "l3", "@alice:example.org", "the listening mode: always")  # a device whose mode is fixed does not say
+        assert "set_listening_mode" not in local.requests[-1]["tools"] and not [x for x in out if x["type"] == "listening.mode"]
 
     _listening_case(tmp_path, scenario)
 
@@ -1104,7 +1106,7 @@ def test_children_guests_and_hinted_guests_are_not_offered_the_tool_and_send_no_
         tmp_path: Path, account: str, hint: str | None) -> None:
     async def scenario(s: _WSSession, local: _StubLLM) -> None:
         await _identify(s, account)
-        out = await _say(s, "l1", account, "the listening mode: wake word", hint)
+        out = await _say_in_mode(s, "l1", account, "the listening mode: wake word", "always", hint=hint)
         assert "set_listening_mode" not in local.requests[-1]["tools"]
         assert not [x for x in out if x["type"] == "listening.mode"]
 
@@ -1160,13 +1162,15 @@ def test_dispatching_the_tool_is_refused_without_the_adult_decision() -> None:
 
 
 async def _say_in_mode(s: _WSSession, tid: str, account: str, text: str, mode: str | None,
-                       max_words: int | None = None) -> list[Any]:
+                       max_words: int | None = None, hint: str | None = None) -> list[Any]:
     frame: dict[str, Any] = {"type": "turn.start", "turn_id": tid, "input": "text", "text": text,
                              "speaker": {"account": account}}
     if mode is not None:
         frame["listening_mode"] = mode
     if max_words is not None:
         frame["reply_max_words"] = max_words
+    if hint is not None:
+        frame["privacy_hint"] = hint
     await s.send(frame)
     return await s.until("reply.done")
 

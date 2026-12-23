@@ -20,6 +20,7 @@ members = [
     "librarian-tools",
     "librarian-voice",
     "livekit-agent",
+    "local-satellite",
     "ptt-demo",
     "web-client",
 ]
@@ -1263,6 +1264,39 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/64/70/f395702c20b514363061055b5bdebe3513e544139e6d412a5c86e8ea0b30/llvmlite-0.50.0-cp312-cp312-win_amd64.whl", hash = "sha256:c20595cc3a76e3c85140fdafbf9246c732ddf8e0e646ba2f4e4881f87567300d", size = 41865553 },
     { url = "https://files.pythonhosted.org/packages/a6/86/9cde7ac29e183e994dd2d67c998752c66ff6d714ca61837428e1896c3cc9/llvmlite-0.50.0-cp312-cp312-win_arm64.whl", hash = "sha256:4b78a8b669eda09ca1ff4c1a75003023912092974d3e771d1da0777f1b383bdf", size = 37441845 },
 ]
+
+[[package]]
+name = "local-satellite"
+version = "0.0.0"
+source = { editable = "apps/local-satellite" }
+dependencies = [
+    { name = "librarian-client" },
+    { name = "librarian-protocol" },
+    { name = "librarian-voice" },
+    { name = "livekit" },
+    { name = "numpy" },
+    { name = "sounddevice" },
+    { name = "soxr" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "librarian-client", editable = "libs/librarian-client" },
+    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
+    { name = "livekit", specifier = ">=1.2" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "sounddevice", specifier = ">=0.5.6" },
+    { name = "soxr", specifier = ">=1.2.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "lupa"

@@ -1,0 +1,192 @@
+"""What decides whether microphone audio leaves this process's memory. Pure logic: no device, no model, no network.
+
+CLOSED: audio goes to the wake detector and a ring buffer of under two seconds, and nowhere else. Nothing here writes it, and the
+voice core never sees it, so it is not transcribed, recorded or sent.
+OPEN: after the wake phrase, frames (starting with the phrase itself) go to the voice core. It stays open for a few seconds after a
+wake, while a turn is being answered or spoken, and while the core's conversation window is open. When the last of those ends it
+closes at once, whoever is talking.
+BLOCKED: nothing is heard at all: muted by the owner, or our own voice is playing and cannot be cancelled here.
+
+The transcript check (``WakeGate``) still runs behind this: an utterance that let the gate open but does not start with the wake
+phrase is dropped by the core, and the gate closes again.
+"""
+
+from __future__ import annotations
+
+import enum
+import logging
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Protocol
+
+import numpy as np
+
+from librarian_voice.transport.segment import FRAME_BYTES, FRAME_MS
+
+log = logging.getLogger("local_satellite.gate")
+
+# How far back the wake phrase can have begun when the detector fires (measured on synthetic voices: 1.2 s and 1.6 s at most).
+PHRASE_S = {"LIBRARIAN": 1.35, "LIBRARIANS": 1.35}
+LONG_PHRASE_S = 1.7
+LEAD_S = 0.3  # silence kept before the phrase, so its onset is not clipped
+PAUSE_S = 0.09  # a gap this long in the speech check's answer (which itself bridges 0.1 s) is where the phrase began
+GRACE_S = 5.0  # after a wake with nothing said yet
+QUIET_S = 1.2  # speech this recent keeps the gate open (longer than the core's own end-of-speech wait)
+HARD_S = 17.0  # speech alone cannot hold it open longer than this: a TV is not a conversation (one utterance is 15 s at most)
+
+
+class WakeSpotter(Protocol):
+    heard: str
+
+    def feed(self, x: np.ndarray) -> bool:
+        """True on the frame where the wake phrase is recognised (16 kHz float samples)."""
+        ...
+
+    def reset(self) -> None: ...
+
+
+class Block(enum.Enum):
+    MUTED = "muted"
+    OWN_VOICE = "own_voice"  # this machine's speaker, without echo cancellation
+
+
+class MicGate:
+    def __init__(self, spotter: WakeSpotter | None, is_speech: Callable[[bytes], bool], *, engaged: Callable[[], bool],
+                 on_wake: Callable[[], None] = lambda: None, clock: Callable[[], float] = time.monotonic) -> None:
+        """``spotter`` None: no acoustic wake, the gate stands open (the core's transcript gate decides alone).
+        ``engaged``: the core is in a conversation (its window is open, or it listens always)."""
+        self._spotter, self._is_speech, self._engaged, self._on_wake, self._clock = spotter, is_speech, engaged, on_wake, clock
+        self._ring: deque[tuple[bytes, bool]] = deque(maxlen=int(max(LONG_PHRASE_S, *PHRASE_S.values()) * 1000) // FRAME_MS)
+        self._carry = b""
+        self._open = spotter is None
+        self._since = self._last_speech = self._grace_until = float("-inf")
+        self._turns = 0
+        self._speaking = self._held = False
+        self._blocks: dict[Block, float] = {}  # reason -> until when (inf: until lifted)
+        self._dirty = False  # the core may hold half an utterance that must not be joined to what comes next
+        self.wakes = 0
+
+    # -- what the core is doing (``VoiceCore`` on_event) ------------------------------------------------------------
+    def turn_started(self) -> None:
+        self._turns += 1
+
+    def turn_ended(self) -> None:
+        self._turns = max(0, self._turns - 1)
+
+    def speech(self, playing: bool) -> None:
+        """Our reply started or ended playing."""
+        self._speaking = playing
+
+    # -- blocking --------------------------------------------------------------------------------------------------
+    def block(self, why: Block, seconds: float = float("inf")) -> None:
+        self._blocks[why] = max(self._blocks.get(why, 0.0), self._clock() + seconds)
+        if why is Block.MUTED:
+            self._close()  # after a mute the phrase is needed again
+        self._forget()
+
+    def unblock(self, why: Block, tail_s: float = 0.0) -> None:
+        """Lift a block, after ``tail_s`` more (the room's own echo outlives the sound)."""
+        if tail_s > 0 or why in self._blocks:  # also when its limit has just passed: the tail still counts
+            self._blocks[why] = self._clock() + tail_s
+
+    def blocked(self) -> Block | None:
+        now = self._clock()
+        self._blocks = {k: t for k, t in self._blocks.items() if t > now}
+        return next(iter(self._blocks), None)
+
+    def blocked_by(self, why: Block) -> bool:
+        return self._blocks.get(why, 0.0) > self._clock()
+
+    @property
+    def is_open(self) -> bool:
+        return self._open and self.blocked() is None
+
+    def _forget(self) -> None:
+        self._ring.clear()
+        self._carry = b""
+        self._dirty = True
+        if self._spotter is not None:
+            self._spotter.reset()
+
+    def _close(self) -> None:
+        if self._spotter is not None and self._open:
+            self._open = self._held = False
+            self._forget()
+
+    def interrupt(self) -> None:
+        """The microphone went away: whatever was being said ends here."""
+        self._close()
+        self._forget()
+
+    def take_dirty(self) -> bool:
+        """True once when the audio handed out before now must not run into the audio handed out next."""
+        was, self._dirty = self._dirty, False
+        return was
+
+    # -- audio -----------------------------------------------------------------------------------------------------
+    def push(self, pcm: bytes) -> list[bytes]:
+        """16 kHz audio in; the frames the core may hear out."""
+        if self.blocked() is not None:
+            return []
+        data = self._carry + pcm
+        n = len(data) // FRAME_BYTES * FRAME_BYTES
+        self._carry = data[n:]
+        out: list[bytes] = []
+        for i in range(0, n, FRAME_BYTES):
+            out += self._frame(data[i:i + FRAME_BYTES])
+        return out
+
+    def _frame(self, frame: bytes) -> list[bytes]:
+        speech = self._is_speech(frame)
+        if self._spotter is None:
+            self._engaged()  # ends a conversation that has gone on too long without the phrase
+            return [frame]
+        now = self._clock()
+        if self._open and not self._stays_open(now, speech):
+            self._close()
+        if self._open:
+            return [frame]
+        if self._engaged() or self._speaking:  # the core opened a conversation itself (a timer is due): no phrase needed
+            self._open, self._since = True, now
+            return [frame]
+        self._ring.append((frame, speech))
+        if not self._spotter.feed(np.frombuffer(frame, "<i2").astype(np.float32) / 32768):
+            return []
+        self.wakes += 1
+        self._open, self._since, self._last_speech, self._grace_until = True, now, now, now + GRACE_S
+        kept = self._phrase()
+        self._ring.clear()
+        self._on_wake()
+        return kept
+
+    def _phrase(self) -> list[bytes]:
+        """The ring from where the phrase began: the start of this stretch of speech, or as far back as the phrase can reach."""
+        assert self._spotter is not None
+        frames = list(self._ring)[-(int(PHRASE_S.get(self._spotter.heard, LONG_PHRASE_S) * 1000) // FRAME_MS):]
+        start, quiet = 0, 0
+        for i in range(len(frames) - 1, -1, -1):
+            if frames[i][1]:
+                start, quiet = i, 0
+            elif start:
+                quiet += 1
+                if quiet * FRAME_MS >= PAUSE_S * 1000:
+                    break
+        else:  # no pause within reach (or no speech seen at all): the phrase may have begun anywhere in it
+            start = 0
+        first = start
+        while first > 0 and (start - first) * FRAME_MS < LEAD_S * 1000 and not frames[first - 1][1]:
+            first -= 1  # silence only: what was said before the pause stays here
+        return [f for f, _ in frames[first:]]
+
+    def _stays_open(self, now: float, speech: bool) -> bool:
+        """A wake opens the gate until its first turn; from then on only the core's own state holds it."""
+        if self._turns or self._speaking or self._engaged():
+            self._held = True
+            return True
+        if self._held or now - self._since > HARD_S:
+            return False
+        fresh = now < self._grace_until or now - self._last_speech < QUIET_S
+        if speech:
+            self._last_speech = now
+        return fresh

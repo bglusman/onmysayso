@@ -103,6 +103,7 @@ class _AssistantAdapter:
         questions_judge: DecisionQuestionsJudge | None = None,
         socratic: SocraticSession | None = None,
         listening: ListeningRequest | None = None,
+        fixed_listening: bool = False,
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
         media: MediaTool | None = None,
@@ -126,6 +127,7 @@ class _AssistantAdapter:
         self.questions_judge = questions_judge
         self.socratic = socratic
         self.listening = listening
+        self.fixed_listening = fixed_listening  # a voice device that does not say how it listens: nobody can change it by asking
         self.listening_mode = listening_mode  # what the voice call reports it is doing now (None: not a voice call)
         self.reply_max_words = reply_max_words  # a spoken reply's ceiling in words (None: no limit asked for)
         self.media = media
@@ -246,7 +248,11 @@ class HouseholdAgent(Agent):
         if cursors is not None and recipe_ask is None:
             cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
         # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
-        asked = listening_directive(command) if listening is not None else None
+        asked = listening_directive(command)
+        if asked is not None and getattr(self.assistant, "fixed_listening", False) and (game is None or not game.active()):
+            turn_log.route["tools"] = []
+            yield "I can't change that by voice here. How this device listens is set on the device itself."
+            return
         if (listening is not None and asked is not None and may_set_listening(decision) and still_valid()
                 and not cancel.is_set() and (game is None or not game.active())):
             turn_log.route["tools"] = ["set_listening_mode"]
@@ -1309,9 +1315,9 @@ class HouseholdBrain:
             cancel.trace = TurnTrace()
         if room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
-        # Only a gateway client (a voice room) has a listening mode to change, and only an identified adult may ask.
+        # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
-                             if rec is not None and rec.gateway and may_set_listening(decision) else None)
+                             if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
         device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel)
         assistant = _AssistantAdapter(
             timers=device_timers,
@@ -1323,6 +1329,7 @@ class HouseholdBrain:
             questions_judge=self._questions_judge,
             socratic=socratic_session,
             listening=listening_request,
+            fixed_listening=rec is not None and rec.gateway and listening_mode is None,
             listening_mode=listening_mode if rec is not None and rec.gateway else None,
             reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
             media=self._media,

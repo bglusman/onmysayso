@@ -152,7 +152,8 @@ class _CoreClient:
         session: aiohttp.ClientSession = self._get_session()
         timeout_s = self._cfg.connect_timeout_s
         ws = await asyncio.wait_for(
-            session.ws_connect(self._cfg.url, max_msg_size=_WS_MAX_MSG_BYTES, autoping=True),
+            session.ws_connect(self._cfg.url, max_msg_size=_WS_MAX_MSG_BYTES, autoping=True,
+                               heartbeat=self._cfg.heartbeat_s),
             timeout=timeout_s,
         )
         try:
@@ -368,6 +369,12 @@ class _CoreClient:
         except Exception as exc:  # noqa: BLE001 - a failing announcement must not close the gateway connection
             log.warning("core notify id=%s sink failed: %s", nid, type(exc).__name__)
         return True
+
+    async def ensure_connected(self) -> None:
+        """Connect and identify now if there is no live connection (raises when that fails)."""
+        async with self._turn_lock:
+            if self._ws is None or self._ws.closed:
+                await self._connect_and_identify()
 
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
@@ -630,6 +637,22 @@ class CoreBrain:
         if client.last_turn_id is not None:
             self._last_turns[account_key] = (account_key, client.last_turn_id)
         return out
+
+    async def ensure_connected(self, identity: str) -> str | None:
+        """Open ``identity``'s connection before anyone speaks, so the core can announce a due timer to a device that has been
+        quiet, and reopen it after a loss. None when it is up, else why not: ``not_identified``, ``core_old`` or ``core_down``."""
+        client = self._client_for(identity.strip().lower())
+        try:
+            await client.ensure_connected()
+        except _CoreNotIdentifiedError:
+            return "not_identified"
+        except CoreProtocolError:
+            return "core_old"
+        except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
+            log.info("core not reachable acct=%s: %s", account_tag(identity.strip().lower()), type(exc).__name__)
+            await client.close()
+            return "core_down"
+        return None
 
     def take_listening_mode(self, identity: str) -> str | None:
         """The listening mode the core asked for on this account's last completed turn, once (None if none)."""

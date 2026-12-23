@@ -1,4 +1,7 @@
+from pathlib import Path
+
 from librarian_voice.wake import match_wake, wake_exact, whisper_hint_prompt
+from librarian_voice.wakeword import WAKE_PHRASES, keyword_lines
 
 
 def test_exact_wake_word_returns_command():
@@ -116,3 +119,9 @@ def test_wake_exact_rejects_missing_word():
 
 def test_wake_exact_rejects_empty():
     assert not wake_exact("")
+
+
+def test_the_usual_phrases_need_no_tokenizer_and_each_says_which_it_is():
+    lines = keyword_lines(WAKE_PHRASES, 2.0, 0.15, Path("/no/such/bpe.model"))
+    assert [line.rsplit("@", 1)[1] for line in lines] == ["LIBRARIAN", "HEY_LIBRARIAN", "LIBRARIANS"]
+    assert lines[0] == "\u2581LI B RA RI AN :2.0 #0.15 @LIBRARIAN"

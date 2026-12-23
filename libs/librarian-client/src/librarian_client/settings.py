@@ -35,6 +35,7 @@ class CoreConfig:
     voice_labels: Mapping[str, str] = field(default_factory=dict)  # lowercase account -> enrolled voice label
     voice_model: str | None = None
     voice_profiles: str | None = None
+    heartbeat_s: float | None = None  # ping an idle connection this often, so a dead tunnel is noticed (None: never)
 
 
 def secret(env_name: str | None, environ: Mapping[str, str] | None = None) -> str | None:
