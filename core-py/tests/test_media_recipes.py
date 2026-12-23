@@ -8,6 +8,7 @@ import io
 import json
 import sys
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from web_client.server import create_app
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from household.authority import TOOL_CAP, dispatch_tool, offered_tools  # noqa: E402
+from household.authority import REFUSED_PRIVATE_NETWORK, TOOL_CAP, dispatch_tool, offered_tools  # noqa: E402
 from household.brain import build_household_config  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
@@ -118,6 +119,15 @@ def test_dispatch_enforces_the_same_rules_even_if_the_model_calls_anyway(tmp_pat
     r = dispatch_tool(RECIPE_TOOL, {"action": "search", "query": "arrabiata"}, ctx, decision=dec)
     assert m.startswith("refused:") != media_ok and r.startswith("refused:") != recipe_ok
     assert len(ha.posts) == (1 if media_ok else 0) and len(urls) == (1 if recipe_ok else 0)
+
+
+def test_a_recipe_search_never_leaves_with_private_context_on_an_ordinary_turn(tmp_path):
+    media, recipes, _ = _tools()
+    urls: list[str] = []
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    ask = {"action": "search", "query": "arrabiata"}
+    out = dispatch_tool(RECIPE_TOOL, ask, _ctx(tmp_path, media, recipes, urls), decision=replace(dec, context_private=True))
+    assert out == REFUSED_PRIVATE_NETWORK and urls == []
 
 
 def test_dispatch_revoked_identity_and_unconfigured_tools(tmp_path):

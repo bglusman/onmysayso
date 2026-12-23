@@ -11,9 +11,11 @@ import sys
 from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from librarian_memory.memory import LogMemory, MemoryPolicy
 from librarian_programs.types import ProgramLimits
 from librarian_tools.tools import BY_NAME, ToolContext
 from librarian_voice.speakerid.access import Cap
@@ -210,6 +212,17 @@ def test_network_tools_are_refused_with_private_context_directly_and_inside_a_pr
             assert web == []
 
     house.run(case)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("web_search", {"query": "x"}), ("fetch_url", {"url": "https://example.com/"}), ("memory_search", {"query": "x"}),
+])
+def test_a_speaker_whose_identity_is_withdrawn_mid_turn_loses_the_ordinary_tools(
+    tmp_path: Path, web: list[str], name: str, args: dict[str, Any],
+) -> None:
+    ctx = ToolContext(SimpleNamespace(), MemoryPolicy(LogMemory(tmp_path / "m.sqlite")), "Alice", "s1")
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    assert "withdrawn" in dispatch_tool(name, args, ctx, decision=dec, still_valid=lambda: False) and web == []
 
 
 def test_dispatch_refuses_network_tools_on_the_decision_alone(tmp_path: Path, web: list[str]) -> None:
