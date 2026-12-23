@@ -52,7 +52,7 @@ BLOCKED_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home.arpa")
 
 
 def _resolve(host: str, port: int) -> list[str]:
-    return [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    return [str(i[4][0]) for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
 
 
 def _dial(ip: str, port: int, timeout: float) -> socket.socket:
@@ -301,12 +301,13 @@ class _PinnedHTTP(http.client.HTTPConnection):
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, host: str, port: int, ip: str, dial: Callable[..., socket.socket], timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._tls = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._tls)
         self._ip, self._dial = ip, dial
 
     def connect(self) -> None:
         sock = self._dial(self._ip, self.port, self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # cert checked against the name
+        self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)  # cert checked against the name
 
 
 def guarded_get(url: str, c: ToolContext, timeout: float = 10.0) -> tuple[bytes, str]:
@@ -373,7 +374,9 @@ def _remember(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
-    scope = a.get("scope") if a.get("scope") in ("session", "person", "household") else "person"
+    scope = str(a.get("scope"))
+    if scope not in ("session", "person", "household"):
+        scope = "person"
     hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest), scope=scope, limit=5)
     if not hits:
         return "Nothing relevant found in memory."

@@ -66,7 +66,7 @@ class FakeHoncho:
             def do_DELETE(self) -> None:
                 self._handle("DELETE")
 
-            def log_message(self, *args: Any) -> None:
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)

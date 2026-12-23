@@ -236,7 +236,7 @@ class PersistentTimerScheduler:
             if (not c.busy or id(c) in self._waiting_on_tool) and (owner is None or owner in self._owners_of(c))
         ]
 
-    def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, waiting: bool) -> None:
+    def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, *, waiting: bool) -> None:
         """A turn on ``conn`` started (or finished) running a tool. While it waits, a due timer is delivered to it as if it
         were idle, so a slow tool does not hold the timer back. Event loop only; voice gateway connections only."""
         if not waiting:
@@ -623,6 +623,7 @@ class DeviceTimers:
         scheduler: PersistentTimerScheduler,
         device_id: str,
         owner: str = "",
+        *,
         quiet: bool = False,
         cancel: CancelHandle | None = None,
     ) -> None:

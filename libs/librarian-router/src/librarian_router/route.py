@@ -134,8 +134,9 @@ def _count(words: list[str]) -> float | None:
     last = words[-1]
     if "-" in last and not last.isdigit():
         tens, _, unit = last.partition("-")
-        if tens in _TENS and _num(unit) is not None and _num(unit) < 10:
-            return _TENS[tens] + _num(unit)
+        ones = _num(unit)
+        if tens in _TENS and ones is not None and ones < 10:
+            return _TENS[tens] + ones
     n = _num(last)
     if n is not None and n < 10 and len(words) > 1 and words[-2] in _TENS:
         return _TENS[words[-2]] + n

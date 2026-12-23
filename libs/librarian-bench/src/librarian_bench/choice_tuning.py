@@ -51,11 +51,12 @@ def tune(out: str, reuse: bool = False) -> None:
     rows = [r for r in load() if r["split"] in ("dev", "hard_dev")]
     from librarian_providers.opencode_go import OpenCodeGo
 
-    client = OpenCodeGo() if not reuse else None
     probs: dict[str, list[dict[str, float]]] = json.loads(Path(out).read_text())["probs"] if reuse else {}
-    for v, (instr, opts) in ([] if reuse else VARIANTS.items()):
-        probs[v] = [client.choose("gemini-decision-2", STATE.format(text=r["text"]), instr, opts)[0] for r in rows]
-        print(v, "queried", len(rows), flush=True)
+    if not reuse:
+        client = OpenCodeGo()
+        for v, (instr, opts) in VARIANTS.items():
+            probs[v] = [client.choose("gemini-decision-2", STATE.format(text=r["text"]), instr, opts)[0] for r in rows]
+            print(v, "queried", len(rows), flush=True)
     base = rates(rows, [fast_path(p, 0.7, 1.0) for p in probs["v0"]])
     floor = base["recall"] - 0.05
     grid = []
@@ -100,7 +101,7 @@ def final(variant: str, tau: float, nu: float, runs: int, out: str) -> None:
             ms += [g.latency_ms for g in got]
             sub = {s: [(x, g) for x, g in zip(ev, got, strict=True) if s == "all" or x["split"] == s]
                    for s in ("test", "hard", "all")}
-            run = {s: {**rates([x for x, _ in v], [g.skill for _, g in v]),
+            run: dict[str, Any] = {s: {**rates([x for x, _ in v], [g.skill for _, g in v]),
                        "metrics": {k: metrics([x for x, _ in v], [g for _, g in v])[k] for k in (
                            "fallthrough_precision", "fallthrough_recall", "ambiguity_rate",
                            "ambiguity_detection", "wrong_skill_rate", "false_fast_path_rate")}}

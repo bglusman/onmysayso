@@ -111,7 +111,7 @@ class IdentityConfig:
     owner: str | None = None  # profile name of this personal device's owner (needs an enrolled voice)
     owner_margin: float = 0.1  # "clearly not the owner": this far BELOW the owner threshold in the window
     min_snr_db: float = 10.0  # a window noisier than this never counts as a confident mismatch
-    standing: Mapping[str, str] = field(default_factory=dict)  # adult profile -> standing profile name (default by role)
+    standing: Mapping[str, str] = field(default_factory=dict[str, str])  # adult profile -> standing profile name (default by role)
 
     def __post_init__(self) -> None:
         for p in self.standing.values():

@@ -103,10 +103,10 @@ class NoMemoryView:
         self._session = session_id
         self._open_items_fn = open_items_fn
 
-    def profile(self, viewer: Viewer) -> str:
+    def profile(self, viewer: Viewer) -> str:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return ""
 
-    def open_items(self, viewer: Viewer) -> list[str]:
+    def open_items(self, viewer: Viewer) -> list[str]:  # noqa: ARG002 - the callback is already bound to this turn's owner
         return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
@@ -117,13 +117,13 @@ class NoMemoryView:
             return events
         return events[-n:] if n > 0 else []
 
-    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:
+    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return []
 
-    def append(self, event: Event) -> None:
+    def append(self, event: Event) -> None:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return None
 
-    def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
+    def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return 0
 
     def flush(self) -> None:
@@ -185,7 +185,7 @@ class TurnMemoryView:
         self._policy.flush()
         return self._policy.profile(self._viewer(viewer))
 
-    def open_items(self, viewer: Viewer) -> list[str]:
+    def open_items(self, viewer: Viewer) -> list[str]:  # noqa: ARG002 - the callback is already bound to this turn's owner
         return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:

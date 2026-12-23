@@ -29,17 +29,17 @@ def make_whisper() -> Backend:
 
     def run(x, hints=None):
         prompt = whisper_hint_prompt(hints or [])
-        kw = {"initial_prompt": prompt} if prompt else {}
-        r = mlx_whisper.transcribe(x, path_or_hf_repo=d, language="en", fp16=True, **kw)
+        r = mlx_whisper.transcribe(x, path_or_hf_repo=d, language="en", fp16=True, initial_prompt=prompt or None)
         segs = r.get("segments", [])
+        assert not isinstance(segs, str), "whisper segments are a list"
         info = {"no_speech_prob": max((s["no_speech_prob"] for s in segs), default=None),
                 "avg_logprob": min((s["avg_logprob"] for s in segs), default=None)}
-        return r["text"].strip(), info
+        return str(r["text"]).strip(), info
     return Backend(run, "initial_prompt")
 
 
 def make_qwen3_asr(repo: str = "mlx-community/Qwen3-ASR-0.6B-8bit") -> Backend:
-    from mlx_audio.stt.utils import load_model
+    from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports] - installed only on the STT host
     m = load_model(repo)
 
     def run(x, hints=None):

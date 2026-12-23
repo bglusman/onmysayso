@@ -24,7 +24,7 @@ WAKE_PHRASES = ("LIBRARIAN", "HEY LIBRARIAN", "LIBRARIANS")
 
 
 def keyword_lines(phrases: tuple[str, ...], score: float, threshold: float, bpe: Path) -> list[str]:
-    import sentencepiece as spm
+    import sentencepiece as spm  # pyright: ignore[reportMissingImports] - only for building keyword files
     sp = spm.SentencePieceProcessor(model_file=str(bpe))
     return [f"{' '.join(sp.encode(p, out_type=str))} :{score} #{threshold} @LIBRARIAN" for p in phrases]
 

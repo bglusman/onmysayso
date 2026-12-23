@@ -65,6 +65,8 @@ def _require_local_peer(response: Any) -> None:
     transport = getattr(connection, "transport", None)
     peer = transport.get_extra_info("peername") if transport is not None else None
     try:
+        if peer is None:
+            raise ValueError("no peer address")
         address = ipaddress.ip_address(peer[0])
     except (ValueError, TypeError, IndexError):
         raise _CoreConnectionError("core WebSocket peer address unavailable") from None

@@ -142,8 +142,9 @@ def can_send_state(state: Iterable[Mapping[str, Any]], user_id: str, event_type:
     pl = next((ev.get("content") for ev in state if ev.get("type") == POWER_LEVELS and ev.get("state_key") == ""), None)
     if not isinstance(pl, dict):
         return False  # no power-levels event: we cannot tell, so do not claim we can
-    users = pl.get("users") if isinstance(pl.get("users"), dict) else {}
-    events = pl.get("events") if isinstance(pl.get("events"), dict) else {}
+    raw_users, raw_events = pl.get("users"), pl.get("events")
+    users = raw_users if isinstance(raw_users, dict) else {}
+    events = raw_events if isinstance(raw_events, dict) else {}
     mine = users.get(user_id, pl.get("users_default", 0))
     needed = events.get(event_type, pl.get("state_default", 50))
     return isinstance(mine, int) and isinstance(needed, int) and mine >= needed

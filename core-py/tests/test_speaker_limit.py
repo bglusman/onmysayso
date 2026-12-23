@@ -72,10 +72,10 @@ def test_an_adult_lowered_to_teen_gets_no_private_memory_a_teen_does() -> None:
 def test_a_quiet_view_neither_reads_nor_cancels_a_fuller_views_timers(tmp_path: Path) -> None:
     scheduler = PersistentTimerScheduler(tmp_path / "t.sqlite")
     scheduler.set_timer("d", 600, "private errand", owner="alex", quiet=False)
-    quiet = DeviceTimers(scheduler, "d", "alex", True)
+    quiet = DeviceTimers(scheduler, "d", "alex", quiet=True)
     assert quiet.remaining() and "errand" not in str(quiet.remaining())
     assert quiet.cancel_all() == 0 and scheduler.pending_ids("d", owner="alex")
-    assert DeviceTimers(scheduler, "d", "alex", False).cancel_all() == 1
+    assert DeviceTimers(scheduler, "d", "alex", quiet=False).cancel_all() == 1
 
 
 @pytest.mark.parametrize("hint", ["teen", "restricted"])

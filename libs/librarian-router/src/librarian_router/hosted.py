@@ -111,7 +111,7 @@ def parse_gemini_decision(d: dict[str, Any]) -> dict[str, float]:
 class DecisionsRouter:
     """Hosted Decisions API (openai | gemini) with JevRouter's raw/head scoring."""
 
-    machine: ClassVar[dict[str, Any]]
+    machine: dict[str, Any]
     cache: ClassVar[dict[tuple[str, str], tuple[dict[str, float], float, float]]] = {}
 
     def __init__(self, provider: str, mode: str = "head") -> None:

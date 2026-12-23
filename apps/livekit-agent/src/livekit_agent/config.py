@@ -292,8 +292,10 @@ def _endpoint(raw: dict[str, Any], section: str, errors: list[str]) -> Endpoint:
     if not host:
         errors.append(f"[{section}] host is required")
     try:
+        if port is None or isinstance(port, bool):
+            raise ValueError
         port_n = int(port)
-        if isinstance(port, bool) or not 0 < port_n < 65536:
+        if not 0 < port_n < 65536:
             raise ValueError
     except (TypeError, ValueError):
         errors.append(f"[{section}] port must be 1-65535, got {port!r}")

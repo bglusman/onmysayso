@@ -33,6 +33,7 @@ from librarian_memory.people import (
     TurnWriter,
 )
 from librarian_memory.storage import (
+    ScanEntries,
     EncryptedStorage,
     EventStorage,
     LocalSQLiteStorage,
@@ -587,7 +588,7 @@ class ZoneToolStore:
         if selector.get("ids"):
             target_ids = [str(i) for i in selector["ids"]]
             if not viewer.local:
-                scan_entries = getattr(storage, "scan_entries", None)
+                scan_entries: ScanEntries | None = getattr(storage, "scan_entries", None)
                 if callable(scan_entries):
                     visible_ids = {
                         eid
@@ -601,7 +602,7 @@ class ZoneToolStore:
                 from librarian_memory.memory import words
 
                 tokens = _query_tokens(str(selector["query"]))
-                scan_entries = getattr(storage, "scan_entries", None)
+                scan_entries: ScanEntries | None = getattr(storage, "scan_entries", None)
                 if tokens and callable(scan_entries):
                     ids = [
                         eid
@@ -614,7 +615,7 @@ class ZoneToolStore:
             else:
                 count = storage.tombstone(person=viewer.profile, query=str(selector["query"]))
         elif selector.get("session_id"):
-            scan_entries = getattr(storage, "scan_entries", None)
+            scan_entries: ScanEntries | None = getattr(storage, "scan_entries", None)
             if callable(scan_entries):
                 entries = scan_entries(
                     person=viewer.profile,

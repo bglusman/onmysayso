@@ -9,8 +9,9 @@ import argparse
 import json
 import os
 import socket
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 from librarian_bench.results import _results_dir, record, record_blocked
@@ -22,6 +23,9 @@ from librarian_router.route import (
     Router,
     SmallLLMRouter,
 )
+
+if TYPE_CHECKING:
+    from librarian_providers.opencode_go import OpenCodeGo
 
 
 def make(name: str) -> Router:
@@ -171,9 +175,10 @@ def _evaluate(name: str, rows: list[dict[str, Any]], do_record: bool,
     dev = [r for r in rows if r["split"] == "dev"]
     test = [r for r in rows if r["split"] == "test"]
     fit_cost = 0.0
-    if hasattr(router, "fit"):
+    fit: Callable[[list[str], list[str | None]], None] | None = getattr(router, "fit", None)  # not on every Router
+    if fit is not None:
         before = getattr(router, "spent", 0.0)
-        router.fit([r["text"] for r in dev], [r["skill"] for r in dev])
+        fit([r["text"] for r in dev], [r["skill"] for r in dev])
         fit_cost = getattr(router, "spent", 0.0) - before
     full = [router.route(r["text"]) for r in test]
     early = [router.route(prefix(r["text"])) for r in test]
@@ -193,8 +198,9 @@ def _evaluate(name: str, rows: list[dict[str, Any]], do_record: bool,
         if r["kind"] == "skill" and o.skill == r["skill"] and not params_match(r["params"], o.params)
     ]
     m["spent_usd_uncached"] = round(getattr(router, "spent", 0.0), 6)
-    if hasattr(router, "client"):  # OpenCode Go: unmetered, but record list price
-        m["list_cost_usd"] = round(router.client.list_cost_usd, 6)
+    client: OpenCodeGo | None = getattr(router, "client", None)
+    if client is not None:  # OpenCode Go: unmetered, but record list price
+        m["list_cost_usd"] = round(client.list_cost_usd, 6)
         m["billing_source"] = "go"
     if do_record:
         hosted = name.startswith(("jev", "decisions_", "struct=", "go="))

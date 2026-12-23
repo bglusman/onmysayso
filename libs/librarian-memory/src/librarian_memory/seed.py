@@ -23,7 +23,7 @@ from typing import Any
 
 from librarian_memory.memory import Event
 from librarian_memory.people import GUEST_PERSON, Roster, load_people_config
-from librarian_memory.storage import EventStorage
+from librarian_memory.storage import EventStorage, ScanEntries
 from librarian_memory.zones import ZoneRegistry, load_zones_config
 
 log = logging.getLogger("librarian_memory")
@@ -236,7 +236,7 @@ def seed_facts(seed: SeedConfig) -> list[SeedFact]:
 
 
 def _scan_seed_entries(storage: EventStorage, *, include_tombstoned: bool = False) -> dict[str, list[tuple[str, Event]]]:
-    scan_entries = getattr(storage, "scan_entries", None)
+    scan_entries: ScanEntries | None = getattr(storage, "scan_entries", None)
     if callable(scan_entries):
         entries = list(scan_entries(kinds=("remember",), include_tombstoned=include_tombstoned, limit=100_000))
     else:

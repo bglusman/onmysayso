@@ -39,20 +39,28 @@ def _comb(sr: int, delay_ms: float, gain: float) -> _Biquadish:
     return _Biquadish(np.array([1.0 - gain]), a)
 
 
+def _butter(wn: float | list[float], btype: str) -> _Biquadish:
+    """A second-order Butterworth stage."""
+    from scipy.signal import butter
+
+    ba = butter(2, wn, btype, output="ba")
+    assert ba is not None, "butter returns coefficients for output='ba'"
+    return _Biquadish(np.asarray(ba[0]), np.asarray(ba[1]))
+
+
 class FxChain:
     def __init__(self, preset: str, sr: int) -> None:
         if preset not in PRESETS:
             raise ValueError(f"unknown --voice-fx {preset!r}; choose from {list(PRESETS)}")
-        from scipy.signal import butter
         self.preset, self.sr, self._n = preset, sr, 0
         nyq = sr / 2
         if preset == "dashboard":
-            self.stages = [_Biquadish(*butter(2, [300 / nyq, min(3400, nyq * 0.9) / nyq], "band")),
+            self.stages = [_butter([300 / nyq, min(3400, nyq * 0.9) / nyq], "band"),
                            _comb(sr, 6.0, 0.45)]
             self.ring_hz, self.ring_mix = 30.0, 0.3
         elif preset == "computer":
-            self.stages = [_Biquadish(*butter(2, 180 / nyq, "high")),
-                           _Biquadish(*butter(2, min(7000, nyq * 0.9) / nyq, "low")),
+            self.stages = [_butter(180 / nyq, "high"),
+                           _butter(min(7000, nyq * 0.9) / nyq, "low"),
                            _comb(sr, 2.5, 0.2)]
             self.ring_hz, self.ring_mix = 0.0, 0.0
         else:

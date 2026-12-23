@@ -236,8 +236,10 @@ class EmphasisScorer:
         from librarian_voice.emphasis_cues import cue_z, norm, word_feats
         r = mlx_whisper.transcribe(np.asarray(x, np.float32), path_or_hf_repo="mlx-community/whisper-large-v3-turbo",
                                    language="en", word_timestamps=True, initial_prompt="Librarian")
+        segments = r["segments"]
+        assert not isinstance(segments, str), "whisper segments are a list"
         spans = [(norm(w["word"]), float(w["start"]), float(w["end"]))
-                 for s in r["segments"] for w in s.get("words", []) if norm(w["word"])]
+                 for s in segments for w in s.get("words", []) if norm(w["word"])]
         words = [w for w, _, _ in spans]
         if not words:
             return [], []

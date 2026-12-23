@@ -15,7 +15,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from librarian_protocol import messages as m
 from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
@@ -37,6 +37,7 @@ def reauth_qualifies(method: str, score: float | None, minimum: float, demote_be
     """A demoted account needs positive, sufficiently strong voice evidence."""
     return (
         method in {"voice", "both"}
+        and score is not None
         and type(score) in (float, int)
         and math.isfinite(score)
         and 0.0 <= score <= 1.0
@@ -56,13 +57,17 @@ def _always_valid() -> bool:
     return True
 
 
-def validate_caps_grant(grant: Any) -> str | tuple[str, ...]:
+def _is_list_or_tuple(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def validate_caps_grant(grant: object) -> str | tuple[str, ...]:
     """Validate ``gateway.attested_adult_caps`` or a per-account ``caps`` override."""
     if isinstance(grant, str):
         if grant not in _GRANT_PRESETS:
             raise ValueError(f"unknown caps grant {grant!r}; expected one of {_GRANT_PRESETS} or a list of Cap names")
         return grant
-    if isinstance(grant, (list, tuple)):
+    if _is_list_or_tuple(grant):
         out: list[str] = []
         for item in grant:
             if not isinstance(item, str) or item not in Cap.__members__:

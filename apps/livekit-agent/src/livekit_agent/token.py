@@ -35,7 +35,7 @@ def mint(cfg: Config, identity: str, room: str, environ: dict[str, str] | None =
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     p.add_argument("--config", default=None, help="site config (default $LIVEKIT_AGENT_CONFIG)")
     p.add_argument("--identity", required=True)
     p.add_argument("--room", default=None, help="default: the first room in the config")

@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=a.log_level.upper(), format="%(levelname)s %(name)s: %(message)s")
     cfg = _config_from_args(a)
     if a.check:
-        problems = cfg.brain.check()
+        problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
         for problem in problems:
             print(f"PROBLEM {problem}", file=sys.stderr)
         print("configuration has problems" if problems else "configuration valid")

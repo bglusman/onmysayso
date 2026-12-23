@@ -57,7 +57,7 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
             fb.input_finished()
             f = np.stack([fb.get_frame(i) for i in range(fb.num_frames_ready)])
             f = f - f.mean(axis=0, keepdims=True)
-            return sess.run(None, {"feats": f[None].astype(np.float32)})[0][0]
+            return np.asarray(sess.run(None, {"feats": f[None].astype(np.float32)})[0])[0]
         return run
     import torch
 

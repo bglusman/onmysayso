@@ -132,7 +132,7 @@ async def run(cfg: Config, identity: str, room_name: str, text: str, environ: di
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     p.add_argument("--config", default=None)
     p.add_argument("--room", default=None)
     p.add_argument("--identity", default="probe")

@@ -33,7 +33,7 @@ DEFAULT_PATH = os.path.expanduser(
 
 class LayaRouter:
     def __init__(self, mode: str = "head", path: str = DEFAULT_PATH) -> None:
-        import laya
+        import laya  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
 
         self.mode = mode
         self.agent = laya.load(path)

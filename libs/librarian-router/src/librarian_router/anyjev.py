@@ -46,7 +46,7 @@ class MLXBackend:
     """AnyJev Backend: next-token log-softmax at the last prompt position via mlx-lm."""
 
     def __init__(self, path: str = DEFAULT_MODEL) -> None:
-        import mlx_lm
+        import mlx_lm  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
 
         self.model, wrapper = mlx_lm.load(path)
         self.tokenizer = wrapper._tokenizer  # the HF tokenizer (encode / chat_template)
@@ -69,7 +69,7 @@ class AnyJevRouter:
     """Eight AnyJev yes/no (noul) questions per utterance at L0; raw or dev-trained head."""
 
     def __init__(self, mode: str = "head", path: str = DEFAULT_MODEL) -> None:
-        from anyjev import Decider, Question
+        from anyjev import Decider, Question  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
 
         self.mode = mode
         self.backend = MLXBackend(path)

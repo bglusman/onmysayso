@@ -51,7 +51,7 @@ class DecisionQuestionsJudge:
         except OpenCodeGoError as e:
             log.warning("questions decision judge unavailable: %s", type(e).__name__)
             return None
-        choice = max(scores, key=scores.get)
+        choice = max(scores, key=scores.__getitem__)
         # A weak signal must not cost a player a point.
         if choice != "valid" and scores[choice] < 0.5:
             return "ok"

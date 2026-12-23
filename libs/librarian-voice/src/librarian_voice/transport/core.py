@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
@@ -227,18 +227,22 @@ class _EarlyReply:
 class Transcriber(Protocol):
     async def transcribe(self, pcm: bytes) -> str:
         """16 kHz mono 16-bit PCM -> text ('' when nothing was said)."""
+        ...
 
 
 class Synthesizer(Protocol):
-    sample_rate: int
+    @property
+    def sample_rate(self) -> int: ...
 
     def synthesize_pcm(self, text: str) -> AsyncIterator[bytes]:
         """Mono 16-bit PCM chunks at ``sample_rate``."""
+        ...
 
 
 class Brain(Protocol):
     async def reply(self, text: str, history: list[dict[str, str]], access: TurnAccess) -> str:
         """The spoken reply. ``access`` is what this turn may do: a brain must not exceed it."""
+        ...
 
 
 class VoiceId(Protocol):
@@ -397,7 +401,11 @@ class VoiceCore:
                     self._game_sleeping = False
                 if generation != self._game_generation:
                     return
-                timeout = self._brain.game_timeout(identity)
+                # Optional on a Brain (checked above), so it is not part of the protocol.
+                on_timeout: Callable[[str], str | Awaitable[str]] | None = getattr(self._brain, "game_timeout", None)
+                if on_timeout is None:
+                    return
+                timeout = on_timeout(identity)
                 result = await timeout if inspect.isawaitable(timeout) else timeout
                 # The core has already scored this: speech meanwhile must not lose the ruling. Only teardown drops it.
                 if teardowns != self._game_teardowns:

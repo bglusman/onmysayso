@@ -15,6 +15,7 @@ FRAME_BYTES = SAMPLE_RATE * FRAME_MS // 1000 * 2
 class VoiceActivity(Protocol):
     def is_speech(self, frame: bytes) -> bool:
         """One ``FRAME_MS`` frame."""
+        ...
 
 
 class EnergyVad:

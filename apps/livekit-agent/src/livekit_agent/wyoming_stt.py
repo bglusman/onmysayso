@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, stt, utils
+from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
@@ -60,7 +61,7 @@ class WyomingSTT(stt.STT):
         lang = language if isinstance(language, str) else self._language
         text = await self.transcribe(to_wire_pcm(utils.combine_frames(buffer)), lang)
         return stt.SpeechEvent(type=stt.SpeechEventType.FINAL_TRANSCRIPT,
-                               alternatives=[stt.SpeechData(language=lang, text=text)])
+                               alternatives=[stt.SpeechData(language=LanguageCode(lang), text=text)])
 
     async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         """16 kHz mono 16-bit PCM -> text, bounded by the timeout. Also the transport core's ``Transcriber``."""

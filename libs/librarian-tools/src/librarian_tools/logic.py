@@ -112,8 +112,8 @@ MAX_TIMER_S = 24 * 3600  # longest timer the tools and the shim will set
 def weather_say(s: dict[str, Any]) -> str:
     """Spoken sentence for an HA ``weather.*`` state (the demo and the HA voice shim's weather skill)."""
     a = s.get("attributes", {})
-    unit = {"°F": "degrees Fahrenheit", "°C": "degrees Celsius"}.get(a.get("temperature_unit"), "degrees")
-    cond = {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(s.get("state"), str(s.get("state")))
+    unit = {"°F": "degrees Fahrenheit", "°C": "degrees Celsius"}.get(str(a.get("temperature_unit")), "degrees")
+    cond = {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(str(s.get("state")), str(s.get("state")))
     return f"It's {cond.replace('-', ' ')} and {a.get('temperature')} {unit} outside."
 
 

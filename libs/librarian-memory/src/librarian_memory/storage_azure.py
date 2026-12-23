@@ -94,8 +94,8 @@ def _safe_seg(text: str) -> str:
 
 def _default_container_client(account_url: str, container: str) -> ContainerClientLike:
     try:
-        from azure.identity import DefaultAzureCredential
-        from azure.storage.blob import ContainerClient
+        from azure.identity import DefaultAzureCredential  # pyright: ignore[reportMissingImports] - optional [azure] extra
+        from azure.storage.blob import ContainerClient  # pyright: ignore[reportMissingImports] - optional [azure] extra
     except ImportError as exc:
         raise ImportError(
             "azure-storage-blob and azure-identity are required for AzureBlobStorage; "

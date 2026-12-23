@@ -122,6 +122,9 @@ def repo(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     (root / "checks").mkdir(parents=True)
     git = lambda *a: subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True)
+    # A developer's global git config can install hooks (init.templatedir) that rewrite the files under test.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     git("init", "-q")
     git("config", "user.email", "t@example.com")
     git("config", "user.name", "t")

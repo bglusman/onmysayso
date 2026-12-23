@@ -6,6 +6,7 @@ import enum
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
@@ -37,6 +38,16 @@ def _unit(v: np.ndarray) -> np.ndarray:
     return v / (np.linalg.norm(v) + 1e-12)
 
 
+class _EnvThresholds(TypedDict, total=False):
+    """The ``Policy`` fields the environment may set."""
+
+    threshold: float
+    margin: float
+    min_seconds: float
+    short_seconds: float
+    short_bonus: float
+
+
 @dataclass(frozen=True)
 class Policy:
     """Per-embedder thresholds (cosine scales differ per model; never share them).
@@ -63,7 +74,7 @@ class Policy:
         import math
         import os
         e = os.environ if env is None else env
-        kw: dict[str, float] = {}
+        kw: _EnvThresholds = {}
         for key, name in (("threshold", "SHIM_IDENTITY_THRESHOLD"), ("margin", "SHIM_IDENTITY_MARGIN"),
                           ("min_seconds", "SHIM_IDENTITY_MIN_SECONDS"), ("short_seconds", "SHIM_IDENTITY_SHORT_SECONDS"),
                           ("short_bonus", "SHIM_IDENTITY_SHORT_BONUS")):
@@ -135,8 +146,8 @@ def assert_outside_git(path: Path) -> Path:
 class ProfileStore:
     """Mean-embedding profiles. ``roles`` maps profile name -> Role."""
 
-    roles: dict[str, Role] = field(default_factory=dict)
-    _centroids: dict[str, np.ndarray] = field(default_factory=dict)
+    roles: dict[str, Role] = field(default_factory=dict[str, Role])
+    _centroids: dict[str, np.ndarray] = field(default_factory=dict[str, np.ndarray])
 
     def enroll(self, name: str, role: Role, embeddings: list[np.ndarray]) -> None:
         if not embeddings:

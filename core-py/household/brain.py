@@ -18,7 +18,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -227,7 +227,7 @@ class HouseholdAgent(Agent):
         still_valid: Callable[[], bool] = _always_valid,
         on_tool: Callable[[bool], None] = lambda running: None,
         deadline_s: float = float("inf"),
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, None]:
         """``on_tool`` hears when a tool starts (True) and ends (False): other speech (a due timer) need not wait for a slow
         one, and a silent wait gets a line. ``deadline_s``: when the caller gives the turn up."""
         t0 = time.perf_counter()
@@ -406,6 +406,8 @@ class HouseholdAgent(Agent):
             def game_json(instruction: str, data: dict[str, Any], *, plain_question: bool = False) -> dict[str, Any] | None:
                 check_game_access()
                 # The umpire and opponent always use the local model, without tools or memory.
+                if self.local is None:
+                    raise BrainError("no local LLM endpoint configured")
                 try:
                     chunks = []
                     for kind, value in self.local.chat([
@@ -669,7 +671,7 @@ class HouseholdAgent(Agent):
                         filler_done = True
                         yield FILLERS[c["name"]]
                         break
-            asked: dict[str, Any] = {
+            tool_call_message: dict[str, Any] = {
                 "role": "assistant",
                 "content": "".join(text) or None,
                 "tool_calls": [
@@ -681,7 +683,7 @@ class HouseholdAgent(Agent):
                     for c in calls
                 ],
             }
-            messages.append(asked)
+            messages.append(tool_call_message)
             for c in calls:
                 if cancel.is_set():
                     raise TurnCancelled("turn cancelled")
@@ -698,8 +700,8 @@ class HouseholdAgent(Agent):
                     on_tool(False)
                 if c["name"] == "recipe" and cursors is not None and not out.startswith(("refused", "error: unknown")):
                     cursors.drop(recipe_key)  # the model moved through a recipe itself: the route's place is out of date
-                if turn_log.wait_line and not facts.spoken and asked["content"] is None:
-                    asked["content"] = turn_log.wait_line  # so the model does not say it again
+                if turn_log.wait_line and not facts.spoken and tool_call_message["content"] is None:
+                    tool_call_message["content"] = turn_log.wait_line  # so the model does not say it again
                 turn_log.mark(f"tool_end_{step - 1}_{len(turn_log.route['tools'])}")
                 tool_key = f"tool_step{step - 1}"
                 turn_log.ms[tool_key] = turn_log.ms.get(tool_key, 0.0) + (time.perf_counter() - tool_started) * 1000
@@ -1024,7 +1026,7 @@ class HouseholdBrain:
         """True once if this account's turn reply is a game ruling or score that a voice client must speak whole."""
         return self._verbatim.pop((account or "", turn_id), 0) is None
 
-    async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
+    async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:  # noqa: ARG002 - the server's hook signature
         self.timers.schedule_deliver_due(device.device_id)
 
     def _conn_state(self, device: Device, conn: Any) -> _ConnState:
@@ -1115,7 +1117,7 @@ class HouseholdBrain:
         decision = decide_turn(ceiling=rec.ceiling, user=None, mode=mode,
                                guest_hint=privacy_hint == "guest", speaker=slot, limit=_speaker_limit(privacy_hint))
         if (not still_valid() or decision.private_turn or decision.guest or slot.state != SlotState.IDENTIFIED
-                or not decision.allows(Cap.LOCAL_ANSWER)):
+                or slot.account is None or not decision.allows(Cap.LOCAL_ANSWER)):
             return ""
         return self.questions.timeout((device.device_id, room), slot.account)
 
@@ -1287,7 +1289,7 @@ class HouseholdBrain:
         # Only a gateway client (a voice room) has a listening mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and may_set_listening(decision) else None)
-        device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, timer_quiet, cancel=cancel)
+        device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel)
         assistant = _AssistantAdapter(
             timers=device_timers,
             ha=self._ha,
@@ -1333,7 +1335,7 @@ class HouseholdBrain:
 
         tool_running = False  # written by the worker: known here before the queued event is
 
-        def _on_tool(running: bool) -> None:
+        def _on_tool(running: bool) -> None:  # noqa: FBT001 - a callback with one argument, called positionally
             nonlocal tool_running
             tool_running = running
             # A voice call can speak a due timer between a reply's first sentence and its tool's result. Through the same
@@ -1437,7 +1439,7 @@ class HouseholdBrain:
                     chunks.append(piece)
                     yield piece
                 elif kind == "tool":
-                    self.timers.set_waiting_on_tool(device.device_id, conn, val)
+                    self.timers.set_waiting_on_tool(device.device_id, conn, waiting=val)
                     if val:
                         tool_since, sleeping = loop.time(), False
                     elif tool_since is not None:
@@ -1477,7 +1479,7 @@ class HouseholdBrain:
                 cancel.abort()
                 self.program_registry.cancel(prog_key)
             state.active_program_keys.discard(prog_key)
-            self.timers.set_waiting_on_tool(device.device_id, conn, False)
+            self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
             if outcome != "complete" and turn_log.facts is not None and chunks and still_valid():
                 note = turn_log.facts.report(turn_log.running)

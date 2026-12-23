@@ -102,7 +102,7 @@ class OpenAIToolChat:
         self.model, self.base, self.key, self.timeout = model, base.rstrip("/"), api_key, timeout
         self.name = f"local:{model}"
 
-    def chat(self, messages, tools):
+    def chat(self, messages, tools) -> Iterator[tuple[str, Any]]:
         body: dict[str, Any] = {"model": self.model, "messages": _openai_msgs(messages), "stream": True, "max_tokens": 400,
                                 "temperature": 0.3, "reasoning_effort": "off",
                                 "chat_template_kwargs": {"enable_thinking": False}}

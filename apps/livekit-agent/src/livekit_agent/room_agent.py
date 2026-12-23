@@ -8,7 +8,7 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, room_io
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHandlingOptions, room_io
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
@@ -48,7 +48,8 @@ def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = Non
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
-    turns = {"turn_detection": "vad", "interruption": {"enabled": True, "min_duration": cfg.min_interruption_duration}}
+    turns: TurnHandlingOptions = {"turn_detection": "vad",
+                                  "interruption": {"enabled": True, "min_duration": cfg.min_interruption_duration}}
     return AgentSession(stt=stt, tts=tts, llm=llm, vad=vad, turn_handling=turns)
 
 

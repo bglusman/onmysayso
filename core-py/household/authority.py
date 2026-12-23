@@ -155,8 +155,9 @@ def may_change(name: str, args: dict[str, Any]) -> bool:
     if name == "questions_game":
         from household.questions import changes as game_changes
         return game_changes(args)
-    declared = {MEDIA_TOOL: media_changes, RECIPE_TOOL: lambda _: False}.get(name)
-    return declared is None or declared(args)
+    if name == MEDIA_TOOL:
+        return media_changes(args)
+    return name != RECIPE_TOOL
 
 
 def cap_for_tool(name: str) -> Cap:
@@ -358,7 +359,8 @@ def _checked_dispatch(
         prog = getattr(ctx.assistant, "programs", None)
         if prog is None:
             return f"error: unknown tool {name!r}"
-        code = args.get("code") if isinstance(args, dict) else None
+        # Model output: the guard stays for a caller that did not parse it into a dict.
+        code = args.get("code") if isinstance(args, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] - untrusted input
         if not isinstance(code, str) or not code.strip():
             return "error: missing argument(s) ['code']"
         return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)

@@ -48,7 +48,7 @@ def metrics(trials: list[Trial], roles: dict[str, Role], policy: Policy) -> dict
             continue
         key = t.role.value if t.role else "x"
         c[key] += 1
-        best = max(t.scores, key=t.scores.get) if t.scores else None
+        best = max(t.scores, key=t.scores.__getitem__) if t.scores else None
         if t.role == Role.CHILD:
             c["child_as_adult"] += d.tier == Tier.ADULT
             c["child_as_teen"] += d.tier == Tier.TEEN
@@ -134,6 +134,7 @@ def calibrate(trials: list[Trial], roles: dict[str, Role], *, max_child_as_adult
     if not allow_unmet_caps:
         raise ValueError("no policy meets the caps on these trials (child_as_adult, unenrolled_child_as_adult, guest_as_adult, "
                          "child_as_teen, guest_as_member, teen_as_adult); pass allow_unmet_caps=True for a best effort")
+    assert fallback is not None, "the threshold grid is never empty"
     return fallback[6]
 
 

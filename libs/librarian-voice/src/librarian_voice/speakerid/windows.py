@@ -114,10 +114,10 @@ def assess(samples: np.ndarray, embed: Callable[[np.ndarray], np.ndarray], store
 def _adult_pure(wins: list[WindowEvidence], decisions: list[Decision], whole: Decision, roles: dict[str, Role],
                 policy: Policy, wp: WindowPolicy) -> bool:
     labels = {d.label for d in decisions} | {whole.label}
-    if len(labels) != 1 or None in labels:
+    if len(labels) != 1:
         return False
     who = next(iter(labels))
-    if roles.get(who) != Role.ADULT:
+    if who is None or roles.get(who) != Role.ADULT:
         return False
     for w in wins:
         sc = dict(w.scores)

@@ -240,20 +240,20 @@ class TennisScore:
             raise ValueError("Match already finished")
         loser = 1 - winner
         self.points[winner] += 1
-        target = 7 if self.tiebreak else 4
-        if self.points[winner] < target or self.points[winner] - self.points[loser] < 2:
-            if self.tiebreak:
-                total = sum(self.points)
-                self.server = self.tiebreak_server if total % 4 in (0, 3) else 1 - self.tiebreak_server
-            return "point"
-        was_tiebreak = self.tiebreak
         first_server = self.tiebreak_server
+        target = 7 if first_server is not None else 4
+        if self.points[winner] < target or self.points[winner] - self.points[loser] < 2:
+            if first_server is not None:
+                total = sum(self.points)
+                self.server = first_server if total % 4 in (0, 3) else 1 - first_server
+            return "point"
+        was_tiebreak = first_server is not None
         self.games[winner] += 1
         self.points = [0, 0]
-        self.server = 1 - first_server if was_tiebreak else 1 - self.server
+        self.server = 1 - (first_server if first_server is not None else self.server)
         self.tiebreak_server = None
         if was_tiebreak or (self.games[winner] >= 6 and self.games[winner] - self.games[loser] >= 2):
-            self.set_scores.append(tuple(self.games))
+            self.set_scores.append((self.games[0], self.games[1]))
             self.sets[winner] += 1
             self.games = [0, 0]
             return "match" if self.finished else "set"
@@ -517,7 +517,7 @@ class Questions:
                 or (game.phase != "playing" and all(p in (player, _AI, _SHARED) for p in game.players)))
 
     def invitation(self, key: tuple[str, str], player: str, text: str, guard: Callable[[], None],
-                   local_only: bool = False) -> str:
+                   *, local_only: bool = False) -> str:
         """The invitation itself is the first question of a solo rally: answer it with a question and nothing else."""
         guard()
         if not all(key) or not player:
@@ -879,7 +879,7 @@ def changes(args: Mapping[str, Any]) -> bool:
     return args.get("action") != "status"
 
 
-QUESTION_SCHEMA = {
+QUESTION_SCHEMA: dict[str, object] = {
     "type": "function",
     "function": {
         "name": "questions_game",
@@ -945,7 +945,7 @@ class RoomQuestions:
         if phase is not None and normalized in _STOP_COMMANDS:
             return self.run({"action": "stop"})
         if invitation and self.may_invite():
-            return self.games.invitation((self.device, self.room), self.player, text, guard, self.local_only)
+            return self.games.invitation((self.device, self.room), self.player, text, guard, local_only=self.local_only)
         if intent == "stop" and phase is not None:
             return self.run({"action": "stop"})
         if intent == "score" and phase is not None:

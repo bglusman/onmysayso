@@ -10,7 +10,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -32,6 +32,10 @@ def _check_storable(event: Event, *, is_remote: bool) -> None:
         raise ValueError("no_store and guest events must not reach storage")
     if is_remote and event.visibility == "person":
         raise ValueError("person-private events must not reach remote storage")
+
+
+# The optional ``scan_entries`` method (backends that can hand back ids); not part of ``EventStorage``.
+ScanEntries = Callable[..., list[tuple[str, Event]]]
 
 
 class EventStorage(Protocol):
@@ -493,7 +497,7 @@ class EncryptedStorage:
         include_tombstoned: bool = False,
         limit: int = 200,
     ) -> list[tuple[str, Event]]:
-        scan_entries = getattr(self.inner, "scan_entries", None)
+        scan_entries: ScanEntries | None = getattr(self.inner, "scan_entries", None)
         if callable(scan_entries):
             return list(
                 scan_entries(

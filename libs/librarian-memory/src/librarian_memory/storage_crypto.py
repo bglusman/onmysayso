@@ -66,7 +66,7 @@ class AesGcmCipher:
     def _get_aesgcm(self) -> Any:
         if self._aesgcm is None:
             try:
-                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # pyright: ignore[reportMissingImports] - optional [crypto] extra
             except ImportError as exc:
                 raise ImportError(
                     "cryptography is required for AesGcmCipher; install librarian-memory[crypto]"

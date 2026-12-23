@@ -103,7 +103,7 @@ async def _run(mode: str, path: str | None, require_recording: bool = False) -> 
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     p.add_argument("mode", choices=["run", "check"])
     p.add_argument("--config", default=None, help="site config (default $LIVEKIT_AGENT_CONFIG)")
     p.add_argument("--require-recording", action="store_true",

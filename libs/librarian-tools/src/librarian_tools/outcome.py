@@ -4,6 +4,7 @@ relied on. A result that is none of these (an answer, a question back, nothing t
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Self
 
 
 class Outcome(str):
@@ -12,8 +13,10 @@ class Outcome(str):
     All are sentences without a capital or a full stop."""
 
     said = among = ""
+    named: str
+    name: str
 
-    def __new__(cls, text: str, said: str = "", *, named: str = "", name: str = "", among: str = "") -> Outcome:
+    def __new__(cls, text: str, said: str = "", *, named: str = "", name: str = "", among: str = "") -> Self:
         out = super().__new__(cls, text)
         out.said, out.among, out.named, out.name = said or cls.said, among or said or cls.among or cls.said, named, name
         return out

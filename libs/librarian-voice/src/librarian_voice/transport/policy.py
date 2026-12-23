@@ -12,11 +12,13 @@ from librarian_voice.transport.types import Speaker
 class PlaybackPolicy(Protocol):
     def listen(self, speaker: Speaker, *, playing: bool) -> bool:
         """False: drop this speaker's audio (it is not even segmented)."""
+        ...
 
     def barge_in(self, speaker: Speaker, *, playing: bool, speaking: bool, speech_ms: int = 0,
                  played_ms: int = 0) -> bool:
         """True: cut the playing reply now (asked only while audio is being listened to). ``speech_ms`` is how much speech
         (audio time) the speaker's current utterance holds; ``played_ms`` how long the reply has been playing."""
+        ...
 
 
 class MuteWhilePlaying:

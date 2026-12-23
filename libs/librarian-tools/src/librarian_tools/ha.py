@@ -265,7 +265,8 @@ class HaClient:
         if not isinstance(resp, dict):
             raise HaError("conversation reply had no response")
         speech = (((resp.get("speech") or {}).get("plain") or {}).get("speech")) or ""
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        raw_data = resp.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
         code = data.get("code")
         success = data.get("success")
         targets = [
