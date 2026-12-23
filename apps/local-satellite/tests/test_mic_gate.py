@@ -146,3 +146,64 @@ def test_without_an_acoustic_detector_everything_passes_to_the_transcript_gate()
     assert r.hear(said) == said.tobytes()
     r.gate.block(Block.MUTED)
     assert r.hear(said) == b""
+
+
+def after_a_reply(r: Rig, tail_s: float = 0.4, echo_s: float = 0.0) -> None:
+    r.engaged = True  # its conversation window is open
+    r.gate.block(Block.OWN_VOICE)
+    r.hear(noise(1, SPEECH_LEVEL, seed=5))  # the reply itself
+    r.gate.unblock(Block.OWN_VOICE, tail_s, echo_s=echo_s)
+
+
+def test_an_answer_that_starts_right_after_our_reply_keeps_its_first_word():
+    r = Rig()
+    after_a_reply(r)
+    said = noise(1, SPEECH_LEVEL, seed=3)
+    out = r.hear(np.concatenate([quiet(0.18), said]))
+    assert said.tobytes()[:12000] in out
+
+
+def test_the_echo_of_our_reply_is_not_handed_over():
+    r = Rig()
+    after_a_reply(r, 0.6, echo_s=0.2)
+    echo, said = noise(0.27, SPEECH_LEVEL, seed=5), noise(1, SPEECH_LEVEL, seed=3)
+    out = r.hear(np.concatenate([echo, said]))  # talk runs straight on from the echo: only what came after it
+    assert echo.tobytes()[-960:] not in out and said.tobytes()[2000:12000] in out
+
+
+def test_an_echo_before_a_pause_is_not_joined_to_the_words_after_it():
+    r = Rig()
+    after_a_reply(r)
+    echo, said = noise(0.09, SPEECH_LEVEL, seed=5), noise(1, SPEECH_LEVEL, seed=3)
+    out = r.hear(np.concatenate([quiet(0.12), echo, quiet(0.06), said]))
+    assert echo.tobytes()[-960:] not in out and said.tobytes()[2000:12000] in out
+
+
+def test_a_sound_that_dies_away_within_the_tail_is_dropped():
+    r = Rig()
+    after_a_reply(r)
+    ring = noise(0.21, SPEECH_LEVEL, seed=5)
+    assert ring.tobytes()[-960:] not in r.hear(np.concatenate([ring, quiet(1)]))
+
+
+def test_a_wake_phrase_said_in_the_tail_is_heard_and_other_talk_there_stays_here():
+    r = Rig()
+    after_a_reply(r)
+    r.engaged = False
+    assert r.hear(np.concatenate([quiet(0.18), noise(1, SPEECH_LEVEL)])) == b"" and r.woken == 0
+    after_a_reply(r)
+    r.engaged = False
+    assert r.hear(np.concatenate([quiet(0.18), noise(0.5, WAKE_LEVEL)])) != b"" and r.woken == 1
+
+
+def test_a_mute_in_the_tail_keeps_nothing():
+    r = Rig()
+    after_a_reply(r)
+    r.hear(np.concatenate([quiet(0.12), noise(0.15, SPEECH_LEVEL)]))
+    assert r.gate._tail
+    r.gate.block(Block.MUTED)
+    assert not r.gate._tail
+    r.hear(noise(0.5, SPEECH_LEVEL))
+    r.engaged = False
+    r.gate.unblock(Block.MUTED)
+    assert r.hear(noise(0.5, SPEECH_LEVEL)) == b"" and not r.gate._tail

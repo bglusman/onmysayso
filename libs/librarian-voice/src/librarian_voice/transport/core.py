@@ -393,6 +393,7 @@ class VoiceCore:
         self._gate = wake_gate if wake_gate is not None else WakeGate()
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
+        self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
         self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
@@ -787,6 +788,7 @@ class VoiceCore:
                 self._speaker_streams.pop(who.identity.lower(), None)
                 self._more_to_hear.pop(who.identity.lower(), None)
             self._rest.pop(who.identity, None)
+            self._ack_owed.pop(who.identity, None)
             log.info("speaker %s left", who.identity)
 
     def _played_ms(self, now: float) -> int | None:
@@ -835,12 +837,28 @@ class VoiceCore:
 
     async def _work(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None],
                     bg_tasks: set[asyncio.Task[None]]) -> None:
-        while (item := await queue.get()) is not None:
+        while True:
+            await self._pay_ack(transport, who, queue)
+            if (item := await queue.get()) is None:
+                return
             try:
                 await self._turn(transport, who, item.pcm, bg_tasks, speech_end=item.speech_end, endpoint=item.endpoint,
                                  echo_of=item.echo_of, text=item.text)
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
+
+    async def _pay_ack(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None]) -> None:
+        """Say the "Yes?" that was held back for more words, if what followed the bare phrase was only noise."""
+        while who.identity in self._ack_owed and queue.empty() and self.has_more_to_hear(who.identity):  # noqa: ASYNC110 - speech dying away sets no event
+            await asyncio.sleep(0.03)
+        if not queue.empty() or (text := self._ack_owed.pop(who.identity, None)) is None:
+            return
+        try:
+            async with self._floor:
+                await self._speak(transport, text)
+            self._gate.touch(who.identity)
+        except Exception as e:  # noqa: BLE001 - as for a failed turn: it must not end the speaker's session; logged
+            log.error("acknowledgement for %s failed: %s", who.identity, type(e).__name__)
 
     async def _run_second_look(self, who: Speaker, pcm: bytes, initial: TurnCheck | None, turn_ref: Any) -> None:
         assert self._turn_checker is not None
@@ -922,14 +940,18 @@ class VoiceCore:
             return "empty"
         if self._is_echo(text, echo_of):
             return "echo"  # the room played our own reply back: not a person, not answered, not stored
+        self._ack_owed.pop(who.identity, None)  # these words get their own answer
         verdict = self._gate.admit(who.identity, text, utt, engaged=engaged)
         if verdict.action == "drop":
             return "no_wake"  # people talking to each other: not a turn, not answered, not stored
         if verdict.action in ("ack", "closed"):
             if verdict.action == "closed":
                 self._rest.pop(who.identity, None)  # "stop" dismisses the held rest of a long reply
-            async with self._floor:
-                await self._speak(transport, verdict.text)
+            if verdict.action == "ack" and self.has_more_to_hear(who.identity):  # "Librarian ... turn on": no "Yes?" over it
+                self._ack_owed[who.identity] = verdict.text
+            else:
+                async with self._floor:
+                    await self._speak(transport, verdict.text)
             if verdict.action == "ack":
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"

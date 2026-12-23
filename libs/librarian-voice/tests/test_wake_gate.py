@@ -263,6 +263,49 @@ def test_a_bare_wake_is_acknowledged_without_calling_the_brain_and_opens_the_con
     assert tts.said == ["Yes?", "ok"] and [a[0] for a in brain.asked] == ["what time is it"]
 
 
+def test_yes_is_not_said_over_someone_who_goes_straight_on_after_the_phrase():
+    t, brain, tts, core = build("Hey librarian", "what time is it")
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, pcm(300, 20) + pcm(600, 8000) + pcm(900, 20) + pcm(600, 8000))  # and still talking
+        await asyncio.sleep(0.15)
+        assert tts.said == []
+        t.feed(ADULT.identity, pcm(900, 20))
+        await asyncio.sleep(0.15)
+
+    run(drive(core, t, script))
+    assert tts.said == ["ok"] and [a[0] for a in brain.asked] == ["what time is it"]
+
+
+@pytest.mark.parametrize("after", [pcm(90, 8000), pcm(600, 8000) + pcm(900, 20)], ids=["a click", "a noise without words"])
+def test_yes_is_still_said_when_only_noise_followed_the_phrase(after):
+    t, brain, tts, core = build("Hey librarian", "")
+    heard, hold = core._stt.transcribe, asyncio.Event()
+
+    async def slow(audio):
+        text = await heard(audio)
+        if text:
+            await hold.wait()
+        return text
+
+    core._stt.transcribe = slow
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, pcm(300, 20) + pcm(600, 8000) + pcm(900, 20))
+        await asyncio.sleep(0.05)
+        t.feed(ADULT.identity, after)  # while the phrase is still being transcribed
+        await asyncio.sleep(0.05)
+        hold.set()
+        await asyncio.sleep(0.1)
+        t.feed(ADULT.identity, pcm(900, 20))
+        await asyncio.sleep(0.3)
+
+    run(drive(core, t, script))
+    assert tts.said == ["Yes?"] and brain.asked == []
+
+
 def test_off_mode_is_today_s_behaviour_nothing_is_gated_or_stripped():
     t, brain, tts, core = build("chatting about milk", "Librarian, what time is it", mode="always")
 

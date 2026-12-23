@@ -117,6 +117,18 @@ async def test_mute_mode_never_answers_its_own_loud_echo():
         assert len(r.stt.heard) == 1 and r.brain.asked == ["go"]
 
 
+async def test_mute_mode_hears_the_whole_of_an_answer_that_starts_right_after_the_reply():
+    room = FakeRoom(echo=1.0)
+    async with Running(room, stt=Stt("Librarian, one", "two")) as r:
+        room.speak(wake_and())
+        await until(lambda: r.tts.said and not r.s._playing, 12)
+        await asyncio.sleep(0.2)
+        room.speak(np.concatenate([noise(0.9, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: len(r.stt.heard) == 2)
+        heard = np.abs(np.frombuffer(r.stt.heard[1], "<i2").astype(np.float32)) / 32768
+        assert (heard > 0.02).sum() > 0.8 * (np.abs(noise(0.9, SPEECH_LEVEL).astype(np.float32)) / 32768 > 0.02).sum()
+
+
 async def test_with_an_echo_cancelling_device_a_spoken_stop_cuts_the_reply():
     async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", "stop"), tts=Tts(6.0)) as r:
         r.room.speak(wake_and())

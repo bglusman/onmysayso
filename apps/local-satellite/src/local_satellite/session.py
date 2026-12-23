@@ -183,7 +183,8 @@ class Session:
                 if self._playing:
                     self.gate.block(Block.OWN_VOICE, OWN_VOICE_MAX_S)
                 else:
-                    self.gate.unblock(Block.OWN_VOICE, self.cfg.guard_s + self.transport.audio.delay_s)
+                    delay = self.transport.audio.delay_s
+                    self.gate.unblock(Block.OWN_VOICE, self.cfg.guard_s + delay, echo_s=delay)
         self._on_change()
 
     def _device(self, problem: str | None) -> None:

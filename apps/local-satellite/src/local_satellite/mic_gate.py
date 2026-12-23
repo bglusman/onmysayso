@@ -5,7 +5,9 @@ voice core never sees it, so it is not transcribed, recorded or sent.
 OPEN: after the wake phrase, frames (starting with the phrase itself) go to the voice core. It stays open for a few seconds after a
 wake, while a turn is being answered or spoken, and while the core's conversation window is open. When the last of those ends it
 closes at once, whoever is talking.
-BLOCKED: nothing is heard at all: muted by the owner, or our own voice is playing and cannot be cancelled here.
+BLOCKED: nothing is heard at all: muted by the owner, or our own voice is playing and cannot be cancelled here. The one exception is
+the short tail after our own voice: once the sound itself is over, what comes in is kept, and if someone is talking when the tail
+ends, it is treated as heard from where they began (people answer within the tail, and their first word was lost).
 
 The transcript check (``WakeGate``) still runs behind this: an utterance that let the gate open but does not start with the wake
 phrase is dropped by the core, and the gate closes again.
@@ -17,7 +19,7 @@ import enum
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 import numpy as np
@@ -33,7 +35,16 @@ LEAD_S = 0.3  # silence kept before the phrase, so its onset is not clipped
 PAUSE_S = 0.09  # a gap this long in the speech check's answer (which itself bridges 0.1 s) is where the phrase began
 GRACE_S = 5.0  # after a wake with nothing said yet
 QUIET_S = 1.2  # speech this recent keeps the gate open (longer than the core's own end-of-speech wait)
+ECHO_S = 0.1  # of the tail after our own voice, once its sound has come back: the room's echo, never kept
 HARD_S = 17.0  # speech alone cannot hold it open longer than this: a TV is not a conversation (one utterance is 15 s at most)
+
+
+def _lead(frames: Sequence[tuple[bytes, bool]], start: int) -> int:
+    """Where to begin so that the speech at ``start`` keeps up to ``LEAD_S`` of silence before it, and no earlier speech."""
+    first = start
+    while first > 0 and (start - first) * FRAME_MS < LEAD_S * 1000 and not frames[first - 1][1]:
+        first -= 1
+    return first
 
 
 class WakeSpotter(Protocol):
@@ -64,6 +75,8 @@ class MicGate:
         self._turns = 0
         self._speaking = self._held = False
         self._blocks: dict[Block, float] = {}  # reason -> until when (inf: until lifted)
+        self._tail_from = float("inf")  # when the echo of our own voice is over, while its tail still blocks
+        self._tail: list[tuple[bytes, bool]] = []
         self._dirty = False  # the core may hold half an utterance that must not be joined to what comes next
         self.wakes = 0
 
@@ -81,14 +94,18 @@ class MicGate:
     # -- blocking --------------------------------------------------------------------------------------------------
     def block(self, why: Block, seconds: float = float("inf")) -> None:
         self._blocks[why] = max(self._blocks.get(why, 0.0), self._clock() + seconds)
+        self._tail_from = float("inf")
         if why is Block.MUTED:
             self._close()  # after a mute the phrase is needed again
         self._forget()
 
-    def unblock(self, why: Block, tail_s: float = 0.0) -> None:
-        """Lift a block, after ``tail_s`` more (the room's own echo outlives the sound)."""
+    def unblock(self, why: Block, tail_s: float = 0.0, *, echo_s: float | None = None) -> None:
+        """Lift a block, after ``tail_s`` more (the room's own echo outlives the sound). ``echo_s``: how much of that the sound itself
+        still needs to come back; after it, someone who starts to talk is not lost."""
         if tail_s > 0 or why in self._blocks:  # also when its limit has just passed: the tail still counts
             self._blocks[why] = self._clock() + tail_s
+            if echo_s is not None:
+                self._tail_from = self._clock() + echo_s + ECHO_S
 
     def blocked(self) -> Block | None:
         now = self._clock()
@@ -104,6 +121,7 @@ class MicGate:
 
     def _forget(self) -> None:
         self._ring.clear()
+        self._tail.clear()
         self._carry = b""
         self._dirty = True
         if self._spotter is not None:
@@ -127,18 +145,32 @@ class MicGate:
     # -- audio -----------------------------------------------------------------------------------------------------
     def push(self, pcm: bytes) -> list[bytes]:
         """16 kHz audio in; the frames the core may hear out."""
-        if self.blocked() is not None:
+        blocked = self.blocked() is not None
+        if blocked and (self._clock() < self._tail_from or self.blocked_by(Block.MUTED)):
             return []
         data = self._carry + pcm
         n = len(data) // FRAME_BYTES * FRAME_BYTES
         self._carry = data[n:]
-        out: list[bytes] = []
-        for i in range(0, n, FRAME_BYTES):
-            out += self._frame(data[i:i + FRAME_BYTES])
-        return out
+        heard = [(f, self._is_speech(f)) for f in (data[i:i + FRAME_BYTES] for i in range(0, n, FRAME_BYTES))]
+        if blocked:
+            self._tail += heard
+            return []
+        if self._tail:
+            heard, self._tail = self._still_talking(self._tail) + heard, []
+        return [f for frame, speech in heard for f in self._frame(frame, speech)]
 
-    def _frame(self, frame: bytes) -> list[bytes]:
-        speech = self._is_speech(frame)
+    @staticmethod
+    def _still_talking(tail: list[tuple[bytes, bool]]) -> list[tuple[bytes, bool]]:
+        """The tail from the start of the talk that is still going on at its end (with the silence before it); else nothing: an echo
+        dies away, a person goes on."""
+        if not tail[-1][1]:
+            return []
+        start = len(tail)
+        while start > 0 and tail[start - 1][1]:
+            start -= 1
+        return tail[_lead(tail, start):]
+
+    def _frame(self, frame: bytes, speech: bool) -> list[bytes]:
         if self._spotter is None:
             self._engaged()  # ends a conversation that has gone on too long without the phrase
             return [frame]
@@ -174,10 +206,7 @@ class MicGate:
                     break
         else:  # no pause within reach (or no speech seen at all): the phrase may have begun anywhere in it
             start = 0
-        first = start
-        while first > 0 and (start - first) * FRAME_MS < LEAD_S * 1000 and not frames[first - 1][1]:
-            first -= 1  # silence only: what was said before the pause stays here
-        return [f for f, _ in frames[first:]]
+        return [f for f, _ in frames[_lead(frames, start):]]
 
     def _stays_open(self, now: float, speech: bool) -> bool:
         """A wake opens the gate until its first turn; from then on only the core's own state holds it."""

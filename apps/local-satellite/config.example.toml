@@ -52,7 +52,7 @@ barge_in_ms = 250                     # how much sound over a reply is looked at
 barge_in_min_words = 2                # how many real words cut it (0: sound alone cuts, nothing is checked)
 barge_in_verify_ms = 700              # how much is captured before it is first transcribed
 barge_in_voice_ms = 240               # how much of it the speech model must call a voice (0: not asked)
-guard_ms = 400                        # keep ignoring the microphone this long after a reply (only in "mute")
+guard_ms = 400                        # this long after a reply only talk that goes on past it counts (only in "mute")
 
 [reply]
 target_max_words = 40

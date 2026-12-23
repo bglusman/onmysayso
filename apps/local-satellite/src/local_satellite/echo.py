@@ -1,6 +1,6 @@
 """Keeping our own voice out of the microphone. Three modes, set per site (``[echo] mode``):
 
-``mute``      the microphone is not listened to while a reply plays, and for a short tail after it. Always safe, no barge-in.
+``mute``      the microphone is not listened to while a reply plays. In a short tail after it, only talk that goes on past the tail counts. Always safe, no barge-in.
 ``device``    the hardware cancels its own sound (a USB speakerphone, or a microphone array playing through its own jack).
 ``software``  WebRTC's echo canceller (livekit's audio processing module), given exactly what the speaker played.
 """
