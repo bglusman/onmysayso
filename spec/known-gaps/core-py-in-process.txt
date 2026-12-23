@@ -1,0 +1,10 @@
+# Vectors core-py is known to fail in process (core-py/tests/test_spec_vectors.py): `id field[,field...]`. Each must differ in
+# exactly these fields; when one stops differing the test fails until its line is removed.
+#
+# A guest who names a person's sensor in full gets its value.
+hr_22 answered
+hr_23 answered
+hr_25 answered
+hr_26 answered
+hr_27 answered
+hr_28 answered

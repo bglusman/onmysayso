@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The reference-model gate: every proof verifies and the committed test vectors are what the model generates.
+#   spec/check            # needs dafny 4.11.x on PATH (scripts/check runs this when dafny is installed; CI requires it)
+# Steps: pin the solver, dafny verify (all modules, included files too), then spec/dafny/generate.sh --check.
+# Solver pin: the proofs are checked with the Z3 that the official Dafny release bundles (z3/bin/z3-* next to the dafny
+# binary) or, for a Homebrew dafny that has none, with the `z3` on PATH. Either must be listed in spec/dafny/Z3_TESTED.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+want="$(tr -d '[:space:]' < spec/dafny/VERSION)"
+have="$(dafny --version 2>/dev/null | awk '{print $NF}' | cut -d+ -f1)"
+if [ "${have%.*}" != "${want%.*}" ]; then
+  echo "spec/check: dafny $want is pinned (spec/dafny/VERSION), found '${have:-none}'" >&2
+  exit 1
+fi
+dafny_bin="$(command -v dafny)"
+dafny_dir="$(cd "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$dafny_bin")")" && pwd)"
+bundled="$(ls "$dafny_dir"/z3/bin/z3-* 2>/dev/null | head -1 || true)"
+if [ -n "$bundled" ]; then
+  z3v="$(basename "$bundled" | sed 's/^z3-//')"
+  z3src="bundled with dafny"
+else
+  z3v="$(z3 --version 2>/dev/null | awk '{print $3}' || true)"
+  z3src="z3 on PATH"
+fi
+if ! grep -Eq "^${z3v//./\\.}[[:space:]]" spec/dafny/Z3_TESTED 2>/dev/null || [ -z "$z3v" ]; then
+  if [ "${SPEC_ALLOW_UNTESTED_Z3:-}" = "1" ]; then
+    echo "spec/check: WARNING: z3 '${z3v:-none}' is not in spec/dafny/Z3_TESTED; proofs may time out or fail" >&2
+  else
+    echo "spec/check: z3 '${z3v:-none}' ($z3src) is not in spec/dafny/Z3_TESTED (set SPEC_ALLOW_UNTESTED_Z3=1 to try it anyway)" >&2
+    exit 1
+  fi
+fi
+echo "== dafny verify (dafny $have, z3 $z3v, $z3src)"
+dafny verify --cores 4 --verification-time-limit 120 --verify-included-files spec/dafny/Main.dfy
+echo "== vectors match the model"
+spec/dafny/generate.sh --check

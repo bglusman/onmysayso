@@ -102,7 +102,8 @@ def _gateway_access(*, speaker: SlotView, guest_hint: bool, limit: str | None) -
             prof = parse_profile(speaker.ceiling)
             caps = speaker.caps & PROFILES[prof.value]
             # The gateway's ceiling for this speaker only lowers: a restricted account gets what a voice nobody can place
-            # gets, with a child's protections, and stays the same person (so a timer it was promised still rings).
+            # gets, with a child's protections, and stays the same person (so a timer it was promised still rings). A guest
+            # stays a guest: a child's profile would give it a name back.
             reason = "gateway_attestation"
             if limit == "teen":
                 caps &= PROFILES[ProfileName.TEEN.value]
@@ -110,16 +111,17 @@ def _gateway_access(*, speaker: SlotView, guest_hint: bool, limit: str | None) -
                     prof, reason = ProfileName.TEEN, _LOWERED_TO_TEEN
             elif limit == "restricted":
                 caps &= PROFILES[ProfileName.UNKNOWN.value]
-                if prof in (ProfileName.ADULT, ProfileName.TEEN):
+                if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
                     prof = ProfileName.CHILD
-            dp = DeviceProfile.CHILD if prof in (ProfileName.CHILD, ProfileName.UNKNOWN) else DeviceProfile.SHARED
+            restricted = limit == "restricted" or prof in (ProfileName.CHILD, ProfileName.UNKNOWN)
+            dp = DeviceProfile.CHILD if restricted else DeviceProfile.SHARED
             if prof == ProfileName.TEEN:
                 caps &= ~Cap.WEB_EGRESS
             if guest_hint:
                 if prof == ProfileName.UNKNOWN:
                     return TurnAccess(
                         profile=ProfileName.UNKNOWN.value,
-                        caps=PROFILES["unknown"],
+                        caps=caps,  # already within the unknown baseline; a smaller grant stays smaller
                         device_profile=DeviceProfile.CHILD,
                         basis="gateway_unattested",
                         person=None,

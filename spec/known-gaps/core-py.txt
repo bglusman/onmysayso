@@ -1,0 +1,1 @@
+# No known protocol gaps remain for configurable vectors.

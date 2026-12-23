@@ -1,0 +1,9 @@
+Main
+Main-py/
+Main.cs
+Main.csproj
+Main.deps.json
+Main.dll
+Main.pdb
+Main.runtimeconfig.json
+obj/

@@ -22,6 +22,10 @@ BURST_WORDS = 400  # "word burst": more one-word deltas than a 15 ms-per-delta r
 _TIMER_RE = re.compile(r"\b(\d+)\s+seconds?\s+timer\b|\btimer\s+for\s+(\d+)\s+seconds?\b", re.IGNORECASE)
 _REMEMBER_RE = re.compile(r"\bremember\s+that\s+(.+)", re.IGNORECASE)
 _SERVICE_RE = re.compile(r"^/api/services/([^/]+)/([^/]+)$")
+# `[call:NAME]` in the user text makes the fake model call tool NAME whether or not it was offered (empty arguments). It
+# is how the model-vector runner exercises dispatch: a core must refuse a tool its decision does not allow even when
+# the model asks for it.
+_CALL_RE = re.compile(r"\[call:([A-Za-z0-9_]+)\]")
 
 
 class _HTTPServer(ThreadingHTTPServer):
@@ -199,6 +203,9 @@ def _last_user_and_tool_state(messages: Any) -> tuple[str, bool]:
 
 
 def _decide_tool_call(user_text: str, tools: set[str]) -> tuple[str, dict[str, Any]] | None:
+    forced = _CALL_RE.search(user_text)
+    if forced is not None:
+        return forced.group(1), {}
     lower = user_text.lower()
     if "turn on the office light" in lower and "office_light" in tools:
         return "office_light", {"on": True}

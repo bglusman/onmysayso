@@ -198,6 +198,24 @@ def test_fake_llm_does_not_call_unadvertised_tool() -> None:
         assert ch["message"]["content"] == "STUB-BRAIN heard: turn on the office light"
 
 
+def test_fake_llm_call_marker_calls_a_tool_that_was_not_offered() -> None:
+    with FakeLLM("STUB-BRAIN") as llm:
+        status, _, raw = _post_json(
+            f"{llm.url}/v1/chat/completions",
+            {
+                "model": "stub-local",
+                "stream": False,
+                "messages": [{"role": "user", "content": "[call:web_search] hello"}],
+                "tools": [],
+            },
+        )
+        assert status == 200
+        ch = json.loads(raw)["choices"][0]
+        assert ch["finish_reason"] == "tool_calls"
+        call = ch["message"]["tool_calls"][0]["function"]
+        assert call["name"] == "web_search" and json.loads(call["arguments"]) == {}
+
+
 def test_fake_llm_fail_returns_500() -> None:
     with FakeLLM("STUB-BRAIN") as llm:
         status, _, raw = _post_json(

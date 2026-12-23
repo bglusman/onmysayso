@@ -35,6 +35,41 @@ def test_what_each_limit_leaves() -> None:
     assert teen.access.profile == "teen" and not teen.allows(Cap.WEB_EGRESS)
 
 
+def test_a_restricted_household_account_is_a_child_turn_kept_apart_from_its_full_turns() -> None:
+    full, restricted = _decide("household", None), _decide("household", "restricted")
+    assert restricted.child and restricted.person == "Alex" and restricted.access.caps == PROFILES["unknown"]
+    assert restricted.access.profile == "child" != full.access.profile, "the history key is per profile"
+    assert timer_scope(decision=full) == ("alex", False) and timer_scope(decision=restricted) == ("alex", True)
+
+
+def test_a_restricted_guest_account_stays_a_guest_and_gets_a_childs_protections() -> None:
+    restricted = _decide("guest", "restricted")
+    assert restricted.guest and restricted.child
+
+
+def test_a_guest_hint_does_not_raise_an_account_with_an_empty_grant() -> None:
+    slot = SlotView(account="@a:example.org", state=SlotState.IDENTIFIED, person="Alex", ceiling="unknown", caps=Cap.NONE)
+    hinted = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=True, speaker=slot)
+    assert hinted.access.caps == Cap.NONE
+
+
+def test_the_game_needs_the_local_answer_cap_when_offered_and_when_dispatched() -> None:
+    class Game:
+        def run(self, _args):
+            return "played"
+
+    ctx = type("Ctx", (), {"assistant": type("A", (), {"questions": Game()})()})()
+
+    def play(caps: Cap) -> tuple[bool, str]:
+        slot = SlotView(account="@a:example.org", state=SlotState.IDENTIFIED, person="Alex", ceiling="adult", caps=caps)
+        d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot)
+        return ("questions_game" in {t.name for t in offered_tools(decision=d, questions=Game())},
+                dispatch_tool("questions_game", {}, ctx, decision=d))
+
+    assert play(Cap.LOCAL_ANSWER) == (True, "played")
+    assert play(Cap.TIMERS) == (False, "refused: questions_game is not permitted for this turn")
+
+
 @pytest.mark.parametrize("decision", [_decide("adult", None, guest_hint=True), _decide("child", None)],
                          ids=["guest", "child"])
 def test_guest_and_child_home_questions_are_refused_at_dispatch(decision) -> None:

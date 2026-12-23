@@ -254,7 +254,8 @@ def offered_tools(
                                   allow_people=not (decision.guest or decision.child)))
     if programs is not None and not decision.private_turn and decision.allows(cap_for_tool(PROGRAM_TOOL)):
         out.append(_ProgramToolOffer(programs))
-    if questions is not None and not decision.private_turn and not decision.guest:
+    if (questions is not None and not decision.private_turn and not decision.guest
+            and decision.allows(cap_for_tool("questions_game"))):
         out.append(_QuestionsOffer())
     if listening is not None and may_set_listening(decision):
         out.append(_ListeningOffer())
@@ -296,6 +297,8 @@ def _checked_dispatch(
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     if name == "questions_game":
+        if not decision.allows(cap_for_tool(name)):
+            return f"refused: {name} is not permitted for this turn"
         if decision.private_turn or decision.guest or not still_valid():
             return "refused: game requires a verified player on a normal turn"
         game = getattr(ctx.assistant, "questions", None)

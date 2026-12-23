@@ -29,6 +29,11 @@ SKIP_REASON = "household conformance tests require --server-cmd (or CONFORMANCE_
 def pytest_addoption(parser: pytest.Parser) -> None:
     add_server_cmd_option(parser)  # no-op when tests/conformance/conftest.py already registered it
     parser.getgroup("household conformance").addoption(
+        "--spec-known-gaps",
+        default=os.environ.get("SPEC_KNOWN_GAPS"),
+        help="file of model-vector ids and the fields this core is known to differ in (spec/README.md)",
+    )
+    parser.getgroup("household conformance").addoption(
         "--hh-keep",
         action="store_true",
         help="keep per-test household state directories, configs, and server logs after teardown",

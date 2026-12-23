@@ -1,0 +1,6 @@
+# Z3 versions the proofs are known to verify with (Dafny 4.11.0). spec/check refuses any other solver unless
+# SPEC_ALLOW_UNTESTED_Z3=1 is set (then it prints a warning): a proof that only one solver version accepts is not a proof
+# anyone can reproduce. One entry per line: `<version>  <where it comes from>`.
+4.12.1  bundled with the official Dafny 4.11.0 release (what CI installs)
+5.4.1   Homebrew z3, laptop
+5.5.0   Homebrew z3, the main model server
