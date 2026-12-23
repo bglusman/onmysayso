@@ -9,7 +9,8 @@ from typing import Self
 
 class Outcome(str):
     """A result's text for the model, with what may be said aloud about it: ``said`` names nothing; ``named`` is the same with
-    ``name`` in it, for a turn in which ``name`` was already said; ``among`` is ``said`` for a turn in which something else worked.
+    ``name`` in it, for a turn in which ``name`` was already said; ``among`` is ``said`` for a turn in which something else worked,
+    with "{n}" where the number of such results belongs.
     All are sentences without a capital or a full stop."""
 
     said = among = ""
@@ -28,18 +29,18 @@ class Outcome(str):
 class Changed(Outcome):
     """Something really changed: returned only once the change was accepted (or, in a dry run, would have been sent)."""
 
-    said = "the rest went through"
+    said = "part of it did go through"  # of what was asked: "the rest" would claim that nothing else is missing
 
 
 class Failed(Outcome):
     """A change was asked for and did not happen."""
 
     said = "that didn't work"
-    among = "one of those didn't work"
+    among = "{n} of those didn't work"
 
 
 class Untried(Failed):
-    """Nothing was attempted: the request was understood, but it was turned down first or nothing matches it."""
+    """Nothing was attempted: the request was understood, but it cannot be done here or nothing matches it."""
 
 
 class Malformed(Untried):
@@ -49,7 +50,8 @@ class Malformed(Untried):
 class Unsure(Failed):
     """A change was asked for and the answer never came: it may have happened."""
 
-    said = among = "I'm not sure that went through"
+    said = "I'm not sure that went through"
+    among = "I'm not sure {n} of those went through"
 
 
 def went_wrong(out: str) -> bool:

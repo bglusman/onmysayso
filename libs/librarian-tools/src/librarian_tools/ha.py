@@ -241,7 +241,7 @@ class HaClient:
                              json.dumps(body) if body is not None else None, self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise HaError(f"{method} {path}: curl {type(e).__name__}", _unreachable(e), unsure=method == "POST" and _slow(e)) from e
-        if code >= 400:
+        if not 200 <= code < 300:
             raise HaError(f"{method} {path}: http {code}", http_reason("Home Assistant", code, out), unsure=method == "POST" and code == 504,
                           status=code)
         return json.loads(out) if out.strip() else None

@@ -11,6 +11,8 @@ from time import monotonic
 from threading import Lock
 from typing import Any, Callable, Mapping
 
+from librarian_tools.outcome import Failed, Malformed, Untried
+
 Judge = Callable[..., str | None]  # judge(previous, reply, claim=None) -> verdict
 Opponent = Callable[[str], str | None]
 _AI = "__librarian_opponent__"
@@ -365,14 +367,14 @@ class Questions:
                 direct: bool = False, review: bool = False, shared: bool = False,
                 replace_existing: bool = False, local_only: bool = False) -> str:
         if not all(key) or not player:
-            return "A verified room and player are required."
+            return Failed("A verified room and player are required.", "I don't know who is playing, or where")
         if action == "stop":
             with self._lock:
                 game = self._get(key)
                 if game is None:
-                    return "No game is active. Say start the game of questions."
+                    return Untried("No game is active. Say start the game of questions.", "no game was running")
                 if player not in game.players:
-                    return "Only a player can stop this game."
+                    return Failed("Only a player can stop this game.", "only a player can stop this game")
                 exchanges = self._take_review(game)
                 del self._games[key]
             self._send_review(exchanges)
@@ -929,7 +931,7 @@ class RoomQuestions:
     def run(self, args: dict) -> str:
         action = args.get("action")
         if action not in ("start", "solo", "shared", "start_now", "solo_now", "shared_now", "status", "stop"):
-            return "Invalid game action."
+            return Malformed("Invalid game action.")
         start = action in ("start", "solo", "shared", "start_now", "solo_now", "shared_now")
         return self.games.control((self.device, self.room), self.player, "start" if start else action,
                                   solo=action in ("solo", "solo_now"), shared=action in ("shared", "shared_now"),

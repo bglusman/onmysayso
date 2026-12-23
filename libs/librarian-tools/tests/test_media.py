@@ -522,3 +522,32 @@ def test_what_home_assistant_says_about_a_request_is_not_logged(caplog: pytest.L
     t.check_music()
     t.run({"action": "play", "kind": "music", "query": "Miles Davis"}, may_send_out=True)
     assert caplog.text.count("http 500") >= 2 and "Miles" not in caplog.text
+
+
+def test_a_request_that_nothing_matches_or_that_is_turned_down_says_so() -> None:
+    t, ha, fake = abs_tool()
+
+    def play(**kw: Any) -> Any:
+        return t.run({"action": "play", **kw}, may_play_audiobooks=True)
+    fake.search_books = []
+    assert type(play(kind="audiobook", query="Dune")) is Untried
+    t.abs.any_one = lambda total: []  # type: ignore[union-attr,method-assign]
+    t.abs.in_progress = lambda n: []  # type: ignore[union-attr,method-assign]
+    t.abs.recent = lambda n: ([], 0)  # type: ignore[union-attr,method-assign]
+    for kw in ({"pick": True}, {}):
+        assert type(play(kind="audiobook", **kw)) is Untried and play(kind="audiobook", **kw) == "The audiobook library is empty."
+    assert type(t.run({"action": "volume", "change": "up"})) is Untried  # the speaker does not report its volume
+    assert type(tool()[0].run({"action": "play", "kind": "audiobook", "query": "x"}, may_play_audiobooks=True)) is Untried  # not turned on
+    assert type(t.run({"action": "suggest_audiobooks"})) is Failed  # no adult
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    assert type(t.run({"action": "pause"})) is Failed
+    assert ha.posts == []
+
+
+@pytest.mark.parametrize("backend", ["plex", "spotify"])
+def test_a_radio_station_is_turned_down_where_there_is_none(backend: str) -> None:
+    t, ha = tool(music_backend=backend)
+    t._not_set_up = lambda: ""  # type: ignore[method-assign]
+    t.spotify = object()  # type: ignore[assignment]
+    out = t.run({"action": "play", "kind": "music", "query": "jazz", "media_type": "radio"}, may_send_out=True)
+    assert type(out) is Untried and "radio" in out and ha.posts == []

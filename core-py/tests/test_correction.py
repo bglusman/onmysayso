@@ -241,4 +241,4 @@ def test_failed_unsure_and_done_together_each_once() -> None:
     facts = TurnFacts("turn it all off", True, step=1)
     for i, out in enumerate((Failed("a"), Failed("b"), Unsure("c"), Changed("d"), Changed("e", "the timer is set"))):
         facts.add("home_assistant", {"request": str(i)}, out)
-    assert facts.report() == "Sorry, one of those didn't work. I'm not sure that went through. The rest went through. The timer is set."
+    assert facts.report() == "Sorry, two of those didn't work. I'm not sure one of those went through. Part of it did go through. The timer is set."

@@ -60,7 +60,7 @@ def run_audiobook_ask(ask: AudiobookAsk, call: Callable[[dict[str, object]], str
     if out.startswith("refused"):
         return None
     if isinstance(out, Unsure):
-        return "Sorry, I'm not sure whether it started playing."
+        return f"Sorry, {out.said}."
     if out.startswith("error: "):
         why = out.removeprefix("error: ").removesuffix(" Tell the user that reason.")
         return f"Sorry, I {why}" if why.startswith("could not") else f"Sorry, {why}."

@@ -47,6 +47,8 @@ WORDS: tuple[str, ...] = ("play", "pause", "resume", "skip", "music", "song", "a
 REFUSED_SEARCH = Failed("refused: no music search may leave the house on this turn (the conversation holds private content, or this voice may "
                         "not use the web); the speaker controls still work", "no music search may leave the house on this turn")
 REFUSED_BOOK = Failed("refused: audiobooks are played for an identified adult only", "I only play audiobooks for an adult I recognize")
+NO_BOOKS = Untried("error: audiobook playback is not turned on", "audiobooks are not turned on")
+EMPTY_LIBRARY = Untried("The audiobook library is empty.", "the audiobook library is empty")
 RECHECK_S = 60.0  # how long a "music is not set up" answer stands before the backend is looked at again
 _AUDIOBOOK = re.compile(r"\baudio ?books?\b", re.I)
 _BOOK_WORDS = re.compile(r"\b(?:books?|novel)\b", re.I)
@@ -246,7 +248,7 @@ class MediaTool:
             log.warning("media %s failed: %s (%s)", action, type(e).__name__, _log_reason(e))
             text = f"error: could not {action.replace('_', ' ')} in the {room}: {why}. Tell the user that reason."
             if getattr(e, "unsure", False):
-                return Unsure(text)
+                return Unsure(text, "I'm not sure whether it started playing" if action == "play" else "")
             # The reason may quote the query, which the model may have taken from what this turn must not say aloud.
             return Failed(text, name=str(args.get("query") or ""), named=f"that didn't work: {why}")
 
@@ -299,7 +301,7 @@ class MediaTool:
             self.check_music()
         elif self.config.music_backend == "none" or (self.config.music_backend == "spotify" and self.spotify is None):
             self.check_music()
-        return Failed(f"error: music isn't set up: {self.music_problem}. Tell the user music isn't set up yet, and why.",
+        return Untried(f"error: music isn't set up: {self.music_problem}. Tell the user music isn't set up yet, and why.",
                       f"music isn't set up: {self.music_problem}") if self.music_problem else ""
 
     # ------------------------------------------------------------------ helpers
@@ -311,7 +313,7 @@ class MediaTool:
             key = self.config.aliases.get(key, key)
             if key not in self.config.speakers:
                 return Untried(f"error: no speaker called {named.strip()[:40]!r}; the rooms are {', '.join(sorted(self.config.speakers))}",
-                              "I don't know that speaker")
+                              "I don't know that speaker", among="I don't know the speaker for {n} of those")
         else:
             key = _room_key(hint or "")
             if key not in self.config.speakers:
@@ -368,7 +370,8 @@ class MediaTool:
                     raise
                 log.warning("music lookup failed, playing the book instead: %s", _log_reason(e))
             if found is None and not hits:
-                return Failed(f"Spotify has nothing called {query}.", "Spotify has nothing by that name")
+                return Untried(f"Spotify has nothing called {query}.", "Spotify has nothing by that name",
+                               among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}")
         if hits:
             title = spoken_title(hits[0].title)
             if problem or (self.config.music_backend == "spotify" and (found is None or not found.exact)):
@@ -431,14 +434,14 @@ class MediaTool:
     def suggest_audiobooks(self) -> str:
         """A few books to choose from, as a sentence that can be spoken: the ones in progress, then new ones, then any."""
         if not self.config.audiobooks or self.abs is None:
-            return "error: audiobook playback is not turned on"
+            return NO_BOOKS
         going = self.abs.in_progress(3)
         recent, total = self.abs.recent(4)
         seen = {b.item_id for b in going}
         new = [b for b in recent if b.item_id not in seen][:2]
         extra = [b for b in self.abs.any_one(total) if b.item_id not in seen | {n.item_id for n in new}]
         if not going and not new and not extra:
-            return "The audiobook library is empty."
+            return EMPTY_LIBRARY
         parts = [f"You are part way through {_listed(going)}."] if going else []
         if new:
             parts.append(f"Newly added: {_listed(new)}.")
@@ -453,21 +456,23 @@ class MediaTool:
 
     def _play_audiobook(self, query: str, item_id: str, pick: bool, room: str, entity: str) -> str:
         if not self.config.audiobooks or self.abs is None:
-            return "error: audiobook playback is not turned on"
+            return NO_BOOKS
         if item_id:
             return self._start_book(item_id, query, room, entity)
         if not query:
             if not pick:
                 return self.suggest_audiobooks()
             chosen = self._pick_one()
-            return self._start_one_of(chosen, "", room, entity) if chosen else "The audiobook library is empty."
+            return self._start_one_of(chosen, "", room, entity) if chosen else EMPTY_LIBRARY
         hits = self._search_books(query)
         if not hits and (near := self.abs.search(query.rpartition(" by ")[0]) if " by " in query else []):
             return BookOffer("No book by that author, but there is this; ask if it is the one, then call again with kind=audiobook and "
                              "its item_id: " + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author}
                                                   for h in near[:3]]))
         if not hits:
-            return f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are."
+            return Untried(f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are.",
+                           "I didn't find that audiobook", among="I didn't find {n} of those audiobooks",
+                           name=query, named=f"I didn't find {query} among the audiobooks")
         return self._start_one_of(hits, query, room, entity)
 
     def _start_one_of(self, hits: list[AbsBook], query: str, room: str, entity: str) -> str:
@@ -499,6 +504,9 @@ class MediaTool:
             self.ha.media_call("media_player/media_seek", entity, {"seek_position": seek_s})
         except HaError as e:  # it plays all the same, only from an earlier place
             log.warning("audiobook seek failed: %s", _log_reason(e))
+            if e.unsure:
+                return Unsure(f"{playing}, but it is not known whether it skipped ahead to your place.",
+                              "it's playing, but I'm not sure I skipped ahead to your place")
             return Failed(f"{playing}, but I could not skip ahead to your place.", "it's playing, but I couldn't skip ahead to your place")
         book.keep_s = 0.0
         return self._done(f"{playing}, resuming at {int(seek_s + pb.track_start_s) // 60} minutes")
@@ -586,7 +594,7 @@ class MediaTool:
                 return Malformed("error: give a level from 0 to 100, or change up or down")
             cur = _attrs(self._state(entity)).get("volume_level")
             if not isinstance(cur, (int, float)):
-                return f"error: the {room} speaker did not report its volume"
+                return Untried(f"error: the {room} speaker did not report its volume", "that speaker doesn't say how loud it is")
             level = cur * 100 + (self.config.volume_step if change == "up" else -self.config.volume_step)
         pct = int(max(0, min(cap, round(level))))
         self.ha.media_call("media_player/volume_set", entity, {"volume_level": pct / 100})

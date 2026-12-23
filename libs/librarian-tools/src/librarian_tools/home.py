@@ -276,17 +276,17 @@ class HomeTool:
                             return RESTRICTED_AFFECTED
             targets = [t for t in out.get("targets") or [] if isinstance(t, str)]
             if not allow_people and any(t.split(".", 1)[0] in RESTRICTED_READ_DOMAINS for t in targets):
-                return REFUSED_PEOPLE  # the reply is about something this turn may not read
+                return Failed(REFUSED_PEOPLE, REFUSED_PEOPLE.said)  # the reply is about something this turn may not read; it was sent
         except Exception as e:  # noqa: BLE001 - reported to the model; type only (the request may be household content)
             if isinstance(e, TimeoutError) or getattr(e, "unsure", False):
                 return Unsure("error: Home Assistant took too long to answer, so it is not known whether that happened",
-                              UNANSWERED, name=name, named=name and f"I didn't hear back about {name}")
+                              UNANSWERED, among="I didn't hear back about {n} of those", name=name, named=name and f"I didn't hear back about {name}")
             return Failed(f"error: Home Assistant did not answer: {type(e).__name__}", name=name, named=name and f"that didn't work for {name}")
         said = f"{'done' if out['ok'] else 'failed'}: {out['speech']}".strip()
         if not out["ok"]:
             named = name and f"that didn't work for {name}"
             if out.get("code") in _MISSES:
-                return Untried(said, "I didn't find that", among="I didn't find one of those", name=name, named=named)
+                return Untried(said, "I didn't find that", among="I didn't find {n} of those", name=name, named=named)
             return Failed(said, name=name, named=named)
         if left := out.get("failed"):  # it did only a part, or none of it
             offered = {n for n, _ in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)}

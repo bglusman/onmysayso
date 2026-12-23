@@ -286,7 +286,9 @@ def dispatch_tool(
         return out
     if out.startswith(("error: unknown tool", "error: missing argument")):
         return Malformed(out)
-    return Failed(out, "I'm not allowed to do that on this turn" if out.startswith("refused") else "")
+    if out.startswith("refused"):
+        return Failed(out, "I'm not allowed to do that on this turn", among="I'm not allowed to do {n} of those on this turn")
+    return Failed(out)
 
 
 def _checked_dispatch(

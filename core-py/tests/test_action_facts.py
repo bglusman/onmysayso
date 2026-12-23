@@ -23,9 +23,10 @@ from household.action_facts import NO_ACTION, TurnFacts  # noqa: E402
 from household.authority import TOOL_CAP, may_change  # noqa: E402
 from household import brain  # noqa: E402
 from household.llm import AbortableOpenAIToolChat, BrainError  # noqa: E402
+from household.listening import ListeningRequest  # noqa: E402
 from librarian_tools import media  # noqa: E402
 from librarian_tools.home import HomeTool  # noqa: E402
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Untried  # noqa: E402
+from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried  # noqa: E402
 from librarian_tools.tools import BY_NAME  # noqa: E402
 
 DEVICES = {"light.office_spots": "Office Lights", "light.kitchen": "Kitchen Lights", "light.game": "Game Room Lights",
@@ -217,7 +218,7 @@ def test_a_forgotten_note_is_a_success_too(tmp_path: Path) -> None:  # F3
 @pytest.mark.parametrize("call,told", [
     (("call", "forget", {"what": "porch light"}), "I found nothing like that to forget"), (("call", "cancel_timer", {}), "no such timer was running")])
 def test_nothing_to_change_is_not_a_success(tmp_path: Path, call: Any, told: str) -> None:
-    assert talk(tmp_path, model_for(call, then="I've done that."), "drop it")[0] == f"Sorry, {told}."
+    assert talk(tmp_path, model_for(call, then="I've done that."), "drop it")[0] == f"Sorry, {told}. I've done that."
 
 
 @pytest.mark.parametrize("query", ["", "a"])
@@ -279,7 +280,7 @@ def test_the_home_tool_has_no_label_to_fill_in() -> None:  # F1
 def test_an_unrelated_success_does_not_hide_a_failure(tmp_path: Path) -> None:  # F2
     model = in_turn(("call", "cancel_timer", {"label": "pasta"}), ask("turn off the bedroom fan"), "I did both.")
     said, _, _ = talk(tmp_path / "timer", model, "cancel the pasta timer and turn off the bedroom fan")
-    assert said == "Sorry, one timer I looked for wasn't running. The bedroom fan did change."
+    assert said == "Sorry, no timer called pasta was running. The bedroom fan did change."
     model = in_turn(("call", "set_timer", {"seconds": 300}), "Done, the lights are off and your timer is set.")
     said, _, _ = talk(tmp_path / "route", model, "turn off the office lights", ha=Home(fails="office"))
     assert said == "Sorry, that didn't work for the office lights. The timer is set."
@@ -311,15 +312,15 @@ def test_a_slip_that_is_put_right_costs_the_answer_nothing(tmp_path: Path, bad: 
 def test_a_program_that_broke_off_after_a_change_is_not_a_slip(tmp_path: Path) -> None:  # F3
     broke = ("call", "run_program", {"code": 'call("home_assistant", {request = "turn off the office lights"})\nerror("boom")'})
     model = in_turn(broke, ("call", "run_program", {"code": "print('on')"}), "All done.")
-    assert talk(tmp_path, model, "do my routine", programs={})[0] == "Sorry, that stopped before it was finished. The rest went through."
+    assert talk(tmp_path, model, "do my routine", programs={})[0] == "Sorry, that stopped before it was finished. Part of it did go through."
 
 
 @pytest.mark.parametrize("missed,word,better,told", [
     ("kill the office lights", "kill", "turn off the office lights", "The office lights did change."),  # the accepted price: one sentence more
     ("turn off the porch light", "porch", "turn off the kitchen lights", "The kitchen lights did change."),
-    ("turn off the bedroom fan", "fan", "turn off the bedroom lamp", "The rest went through."),
+    ("turn off the bedroom fan", "fan", "turn off the bedroom lamp", "Part of it did go through."),
     ("turn off the fan", "fan", "turn off the kitchen lights", "The kitchen lights did change."),
-    ("turn off the porch light for me", "porch", "turn off the kitchen for me", "The rest went through.")])
+    ("turn off the porch light for me", "porch", "turn off the kitchen for me", "Part of it did go through.")])
 def test_what_was_not_found_is_told_whatever_else_worked(tmp_path: Path, missed: str, word: str, better: str, told: str) -> None:
     said, _, _ = talk(tmp_path, in_turn(ask(missed), ask(better), "Both are off."), "make it dark in the kitchen and the office lights too", ha=Misses(word))
     assert said == "Sorry, I didn't find one of those. " + told
@@ -336,7 +337,7 @@ class Switch(Home):
     (("call", "office_light", {"on": False}), ("call", "office_light", {"on": True}), "blink the office light for me",
      "Sorry, one of those didn't work. The office light did change."),
     (("call", "set_timer", {"seconds": 172800, "label": "bread"}), ("call", "set_timer", {"seconds": 300, "label": "eggs"}),
-     "time the bread for two days and the eggs for five minutes", "Sorry, I can't set a timer of that length. The timer is set."),
+     "time the bread for two days and the eggs for five minutes", "Sorry, I can't set one of those timers. The timer is set."),
     (("call", "media", {"action": "play", "kind": "music", "query": "jazz", "room": "attic"}), ("call", "media", {"action": "now_playing"}),
      "play some jazz in the attic", "Sorry, I don't know that speaker. It is done.")])
 def test_a_different_call_makes_up_for_nothing(tmp_path: Path, first: Any, then: Any, command: str, told: str) -> None:
@@ -431,11 +432,13 @@ class Speaker(Home):
         return (self.status, "boom") if self.service in path else super()._answer(method, path, body)
 
 
+class PartWay(Library):
+    def _answer(self, method: str, path: str, body: Any) -> Any:
+        out = super()._answer(method, path, body)
+        return {**out, "currentTime": 40} if path.split("?")[0].endswith("/play") else out
+
+
 def test_a_book_that_plays_from_an_earlier_place_is_told_so(tmp_path: Path) -> None:
-    class PartWay(Library):
-        def _answer(self, method: str, path: str, body: Any) -> Any:
-            out = super()._answer(method, path, body)
-            return {**out, "currentTime": 40} if path.split("?")[0].endswith("/play") else out
     model = in_turn(("call", "media", {"action": "play", "kind": "audiobook", "query": "Piranesi"}), "Playing Piranesi.")
     assert talk(tmp_path / "model", model, "i fancy hearing piranesi", ha=Speaker("media_seek", 500), library=PartWay())[0] == (
         "Sorry, it's playing, but I couldn't skip ahead to your place.")
@@ -446,6 +449,95 @@ def test_a_book_that_plays_from_an_earlier_place_is_told_so(tmp_path: Path) -> N
 def test_a_book_that_may_have_started_is_not_said_to_have_failed(tmp_path: Path) -> None:  # F7
     said, asked, _ = talk(tmp_path, in_turn("x"), "pick an audiobook for me", ha=Speaker("play_media", 504), library=Library())
     assert (said, asked) == ("Sorry, I'm not sure whether it started playing.", 0)
+
+
+# ------------------------------------------------------------------------------------------ more
+
+
+THANKS = "Merci is French for thank you."
+
+
+@pytest.mark.parametrize("call,command,told", [
+    (("call", "media", {"action": "play", "kind": "audiobook", "query": "Dune"}), "play Dune the audiobook", "I didn't find Dune among the audiobooks"),
+    (("call", "media", {"action": "play", "kind": "audiobook", "query": "Dune"}), "play that one about the desert", "I didn't find that audiobook"),
+    (("call", "cancel_timer", {"label": "pasta"}), "cancel the pasta timer and say thanks in french", "no timer called pasta was running"),
+    (("call", "cancel_timer", {}), "drop the timer and say thanks in french", "no such timer was running"),
+    (("call", "forget", {"what": "porch"}), "forget about the porch and say thanks in french", "I found nothing about porch to forget"),
+    (("call", "forget", {"what": "porch"}), "forget it and say thanks in french", "I found nothing like that to forget"),
+    (("call", "questions_game", {"action": "stop"}), "that will do, say thanks in french", "no game was running")])
+def test_what_was_not_found_leaves_the_answer_standing(tmp_path: Path, call: Any, command: str, told: str) -> None:
+    said, asked, _ = talk(tmp_path, in_turn(call, THANKS), command, library=Library())
+    assert (said, asked) == (f"Sorry, {told}. {THANKS}", 3)  # after its one chance to do it another way
+
+
+@pytest.mark.parametrize("call,command,hint,told", [
+    (("call", "remember", {"fact": "x"}), "remember it and say thanks in french", "few caps", "I'm not allowed to do that on this turn"),
+    (ask("unlock the front door"), "unlock the front door and say thanks in french", None, "I may not control locks and covers on this turn"),
+    (("call", "set_timer", {"seconds": 60}), "set a timer and say thanks in french", "private",
+     "timers are not available on a private or off-the-record turn"),
+    (("call", "remember", {"fact": "x"}), "remember it and say thanks in french", "off_the_record", "this turn is off the record, so nothing was stored")])
+def test_a_refusal_leads_to_no_second_try_and_costs_the_answer_to_the_rest(
+        tmp_path: Path, call: Any, command: str, hint: str | None, told: str) -> None:
+    said, asked, home = talk(tmp_path, in_turn(call, THANKS, choice=OFFICE), command, hint=None if hint == "few caps" else hint,
+                              caps=["LOCAL_ANSWER", "TIMERS"] if hint == "few caps" else None)
+    assert said == f"Sorry, {told}."  # the known cost: THANKS is lost, and so would be "It's open."
+    assert (asked, home.asked) == (2, [])
+
+
+def test_two_misses_are_not_told_as_one(tmp_path: Path) -> None:
+    ha = Misses("porch")
+    model = in_turn(ask("turn off the porch light"), ask("turn on the porch fan"), OFFICE, "All done.")
+    assert talk(tmp_path / "two", model, "make it dark", ha=ha)[0] == "Sorry, I didn't find two of those. Part of it did go through."
+    model = in_turn(ask("turn off the porch light"), ask("Turn off porch light"), OFFICE, "All done.")
+    assert talk(tmp_path / "same", model, "make it dark", ha=Misses("porch"))[0] == "Sorry, I didn't find one of those. Part of it did go through."
+    model = in_turn(("call", "cancel_timer", {"label": "pasta"}), ("call", "cancel_timer", {"label": "rice"}), ("call", "set_timer", {"seconds": 60}), "Done.")
+    said, _, _ = talk(tmp_path / "named", model, "cancel pasta and rice and give me a minute")
+    assert said == "Sorry, no timer called pasta was running. No timer called rice was running. The timer is set."
+
+
+def test_equal_failures_are_counted_beside_a_success() -> None:
+    def report(*outs: Any) -> str:
+        facts = TurnFacts("x", True, step=1)
+        for i, out in enumerate(outs):
+            facts.add("home_assistant", {"request": str(i)}, out)
+        return facts.report()
+    done = Changed("done", "the timer is set")
+    assert report(Failed("a"), Failed("b")) == "Sorry, that didn't work."  # nothing else happened: "that" is all of it
+    assert report(Failed("a"), Failed("b"), done) == "Sorry, two of those didn't work. The timer is set."
+    assert report(*[Unsure("a")] * 3, done) == "Sorry, I'm not sure three of those went through. The timer is set."
+    facts = TurnFacts("x", True, step=1)
+    for out in (Unsure("a"), Untried("b", "I didn't find that")):  # the same call, twice: it may still have happened the first time
+        facts.add("home_assistant", {"request": "x"}, out)
+    assert facts.report() == "Sorry, I'm not sure that went through. I didn't find that."
+    assert report(*[Failed("a")] * 7, done) == "Sorry, several of those didn't work. The timer is set."
+
+
+@pytest.mark.parametrize("status,told,route", [
+    (500, "it's playing, but I couldn't skip ahead to your place", "speaker, but I could not skip ahead to your place."),
+    (504, "it's playing, but I'm not sure I skipped ahead to your place", "Sorry, it's playing, but I'm not sure I skipped ahead to your place.")])
+def test_a_skip_that_was_not_answered_may_have_happened(tmp_path: Path, status: int, told: str, route: str) -> None:
+    model = in_turn(("call", "media", {"action": "play", "kind": "audiobook", "query": "Piranesi"}), "Playing Piranesi.")
+    said, _, _ = talk(tmp_path / "model", model, "i fancy hearing piranesi", ha=Speaker("media_seek", status), library=PartWay())
+    assert said == f"Sorry, {told}."
+    said, _, _ = talk(tmp_path / "route", in_turn("x"), "pick an audiobook for me", ha=Speaker("media_seek", status), library=PartWay())
+    assert said.endswith(route)
+
+
+def test_only_the_same_tool_is_the_same_call() -> None:
+    facts = TurnFacts("x", True, step=1)
+    facts.add("remember", {"what": "the porch"}, Failed("error: disk full"))
+    facts.add("forget", {"what": "the porch"}, Changed("done"))
+    assert facts.failed
+
+
+def test_a_program_that_breaks_before_it_did_anything_has_tried_nothing(tmp_path: Path) -> None:
+    broke = ("call", "run_program", {"code": 'error("boom")'})
+    model = in_turn(broke, ("call", "run_program", {"code": "print('on')"}), THANKS)
+    assert talk(tmp_path, model, "do my routine", programs={})[0] == "Sorry, that stopped before it was finished. " + THANKS
+
+
+def test_an_unknown_listening_mode_is_malformed() -> None:
+    assert isinstance(ListeningRequest().run({"mode": "sometimes"}), Malformed)
 
 
 # ------------------------------------------------------------------------------------------ who declares what
@@ -503,7 +595,7 @@ def test_a_malformed_call_is_cleared_by_a_later_step_of_the_same_tool() -> None:
             facts.add(name, {"action": "pause"}, out)
         return facts
     assert not facts_after(Malformed, (2, "media", "Nothing is playing.")).failed
-    assert facts_after(Malformed, (1, "media", Changed("Paused"))).report() == "Sorry, one of those didn't work. The rest went through."
+    assert facts_after(Malformed, (1, "media", Changed("Paused"))).report() == "Sorry, one of those didn't work. Part of it did go through."
     assert facts_after(Malformed, (2, "media", "error: no")).failed and facts_after(Malformed, (2, "set_timer", Changed("x"))).failed
     assert not facts_after(Malformed, (2, "set_timer", Changed("x")), text="error: unknown tool 'media'").failed
     for kind in (Untried, Failed):

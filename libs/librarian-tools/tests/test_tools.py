@@ -180,3 +180,17 @@ def test_the_clients_that_carry_a_credential_share_one_opener_that_follows_no_re
     from librarian_tools import audiobookshelf, ha, spotify
 
     assert audiobookshelf.AbsClient.opener is ha.no_redirect_open and spotify.SpotifyClient.opener is ha.no_redirect_open
+
+
+@pytest.mark.parametrize("code", [100, 302, 307, 400, 500])
+def test_only_a_2xx_answer_through_curl_is_a_success(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    from librarian_tools import audiobookshelf, ha
+
+    for module, client in ((ha, ha.HaClient(token="t", url="http://ha.invalid", via_curl=True)),
+                           (audiobookshelf, audiobookshelf.AbsClient("http://abs.invalid", "t", via_curl=True))):
+        call = client._req if isinstance(client, ha.HaClient) else client._call
+        monkeypatch.setattr(module, "curl", lambda *a: (204, "{}"))
+        call("GET", "/x")
+        monkeypatch.setattr(module, "curl", lambda *a: (code, "{}"))
+        with pytest.raises((ha.HaError, audiobookshelf.AbsError)):
+            call("GET", "/x")

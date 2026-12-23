@@ -91,7 +91,7 @@ class AbsClient:
         try:
             if self.via_curl:
                 code, raw = curl(method, url, headers, data, self.timeout)
-                if code >= 300:
+                if not 200 <= code < 300:
                     raise AbsError(f"{where}: http {code}", http_reason(SERVER, code, ""))
             else:
                 req = urllib.request.Request(url, method=method, data=data.encode() if data is not None else None, headers=headers)

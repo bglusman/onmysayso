@@ -104,7 +104,8 @@ def _set_timer(c: ToolContext, a: dict[str, Any]) -> str:
     except (TypeError, ValueError, OverflowError):
         return Malformed("error: seconds must be a whole number", "the timer isn't set")
     if s <= 0 or s > MAX_TIMER_S:
-        return Untried(f"error: seconds must be between 1 and {MAX_TIMER_S}", "I can't set a timer of that length")
+        return Untried(f"error: seconds must be between 1 and {MAX_TIMER_S}", "I can't set a timer of that length",
+                       among="I can't set {n} of those timers")
     c.assistant.timers.set(s, a.get("label") or "")
     return Changed(f"Timer set for {describe_duration(s)}.", "the timer is set")
 
@@ -114,11 +115,12 @@ def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 def _cancel_timer(c: ToolContext, a: dict[str, Any]) -> str:
-    label = a.get("label")
+    label = str(a.get("label") or "")
     n = c.assistant.timers.cancel_label(label) if label else c.assistant.timers.cancel_all()
-    return Changed(f"Cancelled {n} timer{'s' if n != 1 else ''}.", "the timer is cancelled") if n else Failed(
-        "No matching timers were running.", "no such timer was running",
-        among="one timer I looked for wasn't running")
+    if n:
+        return Changed(f"Cancelled {n} timer{'s' if n != 1 else ''}.", "the timer is cancelled")
+    return Untried("No matching timers were running.", "no such timer was running", among="I found no timer for {n} of those",
+                   name=label, named=label and f"no timer called {label} was running")
 
 
 # ------------------------------------------------------------------------------------------- home
@@ -388,9 +390,10 @@ def _forget(c: ToolContext, a: dict[str, Any]) -> str:
     what = str(a["what"])
     # local=c.private: a hosted turn may only forget (and so only learn of) household-visible items.
     n = c.memory.forget({"query": what}, Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest))
-    return Changed(f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}.", "I've forgotten that") if n else Failed(
-        f"Nothing matched {what!r}.", "I found nothing like that to forget",
-        among="I didn't find one of the things to forget")
+    if n:
+        return Changed(f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}.", "I've forgotten that")
+    return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
+                   name=what, named=f"I found nothing about {what} to forget")
 
 
 def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
