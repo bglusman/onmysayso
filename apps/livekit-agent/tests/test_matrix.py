@@ -1719,6 +1719,226 @@ async def test_a_microphone_republished_while_the_first_lookup_is_pending_is_ann
     assert len(announced) == 1 and streams[0].closed and not streams[1].closed  # one live stream, the newest
 
 
+# ---------------------------------------------------------------------------------------------- direct-message calls
+
+DM = "!dm:example.test"
+FRIEND = "@friend:example.test"
+
+
+def dm_invite(sender=FRIEND, direct=True, room=DM):
+    return {"next_batch": "s1", "rooms": {"invite": {room: {"invite_state": {"events": [
+        {"type": "m.room.member", "sender": sender, "state_key": BOT, "content": {"membership": "invite", "is_direct": direct}}]}}}}}
+
+
+def dm_watcher(url, tmp_path, accept=(FRIEND,), auto=True, **kw):
+    w = watcher(url, accept_dm_from=list(accept), dm_auto_allow=auto, **kw)
+    w._state_path = tmp_path / "matrix-dm-rooms.json"
+    w._load_learned()
+    return w
+
+
+async def run_watcher(w, secs=0.3):
+    task = asyncio.create_task(w.run())
+    await asyncio.sleep(secs)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def test_dm_settings_default_to_off_and_are_validated():
+    m = mcfg()
+    assert m.accept_dm_from == () and m.dm_auto_allow is False and m.display_name is None
+    m = mcfg(accept_dm_from=[FRIEND], dm_auto_allow=True, display_name="Librarian")
+    assert m.accept_dm_from == (FRIEND,) and m.dm_auto_allow and m.display_name == "Librarian"
+    with pytest.raises(ConfigError, match="accept_dm_from"):
+        mcfg(accept_dm_from=["friend"])
+    with pytest.raises(ConfigError, match="dm_auto_allow"):
+        mcfg(dm_auto_allow="maybe")
+
+
+async def test_a_direct_invite_from_a_listed_account_is_accepted_and_the_room_learned(tmp_path):
+    hs = FakeHomeserver()
+    hs.syncs = [dm_invite()]
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path)
+        await run_watcher(w)
+        assert hs.joins == [DM] and DM in w.rooms
+        again = dm_watcher(url, tmp_path)  # a restart: remembered from the state file, not from the site file
+        assert DM in again.rooms and DM not in mcfg(url).rooms
+        hs.state[DM].append(member(FRIEND, "BD"))
+        await again.evaluate(DM)
+        assert [s.room_id for s in SpySession.created] == [DM]  # a call in the DM is joined like one in a listed room
+        await again.shutdown()
+    assert json.loads((tmp_path / "matrix-dm-rooms.json").read_text())["dm_rooms"] == [DM]
+
+
+@pytest.mark.parametrize("sender,direct,accept,auto", [
+    ("@mallory:example.test", True, (FRIEND,), True),  # not a listed account
+    (FRIEND, False, (FRIEND,), True),                    # a listed account, but not a direct chat
+    (FRIEND, True, (), True),                           # the default: nobody is listed
+    (FRIEND, True, (FRIEND,), False),                    # listed, but rooms are not learned automatically
+])
+async def test_other_invites_are_not_accepted(tmp_path, sender, direct, accept, auto):
+    hs = FakeHomeserver()
+    hs.syncs = [dm_invite(sender, direct)]
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path, accept=accept, auto=auto)
+        await run_watcher(w)
+        assert hs.joins == [] and DM not in w.rooms
+        await w.evaluate(DM)
+        assert SpySession.created == [] and not [c for c in hs.calls if DM in c["path"]]
+
+
+async def test_an_encrypted_direct_chat_is_refused_with_one_explanation_in_the_room(tmp_path):
+    hs = FakeHomeserver()
+    hs.state[DM] = [power(), event("m.room.encryption", FRIEND, {"algorithm": "m.megolm.v1.aes-sha2"})]
+    hs.syncs = [dm_invite(), dm_invite()]
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path)
+        await run_watcher(w, 0.5)
+        notes = [c for c in hs.calls if c["method"] == "PUT" and f"/rooms/{DM}/send/m.room.message/" in c["path"]]
+        assert DM not in w.rooms and len(notes) == 1  # asked twice, told once
+        assert notes[0]["json"]["msgtype"] == "m.notice" and "encrypted" in notes[0]["json"]["body"]
+        again = dm_watcher(url, tmp_path)
+        hs.syncs = [dm_invite()]
+        await run_watcher(again, 0.3)
+        assert len([c for c in hs.calls if "/send/m.room.message/" in c["path"]]) == 1  # not after a restart either
+        assert DM not in again.rooms
+
+
+async def test_a_listed_account_that_invited_somebody_else_does_not_vouch_for_the_room(tmp_path):
+    """The invite state can hold other people's member events: only the one that invites the agent says who invited it."""
+    hs = FakeHomeserver()
+    sync = dm_invite("@mallory:example.test")
+    sync["rooms"]["invite"][DM]["invite_state"]["events"].insert(0, {
+        "type": "m.room.member", "sender": FRIEND, "state_key": "@mallory:example.test",
+        "content": {"membership": "invite", "is_direct": True}})
+    hs.syncs = [sync]
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path)
+        await run_watcher(w)
+        assert hs.joins == [] and DM not in w.rooms
+
+
+def learned_dm(tmp_path):
+    """The state file of an earlier run in which FRIEND's direct chat was accepted."""
+    (tmp_path / "matrix-dm-rooms.json").write_text(json.dumps({"dm_rooms": [DM], "explained": []}))
+
+
+@pytest.mark.parametrize("accept", [(), ("@other:example.test",)])
+async def test_a_learned_direct_chat_stops_working_when_its_account_is_no_longer_listed(tmp_path, accept):
+    hs = FakeHomeserver()
+    hs.state[DM] = [power(), member(FRIEND, "FD")]
+    async with serve(hs) as url:
+        learned_dm(tmp_path)
+        w = dm_watcher(url, tmp_path, accept=accept)
+        await w.evaluate(DM)
+        assert SpySession.created == []
+        await w.shutdown()
+
+
+async def test_only_a_listed_account_can_start_a_call_in_a_direct_chat(tmp_path):
+    hs = FakeHomeserver()
+    hs.state[DM] = [power(), member("@guest:example.test", "GD")]  # somebody the listed account let into the chat
+    async with serve(hs) as url:
+        learned_dm(tmp_path)
+        w = dm_watcher(url, tmp_path)
+        await w.evaluate(DM)
+        assert SpySession.created == []
+        hs.state[DM].append(member(FRIEND, "FD"))
+        await w.evaluate(DM)
+        assert [s.room_id for s in SpySession.created] == [DM]
+        hs.state[DM] = [power(), member("@guest:example.test", "GD")]  # the listed account hangs up, the guest stays on
+        await w.evaluate(DM)
+        assert SpySession.created[0].stop.is_set()
+        await w.shutdown()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_a_direct_chat_whose_state_cannot_be_read_after_joining_is_not_lost(tmp_path, encrypted):
+    hs = FakeHomeserver()
+    hs.syncs = [dm_invite()]  # after the join the invite is never sent again
+    hs.state[DM] = [power(), member(FRIEND, "FD")]
+    if encrypted:
+        hs.state[DM].append(event("m.room.encryption", FRIEND, {"algorithm": "m.megolm.v1.aes-sha2"}))
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path, allow_unencrypted_rooms=True)
+        real, failed = w._c.room_state, []
+
+        async def flaky(room_id):
+            if not failed:
+                failed.append(room_id)
+                raise MatrixError("transient", 500)
+            return await real(room_id)
+
+        w._c.room_state = flaky
+        if encrypted:
+            w._factory = CallSession
+        await run_watcher(w)
+        assert failed == [DM]
+        if encrypted:  # refused at the call, as for a chat encrypted later
+            assert not [c for c in hs.calls if "get_token" in c["path"]]
+        else:
+            assert [s.room_id for s in SpySession.created] == [DM]
+        assert DM in dm_watcher(url, tmp_path).rooms  # also after a restart
+
+
+async def test_a_direct_chat_encrypted_after_it_was_accepted_is_refused_at_the_call(tmp_path):
+    hs = FakeHomeserver()
+    hs.state[DM] = [power(), member(FRIEND, "FD"), event("m.room.encryption", FRIEND, {"algorithm": "m.megolm.v1.aes-sha2"})]
+    async with serve(hs) as url:
+        learned_dm(tmp_path)
+        w = dm_watcher(url, tmp_path, allow_unencrypted_rooms=True)
+        w._factory = CallSession
+        await w.evaluate(DM)
+        await asyncio.sleep(0.2)
+        assert w.in_calls == set() and not [c for c in hs.calls if "get_token" in c["path"]]
+        await w.shutdown()
+
+
+async def test_the_display_name_is_set_only_when_it_differs(tmp_path):
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        w = watcher(url, display_name="Librarian")
+        await run_watcher(w, 0.2)
+        assert hs.displayname == {BOT: "Librarian"}
+        n = len([c for c in hs.calls if c["method"] == "PUT" and "displayname" in c["path"]])
+        await run_watcher(watcher(url, display_name="Librarian"), 0.2)
+        assert len([c for c in hs.calls if c["method"] == "PUT" and "displayname" in c["path"]]) == n  # already right
+    hs2 = FakeHomeserver()
+    async with serve(hs2) as url:
+        await run_watcher(watcher(url), 0.2)
+        assert not [c for c in hs2.calls if "displayname" in c["path"]]  # not configured: not touched
+
+
+async def test_sync_sees_every_room_only_when_direct_chats_are_accepted(tmp_path):
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        await run_watcher(dm_watcher(url, tmp_path), 0.2)
+        flt = json.loads([c for c in hs.calls if c["path"].endswith("/sync")][0]["query"]["filter"])
+        assert "rooms" not in flt["room"]
+        hs.calls.clear()
+        await run_watcher(watcher(url), 0.2)
+        flt = json.loads([c for c in hs.calls if c["path"].endswith("/sync")][0]["query"]["filter"])
+        assert flt["room"]["rooms"] == [ROOM]
+
+
+async def test_a_direct_room_the_agent_makes_is_unencrypted_and_learned_by_a_running_watcher(tmp_path):
+    from livekit_agent.matrix_main import make_direct_room
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        w = dm_watcher(url, tmp_path)
+        c = MatrixClient(url, TOKEN)
+        room = await make_direct_room(mcfg(url, accept_dm_from=[FRIEND]), c, FRIEND, w._state_path)
+        await c.close()
+        body = hs.created[0]
+        assert body["is_direct"] is True and body["invite"] == [FRIEND] and not any(
+            e.get("type") == "m.room.encryption" for e in body.get("initial_state", []))
+        w._load_learned()  # what the running watcher does when it sees a room it does not know
+        assert room in w.rooms
+        with pytest.raises(ConfigError):
+            await make_direct_room(mcfg(url, accept_dm_from=[FRIEND]), MatrixClient(url, TOKEN), "@mallory:example.test", w._state_path)
+
+
 # ---------------------------------------------------------------------------------------------- room v12 and Tuwunel MSC4143
 
 async def test_tuwunel_transports_discovery_connects_the_call_session_to_the_advertised_sfu():

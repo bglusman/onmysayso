@@ -16,19 +16,19 @@ import re
 import time
 import uuid
 from pathlib import Path
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from librarian_voice.speakerid.access import Cap, TurnAccess
 from librarian_voice.speakerid.policy import Decision, Tier
 from librarian_voice.transport.access import access_for
-from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy
+from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy, count_real_words, echo_words
 from librarian_voice.transport.child_training import ChildTraining
 from librarian_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, prune_old_calls, recording_status
 from librarian_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, wants_detail)
-from librarian_voice.transport.segment import EnergyVad, Segmenter, VoiceActivity
+from librarian_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from librarian_voice.transport.types import Speaker, SpeakerStream, Transport, TurnCheck
 from librarian_voice.transport.wake_gate import LISTENING_MODES, WakeGate
 
@@ -39,12 +39,13 @@ REST_TTL_S = 90.0  # the part of a long reply held back for "go on" is forgotten
 NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a short window needs no wake phrase
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
+BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
+BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
 QUEUE = 4  # finished utterances waiting for one speaker; more are dropped (and counted in the log)
 ENGAGED_TTL_S = 30.0  # speech that interrupted a game's countdown counts as the player's answer for this long
 ECHO_MIN_WORDS, ECHO_SHARE = 3, 0.8  # speech over a reply that is 3+ words, 80% of them the reply's own, is its echo
 ECHO_QUESTION_COVERAGE = 0.6  # a reply that asked something is answered in its own words ("the kitchen light"): speech is its echo only if it repeats most of the question
 REST_MIN_SCORE = 0.6  # "go on" is spoken only for a voice check at least this good (the core's reidentify_min_score default)
-_ECHO_WORD = re.compile(r"[a-z0-9']+")
 _MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _MD_HEADING = re.compile(r"^[ \t]*#{1,6}[ \t]+")
 _MD_BULLET = re.compile(r"^[ \t]*[-*\u2022][ \t]+")
@@ -76,10 +77,6 @@ def plain_speech(text: str) -> str:
     return " ".join(lines) if lines else text.strip()
 
 
-def _echo_words(text: str) -> list[str]:
-    return [w.strip("'") for w in _ECHO_WORD.findall(text.lower()) if w.strip("'")]
-
-
 @dataclass
 class _Turn:
     caps: Cap  # what the turn was allowed to do: a later turn at a lower tier never sees it (same rule as the shim's context guard)
@@ -90,7 +87,23 @@ class _Turn:
 SYNTH_LEAD_S = 1.0  # how long before the audio runs out the next early sentence is synthesized
 
 
-class _EarlyReply:
+class _Talk:
+    """One thing the assistant says, in one playback or (``_EarlyReply``) several. ``cut``: it was interrupted, so what is
+    left of it is not said, even when the word check answers between two of its playbacks."""
+
+    cut = False
+
+
+@dataclass(eq=False)
+class _Spoken:
+    """One playback of a reply: what its echo sounds like."""
+
+    talk: _Talk
+    words: list[str]  # in order; a reply that is still arriving adds to them
+    asked: bool = False  # it asked a question: its answer reuses its words
+
+
+class _EarlyReply(_Talk):
     """Speaks the start of a reply while the brain is still working on the rest (``stream_first_sentence``).
 
     The first sentence is spoken as soon as it is complete. While its audio plays, the rest (cut to the word budget by the
@@ -173,11 +186,13 @@ class _EarlyReply:
         first = True
         while True:
             async with self._core._floor:
+                if self.cut:
+                    return False
                 if not (interim and self._out_of_date()):
                     if first:
                         self._mark("tts_start")
                     heard = await self._core._speak(
-                        self._transport, "", pieces=self._source(part),
+                        self._transport, "", pieces=self._source(part), talk=self,
                         first_audio=(lambda: self._mark("tts_first_audio")) if first else None,
                         first_queued=(lambda: self._mark("tts_first_queued")) if first else None)
                     first = False
@@ -222,6 +237,49 @@ class _EarlyReply:
             self._final = ""
             self._news.set()
         await asyncio.gather(self._task, return_exceptions=True)
+
+
+@dataclass
+class _Heard:
+    """A finished utterance on its way to a turn."""
+
+    pcm: bytes
+    speech_end: float
+    endpoint: float
+    echo_of: Collection[_Spoken]  # if it began under a reply: that one and any later one it was heard over
+    text: str | None = None  # its transcript, when the word check already needed one
+
+
+@dataclass
+class _Overlap:
+    """The utterance in progress and the replies it is heard over. It belongs to the utterance: a reply that starts later
+    changes nothing of what is known, it can only be added."""
+
+    began: _Spoken | None = None  # the reply that was playing when it began
+    later: list[_Spoken] = field(default_factory=list)  # other replies it was long enough to cut (the policy's call)
+    confirmed: bool = False  # it holds words: it has cut a reply and is a turn whatever a later transcript says
+    next_ms: int = 0  # speech over the playing reply it needs before it is transcribed again
+    check: asyncio.Task[None] | None = None  # the transcription of what was said so far
+
+    @property
+    def replies(self) -> list[_Spoken]:
+        return [self.began, *self.later] if self.began is not None else self.later
+
+
+class _VoiceMeter:
+    """The segmenter's voice detector with the speech model listening beside it while ``on``: ``ms`` is how much of the
+    utterance in progress the model called a voice. Energy alone cannot tell a voice from a tap or a chair."""
+
+    def __init__(self, vad: VoiceActivity, model: VoiceActivity | None) -> None:
+        self._vad, self._model, self.on, self.ms = vad, model, False, 0
+
+    def is_speech(self, frame: bytes) -> bool:
+        if self.on and self._model is not None and self._model.is_speech(frame):
+            self.ms += FRAME_MS
+        return self._vad.is_speech(frame)
+
+    def heard(self, ms: int) -> bool:
+        return self._model is None or self.ms >= ms
 
 
 class Transcriber(Protocol):
@@ -283,7 +341,8 @@ class VoiceCore:
                  game_timeout_s: float = 8.0, wake_gate: WakeGate | None = None,
                  reply_target_words: int | None = None, reply_absolute_words: int | None = None,
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
-                 stream_first_sentence: bool = False) -> None:
+                 stream_first_sentence: bool = False, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
+                 voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS) -> None:
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = transcriber, synthesizer, brain, voice_id
         self._turn_checker, self._keep_history = turn_checker, keep_history
@@ -306,10 +365,15 @@ class VoiceCore:
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
         self._history: dict[str, list[_Turn]] = {}  # by authenticated account, so a republished microphone keeps its context
         self._playback: asyncio.Task[None] | None = None
+        self._spoken = _Spoken(_Talk(), [])  # what is being said, or was last
         self._play_start: float | None = None
         self._play_gen = 0
         self._play_s = 0.0  # seconds of audio queued in this playback
         self._ignore_ms = int(getattr(self._policy, "ignore_ms", 0))
+        # With barge_words > 0 what the policy calls a barge-in is only a candidate: the reply plays on while the overlap is
+        # transcribed, and is cut only by a voice (at least barge_voice_ms, by the speech model) saying that many real words.
+        self._barge_words, self._barge_verify_ms = barge_words, barge_verify_ms
+        self._voice_gate, self._barge_voice_ms = voice_gate, barge_voice_ms
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._turn_seq = 0
         self._game_timeout_s = game_timeout_s
@@ -320,8 +384,6 @@ class VoiceCore:
         self._game_generation = 0
         self._game_sleeping = False
         self._engaged: tuple[str, float] | None = None  # (speaker, expiry): speech that interrupted their game countdown
-        self._echo_words: frozenset[str] = frozenset()  # words of the reply last spoken, to spot its echo in the STT
-        self._echo_asked = False  # that reply asked a question: its answer reuses its words
         # Listening mode for THIS call only (a new call builds a new core): "always" unless the site asks for a wake word.
         self._gate = wake_gate if wake_gate is not None else WakeGate()
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
@@ -370,19 +432,16 @@ class VoiceCore:
         return self._game_timer_identity == identity
 
     @staticmethod
-    def _is_echo(text: str, echo_of: tuple[frozenset[str], bool] | None) -> bool:
-        """The speech began under a playing reply and is (nearly) that reply's words: the room's echo, not a person.
-        ``echo_of`` is the reply that was playing when the utterance ended (its words, and whether it asked a question),
-        None when the speech did not begin under a reply: only speech that overlapped playback counts, so someone repeating
+    def _is_echo(text: str, replies: Collection[_Spoken]) -> bool:
+        """The speech is (nearly) the words of one of ``replies``: the room's echo, not a person. They are the replies it was
+        heard over, none when it did not begin under one: only speech that overlapped playback counts, so someone repeating
         a request the reply quoted is still heard. An answer that picks one of a question's options uses only a few of its
         words; a real echo of a question repeats most of them."""
-        words = _echo_words(text)
-        if echo_of is None or len(words) < ECHO_MIN_WORDS:
-            return False
-        reply_words, asked = echo_of
-        if sum(w in reply_words for w in words) < ECHO_SHARE * len(words):
-            return False
-        return not asked or len(set(words) & reply_words) >= ECHO_QUESTION_COVERAGE * len(reply_words)
+        words = echo_words(text)
+        return len(words) >= ECHO_MIN_WORDS and any(
+            sum(w in reply.words for w in words) >= ECHO_SHARE * len(words)
+            and (not reply.asked or len(set(words) & set(reply.words)) >= ECHO_QUESTION_COVERAGE * len(set(reply.words)))
+            for reply in replies)
 
     def _arm_game_timer(self, transport: Transport, identity: str) -> None:
         if self._game_timeout_s <= 0 or not hasattr(self._brain, "game_timeout"):
@@ -424,6 +483,12 @@ class VoiceCore:
                 log.warning("game timeout failed: %s", type(e).__name__)
 
         self._game_timer = asyncio.create_task(expire())
+
+    def _return_countdown(self, transport: Transport, identity: str, engaged: bool) -> None:
+        """What ``identity`` was heard saying was nothing. Noise from another speaker must not take over the countdown of the
+        player who is due to speak; noise from the player themselves (who ``engaged`` it) returns the countdown to them."""
+        if engaged or self._game_timer_identity in (None, identity):
+            self._arm_game_timer(transport, self._game_due or identity)
 
     def has_more_to_hear(self, identity: str) -> bool:
         """``identity`` is talking, or has said something this call has not answered yet, after the turn being handled."""
@@ -492,7 +557,9 @@ class VoiceCore:
             log.warning("could not prune old recordings: %s", exc)
 
     async def _serve(self, transport: Transport, stream: SpeakerStream) -> None:
-        who, seg = stream.speaker, self._segmenter_factory(self._vad_factory())
+        who, checking = stream.speaker, self._barge_words > 0
+        voice = _VoiceMeter(self._vad_factory(), self._voice_gate() if checking and self._voice_gate is not None else None)
+        seg = self._segmenter_factory(voice)
         capture = None
         # Whole-call capture is an explicit single-adult consent mode. Stop the
         # recording if another account joins, including assistant playback.
@@ -514,30 +581,85 @@ class VoiceCore:
                 self._audio_log.event("microphone_start", identity=who.identity, file=capture.path.name, rate=16000)
             except OSError as exc:
                 log.warning("raw microphone capture unavailable: %s", exc)
-        queue: asyncio.Queue[tuple[bytes, float, float, tuple[frozenset[str], bool] | None] | None] = asyncio.Queue(maxsize=QUEUE)
+        queue: asyncio.Queue[_Heard | None] = asyncio.Queue(maxsize=QUEUE)
         bg_tasks: set[asyncio.Task[None]] = set()
         worker = asyncio.create_task(self._work(transport, who, queue, bg_tasks))
 
-        overlapped = False  # speech was heard while a reply played since the last utterance was queued
         in_speech = False  # the segmenter was in speech on the previous frame
+        ov = _Overlap()
+        checks: set[asyncio.Task[None]] = set()  # word checks running, beside the worker (it may be speaking the very reply)
+        last_vet: asyncio.Task[None] | None = None
 
-        def offer(utt: bytes, silence_ms: int = 0) -> None:
-            nonlocal overlapped
+        def put(item: _Heard) -> None:
             try:
-                endpoint = time.perf_counter()
-                # the reply this speech overlapped, as it is now: a later reply must not change what counts as its echo
-                echo_of = (self._echo_words, self._echo_asked) if overlapped else None
-                queue.put_nowait((utt, endpoint - silence_ms / 1000, endpoint, echo_of))
-                overlapped = False
+                queue.put_nowait(item)
             except asyncio.QueueFull:
                 log.warning("dropped an utterance from %s: still handling earlier ones", who.identity)
 
+        def start(work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+            task = asyncio.create_task(work)
+            checks.add(task)
+            task.add_done_callback(checks.discard)
+            task.add_done_callback(_report)
+            return task
+
+        def drop(why: str) -> None:
+            log.info("dropped an overlap utterance from %s: %s", who.identity, why)
+            if not self._playing:  # else the reply's own turn starts the countdown when it has been heard
+                self._return_countdown(transport, who.identity, self._take_engaged(who.identity))
+
+        async def check(ov: _Overlap, pcm: bytes, talk: _Talk) -> None:
+            """The person is still talking over the reply: cut it as soon as what they said so far is words."""
+            _, _, cuts = await self._overlap_words(who, pcm, ov.replies)
+            if cuts:
+                ov.confirmed = True
+                await self._cut_talk(transport, talk)
+
+        async def vet(item: _Heard, ov: _Overlap, talk: _Talk | None, over: bool, before: asyncio.Task[None] | None) -> None:
+            """A finished utterance that overlapped a reply. ``talk``: what it may cut. ``over``: it began and ended under that
+            reply, so it is a turn only if it cuts it. Otherwise that reply is over: one real word is enough, and speech that
+            could not be transcribed is left to the turn, which tries again."""
+            if ov.check is not None:
+                await asyncio.wait({ov.check})
+            keep = ov.confirmed
+            if not keep or (talk is not None and not talk.cut):
+                item.text, count, cuts = await self._overlap_words(who, item.pcm, ov.replies)
+                keep = (keep or cuts
+                        or (not over and (ov.began is None or item.text is None or count > 0 or is_continue(item.text))))
+                if cuts:
+                    await self._cut_talk(transport, talk)
+            if before is not None:
+                await asyncio.wait({before})  # turns stay in the order they were said
+            if keep:
+                put(item)
+            else:
+                drop("not words")
+
+        def offer(utt: bytes, silence_ms: int, cutting: bool) -> None:
+            """``cutting``: the utterance is long enough to cut the reply that is playing."""
+            nonlocal last_vet
+            endpoint = time.perf_counter()
+            item = _Heard(utt, endpoint - silence_ms / 1000, endpoint, ov.replies if ov.began is not None else ())
+            waiting = last_vet if last_vet is not None and not last_vet.done() else None
+            over = ov.began is not None and self._play_start is not None and ov.began.talk is self._spoken.talk
+            can_cut = cutting and voice.heard(self._barge_voice_ms)
+            # Talk that began and ended under one reply without being able to cut it (a murmur, "oh", the reply's echo) is not
+            # a turn: queued, it would be answered after the reply, out of context. An utterance that began before the reply,
+            # or over the one before it, is a real turn that merely ended late.
+            if ov.began is not None and ov.check is None and not (can_cut if over else voice.heard(1)):
+                drop("spoken over a playing reply" if over else "not a voice")
+            elif checking and (can_cut or (ov.began is not None and not ov.confirmed)):
+                last_vet = start(vet(item, ov, self._spoken.talk if can_cut else None, over, waiting))
+            elif waiting is not None:
+                last_vet = start(vet(item, _Overlap(confirmed=True), None, False, waiting))
+            else:
+                put(item)
+
         marked = -1
-        began_over = False
         log.info("speaker %s joined (ceiling %s)", who.identity, who.ceiling.name.lower())
         self._speakers[who.identity.lower()] = who
         self._speaker_streams[who.identity.lower()] = stream
-        self._more_to_hear[who.identity.lower()] = lambda: seg.speaking or not queue.empty()
+        self._more_to_hear[who.identity.lower()] = lambda: seg.speaking or not queue.empty() or bool(checks)
         try:
             async for frame in stream.frames:
                 if capture is not None and not self._recording_stopped:
@@ -545,46 +667,52 @@ class VoiceCore:
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
                     seg.reset()
+                    ov, voice.ms = _Overlap(), 0
                     continue
                 played_ms = self._played_ms(loop_now)
-                if played_ms is None:
-                    began_over = False  # the reply it began under is over (ended or cut): a later one did not start it
                 if played_ms is not None and played_ms >= self._ignore_ms and marked != self._play_gen:
                     seg.mark()
                     marked = self._play_gen
+                    ov.next_ms = 0
+                    if ov.began is None or ov.began is self._spoken:
+                        voice.ms = 0  # as for the speech counted by the segmenter: it may be the reply's own echo
+                voice.on = self._playing or ov.began is not None
                 done = seg.push(frame)
                 if seg.speaking or done:
                     self._note_speech(who.identity)
-                    if not in_speech:
-                        began_over = played_ms is not None  # did this utterance START under a playing reply?
-                    overlapped = overlapped or began_over
-                    in_speech = seg.speaking
-                elif in_speech:
-                    in_speech, overlapped = False, False  # noise under the minimum ended with no utterance: it must not taint the next turn
+                    if not in_speech and played_ms is not None:
+                        ov.began = self._spoken
+                in_speech = seg.speaking
                 speech_ms = max([seg.speech_ms, *seg.finished_speech_ms])
                 cutting = played_ms is not None and self._policy.barge_in(
                     who, playing=True, speaking=seg.speaking or bool(done), speech_ms=speech_ms, played_ms=played_ms)
-                if done and played_ms is not None and not cutting and began_over:
-                    # Talk that began and ended under the playing reply without cutting it (a murmur, "oh", the reply's
-                    # echo): not a turn. Queued, it would be answered after the reply, out of context. An utterance that
-                    # began BEFORE the reply started is a real turn that merely ended late: it is kept.
-                    log.info("dropped %d overlap utterance(s) from %s: spoken over a playing reply", len(done), who.identity)
-                    done, overlapped = [], False
-                if done:
-                    began_over = played_ms is not None and seg.speaking
+                if cutting and self._spoken not in ov.replies:
+                    ov.later.append(self._spoken)
                 silence = getattr(seg, "end_silence_ms", [])
                 for index, utt in enumerate(done):
-                    offer(utt, silence[index] if index < len(silence) else 0)
-                if cutting:
+                    offer(utt, silence[index] if index < len(silence) else 0, cutting)
+                if done or not seg.speaking:  # too short to be an utterance, or handed on: the next one starts afresh
+                    ov, voice.ms = _Overlap(self._spoken if seg.speaking and played_ms is not None else None), 0
+                if cutting and not checking:
                     await self._cut(transport)
-            if (tail := seg.flush()) is not None:
+                elif (cutting and not done and not self._spoken.talk.cut and (ov.check is None or ov.check.done())
+                      and voice.heard(self._barge_voice_ms) and speech_ms >= max(ov.next_ms, self._barge_verify_ms)):
+                    ov.next_ms = speech_ms + self._barge_verify_ms
+                    ov.check = start(check(ov, seg.snapshot(), self._spoken.talk))
+            if (tail := seg.flush()) is not None:  # the speaker left in the middle of a sentence
                 silence = getattr(seg, "end_silence_ms", [])
-                offer(tail, silence[0] if silence else 0)
+                if (playing := self._play_start is not None) and self._spoken not in ov.replies:
+                    ov.later.append(self._spoken)
+                offer(tail, silence[0] if silence else 0, playing)
+            await asyncio.gather(*checks, return_exceptions=True)
             await queue.put(None)
             await worker
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         finally:
+            for c in list(checks):
+                c.cancel()
+            await asyncio.gather(*list(checks), return_exceptions=True)
             if self._child_training is not None:
                 self._child_training.reset_if_owner(who.identity)
             if self._game_timer_identity == who.identity:
@@ -627,13 +755,39 @@ class VoiceCore:
             self._playback.cancel()
         await transport.stop()
 
-    async def _work(self, transport: Transport, who: Speaker, queue: asyncio.Queue[tuple[bytes, float, float, tuple[frozenset[str], bool] | None] | None],
+    async def _cut_talk(self, transport: Transport, talk: _Talk | None) -> None:
+        """Cut ``talk`` if it is still being said: a check that answers late must not cut the next reply."""
+        if talk is None:
+            return
+        talk.cut = True
+        if self._playing and self._spoken.talk is talk:
+            log.info("speech over the reply holds words: cut")
+            await self._cut(transport)
+
+    async def _overlap_words(self, who: Speaker, pcm: bytes, replies: Collection[_Spoken]) -> tuple[str | None, int, bool]:
+        """The transcript of speech over ``replies``, how many real words it holds (none when it is the echo of one), and
+        whether they cut the reply. Enough words do, and so does a closer or the wake phrase alone; but never a run of a
+        reply's own words, which may be a part of its echo too short for the echo test. ``(None, 0, False)`` when it could
+        not be transcribed."""
+        try:
+            text = (await self._stt.transcribe(pcm)).strip()
+        except Exception as e:  # noqa: BLE001 - a failed check leaves the reply playing; logged
+            log.error("barge-in check for %s failed: %s", who.identity, type(e).__name__)
+            return None, 0, False
+        if self._is_echo(text, replies):
+            return text, 0, False
+        count, words = count_real_words(text), echo_words(text)
+        own = [r for r in replies if f" {' '.join(words)} " in f" {' '.join(r.words)} "]
+        if len(words) > 1 and any(not r.asked for r in own):
+            count = 0  # no option of a question was picked: it is a part of the echo
+        return text, count, not own and (count >= self._barge_words or self._gate.commands(text, pcm))
+
+    async def _work(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None],
                     bg_tasks: set[asyncio.Task[None]]) -> None:
         while (item := await queue.get()) is not None:
-            utt, speech_end, endpoint, echo_of = item
             try:
-                await self._turn(transport, who, utt, bg_tasks, speech_end=speech_end, endpoint=endpoint,
-                                 echo_of=echo_of)
+                await self._turn(transport, who, item.pcm, bg_tasks, speech_end=item.speech_end, endpoint=item.endpoint,
+                                 echo_of=item.echo_of, text=item.text)
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
 
@@ -656,13 +810,13 @@ class VoiceCore:
     async def _turn(self, transport: Transport, who: Speaker, utt: bytes,
                     bg_tasks: set[asyncio.Task[None]] | None = None, *, speech_end: float | None = None,
                     endpoint: float | None = None,
-                    echo_of: tuple[frozenset[str], bool] | None = None) -> None:
+                    echo_of: Collection[_Spoken] = (), text: str | None = None) -> None:
         origin = speech_end if speech_end is not None else time.perf_counter()
         marks = {"speech_end_estimate": 0.0, "vad_end": ((endpoint or origin) - origin) * 1000,
                  "processing_start": (time.perf_counter() - origin) * 1000}
         outcome = "error"
         try:
-            outcome = await self._turn_impl(transport, who, utt, bg_tasks, origin, marks, echo_of)
+            outcome = await self._turn_impl(transport, who, utt, bg_tasks, origin, marks, echo_of, text)
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
@@ -674,10 +828,10 @@ class VoiceCore:
     async def _turn_impl(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
                          marks: dict[str, float],
-                         echo_of: tuple[frozenset[str], bool] | None = None) -> str:
+                         echo_of: Collection[_Spoken] = (), heard_text: str | None = None) -> str:
         early: list[_EarlyReply] = []  # the first sentence being spoken early, if any: it must never outlive the turn
         try:
-            return await self._turn_body(transport, who, utt, bg_tasks, origin, marks, echo_of, early)
+            return await self._turn_body(transport, who, utt, bg_tasks, origin, marks, echo_of, early, heard_text)
         except asyncio.CancelledError:
             for e in early:
                 await e.abort(cancelled=True)
@@ -689,8 +843,8 @@ class VoiceCore:
 
     async def _turn_body(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
-                         marks: dict[str, float], echo_of: tuple[frozenset[str], bool] | None,
-                         early_holder: list[_EarlyReply]) -> str:
+                         marks: dict[str, float], echo_of: Collection[_Spoken],
+                         early_holder: list[_EarlyReply], heard_text: str | None = None) -> str:
 
         def mark(name: str) -> None:
             marks[name] = (time.perf_counter() - origin) * 1000
@@ -698,7 +852,10 @@ class VoiceCore:
         check = await self._turn_checker.check(who, utt) if self._turn_checker is not None else None
         stt_pcm = check.pcm if check is not None else utt
         mark("stt_start")
-        text = (await self._stt.transcribe(stt_pcm)).strip()
+        if heard_text is not None and stt_pcm == utt:  # the word check transcribed this very audio
+            text = heard_text
+        else:
+            text = (await self._stt.transcribe(stt_pcm)).strip()
         mark("stt_end")
         if self._child_training is not None and not self._recording_stopped:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
@@ -708,10 +865,7 @@ class VoiceCore:
                 return "training"
         engaged = self._take_engaged(who.identity)  # a game was waiting on this speaker when they spoke
         if not text:
-            # Noise from another speaker must not take over the countdown of the player who is due to speak; noise
-            # from the player themselves (who engaged it) returns the countdown to them.
-            if engaged or self._game_timer_identity in (None, who.identity):
-                self._arm_game_timer(transport, self._game_due or who.identity)
+            self._return_countdown(transport, who.identity, engaged)
             return "empty"
         if self._is_echo(text, echo_of):
             return "echo"  # the room played our own reply back: not a person, not answered, not stored
@@ -898,7 +1052,8 @@ class VoiceCore:
         self._gate.set_mode(mode, identity=who.identity)
 
     async def _speak(self, transport: Transport, reply: str, *, first_audio: Callable[[], None] | None = None,
-                     first_queued: Callable[[], None] | None = None, pieces: AsyncIterator[str] | None = None) -> bool:
+                     first_queued: Callable[[], None] | None = None, pieces: AsyncIterator[str] | None = None,
+                     talk: _Talk | None = None) -> bool:
         """True if the whole reply was heard; False if a barge-in cut it. ``pieces`` (instead of ``reply``) is a reply
         that is still arriving: each piece is synthesized as it comes, into the same playback."""
         async def whole() -> AsyncIterator[str]:
@@ -913,8 +1068,8 @@ class VoiceCore:
                 async for part in source:
                     if pieces is not None:
                         part = plain_speech(part)
-                        self._echo_words |= frozenset(_echo_words(part))
-                        self._echo_asked = self._echo_asked or "?" in part.removesuffix(OFFER)
+                        spoken.words += echo_words(part)
+                        spoken.asked = spoken.asked or "?" in part.removesuffix(OFFER)
                     if pieces is not None and not part.strip():
                         continue
                     async for chunk in self._tts.synthesize_pcm(part):
@@ -944,14 +1099,9 @@ class VoiceCore:
                     raise asyncio.CancelledError from e  # not heard: treated like a cut reply
                 raise
 
-        if pieces is None:
-            reply = plain_speech(reply)
-            self._echo_words = frozenset(_echo_words(reply))
-            self._echo_asked = "?" in reply.removesuffix(OFFER)  # the offer to go on is a question we add, not one asked
-            source = whole()
-        else:
-            self._echo_words, self._echo_asked = frozenset(), False
-            source = pieces
+        source, reply = (whole(), plain_speech(reply)) if pieces is None else (pieces, "")
+        # the offer to go on is a question we add, not one asked
+        self._spoken = spoken = _Spoken(talk or _Talk(), echo_words(reply), "?" in reply.removesuffix(OFFER))
         self._playing = True
         self._play_start, self._play_s = None, 0.0
         self._playback = task = asyncio.create_task(say())

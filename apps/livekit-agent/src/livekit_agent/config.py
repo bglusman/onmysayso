@@ -84,6 +84,9 @@ class Config:
     core: CoreConfig | None = None
     barge_in: bool = False
     barge_in_ms: int = 250
+    barge_in_min_words: int = 2      # core engine: real words the overlap must hold before it cuts a reply (0: energy alone cuts)
+    barge_in_verify_ms: int = 700    # core engine: overlap captured and transcribed before deciding
+    barge_in_voice_ms: int = 240     # core engine: voiced audio (speech model, not energy) an overlap needs to count at all (0: off)
     wake_word: str = "off"           # core engine: "off" (every utterance is a turn) or "required" (a wake phrase opens a turn)
     wake_phrases: tuple[str, ...] = ("librarian", "hey librarian")
     wake_idle_s: float = 20.0        # a conversation opened by a wake phrase closes after this long without a turn
@@ -419,6 +422,9 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
                            minimum=0)
     barge = _flag(agent, "barge_in", "[agent] barge_in", False, errors)
     barge_ms = _number(agent, "barge_in_ms", "[agent] barge_in_ms", 250, int, errors, positive=True)
+    barge_words = _number(agent, "barge_in_min_words", "[agent] barge_in_min_words", 2, int, errors, minimum=0)
+    barge_verify = _number(agent, "barge_in_verify_ms", "[agent] barge_in_verify_ms", 700, int, errors, positive=True)
+    barge_voice = _number(agent, "barge_in_voice_ms", "[agent] barge_in_voice_ms", 240, int, errors, minimum=0)
     wake = str(agent.get("wake_word") or "off").strip().lower()
     if wake not in WAKE_WORD_MODES:
         errors.append(f"[agent] wake_word must be one of {', '.join(WAKE_WORD_MODES)}, got {wake!r}")
@@ -481,7 +487,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
         min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout,
         engine=engine, participants=directory, brain=brain, core=core_cfg,
-        barge_in=barge, barge_in_ms=barge_ms, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
+        barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
+        barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first)
 

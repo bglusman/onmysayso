@@ -42,6 +42,9 @@ class MatrixConfig:
     restart_ms: int                   # how often the delayed leave is pushed back (must be well under delayed_leave_ms)
     sync_timeout_ms: int
     resolve_wait_s: float             # how long a new participant may wait for its membership event to explain it
+    accept_dm_from: tuple[str, ...] = ()  # accounts whose direct-message invites are accepted (empty: none)
+    dm_auto_allow: bool = False       # a direct room from such an account is added to the live allowlist (and remembered)
+    display_name: str | None = None   # the agent's Matrix display name, set at start when it differs
 
 
 def _text(raw: dict[str, Any], key: str) -> str:
@@ -94,10 +97,14 @@ def parse_matrix(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         errors.append("[matrix] restart_ms must be at most half of delayed_leave_ms")
     sync = _number(m, "sync_timeout_ms", "[matrix] sync_timeout_ms", 30_000, int, errors, positive=True)
     wait = _number(m, "resolve_wait_s", "[matrix] resolve_wait_s", 5.0, float, errors, minimum=0)
+    dm_from = tuple(str(u).strip() for u in m.get("accept_dm_from") or [])
+    errors += [f"[matrix] accept_dm_from entry {u!r} is not an account (@name:server)" for u in dm_from if not USER_ID.fullmatch(u)]
+    dm_auto = _flag(m, "dm_auto_allow", "[matrix] dm_auto_allow", False, errors)
     if errors:
         raise ConfigError("invalid [matrix] configuration:\n  - " + "\n  - ".join(errors))
     return MatrixConfig(hs, user, device, _text(m, "access_token_env") or "MATRIX_ACCESS_TOKEN", rooms, allow, membership,
-                        mode, svc, sfu, expires, fallback, delay, restart, sync, wait)
+                        mode, svc, sfu, expires, fallback, delay, restart, sync, wait, dm_from, dm_auto,
+                        _text(m, "display_name") or None)
 
 
 def load_matrix(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> tuple[Config, MatrixConfig]:
@@ -120,6 +127,9 @@ def doctor_findings(mcfg: MatrixConfig, delayed_events: bool | None = None) -> l
     if mcfg.allow_unencrypted_rooms:
         out.append("WARNING matrix.allow_unencrypted_rooms is true: calls in rooms WITHOUT end-to-end encryption are joined and "
                    "their audio is not protected from the homeserver and SFU operators. First-test setting; turn it off after.")
+    if mcfg.accept_dm_from and not mcfg.dm_auto_allow:
+        out.append("NOTE matrix.accept_dm_from is set but dm_auto_allow is false: direct chats are not joined; their room id is "
+                   "logged so it can be added to matrix.rooms.")
     if mcfg.membership == "sticky":
         out.append("NOTE matrix.membership = sticky is unverified against a live homeserver; legacy is the default (its shape is copied from matrix-js-sdk and not yet checked against a live homeserver either).")
     return out

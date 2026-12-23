@@ -44,6 +44,13 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # With barge_in on, the mic stays open while a reply plays and after it: echo_guard_ms
                                     # does not apply. In a shared call any participant, a guest included, can cut
                                     # another account's reply (the cut reply is not remembered).
+# barge_in_min_words = 2            # engine core: speech over a reply is transcribed while the reply plays on, and cuts it only with
+                                    # this many real words (not "um", not what the STT invents from noise, not the reply's own
+                                    # echo). A closing phrase ("stop", "that's all") and a wake phrase cut whatever this
+                                    # is, in any wake_word mode. A run of the reply's own words never cuts it. Other one-word answers ("yes") over a
+                                    # reply are ignored at 2. 0: energy alone cuts, nothing is checked.
+# barge_in_voice_ms = 240           # engine core: audio the Silero speech model must call a voice before that transcription (0: off)
+# barge_in_verify_ms = 700          # engine core: speech captured before the first transcription
 # wake_word = "off"                 # engine core: "off" = every utterance is a turn. "required" = a turn must start with a wake
                                     # phrase (stripped before the core sees it); a bare phrase answers "Yes?" and opens the
                                     # conversation; follow-ups need no phrase until wake_idle_s of silence; "stop" or
@@ -92,6 +99,12 @@ token_env = "CORE_GATEWAY_TOKEN"    # env var holding the gateway device token (
 # access_token_env = "MATRIX_ACCESS_TOKEN"       # the token itself only ever lives in this environment variable
 # rooms = ["!room:example.org"]                  # allowlist (!id:server or v12 !hash): calls are joined in these rooms only
 # allow_unencrypted_rooms = false  # keep false. true is a FIRST-TEST switch: joins calls whose audio is not end-to-end encrypted
+# display_name = "Librarian"       # the agent's Matrix display name (set at start when it differs)
+# accept_dm_from = ["@you:example.org"]  # accounts the agent takes DIRECT-chat calls from (default: none). Element X makes new
+#                                  # direct chats encrypted, which are refused with a one-time note; `livekit-agent-matrix dm
+#                                  # @you:example.org` opens an unencrypted one. Calls there need allow_unencrypted_rooms = true
+# dm_auto_allow = false            # true: accept a direct-chat invite from such an account (remembered in matrix-dm-rooms.json
+#                                  # beside this file). false: only a chat opened with `dm`, or a room listed in rooms
 # membership = "legacy"            # "legacy" state event (verified) or "sticky" (unverified)
 # fallback_expires_ms = 120000    # membership lifetime if the homeserver has no delayed events (MSC4140): short, since nothing clears it
 # jwt_mode = "homeserver"          # "homeserver" (get_token via the homeserver) or "service" (set jwt_service_url)

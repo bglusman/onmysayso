@@ -55,6 +55,8 @@ class FakeHomeserver:
         self.delayed = "new"
         self.svc_sfu_url = "wss://sfu.example.test"
         self.timeline_types = None
+        self.displayname = {}  # user id -> display name
+        self.created = []  # createRoom bodies
 
     @classmethod
     def tuwunel(cls) -> FakeHomeserver:
@@ -81,6 +83,9 @@ class FakeHomeserver:
             web.put(c + "/v3/rooms/{r}/send/{t}/{txn}", self._send),
             web.get(c + "/v3/sync", self._sync),
             web.post(c + "/v3/join/{r}", self._join),
+            web.get(c + "/v3/profile/{u}/displayname", self._get_name),
+            web.put(c + "/v3/profile/{u}/displayname", self._put_name),
+            web.post(c + "/v3/createRoom", self._create_room),
         ])
         return a
 
@@ -214,6 +219,25 @@ class FakeHomeserver:
         self.joins.append(req.match_info["r"])
         self.state.setdefault(req.match_info["r"], [power()])
         return web.json_response({"room_id": req.match_info["r"]})
+
+    async def _get_name(self, req):
+        self._rec(req)
+        name = self.displayname.get(req.match_info["u"])
+        return web.json_response({"displayname": name} if name else {"errcode": "M_NOT_FOUND"}, status=200 if name else 404)
+
+    async def _put_name(self, req):
+        body = await self._body(req)
+        self._rec(req, body)
+        self.displayname[req.match_info["u"]] = body["displayname"]
+        return web.json_response({})
+
+    async def _create_room(self, req):
+        body = await self._body(req)
+        self._rec(req, body)
+        self.created.append(body)
+        room = f"!dm{len(self.created)}:example.test"
+        self.state[room] = [power()]
+        return web.json_response({"room_id": room})
 
     def paths(self, method=None):
         return [(c["method"], c["path"].rsplit("/", 1)[-1] if "delayed" in c["path"] else c["path"]) for c in self.calls

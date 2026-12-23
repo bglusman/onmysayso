@@ -1,4 +1,5 @@
 """Run the Matrix (Element Call) adapter: ``livekit-agent-matrix run`` watches the allowlisted rooms and joins calls;
+``livekit-agent-matrix dm @you:server`` opens an unencrypted direct chat with a listed account to call in;
 ``livekit-agent-matrix check`` reads what it would do (account, SFU, per-room encryption and power level) without joining.
 Site config: ``LIVEKIT_AGENT_CONFIG`` (a ``[matrix]`` section beside the rest); the token from the variable it names."""
 
@@ -11,15 +12,16 @@ import logging
 import signal
 import sys
 from collections.abc import Coroutine
+from pathlib import Path
 from typing import Any
 
 from librarian_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
-from livekit_agent.config import ConfigError, secret
+from livekit_agent.config import CONFIG_ENV, ConfigError, secret
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig, doctor_findings, load_matrix
-from livekit_agent.matrix_watcher import Watcher
+from livekit_agent.matrix_watcher import DM_STATE_FILE, Watcher, load_dm_state, save_dm_state
 from livekit_agent.room_agent import build_core, check_recording, export_worker_env
 
 
@@ -71,6 +73,24 @@ async def check(mcfg: MatrixConfig, client: MatrixClient) -> list[str]:
     return out
 
 
+def state_path_for(path: str | None) -> Path:
+    """The learned-direct-rooms file: beside the site config."""
+    return Path(path or os.environ[CONFIG_ENV]).resolve().parent / DM_STATE_FILE
+
+
+async def make_direct_room(mcfg: MatrixConfig, client: MatrixClient, invitee: str, state_path: Path) -> str:
+    """Open a new UNENCRYPTED direct chat with a listed account (Element X creates its own direct chats encrypted, which the
+    agent cannot join a call in) and remember it, so the running agent treats it as allowed."""
+    if invitee.lower() not in {u.lower() for u in mcfg.accept_dm_from}:
+        raise ConfigError(f"{invitee} is not in matrix.accept_dm_from")
+    room = await client.create_direct_room(invitee)
+    if rtc_rules.is_encrypted(await client.room_state(room)):
+        raise MatrixError(f"the homeserver made {room} encrypted by default: calls there cannot be joined")
+    dm, explained = load_dm_state(state_path)
+    save_dm_state(state_path, [*dm, room], explained)
+    return room
+
+
 def recording_line(require: bool = False, cfg: Any = None) -> str:
     """The preflight line for call recording: ``ok`` or ``FAIL`` (a deploy that needs a recorded trial passes ``require``)."""
     try:
@@ -79,17 +99,23 @@ def recording_line(require: bool = False, cfg: Any = None) -> str:
         return f"FAIL {e}"
 
 
-async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> int:
-    await Watcher(cfg, mcfg, client, build_core).run()
+async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient, path: str | None) -> int:
+    await Watcher(cfg, mcfg, client, build_core, state_path=state_path_for(path)).run()
     return 0
 
 
-async def _run(mode: str, path: str | None, require_recording: bool = False) -> int:
+async def _run(mode: str, path: str | None, require_recording: bool = False, invitee: str | None = None) -> int:
     cfg, mcfg = load_matrix(path)
-    build_core(cfg)  # a missing token or unusable voice profiles stops the start, not the first call
+    if mode != "dm":
+        build_core(cfg)  # a missing token or unusable voice profiles stops the start, not the first call
     client = MatrixClient(mcfg.homeserver_url, secret(mcfg.access_token_env) or "",
                           extra_hosts=[mcfg.jwt_service_url] if mcfg.jwt_service_url else [])
     try:
+        if mode == "dm":
+            if not invitee:
+                raise ConfigError("dm needs the account to invite: livekit-agent-matrix dm @name:server")
+            print(f"created {await make_direct_room(mcfg, client, invitee, state_path_for(path))}: accept the invite in Element, then call")
+            return 0
         if mode == "check":
             lines = await check(mcfg, client)
             lines.append(recording_line(require_recording, cfg))
@@ -97,14 +123,15 @@ async def _run(mode: str, path: str | None, require_recording: bool = False) -> 
             return 1 if any(x.startswith("FAIL") for x in lines) else 0
         export_worker_env(cfg)
         check_recording(require=require_recording, cfg=cfg)
-        return await run_until_signal(_watch(cfg, mcfg, client))
+        return await run_until_signal(_watch(cfg, mcfg, client, path))
     finally:
         await client.close()
 
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
-    p.add_argument("mode", choices=["run", "check"])
+    p.add_argument("mode", choices=["run", "check", "dm"])
+    p.add_argument("account", nargs="?", default=None, help="dm: the listed account (@name:server) to open an unencrypted chat with")
     p.add_argument("--config", default=None, help="site config (default $LIVEKIT_AGENT_CONFIG)")
     p.add_argument("--require-recording", action="store_true",
                    help="refuse to start (run) or FAIL (check) unless whole-call recording is on")
@@ -112,7 +139,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     expire_at_startup(os.environ.get("LIBRARIAN_RAW_AUDIO_DIR"))
     try:
-        sys.exit(asyncio.run(_run(a.mode, a.config, a.require_recording)))
+        sys.exit(asyncio.run(_run(a.mode, a.config, a.require_recording, a.account)))
     except (ConfigError, MatrixError) as e:
         sys.exit(str(e))
     except KeyboardInterrupt:  # only before the loop's own handlers are installed

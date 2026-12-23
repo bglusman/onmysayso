@@ -453,3 +453,108 @@ async def test_the_roster_lists_everyone_in_the_room_listeners_included_but_not_
 
     failing = LiveKitTransport(FakeRoom(existing=[participant("alice")]), broken, agent_identity="librarian-agent")
     assert await failing.roster() == [None]  # an identity nothing explains counts as not an adult
+
+
+def _agent_core(raw, brain, **agent):
+    """The core built for ``brain`` with ``[agent] barge_in = true`` and these settings."""
+    raw["agent"] = {"brain": brain, "engine": "core", "barge_in": True, **agent}
+    raw["core"] = {"url": "ws://192.0.2.30:8765/ws", "device_id": "voice", "token_env": "CORE_TOKEN"}
+    env = {**ENV, "CORE_TOKEN": "test-token"}
+    return build_core(parse_config(raw, env), env)
+
+
+@pytest.mark.parametrize("brain", ["shim", "core"])
+def test_barge_in_word_check_defaults_to_two_words_and_reaches_the_core(raw, cfg, brain):
+    assert cfg.barge_in_min_words == 2 and cfg.barge_in_verify_ms == 700
+    core = _agent_core(raw, brain, barge_in_min_words=3, barge_in_verify_ms=800)
+    assert core._barge_words == 3 and core._barge_verify_ms == 800
+    assert _agent_core(raw, brain, barge_in_min_words=0)._barge_words == 0  # 0 turns the word check off: energy cuts at once
+    with pytest.raises(ConfigError, match="barge_in_verify_ms"):
+        _agent_core(raw, brain, barge_in_verify_ms=0)
+
+
+@pytest.mark.parametrize("brain", ["shim", "core"])
+def test_the_speech_model_gate_reaches_the_core_and_can_be_turned_off(raw, brain):
+    from livekit_agent.silero_gate import SileroVoice
+    core = _agent_core(raw, brain)
+    assert core._barge_voice_ms == 240 and core._voice_gate is SileroVoice
+    assert _agent_core(raw, brain, barge_in_voice_ms=300)._barge_voice_ms == 300
+    assert _agent_core(raw, brain, barge_in_voice_ms=0)._voice_gate is None
+    with pytest.raises(ConfigError, match="barge_in_voice_ms"):
+        _agent_core(raw, brain, barge_in_voice_ms=-1)
+
+
+# ---------------------------------------------------------------------------------------------- stage 1: a voice, not a noise
+
+def _voiced_ms(pcm_bytes):
+    from librarian_voice.transport.segment import FRAME_BYTES, FRAME_MS
+
+    from livekit_agent.silero_gate import SileroVoice
+    gate = SileroVoice()
+    frames = [pcm_bytes[i:i + FRAME_BYTES] for i in range(0, len(pcm_bytes) - FRAME_BYTES + 1, FRAME_BYTES)]
+    return sum(FRAME_MS for f in frames if gate.is_speech(f))
+
+
+def test_the_speech_model_rejects_taps_scrapes_and_noise_and_accepts_speech():
+    import array
+    import math
+    import random
+    import wave
+    from pathlib import Path
+    rnd = random.Random(20261218)
+    noise = array.array("h", (rnd.randint(-8000, 8000) for _ in range(16000)))
+    taps = array.array("h", [0] * 16000)
+    for k in range(0, 16000, 5000):  # sharp decaying clicks, loud enough for any energy gate
+        for j in range(60):
+            taps[k + j] = int(30000 * 0.9 ** j * (1 if j % 2 else -1))
+    scrape = array.array("h", (int(9000 * math.sin(i / 9000 * math.pi) * rnd.uniform(-1, 1)) for i in range(16000)))
+    for name, sig in (("noise", noise), ("taps", taps), ("scrape", scrape)):
+        assert _voiced_ms(sig.tobytes()) < 100, name
+    clip = Path(__file__).resolve().parents[3] / "apps/ptt-demo/src/ptt_demo/clips/office_light_on.wav"
+    with wave.open(str(clip)) as w:
+        assert w.getframerate() == 16000
+        speech = w.readframes(w.getnframes())
+    assert _voiced_ms(speech) > 600  # real (synthesised) speech passes
+
+
+def test_the_real_speech_model_lets_a_voice_cut_a_reply_and_noise_not():
+    """The core with the real Silero gate, over a fake call: the same transcript is scripted for both sounds, so only the
+    model decides which of them is ever transcribed."""
+    import random
+    import wave
+    from pathlib import Path
+
+    from librarian_voice.transport import BargeIn, Speaker, VoiceCore
+    from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+
+    from livekit_agent.silero_gate import SileroVoice
+
+    clip = Path(__file__).resolve().parents[3] / "apps/ptt-demo/src/ptt_demo/clips/office_light_on.wav"
+    with wave.open(str(clip)) as w:
+        speech = w.readframes(w.getnframes())
+    rnd = random.Random(20261223)
+    noise = b"".join(rnd.randint(-8000, 8000).to_bytes(2, "little", signed=True) for _ in range(len(speech) // 2))
+    who = Speaker("a", Tier.ADULT)
+
+    async def call(sound: bytes) -> tuple[int, int, list[str]]:
+        t, stt, brain = FakeTransport(5.0), StubTranscriber("first", *["office light on"] * 5), StubBrain("hello there")
+        core = VoiceCore(transcriber=stt, synthesizer=StubSynthesizer(), brain=brain, guard_s=0, policy=BargeIn(ignore_ms=0),
+                         barge_words=2, voice_gate=SileroVoice)
+        task = asyncio.create_task(core.run(t))
+        t.add_speaker(who)
+        t.feed("a", speech + bytes(32 * 900))
+        await asyncio.sleep(0.3)
+        assert core.playing
+        stops = t.stops
+        for i in range(0, len(sound), 640):  # 20 ms frames, as a call delivers them
+            t.feed("a", sound[i:i + 640])
+        t.feed("a", bytes(32 * 900))
+        await asyncio.sleep(0.5)
+        cut, heard = t.stops - stops, len(stt.heard) - 1
+        t.close()
+        await task
+        return cut, heard, [a[0] for a in brain.asked]
+
+    assert asyncio.run(call(noise)) == (0, 0, ["first"])
+    cut, heard, asked = asyncio.run(call(speech))
+    assert cut >= 1 and heard >= 1 and asked == ["first", "office light on"]

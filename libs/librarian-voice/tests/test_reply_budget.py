@@ -568,8 +568,8 @@ def test_the_offer_to_go_on_does_not_make_the_reply_a_question_for_the_echo_filt
         await say(t, ADULT)
 
     asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
-    assert tts.said[0].endswith(OFFER) and core._echo_asked is False
-    assert core._is_echo("a0 a1 a2 a3", (core._echo_words, core._echo_asked))  # a short repeat of its words is still its echo
+    assert tts.said[0].endswith(OFFER) and core._spoken.asked is False
+    assert core._is_echo("a0 a1 a2 a3", [core._spoken])  # a short repeat of its words is still its echo
 
 
 @pytest.mark.parametrize("check", [(0.05, True), (0.3, False), (None, False)])

@@ -1,6 +1,7 @@
 """The type gate (checks/typecheck.py) fails on a seeded error, and on a config that checks less than it should.
 Each case runs the real ``[tool.pyright]`` table on a small tree laid out like the repository."""
 
+import re
 import tomllib
 
 import pytest
@@ -12,6 +13,10 @@ CONFIG = tomllib.loads(PYPROJECT)["tool"]["pyright"]
 CLEAN = "def f(x: int) -> int:\n    return x\n"
 WRONG = "def f(x: int) -> str:\n    return x\n"
 UNANNOTATED = "def f(x):\n    return x\n"  # an error only under strict
+# The files that decide permissions and voice access. Named here too, so that none can leave the config unnoticed.
+STRICT = {"core-py/household/authority.py", "core-py/household/gateway.py", "core-py/household/people.py",
+          "core-py/household/policy.py", "libs/librarian-voice/src/librarian_voice/speakerid/access.py",
+          "libs/librarian-voice/src/librarian_voice/speakerid/policy.py"}
 
 
 def seeded(root, pyproject=PYPROJECT, **files):
@@ -72,3 +77,14 @@ def test_every_library_is_checked_and_resolved_as_source():
     assert set(CONFIG["include"]) == dirs
     # Without extraPaths an editable install reads as a third-party package with no stubs, which strict rejects.
     assert {d for d in dirs if d.startswith("libs/")} <= set(CONFIG["extraPaths"])
+
+
+def test_no_permission_file_leaves_the_strict_list():
+    assert set(CONFIG["strict"]) >= STRICT
+    assert CONFIG["typeCheckingMode"] == "standard"
+
+
+@pytest.mark.parametrize("path", sorted(STRICT))
+def test_no_permission_file_turns_its_own_checks_down(path):
+    # A comment on its own line holds for the whole file; one after code holds for that line only.
+    assert not re.search(r"^\s*#\s*(pyright|type):", (ROOT / path).read_text(), re.MULTILINE)

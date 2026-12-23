@@ -424,6 +424,61 @@ def test_a_barge_in_before_the_tool_ends_drops_its_result():
     assert tts.said == [BEFORE.strip()] and not core._floor.locked()
 
 
+@pytest.mark.parametrize("heard,said", [("wait a second", [BEFORE.strip(), BEFORE.strip(), AFTER]), ("um", [BEFORE.strip(), AFTER])])
+def test_words_said_over_the_first_sentence_drop_the_rest_even_when_their_check_ends_in_the_gap(heard, said):
+    """The word check takes a moment, and the sentence it was about can end meanwhile: the interruption still counts for the
+    rest of that reply, and is answered itself. What is not words leaves the reply whole."""
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm_):
+            text = await super().transcribe(pcm_)
+            await asyncio.sleep(0.4 if text == heard else 0)
+            return text
+
+    t, tts, core, brain = tool_call(audio_s=0.3, policy=BargeIn(min_speech_ms=100, ignore_ms=0))
+    core._stt, core._barge_words = Slow("turn on the lights", heard), 2
+
+    async def script():
+        await say(t, ADULT, 0.15)
+        assert core.playing
+        await say(t, ADULT, 0.3)
+        assert not core.playing  # in the gap: the first sentence is over, the check still runs
+        await asyncio.sleep(0.2)
+        brain.tool.set()
+        await asyncio.sleep(0.2)
+
+    run(core, t, script)
+    assert tts.said == said
+
+
+def test_words_still_being_checked_are_a_turn_when_they_end_as_the_rest_of_the_reply_begins():
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm_):
+            text = await super().transcribe(pcm_)
+            await asyncio.sleep(1.0 if text == "wait a second" else 0)
+            return text
+
+    t, tts, core, brain = tool_call(audio_s=0.6, policy=BargeIn(min_speech_ms=100, ignore_ms=400))
+    core._stt, core._barge_words, core._barge_verify_ms = Slow("turn on the lights", "wait a second", "wait a second"), 2, 100
+
+    async def script():
+        await say(t, ADULT, 0.45)
+        assert core.playing
+        t.feed(ADULT.identity, pcm(200, 20))
+        await asyncio.sleep(0.02)
+        t.feed(ADULT.identity, pcm(400, 8000))  # over the first sentence: its check starts
+        await asyncio.sleep(0.4)
+        assert not core.playing
+        t._play_seconds = 1.0
+        brain.tool.set()
+        await asyncio.sleep(0.05)
+        assert core.playing  # the rest has just begun
+        t.feed(ADULT.identity, pcm(900, 20))
+        await asyncio.sleep(3.0)
+
+    run(core, t, script)
+    assert tts.said == [BEFORE.strip(), AFTER, BEFORE.strip(), AFTER]  # the second pair answers "wait a second"
+
+
 def test_a_call_torn_down_in_the_gap_leaves_nothing_running():
     t, tts, core, brain = tool_call()
 

@@ -8,9 +8,11 @@ not room state. Every sync wake-up for a room re-reads its state, so a missed or
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from librarian_voice.transport import VoiceCore
@@ -19,19 +21,45 @@ from livekit_agent import matrix_rtc as rtc_rules
 from livekit_agent.config import Config
 from livekit_agent.matrix_call import CallSession, KeyProvider, MatrixIdentities
 from livekit_agent.matrix_client import MatrixClient, MatrixError
-from livekit_agent.matrix_config import MatrixConfig, doctor_findings
+from livekit_agent.matrix_config import ROOM_ID, MatrixConfig, doctor_findings
 
 log = logging.getLogger("livekit_agent.matrix")
 BACKOFF_S = 5.0
 COOLDOWN_S = 60.0  # after a call that failed or was refused, no new join attempt for this long (doubles per failure)
 MAX_BACKOFF_S = 900.0
+DM_STATE_FILE = "matrix-dm-rooms.json"
+ENCRYPTED_DM_NOTICE = ("I can only take calls in chats that are not end-to-end encrypted for now, and this direct chat is encrypted, "
+                       "so I cannot join a call here. Whoever runs me can open an unencrypted direct chat for you, or you can "
+                       "call from a room I am set up for.")
+
+
+def load_dm_state(path: Path | None) -> tuple[list[str], list[str]]:
+    """(direct rooms learned, encrypted direct rooms already explained) from the small state file; empty when none."""
+    if path is None or not path.exists():
+        return [], []
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        log.error("cannot read %s: %s", path.name, type(e).__name__)
+        return [], []
+    def ids(key: str) -> list[str]:
+        return [r for r in raw.get(key) or [] if isinstance(r, str) and ROOM_ID.fullmatch(r)] if isinstance(raw, dict) else []
+    return ids("dm_rooms"), ids("explained")
+
+
+def save_dm_state(path: Path | None, dm_rooms: list[str], explained: list[str]) -> None:
+    if path is None:
+        return
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"dm_rooms": dm_rooms, "explained": explained}, indent=1))
+    tmp.replace(path)
 
 
 class Watcher:
     def __init__(self, cfg: Config, mcfg: MatrixConfig, client: MatrixClient, build_core: Callable[..., VoiceCore],
                  keys: KeyProvider | None = None, session_factory: Callable[..., CallSession] = CallSession,
                  clock: Callable[[], float] = time.time, cooldown_s: float = COOLDOWN_S,
-                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep, state_path: Path | None = None) -> None:
         self._cfg, self._m, self._c, self._build_core, self._keys = cfg, mcfg, client, build_core, keys
         self._factory, self._clock = session_factory, clock
         self._cooldown_s, self._closing, self._sleep = cooldown_s, False, sleep
@@ -43,6 +71,43 @@ class Watcher:
         self._tasks: set[asyncio.Task[None]] = set()
         self._calls: dict[str, tuple[CallSession, asyncio.Task[None]]] = {}
         self._since: str | None = None
+        self._state_path = state_path
+        self._dm_rooms: list[str] = []  # direct rooms learned from accepted invites (persisted)
+        self._explained: list[str] = []  # encrypted direct rooms the refusal was already posted in (persisted)
+        self._load_learned()
+        self._seen_invites: set[str] = set()
+
+    @property
+    def rooms(self) -> tuple[str, ...]:
+        """The live allowlist: matrix.rooms, plus the direct rooms learned while any account is listed for them."""
+        return (*self._m.rooms, *(r for r in self._dm_rooms if self._m.accept_dm_from and r not in self._m.rooms))
+
+    def _listed(self, user_id: str) -> bool:
+        return user_id.lower() in {u.lower() for u in self._m.accept_dm_from}
+
+    def _load_learned(self) -> None:
+        """Read the state file (also when another process, ``livekit-agent-matrix dm``, has added a room to it)."""
+        if self._state_path is None:
+            return
+        dm, explained = load_dm_state(self._state_path)
+        self._dm_rooms = list(dict.fromkeys([*self._dm_rooms, *dm]))
+        self._explained = list(dict.fromkeys([*self._explained, *explained]))
+
+    def _save_learned(self) -> None:
+        try:
+            save_dm_state(self._state_path, self._dm_rooms, self._explained)
+        except OSError as e:
+            log.error("cannot save the learned direct rooms: %s (they will be forgotten at restart)", type(e).__name__)
+
+    async def _ensure_display_name(self) -> None:
+        if not self._m.display_name:
+            return
+        try:
+            if await self._c.display_name(self._m.user_id) != self._m.display_name:
+                await self._c.set_display_name(self._m.user_id, self._m.display_name)
+                log.info("set the display name of %s", self._m.user_id)
+        except MatrixError as e:
+            log.error("could not set the display name: %s", e)
 
     @property
     def in_calls(self) -> set[str]:
@@ -52,49 +117,110 @@ class Watcher:
         """Until cancelled. The first pass looks at every allowlisted room (a call already running is joined)."""
         for f in doctor_findings(self._m):
             log.warning(f)
+        await self._ensure_display_name()
         try:
             first = True
             while True:
                 try:
-                    body = await self._c.sync(self._since, 0 if first else self._m.sync_timeout_ms, self._m.rooms)
+                    body = await self._c.sync(self._since, 0 if first else self._m.sync_timeout_ms,
+                                              None if self._m.accept_dm_from else self.rooms)
                 except MatrixError as e:
                     log.error("sync failed: %s", e)
                     await asyncio.sleep(BACKOFF_S)
                     continue
                 self._since = body.get("next_batch") or self._since
                 rooms = body.get("rooms") or {}
-                for room_id in rooms.get("invite") or {}:
-                    await self.accept_invite(room_id)
+                for room_id, invite in (rooms.get("invite") or {}).items():
+                    await self.accept_invite(room_id, invite)
                 if first:  # the first pass looks at every allowlisted room (a call already running is joined)
                     first = False
                     await self.evaluate_all()
                     continue
                 for room_id in rooms.get("join") or {}:
-                    if room_id in self._m.rooms:
+                    if room_id not in self.rooms and self._m.accept_dm_from:
+                        self._load_learned()  # a direct room made by `livekit-agent-matrix dm` is learned from the state file
+                    if room_id in self.rooms:
                         await self.evaluate(room_id)
         finally:
             await self.shutdown()
 
-    async def accept_invite(self, room_id: str) -> None:
-        """Join a room we were invited to, but ONLY if it is on the allowlist. Anyone can invite the account anywhere."""
-        if room_id not in self._m.rooms:
+    async def accept_invite(self, room_id: str, invite: dict[str, Any] | None = None) -> None:
+        """Join a room we were invited to, but ONLY if it is on the allowlist or is a direct chat from a listed account (and
+        direct chats are learned automatically). Anyone can invite the account anywhere."""
+        if room_id in self.rooms:
+            await self._join(room_id)
+            return
+        sender = self._direct_inviter(invite)
+        if sender is None or not self._listed(sender):
             log.info("ignored an invite to a room that is not in matrix.rooms")
             return
+        if not self._m.dm_auto_allow:
+            if room_id not in self._seen_invites:
+                self._seen_invites.add(room_id)
+                log.info("a listed account invited the agent to a direct chat %s; matrix.dm_auto_allow is false, so it was not "
+                         "joined (add the room to matrix.rooms, or set dm_auto_allow)", room_id)
+            return
+        if not await self._join(room_id, quiet=True):
+            return
+        try:
+            state = await self._c.room_state(room_id)
+        except MatrixError as e:
+            # The invite is not sent again once we have joined: learn the chat now. ``evaluate`` reads it again (and retries),
+            # and a call in an encrypted one is refused as for any room.
+            log.error("could not read the direct chat %s after joining: %s", room_id, e)
+            state = []
+        if rtc_rules.is_encrypted(state) and not await self._can_protect(room_id):
+            await self._explain_encrypted(room_id)
+            return
+        self._dm_rooms.append(room_id)
+        self._save_learned()
+        log.info("accepted the direct chat %s from a listed account and added it to the live allowlist", room_id)
+        await self.evaluate(room_id)
+
+    def _direct_inviter(self, invite: dict[str, Any] | None) -> str | None:
+        """Who invited us to a DIRECT chat, from the stripped invite state (None: not a direct invite)."""
+        events = ((invite or {}).get("invite_state") or {}).get("events") or []
+        for e in events:
+            if isinstance(e, dict) and e.get("type") == "m.room.member" and e.get("state_key") == self._m.user_id and (e.get("content") or {}).get("is_direct") is True \
+                    and (e.get("content") or {}).get("membership") == "invite" and isinstance(e.get("sender"), str):
+                return str(e["sender"])
+        return None
+
+    async def _can_protect(self, room_id: str) -> bool:
+        return self._keys is not None and await self._keys.e2ee_options(room_id) is not None
+
+    async def _explain_encrypted(self, room_id: str) -> None:
+        """Say once, in the room, why a call there is not possible; and remember that we did."""
+        if room_id in self._explained:
+            log.info("direct chat %s is encrypted: not joined for calls (already explained there)", room_id)
+            return
+        try:
+            await self._c.send_notice(room_id, ENCRYPTED_DM_NOTICE)
+        except MatrixError as e:
+            log.error("could not explain in %s: %s", room_id, e)
+            return
+        self._explained.append(room_id)
+        self._save_learned()
+        log.warning("direct chat %s is end-to-end encrypted: refused for calls and explained in the room", room_id)
+
+    async def _join(self, room_id: str, quiet: bool = False) -> bool:
         try:
             await self._c.join_room(room_id)
         except MatrixError as e:
             log.error("could not accept the invite to %s: %s", room_id, e)
-            return
-        log.info("accepted the invite to allowlisted room %s", room_id)
-        await self.evaluate(room_id)
+            return False
+        if not quiet:
+            log.info("accepted the invite to allowlisted room %s", room_id)
+            await self.evaluate(room_id)
+        return True
 
     async def evaluate_all(self) -> None:
-        for room_id in self._m.rooms:
+        for room_id in self.rooms:
             await self.evaluate(room_id)
 
     async def evaluate(self, room_id: str) -> None:
         """Join if someone else is in a call here and we are not; ask the call to end if they have all gone."""
-        if room_id not in self._m.rooms or self._closing:  # the allowlist is checked on every path, not only at sync
+        if room_id not in self.rooms or self._closing:  # the allowlist is checked on every path, not only at sync
             return
         try:
             members = rtc_rules.parse_members(await self._c.room_state(room_id), int(self._clock() * 1000),
@@ -105,7 +231,10 @@ class Watcher:
             self._schedule_retry(room_id, self._read_fails[room_id])  # no event may ever come for this room again
             return
         self._read_fails.pop(room_id, None)
-        present = bool(rtc_rules.others(members, self._m.user_id, self._m.device_id))
+        callers = rtc_rules.others(members, self._m.user_id, self._m.device_id)
+        if room_id not in self._m.rooms:  # a direct chat: asked at every call, so an account taken off the list is out at once
+            callers = [c for c in callers if self._listed(c.user_id)]
+        present = bool(callers)
         running = room_id in self.in_calls
         if present and not running and self._clock() < self._not_before.get(room_id, 0.0):
             log.info("not joining %s yet: the last attempt there failed or was refused", room_id)

@@ -202,12 +202,43 @@ class MatrixClient:
         """Accept an invite (or join): the caller checks the room is allowlisted."""
         await self._call("join room", "POST", self._cs(f"v3/join/{_q(room_id)}"), json={})
 
-    async def sync(self, since: str | None, timeout_ms: int, room_ids: tuple[str, ...]) -> dict[str, Any]:
-        """One /sync limited to the allowlisted rooms and no timeline: only WHICH rooms changed is used (state is re-read)."""
+    async def display_name(self, user_id: str) -> str | None:
+        try:
+            body = await self._call("get display name", "GET", self._cs(f"v3/profile/{_q(user_id)}/displayname"))
+        except MatrixError as e:
+            if e.status != 404:
+                raise
+            return None
+        name = body.get("displayname") if isinstance(body, dict) else None
+        return name if isinstance(name, str) else None
+
+    async def set_display_name(self, user_id: str, name: str) -> None:
+        await self._call("set display name", "PUT", self._cs(f"v3/profile/{_q(user_id)}/displayname"), json={"displayname": name})
+
+    async def send_notice(self, room_id: str, text: str) -> None:
+        """A plain-text ``m.notice`` (a bot message: clients do not notify on it). Never encrypted: this client has no E2EE."""
+        await self._call("send notice", "PUT", self._cs(f"v3/rooms/{_q(room_id)}/send/m.room.message/{secrets.token_hex(8)}"),
+                         json={"msgtype": "m.notice", "body": text})
+
+    async def create_direct_room(self, invitee: str) -> str:
+        """A new direct chat with ``invitee``, created WITHOUT encryption (this client cannot join an encrypted call yet)."""
+        body = await self._call("create room", "POST", self._cs("v3/createRoom"),
+                                json={"is_direct": True, "invite": [invitee], "preset": "trusted_private_chat", "visibility": "private"})
+        room = body.get("room_id") if isinstance(body, dict) else None
+        if not isinstance(room, str) or not room:
+            raise MatrixError("create room: no room_id in the reply", 200)
+        return room
+
+    async def sync(self, since: str | None, timeout_ms: int, room_ids: tuple[str, ...] | None) -> dict[str, Any]:
+        """One /sync limited to the allowlisted rooms and no timeline: only WHICH rooms changed is used (state is re-read).
+        ``room_ids`` None: every room (needed to see an invite to a direct chat that is not on the allowlist yet; the
+        timeline and state filters still keep only call and encryption events)."""
         flt = {"presence": {"types": []}, "account_data": {"types": []},
-               "room": {"rooms": list(room_ids), "ephemeral": {"types": []}, "account_data": {"types": []},
+               "room": {"ephemeral": {"types": []}, "account_data": {"types": []},
                         "timeline": {"limit": 1, "types": ["org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption"]},
                         "state": {"types": ["org.matrix.msc3401.call.member", "m.room.encryption"]}}}
+        if room_ids is not None:
+            flt["room"]["rooms"] = list(room_ids)
         params: dict[str, Any] = {"timeout": timeout_ms if since else 0, "filter": json.dumps(flt)}
         if since:
             params["since"] = since

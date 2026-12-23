@@ -66,6 +66,10 @@ class Segmenter:
     def mark(self) -> None:
         self._base = self._speech
 
+    def snapshot(self) -> bytes:
+        """The utterance in progress so far (lead-in included), without ending it; empty when none."""
+        return b"".join(self._utt)
+
     def reset(self) -> None:
         self._carry = b""
         self._reset_state()

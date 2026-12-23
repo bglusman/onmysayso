@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHandlingOptions, room_io
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
-from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceCore, WakeGate
+from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from librarian_voice.transport.raw_audio import RecordingStatus, recording_status
 
 from livekit_agent.brain import ShimBrain
@@ -20,6 +20,7 @@ from livekit_agent.config import Config, ConfigError, load_config, secret
 from livekit_agent.core_brain import CoreBrain
 from livekit_agent.encryption import encryption_for
 from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
+from livekit_agent.silero_gate import SileroVoice
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 
@@ -53,6 +54,18 @@ def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = Non
     return AgentSession(stt=stt, tts=tts, llm=llm, vad=vad, turn_handling=turns)
 
 
+def voice_gate_for(cfg: Config) -> Callable[[], VoiceActivity] | None:
+    """The speech model that must call an overlap a voice before it is transcribed; None when nothing would use it."""
+    if not cfg.barge_in or cfg.barge_in_min_words == 0 or cfg.barge_in_voice_ms == 0:
+        return None
+    try:
+        SileroVoice()  # load the model now: a missing runtime must not surface in the middle of a call
+    except Exception as e:  # noqa: BLE001 - the word check still stands without it; said once per call, by type
+        log.warning("barge-in speech model unavailable (%s): noise is filtered by the word check only", type(e).__name__)
+        return None
+    return SileroVoice
+
+
 def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: str = "") -> VoiceCore:
     """The transport-neutral core on this site's Wyoming STT/TTS and configured brain (``ShimBrain`` by default, or
     ``CoreBrain`` when ``[agent] brain = "core"``). Every transport (LiveKit room, Matrix and others) runs the same
@@ -60,6 +73,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
+    voice_gate = voice_gate_for(cfg)
     # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
     gate = WakeGate(TranscriptWakeDetector(cfg.wake_phrases), mode=cfg.wake_mode_for(room), idle_s=cfg.wake_idle_s)
     if cfg.brain == "core":
@@ -108,11 +122,13 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          game_timeout_s=timeout_s, policy=policy, wake_gate=gate,
                          reply_target_words=cfg.reply_target_max_words, reply_absolute_words=cfg.reply_absolute_max_words,
                          reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,
-                         rest_min_score=cfg.core.reidentify_min_score)
+                         rest_min_score=cfg.core.reidentify_min_score, barge_words=cfg.barge_in_min_words,
+                         barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
-                     drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate)
+                     drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, barge_words=cfg.barge_in_min_words,
+                     barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms)
 
 
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.

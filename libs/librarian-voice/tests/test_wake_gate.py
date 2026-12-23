@@ -599,10 +599,19 @@ def test_an_answer_that_picks_one_of_the_offered_options_is_not_taken_for_echo()
 
 def test_the_room_repeating_a_whole_question_back_is_still_echo_but_picking_an_option_is_not():
     from librarian_voice.transport import VoiceCore
+    from librarian_voice.transport.core import _Spoken, _Talk
 
-    question = frozenset("should i turn on the office light or the kitchen light".split())
-    asked = (question, True)
+    question = list("should i turn on the office light or the kitchen light".split())
+    asked = [_Spoken(_Talk(), question, True)]
     assert VoiceCore._is_echo("should i turn on the office light", asked)  # most of the question, repeated
     assert not VoiceCore._is_echo("the kitchen light", asked)  # an answer: a few of its words
     assert not VoiceCore._is_echo("turn on the kitchen light", asked)
-    assert VoiceCore._is_echo("the kitchen light", (question, False))  # no question asked: a 3-word repeat is echo as before
+    assert VoiceCore._is_echo("the kitchen light", [_Spoken(_Talk(), question)])  # no question asked: a 3-word repeat is echo as before
+
+
+@pytest.mark.parametrize("said", ["stop, stop", "Stop! Stop! Stop!", "that's all, that's all", "okay, stop stop"])
+def test_a_closer_said_more_than_once_closes_the_window_like_one(said):
+    g = WakeGate(mode="wake_word")
+    g.open_window("a", 30)
+    assert g.admit("a", said, b"").action == "closed"
+    assert g.admit("a", "what time is it", b"").action == "drop"

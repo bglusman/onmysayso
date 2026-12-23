@@ -149,7 +149,7 @@ def _closer_core(text: str) -> str:
         for tail in _CLOSER_TAIL:
             if t.endswith(tail):
                 t, changed = t[:-len(tail)], True
-    return t
+    return re.sub(r"^(.+?)(?: \1)+$", r"\1", t)  # said several times ("stop, stop!") it is said once
 
 
 def is_closer(text: str) -> bool:
@@ -213,6 +213,10 @@ class WakeGate:
         """Activity (a reply was heard): an open window restarts its idle timer, so a long answer cannot eat it."""
         if self._mode == WAKE_WORD and identity in self._open_until:  # even if the idle time ran out during a long reply
             self._open_until[identity] = self._clock() + self._idle_s
+
+    def commands(self, text: str, pcm: bytes) -> bool:
+        """``text`` asks for silence or attention in any mode: a closer ("stop") or something that starts with the wake phrase."""
+        return is_closer(text) or self._detector.detect(text, pcm) is not None
 
     def admit(self, identity: str, text: str, pcm: bytes, *, engaged: bool = False) -> GateDecision:
         """``engaged``: an activity (a game) is waiting on this speaker, so their answer is for us without a wake phrase."""
