@@ -9,8 +9,11 @@ All from facts (``librarian_tools.outcome``: a tool states whether it changed so
   gives a result that is no error in a later step, or (3) it was the core's own plain switch, before the model had the turn, and the home
   tool changes something later. Nothing guesses whether a different call made up for it.
 - Nothing was changed, attempted or refused, although the turn has a word of this home or of the media skill in it or a call was tried in vain:
-  the reply is held and the model must choose once, between a tool and ``no_action`` ("I am only talking"). After ``no_action``, or when it does
-  not choose, the held words are spoken unchanged.
+  the reply is held, and the model is asked one short question about the user's words (``ASKS``). Talk: the held words are spoken. A question
+  about devices whose state the core read when the turn began: the core says that state itself. A change of those devices: the core sends
+  the request the model worded, as if the model had called the home tool. Else the model must choose once, between a
+  tool and ``no_action`` ("I am only talking"). After ``no_action`` the held words are spoken unchanged; when it does not choose,
+  ``unproven`` is said instead, unless no device is concerned and the model server failed or a tool had answered.
 - Otherwise the model's words are spoken as they are.
 
 Known and accepted: a model that chooses ``no_action`` while it claims an action is believed. So is one that claims more than its
@@ -39,7 +42,20 @@ NO_ACTION_SCHEMA: dict[str, Any] = {"type": "function", "function": {
     "name": NO_ACTION, "description": "Nothing is to be done: I am only talking or answering.",
     "parameters": {"type": "object", "properties": {}}}}
 CHOOSE = ("The user has not heard that yet, and nothing in the home was changed in this turn. If the user asked for something to be done, "
-          "call the tool that does it now. If you are only talking or answering, call no_action: your words are then said as they are.")
+          "call the tool that does it now. If you are only talking or answering, call no_action: your words are then said as they are. "
+          "Write no other text: it would not be heard. If you cannot call a tool, write just no_action.")
+CHOICE_TEXT_CHARS = 120  # a model that writes more than this instead of choosing is repeating itself
+ASKS = ('Classify the last thing a user said to a home assistant. Return only JSON: {"asks": "change"} if the user wants something in the home '
+        'done, played or set, {"asks": "state"} if the user asks or says what a device in the home is doing or was made to do, or {"asks": "talk"} '
+        'for anything else, such as a story, an opinion, thanks or general knowledge. For a change of one of '
+        'the devices listed, add "request": the whole command in plain words with the name of the device, on or off, or a percentage, like '
+        '{"asks": "change", "request": "set the hall lamp to 40% brightness"}.')
+READ_NOW = "Read from the home just now, and true whatever was said earlier in the conversation: {now}."
+
+
+def declines(text: str) -> bool:
+    """``no_action`` written instead of called: not every model server makes a model call something."""
+    return text.strip().strip("`*\"'().").casefold() == NO_ACTION
 
 
 def _words(text: str) -> frozenset[str]:
@@ -70,10 +86,12 @@ class _Failure:
 @dataclass
 class TurnFacts:
     command: str
-    concerns: bool  # the turn has a word of this home, or of a skill that changes things, in it
+    concerns: bool  # the turn has a word of this home, or of a skill that changes things, in it, or follows up on a device
+    now: list[str] = field(default_factory=list)  # what the turn's devices are doing, as the core read it at the start
     step: int = 0
     spoken: str = ""
     called: bool = False  # something was changed, or a change was attempted or refused
+    looked: bool = False  # a tool answered: the reply may rest on that
     asked: bool = False  # the model was already made to choose
     changed: list[Changed] = field(default_factory=list)
     failed: list[_Failure] = field(default_factory=list)
@@ -105,7 +123,15 @@ class TurnFacts:
         if isinstance(out, Changed):
             self.changed.append(out)
         if not went_wrong(out):
+            self.looked = True
             self.failed = [f for f in self.failed if not f.cleared_by(name, args, out, self.step)]
+
+    def unproven(self, asks: str | None) -> str:
+        """Instead of a reply that nothing stands behind. ``asks``: see ``ASKS``."""
+        if not self.now:
+            return "Sorry, I haven't done or checked anything for that."
+        states = " ".join(f"{s[0].upper()}{s[1:]}." for s in self.now)
+        return states if asks == "state" else f"I haven't changed anything. {states}"
 
     def report(self, running: tuple[str, dict[str, Any]] | None = None) -> str:
         """What did not happen and then what did, "" when nothing failed. ``running``: a call that has not answered."""

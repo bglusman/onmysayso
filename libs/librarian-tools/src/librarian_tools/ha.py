@@ -183,6 +183,27 @@ def _unreachable(e: BaseException) -> str:
     return "Home Assistant took too long to answer" if _slow(e) else "Home Assistant could not be reached"
 
 
+@dataclass(frozen=True)
+class Device:
+    name: str
+    domain: str
+    entity_id: str
+    can: tuple[str, ...] = ()  # beyond being on or off, as Home Assistant reports it
+
+
+def abilities(domain: str, attributes: dict[str, Any]) -> tuple[str, ...]:
+    """What a device can do beyond on and off, from the attributes Home Assistant gives it."""
+    raw = attributes.get("supported_color_modes")
+    modes = {str(m) for m in raw} if isinstance(raw, list) else set[str]()
+    features = attributes.get("supported_features")
+    bits = features if isinstance(features, int) else 0
+    has = {"light": [("brightness", bool(modes - {"onoff", "unknown"})), ("colour", bool(modes & {"hs", "xy", "rgb", "rgbw", "rgbww"})),
+                     ("warm or cool white", "color_temp" in modes)],
+           "fan": [("speed", bool(bits & 1))], "cover": [("position", bool(bits & 4))], "media_player": [("volume", bool(bits & 4))],
+           "climate": [("temperature", bool(bits & 3))]}
+    return tuple(name for name, yes in has.get(domain, ()) if yes)
+
+
 @dataclass
 class HaClient:
     token: str | None = None
@@ -285,9 +306,9 @@ class HaClient:
 
     EXPOSED_DOMAINS = ("climate", "light", "cover", "media_player", "switch", "scene", "fan", "sensor")  # locks, cameras, people: never
 
-    def exposed_names(self, limit: int = 150) -> list[tuple[str, str]]:
-        """(friendly name, domain) of the devices the voice agent may be told about, in a fixed order (domain priority, then
-        name), at most ``limit``. A read-only GET of every state; names only, never states or attributes."""
+    def exposed_devices(self, limit: int = 150) -> list[Device]:
+        """The devices the voice agent may be told about, in a fixed order (domain priority, then name), at most ``limit``.
+        A read-only GET of every state; what each is and can do, never its state."""
         states = self._req("GET", "/api/states")
         if not isinstance(states, list):
             raise HaError("states did not return a list")
@@ -297,8 +318,8 @@ class HaClient:
             domain = eid.split(".", 1)[0]
             name = ((st.get("attributes") or {}).get("friendly_name") or "").strip() if isinstance(st, dict) else ""
             if domain in self.EXPOSED_DOMAINS and name:
-                found.append((self.EXPOSED_DOMAINS.index(domain), name, domain))
-        return [(n, d) for _, n, d in sorted(found)[:limit]]
+                found.append((self.EXPOSED_DOMAINS.index(domain), name, domain, eid, abilities(domain, st["attributes"])))
+        return [Device(*d) for _, *d in sorted(found)[:limit]]
 
     def restricted_names(self) -> list[tuple[str, str]]:
         """(friendly name, domain) of locks, covers, the alarm, cameras and people. For screening requests only: these

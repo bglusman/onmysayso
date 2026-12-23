@@ -139,13 +139,13 @@ def test_an_earlier_change_may_be_mentioned_later(tmp_path: Path) -> None:  # F8
 
 
 @pytest.mark.parametrize("how", ["writes instead", "breaks down"])
-def test_a_model_that_cannot_be_made_to_choose_is_spoken_as_it_was(tmp_path: Path, how: str, caplog: Any) -> None:
+def test_a_model_that_cannot_be_made_to_choose_is_not_believed(tmp_path: Path, how: str, caplog: Any) -> None:
     def model(body: Any) -> list[tuple[Any, ...]]:
         if must_choose(body) and how == "breaks down":
             raise RuntimeError("tool_choice is not supported")
         return [("text", "Something else." if must_choose(body) else "All off.")]
     said, asked, home = talk(tmp_path, model, "kill the office lights")
-    assert (said, asked, home.asked) == ("All off.", 2, [])
+    assert (said, asked, home.asked) == ("I haven't changed anything. The office lights are idle.", 2, [])
     ours = [r.getMessage() for r in caplog.records if r.name == "core_py.brain"]
     assert any("did not choose" in t or "llm failed" in t for t in ours) and not any("All off" in t for t in ours)
 
@@ -154,6 +154,8 @@ def test_the_model_is_made_to_choose_once_among_the_turns_tools_and_no_action(tm
     seen: list[Any] = []
 
     def model(body: Any) -> list[tuple[Any, ...]]:
+        if "Classify" in body["messages"][0]["content"]:
+            return [("text", '{"asks": "change"}')]
         seen.append(body)
         return [("text", "It is nine, and all is off.")] if tool_results(body) else [("call", "get_time", {})] if must_choose(body) else [("text", "All off.")]
     assert talk(tmp_path, model, "kill the office lights")[0] == "It is nine, and all is off."  # not asked again after a look
@@ -230,8 +232,11 @@ def test_a_tool_that_asks_back_has_not_failed(tmp_path: Path, query: str) -> Non
 
 def test_a_question_home_assistant_did_not_answer_is_no_failed_change(tmp_path: Path) -> None:  # F5
     model = model_for("Let me check.", ask("is the office light on"), then="The office light is off.")
-    said, _, _ = talk(tmp_path, model, "is the office light on", ha=Home(fails="office"))
-    assert said == "Let me check. Oh, whoops, that didn't work for the office lights."
+    said, _, home = talk(tmp_path / "read", model, "is the office light on", ha=Home(fails="office"))
+    assert said == "Let me check. I haven't changed anything. The office lights are idle." and home.asked == []  # read, not asked in a sentence
+    down = Home(fails="office")
+    down.fail["/api/states/"] = (500, "boom")
+    assert talk(tmp_path / "down", model, "is the office light on", ha=down)[0] == "Let me check. Oh, whoops, that didn't work for the office lights."
 
 
 # ------------------------------------------------------------------------------------------ how one result cancels another (review 3)
@@ -323,7 +328,8 @@ def test_a_program_that_broke_off_after_a_change_is_not_a_slip(tmp_path: Path) -
     ("turn off the porch light for me", "porch", "turn off the kitchen for me", "Part of it did go through.")])
 def test_what_was_not_found_is_told_whatever_else_worked(tmp_path: Path, missed: str, word: str, better: str, told: str) -> None:
     said, _, _ = talk(tmp_path, in_turn(ask(missed), ask(better), "Both are off."), "make it dark in the kitchen and the office lights too", ha=Misses(word))
-    assert said == "Sorry, I didn't find one of those. " + told
+    known = missed in ("kill the office lights", "turn off the bedroom fan")  # the device is there: only the words were not understood
+    assert said == f"Sorry, {"the home didn't understand" if known else "I didn't find"} one of those. " + told
 
 
 class Switch(Home):

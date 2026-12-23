@@ -10,17 +10,18 @@ import logging
 import re
 import threading
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
-from librarian_tools.ha import RESTRICTED_READ_DOMAINS, HaClient
+from librarian_tools.ha import RESTRICTED_READ_DOMAINS, Device, HaClient
 from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried
 
 log = logging.getLogger(__name__)
 
 HOME_TOOL = "home_assistant"
 HOME_TOOL_TEXT = ("Control or query anything in the home: lights, thermostat, heating, cooling, temperature, covers, media, "
-                  "sensors, scenes. For anything about the home ALWAYS call home_assistant; never say you lack access. Pass the "
-                  "request in plain words (for example 'turn on the office light' or 'what is the thermostat set to').")
+                  "sensors, scenes. In brackets: what a device can do beyond on and off. For anything about the home ALWAYS "
+                  "call home_assistant; never say you lack access. Pass the request in plain words (for example 'turn on the office light', 'set the office light to 40% brightness' or 'what is the thermostat set to').")
 HOME_REFRESH_S = 600.0
 HOME_NAME_LIMIT = 150
 _STOP = frozenset({"the", "a", "an", "of", "to", "in", "on", "off", "is", "what", "whats", "set", "turn", "my", "it", "up", "down",
@@ -50,6 +51,29 @@ REFUSED_PEOPLE = Failed("refused: questions about people, cameras and the alarm 
                         "I can only do that for a household member")
 
 
+READ_WITHIN_S = 1.0  # a turn does not wait longer than this for the state of its devices
+MAX_READ = 8  # more devices than this are not read one by one: Home Assistant is asked instead
+# What a follow-up without a device's name says ("turn it on", "now 10%", "no it's not"): one of ``_ASKS`` together with a
+# reference, or in a few words. Only looked for just after a turn about a device. ``_LEVELS`` also makes a place enough: "the office is too bright".
+_REFERS = frozenset({"it", "its", "them", "they", "that", "those", "these", "this", "both"})
+_LEVELS = frozenset({"percent", "dim", "bright", "brighter", "dimmer", "brightness", "warmer", "cooler", "higher", "lower", "up", "down", "colour", "color"})
+_ASKS = _LEVELS | {"on", "off", "not", "isn", "isnt", "aren", "arent", "still", "again", "turn", "switch", "set", "make"}
+_FEW_WORDS = 4
+# Words that add nothing to such a request. Everything else means that there is more to it (a time, a condition, another thing), or that
+# it is about something else, so the core leaves it to the model. Known words, not forbidden ones: nobody can list all ways to say "later".
+_PLAIN = frozenset("""no yes yeah now please thanks ok okay hey to at in the a an is are was were be s t d m re ve ll there and just more less little bit much too
+way i you we said say saying told tell telling asked ask asking want wanted would could can will did didn do does don like likes need back right
+actually well so sorry but for me us thank then go ahead change librarian brightness level color colour red green blue white yellow orange purple pink""".split())
+_ASIDE = re.compile(r"\b(?:(?:a )?few|a couple(?: of)?|a|an|\w+) (?:second|minute|hour|moment)s? ago\b|\ball the way\b", re.IGNORECASE)
+# Plain words that together say "later": "at 9", "for 5", "in a bit", "in a little".
+_A_TIME = re.compile(r"\b(?:(?:at|in|for|by) \d+(?![\d%]|\s*(?:%|percent))|(?:in|for) (?:an?|just an?|a?\s*little)\b)", re.IGNORECASE)
+_NEGATED = re.compile(r"\b(?:do|did) ?(?:not|n[o'\u2019]?t)\b|\bnever\b", re.IGNORECASE)
+_SEVERAL = frozenset({"and", "but", "all", "both", "then"})  # in a request that the core sends: more than one thing
+# How a request that only asks begins. Home Assistant understands few questions ("what is the state of" is not one), so it is not sent one
+# about a device whose state can be read.
+_QUESTION = frozenset({"what", "whats", "how", "is", "are", "which", "check", "read", "state", "status"})
+
+
 # Things nobody can switch: their names do not make a turn one about changing something.
 _READ_ONLY_DOMAINS = frozenset({"sensor", "camera", "person", "device_tracker"})
 
@@ -62,8 +86,37 @@ def home_schema(devices: str = "") -> dict[str, Any]:
                        "required": ["request"]}}}
 
 
+def _singular(text: str) -> set[str]:
+    return {t.removesuffix("s") for t in _tokens(text)}
+
+
+def state_sentence(device: Device, state: dict[str, Any]) -> str:
+    """What ``device`` is doing, in words that can be said, "" when Home Assistant does not say."""
+    value, attrs = state.get("state"), state.get("attributes") or {}
+    if not isinstance(value, str) or not value:
+        return ""
+    words = "not responding" if value in ("unavailable", "unknown") else value.replace("_", " ")
+    if isinstance(unit := attrs.get("unit_of_measurement"), str):
+        words += f" {unit}"
+    if isinstance(level := attrs.get("brightness"), (int, float)):
+        words += f", at {round(level / 2.55)} percent brightness"
+    if isinstance(level := attrs.get("percentage"), (int, float)):
+        words += f", at {round(level)} percent"
+    if isinstance(goal := attrs.get("temperature"), (int, float)):
+        words += f", set to {goal} degrees"
+    if isinstance(now := attrs.get("current_temperature"), (int, float)):
+        words += f", with {now} degrees in the room"
+    return f"{_spoken([device.name])} {'are' if device.name.lower().endswith('s') else 'is'} {words}"
+
+
+def say_name(name: str) -> str:
+    """``name`` fit to say: an area put before a name that has it already gives "Study Study  Lamps"."""
+    words = name.split()
+    return " ".join(w for i, w in enumerate(words) if i == 0 or w.lower() != words[i - 1].lower())
+
+
 def _spoken(names: Iterable[str]) -> str:
-    return " and ".join(n if "'" in n else f"the {n.lower()}" for n in names)
+    return " and ".join(n if "'" in n else f"the {n.lower()}" for n in map(say_name, names))
 
 
 def _tokens(text: str) -> list[str]:
@@ -131,19 +184,22 @@ class HomeTool:
         self._ha = ha
         self._lock = threading.Lock()
         self.names: list[tuple[str, str]] = []
+        self.devices: list[Device] = []
+        self._readers = ThreadPoolExecutor(MAX_READ, thread_name_prefix="home-read")
         # Locks, covers, alarm, cameras, people: screened, never offered. None until Home Assistant has listed them.
         self.screen_names: list[tuple[str, str]] | None = None
 
     def refresh(self) -> int:
         """Fetch exposed ``(friendly_name, domain)`` pairs (read-only). On failure, keep the previous list and return 0."""
         try:
-            found = self._ha.exposed_names(HOME_NAME_LIMIT)
+            found = self._ha.exposed_devices(HOME_NAME_LIMIT)
             screen = self._ha.restricted_names()
         except Exception as e:  # noqa: BLE001 - startup/refresh stage, error type logged; the old list stays
             log.warning("home device list refresh failed: %s", type(e).__name__)
             return 0
         with self._lock:
-            self.names = list(found)
+            self.devices = found
+            self.names = [(d.name, d.domain) for d in found]
             self.screen_names = list(screen)
         return len(found)
 
@@ -196,12 +252,81 @@ class HomeTool:
 
     def _named(self, request: str) -> str:
         """The devices ``request`` calls by their whole name: "the office lights and the bedroom fan", "" when none."""
-        def singular(text: str) -> set[str]:
-            return {t.removesuffix("s") for t in _tokens(text)}
-        words = singular(request)
+        words = _singular(request)
         with self._lock:
-            found = {n: singular(n) for n, _ in self.names if singular(n) <= words}
+            found = {n: _singular(n) for n, _ in self.names if _singular(n) <= words}
         return _spoken(n for n, own in found.items() if own and not any(own < other for other in found.values()))
+
+    def _offered(self, allow_locks: bool, allow_people: bool) -> list[Device]:
+        with self._lock:
+            devices = list(self.devices)
+        offered = set(self.offered_names(allow_locks=allow_locks, allow_people=allow_people))
+        return [d for d in devices if (d.name, d.domain) in offered]
+
+    def find(self, text: str, *, last: Iterable[str] = (), allow_locks: bool, allow_people: bool) -> list[Device]:
+        """The devices ``text`` is about: those it names in full, else those of a kind it names with a word of their own name
+        ("study light" for "Study Lamps"), else adjustable ones by a word of their name when it says a level, else, when it
+        names none and reads as a follow-up, ``last`` (entity ids). None when ``run`` would refuse ``text`` on this turn, and none that this turn is not offered."""
+        if self.screen_names is None or self._refusal(text, allow_locks=allow_locks, allow_people=allow_people) is not None:
+            return []  # (never waits for Home Assistant: this is asked on every turn)
+        # Sensors are left to Home Assistant's own agent: it knows which ones it may tell, and the states API gives them all.
+        offered = [d for d in self._offered(allow_locks, allow_people) if d.domain != "scene" and d.domain not in _READ_ONLY_DOMAINS]
+        words = _singular(text)
+        own = {d: _singular(d.name) for d in offered}
+        full = [d for d in offered if own[d] and own[d] <= words]
+        if found := [d for d in full if not any(own[d] < own[other] for other in full)]:
+            return found
+        if found := [d for d in offered if d.domain in words and (own[d] | _singular(d.entity_id)) & words - {d.domain} - _STOP]:
+            return found
+        said = _tokens(text)
+        number = any(t.isdigit() for t in said)
+        if (number or _LEVELS & set(said)) and (found := [d for d in offered if d.can and own[d] & words - _STOP]):  # "make the office a bit dimmer"
+            return found
+        if not (number or _ASKS & set(said)) or not (_REFERS & set(said) or len(said) <= _FEW_WORDS):
+            return []
+        kept = set(last)
+        return [d for d in offered if d.entity_id in kept and self.only_about(text, [d])]
+
+    @staticmethod
+    def only_about(text: str, devices: Iterable[Device], *, one_thing: bool = False) -> bool:
+        """Whether every word of ``text`` is understood: a word of ``devices``, of a plain request, or a level. "At nine", "when I leave" and
+        "and the shade" are not. ``one_thing``: nor may it join several."""
+        known = _ASKS | _REFERS | _PLAIN
+        if one_thing:
+            known -= _SEVERAL
+        ours = {w for d in devices for w in (*_singular(d.name), *_singular(d.domain))}
+        text = _ASIDE.sub(" ", text)
+        if _A_TIME.search(text):
+            return False
+        return all(t in known or t.isdigit() or t.removesuffix("s") in ours for t in _tokens(text))
+
+    @staticmethod
+    def negated(text: str) -> bool:
+        """"Don't turn it off": about the device, but nothing to do for whoever reads only the rest."""
+        return _NEGATED.search(text) is not None
+
+    def read(self, devices: Iterable[Device]) -> list[str]:
+        """What each of ``devices`` is doing now, a sentence each, from the states API. Nothing when there are too many
+        or none answers in time; one that does not is named as unread. ``devices`` come from ``find``, which screens them."""
+        devices = list(devices)
+        if len(devices) > MAX_READ:
+            return []
+        asked = [(d, self._readers.submit(self._ha.state, d.entity_id)) for d in devices]
+        wait([f for _, f in asked], timeout=READ_WITHIN_S)
+        out, unread = [], []
+        for d, f in asked:
+            if not f.done():
+                f.cancel()
+                log.warning("home state read timed out")
+                unread.append(d.name)
+            elif (e := f.exception()) is not None:
+                log.warning("home state read failed: %s status=%s", type(e).__name__, getattr(e, "status", None))
+                unread.append(d.name)
+            elif said := state_sentence(d, f.result()):
+                out.append(said)
+            else:
+                unread.append(d.name)
+        return [*out, f"{_spoken(unread)} could not be read"] if out and unread else out
 
     def offered_names(self, *, allow_locks: bool, allow_people: bool = True) -> list[tuple[str, str]]:
         """The ``(friendly_name, domain)`` pairs this turn may be told about."""
@@ -212,7 +337,8 @@ class HomeTool:
 
     def schema(self, *, allow_locks: bool, allow_people: bool = True) -> dict[str, Any]:
         """Tool schema for this turn. When ``allow_locks`` is False, lock and cover names are omitted."""
-        return home_schema("; ".join(n for n, _ in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)))
+        can = {(d.name, d.domain): f" ({', '.join(d.can)})" for d in self._offered(allow_locks, allow_people) if d.can}
+        return home_schema("; ".join(n + can.get((n, d), "") for n, d in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)))
 
     def _is_lock_or_cover_request(self, request: str) -> bool:
         raw_tokens = set(_tokens(request))
@@ -241,13 +367,15 @@ class HomeTool:
                     return True
         return False
 
-    def run(self, args: dict[str, Any], *, allow_locks: bool, allow_people: bool = True) -> str:
-        """Send one request to Home Assistant's built-in conversation agent. Never raises; never logs request text."""
-        request = args.get("request") if isinstance(args, dict) else None
-        if not isinstance(request, str) or not request.strip():
-            return Malformed("error: missing argument(s) ['request']")
-        request = request.strip()[:500]
-        name = self._named(request)
+    @staticmethod
+    def _only_asks(request: str, found: list[Device]) -> list[Device]:
+        """``found`` when ``request`` begins as a question, or says nothing but which device it means; else none."""
+        said = _tokens(request)
+        named = _singular("the light brightness").union(*({d.domain} | _singular(d.name) | _singular(d.entity_id) for d in found))
+        return found if said and "and" not in said and (said[0] in _QUESTION or _singular(request) <= named) else []
+
+    def _refusal(self, request: str, *, allow_locks: bool, allow_people: bool) -> Failed | None:
+        """Why this turn may not put ``request`` to the home, None when it may."""
         if not (allow_locks and allow_people) and self.screen_names is None:
             self.refresh()  # the start-up attempt may have run while Home Assistant was still booting
             if self.screen_names is None:
@@ -256,6 +384,20 @@ class HomeTool:
             return REFUSED_LOCKS
         if not allow_people and self._is_people_request(request):
             return REFUSED_PEOPLE
+        return None
+
+    def run(self, args: dict[str, Any], *, allow_locks: bool, allow_people: bool = True) -> str:
+        """Send one request to Home Assistant's built-in conversation agent. Never raises; never logs request text."""
+        request = args.get("request") if isinstance(args, dict) else None
+        if not isinstance(request, str) or not request.strip():
+            return Malformed("error: missing argument(s) ['request']")
+        request = request.strip()[:500]
+        name = self._named(request)
+        if (refused := self._refusal(request, allow_locks=allow_locks, allow_people=allow_people)) is not None:
+            return refused
+        if about := self._only_asks(request, self.find(request, allow_locks=allow_locks, allow_people=allow_people)):
+            if now := self.read(about):
+                return Looked(f"done: right now {'; '.join(now)}. Nothing was changed.")
         try:
             out = self._ha.converse(request)
             if not allow_locks and (bypassed := _restricted_target_count(out)) > 0:
@@ -286,6 +428,9 @@ class HomeTool:
         if not out["ok"]:
             named = name and f"that didn't work for {name}"
             if out.get("code") in _MISSES:
+                if now := self.read(self.find(request, allow_locks=allow_locks, allow_people=allow_people)):  # it is there: only the words were not understood
+                    return Untried(f"failed: that was not understood, so nothing was changed. Right now {'; '.join(now)}.", "the home didn't understand that",
+                                   among="the home didn't understand {n} of those", name=name, named=named)
                 return Untried(said, "I didn't find that", among="I didn't find {n} of those", name=name, named=named)
             return Failed(said, name=name, named=named)
         if left := out.get("failed"):  # it did only a part, or none of it

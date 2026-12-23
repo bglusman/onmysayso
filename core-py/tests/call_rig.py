@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -113,6 +114,61 @@ class HomeAssistant(Server):
     @property
     def asked(self) -> list[str]:
         return [b["text"] for b in self.posts("/conversation/process")]
+
+
+class HouseThatKnows(HomeAssistant):
+    """A Home Assistant with real state: requests change it, and its sentences are the few the real one understands (it does
+    not know "what is the state of"). ``devices``: entity id -> [name, state, attributes]."""
+
+    def __init__(self, devices: dict[str, list[Any]] | None = None) -> None:
+        self.devices = devices or {
+            "light.office_spots": ["Office Lights", "on", {"supported_color_modes": ["brightness"], "brightness": 255}],
+            "light.kitchen": ["Kitchen Lights", "off", {"supported_color_modes": ["color_temp", "xy"]}],
+            "fan.bedroom": ["Bedroom Fan", "off", {"supported_features": 1}],
+            "lock.front": ["Front Door", "locked", {}], "cover.shade": ["Sunroom Shade", "open", {}],
+            "person.dana": ["Dana", "home", {}], "sensor.outdoor": ["Outdoor Temperature", "4", {"unit_of_measurement": "°C"}]}
+        super().__init__()
+
+    def _state(self, eid: str) -> dict[str, Any]:
+        name, state, attributes = self.devices[eid]
+        return {"entity_id": eid, "state": state, "attributes": {"friendly_name": name, **attributes}}
+
+    def _answer(self, method: str, path: str, body: Any) -> Any:
+        if any(part in path for part in self.fail):
+            return super()._answer(method, path, body)
+        if path == "/api/states":
+            return [self._state(e) for e in self.devices]
+        if path.startswith("/api/states/"):
+            eid = path.rsplit("/", 1)[1]
+            return self._state(eid) if eid in self.devices else (404, "{}")
+        return self._converse(body["text"]) if "conversation" in path else super()._answer(method, path, body)
+
+    def _converse(self, text: str) -> dict[str, Any]:
+        def reply(kind: str, speech: str, **data: Any) -> dict[str, Any]:
+            return {"response": {"response_type": kind, "speech": {"plain": {"speech": speech}}, "data": data}}
+
+        said = " ".join(re.sub(r"[^a-z0-9% ]", " ", text.lower().replace(" percent", "%")).split())
+        # By its name, or by its area and kind: "office light" for "light.office_spots", whatever it is called.
+        names = {e: [" ".join(name.lower().split()).rstrip("s"), f"{e.split('.')[1].split('_')[0]} {e.split('.')[0]}"]
+                 for e, (name, _, _) in self.devices.items()}
+        eid = next((e for e, called in names.items() if any(n in said for n in called)), None)
+        if eid is None:
+            return reply("error", "Sorry, I couldn't understand that", code="no_intent_match")
+        name = f"(?:{'|'.join(names[eid])})s?"
+        done = {"success": [{"type": "entity", "name": self.devices[eid][0], "id": eid}]}
+        the = rf"(?:the )?{name}"
+        if m := re.fullmatch(rf"(?:turn|switch) (?:(on|off) {the}|{the} (on|off))", said):
+            self.devices[eid][1] = m[1] or m[2]
+            if self.devices[eid][1] == "off":
+                self.devices[eid][2].pop("brightness", None)
+            return reply("action_done", f"Turned {m[1] or m[2]} the light", **done)
+        if m := re.fullmatch(rf"(?:set|dim|turn|change) {the}(?: brightness)? to (\d+)%?(?: brightness)?", said):
+            self.devices[eid][1] = "on"
+            self.devices[eid][2]["brightness"] = round(int(m[1]) * 2.55)
+            return reply("action_done", "Brightness set", **done)
+        if m := re.fullmatch(rf"(?:is|are) {the} (on|off)", said):
+            return reply("query_answer", "Yes" if self.devices[eid][1] == m[1] else "No", **done)
+        return reply("error", f"Sorry, I am not aware of any device called {self.devices[eid][0]}", code="no_valid_targets")
 
 
 BOOKS = {"b1": ("D: Heavy Water", "Neal Stephenson"), "b2": ("Piranesi", "Susanna Clarke"), "b3": ("The Big U", "Neal Stephenson"),

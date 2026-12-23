@@ -13,6 +13,7 @@ Follows AGENTS.md authority patterns 1-5:
 from __future__ import annotations
 
 import enum
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, assert_never
 
@@ -384,7 +385,13 @@ def _checked_dispatch(
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
         out = dispatch(name, {**args, "label": ""}, ctx)
         return Changed(out + UNNAMED_TIMER, out.said) if isinstance(out, Changed) else out
-    return dispatch(name, args, ctx)
+    out = dispatch(name, args, ctx)
+    if name == "ha_state" and went_wrong(out) and getattr(ctx.assistant, "home", None) is not None:
+        # The model knows devices by name and makes the entity id up: ask the home tool, which screens it like any request.
+        words = re.sub(r"[._]", " ", str(args.get("entity_id")))
+        read = _checked_dispatch(HOME_TOOL, {"request": f"state of {words}"}, ctx, decision=decision, still_valid=still_valid)
+        return read if isinstance(read, Looked) else out
+    return out
 
 
 def may_use_hosted(*, decision: TurnDecision, prefer_hosted: bool) -> bool:

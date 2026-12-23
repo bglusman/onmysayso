@@ -273,7 +273,9 @@ class Agent:
             if h.session_id != self.memory._session and h.kind in ("remember", "assistant", "utterance")]
         t.ms["memory_prefetch"] = (time.perf_counter() - t0) * 1000
         if hits:
-            parts.append("Possibly relevant from earlier conversations: " + " | ".join(h.text[:200] for h in hits))
+            # Dated: "I set the light to 10 percent" from this morning was taken for how it is now.
+            parts.append("Possibly relevant from earlier conversations, true when said and maybe not now: " + " | ".join(
+                f"({time.strftime('%A %B %-d, %-I:%M %p', time.localtime(h.ts))}) {h.text[:200]}" for h in hits))
         return "\n\n".join(parts)
 
     def run(self, command: str, private: bool, t: Any, no_store: bool = False,

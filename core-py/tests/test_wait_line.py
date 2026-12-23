@@ -32,7 +32,7 @@ def model_for(*calls: tuple[Any, ...], text: str = "", result: str = RESULT) -> 
     """A model like the local one: it calls its tools without a word (or with ``text``), then reports."""
     def model(body: Any) -> list[tuple[Any, ...]]:
         if tool_results(body):
-            return [("text", result)]
+            return [("call", "no_action", {}) if body.get("tool_choice") else ("text", result)]
         return [*([("text", text)] if text else []), *calls]
     return model
 

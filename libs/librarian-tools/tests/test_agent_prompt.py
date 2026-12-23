@@ -1,7 +1,8 @@
 """The system prompt names the access identity for a recognized user, never for a guest."""
+import time
 from types import SimpleNamespace
 
-from librarian_memory.memory import LogMemory, MemoryPolicy, Viewer
+from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
 from librarian_tools.agent import Agent
 
 
@@ -61,3 +62,12 @@ def test_prompt_does_not_say_the_office_light_is_the_only_device_when_home_assis
 
 def test_prompt_keeps_the_office_only_rule_without_home_assistant():
     assert "only device you may switch is the office light" in _prompt_with(SimpleNamespace(home=None))
+
+
+def test_what_was_said_in_an_earlier_conversation_is_dated():
+    memory = MemoryPolicy(LogMemory(":memory:"))
+    memory.append(Event("old", "Alice", "remember", "the porch light is at 10 percent", ts=time.mktime((2026, 3, 2, 8, 5, 0, 0, 0, -1))))
+    memory.flush()
+    agent = Agent(None, None, memory, assistant=None, user="Alice")
+    prompt = agent.system_prompt(Viewer("Alice", local=True), "is the porch light on", SimpleNamespace(ms={}))
+    assert "maybe not now: (Monday March 2, 8:05 AM) the porch light is at 10 percent" in prompt

@@ -12,15 +12,18 @@
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from librarian_memory.memory import Event, MemoryPolicy, Viewer
 from librarian_voice.speakerid.access import Cap, TurnAccess
 
 MAX_HISTORY_TURNS = 8
+FOLLOW_TURNS = 3
+FOLLOW_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,13 @@ class HistoryTurn:
     no_store: bool
     guest: bool
     offered_books: bool = False  # it listed audiobooks to choose from
+    devices: tuple[str, ...] | None = None  # the home devices it read or acted on; (): it did something else; None: neither
     storable: bool = False  # these words may be written to disk
+    at: float = field(default_factory=time.monotonic)
+
+
+def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
+    return Event(session_id=session_id, said_by=t.said_by, kind=kind, text=text, visibility=t.visibility, no_store=t.no_store, guest=t.guest)
 
 
 class ConnectionHistory:
@@ -60,27 +69,21 @@ class ConnectionHistory:
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
 
+    def last_devices(self, viewer: Viewer) -> tuple[tuple[str, ...], bool]:
+        """The entity ids that a follow-up without a name is about, and whether the very last turn was about them. None once
+        something else was done since, after ``FOLLOW_TURNS`` or ``FOLLOW_S``, or when a turn ``viewer`` may not see is in between."""
+        for back, turn in enumerate(list(self._turns)[: -FOLLOW_TURNS - 1 : -1]):
+            if time.monotonic() - turn.at > FOLLOW_S or not viewer.can_see(_event(turn, "", "utterance", turn.user_text)):
+                break
+            if turn.devices is not None:
+                return turn.devices, back == 0
+        return (), False
+
     def events(self, session_id: str, viewer: Viewer) -> list[Event]:
         out: list[Event] = []
         for t in self._turns:
-            u = Event(
-                session_id=session_id,
-                said_by=t.said_by,
-                kind="utterance",
-                text=t.user_text,
-                visibility=t.visibility,
-                no_store=t.no_store,
-                guest=t.guest,
-            )
-            a = Event(
-                session_id=session_id,
-                said_by=t.said_by,
-                kind="assistant",
-                text=t.reply_text,
-                visibility=t.visibility,
-                no_store=t.no_store,
-                guest=t.guest,
-            )
+            u = _event(t, session_id, "utterance", t.user_text)
+            a = _event(t, session_id, "assistant", t.reply_text)
             if viewer.can_see(u):
                 out.append(u)
             if viewer.can_see(a):
