@@ -54,6 +54,7 @@ from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry,
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
 from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_turn
+from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.programs import TurnPrograms, program_key, require_programs_runtime
@@ -791,6 +792,9 @@ class HouseholdBrain:
             late_after_s=late_after_s,
         )
 
+        request_dir = cfg.state_dir / DIR_NAME
+        self._expiry = Expiry(request_dir, cfg.debug.keep_days)
+        self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
         self._local_llm = AbortableOpenAIToolChat(
             cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local"
@@ -909,6 +913,7 @@ class HouseholdBrain:
 
     async def startup(self) -> None:
         self.timers.start(asyncio.get_running_loop())
+        self._expiry.start()
         if self._home is not None and self._home_stop is None:
             self._home_stop = threading.Event()
             self._home_thread = self._home.start_refresh(self._cfg.ha.home_refresh_s, stop=self._home_stop)
@@ -930,6 +935,7 @@ class HouseholdBrain:
 
     async def shutdown(self) -> None:
         self.program_registry.cancel_all()
+        self._expiry.stop()
         if self._home_stop is not None:
             self._home_stop.set()
             if self._home_thread is not None:
@@ -1274,6 +1280,7 @@ class HouseholdBrain:
             ),
         )
         cancel = CancelHandle()
+        storable = not no_store and not guest and access.allows(Cap.MEMORY_WRITE)  # the rule for writing the turn to memory
         prog_key = program_key(state.session_id, turn_id)
         turn_programs = (
             TurnPrograms(
@@ -1297,6 +1304,9 @@ class HouseholdBrain:
             if rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest else None
         )
+        # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
+        if self._request_log is not None and storable and history.all_storable():
+            cancel.trace = TurnTrace()
         if room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
         # Only a gateway client (a voice room) has a listening mode to change, and only an identified adult may ask.
@@ -1418,6 +1428,12 @@ class HouseholdBrain:
         def turn_visibility() -> str:
             return "person" if decision.private_turn or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
 
+        def may_log() -> bool:
+            """Whether memory would keep this turn. Asked at the end: a zone's answer depends on what the turn turned out to hold."""
+            return storable and memory_view.can_store(
+                Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
+                      visibility=turn_visibility()))
+
         try:
             while True:
                 remaining = deadline - loop.time()
@@ -1491,6 +1507,12 @@ class HouseholdBrain:
             if not finished:
                 cancel.abort()
                 self.program_registry.cancel(prog_key)
+            loggable = may_log()
+            # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
+            if self._request_log is not None and cancel.trace is not None and loggable and history.all_storable() and still_valid():
+                self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
+                                        person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
+                                        tools=turn_log.route.get("tools") or [])
             state.active_program_keys.discard(prog_key)
             self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
@@ -1499,7 +1521,7 @@ class HouseholdBrain:
                 if note and note not in "".join(chunks):
                     history.add(HistoryTurn(
                         user_text=text, reply_text=f"{''.join(chunks).strip()} {note}", said_by=agent_user,
-                        visibility=turn_visibility(), no_store=no_store, guest=guest))
+                        visibility=turn_visibility(), no_store=no_store, guest=guest, storable=loggable))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -1535,8 +1557,9 @@ class HouseholdBrain:
             no_store=no_store,
             guest=guest,
             offered_books=assistant.offered_books,
+            storable=loggable,
         ))
-        if not no_store and not guest and access.allows(Cap.MEMORY_WRITE) and still_valid():
+        if storable and still_valid():
             memory_view.append(Event(
                 session_id=state.session_id,
                 said_by=said_by,

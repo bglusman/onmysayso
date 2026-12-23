@@ -23,6 +23,7 @@ from typing import Any
 from librarian_tools.agent import OpenAIToolChat, _args, _openai_msgs
 
 from household.config import normalize_llm_base
+from household.request_log import ModelCall, TurnTrace
 
 
 class BrainError(RuntimeError):
@@ -57,6 +58,7 @@ class CancelHandle:
         self._resps: list[http.client.HTTPResponse] = []
         self._socks: list[socket.socket] = []
         self._listeners: list[threading.Event] = []
+        self.trace: TurnTrace | None = None  # set when this turn's model calls are saved for debugging
 
     def is_set(self) -> bool:
         return self._event.is_set()
@@ -194,6 +196,8 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         payload = json.dumps(body).encode("utf-8")
+        trace = cancel.trace if cancel is not None else None
+        saved: ModelCall | None = trace.start(model=self.name, url=self.base, body=payload.decode(), key=self.key) if trace is not None else None
 
         conn = self._open_connection(parsed)
         until = None if must_call_within is None else time.monotonic() + must_call_within
@@ -210,8 +214,12 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
             resp = conn.getresponse()
             if cancel is not None:
                 cancel.register(conn=conn, sock=sock, resp=resp)
+            if saved is not None:
+                saved.status = resp.status
             if resp.status >= 400:
-                resp.read(1024)
+                problem = resp.read(1024)
+                if saved is not None:
+                    saved.other.append(problem.decode("utf-8", "replace"))
                 raise BrainError(f"{self.name}: HTTP {resp.status}")
 
             ctype = (resp.getheader("Content-Type") or "").lower()
@@ -220,6 +228,10 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 if cancel is not None and cancel.is_set():
                     raise TurnCancelled("turn cancelled")
                 data = json.loads(raw.decode("utf-8", "replace"))
+                if saved is not None:
+                    msg = (data.get("choices") or [{}])[0].get("message") or {}
+                    saved.heard(text=msg.get("content"), calls=msg.get("tool_calls"))
+                    saved.other.append(raw.decode("utf-8", "replace"))
                 yield from _yield_non_stream(data)
                 return
 
@@ -247,6 +259,11 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 if ch[0].get("finish_reason") is not None:
                     complete = True
                 delta = ch[0].get("delta") or {}
+                if saved is not None:
+                    if delta.get("content") or delta.get("tool_calls"):
+                        saved.heard(text=delta.get("content"), calls=delta.get("tool_calls"))
+                    else:  # a finish reason, reasoning, usage or an error
+                        saved.other.append(chunk_raw)
                 if tok := delta.get("content"):
                     if spoken := speech.feed(tok):
                         yield "text", spoken
@@ -267,9 +284,9 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                     {"id": v["id"] or f"call_{i}", "name": v["name"], "args": _args(v["args"])}
                     for i, v in sorted(acc.items())
                 ]
-        except TurnCancelled:
-            raise
-        except BrainError:
+        except (TurnCancelled, BrainError) as e:
+            if saved is not None:
+                saved.end(f"{type(e).__name__}: {e}")
             raise
         except AttributeError:
             if cancel is not None and cancel.is_set():
@@ -278,8 +295,12 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         except (OSError, http.client.HTTPException, ValueError) as e:
             if cancel is not None and cancel.is_set():
                 raise TurnCancelled("turn cancelled") from None
+            if saved is not None:
+                saved.end(type(e).__name__)  # its text can quote the key: "Invalid header value b'Bearer ..."
             raise BrainError(f"{self.name}: {type(e).__name__}") from e
         finally:
+            if saved is not None and saved.total_ms is None:
+                saved.end()
             if cancel is not None:
                 cancel.unregister(conn=conn, sock=sock, resp=resp)
             _close_quietly(resp)

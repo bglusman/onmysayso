@@ -192,6 +192,9 @@ class MemoryStore(Protocol):
 class NoMemory:
     name = "none"
 
+    def can_store(self, event: Event) -> bool:
+        return False
+
     def append(self, event: Event) -> int:
         return 0
 

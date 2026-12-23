@@ -42,10 +42,10 @@ class Server:
                 outer.seen.append((self.command, self.path, body))
                 out = answer(self.command, self.path, body)
                 status, kind, data = 200, "application/json", b""
-                if "/chat/completions" in self.path:
-                    kind, data = "text/event-stream", _sse(out)
-                elif isinstance(out, tuple):
+                if isinstance(out, tuple):
                     status, data = out[0], out[1].encode()
+                elif "/chat/completions" in self.path:
+                    kind, data = "text/event-stream", _sse(out)
                 else:
                     data = json.dumps(out).encode()
                 self.close_connection = True
@@ -213,7 +213,7 @@ class Call:
 @asynccontextmanager
 async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAssistant | None = None,
                      library: Library | None = None, music: dict[str, Any] | None = None, before: Callable[[Any], None] | None = None,
-                     caps: str | None = "all", **extra: Any) -> AsyncIterator[tuple[Call, HomeAssistant, Server]]:
+                     caps: str | list[str] | None = "all", llm_key: str | None = None, **extra: Any) -> AsyncIterator[tuple[Call, HomeAssistant, Server]]:
     """``model(request body)`` returns what the model streams for one completion. ``caps=None``: the default grant (no locks)."""
     ha = ha or HomeAssistant()
     llm = Server(lambda method, path, body: model(body))
@@ -222,14 +222,14 @@ async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAs
         "devices": [{"device_id": "gw", "token_sha256": hashlib.sha256(b"gw-tok").hexdigest(), "user": None, "ceiling": "unknown",
                      "gateway": True, "attested_accounts": {ALICE: {"person": "Alice", "ceiling": "adult",
                                                                          **({"caps": caps} if caps is not None else {})}}}],
-        "llm": {"url": f"{llm.url}/v1", "model": "stub"},
+        "llm": {"url": f"{llm.url}/v1", "model": "stub", **({"api_key_env": "LLM_T"} if llm_key else {})},
         "ha": {"url": ha.url, "token": "ha-secret-token", "dry_run": False, "home_tool": True, "home_refresh_s": 60.0}, **extra}
     if library is not None or music is not None:
         raw["media"] = {"speakers": {"living room": BAR}, "default_room": "living room", "aliases": {"sonos": "living room"},
                         "music": music if music is not None else {"backend": "music_assistant"},
                         **({"audiobookshelf": {"enabled": True, "url": library.url, "token_env": "ABS_T", "library_id": "lib"}}
                            if library is not None else {})}
-    cfg = build_household_config(parse_config(raw, environ={"ABS_T": "abs-secret-token", "SP_ID": "id", "SP_SECRET": "secret"}))
+    cfg = build_household_config(parse_config(raw, environ={"LLM_T": llm_key or "", "ABS_T": "abs-secret-token", "SP_ID": "id", "SP_SECRET": "secret"}))
     if before is not None:
         before(cfg.brain)
     call = Call(create_app(cfg))

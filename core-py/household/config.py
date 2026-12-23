@@ -308,6 +308,33 @@ class ProgramsConfig:
 
 
 @dataclass(frozen=True)
+class DebugConfig:
+    """Validated core ``debug`` section. ``save_requests`` writes what people say to disk, so it is off unless asked for."""
+
+    save_requests: bool = False
+    keep_days: int = 7
+
+
+_DEBUG_KEYS = frozenset({"save_requests", "keep_days"})
+
+
+def _parse_debug(raw: Any) -> DebugConfig:
+    if raw is None:
+        return DebugConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("debug must be an object")
+    if extra := set(raw) - _DEBUG_KEYS:
+        raise ValueError(f"unknown debug config key(s): {sorted(extra)}")
+    save = raw.get("save_requests", False)
+    if not isinstance(save, bool):
+        raise ValueError("debug.save_requests must be boolean")
+    keep_days = _positive_int(raw.get("keep_days", 7), "debug.keep_days")
+    if keep_days > 365:
+        raise ValueError("debug.keep_days must be at most 365")
+    return DebugConfig(save_requests=save, keep_days=keep_days)
+
+
+@dataclass(frozen=True)
 class AudiobookshelfConfig:
     url: str
     token: str = field(repr=False)
@@ -433,6 +460,7 @@ class HouseholdConfig:
     programs: ProgramsConfig | None = None
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
+    debug: DebugConfig = field(default_factory=DebugConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
@@ -455,7 +483,7 @@ def _secret(raw: dict[str, Any], literal: str, env_key: str, *, name: str, envir
         return str(lit) if lit else None
     if not isinstance(env_name, str) or not env_name.strip():
         raise ValueError(f"{name}.{env_key} must be an environment variable name")
-    value = environ.get(env_name.strip(), "")
+    value = environ.get(env_name.strip(), "").strip()  # a line ending from a file is not part of the key
     if not value:
         raise ValueError(f"{name}.{env_key}: environment variable {env_name.strip()!r} is unset or empty")
     return value
@@ -623,6 +651,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
     media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
+    debug = _parse_debug(raw.get("debug"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
@@ -725,6 +754,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         wait_line_after_s=wait_line_after_s,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
+        debug=debug,
     )
 
 

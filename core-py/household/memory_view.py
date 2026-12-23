@@ -34,6 +34,7 @@ class HistoryTurn:
     no_store: bool
     guest: bool
     offered_books: bool = False  # it listed audiobooks to choose from
+    storable: bool = False  # these words may be written to disk
 
 
 class ConnectionHistory:
@@ -51,6 +52,10 @@ class ConnectionHistory:
     def last_texts(self, turns: int) -> list[str]:
         """What was said and answered in the last ``turns`` turns, for local routing decisions only."""
         return [t for turn in list(self._turns)[-turns:] for t in (turn.user_text, turn.reply_text)]
+
+    def all_storable(self) -> bool:
+        """False while a turn that must not be written to disk (off the record, a guest) is in the window: the next prompts repeat it."""
+        return all(turn.storable for turn in self._turns)
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
@@ -119,6 +124,9 @@ class NoMemoryView:
 
     def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return []
+
+    def can_store(self, event: Event) -> bool:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
+        return False
 
     def append(self, event: Event) -> None:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return None
