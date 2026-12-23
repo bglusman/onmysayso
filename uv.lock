@@ -10,6 +10,7 @@ members = [
     "ha-chatterbox-tts",
     "ha-voice-shim",
     "librarian-bench",
+    "librarian-client",
     "librarian-infra",
     "librarian-memory",
     "librarian-programs",
@@ -835,6 +836,33 @@ requires-dist = [
 dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
+name = "librarian-client"
+version = "0.0.0"
+source = { editable = "libs/librarian-client" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "librarian-protocol" },
+    { name = "librarian-voice" },
+    { name = "wyoming" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9" },
+    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
+    { name = "wyoming", specifier = ">=1.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "librarian-infra"
 version = "0.0.0"
 source = { editable = "libs/librarian-infra" }
@@ -1050,6 +1078,7 @@ version = "0.0.0"
 source = { editable = "apps/livekit-agent" }
 dependencies = [
     { name = "aiohttp" },
+    { name = "librarian-client" },
     { name = "librarian-protocol" },
     { name = "librarian-voice" },
     { name = "livekit-agents", extra = ["openai", "silero"] },
@@ -1067,6 +1096,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
+    { name = "librarian-client", editable = "libs/librarian-client" },
     { name = "librarian-protocol", editable = "libs/librarian-protocol" },
     { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "livekit-agents", extras = ["openai", "silero"], specifier = "==1.9.3" },

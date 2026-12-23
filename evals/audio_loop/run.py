@@ -45,7 +45,7 @@ from librarian_voice.transport import Speaker, Transport, VoiceCore, access_for
 from librarian_voice.transport.policy import BargeIn
 from librarian_voice.transport.types import SAMPLE_RATE, SpeakerStream
 from livekit_agent.config import CoreConfig
-from livekit_agent.core_brain import CoreBrain
+from librarian_client.core_brain import CoreBrain
 from livekit_agent.lk_transport import FRAME_MS  # the frame size the LiveKit transport delivers
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS

@@ -6,7 +6,8 @@ from collections.abc import Mapping
 
 from livekit import rtc
 
-from livekit_agent.config import Config, ConfigError, secret
+from librarian_client.settings import ConfigError, secret
+from livekit_agent.config import Config
 
 
 def encryption_for(cfg: Config, room: str, environ: Mapping[str, str] | None = None) -> rtc.E2EEOptions | None:

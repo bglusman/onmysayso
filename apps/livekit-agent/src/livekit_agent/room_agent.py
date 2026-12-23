@@ -13,11 +13,13 @@ from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
 from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from librarian_voice.transport.raw_audio import RecordingStatus, recording_status
+from librarian_voice.transport.raw_audio import RecordingStatus
 
+from librarian_client.core_brain import CoreBrain
+from librarian_client.recording import check_recording_env
+from librarian_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
-from livekit_agent.config import Config, ConfigError, load_config, secret
-from livekit_agent.core_brain import CoreBrain
+from livekit_agent.config import Config, load_config
 from livekit_agent.encryption import encryption_for
 from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
 from livekit_agent.silero_gate import SileroVoice
@@ -179,17 +181,11 @@ def check_recording(environ: Mapping[str, str] | None = None, *, require: bool =
     process refuses to start with; ``require`` also refuses when recording is simply off (a trial that must be recorded).
     Given the ``cfg`` about to run, a selection that cannot record (only the core engine with the core brain builds a
     recording VoiceCore) reports OFF however the environment is set: ON must mean audio is written."""
-    env = os.environ if environ is None else environ
-    status = recording_status(env.get("LIBRARIAN_RAW_AUDIO_DIR"), env.get("LIBRARIAN_RAW_AUDIO_ACCOUNT"))
-    if status.enabled and cfg is not None and not (cfg.engine == "core" and cfg.brain == "core"):
-        status = RecordingStatus(False, f"call recording OFF: engine={cfg.engine!r} with brain={cfg.brain!r} does not record "
-                                        "(only engine 'core' with brain 'core' does)")
-    log.log(logging.ERROR if status.error else logging.INFO, "%s", status.line)
-    if status.error is not None:
-        raise ConfigError(status.error)
-    if require and not status.enabled:
-        raise ConfigError(f"recording is required but {status.line}")
-    return status
+    cannot = None
+    if cfg is not None and not (cfg.engine == "core" and cfg.brain == "core"):
+        cannot = (f"engine={cfg.engine!r} with brain={cfg.brain!r} does not record "
+                  "(only engine 'core' with brain 'core' does)")
+    return check_recording_env(environ, log=log, cannot_record=cannot, require=require)
 
 
 def main_config() -> Config:

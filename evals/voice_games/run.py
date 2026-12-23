@@ -25,7 +25,7 @@ from librarian_voice.transport import Speaker, VoiceCore
 from librarian_voice.transport.fake import FakeTransport
 from librarian_voice.transport.segment import Segmenter, EnergyVad
 from livekit_agent.config import CoreConfig
-from livekit_agent.core_brain import CoreBrain, SPOKEN_ERRORS
+from librarian_client.core_brain import CoreBrain, SPOKEN_ERRORS
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 

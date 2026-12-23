@@ -6,7 +6,6 @@ pushed to the session as it arrives, so first audio follows the first model chun
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import uuid
@@ -14,10 +13,9 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from livekit.agents import APIConnectionError, APIConnectOptions, tts
-from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.client import AsyncTcpClient
-from wyoming.error import Error
-from wyoming.tts import Synthesize, SynthesizeVoice
+
+from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer
 
 log = logging.getLogger("livekit_agent.tts")
 
@@ -26,8 +24,8 @@ class WyomingTTS(tts.TTS):
     def __init__(self, host: str, port: int, *, voice: str | None = None, sample_rate: int = 24000, timeout: float = 30.0,
                  client_factory: Callable[[str, int], Any] = AsyncTcpClient) -> None:
         super().__init__(capabilities=tts.TTSCapabilities(streaming=False), sample_rate=sample_rate, num_channels=1)
-        self._host, self._port, self._voice = host, port, voice
-        self._client_factory, self._timeout = client_factory, timeout
+        self._client = WyomingSynthesizer(host, port, voice=voice, sample_rate=sample_rate, timeout=timeout,
+                                          client_factory=client_factory)
 
     @property
     def model(self) -> str:
@@ -43,34 +41,12 @@ class WyomingTTS(tts.TTS):
     async def synthesize_pcm(self, text: str, on_start: Callable[[], None] | None = None) -> AsyncIterator[bytes]:
         """The reply as raw mono 16-bit PCM chunks at ``sample_rate`` as the server streams them. ``on_start`` runs once
         the server's AudioStart has been checked against the configured format. Also the core's ``Synthesizer``."""
-        voice = SynthesizeVoice(name=self._voice) if self._voice else None
         try:
-            async with contextlib.AsyncExitStack() as stack:  # connect and every read are bounded: a stalled host fails
-                client = await asyncio.wait_for(stack.enter_async_context(self._client_factory(self._host, self._port)),
-                                                self._timeout)
-                await client.write_event(Synthesize(text=text, voice=voice).event())
-                started = False
-                while (event := await asyncio.wait_for(client.read_event(), self._timeout)) is not None:
-                    if AudioStart.is_type(event.type):
-                        start = AudioStart.from_event(event)
-                        if (start.rate, start.channels, start.width) != (self.sample_rate, 1, 2):
-                            raise APIConnectionError(
-                                f"Wyoming TTS sent {start.rate} Hz/{start.channels} ch/{start.width * 8}-bit; "
-                                f"configured {self.sample_rate} Hz mono 16-bit (set [tts] sample_rate)", retryable=False)
-                        if on_start is not None:
-                            on_start()
-                        started = True
-                    elif AudioChunk.is_type(event.type) and started:
-                        yield AudioChunk.from_event(event).audio
-                    elif Error.is_type(event.type):
-                        raise APIConnectionError(f"Wyoming TTS error: {Error.from_event(event).text}")
-                    elif AudioStop.is_type(event.type):
-                        return
-        except TimeoutError as e:
-            raise APIConnectionError(f"Wyoming TTS {self._host}:{self._port} timed out after {self._timeout:g}s") from e
-        except OSError as e:
-            raise APIConnectionError(f"Wyoming TTS {self._host}:{self._port} failed: {type(e).__name__}") from e
-        raise APIConnectionError("Wyoming TTS closed before AudioStop")
+            async with contextlib.aclosing(self._client.synthesize_pcm(text, on_start)) as chunks:
+                async for chunk in chunks:  # closed with us: a reply that is cut must not leave its connection open
+                    yield chunk
+        except WyomingError as e:
+            raise APIConnectionError(str(e), retryable=e.retryable) from e
 
 
 class _Stream(tts.ChunkedStream):

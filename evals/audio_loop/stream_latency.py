@@ -31,7 +31,7 @@ from evals.household.run import GW_TOKEN, CoreProcess
 from librarian_voice.transport import VoiceCore
 from librarian_voice.transport.policy import BargeIn
 from livekit_agent.config import CoreConfig
-from livekit_agent.core_brain import CoreBrain
+from librarian_client.core_brain import CoreBrain
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 

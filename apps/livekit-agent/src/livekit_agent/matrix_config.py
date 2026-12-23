@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from livekit_agent.config import CONFIG_ENV, Config, ConfigError, _flag, _number, _on_house_network, load_config, secret
+from librarian_client.settings import ConfigError, flag, number, on_house_network, secret
+from livekit_agent.config import CONFIG_ENV, Config, load_config
 
 MEMBERSHIPS = ("legacy", "sticky")
 JWT_MODES = ("homeserver", "service")
@@ -59,7 +60,7 @@ def parse_matrix(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     u = urlparse(hs)
     if u.scheme not in ("https", "http") or not u.hostname:
         errors.append(f"[matrix] homeserver_url must be an http(s) URL, got {hs!r}")
-    elif u.scheme == "http" and not _on_house_network(hs):
+    elif u.scheme == "http" and not on_house_network(hs):
         errors.append("[matrix] homeserver_url must be https unless it is on the house network (the access token is sent to it)")
     user, device = _text(m, "user_id"), _text(m, "device_id")
     if not USER_ID.fullmatch(user):
@@ -70,7 +71,7 @@ def parse_matrix(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if not rooms:
         errors.append("[matrix] rooms must list at least one room id (the allowlist)")
     errors += [f"[matrix] rooms entry {r!r} is not a room id (!id:server or v12 !hash)" for r in rooms if not ROOM_ID.fullmatch(r)]
-    allow = _flag(m, "allow_unencrypted_rooms", "[matrix] allow_unencrypted_rooms", False, errors)
+    allow = flag(m, "allow_unencrypted_rooms", "[matrix] allow_unencrypted_rooms", False, errors)
     membership = (_text(m, "membership") or "legacy").lower()
     if membership not in MEMBERSHIPS:
         errors.append(f"[matrix] membership must be one of {', '.join(MEMBERSHIPS)}, got {membership!r}")
@@ -80,26 +81,26 @@ def parse_matrix(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     svc = _text(m, "jwt_service_url").rstrip("/") or None
     if mode == "service" and (svc is None or urlparse(svc).scheme not in ("https", "http")):
         errors.append("[matrix] jwt_mode = service needs jwt_service_url (an http(s) URL)")
-    if svc is not None and urlparse(svc).scheme == "http" and not _on_house_network(svc):
+    if svc is not None and urlparse(svc).scheme == "http" and not on_house_network(svc):
         errors.append("[matrix] jwt_service_url must be https unless it is on the house network (an OpenID token is sent to it)")
     sfu = _text(m, "sfu_url") or None
     if sfu is not None and urlparse(sfu).scheme not in ("ws", "wss"):
         errors.append(f"[matrix] sfu_url must start with ws:// or wss://, got {sfu!r}")
-    elif sfu is not None and urlparse(sfu).scheme == "ws" and not _on_house_network(sfu):
+    elif sfu is not None and urlparse(sfu).scheme == "ws" and not on_house_network(sfu):
         errors.append("[matrix] sfu_url must be wss unless it is on the house network (the call's access token goes to it)")
-    expires = _number(m, "membership_expires_ms", "[matrix] membership_expires_ms", 14_400_000, int, errors, positive=True)
-    fallback = _number(m, "fallback_expires_ms", "[matrix] fallback_expires_ms", 120_000, int, errors, positive=True)
+    expires = number(m, "membership_expires_ms", "[matrix] membership_expires_ms", 14_400_000, int, errors, positive=True)
+    fallback = number(m, "fallback_expires_ms", "[matrix] fallback_expires_ms", 120_000, int, errors, positive=True)
     if fallback < 20_000:
         errors.append("[matrix] fallback_expires_ms must be at least 20000 (the membership is refreshed at half of it)")
-    delay = _number(m, "delayed_leave_ms", "[matrix] delayed_leave_ms", 18_000, int, errors, positive=True)
-    restart = _number(m, "restart_ms", "[matrix] restart_ms", 4_000, int, errors, positive=True)
+    delay = number(m, "delayed_leave_ms", "[matrix] delayed_leave_ms", 18_000, int, errors, positive=True)
+    restart = number(m, "restart_ms", "[matrix] restart_ms", 4_000, int, errors, positive=True)
     if restart * 2 > delay:
         errors.append("[matrix] restart_ms must be at most half of delayed_leave_ms")
-    sync = _number(m, "sync_timeout_ms", "[matrix] sync_timeout_ms", 30_000, int, errors, positive=True)
-    wait = _number(m, "resolve_wait_s", "[matrix] resolve_wait_s", 5.0, float, errors, minimum=0)
+    sync = number(m, "sync_timeout_ms", "[matrix] sync_timeout_ms", 30_000, int, errors, positive=True)
+    wait = number(m, "resolve_wait_s", "[matrix] resolve_wait_s", 5.0, float, errors, minimum=0)
     dm_from = tuple(str(u).strip() for u in m.get("accept_dm_from") or [])
     errors += [f"[matrix] accept_dm_from entry {u!r} is not an account (@name:server)" for u in dm_from if not USER_ID.fullmatch(u)]
-    dm_auto = _flag(m, "dm_auto_allow", "[matrix] dm_auto_allow", False, errors)
+    dm_auto = flag(m, "dm_auto_allow", "[matrix] dm_auto_allow", False, errors)
     if errors:
         raise ConfigError("invalid [matrix] configuration:\n  - " + "\n  - ".join(errors))
     return MatrixConfig(hs, user, device, _text(m, "access_token_env") or "MATRIX_ACCESS_TOKEN", rooms, allow, membership,

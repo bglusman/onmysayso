@@ -30,7 +30,7 @@ from lkhelpers import ENV
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import ConfigError, CoreConfig, parse_config
-from livekit_agent.core_brain import SPOKEN_ERRORS, CoreBrain, account_tag
+from librarian_client.core_brain import SPOKEN_ERRORS, CoreBrain, account_tag
 from livekit_agent.room_agent import build_core
 
 ALICE = Speaker("@alice:example.org", Tier.ADULT)
@@ -405,7 +405,7 @@ async def test_6_old_core_without_speaker_attestation_speaks_core_old_logs_error
                         payload["features"] = features_field
                     await ws.send_json(payload)
 
-    caplog.set_level(logging.ERROR, logger="livekit_agent.core_brain")
+    caplog.set_level(logging.ERROR, logger="librarian_client.core_brain")
     async with StubWSServer(handler) as srv:
         brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="kitchen")
         t = FakeTransport()
@@ -796,7 +796,7 @@ async def test_spoken_errors_timeout_cancel_refused_malformed_and_log_privacy(
             elif mtype == "turn.cancel":
                 await ws.send_json({"type": "reply.done", "turn_id": data["turn_id"], "reason": "cancelled"})
 
-    caplog.set_level(logging.DEBUG, logger="livekit_agent.core_brain")
+    caplog.set_level(logging.DEBUG, logger="librarian_client.core_brain")
     async with StubWSServer(handler) as srv:
         brain = CoreBrain(_core_cfg(srv.ws_url, turn_timeout_s=0.3), GW_TOKEN, room="r1")
         acc = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
@@ -1243,7 +1243,7 @@ async def test_gateway_redirect_never_sends_credentials(external_session):
 
 def test_gateway_peer_address_is_checked_before_authentication():
     from types import SimpleNamespace
-    from livekit_agent.core_brain import _CoreConnectionError, _require_local_peer
+    from librarian_client.core_brain import _CoreConnectionError, _require_local_peer
 
     def response(peer):
         transport = SimpleNamespace(get_extra_info=lambda _key: peer)

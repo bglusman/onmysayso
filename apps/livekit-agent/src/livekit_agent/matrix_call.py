@@ -24,7 +24,8 @@ from librarian_voice.transport import Speaker, VoiceCore, ceiling_for
 from librarian_voice.speakerid.policy import Tier
 
 from livekit_agent import matrix_rtc as rtc_rules
-from livekit_agent.config import Config, _on_house_network
+from librarian_client.settings import on_house_network
+from livekit_agent.config import Config
 from livekit_agent.lk_transport import LiveKitTransport
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig
@@ -233,7 +234,7 @@ class MatrixIdentities:
 def check_sfu_url(url: str) -> None:
     """The SFU URL must be ws(s); plain ws only on the house network. The call's access token and audio go to it."""
     scheme = urlparse(url).scheme
-    if scheme not in ("ws", "wss") or (scheme == "ws" and not _on_house_network(url)):
+    if scheme not in ("ws", "wss") or (scheme == "ws" and not on_house_network(url)):
         raise MatrixError(f"refusing the SFU URL: it must be wss (ws only on the house network), got a {scheme or 'no'} URL")
 
 

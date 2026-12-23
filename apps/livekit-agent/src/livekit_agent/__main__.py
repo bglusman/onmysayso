@@ -9,7 +9,7 @@ from livekit.agents import cli
 
 from librarian_voice.transport.raw_audio import expire_at_startup
 from livekit_agent.room_agent import check_recording, export_worker_env, main_config, server
-from livekit_agent.config import ConfigError
+from librarian_client.settings import ConfigError
 
 
 def main() -> None:

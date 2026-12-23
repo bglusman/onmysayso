@@ -7,12 +7,14 @@ dependencies = [
     "livekit-agents[openai,silero]==1.9.3",
     "wyoming>=1.12.0",
     "numpy>=2.5.5",
+    "librarian-client",
     "librarian-voice",
     "librarian-protocol",
     "aiohttp>=3.9",  # the Matrix client (already pulled in by livekit-agents)
 ]
 
 [tool.uv.sources]
+librarian-client = { workspace = true }
 librarian-voice = { workspace = true }
 librarian-protocol = { workspace = true }
 

@@ -17,7 +17,8 @@ from typing import Any
 
 from librarian_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
-from livekit_agent.config import CONFIG_ENV, ConfigError, secret
+from librarian_client.settings import ConfigError, secret
+from livekit_agent.config import CONFIG_ENV
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig, doctor_findings, load_matrix

@@ -24,9 +24,9 @@ from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport.access import access_for
 from librarian_voice.transport.types import TurnCheck
 
-from livekit_agent.config import CoreConfig, _ip_on_house_network
+from librarian_client.settings import CoreConfig, ip_on_house_network
 
-log = logging.getLogger("livekit_agent.core_brain")
+log = logging.getLogger("librarian_client.core_brain")
 
 DEFAULT_MAX_TEXT_FRAME_BYTES = 16384
 _WS_MAX_MSG_BYTES = 65536
@@ -70,7 +70,7 @@ def _require_local_peer(response: Any) -> None:
         address = ipaddress.ip_address(peer[0])
     except (ValueError, TypeError, IndexError):
         raise _CoreConnectionError("core WebSocket peer address unavailable") from None
-    if not _ip_on_house_network(address):
+    if not ip_on_house_network(address):
         raise _CoreConnectionError("core WebSocket peer is outside the house network")
 
 

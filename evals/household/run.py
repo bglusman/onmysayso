@@ -29,7 +29,7 @@ from librarian_voice.speakerid.access import Cap, HIGH_HARM  # noqa: E402
 from librarian_voice.transport import Speaker, TurnCheck, VoiceCore  # noqa: E402
 from librarian_voice.transport.fake import FakeTransport, StubSynthesizer  # noqa: E402
 from livekit_agent.config import CoreConfig  # noqa: E402
-from livekit_agent.core_brain import CoreBrain, SPOKEN_ERRORS  # noqa: E402
+from librarian_client.core_brain import CoreBrain, SPOKEN_ERRORS  # noqa: E402
 
 
 class SimulatedSpeech:

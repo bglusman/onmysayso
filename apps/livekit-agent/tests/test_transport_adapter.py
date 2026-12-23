@@ -161,7 +161,7 @@ def test_participants_can_come_from_the_environment(raw):
 
 def test_build_core_wires_the_site_services(cfg):
     core = build_core(cfg, ENV)
-    assert core._stt._host == "192.0.2.20" and core._tts._voice == "librarian"
+    assert core._stt._client._host == "192.0.2.20" and core._tts._client._voice == "librarian"
     assert isinstance(core._brain, ShimBrain)
     assert core._brain._room == "" and build_core(cfg, ENV, room="!r:matrix.example")._brain._room == "!r:matrix.example"
 

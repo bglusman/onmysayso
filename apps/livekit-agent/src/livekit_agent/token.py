@@ -13,7 +13,8 @@ from datetime import timedelta
 
 from livekit import api
 
-from livekit_agent.config import Config, ConfigError, load_config, secret
+from librarian_client.settings import ConfigError, secret
+from livekit_agent.config import Config, load_config
 
 
 def mint(cfg: Config, identity: str, room: str, environ: dict[str, str] | None = None) -> str:
