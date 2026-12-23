@@ -93,6 +93,7 @@ class _Talk:
     left of it is not said, even when the word check answers between two of its playbacks."""
 
     cut = False
+    announcement = False  # a due timer, not an answer: ``hold_replies`` leaves it alone
 
 
 @dataclass(eq=False)
@@ -370,6 +371,7 @@ class VoiceCore:
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
         self._history: dict[str, list[_Turn]] = {}  # by authenticated account, so a republished microphone keeps its context
         self._playback: asyncio.Task[None] | None = None
+        self._replies_held = False
         self._spoken = _Spoken(_Talk(), [])  # what is being said, or was last
         self._play_start: float | None = None
         self._play_gen = 0
@@ -458,7 +460,7 @@ class VoiceCore:
             for reply in replies)
 
     def _arm_game_timer(self, transport: Transport, identity: str) -> None:
-        if self._game_timeout_s <= 0 or not hasattr(self._brain, "game_timeout"):
+        if self._game_timeout_s <= 0 or self._replies_held or not hasattr(self._brain, "game_timeout"):
             return
         self._cancel_game_timer()
         generation = self._game_generation
@@ -802,6 +804,15 @@ class VoiceCore:
         if self._transport is not None:
             await self._cut_talk(self._transport, self._spoken.talk)
 
+    async def hold_replies(self, on: bool) -> None:
+        """While ``on``, only announcements are spoken: an answer that plays is cut, one that is still to come is dropped, and a
+        game does not count down. For a client whose sound would now go somewhere else, such as into a call in another app."""
+        self._replies_held = on
+        if on:
+            self._cancel_game_timer()
+            if not self._spoken.talk.announcement:
+                await self.interrupt()
+
     async def _cut(self, transport: Transport) -> None:
         self._tell("cut")
         if self._playback is not None:
@@ -1102,10 +1113,12 @@ class VoiceCore:
 
     async def _announce(self, transport: Transport, account: str, kind: str, text: str) -> None:
         try:
+            talk = _Talk()
+            talk.announcement = True
             async with self._floor:
                 # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
                 owner = self._speakers.get(account.lower())
-                heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text))
+                heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text), talk=talk)
             if heard and owner is not None:
                 self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)
             log.info("announcement spoken kind=%s heard=%s", kind, heard)
@@ -1132,6 +1145,9 @@ class VoiceCore:
                      talk: _Talk | None = None) -> bool:
         """True if the whole reply was heard; False if a barge-in cut it. ``pieces`` (instead of ``reply``) is a reply
         that is still arriving: each piece is synthesized as it comes, into the same playback."""
+        if self._replies_held and not (talk is not None and talk.announcement):
+            return False
+
         async def whole() -> AsyncIterator[str]:
             yield reply
 

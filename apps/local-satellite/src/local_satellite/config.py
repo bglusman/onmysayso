@@ -29,7 +29,8 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
-    "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "tone", "score", "threshold", "models_dir"},
+    "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "tone", "score", "threshold", "models_dir",
+                  "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
 }
@@ -73,6 +74,8 @@ class Config:
     target_words: int
     detail_words: int
     stream_first_sentence: bool
+    yield_to_calls: bool  # close the microphone while another app uses one
+    ignore_apps: tuple[str, ...]  # apps that may use one without that, by name
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -143,6 +146,12 @@ def parse_config(raw: dict[str, Any]) -> Config:
     score = number(listening, "score", "[listening] score", 2.0, float, errors, positive=True)
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
+    calls = flag(listening, "yield_to_calls", "[listening] yield_to_calls", True, errors)
+    raw_ignored = listening.get("ignore_apps", [])
+    if not isinstance(raw_ignored, list) or not all(isinstance(name, str) and name.strip() for name in raw_ignored):
+        errors.append("[listening] ignore_apps must be a list of app names")
+        raw_ignored = []
+    ignored = tuple(name.strip() for name in raw_ignored)
     echo_mode = _choice(echo, "mode", "[echo] mode", ECHO_MODES, "mute", errors)
     barge = number(echo, "barge_in_ms", "[echo] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(echo, "barge_in_min_words", "[echo] barge_in_min_words", 2, int, errors, minimum=0)
@@ -163,7 +172,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice,
-        guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream)
+        guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
+        ignore_apps=ignored)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

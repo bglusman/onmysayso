@@ -91,7 +91,9 @@ class Session:
     def __init__(self, cfg: Config, backend: Backend, *, environ: Mapping[str, str] | None = None,
                  spotter: WakeSpotter | None = None, stt: Transcriber | None = None, tts: Synthesizer | None = None,
                  brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
-                 on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0) -> None:
+                 on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0,
+                 mic_in_use: Callable[[], str | None] | None = None, call_poll_s: float = 1.0, call_tail_s: float = 5.0) -> None:
+        """``mic_in_use``: the name of another app that is using a microphone (a call); then this one is closed. None: do not look."""
         env = os.environ if environ is None else environ
         self.recording = recording_check(cfg, env)
         self.cfg, self._on_change = cfg, on_change
@@ -133,6 +135,11 @@ class Session:
         self._recordings = env.get(DIR_ENV)
         self._ready = asyncio.Event()  # announcements can be spoken
         self.muted = False
+        self.in_call = False
+        self._call_app = ""  # who is using the microphone, for the state line
+        self._mic_in_use, self._call_poll_s, self._call_tail_s = mic_in_use, call_poll_s, call_tail_s
+        self._calls_unknown = False
+        self._mic_change = asyncio.Lock()
         self._turns = 0
         self._playing = False
         self._device_problem: str | None = None
@@ -197,6 +204,8 @@ class Session:
             return f"NO AUDIO     {self._device_problem}; waiting for it"
         if self.muted:
             state = "MUTED        the microphone is closed"
+        elif self.in_call:
+            state = f"ON A CALL    {self._call_app} is using the microphone, so this one is closed"
         elif self._playing:
             state = "SPEAKING"
         elif self._turns:
@@ -209,7 +218,9 @@ class Session:
             state = "LISTENING    go ahead, no wake word needed"
         else:
             state = f"ASLEEP       say \"{self.cfg.phrases[0].capitalize()}\""
-        if self.transport.microphone_silent and not self.muted:
+        if self._calls_unknown:
+            state += "   [cannot tell when a call is on: mute it yourself]"
+        if self.transport.microphone_silent and not self.muted and not self.in_call:
             state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
         return state + (f"   [{self._core_problem}]" if self._core_problem else "") + (
             "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if self.core.recording_stopped else "   [RECORDING]")
@@ -217,11 +228,48 @@ class Session:
     # -- control -----------------------------------------------------------------------------------------------------
     async def set_mute(self, on: bool) -> None:
         self.muted = on
-        # What is said after an unmute needs the phrase again. Also closed at the unmute: a turn that was still being
-        # transcribed, or a timer, may have opened it meanwhile.
-        self.wake_gate.close_window(self.cfg.account)
-        await self.transport.mute(on)
+        await self._apply_mic()
+
+    async def _apply_mic(self) -> None:
+        """The microphone is open only when neither the owner nor a call wants it closed: the end of one does not undo the other."""
+        async with self._mic_change:
+            # What is said after this needs the phrase again. Also when it opens: a turn that was still being transcribed, or a
+            # timer, may have opened the window meanwhile.
+            self.wake_gate.close_window(self.cfg.account)
+            await self.transport.mute(self.muted or self.in_call)
         self._on_change()
+
+    async def _look_for_call(self) -> str | None:
+        assert self._mic_in_use is not None
+        try:
+            found = await asyncio.to_thread(self._mic_in_use)
+        except Exception as e:  # noqa: BLE001 - the satellite still works; the state line says calls are not noticed
+            if not self._calls_unknown:
+                log.warning("cannot tell whether another app uses the microphone: %s: %s", type(e).__name__, e)
+            self._calls_unknown = True
+            return None
+        self._calls_unknown = False
+        return found
+
+    async def _yield_to_calls(self) -> None:
+        """Close the microphone and stop talking while another app uses one; open it again a little after that ends (an app that
+        changes its device lets go for a moment)."""
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(self._call_poll_s)
+            if app := await self._look_for_call():
+                last = time.monotonic()
+                if app != self._call_app:
+                    self._call_app = app
+                    self._on_change()
+                if not self.in_call:
+                    self.in_call = True
+                    await self.core.hold_replies(True)
+                    await self._apply_mic()
+            elif self.in_call and time.monotonic() - last >= self._call_tail_s:
+                self.in_call = False
+                await self.core.hold_replies(False)
+                await self._apply_mic()
 
     async def interrupt(self) -> None:
         """Stop talking (the keyboard's "stop", for a setup that cannot hear one)."""
@@ -249,6 +297,12 @@ class Session:
     async def run(self) -> None:
         keepers = [asyncio.create_task(self._stay_connected()), asyncio.create_task(self._expire_recordings())]
         try:
+            if self._mic_in_use is not None:
+                if app := await self._look_for_call():  # before the microphone is opened at all
+                    self.in_call, self._call_app = True, app
+                    await self.core.hold_replies(True)
+                    await self._apply_mic()
+                keepers.append(asyncio.create_task(self._yield_to_calls()))
             await self.core.run(self.transport)
         finally:
             for keeper in keepers:

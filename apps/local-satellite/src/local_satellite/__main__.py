@@ -22,6 +22,7 @@ from librarian_voice.transport import SAMPLE_RATE
 from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
 from local_satellite.audio_io import DeviceNotFound, Resampler, SoundDeviceBackend, find_device
 from local_satellite.config import Config, load_config
+from local_satellite.other_apps import microphone_user
 from local_satellite.session import CORE_PROBLEMS, Session, build_spotter, recording_check, silero_model
 
 log = logging.getLogger("local_satellite")
@@ -71,7 +72,8 @@ def keys(on_key):
 
 async def run(cfg: Config) -> None:
     line = StateLine()
-    session = Session(cfg, SoundDeviceBackend(), on_change=lambda: line.show(session.state_line()))
+    session = Session(cfg, SoundDeviceBackend(), on_change=lambda: line.show(session.state_line()),
+                      mic_in_use=(lambda: microphone_user(cfg.ignore_apps)) if cfg.yield_to_calls else None)
     tasks: set[asyncio.Task[None]] = set()
 
     def go(coro) -> None:

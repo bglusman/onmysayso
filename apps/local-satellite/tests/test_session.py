@@ -341,3 +341,101 @@ def test_a_recorder_that_is_set_up_wrong_stops_the_start(env, kind, why):
 def test_a_missing_token_stops_the_start():
     with pytest.raises(ConfigError, match="SAT_TOKEN"):
         Session(config(), FakeRoom(), stt=Stt(), tts=Tts(), **parts())
+
+
+async def test_a_call_in_another_app_closes_the_microphone_and_it_comes_back_afterwards():
+    call: list[str | None] = [None]
+    async with Running(FakeRoom(), stt=Stt("Librarian, one"), mic_in_use=lambda: call[0], call_poll_s=0.02, call_tail_s=0.1) as r:
+        call[0] = "Zoom"
+        await until(lambda: r.s.in_call and r.s.transport.audio._in is None)
+        assert r.s.state_line().startswith("ON A CALL    Zoom is using")
+        call[0] = "Slack"
+        await until(lambda: "Slack is using" in r.s.state_line())
+        call[0] = None
+        await until(lambda: r.s.transport.audio._in is not None)
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"])
+
+
+async def test_a_call_stops_a_reply_that_is_being_spoken():
+    call: list[str | None] = [None]
+    async with Running(FakeRoom(), stt=Stt("Librarian, talk"), tts=Tts(6.0), mic_in_use=lambda: call[0], call_poll_s=0.02) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.s._playing and r.room.sounding())
+        call[0] = "Zoom"
+        await until(lambda: not r.s._playing, 2)
+
+
+async def test_a_timer_that_rings_as_a_call_begins_rings_on():
+    call: list[str | None] = [None]
+    async with Running(FakeRoom(), stt=Stt(), tts=Tts(1.5), mic_in_use=lambda: call[0], call_poll_s=0.02) as r:
+        r.s.core._on_notify(ACCOUNT, "timer", "Your timer is done.", None, None)
+        await until(r.room.sounding)
+        call[0] = "Zoom"
+        await until(lambda: r.s.in_call)
+        await asyncio.sleep(0.5)
+        assert r.room.sounding(0.2)
+
+
+async def test_a_game_does_not_count_down_into_a_call():
+    call: list[str | None] = [None]
+
+    class Game(Brain):
+        rulings = 0
+
+        async def game_timeout(self, identity: str) -> str:
+            self.rulings += 1
+            return "Time is up."
+
+    async with Running(FakeRoom(), stt=Stt("Librarian, play"), brain=Game(), mic_in_use=lambda: call[0], call_poll_s=0.02) as r:
+        r.s.core._game_timeout_s = 0.6
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked and r.s.core._game_timer is not None)
+        call[0] = "Zoom"
+        await until(lambda: r.s.in_call)
+        await asyncio.sleep(0.9)
+        assert r.brain.rulings == 0
+
+
+async def test_an_answer_that_comes_after_a_call_began_is_not_spoken_but_a_timer_is():
+    call: list[str | None] = [None]
+    go = asyncio.Event()
+
+    class Slow(Brain):
+        async def reply(self, text: str, history: object, access: object) -> str:
+            self.asked.append(text)
+            await go.wait()
+            return self.answer
+
+    async with Running(FakeRoom(), stt=Stt("Librarian, one"), brain=Slow(), mic_in_use=lambda: call[0], call_poll_s=0.02) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"])
+        call[0] = "Zoom"
+        await until(lambda: r.s.in_call and r.s.transport.audio._in is None)
+        r.s.core._on_notify(ACCOUNT, "timer", "Your timer is done.", None, None)  # while the answer is still to come
+        await until(lambda: r.tts.said == ["Your timer is done."] and not r.s._playing)
+        go.set()
+        await until(lambda: r.s._turns == 0)
+        await asyncio.sleep(0.3)
+        assert r.tts.said == ["Your timer is done."]
+
+
+async def test_the_end_of_a_call_does_not_undo_the_owners_mute():
+    call: list[str | None] = ["Zoom"]
+    async with Running(FakeRoom(), stt=Stt(), mic_in_use=lambda: call[0], call_poll_s=0.02, call_tail_s=0.05) as r:
+        await until(lambda: r.s.in_call)
+        assert "Zoom is using" in r.s.state_line()  # on a call already when it starts
+        await r.s.set_mute(True)
+        call[0] = None
+        await until(lambda: not r.s.in_call)
+        assert r.s.transport.audio._in is None and r.s.state_line().startswith("MUTED")
+
+
+async def test_when_calls_cannot_be_noticed_it_says_so_and_still_works():
+    def broken() -> str | None:
+        raise OSError("no")
+
+    async with Running(FakeRoom(), stt=Stt("Librarian, one"), mic_in_use=broken, call_poll_s=0.02) as r:
+        await until(lambda: "cannot tell when a call is on" in r.s.state_line())
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["one"])
