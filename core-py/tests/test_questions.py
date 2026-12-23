@@ -72,7 +72,7 @@ def test_two_humans_can_share_one_account_with_silent_valid_exchanges():
     assert room.command("I know the rules") == START_NOTICE + " Player 1, serve with a question."
     assert room.command("Why do you ask?", related) == ""
     assert room.command("Why shouldn't I?", related) == ""
-    assert "Point to Player 2" in room.command("I don't know.", lambda a, b: "statement")
+    assert "Player 2 leads, fifteen love." in room.command("I don't know.", lambda a, b: "statement")
     assert "Player 2" in room.command("What is the score?")
     assert other_account.command("End the game") == "Only a player can stop this game."
     assert room.command("End the game") == "Game stopped."
@@ -181,7 +181,7 @@ def test_fault_starts_next_rally_with_a_fresh_player_serve():
     room.command("Player 2 here")
     assert room.command("Why do you ask?", related) == ""
     assert room.command("How would I know?", related) == ""
-    assert "Player 1, serve with a question." in room.command("I don't know.", lambda a, b: "statement")
+    assert "Player 1, your serve." in room.command("I don't know.", lambda a, b: "statement")
     seen = []
     assert room.command("What is your favorite animal?", lambda a, b: seen.append(a) or "ok") == ""
     assert seen == [""]
@@ -232,7 +232,7 @@ def test_silence_timeout_scores_only_a_waiting_human_in_the_game():
     second.command("Why shouldn't I?", related)
     assert games.timeout(key, "stranger") == ""
     result = games.timeout(key, "first")
-    assert "Fault, hesitation" in result and "Point to Player 2" in result
+    assert result == "Fault, hesitation. Player 2 leads, fifteen love. Player 1, your serve."
     assert "fifteen" in second.command("What is the score?")
     assert games.timeout(("g", "other"), "first") == ""
 
@@ -313,8 +313,7 @@ def test_ai_fault_announcement_names_actual_next_player():
     game = games._games[("g", "r")]
     game.score.server = 1  # Tennis would nominally give the AI the next serve.
     response = room.command("Where are we going?", related, lambda previous: "Um, why do you ask?")
-    assert "Player 1, serve with a question" in response
-    assert "Librarian, serve" not in response
+    assert response == "Um, why do you ask? Fault, hesitation. You lead, fifteen love. Your serve."
     assert game.turn == "human"
 
 
@@ -330,7 +329,7 @@ def test_repetition_spans_points_but_resets_at_tennis_game_boundary():
     game = games._games[("g", "r")]
     game.score.points = [3, 0]
     game.turn = "second"
-    assert "Games 1 to 0" in second.command("I don't know.", lambda a, b: "statement")
+    assert "Game to Player 1. Player 1 leads, 1 game to 0." in second.command("I don't know.", lambda a, b: "statement")
     assert second.command("Why do you ask?", related) == ""
 
 
@@ -595,7 +594,7 @@ def test_a_player_can_challenge_the_ai_and_win_the_point():
         return "statement"
 
     reply = room.command("Fault: that was a statement", judge, lambda previous: "Why do you ask?")
-    assert reply.startswith("Challenge upheld. Fault, a statement. Point to")
+    assert reply == "Challenge upheld. Fault, a statement. You lead, fifteen love. Your serve."
     assert seen["claim"] == "that was a statement"
     assert games._games[("g", "r")].score.points[0] == 1
 
@@ -643,7 +642,7 @@ def test_on_a_shared_microphone_the_player_whose_turn_it_is_challenges_the_last_
     assert room.command("Why do you ask?", related) == ""  # Player 1 moves
     reply = room.command("fault, that was a statement", lambda *a, **k: "statement", None)
     game = games._games[("g", "r")]
-    assert reply.startswith("Challenge upheld. Fault, a statement. Point to Player 2")
+    assert reply.startswith("Challenge upheld. Fault, a statement. Player 2 leads, fifteen love.")
     assert game.score.points[1] == 1 and game.score.points[0] == 0  # the mover (Player 1) lost the point
 
 

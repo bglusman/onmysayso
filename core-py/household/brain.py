@@ -62,7 +62,7 @@ from household.policy import TurnDecision, decide_turn
 from household.programs import TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.listening import ListeningRequest, listening_directive, spoken_result
-from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, control_in, is_invitation, is_stop, parse_generated_question
+from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skills import capability_prompt, skill_listing
@@ -480,7 +480,7 @@ class HouseholdAgent(Agent):
                 except (BrainError, ValueError):
                     return None
 
-            def judge(previous: str, current: str, claim: str | None = None) -> str | None:
+            def judge(previous: str, current: str, claim: str | None = None, ruling: str | None = None) -> str | None:
                 decision_judge: DecisionQuestionsJudge | None = getattr(self.assistant, "questions_judge", None)
                 # The hosted judge sees the previous move too, which may be another player's words, so it is
                 # used only when the one human in the game is this turn's speaker and no move held private content.
@@ -496,6 +496,22 @@ class HouseholdAgent(Agent):
                     if not previous else
                     'You umpire a game in which each reply must be a question responding to the previous question. '
                 )
+                if ruling is not None:
+                    # Asked for the whole sentence, the model finds the lost word; asked for a verdict, it stands by the fault.
+                    heard = game_json(
+                        'You umpire a spoken game in which each reply must be a question. The microphone often loses the first word or two '
+                        'of a reply. The player says this reply was a question. Decide what they most likely said in full. If "heard" already '
+                        'is a complete statement, they said just that: do not turn it into a question. If words are missing at its start, put '
+                        'them back, for example "decides what is fair" was "Who decides what is fair?" and "you like it" was "Do you like it?". '
+                        'Return {"said": "the full sentence", "question": true or false}.',
+                        {"previous": previous[:500], "heard": current[:500]})
+                    if heard is None or not isinstance(heard.get("question"), bool):
+                        return None
+                    if not heard["question"]:
+                        return "statement"
+                    if ruling == "a statement":
+                        return "ok"
+                    current = said if isinstance(said := heard.get("said"), str) and said.strip() else current
                 challenge_rule = (
                     'A player has challenged this reply as a fault, claiming the reason given in "claim". Judge the '
                     'reply on its merits: uphold only if it really is a fault, and pass it when it is a valid question. '
@@ -552,7 +568,7 @@ class HouseholdAgent(Agent):
 
             intent = None
             phase = game.phase()
-            if not invited and not is_stop(command) and control_in(command) is None and (
+            if not invited and not game.settles(command) and (
                 (phase is not None and not game.paused()) or any(word in command.lower() for word in ("game", "question", "stoppard"))
             ):
                 decision_json = game_json(

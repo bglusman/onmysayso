@@ -5,8 +5,9 @@ import logging
 import json
 import math
 import re
+from copy import deepcopy
 from random import Random, SystemRandom
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from threading import Lock
 from typing import Any, Callable, Literal, Mapping
@@ -14,11 +15,11 @@ from typing import Any, Callable, Literal, Mapping
 from librarian_tools.outcome import Failed, Malformed, Untried
 from librarian_voice.transport.wake_gate import TranscriptWakeDetector, is_closer
 
-Judge = Callable[..., str | None]  # judge(previous, reply, claim=None) -> verdict
+Judge = Callable[..., str | None]  # judge(previous, reply, claim=None, ruling=None) -> verdict; ``ruling``: the fault being disputed
 Opponent = Callable[[str], str | None]
 _AI = "__librarian_opponent__"
 # "fault", "fault: that was a statement", "challenge, off topic", "I call a fault"
-_CHALLENGE = re.compile(r"^\s*(?:i\s+(?:call\s+)?(?:a\s+)?)?(?:fault|challenge|objection)\b[\s:,.!-]*(.*)$", re.I)
+_CHALLENGE = re.compile(r"^\s*(?:i\s+(?:call\s+)?(?:a\s+)?)?(?P<word>fault|challenge|objection)\b[\s:,.!-]*(?P<reason>.*)$", re.I)
 _SHARED = "__shared_device_player_2__"
 GAME_DESCRIPTION = ("Game of Questions, inspired by Tom Stoppard’s Rosencrantz and Guildenstern Are Dead. "
                     "Players answer questions with related questions. The Librarian can umpire or play. "
@@ -33,11 +34,16 @@ _STOP_COMMANDS = {"stop", "stop game", "stop the game", "stop this game", "stop 
                   "break game", "librarian break", "librarian stop", "librarian stop game",
                   "let s stop", "lets stop", "can we stop", "i want to stop", "i m done",
                   "i am done", "we re done", "we are done", "end the questions game",
-                  "stop playing the game", "stop playing questions", "exit the game"}
+                  "stop playing the game", "stop playing questions", "exit the game",
+                  "give up", "i give up", "we give up", "i quit", "we quit"}
+_GIVING_UP = {"give up", "i give up", "we give up", "i quit", "we quit"}  # asked ("I quit?"), they are moves
+_ENOUGH = {"enough", "that s enough", "i ve had enough", "no more", "no more questions"}  # like "stop"
 BareStop = Literal["pause", "end"]  # what "stop" or "that's all" does to a game being played (site setting ``questions_stop``)
 Control = Literal["stop", "closer", "pause", "resume", "wake"]
 _WAKE = TranscriptWakeDetector()  # the default wake phrases: a site's own ones are the voice agent's setting and do not reach here
-_ASKED = re.compile(r"^\s*(?:(?:please|can you|could you|would you)\b[\s,]*)+", re.I)
+_ASKED = re.compile(r"^\s*(?:(?:please|can you|could you|would you|can we|could we)\b[\s,]*)+", re.I)
+_WANTED = re.compile(r"^(?:(?:(?:(?:i|we) )?(?:just )?(?:want|would like|d like) )?to|let s|lets|s) ")  # "I want to", also cut short
+_POLITE_END = re.compile(r"(?: (?:please|now|thanks))+$")
 _PAUSE = re.compile(r"(?:(?:ok|okay|alright|let s|lets) )*pause(?:(?: (?:the|this|our))?(?: questions)? game(?: of questions)?)?(?: (?:please|now|thanks))*")
 _FRESH_PAUSE_S = 180.0  # for this long after a pause, with nothing else asked for, a bare "stop" or "continue" is the game's
 _AFRESH = re.compile(r"\b(?:new|another|fresh|over|restart)\b", re.I)
@@ -112,13 +118,103 @@ def _unaddressed(text: str) -> str:
     return re.sub(r"[\s,]*\blibrarian\W*$", "", text if match is None else match.command, flags=re.I)
 
 
+def _plain(text: str) -> str:
+    """The normalized words without the wake phrase and the politeness around them."""
+    return _POLITE_END.sub("", _normalize(re.sub(r"^\s*please\b[\s,]*(?=\w)", "", _unaddressed(text), flags=re.I)))
+
+
+def _asks(text: str) -> bool:
+    return text.rstrip().endswith("?")
+
+
 def is_stop(text: str) -> bool:
+    if _asks(text) and _plain(text) in _GIVING_UP:
+        return False  # "[Do you] give up?"
     if _normalize(text) in _STOP_COMMANDS:
         return True
-    bare = re.sub(r"^\s*please\b[\s,]*", "", _unaddressed(text), flags=re.I)
+    bare = _unaddressed(text)
     if _names_game(bare):  # "Would you quit?" is a fair question in the game, "Can you stop the game?" is not
         bare = _ASKED.sub("", bare)
-    return re.sub(r"(?: (?:please|now|thanks))+$", "", _normalize(bare)) in _STOP_COMMANDS
+    words = _plain(bare)
+    if _asks(text) and not _names_game(text):
+        return words in _STOP_COMMANDS  # "Want to quit?" is a fair question too
+    return words in _STOP_COMMANDS or _WANTED.sub("", words) in _STOP_COMMANDS
+
+
+# The client is deaf while a reply is spoken and just after it, so the first word is often lost: "[end] the game", "[give] up".
+_STOP_TAILS = {" ".join(words[i:]) for words in (phrase.split() for phrase in _STOP_COMMANDS | _ENOUGH)
+               for i in range(1, len(words))} - _STOP_COMMANDS - _ENOUGH
+
+
+def stop_tail(text: str) -> Literal["stop", "ask"] | None:
+    """What to do about the end of a stop phrase whose first words were lost. "stop": it can be little else, and a pause loses
+    nothing. "ask": one loose word ("up"), or it was heard as a question ("The game?", "Give up?")."""
+    words = _plain(text)
+    if _asks(text):
+        return "ask" if words in _STOP_TAILS | _ENOUGH | {"give up"} else None
+    if words not in _STOP_TAILS:
+        return None
+    return "stop" if " " in words or words in ("game", "playing") else "ask"
+
+
+_YES = re.compile(r"(?:yes|yeah|yep|yup|sure|ok|okay|i do|we do|please)(?: (?:please|i do|we do|i want to|stop|stop it|let s stop))*")
+_NO = re.compile(r"(?:(?:no|nope|nah|not yet|not now|i don t|we don t|don t|no thanks|no thank you|don t stop|keep playing|let s keep playing"
+                 r"|let s play|play on|go on|keep going|continue)(?: |$))+")
+
+_YES_OR_NO = re.compile(r"(?:(?P<yes>yes|yeah|yep|yup|sure|ok|okay|alright)|no|nope|nah)\b ?")
+_STOPPING = re.compile(r"\b(?:stop|stopping|quit|quitting|end|enough|done|finish|finished|pause|give up)\b")
+_PLAYING_ON = re.compile(r"\b(?:keep|continue|carry on|go on|going|play|playing|resume)\b")
+_NOT = re.compile(r"\b(?:not|never|(?:don|didn|doesn|isn|aren|wouldn|shouldn) ?t)\b")
+
+
+def stop_answer(text: str) -> tuple[Control | None, str]:
+    """What an answer to "Do you want to stop?" does, and what is left to act on when it is a command or a move of its own. What follows
+    a yes or no counts for more than the word itself: "Okay, continue.", "No, enough."."""
+    words = _plain(text)
+    if _asks(text):
+        return None, text
+    said: Control | None = None
+    while words not in _ENOUGH and (begins := _YES_OR_NO.match(words)) is not None:
+        said, words = "stop" if begins["yes"] else "resume", words[begins.end():]
+    if words in _ENOUGH or said is None and _YES.fullmatch(words):
+        return "stop", ""
+    if said is None:
+        return ("resume", "") if _NO.fullmatch(words) else (None, text)
+    if is_stop(words) or _APPEAL.fullmatch(words):
+        return None, words  # "Yes, end the game.", "No, that was a question."
+    wants: Control | None = "stop" if _STOPPING.search(words) else "resume" if _PLAYING_ON.search(words) else None
+    if wants is not None and _NOT.search(words):
+        wants = "resume" if wants == "stop" else "stop"
+    return wants or said, ""
+
+
+# What a player says against a ruling, whole or without its first word.
+_APPEAL = re.compile(
+    r"(?:(?:no|but|hey|wait|well|sorry|excuse me|i think|i thought) )*(?:"
+    r"(?:(?:(?:that|this|it|mine) )?(?:was|is|s) )?(?:(?:definitely|clearly|totally|actually|really|just) )*a (?:(?:fair|valid|real|good|proper|perfectly good) )?question"
+    r"|(?:i )?(?:did )?(?:ask|asked) (?:you )?a question|(?:i )?(?:was|m) asking(?: (?:you )?a question)?"
+    r"|(?:(?:that|this|it) )?(?:wasn t|isn t|was not|is not)(?: (?:a fault|a statement|a repeat|hesitation|rhetoric|off topic|fair|right))?"
+    r"|(?:that|this|it) (?:was|is|s) (?:wrong|on topic|related|not (?:right|fair|a fault|a statement|off topic))"
+    r"|not (?:a fault|a statement|fair|off topic)|i disagree"
+    r"|(?:(?:i|we) )?(?:(?:want to|would like to|d like to) )?(?:appeal|challenge)(?: (?:that|this|it|(?:the|that|this|your) (?:ruling|call|fault|decision)))?"
+    r"|(?:the|that|this|your) (?:ruling|decision)"
+    r")(?: (?:please|though))?")
+_APPEALS_ASKED = re.compile(r"\b(?:that was|was an? (?:\w+ )?question|asked|appeal|challenge|objection)\b")  # an appeal also when it was heard with a question mark
+_SCORE = ("game score", "what is the score", "what s the score", "is the score", "s the score", "the score", "score")
+# One word that is a whole answer to a question, so a fault and no fragment; and words that start a sentence of their own.
+_ANSWERS = frozenset("yes yeah yep yup no nope nah maybe perhaps probably sure never always ok okay".split())
+_SUBJECT = re.compile(r"(?:i|you|he|she|it|we|they|this|that|there)\b")
+
+
+def is_fragment(text: str, *, answering: bool) -> bool:
+    """One or two words that are no attempt at a move: too little was heard to rule on. A whole answer ("No.", "I disagree.") or
+    anything that may be a question ("Says who?") is an attempt. ``answering``: there is a question to say yes or no to."""
+    words = re.findall(r"[a-z0-9]+(?:['’][a-z]+)*", text.lower())
+    if not 1 <= len(words) <= 2 or "?" in text or any(_QUESTION.match(word) for word in words):
+        return False
+    if re.match(r"(?:um+|uh+|erm+|er+|hmm+)$", words[0]) or (len(words) == 2 and _SUBJECT.match(words[0])):
+        return False
+    return not (answering and (words[0] in _ANSWERS or words in (["not", "really"], ["of", "course"])))
 
 
 def _names_game(text: str) -> bool:
@@ -132,6 +228,8 @@ def control_in(text: str) -> Control | None:
         return "wake" if _normalize(text) else None
     said = _ASKED.sub("", said)
     words = _normalize(said)
+    if _plain(text) in _ENOUGH and not _asks(text):
+        return "stop"
     if is_closer(said):
         return "closer" if "stop" not in words.split() or "listening" in words.split() else "stop"
     if is_stop(text) and "stop" in words.split():
@@ -325,6 +423,28 @@ class TennisScore:
                 f"Sets {self.sets[0]} to {self.sets[1]}.{last}")
 
 
+@dataclass(frozen=True)
+class _Ruling:
+    """The last fault against a person, with the game as it was before it: what a challenge can bring back."""
+    player: str
+    previous: str
+    said: str  # what was heard; empty: nothing was, in time
+    fault: str
+    score: TennisScore
+    used: set[str]
+    recent_moves: list[dict]
+    exchanges: int  # how many were kept for the review before this one
+
+
+# What the umpire answers, and the fault it means. "repetition" is not here: exact repeats are found in code.
+_FAULTS = {"statement": "a statement", "non sequitur": "a non sequitur", "hesitation": "hesitation", "rhetoric": "rhetoric"}
+# Why a fault stands, said after a challenge.
+_REASONS = {"a statement": "It did not ask anything.", "a non sequitur": "It did not follow from the question before it.",
+            "hesitation": "It started with a filler word.", "rhetoric": "It could not be answered.",
+            "repetition": "It was already asked in this game.", "more than one question": "It was more than one question.",
+            "silence": "I heard no words."}
+
+
 @dataclass
 class _Game:
     players: list[str]
@@ -349,6 +469,9 @@ class _Game:
     local_only: bool = False  # a move was made with private content in context: no hosted judge, no cloud review
     paused: bool = False  # kept as it is: no moves, no countdown, and other requests are ordinary turns
     aside: bool = False  # something else was asked for while paused: a bare "stop" may be about that
+    stop_asked: bool = False  # "Do you want to stop?" was the last thing said to the players
+    fragments: int = 0  # in a row
+    ruling: _Ruling | None = None  # open to challenge until a person makes the next move
 
     @property
     def in_play(self) -> bool:
@@ -363,6 +486,55 @@ class _Game:
 
     def opening(self) -> str:
         return f"{self.label(self.turn)}, serve with a question."
+
+    def next_up(self) -> str:
+        """Whose turn it is, after a ruling. Nothing for the assistant: its question follows."""
+        if self.turn not in self.players or self.turn == _AI:
+            return ""
+        what = "turn" if self.previous else "serve"
+        return f"Your {what}." if self.solo else f"{self.label(self.turn)}, your {what}."
+
+    def call(self, outcome: str, winner: int) -> str:
+        """The score after a point, as short as it can be: nobody is heard while it is read out. Who leads is always named,
+        and games and sets only when one was just won."""
+        def name(i: int) -> str:
+            return "you" if self.solo and self.players[i] != _AI else self.names()[i]
+
+        def standing(pair: list[int], each: str = "", unit: str = "") -> str:
+            low, high = sorted(pair)
+            units = f" {unit}{'s' if high != 1 else ''}" if unit else ""
+            if low == high:
+                return f"{high}{units} all."
+            leader = name(pair.index(high))
+            return f"{'You lead' if leader == 'you' else leader + ' leads'}{each}, {high}{units} to {low}."
+
+        score = self.score
+        if outcome == "game":
+            return f"Game to {name(winner)}. {standing(score.games, unit='game')}" + (" Tiebreak." if score.tiebreak else "")
+        if outcome in ("set", "match"):
+            low, high = sorted(score.set_scores[-1])
+            won = f"Set to {name(winner)}, {high} to {low}. "
+            if outcome == "set":
+                return won + standing(score.sets, unit="set")
+            who = name(winner)
+            return won + f"{'You win' if who == 'you' else who + ' wins'} the match, {max(score.sets)} sets to {min(score.sets)}."
+        if score.tiebreak:
+            return standing(score.points, each=" the tiebreak")
+        low, high = sorted(score.points)
+        if low >= 3:
+            who = name(score.points.index(high))
+            return "Deuce." if low == high else "Your advantage." if who == "you" else f"Advantage {who}."
+        words = ("love", "fifteen", "thirty", "forty")
+        if low == high:
+            return f"{words[low].capitalize()} all."
+        who = name(score.points.index(high))
+        return f"{'You lead' if who == 'you' else who + ' leads'}, {words[high]} {words[low]}."
+
+    def remember(self, player: str, previous: str, said: str, fault: str) -> None:
+        """Keep the game as it is just before a fault against a person."""
+        if player != _AI:
+            self.ruling = _Ruling(player, previous, said, fault, deepcopy(self.score), set(self.used), list(self.recent_moves),
+                                  len(self.exchanges))
 
     def where(self, *, quote: bool = True) -> str:
         if self.turn not in self.players:
@@ -429,6 +601,8 @@ class Questions:
             if game is None or game.score.finished:
                 return None
             mine = player in game.players
+            if mine:
+                game.stop_asked = False
             quote = not hosted or (game.solo and not game.local_only)
             if game.paused:
                 if not mine or what not in ("stop", "resume"):
@@ -453,10 +627,55 @@ class Questions:
             elif what == "pause" or self._bare_stop == "pause":
                 if not mine:
                     return Failed("Only a player can pause this game.", "only a player can pause this game")
-                game.paused, game.aside, game.touched = True, False, self._clock()
-                game.revision += 1  # a move being judged does not count
-                return "Paused."
+                return self._pause(game)
         return self.control(key, player, "stop")
+
+    def _pause(self, game: _Game) -> str:
+        game.paused, game.aside, game.stop_asked, game.fragments, game.touched = True, False, False, 0, self._clock()
+        game.revision += 1  # a move being judged does not count
+        return "Paused."
+
+    def takes_part(self, key: tuple[str, str], player: str) -> bool:
+        """``player`` has a seat in a game that is being played."""
+        with self._lock:
+            game = self._get(key)
+            return game is not None and game.in_play and player in game.players
+
+    def stop_asked(self, key: tuple[str, str], player: str, *, answered: bool = False) -> bool:
+        """Whether ``player`` was just asked "Do you want to stop?". ``answered``: whatever they said, it is asked no more."""
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.in_play or player not in game.players:
+                return False
+            asked = game.stop_asked
+            if answered and asked:
+                game.stop_asked, game.fragments = False, 0
+            return asked
+
+    def ask_stop(self, key: tuple[str, str]) -> str:
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.in_play:
+                return ""
+            game.stop_asked, game.touched = True, self._clock()
+            return "Do you want to stop?"
+
+    def fragment(self, key: tuple[str, str], player: str, text: str) -> str | None:
+        """Too little was heard to be a move: it costs nothing, and the second in a row gets an offer to stop."""
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.in_play or not is_fragment(text, answering=bool(game.previous)):
+                return None
+            if player in game.players:
+                if game.shared_account != player and game.turn not in (player, "*"):
+                    return None  # not their turn: they are told so
+            elif game.solo or len(game.players) >= 2:
+                return None
+            game.fragments += 1
+            game.touched = self._clock()
+            game.stop_asked = game.fragments > 1
+            heard = text.strip().rstrip(".,!;:")
+            return f'I only caught "{heard}". ' + ("Do you want to stop?" if game.stop_asked else "Go again.")
 
     def aside(self, key: tuple[str, str]) -> None:
         """Something else was asked for in the room while the game is paused."""
@@ -560,15 +779,19 @@ class Questions:
                     or reporter not in game.players or game.turn not in game.players
                     or game.turn == _AI):
                 return ""
+            if game.stop_asked:
+                return self._pause(game)  # silence after "Do you want to stop?" is no hesitation: a "yes" may have been lost
             player = game.turn
             previous = game.previous
+            game.remember(player, previous, "", "hesitation")
+            game.fragments = 0
             games_before = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
             result = self._award(game, player, "hesitation")
             # A timeout has no opponent generator attached. Give the human the next serve.
             if game.solo and not game.score.finished and game.turn == _AI:
                 game.turn = next(p for p in game.players if p != _AI)
             if not game.score.finished and game.turn in game.players:
-                result += " " + game.opening()
+                result += " " + game.next_up()
             games_after = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
             if games_after > games_before:
                 game.recent_moves.clear()
@@ -848,59 +1071,88 @@ class Questions:
         with self._lock:
             if self._get(key) is not game or game.revision != revision:
                 return "The game changed. Please try again."
-            games_before = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
-            if fault:
-                result = self._award(game, player, fault)
-            else:
-                game.previous = text
-                game.used.add(_normalize(text))
-                game.turn = next((p for p in game.players if p != player), "*")
-                result = ""
-            games_after = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
-            if games_after > games_before:
-                game.recent_moves.clear()
-            else:
-                game.recent_moves.append({"previous": previous[:180], "reply": text[:180], "fault": fault, "player": player})
-                del game.recent_moves[:-8]
-            if game.review_requested and len(game.exchanges) < 24 and sum(sum(s) for s in game.score.set_scores) + sum(game.score.games) < 3:
-                game.exchanges.append({
-                    "player": game.players.index(player) + 1, "role": "ai" if player == _AI else "human",
-                    "previous": previous[:500], "reply": text[:500], "fault": fault,
-                    "points": list(game.score.points), "games": list(game.score.games), "sets": list(game.score.sets),
-                })
+            result = self._commit(game, player, text, fault)
             exchanges = self._take_review(game) if game.score.finished else None
             game.revision += 1
             game.touched = self._clock()
             # After an AI fault the next human opens the rally, including at game boundaries.
             if player == _AI and not game.score.finished and game.turn == _AI:
                 game.turn = next(p for p in game.players if p != _AI)
-            if fault and not game.score.finished and game.turn in game.players:
-                result += " " + game.opening()
+            if fault and not game.score.finished:
+                result = f"{result} {game.next_up()}".strip()
             if not game.announcement_made:
                 game.announcement_made = True
                 result = " ".join(part for part in (self._hesitation_notice(), result) if part)
-            needs_ai = game.solo and not game.score.finished and game.turn == _AI and player != _AI
-            ai_previous = game.previous
         self._send_review(exchanges)
-        if needs_ai:
-            try:
-                question = opponent(ai_previous) if opponent is not None else None
-                if question is None:
-                    self._recover_ai(key, game, player)
-                    return " ".join(part for part in (result, "The AI player is unavailable. Restarting the rally.",
-                                                       game.opening()) if part)
-                with self._lock:
-                    if self._get(key) is not game or game.paused:
-                        return ""
-                ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
-            except Exception:
-                self._recover_ai(key, game, player)
-                raise
-            if ai_result and ("could not judge" in ai_result or "game changed" in ai_result.lower()):
-                self._recover_ai(key, game, player)
-                return "The AI could not be judged. Please restart the rally. " + game.opening()
-            return " ".join(part for part in (result, question, ai_result) if part)
+        return self._ai_turn(key, game, player, result, judge, opponent, guard) if player != _AI else result
+
+    @staticmethod
+    def _commit(game: _Game, player: str, text: str, fault: str | None) -> str:
+        """Enter a ruled move in the game. What to say about a fault, or nothing."""
+        previous = game.previous
+        games_before = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+        if player != _AI:
+            game.ruling, game.fragments = None, 0
+        if fault:
+            game.remember(player, previous, text, fault)
+            result = Questions._award(game, player, fault)
+        else:
+            game.previous = text
+            game.used.add(_normalize(text))
+            game.turn = next((p for p in game.players if p != player), "*")
+            result = ""
+        games_after = sum(game.score.games) + sum(sum(pair) for pair in game.score.set_scores)
+        if games_after > games_before:
+            game.recent_moves.clear()
+        else:
+            game.recent_moves.append({"previous": previous[:180], "reply": text[:180], "fault": fault, "player": player})
+            del game.recent_moves[:-8]
+        if game.review_requested and len(game.exchanges) < 24 and sum(sum(s) for s in game.score.set_scores) + sum(game.score.games) < 3:
+            game.exchanges.append({
+                "player": game.players.index(player) + 1, "role": "ai" if player == _AI else "human",
+                "previous": previous[:500], "reply": text[:500], "fault": fault,
+                "points": list(game.score.points), "games": list(game.score.games), "sets": list(game.score.sets),
+            })
         return result
+
+    def _ai_turn(self, key: tuple[str, str], game: _Game, player: str, result: str, judge: Judge | None,
+                 opponent: Opponent | None, guard: Callable[[], None]) -> str:
+        """``result``, and the assistant's own move after it when it is the assistant's turn."""
+        with self._lock:
+            if self._get(key) is not game or not game.solo or game.score.finished or game.turn != _AI:
+                return result
+            previous = game.previous
+        try:
+            question = opponent(previous) if opponent is not None else None
+            if question is None:
+                self._recover_ai(key, game, player)
+                return " ".join(part for part in (result, "The AI player is unavailable. Restarting the rally.",
+                                                   game.opening()) if part)
+            with self._lock:
+                if self._get(key) is not game or game.paused:
+                    return ""
+            ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
+        except Exception:
+            self._recover_ai(key, game, player)
+            raise
+        if ai_result and ("could not judge" in ai_result or "game changed" in ai_result.lower()):
+            self._recover_ai(key, game, player)
+            return f"{result} The AI could not be judged. Please restart the rally. {game.opening()}".strip()
+        return " ".join(part for part in (result, question, ai_result) if part)
+
+    @staticmethod
+    def _opposing(game: _Game, player: str) -> dict | None:
+        """The last move, when it is the other side's and was not ruled a fault."""
+        last = game.recent_moves[-1] if game.recent_moves else None
+        if (last is None or last.get("fault") or not last.get("reply") or last.get("player") in (None, player)
+                or player not in game.players):
+            return None
+        return last
+
+    def opposing_move(self, key: tuple[str, str], player: str) -> bool:
+        with self._lock:
+            game = self._get(key)
+            return game is not None and self._opposing(game, game.turn if game.shared_account == player else player) is not None
 
     def challenge(self, key: tuple[str, str], player: str, claim: str, judge: Judge | None,
                   opponent: Opponent | None, guard: Callable[[], None] = lambda: None) -> str:
@@ -914,16 +1166,14 @@ class Questions:
                 return "There is no game in progress to challenge."
             if game.shared_account == player:
                 player = game.turn  # one microphone, two players: the challenger is the player whose turn it is now
-            last = game.recent_moves[-1] if game.recent_moves else None
-            if (last is None or last.get("fault") or not last.get("reply") or last.get("player") in (None, player)
-                    or player not in game.players):
+            last = self._opposing(game, player)
+            if last is None:
                 return "There is no opposing move to challenge. Only the last move can be challenged."
             previous, reply, revision, offender = last["previous"], last["reply"], game.revision, last["player"]
         if judge is None:
             return "The umpire is unavailable, so the move stands."
         verdict = judge(previous, reply, claim=claim or "no reason given")
-        fault = {"statement": "a statement", "non sequitur": "a non sequitur", "hesitation": "hesitation",
-                 "rhetoric": "rhetoric"}.get(verdict or "")
+        fault = _FAULTS.get(verdict or "")
         guard()
         if fault is None and verdict not in ("ok", "repetition"):
             return "The umpire could not judge the challenge. The move stands."
@@ -932,34 +1182,69 @@ class Questions:
                 return "The game changed. The challenge was not judged."
             if fault is None:
                 return "Challenge rejected. The move stands. Play on."
+            game.ruling = None
+            game.remember(offender, previous, reply, fault)
+            if game.ruling is not None:  # the move is taken out as well: if the ruling falls it is entered again
+                kept = len(game.exchanges)
+                if game.exchanges and game.exchanges[-1]["reply"][:180] == reply:
+                    kept -= 1
+                game.ruling = replace(game.ruling, recent_moves=game.recent_moves[:-1], exchanges=kept)
             last["fault"] = fault
             result = "Challenge upheld. " + self._award(game, offender, fault)
             game.revision += 1
             game.touched = self._clock()
             exchanges = self._take_review(game) if game.score.finished else None
-            if not game.score.finished and game.turn in game.players:
-                result += " " + game.opening()
-            needs_ai = game.solo and not game.score.finished and game.turn == _AI
-            ai_previous = game.previous
+            if not game.score.finished:
+                result = f"{result} {game.next_up()}".strip()
         self._send_review(exchanges)
-        if needs_ai:
-            try:
-                question = opponent(ai_previous) if opponent is not None else None
-                if question is None:
-                    self._recover_ai(key, game, player)
-                    return result + " The AI player is unavailable. Restarting the rally. " + game.opening()
-                with self._lock:
-                    if self._get(key) is not game or game.paused:
-                        return ""
-                ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
-            except Exception:
-                self._recover_ai(key, game, player)
-                raise
-            if ai_result and ("could not judge" in ai_result or "game changed" in ai_result.lower()):
-                self._recover_ai(key, game, player)
-                return result + " The AI could not be judged. Please restart the rally. " + game.opening()
-            return " ".join(part for part in (result, question, ai_result) if part)
-        return result
+        return self._ai_turn(key, game, player, result, judge, opponent, guard)
+
+    def appealable(self, key: tuple[str, str], player: str) -> bool:
+        """The last thing a person did in this game was ruled a fault, and ``player`` is in it."""
+        with self._lock:
+            game = self._get(key)
+            return game is not None and game.in_play and game.ruling is not None and player in game.players
+
+    def appeal(self, key: tuple[str, str], player: str, claim: str, judge: Judge | None, opponent: Opponent | None,
+               guard: Callable[[], None] = lambda: None) -> str:
+        """A second ruling on the last fault, asked for by the player it was given against. If it falls, the game goes back to
+        before it and on from the disputed move; the assistant's serve since then, if any, never happened."""
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.in_play or game.ruling is None:
+                return "There is no ruling to challenge."
+            ruling, revision = game.ruling, game.revision
+            if game.shared_account != player and ruling.player != player:
+                return f"Only {game.label(ruling.player)} can challenge that ruling."
+            following = game.next_up()
+
+        def stands(reason: str) -> str:
+            return f"The fault stands. {reason} {following}".strip()
+
+        if not ruling.said:
+            return stands("I heard nothing in time.")
+        if ruling.fault in ("repetition", "silence", "more than one question"):  # facts, not judgment
+            return stands(_REASONS[ruling.fault])
+        verdict = judge(ruling.previous, ruling.said, claim=claim, ruling=ruling.fault) if judge is not None else None
+        fault = _FAULTS.get(verdict or "")
+        if fault == "a statement" and is_clear_question(ruling.said):
+            fault = None
+        guard()
+        with self._lock:
+            if self._get(key) is not game or game.revision != revision:
+                return "The game changed. The challenge was not judged."
+            if fault is not None:
+                return stands(_REASONS[fault])
+            if verdict not in ("ok", "repetition", "statement"):
+                return stands("The umpire could not look at it again.")
+            game.score, game.used, game.recent_moves = ruling.score, ruling.used, ruling.recent_moves
+            game.previous, game.turn = ruling.previous, ruling.player
+            del game.exchanges[ruling.exchanges:]  # nothing comes back that was withdrawn since
+            self._commit(game, ruling.player, ruling.said, None)
+            game.revision += 1
+            game.touched = self._clock()
+            result = f"Overturned. The point goes back. {game.next_up()}".strip()
+        return self._ai_turn(key, game, ruling.player, result, judge, opponent, guard)
 
     @staticmethod
     def _take_review(game: _Game) -> list[dict] | None:
@@ -994,10 +1279,7 @@ class Questions:
         if outcome in ("game", "set", "match"):
             game.used.clear()
         game.turn = game.players[game.score.server]
-        message = f"Fault, {spoken_fault}. Point to {game.label(other)}. {game.score.describe(game.names())}"
-        if outcome == "match":
-            return message + f" {game.label(other)} wins the match."
-        return message
+        return f"Fault, {spoken_fault}. {game.call(outcome, game.players.index(other))}"
 
 
 def changes(args: Mapping[str, Any]) -> bool:
@@ -1045,13 +1327,45 @@ class RoomQuestions:
         what, named = control_in(text), _names_game(text)
         if what is None and not named and is_stop(text) and self.paused():
             what = "stop"  # "quit", "stop playing": as unclear as "stop" when something else is going on
+        # On a paused game it may be "[continue] the game", which must not end it.
+        if what is None and stop_tail(text) == "stop" and (self._takes_part() or (self.paused() and self.games._bare_stop == "pause")):
+            what, named = "stop", False
         if what is None or (what == "resume" and text.strip().endswith("?") and self.games.in_play((self.device, self.room))):
             return None  # "Keep going?" in a rally is a question; "That's all?" is no fair move, and is taken as "that's all"
         return self.games.steer((self.device, self.room), self.player, what, named=named, hosted=self.hosted)
 
+    def _takes_part(self) -> bool:
+        return self.games.takes_part((self.device, self.room), self.player)
+
+    def _is_appeal(self, text: str) -> bool:
+        """Said straight after a fault against a person. "Fault" is always about the other side's move; "challenge" is too when
+        it gives a reason and there is such a move."""
+        key = (self.device, self.room)
+        if not self.games.appealable(key, self.player):
+            return False
+        if _asks(text) and not _APPEALS_ASKED.search(_plain(text)):
+            return False  # "It isn't?" is a move
+        if _APPEAL.fullmatch(_plain(text)):
+            return True
+        claimed = _CHALLENGE.match(text)
+        if claimed is None or claimed["word"].lower() == "fault":
+            return False
+        reason = _plain(claimed["reason"])
+        return not reason or bool(_APPEAL.fullmatch(reason)) or not self.games.opposing_move(key, self.player)
+
+    def settles(self, text: str) -> bool:
+        """The game knows what ``text`` is without asking a model for the speaker's intent."""
+        if is_stop(text) or control_in(text) is not None:
+            return True
+        words = _plain(text)
+        return self._takes_part() and (
+            stop_tail(text) is not None or words in _SCORE or self._is_appeal(text)
+            or (self.games.stop_asked((self.device, self.room), self.player)
+                and stop_answer(text) != (None, text)))
+
     def heard(self, text: str) -> None:
         """Called on every turn: a request made while the game is paused decides what a later bare "stop" is about."""
-        if control_in(text) is None and not is_stop(text):
+        if control_in(text) is None and not is_stop(text) and stop_tail(text) != "stop":
             self.games.aside((self.device, self.room))
 
     def paused_note(self) -> str:
@@ -1091,6 +1405,10 @@ class RoomQuestions:
         normalized = _normalize(text)
         invitation = is_invitation(text)
         phase = self.phase()
+        if self.games.stop_asked((self.device, self.room), self.player, answered=True):
+            what, text = stop_answer(text)
+            if what is not None:
+                return self.games.steer((self.device, self.room), self.player, what, hosted=self.hosted)
         steered = self.steer(text)
         if steered is not None:
             return steered
@@ -1179,12 +1497,10 @@ class RoomQuestions:
                 game.exchanges.clear()
             return "Review withdrawn. No further exchanges will be sent."
         if self.games.active(key):
-            if normalized in _STOP_COMMANDS:
-                return self.run({"action": "stop"})
             if normalized in shared or normalized in shared_direct or _shared_start(normalized):
                 return self.run({"action": "shared_now" if normalized in shared_direct or normalized.endswith(" now")
                                  else "shared"})
-            if normalized in ("game score", "what is the score", "what s the score"):
+            if _plain(text) in _SCORE:
                 return self.run({"action": "status"})
             if self.games.skip_lobby(key, self.player, normalized):
                 with self.games._lock:
@@ -1192,14 +1508,20 @@ class RoomQuestions:
                     if started is None:
                         return "No game is active. Say start the game of questions."
                     return self.games._starting(started)
+            if self._takes_part():
+                if stop_tail(text) == "ask":
+                    return self.games.ask_stop(key)
+                if self._is_appeal(text):
+                    return self.games.appeal(key, self.player, text.strip(), judge, opponent, guard)
             claimed = _CHALLENGE.match(text) if self.games.in_play(key) else None  # lobby talk is not a challenge
             if claimed is not None:
-                return self.games.challenge(key, self.player, claimed.group(1).strip(), judge, opponent, guard)
+                return self.games.challenge(key, self.player, claimed["reason"].strip(), judge, opponent, guard)
             lobby = self.games.lobby(key, self.player, text)
             if lobby is not None:
                 return lobby
-            return self.games.move(key, self.player, text, judge, opponent, guard=guard)
-        if self.games.exists(key) and normalized in ("game score", "what is the score", "what s the score"):
+            return (self.games.fragment(key, self.player, text)
+                    or self.games.move(key, self.player, text, judge, opponent, guard=guard))
+        if self.games.exists(key) and _plain(text) in _SCORE:
             return self.run({"action": "status"})
         if self.games.exists(key) and not self.paused() and normalized in _STOP_COMMANDS:
             return self.run({"action": "stop"})
