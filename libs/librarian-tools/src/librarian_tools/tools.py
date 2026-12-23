@@ -38,6 +38,7 @@ from typing import Any
 
 from librarian_tools.ha import AllowlistError, check_readable
 from librarian_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
+from librarian_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
 from librarian_memory.memory import Event, MemoryPolicy, Viewer
 
 log = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class ToolContext:
     person_visibility: bool = False
     child: bool = False  # child profile: guest HA read denylist, and no network tools (issue #2)
     turn_id: str = ""
-    opener: Callable[..., Any] = urllib.request.urlopen  # web_search only; injectable for tests
+    opener: Callable[..., Any] = urllib.request.urlopen  # web_search and the recipe tool (one fixed host each); injectable for tests
     resolve: Callable[[str, int], list[str]] = _resolve  # fetch_url: name -> addresses (injectable for tests)
     dial: Callable[[str, int, float], socket.socket] = _dial  # fetch_url: connect to a VALIDATED ip
 
@@ -83,6 +84,7 @@ class Tool:
     fn: Callable[[ToolContext, dict[str, Any]], str]
     required: tuple[str, ...] = ()
     network: bool = False  # sends data out of the house: never on a private turn
+    changes: bool = False  # it is there to change something, so a refusal or an error means that did not happen
 
     def schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {
@@ -97,11 +99,14 @@ class PrivacyRefused(PermissionError):
 # ------------------------------------------------------------------------------------------- timers
 
 def _set_timer(c: ToolContext, a: dict[str, Any]) -> str:
-    s = int(a["seconds"])
+    try:
+        s = int(a["seconds"])
+    except (TypeError, ValueError, OverflowError):
+        return Malformed("error: seconds must be a whole number", "the timer isn't set")
     if s <= 0 or s > MAX_TIMER_S:
-        return f"error: seconds must be between 1 and {MAX_TIMER_S}"
+        return Untried(f"error: seconds must be between 1 and {MAX_TIMER_S}", "I can't set a timer of that length")
     c.assistant.timers.set(s, a.get("label") or "")
-    return f"Timer set for {describe_duration(s)}."
+    return Changed(f"Timer set for {describe_duration(s)}.", "the timer is set")
 
 
 def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
@@ -111,7 +116,9 @@ def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
 def _cancel_timer(c: ToolContext, a: dict[str, Any]) -> str:
     label = a.get("label")
     n = c.assistant.timers.cancel_label(label) if label else c.assistant.timers.cancel_all()
-    return f"Cancelled {n} timer{'s' if n != 1 else ''}." if n else "No matching timers were running."
+    return Changed(f"Cancelled {n} timer{'s' if n != 1 else ''}.", "the timer is cancelled") if n else Failed(
+        "No matching timers were running.", "no such timer was running",
+        among="one timer I looked for wasn't running")
 
 
 # ------------------------------------------------------------------------------------------- home
@@ -123,7 +130,8 @@ def _office_light(c: ToolContext, a: dict[str, Any]) -> str:
         call = ha.light(ha.office_light_id(), on)
     except AllowlistError as e:
         return f"refused: {e}"
-    return f"Office light turned {'on' if on else 'off'}" + (" (dry run, nothing sent)." if call["dry_run"] else ".")
+    return Changed(f"Office light turned {'on' if on else 'off'}" + (" (dry run, nothing sent)." if call["dry_run"] else "."),
+                   "the office light did change")
 
 
 def _ha_state(c: ToolContext, a: dict[str, Any]) -> str:
@@ -350,18 +358,18 @@ def _fetch_url(c: ToolContext, a: dict[str, Any]) -> str:
 def _remember(c: ToolContext, a: dict[str, Any]) -> str:
     fact = str(a["fact"]).strip()[:500]
     if c.guest:
-        return "I can't remember things for guests, so nothing was stored."
+        return Failed("I can't remember things for guests, so nothing was stored.", "I can't remember things for guests")
     if c.no_store:
-        return "This turn is off the record, so nothing was stored."
+        return Failed("This turn is off the record, so nothing was stored.", "this turn is off the record, so nothing was stored")
     if c.memory.name == "none":
-        return "Memory is turned off (--memory none); nothing was stored."
+        return Failed("Memory is turned off (--memory none); nothing was stored.", "memory is turned off, so nothing was stored")
     vis = "person" if c.private or c.person_visibility else "household"
     event = Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id, visibility=vis)
     can_store = getattr(c.memory, "can_store", None)
     if can_store is not None and not can_store(event):
-        return "I can't save that here, so nothing was stored."
+        return Failed("I can't save that here, so nothing was stored.", "I can't save that here, so nothing was stored")
     c.memory.append(event)
-    return f"Remembered{' just for you' if c.private or c.person_visibility else ''}: {fact}"
+    return Changed(f"Remembered{' just for you' if c.private or c.person_visibility else ''}: {fact}", "I've saved that")
 
 
 def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
@@ -377,7 +385,9 @@ def _forget(c: ToolContext, a: dict[str, Any]) -> str:
     what = str(a["what"])
     # local=c.private: a hosted turn may only forget (and so only learn of) household-visible items.
     n = c.memory.forget({"query": what}, Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest))
-    return f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}." if n else f"Nothing matched {what!r}."
+    return Changed(f"Forgot {n} item{'s' if n != 1 else ''} matching {what!r}.", "I've forgotten that") if n else Failed(
+        f"Nothing matched {what!r}.", "I found nothing like that to forget",
+        among="I didn't find one of the things to forget")
 
 
 def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
@@ -385,16 +395,16 @@ def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 TOOLS: list[Tool] = [
-    Tool("set_timer", "Start a countdown timer.", {
+    Tool("set_timer", "Start a countdown timer. The assistant announces it aloud by itself when it is done, so never say you cannot alert the user or offer to check on it.", {
         "seconds": {"type": "integer", "description": "duration in seconds"},
-        "label": {"type": "string", "description": "optional name, e.g. 'pasta'"}}, _set_timer, ("seconds",)),
+        "label": {"type": "string", "description": "optional name, e.g. 'pasta'"}}, _set_timer, ("seconds",), changes=True),
     Tool("query_timer", "How long is left on the running timers.", {}, _list_timers),
     Tool("list_timers", "List the running timers.", {}, _list_timers),
     Tool("cancel_timer", "Cancel timers. With a label, only that timer (labels look like '5 minutes' or a name); "
          "without, all. To change a timer's length, cancel it and set a new one.",
-         {"label": {"type": "string"}}, _cancel_timer),
-    Tool("office_light", "Turn the office light on or off. The ONLY light you can control.",
-         {"on": {"type": "boolean"}}, _office_light, ("on",)),
+         {"label": {"type": "string"}}, _cancel_timer, changes=True),
+    Tool("office_light", "Turn the office light on or off. Other lights need home_assistant, if you have it.",
+         {"on": {"type": "boolean"}}, _office_light, ("on",), changes=True),
     Tool("weather", "Current weather at home.", {}, _weather),
     Tool("ha_state", "Read-only state of one Home Assistant entity, e.g. sensor.office_temperature.",
          {"entity_id": {"type": "string"}}, _ha_state, ("entity_id",)),
@@ -404,13 +414,13 @@ TOOLS: list[Tool] = [
          {"url": {"type": "string"}}, _fetch_url, ("url",), network=True),
     Tool("remember", "Store a fact for later, when the user asks you to remember something.",
          {"fact": {"type": "string", "description": "self-contained, e.g. 'Grandma's birthday is March 3'"}},
-         _remember, ("fact",)),
+         _remember, ("fact",), changes=True),
     Tool("memory_search", "Search earlier conversations and remembered facts (not needed for this session's "
          "recent turns, which you already see).",
          {"query": {"type": "string"}, "scope": {"type": "string", "enum": ["session", "person", "household"]}},
          _memory_search, ("query",)),
     Tool("forget", "Forget remembered facts or past conversation matching some words.",
-         {"what": {"type": "string"}}, _forget, ("what",)),
+         {"what": {"type": "string"}}, _forget, ("what",), changes=True),
     Tool("get_time", "Current local date and time.", {}, _get_time),
 ]
 BY_NAME = {t.name: t for t in TOOLS}
@@ -437,4 +447,6 @@ def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> str:
     except Exception as e:  # noqa: BLE001 - reported to the model and logged
         log.warning("tool %s failed: %s", name, e)
         out = f"error: {name} failed: {type(e).__name__}: {str(e)[:200]}"
-    return out[:RESULT_MAX_CHARS]
+        if getattr(e, "unsure", False):
+            out = Unsure(out)
+    return out if len(out) <= RESULT_MAX_CHARS else type(out)(out[:RESULT_MAX_CHARS])

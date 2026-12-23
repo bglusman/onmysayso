@@ -10,6 +10,7 @@ tools, and tool dispatch.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -32,25 +33,36 @@ from librarian_protocol import messages as m
 from librarian_tools.agent import FILLERS, Agent
 from librarian_tools.announce import Announcer
 from librarian_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
-from librarian_tools.home import HomeTool
+from librarian_tools.audiobookshelf import AbsClient, AbsError
+from librarian_tools.home import HOME_TOOL, HomeTool
+from librarian_tools.media import MEDIA_TOOL, MediaTool
+from librarian_tools.recipes import RecipeTool
+from librarian_tools.spotify import SpotifyClient
 from librarian_tools.logic import weather_say
 from librarian_tools.tools import ToolContext
 from librarian_voice.speakerid.access import Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
-from web_client.server import Config
+from web_client.server import Config, InterimText
 
-from household.authority import ProfileName, cap_for_tool, dispatch_tool, may_use_hosted, offered_tools
+from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, TurnFacts
+from household.authority import (
+    ProfileName, cap_for_tool, dispatch_tool, may_set_listening, may_use_hosted, offered_tools,
+)
 from household.config import AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
+from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
 from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_turn
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.programs import TurnPrograms, program_key, require_programs_runtime
+from household.home_route import run_switch, switch_directive
+from household.listening import ListeningRequest, listening_directive, spoken_result
 from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
-from household.skills import skill_listing
+from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
+from household.skills import capability_prompt, skill_listing
 from household.socratic import CHILD_PROMPT, PROMPT, SocraticSession, directive
 from household.reviews import review_sink
 from household.timers import (
@@ -60,6 +72,7 @@ from household.timers import (
     PersistentTimerScheduler,
     timer_scope,
 )
+from household.wait_line import LINES
 
 log = logging.getLogger("core_py.brain")
 
@@ -88,7 +101,22 @@ class _AssistantAdapter:
         questions: RoomQuestions | None = None,
         questions_judge: DecisionQuestionsJudge | None = None,
         socratic: SocraticSession | None = None,
+        listening: ListeningRequest | None = None,
+        listening_mode: str | None = None,
+        reply_max_words: int | None = None,
+        media: MediaTool | None = None,
+        recipes: RecipeTool | None = None,
+        recipe_cursors: RecipeCursors | None = None,
+        recipe_key: RecipeKey | None = None,
+        room: str | None = None,
+        said: str = "",
+        about_books: bool = False,
+        books_offered: bool = False,
     ) -> None:
+        self.books_offered = books_offered  # the turn just before listed audiobooks: "pick one" means one of them
+        self.offered_books = False  # ... and this turn does
+        self.said = said  # this turn's words and whether the last turns were about audiobooks: a book or music?
+        self.about_books = about_books
         self.timers = timers
         self.c = _AssistantComponents(ha=ha, child=child)
         self.home = home
@@ -96,6 +124,14 @@ class _AssistantAdapter:
         self.questions = questions
         self.questions_judge = questions_judge
         self.socratic = socratic
+        self.listening = listening
+        self.listening_mode = listening_mode  # what the voice call reports it is doing now (None: not a voice call)
+        self.reply_max_words = reply_max_words  # a spoken reply's ceiling in words (None: no limit asked for)
+        self.media = media
+        self.recipes = recipes
+        self.recipe_cursors = recipe_cursors  # where this speaker is in a recipe the plain-request route read
+        self.recipe_key = recipe_key if recipe_key is not None else RecipeKey("", "", "")
+        self.room = room  # the voice room this turn came from (the default speaker), None off a voice call
 
     def _weather(self) -> str:
         try:
@@ -114,6 +150,10 @@ class _TurnLog:
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
     socratic_action: str | None = None
     private_context: bool = False
+    facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
+    running: tuple[str, dict[str, Any]] | None = None  # the tool call that has not answered yet
+    must_hear: bool = False  # the reply says that something failed: it is not cut to the word limit
+    wait_line: str = ""  # said by the event loop while a tool ran, for the worker to tell the model
 
     def mark(self, name: str) -> None:
         self.timestamps[name] = (time.perf_counter() - self.started) * 1000
@@ -185,7 +225,11 @@ class HouseholdAgent(Agent):
         turn_log: _TurnLog,
         cancel: CancelHandle,
         still_valid: Callable[[], bool] = _always_valid,
+        on_tool: Callable[[bool], None] = lambda running: None,
+        deadline_s: float = float("inf"),
     ) -> Iterator[str]:
+        """``on_tool`` hears when a tool starts (True) and ends (False): other speech (a due timer) need not wait for a slow
+        one, and a silent wait gets a line. ``deadline_s``: when the caller gives the turn up."""
         t0 = time.perf_counter()
         no_store = decision.no_store
         guest = decision.guest
@@ -194,6 +238,19 @@ class HouseholdAgent(Agent):
             raise TurnCancelled("turn cancelled")
         game: RoomQuestions | None = getattr(self.assistant, "questions", None)
         socratic: SocraticSession | None = getattr(self.assistant, "socratic", None)
+        listening: ListeningRequest | None = getattr(self.assistant, "listening", None)
+        cursors: RecipeCursors | None = getattr(self.assistant, "recipe_cursors", None)
+        recipe_key: RecipeKey = getattr(self.assistant, "recipe_key", RecipeKey("", "", ""))
+        recipe_ask = recipe_directive(command) if cursors is not None else None
+        if cursors is not None and recipe_ask is None:
+            cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
+        # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
+        asked = listening_directive(command) if listening is not None else None
+        if (listening is not None and asked is not None and may_set_listening(decision) and still_valid()
+                and not cancel.is_set() and (game is None or not game.active())):
+            turn_log.route["tools"] = ["set_listening_mode"]
+            yield spoken_result(asked, listening.run({"mode": asked}))
+            return
         review_notice, asked_review = "", False
         use_hosted = may_use_hosted(decision=decision, prefer_hosted=self.hosted is not None)
         # Hosted turns never see person-private events; local turns see own private memories if allowed.
@@ -264,11 +321,13 @@ class HouseholdAgent(Agent):
             person_visibility=decision.profile == ProfileName.TEEN,
         )
         home: HomeTool | None = getattr(self.assistant, "home", None)
+        media: MediaTool | None = getattr(self.assistant, "media", None)
+        recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
         if still_valid() and not cancel.is_set():
-            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game)
+            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes)
             names = {tool.name for tool in available}
             listing = None if socratic_starting or (game is not None and "questions_game" in names and game.active()) \
                 else skill_listing(command, names, socratic_available=socratic is not None)
@@ -278,10 +337,64 @@ class HouseholdAgent(Agent):
                 return
         if cancel.is_set():
             raise TurnCancelled("turn cancelled")
-        explicit_game = bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE))
+        # Neither is a plain "turn off the office lights": it answered "Turning off the office lights." and called nothing.
+        switch = (switch_directive(command, home.offered_names(allow_locks=False))
+                  if home is not None and HOME_TOOL in names and not (game is not None and game.active()) else None)
+        switch_out: list[tuple[dict[str, Any], str]] = []
+        if switch is not None:
+            def switch_call(a: dict[str, Any]) -> str:
+                switch_out.append((a, dispatch_tool(HOME_TOOL, a, ctx, decision=decision, still_valid=still_valid)))
+                return switch_out[-1][1]
+
+            on_tool(True)
+            try:
+                reply = run_switch(switch, switch_call)
+            finally:
+                on_tool(False)
+            if reply is not None:
+                turn_log.route["tools"] = [HOME_TOOL]
+                yield reply
+                return
+        # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
+        book_ask = (audiobook_directive(command, books_offered=getattr(self.assistant, "books_offered", False))
+                    if media is not None and media.config.audiobooks and MEDIA_TOOL in names
+                    and not (game is not None and game.active()) else None)
+        if book_ask is not None:
+            on_tool(True)
+            try:
+                reply = run_audiobook_ask(book_ask, lambda a: dispatch_tool(
+                    MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid))
+            finally:
+                on_tool(False)
+            if reply is not None:
+                turn_log.route["tools"] = [MEDIA_TOOL]
+                yield reply
+                return
+        # A plain recipe request is not left to the model: it answered from memory and never called the tool.
+        ask = recipe_ask if recipes is not None else None
+        if ask is not None and cursors is not None and not (game is not None and game.active()) \
+                and not (socratic is not None and socratic.active):
+            if "recipe" not in names:
+                reply = NOT_OFFERED if ask.kind in ("search", "ingredients") and ask.query else None
+            else:
+                on_tool(True)
+                try:
+                    reply = run_recipe_ask(
+                        ask, lambda a: dispatch_tool("recipe", a, ctx, decision=decision, still_valid=still_valid),
+                        cursors, recipe_key)
+                finally:
+                    on_tool(False)
+            if reply is not None:
+                turn_log.route["tools"] = ["recipe"]
+                yield reply
+                return
+        if cursors is not None:
+            cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
+        explicit_game = bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE)) or is_invitation(command)
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
-            if review_notice and asked_review and not is_stop(command):
+            invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
+            if review_notice and asked_review and not is_stop(command) and not invited:
                 turn_log.route["tools"] = ["questions_game"]
                 yield review_notice  # "yes" or "no" was about the review: never read it as an answer about the rules
                 return
@@ -312,11 +425,12 @@ class HouseholdAgent(Agent):
                 except (BrainError, ValueError):
                     return None
 
-            def judge(previous: str, current: str) -> str | None:
+            def judge(previous: str, current: str, claim: str | None = None) -> str | None:
                 decision_judge: DecisionQuestionsJudge | None = getattr(self.assistant, "questions_judge", None)
                 # The hosted judge sees the previous move too, which may be another player's words, so it is
                 # used only when the one human in the game is this turn's speaker and no move held private content.
-                if decision_judge is not None and decision.hosted_allowed and (facts := game.hosted_judge_facts()) is not None:
+                if decision_judge is not None and decision.hosted_allowed and claim is None and (
+                        facts := game.hosted_judge_facts()) is not None:
                     check_game_access()
                     result = decision_judge.judge(previous, current, facts)
                     check_game_access()
@@ -327,8 +441,13 @@ class HouseholdAgent(Agent):
                     if not previous else
                     'You umpire a game in which each reply must be a question responding to the previous question. '
                 )
+                challenge_rule = (
+                    'A player has challenged this reply as a fault, claiming the reason given in "claim". Judge the '
+                    'reply on its merits: uphold only if it really is a fault, and pass it when it is a valid question. '
+                    if claim is not None else ''
+                )
                 verdict = game_json(
-                    opening_rule +
+                    challenge_rule + opening_rule +
                     'Allow playful, indirect, elliptical and tag questions. A rhetorical-sounding line is still valid '
                     'if another player could naturally answer it with a question. Call rhetoric only for a clear '
                     'assertion or exclamation with no playable question. Speech transcription may omit '
@@ -340,7 +459,7 @@ class HouseholdAgent(Agent):
                     'Return {"fault": "none"}, '
                     '{"fault": "statement"}, {"fault": "non sequitur"}, {"fault": "hesitation"}, '
                     '{"fault": "repetition"}, or {"fault": "rhetoric"}.',
-                    {"previous": previous[:500], "reply": current[:500]},
+                    {"previous": previous[:500], "reply": current[:500]} | ({"claim": claim[:300]} if claim else {}),
                 )
                 fault = verdict.get("fault") if verdict else None
                 return "ok" if fault == "none" else fault if fault in ("statement", "non sequitur", "hesitation", "repetition", "rhetoric") else None
@@ -378,7 +497,7 @@ class HouseholdAgent(Agent):
 
             intent = None
             phase = game.phase()
-            if not (phase is None and is_invitation(command)) and (
+            if not invited and (
                 phase is not None or any(word in command.lower() for word in ("game", "question", "stoppard"))
             ):
                 decision_json = game_json(
@@ -412,26 +531,43 @@ class HouseholdAgent(Agent):
                     game.keep_local()  # also a game started on another connection meanwhile
             if response is not None:
                 check_game_access()
-                if review_notice and not asked_review:
+                if review_notice and not asked_review and not invited:
                     response = f"{review_notice} {response}"
                 turn_log.route["tools"] = ["questions_game"]
                 yield response
                 return
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt(viewer, command, turn_log)
+            {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=use_hosted)
              + (("\n\n" + PROMPT + (" " + CHILD_PROMPT if child else ""))
                 if socratic is not None and (socratic.active or socratic_starting)
                 and not (game is not None and game.active()) else "")
              + (" When describing games, use this description. " + GAME_DESCRIPTION
                 if game is not None and "questions_game" in {
-                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game)
-                } else "")},
+                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes)
+                } else "")
+             + (" " + extra if (extra := capability_prompt(names)) else "")},
             {"role": "user", "content": command},
         ]
         turn_log.route["tools"] = []
         turn_log.tool_results = []
-        said = False
+        tail = ""  # the last character spoken so far, so the next step's text does not run into it
+        turn_log.facts = facts = TurnFacts.of(command, [
+            *(home.phrases() if home is not None and HOME_TOOL in names else ()),
+            *(media.phrases() if media is not None and MEDIA_TOOL in names else ())])
+        for tried, came_back in switch_out:  # the plain switch above failed, and the model has the turn now
+            facts.add(HOME_TOOL, tried, came_back)
+        draft: str | None = None  # a reply kept back while the model chooses between a tool and ``no_action``
+
+        def out_loud(piece: str, *, first: bool) -> Iterator[str]:
+            nonlocal tail
+            if not piece:
+                return
+            if first and tail and not tail.isspace() and not piece[:1].isspace():
+                yield " "  # "Let me check." then, after a tool, "Alright": two sentences, not "check.Alright"
+            facts.spoken, tail = facts.spoken + piece, piece[-1:]
+            yield piece
+
         filler_done = False
         llm = order.pop(0)
         step = 0
@@ -446,10 +582,10 @@ class HouseholdAgent(Agent):
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
             if last and step:
@@ -457,12 +593,19 @@ class HouseholdAgent(Agent):
                     "role": "system",
                     "content": "Step limit reached: answer now from what you have, without tools.",
                 })
-            text: list[str] = []
-            calls: list[dict[str, Any]] = []
+            facts.step += 1
             ts = time.perf_counter()
+            # A third of what is left of the turn (the limit is per read too): a slow choice must not cost the reply that is there.
+            choosing = {} if draft is None else {"must_call_within": max(0.1, (t0 + deadline_s - ts) / 3)}
+            if draft is not None:
+                tools = [*tools, NO_ACTION_SCHEMA]
+            text: list[str] = []
+            held = ""
+            spoke = False
+            calls: list[dict[str, Any]] = []
             turn_log.mark(f"llm_start_{attempt}")
             try:
-                for kind, val in llm.chat(messages, tools, cancel=cancel):
+                for kind, val in llm.chat(messages, tools, cancel=cancel, **choosing):
                     if cancel.is_set() or not still_valid():
                         raise TurnCancelled("turn cancelled or identity withdrawn")
                     if kind == "text":
@@ -473,8 +616,11 @@ class HouseholdAgent(Agent):
                         text.append(val)
                         if "first_sentence" not in turn_log.timestamps and re.search(r"[.!?](?:\s|$)", "".join(text)):
                             turn_log.mark("first_sentence")
-                        said = True
-                        yield val
+                        if draft is not None or facts.holds:
+                            held += val
+                        else:
+                            yield from out_loud(val, first=not spoke)
+                            spoke = True
                     else:
                         calls = val
             except TurnCancelled:
@@ -482,10 +628,13 @@ class HouseholdAgent(Agent):
             except BrainError as e:
                 turn_log.notes.append(f"llm {getattr(llm, 'name', '?')} failed: {type(e).__name__}")
                 log.warning("brain llm failed: %s", type(e).__name__)
-                if order and not text:
-                    llm = order.pop(0)
-                    continue
-                raise
+                if draft is None:  # otherwise this backend cannot be made to choose, or was too slow
+                    if order and not text:
+                        llm = order.pop(0)
+                        continue
+                    if not facts.failed:
+                        raise
+                calls, held = [], ""  # the core knows what failed and says so without the model
 
             finally:
                 turn_log.mark(f"llm_end_{attempt}")
@@ -493,17 +642,34 @@ class HouseholdAgent(Agent):
                 attempt += 1
 
             step += 1
-            if not calls:
+            chose = any(c["name"] == NO_ACTION for c in calls)
+            calls = [c for c in calls if c["name"] != NO_ACTION]
+            if last or not calls:
+                if facts.must_choose and held.strip() and step < self.max_steps - 1:  # the last step has no tools
+                    draft, facts.asked = held, True
+                    turn_log.notes.append("asked the model to choose between a tool and no_action")
+                    messages += [{"role": "assistant", "content": held}, {"role": "system", "content": CHOOSE}]
+                    continue
+                if draft is not None:
+                    held = draft
+                    if not chose:
+                        log.warning("the model did not choose between a tool and no_action; its reply is spoken as it was")
+                if facts.failed:
+                    turn_log.must_hear = True
+                    turn_log.notes.append("the core reported a failed action")
+                    yield from out_loud(facts.report(), first=True)
+                if facts.nothing_tried or not facts.failed:  # what the model asks or answers now still matters
+                    yield from out_loud(held, first=not spoke)
                 break
-            if last:
-                break
-            if not said and not filler_done:
+            draft = None
+            yield from out_loud(held, first=not spoke)  # said while the tool works
+            if not facts.spoken and not filler_done and not turn_log.wait_line:
                 for c in calls:
                     if c["name"] in FILLERS:
                         filler_done = True
                         yield FILLERS[c["name"]]
                         break
-            messages.append({
+            asked: dict[str, Any] = {
                 "role": "assistant",
                 "content": "".join(text) or None,
                 "tool_calls": [
@@ -514,13 +680,26 @@ class HouseholdAgent(Agent):
                     }
                     for c in calls
                 ],
-            })
+            }
+            messages.append(asked)
             for c in calls:
                 if cancel.is_set():
                     raise TurnCancelled("turn cancelled")
                 tool_started = time.perf_counter()
                 turn_log.mark(f"tool_start_{step - 1}_{len(turn_log.route['tools'])}")
-                out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
+                if tail and not tail.isspace():
+                    # A sentence is spoken once the space after it has arrived: send it now, not with the tool's result.
+                    yield from out_loud(". " if tail.isalnum() else " ", first=False)
+                on_tool(True)
+                turn_log.running = (c["name"], c["args"])
+                try:
+                    out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
+                finally:
+                    on_tool(False)
+                if c["name"] == "recipe" and cursors is not None and not out.startswith(("refused", "error: unknown")):
+                    cursors.drop(recipe_key)  # the model moved through a recipe itself: the route's place is out of date
+                if turn_log.wait_line and not facts.spoken and asked["content"] is None:
+                    asked["content"] = turn_log.wait_line  # so the model does not say it again
                 turn_log.mark(f"tool_end_{step - 1}_{len(turn_log.route['tools'])}")
                 tool_key = f"tool_step{step - 1}"
                 turn_log.ms[tool_key] = turn_log.ms.get(tool_key, 0.0) + (time.perf_counter() - tool_started) * 1000
@@ -528,10 +707,14 @@ class HouseholdAgent(Agent):
                     log.info("tool refused turn=%s tool=%s reason=identity_withdrawn", turn_id, c["name"])
                 turn_log.route["tools"].append(c["name"])
                 turn_log.tool_results.append((c["name"], c["args"], out))
+                for made in prog.take_made() if prog is not None else ():  # what a program did counts call by call
+                    facts.add(*made)
+                facts.add(c["name"], c["args"], out)
+                turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
 
         turn_log.route["steps"] = step
-        if not said:
+        if not facts.spoken:
             yield "Sorry, I don't have an answer for that."
 
 
@@ -609,6 +792,18 @@ class HouseholdBrain:
             else None
         )
         self._home: HomeTool | None = HomeTool(self._ha) if cfg.ha.home_tool else None
+        media_cfg = cfg.media
+        self._media: MediaTool | None = (
+            # Starting playback can take a speaker several seconds: a longer wait than a light gets.
+            MediaTool(replace(self._ha, timeout=min(12.0, max(1.0, cfg.turn_deadline_s * 0.6)), calls=[]), media_cfg.config,
+                      AbsClient(media_cfg.audiobookshelf.url, media_cfg.audiobookshelf.token,
+                                media_cfg.audiobookshelf.library_id, via_curl=cfg.ha.via_curl)
+                      if media_cfg.audiobookshelf is not None else None,
+                      SpotifyClient(media_cfg.spotify.client_id, media_cfg.spotify.client_secret, media_cfg.spotify.market)
+                      if media_cfg.spotify is not None else None)
+            if media_cfg is not None else None)
+        self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key) if cfg.recipes is not None else None
+        self._recipe_cursors = RecipeCursors()
         self._home_stop: threading.Event | None = None
         self._home_thread: threading.Thread | None = None
         self._program_limits: ProgramLimits | None = cfg.programs.to_limits() if cfg.programs is not None else None
@@ -624,6 +819,8 @@ class HouseholdBrain:
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}
+        self._wait_lines = itertools.count()  # takes the wait lines in turn
+        self._verbatim: dict[tuple[str, str], None] = {}  # turn ids whose reply a voice client must speak whole (game rulings, corrections), bounded
         self._demotions = DemotionLedger(cfg.state_dir / "gateway-demotions.sqlite")
 
     def _init_zones(
@@ -703,6 +900,21 @@ class HouseholdBrain:
         if self._home is not None and self._home_stop is None:
             self._home_stop = threading.Event()
             self._home_thread = self._home.start_refresh(self._cfg.ha.home_refresh_s, stop=self._home_stop)
+        if self._media is not None:  # a music backend that cannot work is an ERROR in the log now, not a surprise later
+            threading.Thread(target=self._media.check_music, daemon=True, name="music-check").start()
+
+    def check(self) -> list[str]:
+        """``endpoint.py --check``: what the configuration names but the services do not have (read-only calls)."""
+        problems = []
+        if self._media is not None:
+            if self._media.config.music_backend != "none" and (p := self._media.check_music() or self._media.unchecked):
+                problems.append(f"media.music: {p}")
+            if self._media.abs is not None:
+                try:
+                    self._media.abs.recent(1)
+                except AbsError as e:
+                    problems.append(f"media.audiobookshelf: {e.reason}")
+        return problems
 
     async def shutdown(self) -> None:
         self.program_registry.cancel_all()
@@ -807,6 +1019,10 @@ class HouseholdBrain:
         if state is not None:
             self.timers.cancel_all(device.device_id, owner=f"~unknown:{state.session_id}")
         self.timers.unregister_connection(device.device_id, conn)
+
+    def take_verbatim(self, account: str | None, turn_id: str) -> bool:
+        """True once if this account's turn reply is a game ruling or score that a voice client must speak whole."""
+        return self._verbatim.pop((account or "", turn_id), 0) is None
 
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         self.timers.schedule_deliver_due(device.device_id)
@@ -915,6 +1131,8 @@ class HouseholdBrain:
         child: bool,
         speaker: m.TurnSpeaker | None = None,
         privacy_hint: str | None = None,
+        listening_mode: str | None = None,
+        reply_max_words: int | None = None,
     ) -> AsyncIterator[str]:
         """Run one household turn in a worker thread, streaming deltas within ``turn_deadline_s``."""
         request_started = time.perf_counter()
@@ -1066,6 +1284,9 @@ class HouseholdBrain:
             if rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest else None
         )
+        # Only a gateway client (a voice room) has a listening mode to change, and only an identified adult may ask.
+        listening_request = (ListeningRequest(current=listening_mode)
+                             if rec is not None and rec.gateway and may_set_listening(decision) else None)
         device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, timer_quiet, cancel=cancel)
         assistant = _AssistantAdapter(
             timers=device_timers,
@@ -1076,6 +1297,18 @@ class HouseholdBrain:
             questions=room_questions,
             questions_judge=self._questions_judge,
             socratic=socratic_session,
+            listening=listening_request,
+            listening_mode=listening_mode if rec is not None and rec.gateway else None,
+            reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
+            media=self._media,
+            recipes=self._recipes,
+            recipe_cursors=self._recipe_cursors,
+            recipe_key=RecipeKey(device.device_id, acct or "-",
+                                 decision.profile.value + ("+guest" if decision.guest else "")),
+            room=conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None,
+            said=text,
+            about_books=is_about_books(history.last_texts(2)),
+            books_offered=history.just_offered_books(),
         )
         agent = HouseholdAgent(
             hosted=self._hosted_llm,
@@ -1098,6 +1331,17 @@ class HouseholdBrain:
                 except RuntimeError:
                     return
 
+        tool_running = False  # written by the worker: known here before the queued event is
+
+        def _on_tool(running: bool) -> None:
+            nonlocal tool_running
+            tool_running = running
+            # A voice call can speak a due timer between a reply's first sentence and its tool's result. Through the same
+            # queue as the text, so the sentence is sent first, and the worker of a cancelled turn is no longer heard.
+            if rec is not None and rec.gateway:
+                _put(("tool", running))
+
+
         def _worker() -> None:
             gen = agent.run_turn(
                 text,
@@ -1106,6 +1350,8 @@ class HouseholdBrain:
                 turn_log=turn_log,
                 cancel=cancel,
                 still_valid=still_valid,
+                on_tool=_on_tool,
+                deadline_s=self._cfg.turn_deadline_s,
             )
             try:
                 for delta in gen:
@@ -1123,6 +1369,16 @@ class HouseholdBrain:
             finally:
                 gen.close()
 
+        # The wait line is only for a voice call: a text client shows its own "working on it".
+        silent = (self._cfg.wait_line_after_s > 0 and rec is not None and rec.gateway
+                  and (listening_mode is not None or reply_max_words is not None))
+
+        def _on_sleep(seconds: float) -> None:
+            if seconds >= self._cfg.wait_line_after_s:
+                _put(("sleep", None))
+
+        if silent and turn_programs is not None:
+            turn_programs.on_sleep = _on_sleep
         state.active_program_keys.add(prog_key)
         worker = threading.Thread(target=_worker, daemon=True, name=f"hh-turn-{turn_id}")
         turn_started = time.perf_counter()
@@ -1134,11 +1390,32 @@ class HouseholdBrain:
         chunks: list[str] = []
         sent_guest_prefix = False
         finished = False
+        tool_since: float | None = None  # when the running tool started
+        tool_spent = 0.0  # how long the ones before it took: three short waits in a row are one long one
+        sleeping = False  # the running program has started a wait long enough to notice: no need to time it
+
+        def wait_line_due() -> float | None:
+            """When the wait line is to be said, on the loop's clock; None: not in this state."""
+            if not silent or tool_since is None or (room_questions is not None and room_questions.active()):
+                return None
+            return tool_since if sleeping else tool_since + self._cfg.wait_line_after_s - tool_spent
+
+        def turn_visibility() -> str:
+            return "person" if decision.private_turn or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
+
         try:
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise TimeoutError("turn deadline exceeded")
+                due = wait_line_due()
+                # Only with nothing left to handle: text already written, or the tool's end, comes first.
+                if due is not None and loop.time() >= due and q.empty() and tool_running and still_valid():
+                    silent = False
+                    turn_log.wait_line = LINES[next(self._wait_lines) % len(LINES)]
+                    turn_log.mark("wait_line")
+                    yield InterimText(turn_log.wait_line + " ")  # not in ``chunks``: no part of the reply or its history
+                    continue
                 try:
                     kind, val = await asyncio.wait_for(q.get(), timeout=min(remaining, 0.1))
                 except TimeoutError:
@@ -1153,11 +1430,21 @@ class HouseholdBrain:
                     if first_delta_ms is None:
                         first_delta_ms = (time.perf_counter() - turn_started) * 1000
                     piece = str(val)
+                    silent = silent and not piece.strip()
                     if guest and not sent_guest_prefix:
                         sent_guest_prefix = True
                         piece = GUEST_MARKER + piece
                     chunks.append(piece)
                     yield piece
+                elif kind == "tool":
+                    self.timers.set_waiting_on_tool(device.device_id, conn, val)
+                    if val:
+                        tool_since, sleeping = loop.time(), False
+                    elif tool_since is not None:
+                        tool_spent += loop.time() - tool_since
+                        tool_since = None
+                elif kind == "sleep":
+                    sleeping = True
                 elif kind == "done":
                     finished = True
                     outcome = "complete"
@@ -1190,6 +1477,14 @@ class HouseholdBrain:
                 cancel.abort()
                 self.program_registry.cancel(prog_key)
             state.active_program_keys.discard(prog_key)
+            self.timers.set_waiting_on_tool(device.device_id, conn, False)
+            # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
+            if outcome != "complete" and turn_log.facts is not None and chunks and still_valid():
+                note = turn_log.facts.report(turn_log.running)
+                if note and note not in "".join(chunks):
+                    history.add(HistoryTurn(
+                        user_text=text, reply_text=f"{''.join(chunks).strip()} {note}", said_by=agent_user,
+                        visibility=turn_visibility(), no_store=no_store, guest=guest))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -1200,8 +1495,20 @@ class HouseholdBrain:
             elif room_questions is not None and room_questions.active():
                 socratic_session.active = False
 
+        if (still_valid() and not cancel.is_set()
+                and (turn_log.must_hear or "questions_game" in (turn_log.route.get("tools") or [])
+                     or (room_questions is not None and room_questions.active()))):
+            self._verbatim[(acct or "", turn_id)] = None
+            while len(self._verbatim) > 64:
+                self._verbatim.pop(next(iter(self._verbatim)))
+
+        if listening_request is not None and listening_request.requested is not None and still_valid() and not cancel.is_set():
+            await conn.send_msg(m.ListeningMode(turn_id=turn_id, mode=listening_request.requested))
+            log.info("listening mode turn=%s acct=%s mode=%s", turn_id, account_tag(acct) if acct else "-",
+                     listening_request.requested)
+
         reply_text = "".join(chunks)
-        vis = "person" if decision.private_turn or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
+        vis = turn_visibility()
         said_by = agent_user
         if not still_valid() or cancel.is_set():
             return
@@ -1212,6 +1519,7 @@ class HouseholdBrain:
             visibility=vis,
             no_store=no_store,
             guest=guest,
+            offered_books=assistant.offered_books,
         ))
         if not no_store and not guest and access.allows(Cap.MEMORY_WRITE) and still_valid():
             memory_view.append(Event(

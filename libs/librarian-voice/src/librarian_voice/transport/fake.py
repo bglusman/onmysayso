@@ -18,6 +18,7 @@ class FakeTransport(Transport):
         self.played: list[tuple[bytes, int]] = []
         self.stops = self.drains = 0
         self._play_seconds = play_seconds
+        self.roster_of: list[Speaker | None] | None = None  # everyone in the call (listeners included); None: unknown
         self._new: asyncio.Queue[SpeakerStream | None] = asyncio.Queue()
         self._mics: dict[str, asyncio.Queue[bytes | None]] = {}
 
@@ -30,6 +31,9 @@ class FakeTransport(Transport):
     async def streams(self) -> AsyncIterator[SpeakerStream]:
         while (s := await self._new.get()) is not None:
             yield s
+
+    async def roster(self) -> list[Speaker | None] | None:
+        return self.roster_of
 
     async def play(self, pcm: bytes, sample_rate: int) -> None:
         self.played.append((pcm, sample_rate))

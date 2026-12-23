@@ -32,7 +32,12 @@ def speaker_busy(state: dict[str, Any] | None) -> bool:
     cur = str(state.get("state") or "").strip().lower()
     if cur not in _IDLE_STATES:
         return True
-    attrs = state.get("attributes")
+    return external_input(state)
+
+
+def external_input(state: dict[str, Any] | None) -> bool:
+    """True when a media_player is on a TV, HDMI, optical or line input (a person is watching something else)."""
+    attrs = state.get("attributes") if isinstance(state, dict) else None
     if isinstance(attrs, dict):
         for key in ("source", "app_name"):
             val = str(attrs.get(key) or "").lower()

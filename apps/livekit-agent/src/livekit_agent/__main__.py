@@ -8,7 +8,7 @@ import sys
 from livekit.agents import cli
 
 from librarian_voice.transport.raw_audio import expire_at_startup
-from livekit_agent.room_agent import export_worker_env, main_config, server
+from livekit_agent.room_agent import check_recording, export_worker_env, main_config, server
 from livekit_agent.config import ConfigError
 
 
@@ -17,6 +17,7 @@ def main() -> None:
     try:
         cfg = main_config()
         export_worker_env(cfg)
+        check_recording(cfg=cfg)
     except ConfigError as e:
         sys.exit(str(e))
     cli.run_app(server)

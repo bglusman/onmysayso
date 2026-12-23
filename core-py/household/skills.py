@@ -14,6 +14,8 @@ _GROUPS = (
     ({"office_light", "ha_state", "home_assistant"}, "check or control permitted home devices"),
     ({"remember", "memory_search", "forget"}, "save, recall and forget information"),
     ({"web_search", "fetch_url"}, "search and read web pages"),
+    ({"media"}, "play music and audiobooks on the speakers"),
+    ({"recipe"}, "find recipes and read them step by step"),
     ({"run_program"}, "combine permitted tools in a program"),
 )
 
@@ -36,3 +38,19 @@ def skill_listing(text: str, available: Iterable[str], *, socratic_available: bo
     if socratic_available:
         parts.append(SOCRATIC_DESCRIPTION)
     return " ".join(parts) if parts else "I have no tools available on this turn."
+
+
+MEDIA_PROMPT = ("You can play music and audiobooks on the house speakers with the media tool: call it for any request to "
+                "play, pause, skip, change the volume of, or ask about what is playing. Confirm in a few words; never "
+                "read out ids or links. If it says something failed or isn't set up, say so with the reason it gives, in "
+                "plain words, never just that there was an error.")
+RECIPE_PROMPT = ("Recipes come ONLY from the recipe tool, never from your own knowledge: for any request for a recipe, "
+                 "ingredients or a cooking step, call it first, and if it finds nothing say so instead of inventing one. "
+                 "You can look up recipes with the recipe tool. Say the dish name and its ingredients first, then offer "
+                 "the steps; read exactly one step per reply and wait for the user to say next, repeat or stop.")
+
+
+def capability_prompt(available: Iterable[str]) -> str:
+    """System-prompt lines for the optional skills that are offered on this turn (nothing for a skill that is not)."""
+    names = set(available)
+    return " ".join(p for n, p in (("media", MEDIA_PROMPT), ("recipe", RECIPE_PROMPT)) if n in names)

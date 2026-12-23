@@ -22,6 +22,7 @@ from core_fixture import (
     utterance_pcm,
     wait_until,
 )
+from librarian_protocol import messages as m
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport import Speaker, TurnCheck, VoiceCore, access_for
 from librarian_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
@@ -830,6 +831,366 @@ async def test_spoken_errors_timeout_cancel_refused_malformed_and_log_privacy(
     for forbidden in (GW_TOKEN, "CANARY_UTTERANCE_1", "CANARY_REPLY_SECRET", "@alice:example.org"):
         assert forbidden not in logged
     assert account_tag("@alice:example.org") in logged
+
+
+# ------------------------------------------------------------------ wake word: the toggle through the real core
+
+
+SAM = Speaker("@sam:example.org", Tier.RESTRICTED)  # a listed child: the transport ceiling is the lowest tier
+
+
+async def _listening_call(tmp_path: Path, who: Speaker, *utterances: str, mode: str = "wake_word") -> tuple[VoiceCore, list[str]]:
+    from librarian_voice.transport import WakeGate
+
+    core_proc = CoreProcess(tmp_path)
+    core_proc.start()
+    brain = CoreBrain(_core_cfg(core_proc.ws_url), GW_TOKEN, room="!room:example.org")
+    t, tts = FakeTransport(), StubSynthesizer()
+    vc = VoiceCore(transcriber=StubTranscriber(*utterances), synthesizer=tts, brain=brain, keep_history=False, guard_s=0,
+                   wake_gate=WakeGate(mode=mode))
+    try:
+        task = asyncio.create_task(vc.run(t))
+        t.add_speaker(who)
+        for n, _ in enumerate(utterances, 1):
+            t.feed(who.identity, utterance_pcm())
+            await wait_until(lambda n=n: len(tts.said) >= n or vc._gate.counts["ignored"] >= n)
+        t.end_speaker(who.identity)
+        t.close()
+        await task
+    finally:
+        await brain.close()
+        core_proc.stop()
+    return vc, tts.said
+
+
+async def test_wake_word_toggle_by_an_adult_goes_through_core_and_client_in_both_directions(tmp_path: Path) -> None:
+    vc, said = await _listening_call(tmp_path, ALICE, "Librarian, switch listening mode to always")
+    assert vc.listening_mode == "always" and len(said) == 1  # the reply confirms through the core's own turn
+
+    (tmp_path / "b").mkdir()
+    vc, said = await _listening_call(tmp_path / "b", ALICE, "switch listening mode to wake word", mode="always")
+    assert vc.listening_mode == "wake_word"
+    assert vc._gate.window_open(ALICE.identity)  # the request counts as a wake: no need to say the phrase straight away
+
+
+async def test_a_listed_child_cannot_toggle_the_mode_through_the_real_core(tmp_path: Path) -> None:
+    vc, said = await _listening_call(tmp_path, SAM, "Librarian, switch listening mode to always")
+    assert vc.listening_mode == "wake_word" and len(said) == 1  # still answered, but the tool was never offered to a child
+
+
+async def test_listening_mode_frame_is_applied_only_for_the_completed_turn_it_names() -> None:
+    sent: list[str] = []
+
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                tid = data["turn_id"]
+                sent.append(tid)
+                if len(sent) == 1:
+                    await ws.send_json({"type": "listening.mode", "turn_id": "t-99", "mode": "always"})  # not this turn
+                    await ws.send_json({"type": "listening.mode", "turn_id": tid, "mode": "always"})
+                elif len(sent) == 2:
+                    await ws.send_json({"type": "listening.mode", "turn_id": tid, "mode": "wake_word"})
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "Okay."})
+                await ws.send_json({"type": "reply.done", "turn_id": tid,
+                                    "reason": "error" if len(sent) == 2 else "complete"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        try:
+            access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+            await brain.reply("switch", [], access)
+            assert brain.take_listening_mode(ALICE.identity) == "always"
+            assert brain.take_listening_mode(ALICE.identity) is None  # handed over once
+            await brain.reply("again", [], access)  # the core's turn failed: nothing is applied
+            assert brain.take_listening_mode(ALICE.identity) is None
+            assert brain.take_listening_mode("@nobody:example.org") is None
+            # a request nobody collected is cleared by the next turn, even one that never reaches the core
+            await brain.reply("switch", [], access)
+            client = brain._clients[ALICE.identity]
+            client.listening_request = "always"
+            client._demoted = True  # identification lost since the core answered
+            assert brain.take_listening_mode(ALICE.identity) is None
+            client.listening_request, client._demoted = "always", False
+            await brain._clients[ALICE.identity].close()
+            await brain.reply("again", [], access)
+            assert brain.take_listening_mode(ALICE.identity) is None  # reply() cleared the stale request first
+        finally:
+            await brain.close()
+
+
+def test_wake_word_config_defaults_overrides_and_validation(raw: dict[str, Any]) -> None:
+    base = parse_config(raw, ENV)
+    assert (base.wake_word, base.wake_phrases, base.wake_idle_s) == ("off", ("librarian", "hey librarian"), 20.0)
+    assert base.wake_mode_for("!any:example.org") == "always"
+
+    on = json.loads(json.dumps(raw))
+    on["agent"] = {**raw["agent"], "wake_word": "required", "wake_idle_s": 12, "wake_phrases": ["computer"],
+                   "wake_word_rooms": {"!quiet:example.org": "off"}}
+    cfg = parse_config(on, ENV)
+    assert (cfg.wake_word, cfg.wake_phrases, cfg.wake_idle_s) == ("required", ("computer",), 12.0)
+    assert cfg.wake_mode_for("!party:example.org") == "wake_word" and cfg.wake_mode_for("!quiet:example.org") == "always"
+
+    per_room = json.loads(json.dumps(raw))
+    per_room["agent"] = {**raw["agent"], "wake_word_rooms": {"!party:example.org": "required"}}
+    cfg = parse_config(per_room, ENV)
+    assert cfg.wake_mode_for("!party:example.org") == "wake_word" and cfg.wake_mode_for("!other:example.org") == "always"
+
+    for bad in ({"wake_word": "sometimes"}, {"wake_idle_s": 0}, {"wake_phrases": []},
+                {"wake_word_rooms": {"!r:example.org": "maybe"}}, {"wake_word_rooms": "!r:example.org"}):
+        broken = json.loads(json.dumps(raw))
+        broken["agent"] = {**raw["agent"], **bad}
+        with pytest.raises(ConfigError, match="wake"):
+            parse_config(broken, ENV)
+
+    env_list = parse_config(raw, {**ENV, "LIVEKIT_AGENT_AGENT_WAKE_PHRASES": "computer, hey computer"})
+    assert env_list.wake_phrases == ("computer", "hey computer")
+
+
+def test_stream_first_sentence_is_off_by_default_and_must_be_a_flag(raw: dict[str, Any]) -> None:
+    assert parse_config(raw, ENV).stream_first_sentence is False
+    on = json.loads(json.dumps(raw))
+    on["agent"] = {**raw["agent"], "stream_first_sentence": True}
+    assert parse_config(on, ENV).stream_first_sentence is True
+    bad = json.loads(json.dumps(raw))
+    bad["agent"] = {**raw["agent"], "stream_first_sentence": "yes please"}
+    with pytest.raises(ConfigError, match="stream_first_sentence"):
+        parse_config(bad, ENV)
+
+
+def test_build_core_makes_one_gate_per_call_from_the_room_setting(raw: dict[str, Any]) -> None:
+    on = json.loads(json.dumps(raw))
+    on["agent"] = {**raw["agent"], "wake_word_rooms": {"!party:example.org": "required"}}
+    cfg = parse_config(on, ENV)
+    party = build_core(cfg, ENV, room="!party:example.org")
+    other = build_core(cfg, ENV, room="!other:example.org")
+    assert (party.listening_mode, other.listening_mode) == ("wake_word", "always")
+    party._gate.set_mode("always")  # a voice switch on one call...
+    assert build_core(cfg, ENV, room="!party:example.org").listening_mode == "wake_word"  # ...is gone on the next
+
+
+# ------------------------------------------------------------------ the core announces a due timer into the call
+
+
+def _announcing_handler(frames: list[dict[str, Any]], sent: list[dict[str, Any]], *, after_turn: bool = True) -> Any:
+    """A core that answers one turn ("Okay.") and then pushes ``frames`` outside any turn, like a due timer."""
+
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                sent.append(data)
+                tid = data["turn_id"]
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "Okay."})
+                await ws.send_json({"type": "reply.done", "turn_id": tid, "reason": "complete"})
+                for frame in frames:
+                    await ws.send_json(frame)
+
+    return handler
+
+
+async def test_a_notify_from_the_core_is_spoken_into_the_active_call() -> None:
+    sent: list[dict[str, Any]] = []
+    timer = {"type": "notify", "kind": "timer", "notify_id": "timer-5", "text": "Your 14 seconds timer is done.",
+             "label": "14 seconds", "duration_s": 14}
+    async with StubWSServer(_announcing_handler([timer, timer], sent)) as srv:  # a repeated delivery is spoken once
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        t, tts = FakeTransport(), StubSynthesizer()
+        vc = VoiceCore(transcriber=StubTranscriber("set a timer"), synthesizer=tts, brain=brain, keep_history=False,
+                       guard_s=0, game_timeout_s=0)
+        try:
+            task = asyncio.create_task(vc.run(t))
+            t.add_speaker(ALICE)
+            t.feed(ALICE.identity, utterance_pcm())
+            await wait_until(lambda: len(tts.said) >= 2)
+            await asyncio.sleep(0.2)
+            assert tts.said == ["Okay.", "Your 14 seconds timer is done."]
+            t.end_speaker(ALICE.identity)
+            t.close()
+            await task
+        finally:
+            await brain.close()
+
+
+async def test_the_voice_call_sends_its_listening_mode_and_word_limit_with_each_turn() -> None:
+    from librarian_voice.transport import WakeGate
+
+    sent: list[dict[str, Any]] = []
+    async with StubWSServer(_announcing_handler([], sent)) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        t, tts = FakeTransport(), StubSynthesizer()
+        vc = VoiceCore(transcriber=StubTranscriber("Librarian, what is this", "explain the moon in detail"),
+                       synthesizer=tts, brain=brain, keep_history=False, guard_s=0, game_timeout_s=0,
+                       wake_gate=WakeGate(mode="wake_word"), reply_target_words=40, reply_detail_words=75)
+        try:
+            task = asyncio.create_task(vc.run(t))
+            t.add_speaker(ALICE)
+            for n in (1, 2):
+                t.feed(ALICE.identity, utterance_pcm())
+                await wait_until(lambda n=n: len(sent) >= n)
+            t.end_speaker(ALICE.identity)
+            t.close()
+            await task
+        finally:
+            await brain.close()
+    assert [(s["listening_mode"], s["reply_max_words"]) for s in sent] == [("wake_word", 40), ("wake_word", 75)]
+    assert all(m.parse_client(json.dumps(s)) for s in sent)
+
+
+def _streaming_handler(deltas: list[str], sent: list[dict[str, Any]]) -> Any:
+    """A core that streams one reply as several reply.text frames, like the model's tokens."""
+
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                sent.append(data)
+                for seq, delta in enumerate(deltas):
+                    await ws.send_json({"type": "reply.text", "turn_id": data["turn_id"], "seq": seq, "delta": delta})
+                await ws.send_json({"type": "reply.done", "turn_id": data["turn_id"], "reason": "complete"})
+
+    return handler
+
+
+async def test_the_core_brain_hands_each_streamed_piece_to_the_voice_call_as_it_arrives() -> None:
+    pieces = ["It is cloudy ", "today. Take a ", "coat with you."]
+    async with StubWSServer(_streaming_handler(pieces, [])) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        seen: list[str] = []
+        try:
+            out = await brain.reply("weather", [], dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity), on_delta=seen.append)
+        finally:
+            await brain.close()
+    assert brain.accepts_stream and seen == pieces and out == "".join(pieces)
+
+
+@pytest.mark.parametrize("hook", ["taken", "failing", "none"])
+async def test_an_interim_line_goes_to_its_own_hook_and_is_no_part_of_the_reply(hook: str) -> None:
+    async def handler(ws: web.WebSocketResponse) -> None:
+        inner = _streaming_handler(["They are ", "off again."], [])
+
+        class Marked:
+            def __aiter__(self) -> Any:
+                return ws.__aiter__()
+
+            async def send_json(self, data: dict[str, Any]) -> None:
+                if data["type"] == "reply.text":
+                    if data["seq"] == 0:
+                        await ws.send_json({**data, "delta": "Just a moment. ", "interim": True})
+                    data = {**data, "seq": data["seq"] + 1}
+                await ws.send_json(data)
+
+        await inner(Marked())  # type: ignore[arg-type]
+
+    lines: list[str] = []
+    seen: list[str] = []
+
+    def failing(_: str) -> None:
+        raise RuntimeError("hook")
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        try:
+            out = await brain.reply("x", [], dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity), on_delta=seen.append,
+                                    on_interim={"taken": lines.append, "failing": failing, "none": None}[hook])
+        finally:
+            await brain.close()
+    assert brain.accepts_interim and out == "They are off again." == "".join(seen)
+    assert lines == (["Just a moment. "] if hook == "taken" else [])
+
+
+async def test_a_failing_early_speech_hook_does_not_end_the_turn() -> None:
+    def boom(_: str) -> None:
+        raise RuntimeError("hook")
+
+    async with StubWSServer(_streaming_handler(["One ", "two three."], [])) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        try:
+            out = await brain.reply("x", [], dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity), on_delta=boom)
+        finally:
+            await brain.close()
+    assert out == "One two three."
+
+
+async def test_a_malformed_or_unrouted_notify_is_refused_or_dropped_without_a_crash() -> None:
+    sent: list[dict[str, Any]] = []
+    bad = {"type": "notify", "kind": "weather", "notify_id": "n-1", "text": "x"}  # not a kind the protocol knows
+    async with StubWSServer(_announcing_handler([bad], sent)) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+        try:
+            assert await brain.reply("hi", [], access) == "Okay."
+            await asyncio.sleep(0.2)
+            client = brain._clients[ALICE.identity]
+            assert client._ws is None or client._ws.closed  # the malformed frame closed the connection like any other
+        finally:
+            await brain.close()
+
+    unrouted = {"type": "notify", "kind": "timer", "notify_id": "n-2", "text": "Your timer is done."}
+    async with StubWSServer(_announcing_handler([unrouted], sent)) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        try:
+            assert await brain.reply("hi", [], access) == "Okay."  # no voice call listens: dropped, not spoken
+            await asyncio.sleep(0.2)
+            assert not brain._clients[ALICE.identity]._ws.closed
+        finally:
+            await brain.close()
+
+
+async def test_a_reply_done_marked_verbatim_is_handed_over_once() -> None:
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                tid = data["turn_id"]
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "Fault, a statement."})
+                await ws.send_json({"type": "reply.done", "turn_id": tid, "reason": "complete",
+                                    "verbatim": data["turn_id"] == "t-1"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+        try:
+            await brain.reply("a statement", [], access)
+            assert brain.take_verbatim(ALICE.identity) is True
+            assert brain.take_verbatim(ALICE.identity) is False  # once
+            await brain.reply("a question", [], access)
+            assert brain.take_verbatim(ALICE.identity) is False
+        finally:
+            await brain.close()
 
 
 @pytest.mark.parametrize("external_session", [False, True])

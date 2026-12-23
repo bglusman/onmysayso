@@ -312,3 +312,19 @@ def test_given_a_refused_host_when_the_error_is_shown_then_it_names_cgnat_as_acc
     raw["llm"]["base_url"] = "https://api.openai.com/v1"
     with pytest.raises(ConfigError, match=r"100\.64\.0\.0/10"):
         parse_config(raw, ENV)
+
+
+@pytest.mark.parametrize("key,value", [("reply_target_max_words", 4), ("reply_detail_max_words", 2500),
+                                       ("reply_target_max_words", 2001)])
+def test_reply_word_limits_the_protocol_would_refuse_are_a_config_error(key, value):
+    import copy
+
+    from lkhelpers import RAW as raw
+
+    broken = copy.deepcopy(raw)
+    broken["agent"] = {**raw["agent"], key: value}
+    with pytest.raises(ConfigError, match=key):
+        parse_config(broken, ENV)
+    ok = copy.deepcopy(raw)
+    ok["agent"] = {**raw["agent"], key: 5 if value < 5 else 2000}
+    assert parse_config(ok, ENV)  # the bounds themselves are accepted

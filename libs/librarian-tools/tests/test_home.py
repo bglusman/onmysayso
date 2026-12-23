@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from librarian_tools.ha import AllowlistError, HaClient, HaError, check_conversation
+from librarian_tools.outcome import Changed, Failed, Looked, Untried
 from librarian_tools.home import (
     HOME_NAME_LIMIT,
     HOME_TOOL,
@@ -456,3 +457,43 @@ def test_nothing_restricted_is_forwarded_before_the_names_are_known() -> None:
     assert [r for r in ha.requests if r[0] == "POST"] == []
     ha._fail_states = None
     assert not tool.run({"request": "turn on the office light"}, allow_locks=False).startswith("refused")
+
+
+def test_a_result_says_what_happened_in_words_the_core_can_use() -> None:
+    class Answers:
+        def converse(self, text: str) -> dict[str, Any]:
+            return {"ok": "fail" not in text, "changed": "turn" in text, "speech": "x", "targets": []}
+    tool = HomeTool(Answers())  # type: ignore[arg-type]
+    tool.names = [("Office Lights", "light"), ("Office", "switch"), ("Bedroom Fan", "fan")]
+
+    def run(request: str, **kw: Any) -> Any:
+        return tool.run({"request": request, **kw}, allow_locks=True)
+    done = run("turn off the office lights and the bedroom fan")
+    assert isinstance(done, Changed) and done.tell(lambda n: True) == "the office lights and the bedroom fan did change"
+    failed = run("fail to dim the office lights")
+    assert isinstance(failed, Failed) and failed.tell(lambda n: True) == "that didn't work for the office lights"
+    assert failed.tell(lambda n: False) == "that didn't work" == run("fail to dim the porch light").tell(lambda n: True)
+    assert run("fail at the bedroom fan").tell(lambda n: True) == "that didn't work for the bedroom fan"
+    assert isinstance(run("is the bedroom fan on"), Looked)
+
+
+def test_a_part_that_did_not_change_is_told_and_named_only_when_offered() -> None:
+    class Partly:
+        failed, targets = ["Bedroom Fan"], ["light.office"]
+
+        def converse(self, text: str) -> dict[str, Any]:
+            return {"ok": True, "changed": True, "speech": "Turned off", "targets": self.targets, "failed": self.failed}
+    ha = Partly()
+    tool = HomeTool(ha)  # type: ignore[arg-type]
+    tool.names, tool.screen_names = [("Office Lights", "light"), ("Bedroom Fan", "fan"), ("Side Gate", "cover")], []
+
+    def run() -> Any:
+        return tool.run({"request": "all off"}, allow_locks=False)
+    out = run()
+    assert isinstance(out, Failed) and not isinstance(out, Untried) and out.startswith("failed: the bedroom fan didn't change, but the rest did.")
+    assert out.tell(lambda n: True) == "the bedroom fan didn't change, but the rest did"
+    assert out.tell(lambda n: False) == "part of that didn't change, but the rest did"
+    ha.failed = ["Side Gate"]
+    assert "ate" not in run().split("change")[0] and run().tell(lambda n: True) == "part of that didn't change, but the rest did"
+    ha.targets = []
+    assert run().tell(lambda n: True) == "that didn't change"

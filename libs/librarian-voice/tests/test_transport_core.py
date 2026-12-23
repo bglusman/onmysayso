@@ -1006,6 +1006,20 @@ def test_a_segmenter_reports_the_speech_of_each_utterance_it_finished_and_can_ma
     assert s.speech_ms == 300  # a new utterance starts unmarked
 
 
+def test_a_core_given_a_recording_directory_but_no_account_says_so_loudly(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="librarian_voice.transport")
+    make(raw_audio_dir=str(tmp_path))
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors and "LIBRARIAN_RAW_AUDIO_ACCOUNT" in errors[0].getMessage()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_recording_core_logs_that_it_is_on_without_the_account(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="librarian_voice.transport")
+    make(raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+    assert "call recording ON for 1 account" in caplog.text and ADULT.identity not in caplog.text
+
+
 def test_old_recordings_expire_without_a_new_recording(tmp_path):
     from librarian_voice.transport.raw_audio import RETENTION_S, prune_old_calls
 
@@ -1062,6 +1076,41 @@ def test_a_ruling_the_core_already_scored_is_spoken_even_if_someone_talks_meanwh
         core._cancel_game_timer(force=True)
 
     run(scenario())
+
+
+def test_an_utterance_that_began_before_the_reply_is_still_answered_when_it_ends_under_playback():
+    """A second speaker's sentence that started before the first reply and ends just after it began playing is a real turn."""
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "second"), policy=_barge(250, ignore=100), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(CHILD)
+        t.feed(CHILD.identity, LOUD(150))  # begun, not finished
+        await asyncio.sleep(0.05)
+        await speak(t, ADULT)  # its reply starts playing
+        assert core.playing
+        await asyncio.sleep(0.2)
+        t.feed(CHILD.identity, LOUD(120) + QUIET(900))  # ends under playback with less speech than a barge-in needs
+        await asyncio.sleep(0.4)
+
+    run(drive(core, t, script))
+    assert sorted(a[0] for a in brain.asked) == ["first", "second"]
+
+
+def test_a_murmur_that_began_and_ended_under_the_reply_is_still_dropped():
+    t, brain, _, _, core = make(stt=StubTranscriber("first", "x"), policy=_barge(250, ignore=100), play_seconds=5.0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(CHILD)
+        await speak(t, ADULT)
+        assert core.playing
+        await asyncio.sleep(0.2)
+        t.feed(CHILD.identity, LOUD(120) + QUIET(900))  # begins and ends over the reply, too short to cut it
+        await asyncio.sleep(0.4)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first"]
 
 
 @pytest.mark.parametrize("mixed", [True, False])

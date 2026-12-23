@@ -44,9 +44,29 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # With barge_in on, the mic stays open while a reply plays and after it: echo_guard_ms
                                     # does not apply. In a shared call any participant, a guest included, can cut
                                     # another account's reply (the cut reply is not remembered).
+# wake_word = "off"                 # engine core: "off" = every utterance is a turn. "required" = a turn must start with a wake
+                                    # phrase (stripped before the core sees it); a bare phrase answers "Yes?" and opens the
+                                    # conversation; follow-ups need no phrase until wake_idle_s of silence; "stop" or
+                                    # "that's all" closes it. An identified adult can switch mode by voice for one call
+                                    # ("switch to always listening" / "use wake word mode"); that is never saved.
+# wake_phrases = ["librarian", "hey librarian"]
+# wake_idle_s = 20
+# reply_target_max_words = 40       # engine core: a SPOKEN reply aims to stay under this many words (about 16 s); the prompt
+                                    # asks for it. A ceiling, never a goal: a short reply is not padded. Default 40.
+# reply_absolute_max_words = 48     # the hard cap on a spoken reply; default is reply_target_max_words + 8. A longer reply
+                                    # is cut at a sentence boundary (else a clause) and ends "Want me to go on?"; "yes" or
+                                    # "go on" speaks the next chunk without asking the model again. Game rulings are never cut.
+# reply_detail_max_words = 75       # the target when the user asks for detail, everything, or a story (about 30 s)
+# stream_first_sentence = false     # engine core: speak the reply's first complete sentence (3+ words, within the target) while
+                                    # the model is still writing the rest; the rest is cut to the budget as usual and follows.
+                                    # Default off. Saves the model's generation time after the first sentence, not before it.
 # engine = "core"                   # "session": LiveKit AgentSession (hears one participant). "core": the transport core
                                     # (hears every participant, one reply voice, mute-while-speaking, simple energy VAD)
 # brain = "core"                    # "core" requires engine = "core" and [core]; legacy "shim" is explicit
+
+# wake_word per room: a table, so it goes after the other [agent] keys.
+# [agent.wake_word_rooms]           # per-room override (Matrix room id): "off" or "required"
+# "!room:example.org" = "required"
 
 [core]                              # core-py gateway client; house-network URL only
 url = "ws://127.0.0.1:8765/ws"      # no query string; no hosted opt-out

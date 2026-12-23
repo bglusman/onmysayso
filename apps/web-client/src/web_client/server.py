@@ -41,6 +41,10 @@ SECURITY_HEADERS = [
 ]
 
 
+class InterimText(str):
+    """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
+
+
 @dataclass
 class Config:
     devices: dict[str, Device] = field(default_factory=mock_devices)
@@ -276,7 +280,8 @@ class Connection:
             await self.cfg.brain.on_turn_start(self.device, self, msg.turn_id, speaker)
         if msg.input == "text":
             assert msg.text is not None
-            self.start_reply(msg.turn_id, msg.text, msg.privacy_hint, speaker=speaker)
+            self.start_reply(msg.turn_id, msg.text, msg.privacy_hint, speaker=speaker,
+                             voice=(msg.listening_mode, msg.reply_max_words))
             return
         if msg.input == "game_timeout":
             self.start_reply(msg.turn_id, "", msg.privacy_hint, speaker=speaker, game_timeout=True)
@@ -354,9 +359,11 @@ class Connection:
         already_moded: bool = False,
         speaker: m.TurnSpeaker | None = None,
         game_timeout: bool = False,
+        voice: tuple[str | None, int | None] = (None, None),
     ) -> None:
         self.reply_turn = turn_id
-        self.reply_task = asyncio.create_task(self.reply(turn_id, text, hint, already_moded, speaker, game_timeout))
+        self.reply_task = asyncio.create_task(
+            self.reply(turn_id, text, hint, already_moded, speaker, game_timeout, voice))
 
     async def reply(
         self,
@@ -366,12 +373,13 @@ class Connection:
         already_moded: bool,
         speaker: m.TurnSpeaker | None = None,
         game_timeout: bool = False,
+        voice: tuple[str | None, int | None] = (None, None),
     ) -> None:
         if self.cfg.brain is not None:
             if game_timeout:
                 await self._reply_game_timeout(turn_id, hint, speaker)
                 return
-            await self._reply_brain(turn_id, text, hint, already_moded, speaker)
+            await self._reply_brain(turn_id, text, hint, already_moded, speaker, voice)
             return
         timer = mock_brain.timer_request(text)
         try:
@@ -416,7 +424,7 @@ class Connection:
             if result:
                 await self.send_msg(m.ReplyText(turn_id, 0, result))
             self.reply_turn = None
-            await self.send_msg(m.ReplyDone(turn_id, "complete"))
+            await self.send_msg(m.ReplyDone(turn_id, "complete", verbatim=True if result else None))
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - timeout failures must not strand the client turn
@@ -435,6 +443,7 @@ class Connection:
         hint: str | None,
         already_moded: bool,
         speaker: m.TurnSpeaker | None = None,
+        voice: tuple[str | None, int | None] = (None, None),
     ) -> None:
         assert self.device is not None and self.cfg.brain is not None
         try:
@@ -450,6 +459,10 @@ class Connection:
             if self.device.gateway:
                 extra["speaker"] = speaker
                 extra["privacy_hint"] = hint
+                if voice[0] is not None:
+                    extra["listening_mode"] = voice[0]
+                if voice[1] is not None:
+                    extra["reply_max_words"] = voice[1]
             stream = self.cfg.brain.reply(
                 conn=self, device=self.device, turn_id=turn_id, text=text,
                 mode=mode, guest=guest, child=child, **extra,
@@ -457,12 +470,14 @@ class Connection:
             try:
                 async for delta in stream:
                     if delta:
-                        await self.send_msg(m.ReplyText(turn_id, seq, delta))
+                        interim = True if isinstance(delta, InterimText) else None
+                        await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim))
                         seq += 1
             finally:
                 await stream.aclose()
             self.reply_turn = None  # free before the client can see reply.done and start the next turn
-            await self.send_msg(m.ReplyDone(turn_id, "complete"))
+            verbatim = getattr(self.cfg.brain, "take_verbatim", None)
+            await self.send_msg(m.ReplyDone(turn_id, "complete", verbatim=True if verbatim and verbatim(speaker.account if speaker is not None else None, turn_id) else None))
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket

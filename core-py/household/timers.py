@@ -149,6 +149,7 @@ class PersistentTimerScheduler:
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._in_flight: set[int] = set()
         self._next_try: dict[int, float] = {}
+        self._waiting_on_tool: set[int] = set()  # id() of voice connections whose turn is only waiting for a tool
 
     def _migrate(self) -> None:
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(timers)").fetchall()}
@@ -204,6 +205,7 @@ class PersistentTimerScheduler:
 
     def unregister_connection(self, device_id: str, conn: NotifyTarget) -> None:
         self._connection_owner.pop(id(conn), None)
+        self._waiting_on_tool.discard(id(conn))
         conns = self._conns.get(device_id)
         if not conns:
             return
@@ -231,8 +233,17 @@ class PersistentTimerScheduler:
     def _idle_targets(self, device_id: str, owner: str | None = None) -> list[NotifyTarget]:
         return [
             c for c in list(self._conns.get(device_id, ()))
-            if not c.busy and (owner is None or owner in self._owners_of(c))
+            if (not c.busy or id(c) in self._waiting_on_tool) and (owner is None or owner in self._owners_of(c))
         ]
+
+    def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, waiting: bool) -> None:
+        """A turn on ``conn`` started (or finished) running a tool. While it waits, a due timer is delivered to it as if it
+        were idle, so a slow tool does not hold the timer back. Event loop only; voice gateway connections only."""
+        if not waiting:
+            self._waiting_on_tool.discard(id(conn))
+        elif conn in self._conns.get(device_id, ()):
+            self._waiting_on_tool.add(id(conn))
+            self.schedule_deliver_due(device_id)
 
     def _owners_of(self, conn: NotifyTarget) -> tuple[str | None, ...]:
         mine = self._connection_owner.get(id(conn), lambda: None)()

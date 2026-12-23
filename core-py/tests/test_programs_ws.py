@@ -464,7 +464,7 @@ def test_program_infinite_loop_stopped_by_instruction_limit(tmp_path: Path) -> N
                 })
                 msgs = await s.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
-                assert "error (instruction_limit)" in _text_of(msgs)
+                assert "error (instruction_limit)" in [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "tool"][-1]
                 assert cfg.brain.program_registry.active_count() == 0
         finally:
             await cfg.brain.shutdown()
@@ -547,7 +547,7 @@ def test_programs_disabled_when_section_absent_over_ws(tmp_path: Path) -> None:
                 msgs = await s.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
                 assert "run_program" not in llm.requests[0]["tools"]
-                assert "error: unknown tool 'run_program'" in _text_of(msgs)
+                assert "error: unknown tool 'run_program'" in [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "tool"][-1]
         finally:
             await cfg.brain.shutdown()
 
@@ -787,7 +787,7 @@ def test_gateway_attested_adult_default_grant_refuses_garage_door_in_program_ove
                 })
                 msgs = await s.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
-                assert "refused: locks and covers need a higher permission for this turn" in _text_of(msgs)
+                assert "refused: locks and covers need a higher permission for this turn" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_texts == []
                 assert cfg.brain.program_registry.active_count() == 0
         finally:

@@ -9,9 +9,11 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from collections.abc import Iterable
 from typing import Any
 
 from librarian_tools.ha import RESTRICTED_READ_DOMAINS, HaClient
+from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +26,10 @@ HOME_NAME_LIMIT = 150
 _STOP = frozenset({"the", "a", "an", "of", "to", "in", "on", "off", "is", "what", "whats", "set", "turn", "my", "it", "up", "down",
                    "for", "and", "please", "me", "at"})
 
+_MISSES = ("no_intent_match", "no_valid_targets")  # Home Assistant found nothing that the request is about, so it did nothing
+
+UNANSWERED = "I didn't hear back about that"  # true of a question and of a command
+
 # Domains gated by Cap.LOCKS (cover includes garage doors).
 LOCK_DOMAINS: tuple[str, ...] = ("lock", "cover")
 # Fixed token backstop for allow_locks=False (conservative; deliberately allowed to over-refuse e.g. "open the window").
@@ -32,12 +38,20 @@ LOCK_WORDS: frozenset[str] = frozenset({
     "cover", "covers", "shutter", "shutters", "blind", "blinds", "curtain", "curtains",
     "awning", "open", "close", "shut",
 })
-REFUSED_LOCKS = "refused: locks and covers need a higher permission for this turn"
+REFUSED_LOCKS = Failed("refused: locks and covers need a higher permission for this turn", "I may not control locks and covers on this turn")
 # Questions a guest or child may not put to the home agent (people, cameras, the alarm); allowed to over-refuse.
 PEOPLE_WORDS: frozenset[str] = frozenset({"alarm", "camera", "cameras", "who", "whos", "anyone", "anybody", "someone", "somebody",
                                           "away", "armed", "disarm", "arm"})
-REFUSED_UNSCREENED = "refused: the home's device list is not available yet, so this request cannot be checked"
-REFUSED_PEOPLE = "refused: questions about people, cameras and the alarm need a household member"
+RESTRICTED_AFFECTED = Unsure("failed: a restricted lock or cover entity was affected; do not retry this request",
+                             "something I'm not allowed to change may have been affected")
+REFUSED_UNSCREENED = Failed("refused: the home's device list is not available yet, so this request cannot be checked",
+                            "the list of devices isn't ready yet")
+REFUSED_PEOPLE = Failed("refused: questions about people, cameras and the alarm need a household member",
+                        "I can only do that for a household member")
+
+
+# Things nobody can switch: their names do not make a turn one about changing something.
+_READ_ONLY_DOMAINS = frozenset({"sensor", "camera", "person", "device_tracker"})
 
 
 def home_schema(devices: str = "") -> dict[str, Any]:
@@ -46,6 +60,10 @@ def home_schema(devices: str = "") -> dict[str, Any]:
         "name": HOME_TOOL, "description": HOME_TOOL_TEXT + (f" Devices: {devices}." if devices else ""),
         "parameters": {"type": "object", "properties": {"request": {"type": "string", "description": "what to do or ask"}},
                        "required": ["request"]}}}
+
+
+def _spoken(names: Iterable[str]) -> str:
+    return " and ".join(n if "'" in n else f"the {n.lower()}" for n in names)
 
 
 def _tokens(text: str) -> list[str]:
@@ -167,13 +185,34 @@ class HomeTool:
         return any(domain in RESTRICTED_READ_DOMAINS - set(LOCK_DOMAINS) and (set(_tokens(name)) - _STOP) & set(left)
                    for name, domain in exposed + screen)
 
-    def schema(self, *, allow_locks: bool, allow_people: bool = True) -> dict[str, Any]:
-        """Tool schema for this turn. When ``allow_locks`` is False, lock and cover names are omitted."""
+    def phrases(self) -> list[str]:
+        """What a person says when a turn is about this home: a word of a device's name or its kind ("light"), or a scene's
+        whole name. Never offered to a model: it includes locks and covers."""
+        with self._lock:
+            known = {*self.names, *(self.screen_names or ())}
+        return [p for name, domain in known if domain not in _READ_ONLY_DOMAINS for p in (
+            [name] if domain == "scene" else
+            [domain.partition("_")[0], *(w for w in _tokens(name) if w not in _STOP and len(w) > 2 and not w.isdigit())])]
+
+    def _named(self, request: str) -> str:
+        """The devices ``request`` calls by their whole name: "the office lights and the bedroom fan", "" when none."""
+        def singular(text: str) -> set[str]:
+            return {t.removesuffix("s") for t in _tokens(text)}
+        words = singular(request)
+        with self._lock:
+            found = {n: singular(n) for n, _ in self.names if singular(n) <= words}
+        return _spoken(n for n, own in found.items() if own and not any(own < other for other in found.values()))
+
+    def offered_names(self, *, allow_locks: bool, allow_people: bool = True) -> list[tuple[str, str]]:
+        """The ``(friendly_name, domain)`` pairs this turn may be told about."""
         with self._lock:
             names = list(self.names)
-        shown = [n for n, d in names if (allow_locks or d not in LOCK_DOMAINS)
-                 and (allow_people or d not in RESTRICTED_READ_DOMAINS)]
-        return home_schema("; ".join(shown))
+        return [(n, d) for n, d in names if (allow_locks or d not in LOCK_DOMAINS)
+                and (allow_people or d not in RESTRICTED_READ_DOMAINS)]
+
+    def schema(self, *, allow_locks: bool, allow_people: bool = True) -> dict[str, Any]:
+        """Tool schema for this turn. When ``allow_locks`` is False, lock and cover names are omitted."""
+        return home_schema("; ".join(n for n, _ in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)))
 
     def _is_lock_or_cover_request(self, request: str) -> bool:
         raw_tokens = set(_tokens(request))
@@ -206,8 +245,9 @@ class HomeTool:
         """Send one request to Home Assistant's built-in conversation agent. Never raises; never logs request text."""
         request = args.get("request") if isinstance(args, dict) else None
         if not isinstance(request, str) or not request.strip():
-            return "error: missing argument(s) ['request']"
+            return Malformed("error: missing argument(s) ['request']")
         request = request.strip()[:500]
+        name = self._named(request)
         if not (allow_locks and allow_people) and self.screen_names is None:
             self.refresh()  # the start-up attempt may have run while Home Assistant was still booting
             if self.screen_names is None:
@@ -220,22 +260,37 @@ class HomeTool:
             out = self._ha.converse(request)
             if not allow_locks and (bypassed := _restricted_target_count(out)) > 0:
                 log.warning("home_lock_bypass count=%d", bypassed)
-                return "failed: a restricted lock or cover entity was affected; do not retry this request"
-            if not out["ok"] and out.get("code") in ("no_intent_match", "no_valid_targets"):
+                return RESTRICTED_AFFECTED
+            if not out["ok"] and out.get("code") in _MISSES:
                 with self._lock:
                     candidates = [n for n, d in self.names if allow_locks or d not in LOCK_DOMAINS]
-                if (name := closest_name(request, candidates)) is not None:
-                    again = rewrite_with_name(request, name)
+                if (closest := closest_name(request, candidates)) is not None:
+                    again = rewrite_with_name(request, closest)
                     if again != request:  # one retry, with the target named as HA knows it
                         if not allow_locks and self._is_lock_or_cover_request(again):
                             return REFUSED_LOCKS
                         out = self._ha.converse(again)
+                        name = self._named(again) if out["ok"] else name
                         if not allow_locks and (bypassed := _restricted_target_count(out)) > 0:
                             log.warning("home_lock_bypass count=%d", bypassed)
-                            return "failed: a restricted lock or cover entity was affected; do not retry this request"
+                            return RESTRICTED_AFFECTED
             targets = [t for t in out.get("targets") or [] if isinstance(t, str)]
             if not allow_people and any(t.split(".", 1)[0] in RESTRICTED_READ_DOMAINS for t in targets):
                 return REFUSED_PEOPLE  # the reply is about something this turn may not read
         except Exception as e:  # noqa: BLE001 - reported to the model; type only (the request may be household content)
-            return f"error: Home Assistant did not answer: {type(e).__name__}"
-        return f"{'done' if out['ok'] else 'failed'}: {out['speech']}".strip()
+            if isinstance(e, TimeoutError) or getattr(e, "unsure", False):
+                return Unsure("error: Home Assistant took too long to answer, so it is not known whether that happened",
+                              UNANSWERED, name=name, named=name and f"I didn't hear back about {name}")
+            return Failed(f"error: Home Assistant did not answer: {type(e).__name__}", name=name, named=name and f"that didn't work for {name}")
+        said = f"{'done' if out['ok'] else 'failed'}: {out['speech']}".strip()
+        if not out["ok"]:
+            named = name and f"that didn't work for {name}"
+            if out.get("code") in _MISSES:
+                return Untried(said, "I didn't find that", among="I didn't find one of those", name=name, named=named)
+            return Failed(said, name=name, named=named)
+        if left := out.get("failed"):  # it did only a part, or none of it
+            offered = {n for n, _ in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)}
+            which, rest = _spoken(left) if offered.issuperset(left) else "", ", but the rest did" if targets else ""
+            return Failed(f"failed: {which or 'something'} didn't change{rest}. {out['speech']}", f"{'part of ' if targets else ''}that didn't change{rest}",
+                          name=which, named=which and f"{which} didn't change{rest}")
+        return Changed(said, name=name, named=name and f"{name} did change") if out.get("changed") else Looked(said)

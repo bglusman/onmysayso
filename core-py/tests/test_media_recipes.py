@@ -1,0 +1,458 @@
+"""Media and recipe tools in the core: config, who is offered what, dispatch denials, and one end-to-end turn."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import urlsplit
+
+import pytest
+from librarian_memory.memory import LogMemory, MemoryPolicy
+from librarian_tools.ha import HaClient
+from librarian_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, _Playing
+from librarian_tools.recipes import RECIPE_TOOL, RecipeTool
+from librarian_tools.spotify import SpotifyClient
+from librarian_tools.tools import ToolContext
+from librarian_voice.speakerid.access import Cap
+from web_client.server import create_app
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from household.authority import TOOL_CAP, dispatch_tool, offered_tools  # noqa: E402
+from household.brain import build_household_config  # noqa: E402
+from household.config import parse_config  # noqa: E402
+from household.policy import decide_turn  # noqa: E402
+from household.skills import capability_prompt, skill_listing  # noqa: E402
+
+FIXTURES = HERE.parent.parent / "libs" / "librarian-tools" / "tests" / "fixtures"
+BAR = "media_player.test_bar"
+
+
+def _sha(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        return None
+
+
+class _FakeHA(HaClient):
+    def __init__(self) -> None:
+        super().__init__(token="t", url="http://ha.example:8123", dry_run=False)
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        if method == "GET":
+            return {"state": "idle", "attributes": {}}
+        self.posts.append((path, body or {}))
+        return []
+
+
+def _tools() -> tuple[MediaTool, RecipeTool, _FakeHA]:
+    ha = _FakeHA()
+    return MediaTool(ha, MediaConfig(speakers={"living room": BAR}, default_room="living room", music_backend="music_assistant")), RecipeTool(), ha
+
+
+def _ctx(tmp_path: Path, media: MediaTool | None, recipes: RecipeTool | None, urls: list[str]) -> ToolContext:
+    def opener(url: str, timeout: float = 0) -> _Resp:
+        urls.append(url)
+        return _Resp((FIXTURES / "themealdb_search_arrabiata.json").read_bytes())
+    ctx = ToolContext(SimpleNamespace(media=media, recipes=recipes, room=None), MemoryPolicy(LogMemory(tmp_path / "m.sqlite")),
+                      "Alice", "s1")
+    ctx.opener = opener
+    return ctx
+
+
+# ------------------------------------------------------------------------------------------- caps and offers
+
+def test_tool_caps_are_the_existing_ones():
+    assert TOOL_CAP[MEDIA_TOOL] == Cap.DEVICE_CONTROL and TOOL_CAP[RECIPE_TOOL] == Cap.WEB_EGRESS
+
+
+@pytest.mark.parametrize("ceiling,user,mode,hint,want", [
+    ("adult", "Alice", "normal", False, {"media", "recipe"}),
+    ("adult", "Alice", "private", False, set()),  # nothing leaves the house, and a music search may
+    ("adult", "Alice", "off_the_record", False, set()),
+    ("adult", "Alice", "normal", True, {"media", "recipe"}),  # a guest may play music and may search the web
+    ("guest", None, "normal", False, {"media", "recipe"}),
+    ("household", None, "normal", False, {"media"}),  # no web egress on a shared household ceiling
+    ("teen", "Sam", "normal", False, {"media"}),  # a teen's egress is stripped
+    ("child", "Kid", "normal", False, set()),
+    ("unknown", None, "normal", False, set()),
+    ("nonsense", None, "normal", False, set()),
+])
+def test_who_is_offered_media_and_recipes(tmp_path, ceiling, user, mode, hint, want):
+    media, recipes, _ = _tools()
+    dec = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=hint)
+    got = {t.name for t in offered_tools(decision=dec, media=media, recipes=recipes)} & {MEDIA_TOOL, RECIPE_TOOL}
+    assert got == want
+    assert not {t.name for t in offered_tools(decision=dec)} & {MEDIA_TOOL, RECIPE_TOOL}  # not configured: never offered
+
+
+@pytest.mark.parametrize("ceiling,user,mode,media_ok,recipe_ok", [
+    ("adult", "Alice", "normal", True, True),
+    ("adult", "Alice", "private", False, False),
+    ("child", "Kid", "normal", False, False),
+    ("unknown", None, "normal", False, False),
+    ("household", None, "normal", True, False),
+])
+def test_dispatch_enforces_the_same_rules_even_if_the_model_calls_anyway(tmp_path, ceiling, user, mode, media_ok, recipe_ok):
+    media, recipes, ha = _tools()
+    urls: list[str] = []
+    ctx = _ctx(tmp_path, media, recipes, urls)
+    dec = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=False)
+    m = dispatch_tool(MEDIA_TOOL, {"action": "pause"}, ctx, decision=dec)
+    r = dispatch_tool(RECIPE_TOOL, {"action": "search", "query": "arrabiata"}, ctx, decision=dec)
+    assert m.startswith("refused:") != media_ok and r.startswith("refused:") != recipe_ok
+    assert len(ha.posts) == (1 if media_ok else 0) and len(urls) == (1 if recipe_ok else 0)
+
+
+def test_dispatch_revoked_identity_and_unconfigured_tools(tmp_path):
+    media, recipes, ha = _tools()
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    ctx = _ctx(tmp_path, media, recipes, [])
+    assert "withdrawn" in dispatch_tool(MEDIA_TOOL, {"action": "pause"}, ctx, decision=dec, still_valid=lambda: False)
+    assert "withdrawn" in dispatch_tool(RECIPE_TOOL, {"action": "search", "query": "x"}, ctx, decision=dec, still_valid=lambda: False)
+    bare = _ctx(tmp_path, None, None, [])
+    assert dispatch_tool(MEDIA_TOOL, {"action": "pause"}, bare, decision=dec) == "error: unknown tool 'media'"
+    assert dispatch_tool(RECIPE_TOOL, {"action": "search"}, bare, decision=dec) == "error: unknown tool 'recipe'"
+    assert ha.posts == []
+
+
+def test_a_recipe_turn_reads_through_the_real_dispatch_path(tmp_path):
+    _, recipes, _ = _tools()
+    ctx = _ctx(tmp_path, None, recipes, [])
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    out = dispatch_tool(RECIPE_TOOL, {"action": "search", "query": "arrabiata"}, ctx, decision=dec)
+    assert json.loads(out)["results"][0]["name"] == "Penne Arrabiata"
+
+
+def test_prompt_and_skill_listing_mention_a_skill_only_when_it_is_offered():
+    assert capability_prompt([]) == "" and "media tool" in capability_prompt([MEDIA_TOOL])
+    assert "recipe tool" in capability_prompt([RECIPE_TOOL]) and "media tool" not in capability_prompt([RECIPE_TOOL])
+    said = skill_listing("what can you do", {MEDIA_TOOL, RECIPE_TOOL})
+    assert said is not None and "music" in said and "recipes" in said
+    assert "music" not in (skill_listing("what can you do", {"get_time"}) or "")
+
+
+# ------------------------------------------------------------------------------------------- config
+
+def _raw(tmp_path: Path, **extra: Any) -> dict[str, Any]:
+    return {"version": 1, "state_dir": str(tmp_path / "s"),
+            "devices": [{"device_id": "d", "token_sha256": _sha("t"), "user": "Alice", "ceiling": "adult"}],
+            "llm": {"url": "http://127.0.0.1:1/v1", "model": "m"}, "ha": {"url": "http://ha.example:8123", "token": "x"},
+            **extra}
+
+
+def test_media_and_recipes_are_off_unless_configured(tmp_path):
+    cfg = parse_config(_raw(tmp_path))
+    assert cfg.media is None and cfg.recipes is None
+
+
+def test_media_config_parses_and_hides_the_audiobookshelf_token(tmp_path):
+    raw = _raw(tmp_path, media={
+        "speakers": {"Living Room": BAR}, "default_room": "living room", "music": {"backend": "plex"}, "max_volume": 50,
+        "audiobookshelf": {"enabled": True, "url": "http://abs.example:13378", "token_env": "ABS_T", "library_id": "L"}},
+        recipes={"enabled": True})
+    cfg = parse_config(raw, environ={"ABS_T": "abs-secret"})
+    assert cfg.media is not None and cfg.media.config.music_backend == "plex" and cfg.media.config.audiobooks
+    assert cfg.media.config.speakers == {"living room": BAR} and cfg.media.config.max_volume == 50
+    assert cfg.media.audiobookshelf is not None and cfg.media.audiobookshelf.token == "abs-secret"
+    assert "abs-secret" not in repr(cfg) and cfg.recipes is not None and cfg.recipes.api_key == "1"
+
+
+def test_audiobooks_stay_off_when_the_flag_is_false_or_missing(tmp_path):
+    base = {"speakers": {"den": BAR}, "default_room": "den"}
+    for abs_cfg in (None, {"enabled": False, "url": "http://abs.example", "token_env": "UNSET_VAR"}):
+        cfg = parse_config(_raw(tmp_path, media={**base, **({"audiobookshelf": abs_cfg} if abs_cfg else {})}), environ={})
+        assert cfg.media is not None and not cfg.media.config.audiobooks and cfg.media.audiobookshelf is None
+
+
+@pytest.mark.parametrize("media", [
+    {"speakers": {}, "default_room": "x"},
+    {"speakers": {"den": "light.den"}, "default_room": "den"},
+    {"speakers": {"den": BAR}, "default_room": "attic"},
+    {"speakers": {"den": BAR}, "default_room": "den", "bogus": 1},
+    {"speakers": {"den": BAR}, "default_room": "den", "music": {"backend": "spotify"}},
+    {"speakers": {"den": BAR}, "default_room": "den", "audiobookshelf": {"enabled": True, "url": "http://a", "token_env": "UNSET_VAR"}},
+    {"speakers": {"den": BAR}, "default_room": "den", "audiobookshelf": {"enabled": True, "url": "ftp://a", "token_env": "X"}},
+])
+def test_bad_media_config_is_a_startup_error(tmp_path, media):
+    with pytest.raises(ValueError):
+        parse_config(_raw(tmp_path, media=media), environ={"X": "y"})
+
+
+# ------------------------------------------------------------------------------------------- end to end
+
+class _Quiet(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, handler: type[BaseHTTPRequestHandler], owner: Any) -> None:
+        self.owner = owner
+        super().__init__(("127.0.0.1", 0), handler)
+
+
+class _LLM(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a: Any) -> None:
+        return
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        owner = self.server.owner  # type: ignore[attr-defined]
+        tools = [t["function"]["name"] for t in body.get("tools") or []]
+        owner.offered.append(tools)
+        msgs = body.get("messages") or []
+        last_user = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
+        tool_out = [m for m in msgs[last_user + 1:] if m.get("role") == "tool"]
+        owner.system = owner.system or str(msgs[0].get("content"))
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if tool_out:
+            delta: dict[str, Any] = {"role": "assistant", "content": "tool_out=" + str(tool_out[-1].get("content"))}
+        else:
+            tc = [{"index": 0, "id": "c1", "type": "function",
+                   "function": {"name": MEDIA_TOOL, "arguments": json.dumps({"action": "play", "kind": "music", "query": "jazz"})}}]
+            delta = {"role": "assistant", "tool_calls": tc}
+        self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\ndata: [DONE]\n\n".encode())
+        self.wfile.flush()
+
+
+class _HA(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a: Any) -> None:
+        return
+
+    def _send(self, obj: Any) -> None:
+        raw = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        self._send({"state": "idle", "attributes": {}})
+
+    def do_POST(self) -> None:
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.owner.posts.append((urlsplit(self.path).path, json.loads(raw or b"{}")))  # type: ignore[attr-defined]
+        self._send([])
+
+
+class _Stub:
+    def __init__(self, handler: type[BaseHTTPRequestHandler]) -> None:
+        self.offered: list[list[str]] = []
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.system = ""
+        self.srv = _Quiet(handler, self)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+    def stop(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+async def _turn(app: Any, device: str, token: str, text: str) -> str:
+    to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    from_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    scope = {"type": "websocket", "path": "/ws", "query_string": b"", "headers": [], "scheme": "ws", "subprotocols": [],
+             "client": ("127.0.0.1", 55000)}
+    await to_app.put({"type": "websocket.connect"})
+    task = asyncio.create_task(app(scope, to_app.get, from_app.put))
+    assert (await asyncio.wait_for(from_app.get(), 3))["type"] == "websocket.accept"
+
+    async def send(obj: dict[str, Any]) -> None:
+        await to_app.put({"type": "websocket.receive", "text": json.dumps(obj)})
+
+    await send({"type": "hello", "protocol": 1, "device_id": device, "token": token, "client_kind": "satellite",
+                "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
+    assert json.loads((await asyncio.wait_for(from_app.get(), 3))["text"])["type"] == "hello.ok"
+    await send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": text})
+    said = ""
+    while True:
+        ev = await asyncio.wait_for(from_app.get(), 5)
+        msg = json.loads(ev["text"]) if ev.get("text") else {}
+        said += msg.get("delta", "") if msg.get("type") == "reply.text" else ""
+        if msg.get("type") == "reply.done":
+            break
+    await to_app.put({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(task, 3)
+    return said
+
+
+def _app(tmp_path: Path, llm: _Stub, ha: _Stub) -> tuple[Any, Any]:
+    raw = _raw(tmp_path, media={"speakers": {"living room": BAR}, "default_room": "living room",
+                                "music": {"backend": "music_assistant"}}, recipes={"enabled": True})
+    raw["state_dir"] = str(tmp_path / "state")
+    raw["turn_deadline_s"] = 5.0
+    raw["devices"] = [{"device_id": "hh-alice", "token_sha256": _sha("a"), "user": "Alice", "ceiling": "adult"},
+                      {"device_id": "hh-kid", "token_sha256": _sha("k"), "user": "Sam", "ceiling": "child"}]
+    raw["llm"] = {"url": f"http://127.0.0.1:{llm.port}/v1", "model": "stub"}
+    raw["ha"] = {"url": f"http://127.0.0.1:{ha.port}", "token": "t", "dry_run": False}
+    cfg = build_household_config(parse_config(raw), host="127.0.0.1", port=8765)
+    return create_app(cfg), cfg
+
+
+def test_adult_turn_plays_on_the_configured_speaker_and_a_child_turn_is_refused(tmp_path):
+    llm, ha = _Stub(_LLM), _Stub(_HA)
+    app, cfg = _app(tmp_path, llm, ha)
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            said = await _turn(app, "hh-alice", "a", "play some jazz")
+            assert set(llm.offered[0]) >= {MEDIA_TOOL, RECIPE_TOOL}
+            assert "media tool" in llm.system and "recipe tool" in llm.system
+            assert "Asked for jazz on the living room speaker." in said
+            assert ha.posts == [("/api/services/music_assistant/play_media",
+                                 {"media_id": "jazz", "enqueue": "replace", "entity_id": BAR})]
+            llm.offered.clear()
+            ha.posts.clear()
+            said = await _turn(app, "hh-kid", "k", "play some jazz")
+            assert not {MEDIA_TOOL, RECIPE_TOOL} & set(llm.offered[0])
+            assert "not allowed" in said and ha.posts == []
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+
+
+class _BookAbs:
+    """An Audiobookshelf stand-in that records what it was asked; nothing is a real server."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def search(self, query: str, limit: int = 4) -> list[Any]:
+        self.calls.append("search")
+        return []
+
+    def start(self, item_id: str, title: str = "") -> Any:
+        self.calls.append("start")
+        raise AssertionError("a refused turn must not open a session")
+
+    def save_progress(self, *a: Any) -> None:
+        self.calls.append("save")
+
+
+@pytest.mark.parametrize("ceiling,user,hint,plays", [
+    ("adult", "Alice", False, True),
+    ("adult", "Alice", True, False),    # an adult lowered to guest by the client
+    ("teen", "Tina", False, False),
+    ("household", None, False, False),  # the shared device, nobody identified
+    ("unknown", None, False, False),
+])
+def test_only_an_identified_adults_dispatch_may_play_an_audiobook(tmp_path, ceiling, user, hint, plays):
+    ha = _FakeHA()
+    book = _BookAbs()
+    media = MediaTool(ha, MediaConfig(speakers={"living room": BAR}, default_room="living room", audiobooks=True), book)  # type: ignore[arg-type]
+    ctx = _ctx(tmp_path, media, None, [])
+    dec = decide_turn(ceiling=ceiling, user=user, mode="normal", guest_hint=hint)
+    out = dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "audiobook", "query": "dune"}, ctx, decision=dec)
+    if plays:
+        assert book.calls == ["search"] and out.startswith("No audiobook")
+    else:
+        assert book.calls == []
+        assert out.startswith("refused:")
+
+
+def test_spotify_credentials_come_from_named_environment_variables_only(tmp_path):
+    base = {"speakers": {"den": BAR}, "default_room": "den", "aliases": {"sonos": "den"}}
+    music = {"backend": "spotify", "client_id_env": "SP_ID", "client_secret_env": "SP_SECRET"}
+    cfg = parse_config(_raw(tmp_path, media={**base, "music": music}), environ={"SP_ID": "the-id", "SP_SECRET": "the-secret"})
+    assert cfg.media is not None and cfg.media.spotify is not None and cfg.media.spotify.market == "US"
+    assert cfg.media.config.aliases == {"sonos": "den"} and "the-secret" not in repr(cfg) and "the-id" not in repr(cfg)
+    for bad in ({"backend": "spotify"}, {**music, "client_secret_env": "UNSET"}, {**music, "client_secret": "the-secret"},
+                {**music, "market": "USA"}):
+        with pytest.raises(ValueError) as e:
+            parse_config(_raw(tmp_path, media={**base, "music": bad}), environ={"SP_ID": "the-id", "SP_SECRET": "the-secret"})
+        assert "the-secret" not in str(e.value)
+
+
+def test_a_media_section_without_a_music_backend_leaves_music_off(tmp_path):
+    cfg = parse_config(_raw(tmp_path, media={"speakers": {"den": BAR}, "default_room": "den"}))
+    assert cfg.media is not None and cfg.media.config.music_backend == "none"
+    ha = _FakeHA()
+    media = MediaTool(ha, MediaConfig(speakers={"den": BAR}, default_room="den"))
+    assert "music isn't set up" in media.run({"action": "play", "kind": "music", "query": "jazz"}, may_send_out=True)
+    assert ha.posts == []
+
+
+@pytest.mark.parametrize("backend", ["spotify", "music_assistant"])
+@pytest.mark.parametrize("ceiling,user,leaves", [
+    ("adult", "Alice", True), ("guest", None, True), ("household", None, False), ("teen", "Sam", False)])
+def test_a_music_search_leaves_the_house_only_on_a_turn_with_web_egress(tmp_path, backend, ceiling, user, leaves):
+    asked: list[str] = []
+
+    def opener(req: Any, timeout: float = 0) -> _Resp:
+        asked.append(req.full_url)
+        return _Resp(json.dumps({"access_token": "x", "expires_in": 3600}).encode() if "token" in req.full_url else b"{}")
+    ha = _FakeHA()
+    media = MediaTool(ha, MediaConfig(speakers={"living room": BAR}, default_room="living room", music_backend=backend),
+                      spotify=SpotifyClient("id", "secret", opener=opener))
+    dec = decide_turn(ceiling=ceiling, user=user, mode="normal", guest_hint=False)
+    assert dec.allows(Cap.WEB_EGRESS) is leaves
+    out = dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "music", "query": "Miles Davis"}, _ctx(tmp_path, media, None, []),
+                        decision=dec)
+    assert bool(asked or ha.posts) is leaves
+    assert out.startswith("refused:") is not leaves
+    if not leaves:
+        assert "may not use the web" in out
+        assert dispatch_tool(MEDIA_TOOL, {"action": "pause"}, _ctx(tmp_path, media, None, []), decision=dec).startswith("Paused")
+
+
+class _TrackedBook:
+    """A paused audiobook an adult started, on the living room speaker."""
+
+    def __init__(self, reported: str = "http://abs.example/t/1") -> None:
+        self.saved: list[Any] = []
+        self.ha = _FakeHA()
+        self.ha.state = lambda entity: {"state": "paused", "attributes": {  # type: ignore[method-assign]
+            "media_content_id": reported, "media_position": 500, "media_duration": 1000}}
+        self.media = MediaTool(self.ha, MediaConfig(speakers={"living room": BAR}, default_room="living room", audiobooks=True), self)  # type: ignore[arg-type]
+        self.media._books[BAR] = _Playing("b1", 0, 1000, "http://abs.example/t/1", 1000)
+
+    def save_progress(self, *a: Any) -> None:
+        self.saved.append(a)
+
+
+@pytest.mark.parametrize("ceiling,user,resumes", [("adult", "Alice", True), ("guest", None, False), ("teen", "Sam", False),
+                                                  ("household", None, False)])
+def test_only_an_identified_adult_resumes_a_paused_audiobook(tmp_path, ceiling, user, resumes):
+    book = _TrackedBook()
+    dec = decide_turn(ceiling=ceiling, user=user, mode="normal", guest_hint=False)
+    out = dispatch_tool(MEDIA_TOOL, {"action": "resume"}, _ctx(tmp_path, book.media, None, []), decision=dec)
+    assert (out == "Resumed in the living room.") is resumes and out.startswith("refused:") is not resumes
+    assert bool(book.ha.posts) is resumes and book.saved == []
+
+
+def test_a_guest_resumes_what_another_app_put_on_after_the_book(tmp_path):
+    book = _TrackedBook("spotify:track:something-else")
+    dec = decide_turn(ceiling="guest", user=None, mode="normal", guest_hint=False)
+    assert dispatch_tool(MEDIA_TOOL, {"action": "resume"}, _ctx(tmp_path, book.media, None, []), decision=dec).startswith("Resumed")

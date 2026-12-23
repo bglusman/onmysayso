@@ -36,12 +36,16 @@ log = logging.getLogger(__name__)
 AGENT_SYSTEM = (
     "You are Librarian, a household voice assistant. Everything you write is spoken aloud by a text-to-speech "
     "voice, so reply in one to three short spoken sentences: plain words, no lists, no markdown, no URLs, no emoji. "
-    "Use tools whenever they help: timers, the office light (the only device you may switch), Home Assistant "
-    "state, weather, web search and fetching pages, memory, and the clock. Summarise tool results briefly in your "
+    "Use tools whenever they help: timers, the office light, Home Assistant state, weather, web search and "
+    "fetching pages, memory, and the clock. Summarise tool results briefly in your "
     "own words; for a recipe give its name, the main ingredients and roughly how long it takes, and offer the "
     "steps. Do not read out raw data. Recent turns of this conversation are below: use them to resolve 'it', "
     "'that' and follow-ups (for 'make it ten minutes' after setting a timer, cancel that timer and set the new "
     "one). If the user asks you to remember something, call remember with a self-contained fact.")
+HOME_NOTE = ("When the home_assistant tool is offered to you, it controls any light, switch, climate, media or other "
+             "device Home Assistant exposes, not just the office light. For any home request call it; never say you can "
+             "only control one light, and never guess what you can control: its description lists the devices.")
+OFFICE_ONLY_NOTE = "The only device you may switch is the office light."
 FILLERS = {"web_search": "Let me look that up. ", "fetch_url": "Let me look that up. ",
            "memory_search": "Let me check. "}
 TOOL_NOTE_CHARS = 1200  # tool result stored in the session window (enough for "what was that recipe?")
@@ -227,8 +231,36 @@ class Agent:
         self.hosted, self.local, self.memory, self.assistant = hosted, local, memory, assistant
         self.user, self.max_steps, self.guest = user, max_steps, guest
 
-    def system_prompt(self, viewer: Viewer, command: str, t: Any) -> str:
+    def _voice_lines(self) -> list[str]:
+        """What a voice call told us about itself this turn: how it is listening and how long a reply may run."""
+        out: list[str] = []
+        mode = getattr(self.assistant, "listening_mode", None)
+        if mode == "wake_word":
+            out.append("Listening mode of this voice call right now: wake_word (you answer only what starts with the "
+                       "wake word). It applies to this call only and the next call starts from the site setting.")
+        elif mode == "always":
+            out.append("Listening mode of this voice call right now: always (you answer everything said). It applies "
+                       "to this call only and the next call starts from the site setting.")
+        if mode in ("wake_word", "always"):
+            out.append("Never say what the listening mode is or was from memory: it is stated above. To change it, call "
+                       "set_listening_mode if you have it, for any request to change how you listen: disable or turn off the wake word "
+                       "means mode always; enable or turn on the wake word means mode wake_word. Never decide yourself "
+                       "that it is already set: call the tool and report its result.")
+        words = getattr(self.assistant, "reply_max_words", None)
+        if isinstance(words, int) and words > 0:
+            out.append(f"This is spoken aloud. Answer in at most {words} words, plainly, with no lists or markup. A "
+                       "short answer is fine and is never padded. If there is more to say, stop and let the user ask.")
+        return out
+
+    def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
+        """``hosted``: this prompt may be sent to a hosted model (the default: leave out what must stay in the house)."""
         parts = [AGENT_SYSTEM, time.strftime("Now: %A %B %-d %Y, %-I:%M %p.")]
+        if not viewer.guest and not hosted:  # the member's name tells the local model who is asking; it never leaves the house
+            parts.append(f"Current user identity from the access policy: {viewer.profile}. "
+                         "This identity does not establish the speaker's voice identity.")
+        home_offered = getattr(self.assistant, "home", None) is not None
+        parts.append(HOME_NOTE if home_offered else OFFICE_ONLY_NOTE)
+        parts.extend(self._voice_lines())
         if prof := self.memory.profile(viewer):
             parts.append(f"Remembered about {viewer.profile}: {prof}")
         if items := self.memory.open_items(viewer):
@@ -259,7 +291,8 @@ class Agent:
         ctx = ToolContext(self.assistant, self.memory, self.user, self.memory._session or "", private=private,
                           no_store=no_store, turn_id=turn_id, guest=self.guest,
                           child=bool(getattr(getattr(self.assistant, "c", None), "child", False)))
-        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(viewer, command, t)},
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(
+                                              viewer, command, t, hosted=self.hosted is not None and not local_only)},
                                           {"role": "user", "content": command}]
         t.route["tools"] = []
         t.tool_results = []

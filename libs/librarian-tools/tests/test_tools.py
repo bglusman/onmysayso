@@ -174,3 +174,9 @@ def test_via_curl_escapes_newlines_and_reports_timeouts(monkeypatch):
         assert "TimeoutExpired" in str(e)
     else:
         raise AssertionError("a curl timeout must raise HaError")
+
+
+def test_the_clients_that_carry_a_credential_share_one_opener_that_follows_no_redirect():
+    from librarian_tools import audiobookshelf, ha, spotify
+
+    assert audiobookshelf.AbsClient.opener is ha.no_redirect_open and spotify.SpotifyClient.opener is ha.no_redirect_open

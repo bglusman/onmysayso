@@ -86,6 +86,9 @@ class _LLMHandler(BaseHTTPRequestHandler):
             return
 
         lower = last_user.lower()
+        if "listening mode" in lower and "set_listening_mode" in tools:
+            self._sse_tool("call_4", "set_listening_mode", {"mode": "wake_word" if "wake" in lower else "always"})
+            return
         if "turn on the office light" in lower and "office_light" in tools:
             self._sse_tool("call_1", "office_light", {"on": True})
             return
@@ -325,6 +328,8 @@ def _make_endpoint(
                 "attested_accounts": {
                     "@alice:example.org": {"person": "Alice", "ceiling": "adult"},
                     "@bob:example.org": {"person": "Bob", "ceiling": "adult"},
+                    "@sam:example.org": {"person": "Sam", "ceiling": "child"},
+                    "@gus:example.org": {"person": "Gus", "ceiling": "guest"},
                 },
             },
             {
@@ -1039,13 +1044,251 @@ def test_12_canary_utterance_and_clear_account_never_appear_in_logs(
     assert account_tag("@alice:example.org") in logged, "expected hashed account tag in logs"
 
 
+# ---------------------------------------------------------------------------- set_listening_mode (wake-word toggle)
+
+
+def _listening_case(tmp_path: Path, scenario: Any) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                assert (await s.hello("matrix-gw", "gw-secret-token"))["type"] == "hello.ok"
+                await scenario(s, local)
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()
+
+
+async def _identify(s: _WSSession, account: str) -> None:
+    await s.send({"type": "speaker.identify", "account": account, "score": 0.9, "method": "both"})
+    assert (await s.recv())["state"] == "identified"
+
+
+async def _say(s: _WSSession, tid: str, account: str, text: str, hint: str | None = None) -> list[Any]:
+    frame: dict[str, Any] = {"type": "turn.start", "turn_id": tid, "input": "text", "text": text,
+                             "speaker": {"account": account}}
+    if hint:
+        frame["privacy_hint"] = hint
+    await s.send(frame)
+    return await s.until("reply.done")
+
+
+def test_an_identified_adult_switches_the_listening_mode_with_one_frame_before_reply_done(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        out = await _say(s, "l1", "@alice:example.org", "the listening mode: wake word")
+        assert "set_listening_mode" in local.requests[-1]["tools"]
+        frames = [x for x in out if x["type"] == "listening.mode"]
+        assert frames == [{"type": "listening.mode", "turn_id": "l1", "mode": "wake_word"}]
+        assert out[-1]["type"] == "reply.done" and out.index(frames[0]) < len(out) - 1
+        assert m.parse_server(json.dumps(frames[0])) == m.ListeningMode("l1", "wake_word")
+        out = await _say(s, "l2", "@alice:example.org", "the listening mode: always")
+        assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["always"]
+
+    _listening_case(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("account,hint", [
+    ("@sam:example.org", None),      # a child
+    ("@gus:example.org", None),      # a guest ceiling
+    ("@alice:example.org", "guest"),  # an adult lowered to guest by the client hint
+])
+def test_children_guests_and_hinted_guests_are_not_offered_the_tool_and_send_no_frame(
+        tmp_path: Path, account: str, hint: str | None) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, account)
+        out = await _say(s, "l1", account, "the listening mode: wake word", hint)
+        assert "set_listening_mode" not in local.requests[-1]["tools"]
+        assert not [x for x in out if x["type"] == "listening.mode"]
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_an_unidentified_speaker_cannot_change_the_listening_mode(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        out = await _say(s, "l1", "@alice:example.org", "the listening mode: wake word")  # never identified
+        assert not [x for x in out if x["type"] == "listening.mode"]
+        assert all("set_listening_mode" not in r["tools"] for r in local.requests)
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_a_demoted_adult_cannot_change_the_listening_mode(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        for tid in ("d1", "d2"):  # two bad voice checks demote (demote_after_consecutive = 2)
+            await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": "hello there",
+                          "speaker": {"account": "@alice:example.org", "check": {"score": 0.05, "mixed": False}}})
+            await s.until("reply.done")
+        out = await _say(s, "l1", "@alice:example.org", "the listening mode: wake word")
+        assert not [x for x in out if x["type"] == "listening.mode"]
+        assert "set_listening_mode" not in local.requests[-1]["tools"]
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_dispatching_the_tool_is_refused_without_the_adult_decision() -> None:
+    """The dispatch gate stands on its own: a model that names the tool for a guest or child decision gets a refusal."""
+    from household.authority import dispatch_tool
+    from household.listening import ListeningRequest
+    from household.policy import decide_turn
+    from librarian_tools.tools import ToolContext
+
+    class _Assistant:
+        listening = ListeningRequest()
+
+    ctx = ToolContext(_Assistant(), None, "x", "s")  # type: ignore[arg-type]
+    for ceiling, user, hint in (("child", "Sam", False), ("guest", None, False), ("adult", "Alice", True),
+                                ("unknown", None, False)):
+        decision = decide_turn(ceiling=ceiling, user=user, mode="normal", guest_hint=hint)
+        assert dispatch_tool("set_listening_mode", {"mode": "wake_word"}, ctx, decision=decision).startswith("refused")
+    assert _Assistant.listening.requested is None
+    adult = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    assert dispatch_tool("set_listening_mode", {"mode": "sometimes"}, ctx, decision=adult).startswith("error")
+    assert dispatch_tool("set_listening_mode", {"mode": "always"}, ctx, decision=adult).startswith("ok")
+    assert _Assistant.listening.requested == "always"
+
+
+# ---------------------------------------------------------------------------- the call reports its listening mode
+
+
+async def _say_in_mode(s: _WSSession, tid: str, account: str, text: str, mode: str | None,
+                       max_words: int | None = None) -> list[Any]:
+    frame: dict[str, Any] = {"type": "turn.start", "turn_id": tid, "input": "text", "text": text,
+                             "speaker": {"account": account}}
+    if mode is not None:
+        frame["listening_mode"] = mode
+    if max_words is not None:
+        frame["reply_max_words"] = max_words
+    await s.send(frame)
+    return await s.until("reply.done")
+
+
+def test_the_model_is_told_the_listening_mode_the_call_reports(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        await _say_in_mode(s, "p1", "@alice:example.org", "hello there", "wake_word")
+        system = str(local.requests[-1]["messages"][0]["content"])
+        assert "Listening mode of this voice call right now: wake_word" in system
+        await _say_in_mode(s, "p2", "@alice:example.org", "hello there", "always")
+        assert "Listening mode of this voice call right now: always" in str(local.requests[-1]["messages"][0]["content"])
+        await _say_in_mode(s, "p3", "@alice:example.org", "hello there", None)  # an older client says nothing: no claim
+        assert "Listening mode of this voice call" not in str(local.requests[-1]["messages"][0]["content"])
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_asking_for_the_mode_the_call_is_already_in_changes_nothing_and_says_so(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        out = await _say_in_mode(s, "w1", "@alice:example.org", "the listening mode: wake word", "wake_word")
+        assert not [x for x in out if x["type"] == "listening.mode"]  # no frame: nothing changes
+        said = _text_of(out)
+        assert "no change" in said and "already in wake word mode" in said  # the tool's own truthful answer
+        out = await _say_in_mode(s, "w2", "@alice:example.org", "the listening mode: always", "wake_word")
+        assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["always"]  # a real change still goes out
+        assert "ok: listening mode will change" in _text_of(out)
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_a_sequence_of_disable_disable_enable_wake_word_over_the_websocket(tmp_path: Path) -> None:
+    """A model can answer 'already set' to every request without ever calling the tool. Plain commands are
+    handled by the core itself, with the mode the call reports, so a model that ignores the tool cannot get it wrong."""
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        out = await _say_in_mode(s, "o1", "@alice:example.org", "disable wake word", "wake_word")
+        assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["always"]  # changed, one frame
+        assert "always listening mode" in _text_of(out) and "already" not in _text_of(out)
+        out = await _say_in_mode(s, "o2", "@alice:example.org", "disable wake word", "always")  # the client now reports always
+        assert not [x for x in out if x["type"] == "listening.mode"]
+        assert "already in always listening mode" in _text_of(out)
+        out = await _say_in_mode(s, "o3", "@alice:example.org", "Enable wake word.", "always")
+        assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["wake_word"]
+        assert "wake word mode" in _text_of(out) and "already" not in _text_of(out)
+        out = await _say_in_mode(s, "o4", "@alice:example.org", "Disable weak word.", "wake_word")  # a common mishearing
+        assert [x["mode"] for x in out if x["type"] == "listening.mode"] == ["always"]
+        assert local.requests == []  # none of this reached the model
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_a_plain_listening_command_from_a_guest_or_unidentified_speaker_changes_nothing(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        out = await _say_in_mode(s, "g1", "@alice:example.org", "disable wake word", "wake_word")  # never identified
+        assert not [x for x in out if x["type"] == "listening.mode"]
+        await _identify(s, "@alice:example.org")
+        await s.send({"type": "turn.start", "turn_id": "g2", "input": "text", "text": "disable wake word",
+                      "speaker": {"account": "@alice:example.org"}, "privacy_hint": "guest", "listening_mode": "wake_word"})
+        assert not [x for x in await s.until("reply.done") if x["type"] == "listening.mode"]
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_the_word_limit_is_in_the_prompt_only_when_the_voice_client_asks_for_one(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+        await _say_in_mode(s, "r1", "@alice:example.org", "hello there", "always", 40)
+        assert "Answer in at most 40 words" in str(local.requests[-1]["messages"][0]["content"])
+        await _say_in_mode(s, "r2", "@alice:example.org", "hello there", "always")
+        assert "at most" not in str(local.requests[-1]["messages"][0]["content"])  # a text client is not asked to be brief
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_a_game_reply_is_marked_verbatim_and_an_ordinary_reply_is_not(tmp_path: Path) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                assert (await s.hello("matrix-gw", "gw-secret-token", room="!study:example.org"))["type"] == "hello.ok"
+                await _identify(s, "@alice:example.org")
+                out = await _say_in_mode(s, "v1", "@alice:example.org", "hello there", "always", 40)
+                assert out[-1].get("verbatim") is None
+                out = await _say_in_mode(s, "v2", "@alice:example.org", "Start solo game of questions now", "always", 40)
+                assert out[-1]["type"] == "reply.done" and out[-1]["verbatim"] is True
+                assert m.parse_server(json.dumps(out[-1])) == m.ReplyDone("v2", "complete", verbatim=True)
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()
+
+
+def test_a_verbatim_mark_is_keyed_by_account_and_turn_so_another_account_cannot_take_it(tmp_path: Path) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    _, cfg = _make_endpoint(tmp_path, local, ha)
+    try:
+        brain = cfg.brain
+        brain._verbatim[("@alice:example.org", "t-1")] = None  # type: ignore[attr-defined]
+        assert brain.take_verbatim("@bob:example.org", "t-1") is False  # type: ignore[attr-defined]
+        assert brain.take_verbatim(None, "t-1") is False  # type: ignore[attr-defined]
+        assert brain.take_verbatim("@alice:example.org", "t-1") is True  # type: ignore[attr-defined]
+        assert brain.take_verbatim("@alice:example.org", "t-1") is False  # type: ignore[attr-defined]  # once only
+    finally:
+        local.stop()
+        ha.stop()
+
+
 async def _identified(s: _WSSession, account: str, room: str | None = None) -> None:
     assert (await s.hello("matrix-gw", "gw-secret-token", room=room))["type"] == "hello.ok"
     await s.send({"type": "speaker.identify", "account": account, "score": 0.9, "method": "both"})
     assert (await s.recv())["state"] == "identified"
 
 
-async def _say(s: _WSSession, account: str, tid: str, text: str, score: float | None = None) -> list[Any]:
+async def _say_as(s: _WSSession, account: str, tid: str, text: str, score: float | None = None) -> list[Any]:
     speaker: dict[str, Any] = {"account": account}
     if score is not None:
         speaker["check"] = {"score": score, "mixed": False}
@@ -1071,9 +1314,9 @@ def test_the_hosted_judge_hears_only_a_solo_game_and_review_needs_an_adult(tmp_p
             cfg.brain._questions_judge = _Judge()
             async with _WSSession(app) as a:
                 await _identified(a, alice, room="!solo:example.org")
-                await _say(a, alice, "a1", "Start solo game of questions now")
-                await _say(a, alice, "a2", "Why is the sky blue?")
-                await _say(a, alice, "a3", "Who painted it that colour?")
+                await _say_as(a, alice, "a1", "Start solo game of questions now")
+                await _say_as(a, alice, "a2", "Why is the sky blue?")
+                await _say_as(a, alice, "a3", "Who painted it that colour?")
                 assert judged, "positive control: an adult's solo move reaches the hosted judge"
             judged.clear()
             async with _WSSession(app) as a, _WSSession(app) as b:
@@ -1085,18 +1328,18 @@ def test_the_hosted_judge_hears_only_a_solo_game_and_review_needs_an_adult(tmp_p
                                             (alice, a, "p4", "yes we know the rules, start"),
                                             (alice, a, "p5", "Why is the sea salty?"),
                                             (bob, b, "p6", "Who salted it?")):
-                    await _say(sock, who, tid, text)
+                    await _say_as(sock, who, tid, text)
                 game = cfg.brain.questions._get(("matrix-gw", "!pair:example.org"))
                 assert game.phase == "playing" and len(game.players) == 2
                 assert judged == [], "a shared game's moves stay local"
             cfg.brain.questions._review_sink = lambda exchanges: None
             async with _WSSession(app) as a:
                 await _identified(a, alice, room="!review:example.org")
-                reply = _text_of(await _say(a, alice, "r1", "Start a solo questions playtest"))
+                reply = _text_of(await _say_as(a, alice, "r1", "Start a solo questions playtest"))
                 assert "unavailable" not in reply.lower(), reply  # positive control: an adult is offered review
             async with _WSSession(app) as t:
                 await _identified(t, tina, room="!teen:example.org")
-                reply = _text_of(await _say(t, tina, "t1", "Start a solo questions playtest"))
+                reply = _text_of(await _say_as(t, tina, "t1", "Start a solo questions playtest"))
                 assert "unavailable for this account" in reply.lower(), reply
         finally:
             await cfg.brain.shutdown()
@@ -1119,15 +1362,15 @@ def test_a_demotion_on_one_connection_holds_on_another(tmp_path: Path) -> None:
             async with _WSSession(app) as a, _WSSession(app) as b:
                 await _identified(a, alice)
                 await _identified(b, alice)
-                await _say(b, alice, "b1", "turn on the office light")
+                await _say_as(b, alice, "b1", "turn on the office light")
                 assert len(ha.requests) == 1, "positive control: the second connection has the adult's authority"
                 ha.clear()
-                await _say(a, alice, "a1", "hi", score=0.05)
+                await _say_as(a, alice, "a1", "hi", score=0.05)
                 await a.send({"type": "turn.start", "turn_id": "a2", "input": "text", "text": "hi",
                               "speaker": {"account": alice, "check": {"score": 0.05, "mixed": False}}})
                 seen = await a.until("reply.done")
                 assert any(x.get("reason") == "demoted" for x in seen if isinstance(x, dict))
-                await _say(b, alice, "b2", "turn on the office light")
+                await _say_as(b, alice, "b2", "turn on the office light")
                 assert ha.requests == [], "the demoted account kept its authority on another connection"
                 await b.send({"type": "speaker.identify", "account": alice, "score": None, "method": "account"})
                 assert (await b.until("speaker.state"))[-1]["reason"] == "identify_refused"
@@ -1233,9 +1476,9 @@ def test_a_teens_or_childs_game_moves_never_reach_the_hosted_judge(tmp_path: Pat
             cfg.brain._questions_judge = _Judge()
             async with _WSSession(app) as s:
                 await _identified(s, kid, room="!kit:example.org")
-                await _say(s, kid, "k1", "Start solo game of questions now")
-                await _say(s, kid, "k2", "Why is the sky blue?")
-                await _say(s, kid, "k3", "Who painted it that colour?")
+                await _say_as(s, kid, "k1", "Start solo game of questions now")
+                await _say_as(s, kid, "k2", "Why is the sky blue?")
+                await _say_as(s, kid, "k3", "Who painted it that colour?")
                 game = cfg.brain.questions._get(("matrix-gw", "!kit:example.org"))
                 assert game.phase == "playing", "positive control: the moves were played"
                 assert judged == []

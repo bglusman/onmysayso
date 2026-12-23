@@ -1,0 +1,251 @@
+"""A voice call against the real core over its websocket: a scripted model, a recording Home Assistant, a fake library."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from household.brain import build_household_config
+from household.config import parse_config
+from web_client.server import create_app
+
+ALICE = "@alice:example.org"
+BAR = "media_player.test_bar"
+Step = list[tuple[Any, ...]]  # ("text", str) | ("call", name, args)
+
+
+class Server:
+    def __init__(self, answer: Callable[[str, str, Any], Any]) -> None:
+        """``answer(method, path, body)`` -> JSON to send, or (status, text), or a list of model steps for /v1."""
+        outer = self
+        self.seen: list[tuple[str, str, Any]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                return
+
+            def _go(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(raw) if raw else None
+                outer.seen.append((self.command, self.path, body))
+                out = answer(self.command, self.path, body)
+                status, kind, data = 200, "application/json", b""
+                if "/chat/completions" in self.path:
+                    kind, data = "text/event-stream", _sse(out)
+                elif isinstance(out, tuple):
+                    status, data = out[0], out[1].encode()
+                else:
+                    data = json.dumps(out).encode()
+                self.close_connection = True
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PATCH = _go
+
+        class Quiet(ThreadingHTTPServer):
+            daemon_threads = True
+
+        self.srv = Quiet(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+    def posts(self, part: str) -> list[Any]:
+        return [body for method, path, body in self.seen if method == "POST" and part in path]
+
+    def stop(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def _sse(steps: Step) -> bytes:
+    out = b""
+    for i, step in enumerate(steps):
+        delta: dict[str, Any] = {"content": step[1]} if step[0] == "text" else {"tool_calls": [
+            {"index": i, "id": f"c{i}", "type": "function", "function": {"name": step[1], "arguments": json.dumps(step[2])}}]}
+        out += f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n".encode()
+    return out + b"data: [DONE]\n\n"
+
+
+def tool_results(body: Any) -> list[str]:
+    msgs = body["messages"]
+    last = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+    return [m["content"] for m in msgs[last:] if m["role"] == "tool"]
+
+
+class HomeAssistant(Server):
+    def __init__(self) -> None:
+        self.fail: dict[str, tuple[int, str]] = {}
+        self.slow_s = 0.0
+        super().__init__(self._answer)
+
+    def _answer(self, method: str, path: str, body: Any) -> Any:
+        for part, failure in self.fail.items():
+            if part in path:
+                return failure
+        if path == "/api/states":
+            return [{"entity_id": "light.office_spots", "attributes": {"friendly_name": "Office Lights"}},
+                    {"entity_id": "lock.front", "attributes": {"friendly_name": "Front Door"}}]
+        if path.startswith("/api/states/"):
+            return {"state": "idle", "attributes": {}}
+        if path == "/api/services":
+            return [{"domain": "media_player"}, {"domain": "light"}, {"domain": "music_assistant"}]
+        if "conversation" in path:
+            time.sleep(self.slow_s)
+            return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Turned off the lights"}}, "data": {}}}
+        return []
+
+    @property
+    def asked(self) -> list[str]:
+        return [b["text"] for b in self.posts("/conversation/process")]
+
+
+BOOKS = {"b1": ("D: Heavy Water", "Neal Stephenson"), "b2": ("Piranesi", "Susanna Clarke"), "b3": ("The Big U", "Neal Stephenson"),
+         "b4": ("Jazz", "Toni Morrison")}
+
+
+class Library(Server):
+    """An Audiobookshelf with four books, two of them in progress."""
+
+    def __init__(self) -> None:
+        super().__init__(self._answer)
+
+    @staticmethod
+    def _item(i: str) -> dict[str, Any]:
+        return {"id": i, "libraryId": "lib", "mediaType": "book",
+                "media": {"metadata": {"title": BOOKS[i][0], "authorName": BOOKS[i][1]}}}
+
+    def _answer(self, method: str, path: str, body: Any) -> Any:
+        url = urlsplit(path)
+        if url.path.endswith("/search"):
+            q = parse_qs(url.query)["q"][0].lower()
+            return {"book": [{"libraryItem": self._item(i)} for i, (title, _) in BOOKS.items() if q in title.lower()]}
+        if url.path.endswith("/items-in-progress"):
+            return {"libraryItems": [self._item("b3"), self._item("b2")]}
+        if url.path.endswith("/items"):
+            limit = int(parse_qs(url.query)["limit"][0])
+            return {"results": [self._item(i) for i in list(BOOKS)[:limit]], "total": 149}
+        if url.path.endswith("/play"):
+            return {"currentTime": 0, "duration": 100,
+                    "audioTracks": [{"startOffset": 0, "duration": 100, "contentUrl": "/public/session/s/track/1"}]}
+        return {}
+
+    @property
+    def started(self) -> list[str]:
+        return [path.split("/")[3] for method, path, _ in self.seen if method == "POST" and path.endswith("/play")]
+
+
+class Call:
+    """One identified adult in a voice room. ``say`` returns the whole reply; ``events`` keeps (seconds, frame)."""
+
+    def __init__(self, app: Any) -> None:
+        self._app, self._in, self._out, self._n = app, asyncio.Queue(), asyncio.Queue(), 0
+        self.events: list[tuple[float, dict[str, Any]]] = []
+        self.waits: list[str] = []  # the interim lines of the last ``say``: spoken, but no part of the reply it returns
+
+    async def _send(self, obj: dict[str, Any]) -> None:
+        await self._in.put({"type": "websocket.receive", "text": json.dumps(obj)})
+
+    async def _recv(self) -> dict[str, Any]:
+        ev = await asyncio.wait_for(self._out.get(), 10)
+        return json.loads(ev["text"]) if ev.get("text") else ev
+
+    async def open(self) -> None:
+        await self._in.put({"type": "websocket.connect"})
+        self.task = asyncio.create_task(self._app({
+            "type": "websocket", "path": "/ws", "query_string": b"", "headers": [], "scheme": "ws", "subprotocols": [],
+            "client": ("127.0.0.1", 55000)}, self._in.get, self._out.put))
+        assert (await self._recv())["type"] == "websocket.accept"
+        await self._send({"type": "hello", "protocol": 1, "device_id": "gw", "token": "gw-tok", "client_kind": "satellite",
+                          "room": "!room:example.org", "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
+        assert (await self._recv())["type"] == "hello.ok"
+        await self._send({"type": "speaker.identify", "account": ALICE, "score": 0.9, "method": "both"})
+        assert (await self._recv())["state"] == "identified"
+
+    async def say(self, text: str, hint: str | None = None, *, voice: bool = False) -> str:
+        """``voice``: say it as the voice agent does, with the state of its call."""
+        self._n += 1
+        self.events, self.waits, started = [], [], time.monotonic()
+        await self._send({"type": "turn.start", "turn_id": f"t{self._n}", "input": "text", "text": text,
+                          "speaker": {"account": ALICE}, **({"privacy_hint": hint} if hint else {}),
+                          **({"listening_mode": "always", "reply_max_words": 40} if voice else {})})
+        said = ""
+        while True:
+            msg = await self._recv()
+            self.events.append((time.monotonic() - started, msg))
+            if msg.get("type") == "reply.text" and msg.get("interim"):
+                self.waits.append(msg["delta"])
+            elif msg.get("type") == "reply.text":
+                said += msg["delta"]
+            if msg.get("type") == "reply.done":
+                assert msg["reason"] == "complete", msg
+                return said
+
+    def at(self, text: str) -> float:
+        """When the reply (or a notify) first contained ``text``."""
+        said = ""
+        for when, msg in self.events:
+            said += msg.get("delta", "") if msg.get("type") == "reply.text" else msg.get("text") or ""
+            if text in said:
+                return when
+        raise AssertionError(f"{text!r} was never said")
+
+    async def close(self) -> None:
+        await self._in.put({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(self.task, 3)
+
+
+@asynccontextmanager
+async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAssistant | None = None,
+                     library: Library | None = None, music: dict[str, Any] | None = None, before: Callable[[Any], None] | None = None,
+                     caps: str | None = "all", **extra: Any) -> AsyncIterator[tuple[Call, HomeAssistant, Server]]:
+    """``model(request body)`` returns what the model streams for one completion. ``caps=None``: the default grant (no locks)."""
+    ha = ha or HomeAssistant()
+    llm = Server(lambda method, path, body: model(body))
+    raw: dict[str, Any] = {
+        "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 8.0,
+        "devices": [{"device_id": "gw", "token_sha256": hashlib.sha256(b"gw-tok").hexdigest(), "user": None, "ceiling": "unknown",
+                     "gateway": True, "attested_accounts": {ALICE: {"person": "Alice", "ceiling": "adult",
+                                                                         **({"caps": caps} if caps is not None else {})}}}],
+        "llm": {"url": f"{llm.url}/v1", "model": "stub"},
+        "ha": {"url": ha.url, "token": "ha-secret-token", "dry_run": False, "home_tool": True, "home_refresh_s": 60.0}, **extra}
+    if library is not None or music is not None:
+        raw["media"] = {"speakers": {"living room": BAR}, "default_room": "living room", "aliases": {"sonos": "living room"},
+                        "music": music if music is not None else {"backend": "music_assistant"},
+                        **({"audiobookshelf": {"enabled": True, "url": library.url, "token_env": "ABS_T", "library_id": "lib"}}
+                           if library is not None else {})}
+    cfg = build_household_config(parse_config(raw, environ={"ABS_T": "abs-secret-token", "SP_ID": "id", "SP_SECRET": "secret"}))
+    if before is not None:
+        before(cfg.brain)
+    call = Call(create_app(cfg))
+    await cfg.brain.startup()
+    try:
+        for _ in range(200):
+            if cfg.brain._home.names:
+                break
+            await asyncio.sleep(0.01)
+        await call.open()
+        try:
+            yield call, ha, llm
+        finally:
+            await call.close()
+    finally:
+        await cfg.brain.shutdown()
+        for server in (ha, llm, library):
+            if server is not None:
+                server.stop()

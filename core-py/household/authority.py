@@ -19,10 +19,15 @@ from typing import TYPE_CHECKING, Any, assert_never
 from librarian_programs.schema import PROGRAM_TOOL, program_schema
 from librarian_programs.types import ProgramLimits
 from librarian_tools.home import HOME_TOOL, HomeTool
-from librarian_tools.tools import BY_NAME, Tool, ToolContext, dispatch, offered
+from librarian_tools.media import MEDIA_TOOL, BookOffer, MediaTool
+from librarian_tools.media import changes as media_changes
+from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, went_wrong
+from librarian_tools.recipes import RECIPE_TOOL, RecipeTool
+from librarian_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
 if TYPE_CHECKING:
+    from household.listening import ListeningRequest
     from household.policy import TurnDecision
     from household.questions import RoomQuestions
 
@@ -116,6 +121,11 @@ TOOL_CAP: dict[str, Cap] = {
     "office_light": Cap.DEVICE_CONTROL,
     "ha_state": Cap.DEVICE_CONTROL,
     HOME_TOOL: Cap.DEVICE_CONTROL,
+    # Speakers are devices, so only a turn the speaker made private withholds them. A search that would reach a streaming
+    # provider is refused inside the tool (``may_send_out``) without WEB_EGRESS or once the conversation holds private content.
+    MEDIA_TOOL: Cap.DEVICE_CONTROL,
+    # A dish name leaves the house (TheMealDB), so it is web egress: no child, no private turn.
+    RECIPE_TOOL: Cap.WEB_EGRESS,
     PROGRAM_TOOL: Cap.DEVICE_CONTROL,
     "weather": Cap.LOCAL_ANSWER,
     "web_search": Cap.WEB_EGRESS,
@@ -125,12 +135,28 @@ TOOL_CAP: dict[str, Cap] = {
     "forget": Cap.MEMORY_WRITE,
     "get_time": Cap.LOCAL_ANSWER,
     "questions_game": Cap.LOCAL_ANSWER,
+    # Session state only (how this call listens). The cap is not what limits it: ``may_set_listening`` (adult only) is.
+    "set_listening_mode": Cap.DEVICE_CONTROL,
 }
 TIMER_TOOLS: frozenset[str] = frozenset(name for name, cap in TOOL_CAP.items() if cap == Cap.TIMERS)
-REFUSED_PRIVATE_TIMER = "refused: timers are not available on a private or off-the-record turn"
-REFUSED_PRIVATE_PROGRAM = "refused: programs are not available on a private or off-the-record turn"
+REFUSED_PRIVATE_TIMER = Failed("refused: timers are not available on a private or off-the-record turn",
+                               "timers are not available on a private or off-the-record turn")
+REFUSED_PRIVATE_PROGRAM = Failed("refused: programs are not available on a private or off-the-record turn",
+                                 "programs are not available on a private or off-the-record turn")
 REFUSED_PRIVATE_NETWORK = "refused: this conversation holds private content, so nothing may leave the house"
 UNNAMED_TIMER = " It has no name, so refer to it by its length."
+
+
+def may_change(name: str, args: dict[str, Any]) -> bool:
+    """Whether this call is there to change something, as the tool itself declares. The home tool counts as one: only
+    its answer tells. So does an unknown tool: a model that called it wanted something done."""
+    if name in BY_NAME:
+        return BY_NAME[name].changes
+    if name == "questions_game":
+        from household.questions import changes as game_changes
+        return game_changes(args)
+    declared = {MEDIA_TOOL: media_changes, RECIPE_TOOL: lambda _: False}.get(name)
+    return declared is None or declared(args)
 
 
 def cap_for_tool(name: str) -> Cap:
@@ -160,6 +186,41 @@ class _QuestionsOffer:
         return QUESTION_SCHEMA
 
 
+class _ListeningOffer:
+    name: str = "set_listening_mode"
+
+    def schema(self) -> dict[str, Any]:
+        from household.listening import LISTENING_SCHEMA
+        return LISTENING_SCHEMA
+
+
+class _MediaOffer:
+    name: str = MEDIA_TOOL
+
+    def __init__(self, media: MediaTool) -> None:
+        self._media = media
+
+    def schema(self) -> dict[str, Any]:
+        return self._media.schema()
+
+
+class _RecipeOffer:
+    name: str = RECIPE_TOOL
+
+    def __init__(self, recipes: RecipeTool) -> None:
+        self._recipes = recipes
+
+    def schema(self) -> dict[str, Any]:
+        return self._recipes.schema()
+
+
+def may_set_listening(decision: TurnDecision) -> bool:
+    """Only an identified, listed adult changes how a call listens: the adult profile is reached only through a named
+    person, and a guest hint, a demotion or an unknown voice lowers it. Checked when offering AND when dispatching."""
+    return (decision.profile is ProfileName.ADULT and decision.person is not None and not decision.guest
+            and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
+
+
 class _ProgramToolOffer:
     """Offered tool adapter for ``run_program`` matching the ``.name`` / ``.schema()`` surface of ``Tool``."""
 
@@ -178,9 +239,12 @@ def offered_tools(
     home: HomeTool | None = None,
     programs: ProgramLimits | None = None,
     questions: RoomQuestions | None = None,
-) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer]:
+    listening: ListeningRequest | None = None,
+    media: MediaTool | None = None,
+    recipes: RecipeTool | None = None,
+) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer]:
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
-    out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer] = [
+    out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer] = [
         t for t in offered(decision.holds_private, decision.child)
         if decision.allows(cap_for_tool(t.name)) and not (decision.private_turn and t.name in TIMER_TOOLS)
     ]
@@ -191,6 +255,12 @@ def offered_tools(
         out.append(_ProgramToolOffer(programs))
     if questions is not None and not decision.private_turn and not decision.guest:
         out.append(_QuestionsOffer())
+    if listening is not None and may_set_listening(decision):
+        out.append(_ListeningOffer())
+    if media is not None and not decision.private_turn and decision.allows(cap_for_tool(MEDIA_TOOL)):
+        out.append(_MediaOffer(media))
+    if recipes is not None and not decision.holds_private and not decision.child and decision.allows(cap_for_tool(RECIPE_TOOL)):
+        out.append(_RecipeOffer(recipes))
     return out
 
 
@@ -206,12 +276,67 @@ def dispatch_tool(
     decision: TurnDecision,
     still_valid: Callable[[], bool] = _always_valid,
 ) -> str:
+    """Run one call through the checks and see that its result says what happened: a refusal or an error of a call that is
+    there to change something is a ``Failed``, and one that only looks can fail to change nothing."""
+    out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid)
+    if not may_change(name, args):
+        return str(out) if isinstance(out, Failed) else out
+    if isinstance(out, (Outcome, Looked)) or not went_wrong(out):
+        return out
+    if out.startswith(("error: unknown tool", "error: missing argument")):
+        return Malformed(out)
+    return Failed(out, "I'm not allowed to do that on this turn" if out.startswith("refused") else "")
+
+
+def _checked_dispatch(
+    name: str, args: dict[str, Any], ctx: ToolContext, *, decision: TurnDecision, still_valid: Callable[[], bool],
+) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     if name == "questions_game":
         if decision.private_turn or decision.guest or not still_valid():
             return "refused: game requires a verified player on a normal turn"
         game = getattr(ctx.assistant, "questions", None)
         return game.run(args) if game is not None else "refused: no verified game room"
+    if name == "set_listening_mode":
+        listening: ListeningRequest | None = getattr(ctx.assistant, "listening", None)
+        if listening is None or not may_set_listening(decision):
+            return Failed("refused: only an identified adult can change the listening mode",
+                          "only an adult I recognize can change the listening mode")
+        if not still_valid():
+            return "refused: speaker identity was withdrawn"
+        return listening.run(args)
+    if name == MEDIA_TOOL:
+        if not decision.allows(cap_for_tool(name)):
+            return f"refused: {name} is not permitted for this turn"
+        if decision.private_turn:
+            return Failed("refused: speaker media is not available on a private or off-the-record turn",
+                          "I can't use the speakers on a private or off-the-record turn")
+        if not still_valid():
+            return "refused: speaker identity was withdrawn"
+        media: MediaTool | None = getattr(ctx.assistant, "media", None)
+        if media is None:
+            return f"error: unknown tool {name!r}"
+        out = media.run(args, room_hint=getattr(ctx.assistant, "room", None),
+                         may_play_audiobooks=decision.profile == ProfileName.ADULT and not decision.guest,
+                         # speakers and books are local; a music search is not
+                         may_send_out=not decision.holds_private and decision.allows(Cap.WEB_EGRESS),
+                         said=getattr(ctx.assistant, "said", ""), about_books=getattr(ctx.assistant, "about_books", False))
+        if isinstance(out, BookOffer):
+            ctx.assistant.offered_books = True
+        return out
+    if name == RECIPE_TOOL:
+        if not decision.allows(cap_for_tool(name)):
+            return f"refused: {name} is not permitted for this turn"
+        if decision.child:
+            return "refused: recipes are not available on a child turn (the dish name leaves the house)"
+        if decision.holds_private:
+            return REFUSED_PRIVATE_NETWORK
+        if not still_valid():
+            return "refused: speaker identity was withdrawn"
+        recipes: RecipeTool | None = getattr(ctx.assistant, "recipes", None)
+        if recipes is None:
+            return f"error: unknown tool {name!r}"
+        return recipes.run(args, opener=ctx.opener)[:RESULT_MAX_CHARS]
     if name == HOME_TOOL:
         cap = cap_for_tool(name)
         if not decision.allows(cap):
@@ -251,7 +376,7 @@ def dispatch_tool(
     if name == "set_timer" and decision.holds_private and args.get("label"):
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
         out = dispatch(name, {**args, "label": ""}, ctx)
-        return out if out.startswith("error") else out + UNNAMED_TIMER
+        return Changed(out + UNNAMED_TIMER, out.said) if isinstance(out, Changed) else out
     return dispatch(name, args, ctx)
 
 

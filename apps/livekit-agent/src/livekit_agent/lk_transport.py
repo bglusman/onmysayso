@@ -58,6 +58,19 @@ class LiveKitTransport(Transport):
                 if pub.track is not None:
                     self._on_track(pub.track, pub, p)
 
+    async def roster(self) -> list[Speaker | None]:
+        """Everyone in the room but the agent, with or without a published microphone (None: not explained)."""
+        out: list[Speaker | None] = []
+        for p in list(self._room.remote_participants.values()):
+            if p.identity == self._agent:
+                continue
+            try:
+                out.append(await self._resolve(p.identity))
+            except Exception as e:  # noqa: BLE001 - an unresolvable participant counts as not an adult
+                log.error("cannot resolve participant: %s", type(e).__name__)
+                out.append(None)
+        return out
+
     async def leave(self) -> None:
         if self._attached:
             self._attached = False

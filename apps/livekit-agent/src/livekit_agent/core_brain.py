@@ -14,6 +14,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -36,6 +37,10 @@ SPOKEN_ERRORS: dict[str, str] = {
     "core_old": "The Librarian core needs an update before I can answer here.",
     "not_identified": "I couldn't verify your account with the Librarian core.",
 }
+
+
+# Called with (account, kind, text, label, duration_s) when the core announces something outside a turn.
+NotifySink = Callable[[str, str, str, str | None, int | None], None]
 
 
 class CoreProtocolError(RuntimeError):
@@ -104,8 +109,14 @@ class _CoreClient:
         self._last_turn_id: str | None = None
         self._demoted = False
         self._identified = False
+        self._listening_frame: tuple[str, str] | None = None  # (turn_id, mode) from a ``listening.mode`` frame
+        self.listening_request: str | None = None  # set once a turn completes; taken by ``CoreBrain.take_listening_mode``
         self._limit: str | None = "restricted"  # until a turn says otherwise
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
+        self.notify_sink: NotifySink | None = None  # where a ``notify`` frame goes (the voice core speaks it into the call)
+        self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
+        self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
+        self._done_verbatim = False
 
     @property
     def last_turn_id(self) -> str | None:
@@ -307,7 +318,18 @@ class _CoreClient:
             if not isinstance(data.get("turn_id"), str) or not isinstance(data.get("reason"), str):
                 return False
             if self._turn_q is not None and data["turn_id"] == self._active_turn_id:
+                if data.get("verbatim") is True:
+                    self._done_verbatim = True
                 self._turn_q.put_nowait(data)
+            return True
+        if mtype == "notify":
+            return self._dispatch_notify(data)
+        if mtype == "listening.mode":
+            turn_id, mode = data.get("turn_id"), data.get("mode")
+            if not isinstance(turn_id, str) or mode not in m.LISTENING_MODES:
+                return False
+            if turn_id == self._active_turn_id:
+                self._listening_frame = (turn_id, mode)
             return True
         if mtype == "error":
             if not isinstance(data.get("code"), str):
@@ -319,11 +341,36 @@ class _CoreClient:
             elif self._turn_q is not None and data.get("turn_id") in (self._active_turn_id, None):
                 self._turn_q.put_nowait(data)
             return True
-        # Other server messages (mode, transcript.final, notify, future types) are ignored.
+        # Other server messages (mode, transcript.final, future types) are ignored.
+        return True
+
+    def _dispatch_notify(self, data: dict[str, Any]) -> bool:
+        """A server-initiated ``notify`` (a timer is due, an announcement): hand it to the voice core to speak. A frame
+        that is malformed is refused like any other; a notify with nowhere to go is logged by id only and dropped."""
+        kind, nid, text = data.get("kind"), data.get("notify_id"), data.get("text")
+        label, duration = data.get("label"), data.get("duration_s")
+        if (kind not in m.NOTIFY_KINDS or not isinstance(nid, str) or not isinstance(text, str) or not text.strip()
+                or not (label is None or isinstance(label, str))
+                or not (duration is None or (isinstance(duration, int) and not isinstance(duration, bool)))):
+            return False
+        if nid in self._seen_notify:
+            return True
+        self._seen_notify = [*self._seen_notify, nid][-32:]
+        sink = self.notify_sink
+        if sink is None:
+            log.warning("core notify id=%s acct=%s dropped: nothing to speak it", nid, account_tag(self._account))
+            return True
+        log.info("core notify id=%s kind=%s acct=%s", nid, kind, account_tag(self._account))
+        try:
+            sink(self._account, str(kind), text, label, duration)
+        except Exception as exc:  # noqa: BLE001 - a failing announcement must not close the gateway connection
+            log.warning("core notify id=%s sink failed: %s", nid, type(exc).__name__)
         return True
 
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
-                   limit: str | None = "keep") -> str:
+                   listening_mode: str | None = None, reply_max_words: int | None = None,
+                   limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
+                   on_interim: Callable[[str], None] | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
         async with self._turn_lock:
             if limit != "keep":  # under the lock: a queued turn must not change the one being sent
@@ -349,12 +396,17 @@ class _CoreClient:
             self._turn_seq += 1
             turn_id = f"t-{self._turn_seq}"
             self._last_turn_id = turn_id
+            self._listening_frame = None
+            self.listening_request = None
 
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None)
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
+                                      listening_mode=listening_mode, reply_max_words=reply_max_words,
                                       privacy_hint=self._limit)
+            self._done_verbatim = False
+            self.last_verbatim = False
 
             turn_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             self._active_turn_id = turn_id
@@ -374,8 +426,21 @@ class _CoreClient:
                     if item is None:
                         raise _CoreConnectionError("connection closed mid-turn")
                     mtype = item["type"]
-                    if mtype == "reply.text":
+                    if mtype == "reply.text" and item.get("interim") is True:
+                        # Said while a tool runs, no part of the reply. With nobody to speak it now it is dropped.
+                        if on_interim is not None:
+                            try:
+                                on_interim(item["delta"])
+                            except Exception as exc:  # noqa: BLE001 - a failing early-speech hook must not end the turn
+                                log.warning("core turn=%s on_interim failed: %s", turn_id, type(exc).__name__)
+                    elif mtype == "reply.text":
                         parts.append(item["delta"])
+                        if on_delta is not None:
+                            try:
+                                on_delta(item["delta"])
+                            except Exception as exc:  # noqa: BLE001 - a failing early-speech hook must not end the turn
+                                log.warning("core turn=%s on_delta failed: %s", turn_id, type(exc).__name__)
+                                on_delta = None
                     elif mtype == "reply.done":
                         reason = item["reason"]
                         log.info(
@@ -386,6 +451,9 @@ class _CoreClient:
                             check.score if check is not None else None,
                         )
                         if reason == "complete":
+                            self.last_verbatim = self._done_verbatim
+                            if self._listening_frame is not None and self._listening_frame[0] == turn_id:
+                                self.listening_request = self._listening_frame[1]
                             # A completed game turn can deliberately contain no reply.text:
                             # the umpire stays silent after a valid question.
                             return "".join(parts).strip()
@@ -457,6 +525,9 @@ class CoreBrain:
     """``Brain`` implementation backed by ``core-py`` over gateway WebSockets (one connection per ``(room, account)``)."""
 
     accepts_check = True
+    accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
+    accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
+    accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
 
     def __init__(
         self,
@@ -473,6 +544,7 @@ class CoreBrain:
         self._owns_session = session is None
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
+        self._notify_sink: NotifySink | None = None
 
     def __repr__(self) -> str:
         room_tag = account_tag(self._room) if self._room else "-"
@@ -497,7 +569,22 @@ class CoreBrain:
         if client is None:
             client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session)
             self._clients[account_key] = client
+        client.notify_sink = self._notify_sink
         return client
+
+    def set_notify_sink(self, sink: NotifySink | None) -> None:
+        """Where the core's server-initiated ``notify`` frames (a timer is due) go: the voice core, which speaks them."""
+        self._notify_sink = sink
+        for client in self._clients.values():
+            client.notify_sink = sink
+
+    def take_verbatim(self, identity: str) -> bool:
+        """True once if the account's last reply is a game ruling or score that must be spoken whole."""
+        client = self._clients.get(identity.strip().lower())
+        if client is None:
+            return False
+        flag, client.last_verbatim = client.last_verbatim, False
+        return flag
 
     def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
         return self._last_turns.get(identity.strip().lower())
@@ -509,7 +596,13 @@ class CoreBrain:
         access: TurnAccess,
         *,
         check: TurnCheck | None = None,
+        listening_mode: str | None = None,
+        reply_max_words: int | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        on_interim: Callable[[str], None] | None = None,
     ) -> str:
+        """``listening_mode`` and ``reply_max_words`` are what the voice call is doing now and how long a reply may run:
+        they go to the core as they are, so it can state the mode truthfully and keep the answer short."""
         del history  # core-py owns conversation history
         account_key = (access.person or "").strip().lower()
         if not account_key:
@@ -517,8 +610,11 @@ class CoreBrain:
             return SPOKEN_ERRORS["not_identified"]
 
         client = self._client_for(account_key)
+        client.listening_request = None  # never carry a request over from an earlier turn
+        client._listening_frame = None
         try:
-            out = await client.turn(text, check, limit=_limit_for(access))
+            out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
+                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             log.error("core protocol error at %s: %s", self._cfg.url, exc)
             return SPOKEN_ERRORS["core_old"]
@@ -532,6 +628,16 @@ class CoreBrain:
         if client.last_turn_id is not None:
             self._last_turns[account_key] = (account_key, client.last_turn_id)
         return out
+
+    def take_listening_mode(self, identity: str) -> str | None:
+        """The listening mode the core asked for on this account's last completed turn, once (None if none)."""
+        client = self._clients.get(identity.strip().lower())
+        if client is None:
+            return None
+        mode, client.listening_request = client.listening_request, None
+        if client._demoted or not client._identified:
+            return None  # the account lost its identification since: whatever the core said, do not act on it
+        return mode
 
     async def game_timeout(self, identity: str) -> str:
         """Report a completed silence interval on an existing gateway connection."""

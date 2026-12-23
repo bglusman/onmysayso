@@ -21,6 +21,7 @@ from web_client.server import create_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from household.questions import FIRST_REPLIES
 from household.authority import REFUSED_PRIVATE_PROGRAM, REFUSED_PRIVATE_TIMER, dispatch_tool, offered_tools
 from household.brain import build_household_config
 from household.config import parse_config
@@ -272,7 +273,7 @@ def test_a_game_that_starts_with_private_context_stays_local(tmp_path: Path) -> 
         async with _WSSession(house.app) as s:
             await join(s, ALICE)
             await say(s, SECRET, "private", account=ALICE)
-            assert "Librarian asks" in await say(s, "Would you like to play a game of questions?", account=ALICE)
+            assert await say(s, "Would you like to play a game of questions?", account=ALICE) in FIRST_REPLIES
             _forget_context(house)
             await say(s, "Who painted it that colour?", account=ALICE)
             assert len(house.brain.questions._get(("gw", "!r:example.org")).recent_moves) >= 2 and judge.heard == []
@@ -657,12 +658,12 @@ def test_an_explicitly_private_turn_still_refuses_timers_programs_and_the_game(t
             await join(s, ALICE)
             if private_before:
                 await say(s, SECRET, "private", account=ALICE)
-            assert REFUSED_PRIVATE_TIMER in await say(s, "timer", hint, account=ALICE)
+            assert REFUSED_PRIVATE_TIMER.said in await say(s, "timer", hint, account=ALICE)
             offered = house.local.turns[-2][1]
             assert "home_assistant" in offered
             assert not offered & ({"set_timer", "run_program", "questions_game"} | NETWORK_TOOLS)
-            assert REFUSED_PRIVATE_PROGRAM in await say(s, "routine", hint, account=ALICE)
-            assert "refused" in await say(s, "play", hint, account=ALICE)
+            assert REFUSED_PRIVATE_PROGRAM.said in await say(s, "routine", hint, account=ALICE)
+            assert "not allowed" in await say(s, "play", hint, account=ALICE)
             assert "refused" in await say(s, "search", hint, account=ALICE)
             assert web == [] and house.labels() == []
             assert not house.brain.questions.exists(("gw", "!r:example.org"))

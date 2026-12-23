@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 import stat as stat_module
 import time
@@ -18,6 +20,31 @@ from librarian_voice.transport.types import SAMPLE_RATE
 log = logging.getLogger(__name__)
 
 RETENTION_S = 7 * 86400
+DIR_ENV, ACCOUNT_ENV = "LIBRARIAN_RAW_AUDIO_DIR", "LIBRARIAN_RAW_AUDIO_ACCOUNT"
+
+
+@dataclass(frozen=True)
+class RecordingStatus:
+    """Whether whole-call recording will run. ``line`` is safe to log: the account only ever appears as a short hash.
+    ``error`` is set when the settings contradict each other (a directory but no account records nothing)."""
+
+    enabled: bool
+    line: str
+    error: str | None = None
+
+
+def recording_status(directory: str | None, account: str | None) -> RecordingStatus:
+    """What the two recording settings add up to. Both are needed: the directory alone silently records nothing."""
+    d, a = (directory or "").strip(), (account or "").strip()
+    if d and not a:
+        err = f"{DIR_ENV} is set but {ACCOUNT_ENV} is not: no call will be recorded. Set {ACCOUNT_ENV} to the consenting adult's account"
+        return RecordingStatus(False, f"call recording OFF (misconfigured): {err}", err)
+    if a and not d:
+        return RecordingStatus(False, f"call recording OFF: {ACCOUNT_ENV} is set but {DIR_ENV} is not")
+    if not d:
+        return RecordingStatus(False, "call recording OFF (not configured)")
+    tag = hashlib.sha256(a.encode("utf-8")).hexdigest()[:12]
+    return RecordingStatus(True, f"call recording ON for 1 account (acct={tag})")
 KEEP_MARKER = "keep"  # a file of this name in a call directory holds it until removed (e.g. training not finished)
 # The names this module creates. Retention deletes nothing else, whatever the configured directory also holds.
 _RECORDED = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}"

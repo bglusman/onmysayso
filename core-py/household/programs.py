@@ -18,6 +18,7 @@ from librarian_programs.registry import ActiveProgramRegistry
 from librarian_programs.schema import PROGRAM_TOOL
 from librarian_programs.types import ClockFn, ProgramLimits, WaitFn
 from librarian_tools.home import HomeTool
+from librarian_tools.outcome import Failed, Looked, Malformed, Outcome, Untried
 from librarian_tools.tools import ToolContext
 
 from household.authority import cap_for_tool, dispatch_tool, offered_tools
@@ -64,7 +65,10 @@ class CoreHostTools:
         decision: TurnDecision,
         home: HomeTool | None = None,
         still_valid: Callable[[], bool] = _always_valid,
+        made: list[tuple[str, dict[str, Any], str]] | None = None,
     ) -> None:
+        """``made``: gets every nested call with its result, for judging what the program really changed."""
+        self._made = made
         self._ctx = ctx
         self._decision = decision
         self._home = home if home is not None else getattr(ctx.assistant, "home", None)
@@ -84,13 +88,16 @@ class CoreHostTools:
         """Execute a nested tool call through ``dispatch_tool`` using the turn's own ``ToolContext``."""
         if name == PROGRAM_TOOL:
             return "refused: run_program cannot call itself"
-        return dispatch_tool(
+        out = dispatch_tool(
             name,
             args,
             self._ctx,
             decision=self._decision,
             still_valid=self._still_valid,
         )
+        if self._made is not None:
+            self._made.append((name, args, out))
+        return out
 
 
 class TurnPrograms:
@@ -112,6 +119,17 @@ class TurnPrograms:
         self._cancel = cancel
         self._clock = clock
         self._wait_fn = wait_fn
+        self.made: list[tuple[str, dict[str, Any], str]] = []  # the nested calls of this turn's programs, until taken
+        self.on_sleep: Callable[[float], None] | None = None  # hears each sleep as it starts
+
+    def take_made(self) -> list[tuple[str, dict[str, Any], str]]:
+        made, self.made = self.made, []
+        return made
+
+    def _wait(self, event: threading.Event, seconds: float) -> bool:
+        if self.on_sleep is not None and not event.is_set():
+            self.on_sleep(seconds)
+        return event.wait(seconds) if self._wait_fn is None else self._wait_fn(event, seconds)
 
     def run(
         self,
@@ -129,6 +147,7 @@ class TurnPrograms:
             decision=decision,
             home=getattr(ctx.assistant, "home", None),
             still_valid=still_valid,
+            made=self.made,
         )
         cancel_event = threading.Event()
         if self._cancel is not None:
@@ -138,11 +157,14 @@ class TurnPrograms:
             kw: dict[str, Any] = {}
             if self._clock is not None:
                 kw["clock"] = self._clock
-            if self._wait_fn is not None:
-                kw["wait_fn"] = self._wait_fn
-            result = run_program(code, host, self.limits, cancel_event, **kw)
+            result = run_program(code, host, self.limits, cancel_event, wait_fn=self._wait, **kw)
         finally:
             self.registry.unregister(self.key, token)
             if self._cancel is not None:
                 self._cancel.remove_listener(cancel_event)
-        return result.to_tool_result()
+        text = result.to_tool_result()
+        if result.ok:
+            return Looked(text)  # what it changed is known from its own calls
+        tried = any(isinstance(out, Outcome) and not isinstance(out, Untried) for _, _, out in self.made)
+        kind = Failed if tried else Malformed if result.error_code == "syntax_error" else Untried
+        return kind(text, "that stopped before it was finished")

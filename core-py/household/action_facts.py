@@ -1,0 +1,120 @@
+"""What the tools did in one turn, and what the core says when a change failed. The model's English is never judged.
+
+All from facts (``librarian_tools.outcome``: a tool states whether it changed something, failed or cannot tell):
+
+- Something failed: the closing reply is ``report``, from the tools' own sentences. The model's closing words are dropped, unless
+  nothing was even attempted (not found, turned down first, malformed): then they follow the report.
+- A failure is told unless (1) the same call works later, (2) the call was malformed and the same tool (any, if there was no such tool)
+  gives a result that is no error in a later step, or (3) it was the core's own plain switch, before the model had the turn, and the home
+  tool changes something later. Nothing guesses whether a different call made up for it.
+- Nothing was changed or attempted, although the turn has a word of this home or of the media skill in it or a call was tried in vain:
+  the reply is held and the model must choose once, between a tool and ``no_action`` ("I am only talking"). After ``no_action``, or when it does
+  not choose, the held words are spoken unchanged.
+- Otherwise the model's words are spoken as they are.
+
+Known and accepted: a model that chooses ``no_action`` while it claims an action is believed. So is one that claims more than its
+successful calls did, and one that claims an action in a turn with none of those words in it ("turn it off"). Words written before a
+call that only looks something up are spoken at once. A request that found
+nothing or failed, and that the model then words differently, is still told before what worked: one honest sentence too many.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from librarian_tools.home import HOME_TOOL, UNANSWERED
+from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, Unsure, Untried, went_wrong
+
+from household.authority import may_change
+
+NO_ACTION = "no_action"
+NO_ACTION_SCHEMA: dict[str, Any] = {"type": "function", "function": {
+    "name": NO_ACTION, "description": "Nothing is to be done: I am only talking or answering.",
+    "parameters": {"type": "object", "properties": {}}}}
+CHOOSE = ("The user has not heard that yet, and nothing in the home was changed in this turn. If the user asked for something to be done, "
+          "call the tool that does it now. If you are only talking or answering, call no_action: your words are then said as they are.")
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(w.removesuffix("s") for w in re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _same(name: str, args: dict[str, Any]) -> tuple[Any, ...]:
+    """Equal for two calls that differ in nothing but case, spacing and "the" (and a flag the home tool no longer has)."""
+    return name, *((k, [w for w in str(v).casefold().split() if w != "the"]) for k, v in sorted(args.items())
+                   if (name, k) != (HOME_TOOL, "change"))
+
+
+@dataclass(frozen=True)
+class _Failure:
+    name: str
+    args: dict[str, Any]
+    out: Failed
+    step: int  # 0: the core's own attempt
+    after_words: bool  # something had been said by then
+
+    def cleared_by(self, name: str, args: dict[str, Any], out: str, step: int) -> bool:
+        """``out`` is no error."""
+        return (_same(name, args) == _same(self.name, self.args)
+                or isinstance(self.out, Malformed) and step > self.step and (name == self.name or self.out.startswith("error: unknown tool"))
+                or self.step == 0 and name == HOME_TOOL and isinstance(out, Changed))
+
+
+@dataclass
+class TurnFacts:
+    command: str
+    concerns: bool  # the turn has a word of this home, or of a skill that changes things, in it
+    step: int = 0
+    spoken: str = ""
+    called: bool = False  # something was changed, or a change was attempted
+    asked: bool = False  # the model was already made to choose
+    changed: list[Changed] = field(default_factory=list)
+    failed: list[_Failure] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, command: str, phrases: Iterable[str]) -> TurnFacts:
+        said = _words(command)
+        return cls(command, any(_words(p) <= said for p in phrases))
+
+    @property
+    def must_choose(self) -> bool:
+        return (self.concerns or bool(self.failed)) and not self.called and not self.asked
+
+    @property
+    def holds(self) -> bool:
+        """What the model writes now may turn out not to be said."""
+        return bool(self.failed) or self.must_choose
+
+    @property
+    def nothing_tried(self) -> bool:
+        return not self.changed and all(isinstance(f.out, Untried) for f in self.failed)
+
+    def add(self, name: str, args: dict[str, Any], out: str) -> None:
+        if isinstance(out, Failed):
+            self.failed.append(_Failure(name, args, out, self.step, bool(self.spoken.strip())))
+            self.called = self.called or not isinstance(out, Untried)
+            return
+        self.called = self.called or isinstance(out, Changed) or (may_change(name, args) and not isinstance(out, Looked))
+        if isinstance(out, Changed):
+            self.changed.append(out)
+        if not went_wrong(out):
+            self.failed = [f for f in self.failed if not f.cleared_by(name, args, out, self.step)]
+
+    def report(self, running: tuple[str, dict[str, Any]] | None = None) -> str:
+        """What did not happen and then what did, "" when nothing failed. ``running``: a call that has not answered."""
+        failed: list[Outcome] = [f.out for f in self.failed]
+        after_words = any(f.after_words for f in self.failed)
+        if running is not None and may_change(*running):
+            failed.append(Unsure("", UNANSWERED if running[0] == HOME_TOOL else ""))
+            after_words = after_words or bool(self.spoken.strip())
+        if not failed:
+            return ""
+        heard = _words(f"{self.command} {self.spoken} the and")
+        worked = {o.name for o in self.changed}  # not to be named as failed too: "that didn't work for X. X did change."
+        told = dict.fromkeys([*(o.tell(lambda n: _words(n) <= heard and n not in worked, among=bool(self.changed)) for o in failed),
+                              *(o.tell(lambda n: _words(n) <= heard) for o in self.changed)])
+        first, *rest = [t.rstrip(".") for t in told]
+        return " ".join([f"{'Oh, whoops' if after_words else 'Sorry'}, {first}.", *(f"{t[0].upper()}{t[1:]}." for t in rest)])

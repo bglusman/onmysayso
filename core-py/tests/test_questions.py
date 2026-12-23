@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.authority import dispatch_tool, offered_tools
 from household.policy import decide_turn
-from household.questions import Questions, RoomQuestions, TennisScore, ai_question, parse_generated_question
+from household.questions import FIRST_REPLIES, Questions, RoomQuestions, TennisScore, ai_question, parse_generated_question
 
 START_NOTICE = "You have 8 seconds to start speaking on your turn before hesitation is called."
 
@@ -246,16 +246,6 @@ def test_solo_silence_timeout_returns_serve_to_human():
     assert games._games[("g", "r")].turn == "human"
 
 
-def test_invitation_ai_judge_failure_returns_serve_to_human():
-    games = Questions()
-    room = RoomQuestions(games, "g", "r", "human")
-    reply = room.command("Would you like to play a game of questions?",
-                         lambda previous, current: None, lambda previous: "Is the sky blue?")
-    assert "AI could not be judged" in reply
-    assert "Player 1, serve" in reply
-    assert room.command("Where are we going?", related, lambda previous: "Why do you ask?")
-
-
 def test_tennis_points_deuce_advantage_game_set_and_match():
     score = TennisScore()
     for winner in (0, 1, 0, 1, 0, 1):
@@ -310,7 +300,7 @@ def test_solo_ai_can_play_and_fail():
     room = RoomQuestions(Questions(), "g", "r", "p")
     assert "Do you know" in room.command("Play the game of questions with me")
     room.command("I know the rules")
-    assert "Librarian asks, Where would you like to go?" in room.command(
+    assert "Where would you like to go?" in room.command(
         "Where are we going?", related, lambda previous: "Where would you like to go?")
     assert "Fault" in room.command("Why do you ask?", lambda a, b: "statement" if b == "I have no idea." else "ok", lambda previous: "I have no idea.")
     assert "unavailable" in room.command("Why should I care?", related, lambda previous: None)
@@ -411,9 +401,9 @@ def test_spoken_stop_commands_clear_active_game():
 
 def test_invitation_is_first_game_move():
     room = RoomQuestions(Questions(), "g", "r", "p")
-    assert room.command("Would you like to play a game of questions?", related,
-                        lambda previous: "Why wouldn't I?") == START_NOTICE + " Librarian asks, Why wouldn't I?"
-    assert room.command("Why do you ask?", related, lambda previous: "Where are you going?") == "Librarian asks, Where are you going?"
+    assert room.command("Would you like to play a game of questions?", related) in FIRST_REPLIES
+    # no hesitation notice later either: it would explain the joke
+    assert room.command("Have you ever lost?", related, lambda previous: "Where are you going?") == "Where are you going?"
 
 
 def test_speech_punctuation_and_elliptical_questions_reach_umpire():
@@ -429,7 +419,7 @@ def test_natural_rules_acknowledgment_and_spoken_fault_label():
     room = RoomQuestions(Questions(), "g", "r", "p")
     room.command("Play the game of questions with me")
     assert room.command("Yeah I already know the rules already") == START_NOTICE + " Player 1, serve with a question."
-    assert room.command("Why do you ask?", related, lambda a: "Where are you going?").startswith("Librarian asks")
+    assert room.command("Why do you ask?", related, lambda a: "Where are you going?").startswith("Where are you going?")
     assert "off topic" in room.command("What color is a kangaroo?", lambda a, b: "non sequitur")
 
 
@@ -544,9 +534,8 @@ def test_cloud_judge_is_only_for_a_solo_game():
 def test_direct_invitation_wins_over_ambiguous_routing_and_starts_solo():
     games = Questions()
     room = RoomQuestions(games, "gateway", "room", "human")
-    reply = room.command("Would you like to play a game of questions?", related,
-                         lambda previous: "Why would you ask me that?", intent="start_unknown")
-    assert "Librarian asks, Why would you ask me that?" in reply
+    reply = room.command("Would you like to play a game of questions?", related, intent="start_unknown")
+    assert reply in FIRST_REPLIES
     assert room.hosted_judge_facts() is not None and room.phase() == "playing"
 
 
@@ -587,3 +576,133 @@ def test_model_similarity_does_not_fault_a_distinct_followup():
     response = room.command("Can I have the remote before dinner?", lambda *_: "repetition",
                             lambda _: "What channel is on after the news?")
     assert "Fault" not in response
+
+
+def _solo_after_ai_move(ai_question="Where would you like to go?"):
+    games = Questions()
+    room = RoomQuestions(games, "g", "r", "human")
+    room.command("Start solo game of questions now")
+    room.command("Where are we going?", related, lambda previous: ai_question)
+    return games, room
+
+
+def test_a_player_can_challenge_the_ai_and_win_the_point():
+    games, room = _solo_after_ai_move("I like the beach.")
+    seen = {}
+
+    def judge(previous, reply, claim=None):
+        seen["claim"] = claim
+        return "statement"
+
+    reply = room.command("Fault: that was a statement", judge, lambda previous: "Why do you ask?")
+    assert reply.startswith("Challenge upheld. Fault, a statement. Point to")
+    assert seen["claim"] == "that was a statement"
+    assert games._games[("g", "r")].score.points[0] == 1
+
+
+def test_a_rejected_challenge_leaves_the_move_and_the_turn():
+    games, room = _solo_after_ai_move()
+    game = games._games[("g", "r")]
+    turn, points = game.turn, list(game.score.points)
+    reply = room.command("fault", lambda previous, reply, claim=None: "ok", None)
+    assert reply == "Challenge rejected. The move stands. Play on."
+    assert (game.turn, game.score.points) == (turn, points)
+
+
+def test_a_player_cannot_challenge_their_own_move_or_an_empty_rally():
+    room = RoomQuestions(Questions(), "g", "r", "human")
+    room.command("Start solo game of questions now")
+    assert "no opposing move" in room.command("Fault, off topic", lambda *a, **k: "non sequitur", None)
+
+
+# ---------------------------------------------------------------------------- review fixes
+
+
+def test_the_hosted_umpire_never_receives_the_account_id_of_a_player():
+    import json
+    games = Questions()
+    room = RoomQuestions(games, "g", "r", "@secret-account:home.example")
+    room.command("Start solo game of questions now")
+    room.command("Where are we going?", related, lambda previous: "Why do you ask?")
+    facts = games.judge_facts(("g", "r"))
+    assert facts["recent_moves"] and all("player" not in m for m in facts["recent_moves"])
+    assert "secret-account" not in json.dumps(facts)
+    assert any("player" in m for m in games._games[("g", "r")].recent_moves)  # the game itself still keeps it
+
+
+def _shared_game():
+    games = Questions()
+    room = RoomQuestions(games, "g", "r", "@shared:home")
+    room.command("Start a two player game of questions on this device now")
+    room.command("Player 2 here")
+    return games, room
+
+
+def test_on_a_shared_microphone_the_player_whose_turn_it_is_challenges_the_last_mover():
+    games, room = _shared_game()
+    assert room.command("Why do you ask?", related) == ""  # Player 1 moves
+    reply = room.command("fault, that was a statement", lambda *a, **k: "statement", None)
+    game = games._games[("g", "r")]
+    assert reply.startswith("Challenge upheld. Fault, a statement. Point to Player 2")
+    assert game.score.points[1] == 1 and game.score.points[0] == 0  # the mover (Player 1) lost the point
+
+
+def test_on_a_shared_microphone_an_empty_rally_has_nothing_to_challenge():
+    _, room = _shared_game()
+    assert "no opposing move" in room.command("fault", lambda *a, **k: "statement", None)
+
+
+def test_an_umpire_that_cannot_judge_a_challenge_says_so_instead_of_rejecting_it():
+    games, room = _solo_after_ai_move()
+    game = games._games[("g", "r")]
+    points = list(game.score.points)
+    reply = room.command("fault", lambda previous, reply, claim=None: None, None)
+    assert reply == "The umpire could not judge the challenge. The move stands."
+    assert game.score.points == points
+
+
+def test_a_challenge_that_leaves_the_ai_to_serve_recovers_when_there_is_no_opponent_generator():
+    games, room = _solo_after_ai_move("I like the beach.")
+    game = games._games[("g", "r")]
+    game.score.points = [3, 0]  # the point wins the game, so the AI serves next
+    reply = room.command("fault, that was a statement", lambda *a, **k: "statement", None)
+    assert "Challenge upheld" in reply
+    assert game.turn != "__librarian_opponent__"  # not left waiting on an AI move that will never come
+
+
+def test_a_challenge_whose_ai_follow_up_cannot_be_judged_recovers_the_turn():
+    games, room = _solo_after_ai_move("I like the beach.")
+    game = games._games[("g", "r")]
+    game.score.points = [3, 0]  # the point wins the game, so the AI serves next
+
+    def judge(previous, reply, claim=None):
+        return "statement" if claim is not None else None  # the umpire fails on the AI's next serve
+
+    reply = room.command("fault, that was a statement", judge, lambda previous: "Why do you ask?")
+    assert "could not be judged" in reply
+    assert game.turn != "__librarian_opponent__"
+
+
+def test_challenge_words_in_the_lobby_are_not_a_challenge():
+    room = RoomQuestions(Questions(), "g", "r", "human")
+    assert "Who is playing" in room.command("Let's play the game of questions.")  # the lobby, not yet playing
+    out = room.command("Challenge, I mean two players")
+    assert "no game in progress" not in (out or "") and "opposing move" not in (out or "")
+
+
+def test_a_stop_between_start_now_and_its_announcement_does_not_crash_the_turn():
+    """Each turn runs on its own thread, so another player can stop the game between the two lock holds."""
+    games = Questions()
+    room = RoomQuestions(games, "g", "r", "human")
+    assert "Who is playing" in room.command("Let's play the game of questions.")
+    room.command("Play with librarian")
+    skip_lobby = games.skip_lobby
+
+    def skip_then_stop(key, player, normalized):
+        skipped = skip_lobby(key, player, normalized)
+        if skipped:
+            assert games.control(key, player, "stop") == "Game stopped."
+        return skipped
+
+    games.skip_lobby = skip_then_stop
+    assert room.command("Start now") == "No game is active. Say start the game of questions."

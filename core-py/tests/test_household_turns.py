@@ -86,6 +86,10 @@ class Stub:
                     args = json.dumps({"seconds": 600, "label": LABELS.get(key, key)})
                     call = {"index": 0, "id": "c1", "function": {"name": "set_timer", "arguments": args}}
                     delta = {"tool_calls": [call]}
+                elif not after_tool and user.startswith("SAYTIMER"):  # text, then a tool call, in one step
+                    call = {"index": 0, "id": "c3", "function": {"name": "set_timer",
+                            "arguments": json.dumps({"seconds": 60, "label": "tea"})}}
+                    delta = {"content": "Setting it.", "tool_calls": [call]}
                 elif not after_tool and user.startswith("LIST"):
                     call = {"index": 0, "id": "c2", "function": {"name": "list_timers", "arguments": "{}"}}
                     delta = {"tool_calls": [call]}
@@ -318,6 +322,15 @@ def test_private_timer_is_refused_and_private_history_stays_local(env: Env) -> N
     assert SECRET not in json.dumps(env.hosted.requests)
 
 
+
+
+def test_text_before_a_tool_call_does_not_run_into_the_text_after_it(env: Env) -> None:
+    """What is said before and after a tool call must not be spoken as one run-on."""
+    async def go() -> str:
+        await env.brain.startup()
+        return await env.turn("alice", "SAYTIMER")
+
+    assert run(go()) == "Setting it. all done"
 
 
 def test_normal_timer_label_stays_household_visible(env: Env) -> None:
@@ -819,7 +832,7 @@ def test_a_tool_the_model_calls_without_being_offered_it_is_refused_at_dispatch(
     offered = {t["function"]["name"] for t in stub.requests[0].get("tools", [])}
     assert tool not in offered  # the model asked for a tool it was not offered
     tool_msgs = [m["content"] for r in stub.requests for m in r["messages"] if m["role"] == "tool"]
-    assert tool_msgs == [refusal]  # dispatch refused it (nothing ran)
+    assert set(tool_msgs) == {refusal}  # dispatch refused it every time (nothing ran)
 
 
 def test_timer_cancellation_commits_only_on_success(tmp_path):

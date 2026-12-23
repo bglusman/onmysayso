@@ -20,7 +20,7 @@ from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig, doctor_findings, load_matrix
 from livekit_agent.matrix_watcher import Watcher
-from livekit_agent.room_agent import build_core, export_worker_env
+from livekit_agent.room_agent import build_core, check_recording, export_worker_env
 
 
 async def run_until_signal(work: Coroutine[Any, Any, int]) -> int:
@@ -71,12 +71,20 @@ async def check(mcfg: MatrixConfig, client: MatrixClient) -> list[str]:
     return out
 
 
+def recording_line(require: bool = False, cfg: Any = None) -> str:
+    """The preflight line for call recording: ``ok`` or ``FAIL`` (a deploy that needs a recorded trial passes ``require``)."""
+    try:
+        return f"ok   {check_recording(require=require, cfg=cfg).line}"
+    except ConfigError as e:
+        return f"FAIL {e}"
+
+
 async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> int:
     await Watcher(cfg, mcfg, client, build_core).run()
     return 0
 
 
-async def _run(mode: str, path: str | None) -> int:
+async def _run(mode: str, path: str | None, require_recording: bool = False) -> int:
     cfg, mcfg = load_matrix(path)
     build_core(cfg)  # a missing token or unusable voice profiles stops the start, not the first call
     client = MatrixClient(mcfg.homeserver_url, secret(mcfg.access_token_env) or "",
@@ -84,9 +92,11 @@ async def _run(mode: str, path: str | None) -> int:
     try:
         if mode == "check":
             lines = await check(mcfg, client)
+            lines.append(recording_line(require_recording, cfg))
             print("\n".join(lines))
             return 1 if any(x.startswith("FAIL") for x in lines) else 0
         export_worker_env(cfg)
+        check_recording(require=require_recording, cfg=cfg)
         return await run_until_signal(_watch(cfg, mcfg, client))
     finally:
         await client.close()
@@ -96,11 +106,13 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("mode", choices=["run", "check"])
     p.add_argument("--config", default=None, help="site config (default $LIVEKIT_AGENT_CONFIG)")
+    p.add_argument("--require-recording", action="store_true",
+                   help="refuse to start (run) or FAIL (check) unless whole-call recording is on")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     expire_at_startup(os.environ.get("LIBRARIAN_RAW_AUDIO_DIR"))
     try:
-        sys.exit(asyncio.run(_run(a.mode, a.config)))
+        sys.exit(asyncio.run(_run(a.mode, a.config, a.require_recording)))
     except (ConfigError, MatrixError) as e:
         sys.exit(str(e))
     except KeyboardInterrupt:  # only before the loop's own handlers are installed

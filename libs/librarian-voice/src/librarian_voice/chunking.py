@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable, Iterator
 
 _CLAUSE_END = re.compile(r"[.!?;:,\n]")
+ABBREV_END = re.compile(r"(?:^|\s)(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs|st|[a-z](?:\.[a-z])+)\.$", re.IGNORECASE)
 
 
 def clause_chunks(tokens: Iterable[str], min_chars: int = 12, first_min_chars: int = 5) -> Iterator[str]:
@@ -38,6 +39,8 @@ def _find_cut(buf: str, need: int) -> int | None:
         end = m.end()
         if end < need:
             continue
+        if m.group() == "." and ABBREV_END.search(buf[:end]):
+            continue  # "e.g." and "Dr." end a word, not a clause
         # only a boundary once we see what follows (whitespace) so "3.5" is not split
         if end < len(buf) and buf[end].isspace():
             return end

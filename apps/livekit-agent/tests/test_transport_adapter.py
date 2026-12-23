@@ -438,3 +438,18 @@ async def test_reconcile_drops_accounts_that_left_reopens_changed_ones_and_keeps
     assert [s.closed for s in streams[:4]] == [False, True, True, False]
     reopened = await asyncio.wait_for(it.__anext__(), 1)
     assert (reopened.speaker.identity, reopened.speaker.ceiling) == ("@u:x", Tier.TEEN) and len(streams) == 5 and not streams[4].closed
+
+
+async def test_the_roster_lists_everyone_in_the_room_listeners_included_but_not_the_agent():
+    """A child who listens without publishing a microphone is in the call: the announcement path must know."""
+    room = FakeRoom(existing=[participant("alice"), participant("kid"), participant("librarian-agent"), participant("stranger")])
+    t = make(room, [])
+    got = await t.roster()
+    assert sorted((s.identity, s.ceiling) for s in got if s is not None) == [
+        ("alice", Tier.ADULT), ("kid", Tier.RESTRICTED), ("stranger", Tier.RESTRICTED)]
+
+    async def broken(identity):
+        raise RuntimeError("lookup failed")
+
+    failing = LiveKitTransport(FakeRoom(existing=[participant("alice")]), broken, agent_identity="librarian-agent")
+    assert await failing.roster() == [None]  # an identity nothing explains counts as not an adult

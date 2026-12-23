@@ -117,7 +117,7 @@ def test_ha_home_tool_config_defaults_and_validation(tmp_path: Path) -> None:
 
 
 def test_tool_cap_includes_home_assistant_with_device_control() -> None:
-    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game"}
+    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game", "set_listening_mode", "media", "recipe"}
     assert TOOL_CAP[HOME_TOOL] == Cap.DEVICE_CONTROL
     assert cap_for_tool(HOME_TOOL) == Cap.DEVICE_CONTROL
 

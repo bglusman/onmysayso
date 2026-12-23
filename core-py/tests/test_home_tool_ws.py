@@ -398,7 +398,7 @@ def test_home_tool_disabled_by_default_is_never_offered_or_dispatched(tmp_path: 
                 msgs = await s.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
                 assert "home_assistant" not in llm.requests[0]["tools"]
-                assert "error: unknown tool 'home_assistant'" in _text_of(msgs)
+                assert "error: unknown tool 'home_assistant'" in [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "tool"][-1]
                 assert ha.conversation_requests == []
         finally:
             await cfg.brain.shutdown()
@@ -426,7 +426,7 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                 assert (await s_guest.hello("hh-guest", "guest-tok"))["type"] == "hello.ok"
                 llm.clear()
                 ha.clear()
-                await s_guest.send({"type": "turn.start", "turn_id": "g0", "input": "text", "text": "turn on kitchen light"})
+                await s_guest.send({"type": "turn.start", "turn_id": "g0", "input": "text", "text": "make the kitchen light brighter"})
                 msgs = await s_guest.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
                 assert "home_assistant" in llm.requests[0]["tools"]
@@ -436,7 +436,7 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                 await s_guest.send({"type": "turn.start", "turn_id": "g1", "input": "text", "text": "open the garage door"})
                 msgs = await s_guest.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
-                assert "refused:" in _text_of(msgs)
+                assert "refused:" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_requests == []
 
             # Adult device with guest hint: lowered to guest caps, so locks and covers are refused.
@@ -453,7 +453,7 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                 })
                 msgs = await s_hint.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
-                assert "refused:" in _text_of(msgs)
+                assert "refused:" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_requests == []
 
             # Child device: tool absent and forced call refused.
@@ -465,7 +465,7 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                 msgs = await s_kid.until("reply.done")
                 assert msgs[-1]["reason"] == "complete"
                 assert "home_assistant" not in llm.requests[0]["tools"]
-                assert "refused:" in _text_of(msgs)
+                assert "refused:" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_requests == []
 
             # Gateway: missing speaker, unlisted account, and demoted slot all denied.
@@ -487,7 +487,7 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                     msgs = await s_gw.until("reply.done")
                     assert msgs[-1]["reason"] == "complete"
                     assert "home_assistant" not in llm.requests[0]["tools"]
-                    assert "refused:" in _text_of(msgs)
+                    assert "refused:" in llm.requests[-1]["messages"][-1]["content"]
                     assert ha.conversation_requests == []
 
                 # Identify Alice, then demote her immediately (demote_after_consecutive=1).
@@ -505,8 +505,40 @@ def test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end(tmp_path
                 msgs_dem = await s_gw.until("reply.done")
                 assert msgs_dem[-1]["reason"] == "complete"
                 assert "home_assistant" not in llm.requests[0]["tools"]
-                assert "refused:" in _text_of(msgs_dem)
+                assert "refused:" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_requests == []
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+
+
+def test_an_adult_is_not_told_the_office_light_is_the_only_light_when_home_tool_is_on(tmp_path: Path) -> None:
+    llm = _StubHomeLLM()
+    ha = _StubHomeHA()
+    app, cfg = _make_endpoint(tmp_path, llm, ha, home_tool=True, attested_adult_caps="all_but_high_harm")
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            await _wait_for_names(cfg)
+            async with _WSSession(app) as s:
+                assert (await s.hello("matrix-gw", "gw-tok"))["type"] == "hello.ok"
+                await s.send({"type": "speaker.identify", "account": "@alice:example.org", "score": 0.9, "method": "both"})
+                assert (await s.recv())["state"] == "identified"
+                await s.send({"type": "turn.start", "turn_id": "o1", "input": "text",
+                              "text": "What lights can you control?", "speaker": {"account": "@alice:example.org"}})
+                await s.until("reply.done")
+                first = llm.requests[0]
+                system = str(first["messages"][0]["content"])
+                assert "only device you may switch" not in system and "home_assistant" in system
+                assert "ONLY light" not in first["tool_schemas"]["office_light"]["function"]["description"]
+                desc = first["tool_schemas"]["home_assistant"]["function"]["description"]
+                assert "Kitchen Light" in desc and "Garage Door" not in desc  # any light; covers stay gated by LOCKS
         finally:
             await cfg.brain.shutdown()
 
@@ -570,7 +602,7 @@ def test_attested_adult_default_grant_allows_lights_refuses_locks_and_logs_no_te
                     })
                     msgs_ref = await s.until("reply.done")
                     assert msgs_ref[-1]["reason"] == "complete"
-                    assert "refused: locks and covers need a higher permission for this turn" in _text_of(msgs_ref)
+                    assert "refused: locks and covers need a higher permission for this turn" in llm.requests[-1]["messages"][-1]["content"]
                 assert ha.conversation_requests == []
 
                 # Post-check detection over WS: HA reports a lock entity target on a non-lock-worded request.
@@ -584,8 +616,8 @@ def test_attested_adult_default_grant_allows_lights_refuses_locks_and_logs_no_te
                 })
                 msgs_byp = await s.until("reply.done")
                 assert msgs_byp[-1]["reason"] == "complete"
-                assert "failed:" in _text_of(msgs_byp)
-                assert "do not retry" in _text_of(msgs_byp).lower()
+                assert "failed:" in llm.requests[-1]["messages"][-1]["content"]
+                assert "do not retry" in llm.requests[-1]["messages"][-1]["content"].lower()
         finally:
             await cfg.brain.shutdown()
 

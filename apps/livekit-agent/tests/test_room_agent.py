@@ -269,3 +269,174 @@ def test_given_unset_credentials_and_stale_standard_variables_when_exported_then
     monkeypatch.setenv("LIVEKIT_API_KEY", "stale-key")
     with pytest.raises(ConfigError, match="SITE_LK_KEY"):
         export_worker_env(cfg)
+
+
+# ---------------------------------------------------------------------------------- call recording preflight
+
+ACCOUNT = "@robin:example.test"
+
+
+def test_a_recording_directory_without_an_account_refuses_to_start(caplog):
+    """With only the directory set, every call would go unrecorded, silently."""
+    from livekit_agent.room_agent import check_recording
+
+    with caplog.at_level("ERROR", logger="livekit_agent"), pytest.raises(ConfigError, match="LIBRARIAN_RAW_AUDIO_ACCOUNT"):
+        check_recording({"LIBRARIAN_RAW_AUDIO_DIR": "/var/calls"})
+    assert "call recording OFF (misconfigured)" in caplog.text
+
+
+def test_startup_says_whether_recording_is_on_and_never_prints_the_account(caplog):
+    import hashlib
+
+    from livekit_agent.room_agent import check_recording
+
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": "/var/calls", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    with caplog.at_level("INFO", logger="livekit_agent"):
+        status = check_recording(env)
+        off = check_recording({})
+    assert status.enabled and not off.enabled
+    assert f"call recording ON for 1 account (acct={hashlib.sha256(ACCOUNT.encode()).hexdigest()[:12]})" in caplog.text
+    assert "call recording OFF (not configured)" in caplog.text
+    assert ACCOUNT not in caplog.text and "robin" not in caplog.text
+
+
+def test_a_trial_that_must_be_recorded_refuses_when_recording_is_off():
+    from livekit_agent.room_agent import check_recording
+
+    assert check_recording({}).enabled is False  # fine when recording is optional
+    with pytest.raises(ConfigError, match="recording is required"):
+        check_recording({}, require=True)
+    assert check_recording({"LIBRARIAN_RAW_AUDIO_DIR": "/c", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}, require=True).enabled
+
+
+def test_the_matrix_preflight_reports_recording_as_ok_or_fail(monkeypatch):
+    from livekit_agent.matrix_main import recording_line
+
+    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_DIR", raising=False)
+    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
+    assert recording_line().startswith("ok   call recording OFF")
+    assert recording_line(require=True).startswith("FAIL recording is required")
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
+    assert recording_line().startswith("FAIL LIBRARIAN_RAW_AUDIO_DIR is set but LIBRARIAN_RAW_AUDIO_ACCOUNT is not")
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    assert recording_line(require=True).startswith("ok   call recording ON for 1 account")
+
+
+def test_recording_is_reported_off_when_the_selected_engine_or_brain_cannot_record(cfg):
+    """The shim brain and the session engine never get a recording VoiceCore: a preflight that said ON would be a lie."""
+    import dataclasses
+
+    from livekit_agent.room_agent import check_recording
+
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": "/c", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    assert check_recording(env, cfg=dataclasses.replace(cfg, engine="core", brain="core")).enabled
+    for changed in ({"brain": "shim"}, {"engine": "session"}):
+        other = dataclasses.replace(cfg, **changed)
+        status = check_recording(env, cfg=other)
+        assert not status.enabled and "does not record" in status.line
+        with pytest.raises(ConfigError, match="recording is required"):
+            check_recording(env, require=True, cfg=other)
+
+
+def test_the_worker_entry_point_refuses_to_start_when_recording_is_misconfigured(monkeypatch, cfg):
+    """Through the real ``main``: the preflight sits before the LiveKit CLI starts, so removing it fails here."""
+    import dataclasses
+
+    from livekit_agent import __main__ as entry
+
+    cfg = dataclasses.replace(cfg, engine="core", brain="core")
+    started = []
+    monkeypatch.setattr(entry, "main_config", lambda: cfg)
+    monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)
+    monkeypatch.setattr(entry.cli, "run_app", lambda _server: started.append(True))
+    monkeypatch.setattr(entry, "expire_at_startup", lambda _d: None)
+    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
+    with pytest.raises(SystemExit) as stop:
+        entry.main()
+    assert "LIBRARIAN_RAW_AUDIO_ACCOUNT" in str(stop.value) and started == []
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    entry.main()  # positive control: a consistent setting starts
+    assert started == [True]
+
+
+async def test_the_matrix_entry_point_checks_recording_before_it_watches_and_when_asked_to_require_it(monkeypatch, cfg, capsys):
+    import dataclasses
+
+    from livekit_agent import matrix_main
+
+    cfg = dataclasses.replace(cfg, engine="core", brain="core")
+
+    class _Client:
+        def __init__(self, *_a, **_k): ...
+        async def close(self): ...
+
+    watched = []
+
+    async def watch(*_a):
+        watched.append(True)
+        return 0
+
+    async def check(*_a):
+        return ["room: ok"]
+
+    monkeypatch.setattr(matrix_main, "build_core", lambda _cfg: None)
+    monkeypatch.setattr(matrix_main, "MatrixClient", _Client)
+    monkeypatch.setattr(matrix_main, "secret", lambda _name: "x")
+    monkeypatch.setattr(matrix_main, "export_worker_env", lambda _cfg: None)
+    monkeypatch.setattr(matrix_main, "_watch", watch)
+    monkeypatch.setattr(matrix_main, "check", check)
+    monkeypatch.setattr(matrix_main, "run_until_signal", lambda work: work)
+    monkeypatch.setattr(matrix_main, "load_matrix", lambda _path: (cfg, type("M", (), {
+        "homeserver_url": "http://x", "access_token_env": "T", "jwt_service_url": None})()))
+    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_DIR", raising=False)
+    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
+
+    with pytest.raises(ConfigError, match="recording is required"):
+        await matrix_main._run("run", None, True)
+    assert watched == []  # refused before watching any room
+    assert await matrix_main._run("check", None, True) == 1
+    assert "FAIL recording is required" in capsys.readouterr().out
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/c")
+    with pytest.raises(ConfigError, match="LIBRARIAN_RAW_AUDIO_ACCOUNT"):
+        await matrix_main._run("run", None, False)
+    assert watched == []
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    assert await matrix_main._run("run", None, True) == 0 and watched == [True]
+
+
+def test_the_entry_points_hand_the_selected_config_to_the_recording_preflight(monkeypatch, cfg, caplog, capsys):
+    """Reverting ``cfg=cfg`` in either entry point would let a shim brain report ON again; these fail then."""
+    import asyncio
+    import dataclasses
+
+    from livekit_agent import __main__ as entry
+    from livekit_agent import matrix_main
+
+    shim = dataclasses.replace(cfg, engine="core", brain="shim")
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
+    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    started = []
+    monkeypatch.setattr(entry, "main_config", lambda: shim)
+    monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)
+    monkeypatch.setattr(entry, "expire_at_startup", lambda _d: None)
+    monkeypatch.setattr(entry.cli, "run_app", lambda _server: started.append(True))
+    with caplog.at_level("INFO", logger="livekit_agent"):
+        entry.main()
+    assert "does not record" in caplog.text and "call recording ON" not in caplog.text and started == [True]
+
+    async def check(*_a):
+        return ["room: ok"]
+
+    monkeypatch.setattr(matrix_main, "load_matrix", lambda _p: (shim, object()))
+    monkeypatch.setattr(matrix_main, "build_core", lambda _cfg: None)
+    monkeypatch.setattr(matrix_main, "secret", lambda _n: "x")
+    monkeypatch.setattr(matrix_main, "check", check)
+    monkeypatch.setattr(matrix_main, "MatrixClient", type("C", (), {"__init__": lambda *a, **k: None, "close": check}))
+    monkeypatch.setattr(matrix_main, "export_worker_env", lambda _cfg: None)
+    mcfg = type("M", (), {"homeserver_url": "http://x", "access_token_env": "T", "jwt_service_url": None})()
+    monkeypatch.setattr(matrix_main, "load_matrix", lambda _p: (shim, mcfg))
+    assert asyncio.run(matrix_main._run("check", None, True)) == 1
+    assert "FAIL recording is required but call recording OFF: engine='core' with brain='shim' does not record" in capsys.readouterr().out
+    with pytest.raises(ConfigError, match="does not record"):
+        asyncio.run(matrix_main._run("run", None, True))

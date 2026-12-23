@@ -193,7 +193,9 @@ async def exercise(directory: Path, model_url: str | None, model: str | None,
             assert db.execute("SELECT count(*) FROM timers").fetchone()[0] == 1
         await turn("adult", "start the game of questions with Librarian", "game_lobby", "rules")
         await turn("adult", "I know the rules", "game_start", "serve")
-        move = await turn("adult", "Where are we going?", "game_move", "Librarian")
+        # The opponent's reply varies (a question, or one of its deliberate slips), and it no longer opens with
+        # "Librarian asks": only require that the game judged the move rather than the model chatting.
+        move = await turn("adult", "Where are we going?", "game_move", "")
         assert not move.startswith("Heard:"), "game did not judge the move"
         await turn("adult", "stop the game", "stop_game", "stopped")
         await turn("adult", "start socratic dialogue", "socratic", "socratic dialogue is on")

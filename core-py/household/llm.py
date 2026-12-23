@@ -15,6 +15,7 @@ import json
 import socket
 import ssl
 import threading
+import time
 import urllib.parse
 from collections.abc import Iterator
 from typing import Any
@@ -167,7 +168,10 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         tools: list[dict[str, Any]],
         *,
         cancel: CancelHandle | None = None,
+        must_call_within: float | None = None,
     ) -> Iterator[tuple[str, Any]]:
+        """``must_call_within``: the model has to call one of ``tools``, in so many seconds. A server may not support that and
+        refuse or ignore it."""
         if cancel is not None and cancel.is_set():
             raise TurnCancelled("turn cancelled")
 
@@ -184,12 +188,17 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         }
         if tools:
             body["tools"] = tools
+            if must_call_within is not None:
+                body["tool_choice"] = "required"
         headers = {"Content-Type": "application/json", "Connection": "close"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         payload = json.dumps(body).encode("utf-8")
 
         conn = self._open_connection(parsed)
+        until = None if must_call_within is None else time.monotonic() + must_call_within
+        if must_call_within is not None:
+            conn.timeout = min(self.timeout, must_call_within)
         sock: socket.socket | None = None
         resp: http.client.HTTPResponse | None = None
         try:
@@ -220,6 +229,8 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
             while True:
                 if cancel is not None and cancel.is_set():
                     raise TurnCancelled("turn cancelled")
+                if until is not None and time.monotonic() > until:
+                    raise BrainError(f"{self.name}: too slow to choose")
                 line = resp.readline()
                 if not line:
                     break

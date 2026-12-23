@@ -20,10 +20,12 @@ from typing import Any
 from librarian_memory.memory import MODES
 from librarian_programs.types import DEFAULT_LIMITS, ProgramLimits
 from librarian_tools.announce import AnnounceConfig
+from librarian_tools.media import MediaConfig
 from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
 
 from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+from household.wait_line import DEFAULT_AFTER_S
 
 gw_log = logging.getLogger("core_py.gateway")
 
@@ -305,6 +307,114 @@ class ProgramsConfig:
 
 
 @dataclass(frozen=True)
+class AudiobookshelfConfig:
+    url: str
+    token: str = field(repr=False)
+    library_id: str = ""
+
+
+@dataclass(frozen=True)
+class SpotifyConfig:
+    client_id: str = field(repr=False)
+    client_secret: str = field(repr=False)
+    market: str = "US"
+
+
+@dataclass(frozen=True)
+class MediaSettings:
+    """Validated core ``media`` section: which speaker is which room, which music backend, optional audiobooks."""
+
+    config: MediaConfig
+    audiobookshelf: AudiobookshelfConfig | None = None
+    spotify: SpotifyConfig | None = None
+
+
+@dataclass(frozen=True)
+class RecipesConfig:
+    api_key: str = field(default="1", repr=False)  # TheMealDB's published test key
+
+
+_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases"})
+
+
+def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("media must be an object")
+    if extra := set(raw) - _MEDIA_KEYS:
+        raise ValueError(f"unknown media config key(s): {sorted(extra)}")
+    speakers = raw.get("speakers")
+    if not isinstance(speakers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in speakers.items()):
+        raise ValueError("media.speakers must map a room name to a media_player entity")
+    music = raw.get("music", {})
+    if not isinstance(music, dict) or set(music) - {"backend", "plex_library", "client_id_env", "client_secret_env", "market"}:
+        raise ValueError("media.music must be an object with backend, and plex_library (plex) or client_id_env, "
+                         "client_secret_env and market (spotify)")
+    spotify: SpotifyConfig | None = None
+    if music.get("backend") == "spotify":
+        client_id, client_secret = (
+            _secret({f"{n}_env": music.get(f"{n}_env")}, n, f"{n}_env", name="media.music", environ=environ)
+            for n in ("client_id", "client_secret"))
+        if not client_id or not client_secret:
+            raise ValueError("media.music.client_id_env and client_secret_env are required for the spotify backend: they name "
+                             "the environment variables holding the Spotify app's client ID and client secret")
+        market = str(music.get("market", "US")).upper()
+        if len(market) != 2 or not market.isalpha():
+            raise ValueError("media.music.market must be a two-letter country code")
+        spotify = SpotifyConfig(client_id=client_id, client_secret=client_secret, market=market)
+    aliases = raw.get("aliases", {})
+    if not isinstance(aliases, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items()):
+        raise ValueError("media.aliases must map another spoken name to a room of media.speakers")
+    abs_raw = raw.get("audiobookshelf")
+    abs_cfg: AudiobookshelfConfig | None = None
+    if abs_raw is not None:
+        if not isinstance(abs_raw, dict) or set(abs_raw) - {"enabled", "url", "token_env", "library_id"}:
+            raise ValueError("media.audiobookshelf must be an object with enabled, url, token_env, library_id")
+        enabled = abs_raw.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("media.audiobookshelf.enabled must be boolean")
+        if enabled:
+            url = str(abs_raw.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                raise ValueError("media.audiobookshelf.url must be an http(s) URL")
+            token = _secret({"token_env": abs_raw.get("token_env")}, "token", "token_env", name="media.audiobookshelf",
+                            environ=environ)
+            if not token:
+                raise ValueError("media.audiobookshelf.token_env is required when audiobookshelf is enabled")
+            abs_cfg = AudiobookshelfConfig(url=url, token=token, library_id=str(abs_raw.get("library_id") or ""))
+    kwargs: dict[str, Any] = {}
+    for key in ("max_volume", "volume_step"):
+        if key in raw:
+            kwargs[key] = _positive_int(raw[key], f"media.{key}")
+    cfg = MediaConfig(
+        speakers={k.strip().lower(): v for k, v in speakers.items()},
+        default_room=str(raw.get("default_room") or "").strip().lower(),
+        music_backend=str(music.get("backend", "none")),
+        plex_library=str(music.get("plex_library", "Music")),
+        audiobooks=abs_cfg is not None,
+        aliases={k.strip().lower(): v.strip().lower() for k, v in aliases.items()},
+        **kwargs,
+    )
+    return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify)
+
+
+def _parse_recipes(raw: Any) -> RecipesConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "backend", "api_key"}:
+        raise ValueError("recipes must be an object with enabled, backend, api_key")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("recipes.enabled must be boolean")
+    if raw.get("backend", "themealdb") != "themealdb":
+        raise ValueError("recipes.backend must be 'themealdb'")
+    if not enabled:
+        return None
+    return RecipesConfig(api_key=str(raw.get("api_key") or "1"))
+
+
+@dataclass(frozen=True)
 class HouseholdConfig:
     """Validated top-level household configuration."""
 
@@ -321,6 +431,9 @@ class HouseholdConfig:
     announce: CoreAnnounceConfig | None = None
     programs: ProgramsConfig | None = None
     questions_judge: str = "local"
+    media: MediaSettings | None = None  # speaker media tool; None = not offered
+    recipes: RecipesConfig | None = None  # recipe tool; None = not offered
+    wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
 
     def web_devices(self) -> dict[str, Device]:
         return {d.device_id: d.to_web_device() for d in self.devices}
@@ -506,6 +619,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     gateway = _parse_gateway(raw.get("gateway"))
     memory = _parse_memory(raw.get("memory"))
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
+    media = _parse_media(raw.get("media"), environ=env)
+    recipes = _parse_recipes(raw.get("recipes"))
+    wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
         raise ValueError("questions_judge must be local or gemini-decision-2")
@@ -599,6 +715,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         memory=memory,
         announce=announce,
         programs=programs,
+        media=media,
+        recipes=recipes,
+        wait_line_after_s=wait_line_after_s,
         questions_judge=questions_judge,
     )
 

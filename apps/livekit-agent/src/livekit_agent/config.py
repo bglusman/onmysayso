@@ -84,7 +84,19 @@ class Config:
     core: CoreConfig | None = None
     barge_in: bool = False
     barge_in_ms: int = 250
+    wake_word: str = "off"           # core engine: "off" (every utterance is a turn) or "required" (a wake phrase opens a turn)
+    wake_phrases: tuple[str, ...] = ("librarian", "hey librarian")
+    wake_idle_s: float = 20.0        # a conversation opened by a wake phrase closes after this long without a turn
+    wake_word_rooms: Mapping[str, str] = field(default_factory=dict)  # room -> "off" | "required": overrides wake_word
+    stream_first_sentence: bool = False  # core engine: speak a reply's first sentence while the model writes the rest (default off)
+    reply_target_max_words: int = 40   # core engine: a spoken reply aims to stay under this (a ceiling, never padded to reach it)
+    reply_absolute_max_words: int | None = None  # the hard cap on a spoken reply; None = target + 8
+    reply_detail_max_words: int = 75   # the target when the user asks for detail, everything, or a story
     extras: dict[str, Any] = field(default_factory=dict)
+
+    def wake_mode_for(self, room: str) -> str:
+        """The listening mode a call in ``room`` starts in: ``always`` or ``wake_word`` (a voice can switch it later)."""
+        return "wake_word" if self.wake_word_rooms.get(room, self.wake_word) == "required" else "always"
 
     def e2ee_for(self, room: str) -> bool:
         return self.e2ee_default and room not in self.plaintext_rooms
@@ -141,7 +153,8 @@ def _number(raw: dict[str, Any], key: str, name: str, default: int | float, kind
 # leaves out is still split on commas (a bare string would otherwise become a set of single characters).
 LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintext_identities"),
              ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
-             ("participants", "shared")}
+             ("participants", "shared"), ("agent", "wake_phrases")}
+WAKE_WORD_MODES = ("off", "required")
 SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
@@ -404,6 +417,37 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
                            minimum=0)
     barge = _flag(agent, "barge_in", "[agent] barge_in", False, errors)
     barge_ms = _number(agent, "barge_in_ms", "[agent] barge_in_ms", 250, int, errors, positive=True)
+    wake = str(agent.get("wake_word") or "off").strip().lower()
+    if wake not in WAKE_WORD_MODES:
+        errors.append(f"[agent] wake_word must be one of {', '.join(WAKE_WORD_MODES)}, got {wake!r}")
+    phrases_raw = agent.get("wake_phrases")
+    phrases = tuple(str(p).strip() for p in (phrases_raw if phrases_raw is not None else ("librarian", "hey librarian"))
+                    if str(p).strip())
+    if not phrases:
+        errors.append("[agent] wake_phrases must list at least one phrase")
+    wake_idle = _number(agent, "wake_idle_s", "[agent] wake_idle_s", 20.0, float, errors, positive=True)
+    target_words = _number(agent, "reply_target_max_words", "[agent] reply_target_max_words", 40, int, errors, positive=True)
+    detail_words = _number(agent, "reply_detail_max_words", "[agent] reply_detail_max_words", 75, int, errors, positive=True)
+    for key, value in (("reply_target_max_words", target_words), ("reply_detail_max_words", detail_words)):
+        if not 5 <= value <= 2000:  # the core's turn.start refuses anything else: every turn would fail
+            errors.append(f"[agent] {key} must be between 5 and 2000 words, got {value!r}")
+    absolute_words: int | None = None
+    if agent.get("reply_absolute_max_words") is not None:
+        absolute_words = _number(agent, "reply_absolute_max_words", "[agent] reply_absolute_max_words", 48, int, errors,
+                                 positive=True)
+        if absolute_words < target_words:
+            errors.append("[agent] reply_absolute_max_words must be at least reply_target_max_words")
+    stream_first = _flag(agent, "stream_first_sentence", "[agent] stream_first_sentence", False, errors)
+    wake_rooms_raw = agent.get("wake_word_rooms") or {}
+    wake_rooms: dict[str, str] = {}
+    if not isinstance(wake_rooms_raw, dict):
+        errors.append("[agent.wake_word_rooms] must be a table of room = \"off\" or \"required\"")
+    else:
+        for room_key, value in wake_rooms_raw.items():
+            if str(value).strip().lower() not in WAKE_WORD_MODES:
+                errors.append(f"[agent.wake_word_rooms] {room_key!r} must be one of {', '.join(WAKE_WORD_MODES)}, got {value!r}")
+            else:
+                wake_rooms[str(room_key)] = str(value).strip().lower()
     engine = str(agent.get("engine") or "core").strip().lower()
     if engine not in ENGINES:
         errors.append(f"[agent] engine must be one of {', '.join(ENGINES)}, got {engine!r}")
@@ -416,6 +460,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         if core_cfg is None and not any("[core]" in e for e in errors):
             errors.append("[agent] brain = 'core' requires the [core] section")
     directory = _participants(raw, errors)
+    if (wake != "off" or wake_rooms) and engine != "core" and not errors:
+        log.warning("[agent] wake_word is set but engine is %r: only core reads it", engine)
     if barge and engine != "core" and not errors:
         log.warning("[agent] barge_in is on but engine is %r: only core reads it", engine)
     if errors:
@@ -433,7 +479,9 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
         min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout,
         engine=engine, participants=directory, brain=brain, core=core_cfg,
-        barge_in=barge, barge_in_ms=barge_ms)
+        barge_in=barge, barge_in_ms=barge_ms, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
+        wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
+        reply_detail_max_words=detail_words, stream_first_sentence=stream_first)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

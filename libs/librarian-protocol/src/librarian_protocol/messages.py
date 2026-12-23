@@ -29,6 +29,7 @@ AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
 SPEAKER_METHODS = ("account", "voice", "both")
 SPEAKER_STATES = ("identified", "unknown")
+LISTENING_MODES = ("wake_word", "always")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
@@ -230,6 +231,8 @@ class TurnStart:
     text: str | None = None
     privacy_hint: str | None = None
     speaker: TurnSpeaker | None = None
+    listening_mode: str | None = None  # gateway voice clients: the mode the call is in now (``always`` | ``wake_word``)
+    reply_max_words: int | None = None  # voice clients: the most words the reply may take to speak (a ceiling, never a goal)
     type: str = "turn.start"
 
 
@@ -304,6 +307,7 @@ class ReplyText:
     turn_id: str
     seq: int
     delta: str
+    interim: bool | None = None  # True: said while a tool runs, no part of the reply (not kept, not counted in its length)
     type: str = "reply.text"
 
 
@@ -321,6 +325,7 @@ class ReplyAudio:
 class ReplyDone:
     turn_id: str
     reason: str = "complete"
+    verbatim: bool | None = None  # True: a voice client speaks every word (a game ruling, a score, a correction)
     type: str = "reply.done"
 
 
@@ -344,6 +349,14 @@ class SpeakerState:
 
 
 @dataclass(frozen=True)
+class ListeningMode:
+    """A gateway client is asked to change how it listens for the rest of this call (session state, never stored)."""
+    turn_id: str
+    mode: str
+    type: str = "listening.mode"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -354,7 +367,7 @@ class Error:
 
 ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | Error)
+                 | Notify | SpeakerState | ListeningMode | Error)
 
 # type -> (class, {field: check}) ; fields not listed are absent from the wire. Required = no dataclass default.
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
@@ -364,7 +377,9 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
-                               "speaker": _opt(_speaker)}),
+                               "speaker": _opt(_speaker),
+                               "listening_mode": _opt(_enum("listening_mode", LISTENING_MODES)),
+                               "reply_max_words": _opt(_int("reply_max_words", 5, 2000))}),
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
     "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),
@@ -382,15 +397,17 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "transcript.final": (TranscriptFinal, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "reply.text": (ReplyText, {"turn_id": _ident_check("turn_id"), "seq": _int("seq", 0, 10**9),
-                               "delta": _text("delta", 8000)}),
+                               "delta": _text("delta", 8000), "interim": _opt(_bool("interim"))}),
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
-    "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS)}),
+    "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
+                               "verbatim": _opt(_bool("verbatim"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
+    "listening.mode": (ListeningMode, {"turn_id": _ident_check("turn_id"), "mode": _enum("mode", LISTENING_MODES)}),
     "error": (Error, {"code": _enum("code", ERROR_CODES), "message": _text("message", 500),
                       "fatal": _bool("fatal"), "turn_id": _opt(_ident_check("turn_id"))}),
 }

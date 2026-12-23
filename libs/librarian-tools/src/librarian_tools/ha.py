@@ -46,7 +46,67 @@ class AllowlistError(PermissionError):
 
 
 class HaError(RuntimeError):
-    pass
+    """``reason`` is one short plain phrase that may be spoken and logged: never a URL, a token or an entity id.
+    ``unsure``: a change was sent and no answer came, so it may have happened. ``status``: the HTTP status, when it answered."""
+
+    def __init__(self, message: str, reason: str = "", *, unsure: bool = False, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.unsure = unsure
+        self.reason = reason or "Home Assistant could not do it"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A credential goes to the configured server only: a redirect (an SSO proxy, a moved server) is an error, never
+    followed to another host."""
+
+    def redirect_request(self, *a: Any, **k: Any) -> None:
+        return None
+
+
+no_redirect_open = urllib.request.build_opener(_NoRedirect).open  # for every client here that sends a secret
+
+
+_UNSAFE = re.compile(r"\b\w+://\S+|\b[A-Za-z0-9_\-.+/=]{24,}|\b[a-z_]+\.[a-z0-9_]+\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b|\b(?:sk|key|token)[-_=]\S+|[{}\[\]<>\"]")
+
+
+def safe_reason(text: str, limit: int = 140) -> str:
+    """Somebody else's error text, fit to say: links, long tokens, entity ids and markup removed, one line, short."""
+    return " ".join(_UNSAFE.sub(" ", text).split())[:limit].strip(" .:;,-")
+
+
+def http_reason(service: str, code: int, body: str) -> str:
+    """Why ``service`` answered ``code``, in plain words. Its own message is used only from a JSON ``message``/``error``."""
+    if code in (401, 403):
+        return f"{service} refused the access token"
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    said = data.get("message") or data.get("error") if isinstance(data, dict) else None
+    if isinstance(said, str) and (said := safe_reason(said)):
+        return f"{service} said: {said}"
+    if code == 404:
+        return f"{service} does not know that request"
+    return f"{service} hit an internal error" if code >= 500 else f"{service} rejected the request"
+
+
+def curl(method: str, url: str, headers: dict[str, str], body: str | None, timeout: float) -> tuple[int, str]:
+    """One request through /usr/bin/curl: (HTTP status, body). The URL, headers and body go in a config on stdin, never in
+    argv. Redirects are not followed. Raises OSError or subprocess.TimeoutExpired; curl's own failures are an OSError."""
+    def q(v: str) -> str:
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    cfg = [f"url = {q(url)}", f"request = {q(method)}", *(f"header = {q(f'{k}: {v}')}" for k, v in headers.items())]
+    if body is not None:
+        cfg.append(f"data = {q(body)}")
+    r = subprocess.run(["/usr/bin/curl", "-sS", "-K", "-", "-m", str(int(timeout)), "-w", "\n%{http_code}"],
+                       input="\n".join(cfg), capture_output=True, text=True, timeout=timeout + 2)
+    out, _, code = r.stdout.rpartition("\n")
+    if r.returncode == 28:
+        raise TimeoutError("curl timed out")
+    if r.returncode != 0 or not code.isdigit():
+        raise OSError(f"curl exit {r.returncode}")
+    return int(code), out
 
 
 def check_allowed(entity_id: str, service: str, allowlist: frozenset[str] = OFFICE_LIGHTS) -> None:
@@ -67,6 +127,22 @@ def check_announce(path: str) -> None:
     if not re.fullmatch(r"/api/services/(?:notify/[a-z0-9_]{1,80}|tts/speak|media_player/media_(?:pause|play))",
                         path or ""):
         raise AllowlistError(f"{path!r} is not an announcement service call")
+
+
+# Media control services (the speaker tool): the only other writes. The targets come from the site's configuration.
+MEDIA_SERVICES: frozenset[str] = frozenset({
+    "media_player/media_pause", "media_player/media_play", "media_player/media_stop",
+    "media_player/media_next_track", "media_player/media_previous_track", "media_player/volume_set",
+    "media_player/media_seek", "media_player/play_media", "music_assistant/play_media"})
+_MEDIA_ENTITY = re.compile(r"media_player\.[a-z0-9_]{1,80}")
+
+
+def check_media(path: str) -> None:
+    """Raise AllowlistError unless ``path`` is one of the ``MEDIA_SERVICES`` calls. Nothing else is reachable through
+    ``media_call``: no light, lock, cover or script services."""
+    m = re.fullmatch(r"/api/services/([a-z_]+/[a-z_]+)", path or "")
+    if m is None or m.group(1) not in MEDIA_SERVICES:
+        raise AllowlistError(f"{path!r} is not a media service call")
 
 
 CONVERSATION_PATH = "/api/conversation/process"
@@ -90,6 +166,21 @@ def check_readable(entity_id: str, read_allowlist: frozenset[str] = READ_ALLOWLI
     if entity_id in read_allowlist or any(re.fullmatch(p, entity_id) for p in READ_PATTERNS):
         return
     raise AllowlistError(f"entity {entity_id!r} is not on the read allowlist")
+
+
+def _body(e: urllib.error.HTTPError) -> str:
+    try:
+        return e.read(4000).decode("utf-8", "replace")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _slow(e: BaseException) -> bool:
+    return isinstance(e, (TimeoutError, subprocess.TimeoutExpired)) or isinstance(getattr(e, "reason", None), TimeoutError)
+
+
+def _unreachable(e: BaseException) -> str:
+    return "Home Assistant took too long to answer" if _slow(e) else "Home Assistant could not be reached"
 
 
 @dataclass
@@ -134,27 +225,25 @@ class HaClient:
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with no_redirect_open(req, timeout=self.timeout) as r:
                 return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise HaError(f"{method} {path}: {e}", http_reason("Home Assistant", e.code, _body(e)),
+                          unsure=method == "POST" and e.code == 504, status=e.code) from e
         except (urllib.error.URLError, TimeoutError) as e:
-            raise HaError(f"{method} {path}: {e}") from e
+            raise HaError(f"{method} {path}: {e}", _unreachable(e), unsure=method == "POST" and _slow(e)) from e
 
     def _curl(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
         """The same request through /usr/bin/curl. The URL, token and body go in a config on stdin, never in argv."""
-        def q(v: str) -> str:
-            return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
-        cfg = [f"url = {q(self.url.rstrip('/') + path)}", f"request = {q(method)}",
-               f"header = {q('Authorization: Bearer ' + (self.token or ''))}", 'header = "Content-Type: application/json"']
-        if body is not None:
-            cfg.append(f"data = {q(json.dumps(body))}")
         try:
-            r = subprocess.run(["/usr/bin/curl", "-sS", "-K", "-", "-m", str(int(self.timeout)), "-w", "\n%{http_code}"],
-                               input="\n".join(cfg), capture_output=True, text=True, timeout=self.timeout + 2)
+            code, out = curl(method, self.url.rstrip("/") + path,
+                             {"Authorization": f"Bearer {self.token or ''}", "Content-Type": "application/json"},
+                             json.dumps(body) if body is not None else None, self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
-            raise HaError(f"{method} {path}: curl {type(e).__name__}") from e
-        out, _, code = r.stdout.rpartition("\n")
-        if r.returncode != 0 or not code.isdigit() or int(code) >= 400:
-            raise HaError(f"{method} {path}: curl exit {r.returncode} http {code or '-'}")
+            raise HaError(f"{method} {path}: curl {type(e).__name__}", _unreachable(e), unsure=method == "POST" and _slow(e)) from e
+        if code >= 400:
+            raise HaError(f"{method} {path}: http {code}", http_reason("Home Assistant", code, out), unsure=method == "POST" and code == 504,
+                          status=code)
         return json.loads(out) if out.strip() else None
 
     def state(self, entity_id: str) -> dict[str, Any]:
@@ -163,11 +252,13 @@ class HaClient:
 
     def converse(self, text: str) -> dict[str, Any]:
         """Hand one request to Home Assistant's own built-in conversation agent (never an agent that calls back into the
-        shim). Returns ``{"ok": bool, "speech": str, "code": Any, "targets": list[str]}``. Dry run sends nothing."""
+        shim). Returns ``{"ok": bool, "speech": str, "code": Any, "targets": list[str]}``, and in
+        ``failed`` the names of what it could not change. Dry run sends nothing."""
         check_conversation("/api/conversation/process", "conversation.home_assistant")
         if self.dry_run:
             self.calls.append({"path": "/api/conversation/process", "dry_run": True})
-            return {"ok": True, "speech": "(dry run: nothing was sent to Home Assistant)", "code": None, "targets": []}
+            return {"ok": True, "speech": "(dry run: nothing was sent to Home Assistant)", "code": None, "targets": [],
+                    "changed": True}
         out = self._req("POST", "/api/conversation/process", {"text": text, "language": "en",
                                                                     "agent_id": "conversation.home_assistant"})
         resp = (out or {}).get("response") if isinstance(out, dict) else None
@@ -184,9 +275,11 @@ class HaClient:
         ]
         return {
             "ok": resp.get("response_type") in ("action_done", "query_answer"),
+            "changed": resp.get("response_type") == "action_done",  # a query_answer only read something
             "speech": str(speech),
             "code": code,
             "targets": targets,
+            "failed": [str(item.get("name") or "") for item in data.get("failed") or [] if isinstance(item, dict)],
         }
 
     EXPOSED_DOMAINS = ("climate", "light", "cover", "media_player", "switch", "scene", "fan", "sensor")  # locks, cameras, people: never
@@ -260,6 +353,43 @@ class HaClient:
         if not re.fullmatch(r"media_player\.[a-z0-9_]{1,80}", media_player or ""):
             raise AllowlistError(f"{media_player!r} is not a media_player entity")
         return self._announce("/api/services/media_player/media_play", {"entity_id": media_player})
+
+    def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One ``MEDIA_SERVICES`` call on one ``media_player.<name>`` entity (``service`` looks like
+        ``media_player/play_media``). The caller supplies the entity from configuration; dry-run sends nothing."""
+        if not _MEDIA_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a media_player entity")
+        path = f"/api/services/{service}"
+        check_media(path)
+        body = {**(data or {}), "entity_id": entity_id}
+        call = {"method": "POST", "path": path, "body": body, "dry_run": self.dry_run}
+        self.calls.append(call)
+        if self.dry_run:
+            log.warning("HA DRY-RUN would call: POST %s", path)  # the body holds what the household asked to play
+            return call
+        log.warning("HA REAL call: POST %s", path)
+        self._req("POST", path, body)
+        return call
+
+    def service_domains(self) -> set[str]:
+        """The integrations that offer services (read-only GET), to check that a configured backend exists."""
+        out = self._req("GET", "/api/services")
+        if not isinstance(out, list):
+            raise HaError("services did not return a list")
+        return {d["domain"] for d in out if isinstance(d, dict) and isinstance(d.get("domain"), str)}
+
+    def browse_media(self, entity_id: str, content_type: str, content_id: str) -> list[dict[str, Any]]:
+        """The children of one node of a speaker's media browser. It only lists: nothing is played or changed."""
+        if not _MEDIA_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a media_player entity")
+        out = self._req("POST", "/api/services/media_player/browse_media?return_response", {
+            "entity_id": entity_id,
+            # The top level is asked for with neither field: sent empty, Home Assistant answers "Media not found: /".
+            **({"media_content_type": content_type, "media_content_id": content_id} if content_type else {})})
+        node = ((out or {}).get("service_response") or {}).get(entity_id) if isinstance(out, dict) else None
+        if not isinstance(node, dict):
+            raise HaError("browse_media did not return a listing")
+        return [c for c in node.get("children") or [] if isinstance(c, dict)]
 
     def _announce(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         check_announce(path)

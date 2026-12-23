@@ -1,0 +1,58 @@
+"""What a tool result proves. The model reads the text; the core must also know what happened, and say so when the model cannot be
+relied on. A result that is none of these (an answer, a question back, nothing to do) proves nothing either way."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+
+class Outcome(str):
+    """A result's text for the model, with what may be said aloud about it: ``said`` names nothing; ``named`` is the same with
+    ``name`` in it, for a turn in which ``name`` was already said; ``among`` is ``said`` for a turn in which something else worked.
+    All are sentences without a capital or a full stop."""
+
+    said = among = ""
+
+    def __new__(cls, text: str, said: str = "", *, named: str = "", name: str = "", among: str = "") -> Outcome:
+        out = super().__new__(cls, text)
+        out.said, out.among, out.named, out.name = said or cls.said, among or said or cls.among or cls.said, named, name
+        return out
+
+    def tell(self, may_say: Callable[[str], bool], *, among: bool = False) -> str:
+        return self.named if self.named and may_say(self.name) else self.among if among else self.said
+
+
+class Changed(Outcome):
+    """Something really changed: returned only once the change was accepted (or, in a dry run, would have been sent)."""
+
+    said = "the rest went through"
+
+
+class Failed(Outcome):
+    """A change was asked for and did not happen."""
+
+    said = "that didn't work"
+    among = "one of those didn't work"
+
+
+class Untried(Failed):
+    """Nothing was attempted: the request was understood, but it was turned down first or nothing matches it."""
+
+
+class Malformed(Untried):
+    """The call itself was no good: an unknown tool, or an argument that is missing or of the wrong type or format."""
+
+
+class Unsure(Failed):
+    """A change was asked for and the answer never came: it may have happened."""
+
+    said = among = "I'm not sure that went through"
+
+
+def went_wrong(out: str) -> bool:
+    """A refusal or an error, also of a tool that only looks something up and so returns plain text."""
+    return isinstance(out, Failed) or out.startswith(("error", "refused", "failed"))
+
+
+class Looked(str):
+    """The call turned out to change nothing by itself: a question was answered, or a program ran (its own calls count)."""

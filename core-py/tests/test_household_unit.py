@@ -88,7 +88,7 @@ def test_config_loads_devices_and_strips_v1_suffix(tmp_path: Path) -> None:
 
 
 def test_tool_cap_table_matches_librarian_tools_and_unknown_fails_closed() -> None:
-    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game"}
+    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game", "set_listening_mode", "media", "recipe"}
     assert cap_for_tool("definitely_not_a_tool") == Cap.LOCKS
 
 

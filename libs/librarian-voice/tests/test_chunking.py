@@ -18,3 +18,8 @@ def test_decimal_not_split():
 def test_flushes_unterminated_tail_and_empty():
     assert list(clause_chunks(["no punctuation here"])) == ["no punctuation here"]
     assert list(clause_chunks([])) == []
+
+
+def test_abbreviations_are_not_clause_ends():
+    out = list(clause_chunks(_toks("Use a citrus fruit, e.g. a lemon or Dr. Smith's lime, for flavor today.")))
+    assert not any(c.endswith(("e.g.", "Dr.")) for c in out)

@@ -64,6 +64,11 @@ class Transport(ABC):
     def streams(self) -> AsyncIterator[SpeakerStream]:
         """Yield a stream for each speaker as they appear; ends when the call is left or over."""
 
+    async def roster(self) -> list[Speaker | None] | None:
+        """Everyone in the call besides the agent, whether or not they have a microphone, as the speaker each stands for
+        (``None`` for a participant nothing explains). ``None`` when the transport cannot say."""
+        return None
+
     @abstractmethod
     async def play(self, pcm: bytes, sample_rate: int) -> None:
         """Queue these mono 16-bit samples for the call, in order. May wait for room in the transport's buffer, but not for

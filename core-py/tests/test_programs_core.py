@@ -241,7 +241,7 @@ def test_missing_lupa_is_startup_error_when_enabled_and_ignored_when_disabled(
 def test_tool_cap_table_includes_run_program() -> None:
     assert TOOL_CAP[PROGRAM_TOOL] == Cap.DEVICE_CONTROL
     assert cap_for_tool(PROGRAM_TOOL) == Cap.DEVICE_CONTROL
-    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game"}
+    assert set(TOOL_CAP) == set(BY_NAME) | {HOME_TOOL, PROGRAM_TOOL, "questions_game", "set_listening_mode", "media", "recipe"}
 
 
 def test_offered_tools_requires_section_device_control_and_normal_mode() -> None:

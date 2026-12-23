@@ -7,6 +7,7 @@ takes, plus ``--config PATH`` for real in-process household turns.
 
     python endpoint.py --port 8765 [--log-level info] [--fixture-devices]
     python endpoint.py --port 8765 --config household.json [--log-level info]
+    python endpoint.py --config household.json --check   # are the configured music and audiobook services really there?
 """
 
 from __future__ import annotations
@@ -42,11 +43,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log-level", default="warning", choices=("debug", "info", "warning", "error"))
     ap.add_argument("--config", type=Path, default=None, help="household JSON config path (enables real in-process brain)")
     ap.add_argument("--fixture-devices", action="store_true", help="explicitly use the mock fixture devices (default without --config)")
+    ap.add_argument("--check", action="store_true", help="with --config: check that the configured services exist (read-only), then exit")
     a = ap.parse_args(argv)
+    if a.check and a.config is None:
+        ap.error("--check needs --config")
     if a.config is not None and (a.fixture_devices or a.time_scale is not None):
         ap.error("--config is exclusive with --fixture-devices and --time-scale (set time_scale in the config)")
     logging.basicConfig(level=a.log_level.upper(), format="%(levelname)s %(name)s: %(message)s")
     cfg = _config_from_args(a)
+    if a.check:
+        problems = cfg.brain.check()
+        for problem in problems:
+            print(f"PROBLEM {problem}", file=sys.stderr)
+        print("configuration has problems" if problems else "configuration valid")
+        return 1 if problems else 0
     uvicorn.run(create_app(cfg), host="127.0.0.1", port=a.port, access_log=False, log_level="warning", ws_max_size=MAX_WS_BYTES)
     return 0
 

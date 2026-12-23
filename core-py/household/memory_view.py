@@ -33,6 +33,7 @@ class HistoryTurn:
     visibility: str  # "household" | "person"
     no_store: bool
     guest: bool
+    offered_books: bool = False  # it listed audiobooks to choose from
 
 
 class ConnectionHistory:
@@ -46,6 +47,13 @@ class ConnectionHistory:
 
     def add(self, turn: HistoryTurn) -> None:
         self._turns.append(turn)
+
+    def last_texts(self, turns: int) -> list[str]:
+        """What was said and answered in the last ``turns`` turns, for local routing decisions only."""
+        return [t for turn in list(self._turns)[-turns:] for t in (turn.user_text, turn.reply_text)]
+
+    def just_offered_books(self) -> bool:
+        return bool(self._turns) and self._turns[-1].offered_books
 
     def events(self, session_id: str, viewer: Viewer) -> list[Event]:
         out: list[Event] = []

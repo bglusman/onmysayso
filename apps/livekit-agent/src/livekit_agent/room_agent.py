@@ -12,7 +12,8 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, room_io
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
-from librarian_voice.transport import BargeIn, VoiceCore
+from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceCore, WakeGate
+from librarian_voice.transport.raw_audio import RecordingStatus, recording_status
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, ConfigError, load_config, secret
@@ -58,6 +59,8 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
+    # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
+    gate = WakeGate(TranscriptWakeDetector(cfg.wake_phrases), mode=cfg.wake_mode_for(room), idle_s=cfg.wake_idle_s)
     if cfg.brain == "core":
         if cfg.core is None:
             raise ConfigError("[agent] brain = 'core' requires the [core] section")
@@ -101,11 +104,14 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          drain_timeout_s=cfg.playout_timeout_s, keep_history=False,
                          raw_audio_dir=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_DIR"),
                          raw_audio_account=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_ACCOUNT"),
-                         game_timeout_s=timeout_s, policy=policy)
+                         game_timeout_s=timeout_s, policy=policy, wake_gate=gate,
+                         reply_target_words=cfg.reply_target_max_words, reply_absolute_words=cfg.reply_absolute_max_words,
+                         reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,
+                         rest_min_score=cfg.core.reidentify_min_score)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
-                     drain_timeout_s=cfg.playout_timeout_s, policy=policy)
+                     drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate)
 
 
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.
@@ -148,6 +154,25 @@ def export_worker_env(cfg: Config) -> None:
         raise ConfigError(f"set {' and '.join(missing)} in the environment (the worker credentials)")
     os.environ["LIVEKIT_URL"] = cfg.livekit_url  # the validated config wins over anything already in the environment
     os.environ.update({std: v for std, v in creds.items() if v is not None})
+
+
+def check_recording(environ: Mapping[str, str] | None = None, *, require: bool = False,
+                    cfg: Config | None = None) -> RecordingStatus:
+    """Log (and return) whether whole-call recording is on. A directory without an account is a misconfiguration the
+    process refuses to start with; ``require`` also refuses when recording is simply off (a trial that must be recorded).
+    Given the ``cfg`` about to run, a selection that cannot record (only the core engine with the core brain builds a
+    recording VoiceCore) reports OFF however the environment is set: ON must mean audio is written."""
+    env = os.environ if environ is None else environ
+    status = recording_status(env.get("LIBRARIAN_RAW_AUDIO_DIR"), env.get("LIBRARIAN_RAW_AUDIO_ACCOUNT"))
+    if status.enabled and cfg is not None and not (cfg.engine == "core" and cfg.brain == "core"):
+        status = RecordingStatus(False, f"call recording OFF: engine={cfg.engine!r} with brain={cfg.brain!r} does not record "
+                                        "(only engine 'core' with brain 'core' does)")
+    log.log(logging.ERROR if status.error else logging.INFO, "%s", status.line)
+    if status.error is not None:
+        raise ConfigError(status.error)
+    if require and not status.enabled:
+        raise ConfigError(f"recording is required but {status.line}")
+    return status
 
 
 def main_config() -> Config:

@@ -110,6 +110,9 @@ class _LLMHandler(BaseHTTPRequestHandler):
         if any("You are a witty player" in str(m.get("content", "")) for m in messages if m.get("role") == "system"):
             self._sse_text('{"question":"Why would you ask that?"}')
             return
+        if "listening mode" in lower and "set_listening_mode" in tools:
+            self._sse_tool("call_listen", "set_listening_mode", {"mode": "wake_word" if "wake" in lower else "always"})
+            return
         if "turn on the office light" in lower and "office_light" in tools:
             self._sse_tool("call_light", "office_light", {"on": True})
             return
@@ -311,6 +314,8 @@ class CoreProcess:
             "llm": {"url": self.llm.url, "model": "stub-local"},
             "ha": {"url": self.ha.url, "token": "fake-ha-tok", "dry_run": False},
         }
+        if with_zones_room is None:  # the zone roster (people.toml) lists adults only
+            raw["devices"][0]["attested_accounts"]["@sam:example.org"] = {"person": "Sam", "ceiling": "child"}
         if with_zones_room is not None:
             db_dir = self.tmp_path / "zones_db"
             db_dir.mkdir(parents=True, exist_ok=True)

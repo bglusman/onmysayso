@@ -41,6 +41,7 @@ def test_every_message_survives_encode_then_parse():
               m.SpeakerState("@alice:example.org", "identified", "identified"),
               m.SpeakerState("@alice:example.org", "unknown", "demoted"),
               m.SpeakerState("@alice:example.org", "unknown", "identify_refused"),
+              m.ListeningMode("t1", "wake_word"), m.ListeningMode("t2", "always"),
               m.Error("busy", "in progress", turn_id="t1")]
     assert [m.parse_client(m.encode(x)) for x in client] == client
     assert [m.parse_server(m.encode(x)) for x in server] == server
@@ -113,6 +114,8 @@ def test_malformed_client_messages_are_rejected(raw):
     '{"type":"speaker.state","account":"@a:b","state":"guest","reason":"identified"}',
     '{"type":"speaker.state","account":"@a:b","state":"unknown","reason":"expired"}',
     '{"type":"speaker.state","account":"@a:b","state":"unknown"}',
+    '{"type":"listening.mode","turn_id":"t1","mode":"sometimes"}',
+    '{"type":"listening.mode","mode":"always"}',
     '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":"speaker_attestation"}',
     '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":[""]}',
     '{"type":"hello.ok","protocol":1,"session":"s1","mode":"normal","guest":false,"child":false,"features":[1]}',
@@ -174,3 +177,35 @@ def test_deeply_nested_json_is_a_protocol_error_not_a_crash(raw):
         with pytest.raises(m.ProtocolError) as e:
             parse(raw)
         assert e.value.code == "bad_message"
+
+
+def test_a_voice_turn_start_carries_the_listening_mode_and_word_limit_and_older_clients_need_neither():
+    full = m.TurnStart("t1", "text", text="hi", speaker=m.TurnSpeaker("@a:x"), listening_mode="wake_word", reply_max_words=40)
+    assert m.parse_client(m.encode(full)) == full
+    older = m.parse_client(json.dumps({"type": "turn.start", "turn_id": "t2", "input": "text", "text": "hi"}))
+    assert older.listening_mode is None and older.reply_max_words is None
+    assert "listening_mode" not in m.encode(older)  # None is not on the wire
+
+
+@pytest.mark.parametrize("field,value", [("listening_mode", "sometimes"), ("listening_mode", 1), ("reply_max_words", 0),
+                                         ("reply_max_words", 5000), ("reply_max_words", "40"), ("reply_max_words", True)])
+def test_a_bad_listening_mode_or_word_limit_is_refused(field, value):
+    frame = {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi", field: value}
+    with pytest.raises(m.ProtocolError):
+        m.parse_client(json.dumps(frame))
+
+
+def test_reply_text_can_be_a_line_that_is_no_part_of_the_reply():
+    line = m.ReplyText("t1", 0, "Just a moment. ", interim=True)
+    assert m.parse_server(m.encode(line)) == line
+    assert "interim" not in m.encode(m.ReplyText("t1", 0, "hi"))
+    with pytest.raises(m.ProtocolError):
+        m.parse_server('{"type":"reply.text","turn_id":"t1","seq":0,"delta":"x","interim":"yes"}')
+
+
+def test_reply_done_can_say_to_speak_it_verbatim():
+    done = m.ReplyDone("t1", "complete", verbatim=True)
+    assert m.parse_server(m.encode(done)) == done
+    assert m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete"}').verbatim is None
+    with pytest.raises(m.ProtocolError):
+        m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","verbatim":"yes"}')

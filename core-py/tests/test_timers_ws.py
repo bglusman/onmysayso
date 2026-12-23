@@ -522,7 +522,7 @@ def test_gateway_alice_timer_is_invisible_to_bob_in_list_cancel_and_prompt(tmp_p
                     "speaker": {"account": "@bob:example.org", "check": {"score": 0.9, "mixed": False}},
                 })
                 msgs_b2 = await s.until("reply.done")
-                assert "No matching timers" in _text_of(msgs_b2)
+                assert "no such timer was running" in _text_of(msgs_b2)
 
                 # Alice lists timers: still sees her pasta timer in both prompt and tool result.
                 llm.clear()
@@ -674,7 +674,7 @@ def test_private_and_otr_forced_timer_refused_over_ws_and_busy_speaker_notifies_
                     msgs = await s.until("reply.done")
                     assert msgs[-1]["reason"] == "complete"
                     assert "set_timer" not in llm.requests[0]["tools"]
-                    assert "refused: timers are not available on a private or off-the-record turn" in _text_of(msgs)
+                    assert "refused: timers are not available on a private or off-the-record turn" in llm.requests[-1]["messages"][-1]["content"]
 
             # Normal turn sets timer then disconnects -> HA fallback skips busy speaker and notifies phone.
             llm.force_set_timer = False
