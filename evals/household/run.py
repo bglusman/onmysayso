@@ -197,7 +197,7 @@ async def exercise(directory: Path, model_url: str | None, model: str | None,
         # "Librarian asks": only require that the game judged the move rather than the model chatting.
         move = await turn("adult", "Where are we going?", "game_move", "")
         assert not move.startswith("Heard:"), "game did not judge the move"
-        await turn("adult", "stop the game", "stop_game", "stopped")
+        await turn("adult", "end the game", "stop_game", "stopped")
         await turn("adult", "start socratic dialogue", "socratic", "socratic dialogue is on")
         await turn("adult", "stop learning mode", "stop_socratic", "socratic dialogue is off")
 

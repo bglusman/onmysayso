@@ -25,6 +25,7 @@ from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
 
 from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
 
 gw_log = logging.getLogger("core_py.gateway")
@@ -431,6 +432,7 @@ class HouseholdConfig:
     announce: CoreAnnounceConfig | None = None
     programs: ProgramsConfig | None = None
     questions_judge: str = "local"
+    questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
@@ -625,6 +627,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
         raise ValueError("questions_judge must be local or gemini-decision-2")
+    questions_stop = raw.get("questions_stop", "pause")
+    if questions_stop not in ("pause", "end"):
+        raise ValueError("questions_stop must be pause or end")
 
     raw_devices = raw.get("devices")
     if not isinstance(raw_devices, list):
@@ -719,6 +724,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         recipes=recipes,
         wait_line_after_s=wait_line_after_s,
         questions_judge=questions_judge,
+        questions_stop=questions_stop,
     )
 
 

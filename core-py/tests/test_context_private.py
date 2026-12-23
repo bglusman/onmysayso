@@ -257,7 +257,7 @@ def test_the_hosted_judge_never_hears_a_game_played_with_private_context(tmp_pat
             await say(s, "Who painted it that colour?", account=ALICE)
             assert house.rows()[-1][1] == "household", "positive control: this turn holds nothing private"
             assert judge.heard == [], "the earlier move would travel in the judge's facts"
-            await say(s, "stop the game", account=ALICE)
+            await say(s, "end the game", account=ALICE)
             await say(s, "Start solo game of questions now", account=ALICE)
             await say(s, "Why is grass green?", account=ALICE)
             assert judge.heard, "a new game starts clean"
@@ -298,7 +298,7 @@ def test_a_game_played_with_private_context_is_never_queued_for_cloud_review(tmp
             assert ("review is off" in reply) == private_between
             game = house.brain.questions._get(("gw", "!r:example.org"))
             assert any("Thursday" in move["reply"] for move in game.recent_moves), "the move was played"
-            await say(s, "stop the game", account=ALICE)
+            await say(s, "end the game", account=ALICE)
             assert bool(queued) != private_between
             if private_between:
                 assert "holds private content" in await say(s, "Start a solo questions playtest", account=ALICE)
@@ -482,7 +482,7 @@ def test_stop_still_stops_the_game_when_the_review_question_was_just_withdrawn(t
             await join(s, ALICE)
             await say(s, "Start a solo questions playtest", account=ALICE)
             await say(s, SECRET, "private", account=ALICE)
-            assert "Game stopped" in await say(s, "stop the game", account=ALICE)
+            assert "Game stopped" in await say(s, "end the game", account=ALICE)
             assert house.brain.questions.phase(("gw", "!r:example.org")) is None
 
     house.run(case)
@@ -532,6 +532,7 @@ def test_a_game_is_local_from_the_moment_it_is_created(tmp_path: Path, how: str,
 @pytest.mark.parametrize("text", ["stop", "start socratic dialogue"])
 def test_ending_a_game_by_a_mode_command_with_private_context_sends_no_review(tmp_path: Path, text: str) -> None:
     house = House(tmp_path)
+    house.brain.questions._bare_stop = "end"
     queued: list[Any] = []
     house.brain.questions._review_sink = queued.append
 

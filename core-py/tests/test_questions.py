@@ -53,7 +53,7 @@ def test_rules_check_for_both_players_and_direct_play():
     assert first.command("Why do you ask?", related) == ""
     assert second.command("Why shouldn't I?", related) == ""
 
-    assert first.command("Stop the game") == "Game stopped."
+    assert first.command("End the game") == "Game stopped."
     assert "Who is playing" in first.command("Start the game of questions now")
     assert first.command("Two on separate devices") == START_NOTICE + " Player 1, serve with a question."
     assert first.command("Why do you ask?", related) == ""
@@ -74,8 +74,8 @@ def test_two_humans_can_share_one_account_with_silent_valid_exchanges():
     assert room.command("Why shouldn't I?", related) == ""
     assert "Point to Player 2" in room.command("I don't know.", lambda a, b: "statement")
     assert "Player 2" in room.command("What is the score?")
-    assert other_account.command("Stop game") == "Only a player can stop this game."
-    assert room.command("Stop game") == "Game stopped."
+    assert other_account.command("End the game") == "Only a player can stop this game."
+    assert room.command("End the game") == "Game stopped."
 
 
 def test_shared_game_direct_start_and_bystander_cannot_join():
@@ -387,12 +387,12 @@ def test_expiry_and_stop():
     clock[0] = 3601
     assert room.command("Where are we?") is None
     room.command("Start the game of questions")
-    assert room.command("Stop the game") == "Game stopped."
+    assert room.command("End the game") == "Game stopped."
     assert room.command("What is the score?") is None
 
 
 def test_spoken_stop_commands_clear_active_game():
-    for phrase in ("Stop game", "Quit", "End this game", "Stop playing", "I want to stop", "I'm done"):
+    for phrase in ("End the game", "Quit", "End this game", "Stop playing", "I want to stop", "I'm done"):
         room = RoomQuestions(Questions(), "g", "r", "p")
         room.command("Play the game of questions with me")
         assert room.command(phrase) == "Game stopped."
@@ -446,7 +446,7 @@ def test_playtest_requires_each_players_consent_and_queues_only_after_stop():
     a.command("We know the rules")
     assert a.command("Why do you ask?", related) == ""
     assert saved == []
-    a.command("Stop the game")
+    a.command("End the game")
     assert len(saved) == 1
     assert saved[0][0]["player"] == 1
     assert set(saved[0][0]) == {"player", "role", "previous", "reply", "fault", "points", "games", "sets"}
@@ -461,11 +461,11 @@ def test_declining_review_and_ordinary_play_never_queue():
     assert "No review" in a.command("No")
     a.command("I know the rules")
     a.command("Why do you ask?", related, lambda previous: "Where are you going?")
-    a.command("Stop the game")
+    a.command("End the game")
     assert saved == []
     a.command("Start the game of questions now")
     a.command("Why do you ask?", related)
-    a.command("Stop the game")
+    a.command("End the game")
     assert saved == []
 
 
@@ -488,7 +488,7 @@ def test_skip_lobby_and_bystander_cannot_stop():
     a.command("Start the game of questions")
     a.command("Two on separate devices")
     assert a.command("Skip the rules") == START_NOTICE + " Player 1, serve with a question."
-    assert stranger.command("Stop the game") == "Only a player can stop this game."
+    assert stranger.command("End the game") == "Only a player can stop this game."
     assert a.command("Why do you ask?", related) == ""
 
 
@@ -511,7 +511,7 @@ def test_stopped_game_cannot_receive_a_late_ai_move():
     a.command("Play the game of questions with me now")
 
     def replace_game(previous):
-        a.command("Stop the game")
+        a.command("End the game")
         a.command("Start the game of questions now")
         a.command("Two on separate devices")
         return "Where are you going?"
@@ -560,7 +560,7 @@ def test_clear_questions_can_still_be_non_sequiturs():
 def test_explicit_stop_overrides_misclassified_game_intent():
     room = RoomQuestions(Questions(), "g", "r", "p")
     room.command("Would you like to play a game of questions?")
-    assert room.command("Stop the game", intent="start_solo") == "Game stopped."
+    assert room.command("End the game", intent="start_solo") == "Game stopped."
 
 
 def test_clear_question_does_not_override_imperatives_or_mixed_sentences():

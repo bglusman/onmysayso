@@ -205,7 +205,7 @@ async def run(args: argparse.Namespace, directory: Path) -> dict:
                 raise RuntimeError("simulated user did not generate a question")
             previous = await turn(await synth(utterance), f"round_{index + 1}")
             results[-1]["simulated_question"] = utterance
-        await turn(await synth("Stop the game"), "stop")
+        await turn(await synth("End the game"), "stop")
         if args.owner_audio_root and args.owner_roster:
             sample = owner_sample(args.owner_audio_root, args.owner_roster)
             if sample is None:

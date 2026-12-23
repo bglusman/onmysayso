@@ -3,8 +3,11 @@
 from pathlib import Path
 import sys
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from household.questions import Questions, RoomQuestions
 from household.socratic import directive
 from household.skills import skill_listing
 
@@ -67,6 +70,9 @@ def test_explicit_learning_controls_take_precedence_over_games():
         def active(self):
             return not self.stopped
 
+        def heard(self, text):
+            pass
+
         def run(self, args):
             assert args == {"action": "stop"}
             self.stopped = True
@@ -92,7 +98,8 @@ def test_explicit_learning_controls_take_precedence_over_games():
     assert result == ["Socratic dialogue is off."] and turn.socratic_action == "stop"
 
 
-def test_bare_stop_ends_game_or_learning():
+@pytest.mark.parametrize("bare_stop, said", [("end", "Game stopped."), ("pause", "Paused.")])
+def test_bare_stop_is_for_the_game_or_for_learning(bare_stop, said):
     from types import SimpleNamespace
 
     from household.brain import HouseholdAgent, _TurnLog
@@ -101,12 +108,13 @@ def test_bare_stop_ends_game_or_learning():
     from household.policy import decide_turn
     from household.socratic import SocraticSession
 
-    game = SimpleNamespace(active=lambda: True, run=lambda args: "Game stopped.")
+    game = RoomQuestions(Questions(bare_stop=bare_stop), "g", "r", "p")
+    game.command("Start solo game of questions now")
     agent = HouseholdAgent(hosted=None, local=None, memory=NoMemoryView(), user="Alice",
                            assistant=SimpleNamespace(questions=game, socratic=SocraticSession()), guest=False)
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     assert list(agent.run_turn("Stop", decision=decision, turn_id="1", turn_log=_TurnLog(),
-                               cancel=CancelHandle())) == ["Game stopped."]
+                               cancel=CancelHandle())) == [said]
     agent.assistant.socratic.active = True
     turn = _TurnLog()
     assert list(agent.run_turn("Stop", decision=decision, turn_id="2", turn_log=turn,

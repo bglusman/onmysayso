@@ -59,7 +59,7 @@ from household.policy import TurnDecision, decide_turn
 from household.programs import TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.listening import ListeningRequest, listening_directive, spoken_result
-from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
+from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, control_in, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skills import capability_prompt, skill_listing
@@ -271,13 +271,19 @@ class HouseholdAgent(Agent):
                     "Cloud review is unavailable while this conversation holds private content."))
                 self.assistant.questions = game
                 review_notice, asked_review = game.keep_local()
-        # Explicit mode controls take priority over game moves. Bare stop ends the active activity.
+        if game is not None:
+            game.heard(command)
+        # Explicit mode controls take priority over game moves. Bare stop is for the active activity.
         mode_directive = directive(command)
         if mode_directive is not None and mode_directive.generic and (socratic is None or not socratic.active):
-            if game is not None and game.active():
-                turn_log.route["tools"] = ["questions_game"]
-                yield game.run({"action": "stop"})
-                return
+            if game is not None:
+                halted = game.steer(command)  # the site decides whether "stop" pauses or ends it
+                if halted is None and game.active():
+                    halted = game.run({"action": "stop"})  # "cancel", "back to normal mode"
+                if halted is not None:
+                    turn_log.route["tools"] = ["questions_game"]
+                    yield halted
+                    return
             mode_directive = None
         if mode_directive is not None and socratic is None:
             turn_log.route["tools"] = []
@@ -298,6 +304,8 @@ class HouseholdAgent(Agent):
                 if stopped != "Game stopped.":
                     yield stopped
                     return
+            elif game is not None and game.paused():
+                game.run({"action": "stop"})  # refused when it is other people's game, which can stay paused
             turn_log.socratic_action = "start"
             if not mode_directive.has_topic:
                 turn_log.route["tools"] = []
@@ -499,8 +507,8 @@ class HouseholdAgent(Agent):
 
             intent = None
             phase = game.phase()
-            if not invited and (
-                phase is not None or any(word in command.lower() for word in ("game", "question", "stoppard"))
+            if not invited and not is_stop(command) and control_in(command) is None and (
+                (phase is not None and not game.paused()) or any(word in command.lower() for word in ("game", "question", "stoppard"))
             ):
                 decision_json = game_json(
                     'Classify the speaker’s intent for the Game of Questions. This is a routing decision, not a reply. '
@@ -519,7 +527,7 @@ class HouseholdAgent(Agent):
                     '"start_unknown", "choose_solo", "choose_shared", "choose_two_device", '
                     '"presence_confirm", "rules_known", "rules_known_all", "rules_explain", '
                     '"score", "stop", "none"}.',
-                    {"phase": phase or "inactive", "utterance": command[:500]},
+                    {"phase": "paused" if game.paused() else phase or "inactive", "utterance": command[:500]},
                 )
                 value = decision_json.get("intent") if decision_json else None
                 if value in ("start_shared", "start_solo", "start_two_device", "start_unknown",
@@ -548,6 +556,7 @@ class HouseholdAgent(Agent):
                 if game is not None and "questions_game" in {
                     t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes)
                 } else "")
+             + (f" {note}" if game is not None and "questions_game" in names and (note := game.paused_note()) else "")
              + (" " + extra if (extra := capability_prompt(names)) else "")},
             {"role": "user", "content": command},
         ]
@@ -813,6 +822,7 @@ class HouseholdBrain:
         self.questions = Questions(
             review_sink=review_sink(os.environ.get("LIBRARIAN_QUESTIONS_REVIEW_DIR")),
             hesitation_s=float(os.environ.get("LIBRARIAN_QUESTIONS_HESITATION_S", "8")),
+            bare_stop=cfg.questions_stop,
         )
         self._questions_judge = None
         if cfg.questions_judge == "gemini-decision-2":
@@ -1282,10 +1292,13 @@ class HouseholdBrain:
             state.game_accounts.add(attested_acct)
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
-                          review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS))
+                          review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
+                          hosted=self._hosted_llm is not None)
             if rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest else None
         )
+        if room_questions is None and isinstance(conn_room, str):
+            self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
         # Only a gateway client (a voice room) has a listening mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and may_set_listening(decision) else None)

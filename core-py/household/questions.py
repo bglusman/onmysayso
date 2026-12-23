@@ -9,9 +9,10 @@ from random import Random, SystemRandom
 from dataclasses import dataclass, field
 from time import monotonic
 from threading import Lock
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from librarian_tools.outcome import Failed, Malformed, Untried
+from librarian_voice.transport.wake_gate import TranscriptWakeDetector, is_closer
 
 Judge = Callable[..., str | None]  # judge(previous, reply, claim=None) -> verdict
 Opponent = Callable[[str], str | None]
@@ -33,6 +34,15 @@ _STOP_COMMANDS = {"stop", "stop game", "stop the game", "stop this game", "stop 
                   "let s stop", "lets stop", "can we stop", "i want to stop", "i m done",
                   "i am done", "we re done", "we are done", "end the questions game",
                   "stop playing the game", "stop playing questions", "exit the game"}
+BareStop = Literal["pause", "end"]  # what "stop" or "that's all" does to a game being played (site setting ``questions_stop``)
+Control = Literal["stop", "closer", "pause", "resume", "wake"]
+_WAKE = TranscriptWakeDetector()  # the default wake phrases: a site's own ones are the voice agent's setting and do not reach here
+_ASKED = re.compile(r"^\s*(?:(?:please|can you|could you|would you)\b[\s,]*)+", re.I)
+_PAUSE = re.compile(r"(?:(?:ok|okay|alright|let s|lets) )*pause(?:(?: (?:the|this|our))?(?: questions)? game(?: of questions)?)?(?: (?:please|now|thanks))*")
+_FRESH_PAUSE_S = 180.0  # for this long after a pause, with nothing else asked for, a bare "stop" or "continue" is the game's
+_AFRESH = re.compile(r"\b(?:new|another|fresh|over|restart)\b", re.I)
+_RESUME = re.compile(r"(?:(?:ok|okay|alright|yes|let s|lets) )*(?:continue|resume|keep going)"
+                     r"(?: with)?(?:(?: (?:the|this|our))?(?: questions)? game(?: of questions)?)?(?: (?:please|now|thanks))*")
 _QUESTION = re.compile(r"^(?:who|what|when|where|why|how|which|whose|whom|is|are|am|was|were|"
                        r"do|does|did|can|could|would|will|shall|should|may|might|have|has|had|"
                        r"must|isn.t|aren.t|don.t|doesn.t|didn.t|won.t|wouldn.t|can.t|couldn.t|"
@@ -96,8 +106,39 @@ def invitation_in(text: str) -> str | None:
     return None
 
 
+def _unaddressed(text: str) -> str:
+    """``text`` without the wake phrase before or after it: nothing is left of the wake phrase alone."""
+    match = _WAKE.detect(text, b"")
+    return re.sub(r"[\s,]*\blibrarian\W*$", "", text if match is None else match.command, flags=re.I)
+
+
 def is_stop(text: str) -> bool:
-    return _normalize(text) in _STOP_COMMANDS
+    if _normalize(text) in _STOP_COMMANDS:
+        return True
+    bare = re.sub(r"^\s*please\b[\s,]*", "", _unaddressed(text), flags=re.I)
+    if _names_game(bare):  # "Would you quit?" is a fair question in the game, "Can you stop the game?" is not
+        bare = _ASKED.sub("", bare)
+    return re.sub(r"(?: (?:please|now|thanks))+$", "", _normalize(bare)) in _STOP_COMMANDS
+
+
+def _names_game(text: str) -> bool:
+    return not {"game", "questions"}.isdisjoint(_normalize(text).split())
+
+
+def control_in(text: str) -> Control | None:
+    """What ``text`` does to a game when it is one of the words that are never a move. "End the game" is not here."""
+    said = _unaddressed(text)
+    if not _normalize(said):
+        return "wake" if _normalize(text) else None
+    said = _ASKED.sub("", said)
+    words = _normalize(said)
+    if is_closer(said):
+        return "closer" if "stop" not in words.split() or "listening" in words.split() else "stop"
+    if is_stop(text) and "stop" in words.split():
+        return "stop"  # "stop the game": it can be gone on with; "end the game", "quit" are not here
+    if _PAUSE.fullmatch(words):
+        return "pause"
+    return "resume" if _RESUME.fullmatch(words) else None
 
 
 def _means_to_join(normalized: str, text: str, game: _Game) -> bool:
@@ -306,6 +347,12 @@ class _Game:
     recent_moves: list[dict] = field(default_factory=list)
     announcement_made: bool = False
     local_only: bool = False  # a move was made with private content in context: no hosted judge, no cloud review
+    paused: bool = False  # kept as it is: no moves, no countdown, and other requests are ordinary turns
+    aside: bool = False  # something else was asked for while paused: a bare "stop" may be about that
+
+    @property
+    def in_play(self) -> bool:
+        return self.phase == "playing" and not self.paused and not self.score.finished
 
     def names(self) -> list[str]:
         return ["Librarian" if p == _AI else f"Player {i + 1}" for i, p in enumerate(self.players)] + (
@@ -317,18 +364,27 @@ class _Game:
     def opening(self) -> str:
         return f"{self.label(self.turn)}, serve with a question."
 
+    def where(self, *, quote: bool = True) -> str:
+        if self.turn not in self.players:
+            return "Back to the game. Waiting for the other player."
+        if not self.previous:
+            return f"Back to the game. {self.opening()}"
+        return f"Back to the game. {self.label(self.turn)}, " + (
+            f"the question was: {self.previous}" if quote else "answer the last question.")
+
 
 class Questions:
     """Bounded, ephemeral state shared by authenticated players in one gateway room."""
 
     def __init__(self, clock: Callable[[], float] = monotonic,
                  review_sink: Callable[[list[dict]], None] | None = None,
-                 hesitation_s: float = 8.0) -> None:
+                 hesitation_s: float = 8.0, bare_stop: BareStop = "pause") -> None:
         if not math.isfinite(hesitation_s) or hesitation_s <= 0:
             raise ValueError("hesitation_s must be positive and finite")
         self._clock = clock
         self._review_sink = review_sink
         self.hesitation_s = hesitation_s
+        self._bare_stop = bare_stop
         self._games: dict[tuple[str, str], _Game] = {}
         self._first_replies: list[str] = []  # a shuffled pass over FIRST_REPLIES, so one is not repeated until all were used
         self._lock = Lock()
@@ -363,6 +419,70 @@ class Questions:
                 del self._games[key]
         self._send_review(exchanges)
 
+    def steer(self, key: tuple[str, str], player: str, what: Control, *, named: bool = False,
+              hosted: bool = False) -> str | None:
+        """Pause, resume or end the game on one of the words that are never a move. None: they are not about this game.
+        ``named``: the game itself was mentioned ("continue the game"). ``hosted``: a cloud model may read the reply, now
+        or in the history, so it repeats no question that was private or may be another person's."""
+        with self._lock:
+            game = self._get(key)
+            if game is None or game.score.finished:
+                return None
+            mine = player in game.players
+            quote = not hosted or (game.solo and not game.local_only)
+            if game.paused:
+                if not mine or what not in ("stop", "resume"):
+                    return None  # an ordinary turn
+                if not named and (game.aside or self._clock() - game.touched > _FRESH_PAUSE_S):
+                    return None  # it may be about something else: the model, told of the pause, decides or asks
+                if what == "stop" and self._bare_stop == "pause":  # stopping never loses a game
+                    return "The game is paused. Say end the game to finish it."
+                if what == "resume":
+                    if game.turn == _AI:  # its question was never asked
+                        game.turn, game.previous = next(p for p in game.players if p != _AI), ""
+                    game.paused, game.touched = False, self._clock()
+                    game.revision += 1
+                    return game.where(quote=quote)
+            elif game.phase != "playing":
+                if what not in ("stop", "closer"):
+                    return None
+            elif what == "wake":
+                return "Yes?"
+            elif what == "resume":
+                return game.where(quote=quote) if mine else None
+            elif what == "pause" or self._bare_stop == "pause":
+                if not mine:
+                    return Failed("Only a player can pause this game.", "only a player can pause this game")
+                game.paused, game.aside, game.touched = True, False, self._clock()
+                game.revision += 1  # a move being judged does not count
+                return "Paused."
+        return self.control(key, player, "stop")
+
+    def aside(self, key: tuple[str, str]) -> None:
+        """Something else was asked for in the room while the game is paused."""
+        with self._lock:
+            game = self._get(key)
+            if game is not None and game.paused:
+                game.aside = True
+
+    def paused_note(self, key: tuple[str, str], player: str) -> str:
+        """What the model is told about ``player``'s paused game, or nothing."""
+        with self._lock:
+            game = self._get(key)
+            if game is None or not game.paused or player not in game.players:
+                return ""
+            minutes = int((self._clock() - game.touched) // 60)
+        when = "less than a minute" if minutes < 1 else "a minute" if minutes == 1 else f"{minutes} minutes"
+        return (f"A game of questions was paused {when} ago. \"Stop\", \"continue\" or \"resume\" may be about the game or about "
+                "something started since, such as music. If the conversation does not make clear which, ask which one in one "
+                "short question and do nothing yet. To go on with the game, call questions_game with resume. It is paused already, "
+                "so call it with stop only when they ask to end the game.")
+
+    def paused(self, key: tuple[str, str]) -> bool:
+        with self._lock:
+            game = self._get(key)
+            return game is not None and game.paused
+
     def control(self, key: tuple[str, str], player: str, action: str, *, solo: bool = False,
                 direct: bool = False, review: bool = False, shared: bool = False,
                 replace_existing: bool = False, local_only: bool = False) -> str:
@@ -386,8 +506,11 @@ class Questions:
             game = self._get(key)
             if action == "start":
                 if game is not None and not game.score.finished:
-                    if (not (shared or solo or replace_existing)) or player not in game.players:
-                        return "The game is already active. What would you like to do?"
+                    if game.paused or (not (shared or solo or replace_existing)) or player not in game.players:
+                        if game.paused and player not in game.players:
+                            return "Someone else's game is paused here. A player has to stop it first."
+                        return ("The game is paused. Say continue the game, or end the game." if game.paused
+                                else "The game is already active. What would you like to do?")
                 if len(self._games) >= 128 and key not in self._games:
                     del self._games[min(self._games, key=lambda k: self._games[k].touched)]
                 players = [player, _AI] if solo else [player, _SHARED] if shared else [player]
@@ -418,9 +541,10 @@ class Questions:
             return "Unknown game action."
 
     def active(self, key: tuple[str, str]) -> bool:
+        """A game is under way and what is said may be meant for it. A paused one is not."""
         with self._lock:
             game = self._get(key)
-            return game is not None and not game.score.finished
+            return game is not None and not game.score.finished and not game.paused
 
     def phase(self, key: tuple[str, str]) -> str | None:
         with self._lock:
@@ -432,7 +556,7 @@ class Questions:
         exchanges = None
         with self._lock:
             game = self._get(key)
-            if (game is None or game.phase != "playing" or game.score.finished or len(game.players) < 2
+            if (game is None or not game.in_play or len(game.players) < 2
                     or reporter not in game.players or game.turn not in game.players
                     or game.turn == _AI):
                 return ""
@@ -460,7 +584,7 @@ class Questions:
     def in_play(self, key: tuple[str, str]) -> bool:
         with self._lock:
             game = self._get(key)
-            return game is not None and game.phase == "playing" and not game.score.finished
+            return game is not None and game.in_play
 
     def keep_local(self, key: tuple[str, str], player: str) -> tuple[str, bool]:
         """Keep every move of ``player``'s game in the house from now on. If that withdrew a cloud review, what to say
@@ -516,7 +640,7 @@ class Questions:
     @staticmethod
     def _may_invite(game: _Game | None, player: str) -> bool:
         return (game is None or game.score.finished
-                or (game.phase != "playing" and all(p in (player, _AI, _SHARED) for p in game.players)))
+                or ((game.phase != "playing" or game.paused) and all(p in (player, _AI, _SHARED) for p in game.players)))
 
     def invitation(self, key: tuple[str, str], player: str, text: str, guard: Callable[[], None],
                    *, local_only: bool = False) -> str:
@@ -684,7 +808,7 @@ class Questions:
             game = self._get(key)
             if expected is not None and game is not expected:
                 return "The game changed. Please try again."
-            if game is None or game.phase != "playing" or game.score.finished:
+            if game is None or not game.in_play:
                 return None
             if player not in game.players:
                 if game.solo or len(game.players) >= 2:
@@ -766,7 +890,7 @@ class Questions:
                     return " ".join(part for part in (result, "The AI player is unavailable. Restarting the rally.",
                                                        game.opening()) if part)
                 with self._lock:
-                    if self._get(key) is not game:
+                    if self._get(key) is not game or game.paused:
                         return ""
                 ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
             except Exception:
@@ -786,7 +910,7 @@ class Questions:
         claim in view: upheld, the point goes to the challenger and the rally restarts; rejected, play goes on."""
         with self._lock:
             game = self._get(key)
-            if game is None or game.phase != "playing" or game.score.finished:
+            if game is None or not game.in_play:
                 return "There is no game in progress to challenge."
             if game.shared_account == player:
                 player = game.turn  # one microphone, two players: the challenger is the player whose turn it is now
@@ -825,7 +949,7 @@ class Questions:
                     self._recover_ai(key, game, player)
                     return result + " The AI player is unavailable. Restarting the rally. " + game.opening()
                 with self._lock:
-                    if self._get(key) is not game:
+                    if self._get(key) is not game or game.paused:
                         return ""
                 ai_result = self.move(key, _AI, question, judge, None, expected=game, guard=guard)
             except Exception:
@@ -887,12 +1011,12 @@ QUESTION_SCHEMA: dict[str, object] = {
         "name": "questions_game",
         "description": GAME_DESCRIPTION + " Start a rules check, start directly, play solo with the AI, "
                        "play two humans on one microphone with turn-based player labels, "
-                       "show the tennis score, or stop. Players speak their own questions.",
+                       "show the tennis score, resume a paused game, or stop. Players speak their own questions.",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["start", "solo", "shared", "start_now", "solo_now",
-                                                    "shared_now", "status", "stop"]},
+                                                    "shared_now", "status", "resume", "stop"]},
             },
             "required": ["action"],
         },
@@ -909,9 +1033,29 @@ class RoomQuestions:
     review_allowed: bool = False
     local_only: bool = False  # this turn holds private content: a game it starts never leaves the house
     review_refusal: str = "Cloud review is unavailable for this account."
+    hosted: bool = False  # this household has a cloud model, which may read what is said here
 
     def active(self) -> bool:
         return self.games.active((self.device, self.room))
+
+    def paused(self) -> bool:
+        return self.games.paused((self.device, self.room))
+
+    def steer(self, text: str) -> str | None:
+        what, named = control_in(text), _names_game(text)
+        if what is None and not named and is_stop(text) and self.paused():
+            what = "stop"  # "quit", "stop playing": as unclear as "stop" when something else is going on
+        if what is None or (what == "resume" and text.strip().endswith("?") and self.games.in_play((self.device, self.room))):
+            return None  # "Keep going?" in a rally is a question; "That's all?" is no fair move, and is taken as "that's all"
+        return self.games.steer((self.device, self.room), self.player, what, named=named, hosted=self.hosted)
+
+    def heard(self, text: str) -> None:
+        """Called on every turn: a request made while the game is paused decides what a later bare "stop" is about."""
+        if control_in(text) is None and not is_stop(text):
+            self.games.aside((self.device, self.room))
+
+    def paused_note(self) -> str:
+        return self.games.paused_note((self.device, self.room), self.player)
 
     def phase(self) -> str | None:
         return self.games.phase((self.device, self.room))
@@ -930,6 +1074,9 @@ class RoomQuestions:
 
     def run(self, args: dict) -> str:
         action = args.get("action")
+        if action == "resume":
+            return (self.games.steer((self.device, self.room), self.player, "resume", named=True, hosted=self.hosted)
+                    or Failed("There is no game of yours to go on with.", "there is no game of yours to go on with"))
         if action not in ("start", "solo", "shared", "start_now", "solo_now", "shared_now", "status", "stop"):
             return Malformed("Invalid game action.")
         start = action in ("start", "solo", "shared", "start_now", "solo_now", "shared_now")
@@ -944,12 +1091,22 @@ class RoomQuestions:
         normalized = _normalize(text)
         invitation = is_invitation(text)
         phase = self.phase()
-        if phase is not None and normalized in _STOP_COMMANDS:
+        steered = self.steer(text)
+        if steered is not None:
+            return steered
+        if phase is not None and is_stop(text) and (_names_game(text) or not self.paused()):
             return self.run({"action": "stop"})
         if invitation and self.may_invite():
             return self.games.invitation((self.device, self.room), self.player, text, guard, local_only=self.local_only)
+        if self.paused() and intent == "stop":
+            intent = None  # only a phrase that says so ends a paused game: this may be about a game on the TV
+        if self.paused() and intent in ("start_solo", "start_shared", "start_two_device", "start_unknown"):
+            if _AFRESH.search(text):
+                self.run({"action": "stop"})  # refused when it is other people's game
+            else:
+                intent = "start_unknown"  # the game they mean is the one that is waiting
         if intent == "stop" and phase is not None:
-            return self.run({"action": "stop"})
+            return self.games.steer((self.device, self.room), self.player, "stop") or self.run({"action": "stop"})
         if intent == "score" and phase is not None:
             return self.run({"action": "status"})
         if intent == "start_shared":
@@ -962,7 +1119,9 @@ class RoomQuestions:
             if "Who is playing" in result:
                 return self.command("Two on separate devices", judge, opponent, guard)
             return result
-        if intent == "start_unknown" and phase is None:
+        if intent == "start_unknown" and self.paused():
+            return self.games.steer((self.device, self.room), self.player, "resume", named=True, hosted=self.hosted)
+        if intent == "start_unknown" and self.phase() is None:
             return self.run({"action": "start"})
         if intent == "presence_confirm" and phase in ("presence", "presence_direct"):
             return self.games.lobby((self.device, self.room), self.player, "I'm here")
@@ -1007,24 +1166,24 @@ class RoomQuestions:
         if not self.review_allowed:
             with self.games._lock:
                 current = self.games._get(key)
-                if current is not None and current.review_requested and not current.score.finished:
+                if current is not None and current.review_requested and not current.score.finished and not current.paused:
                     return self.review_refusal
+        if phase is not None and normalized in ("withdraw review", "cancel review"):  # paused too
+            with self.games._lock:
+                game = self.games._get(key)
+                if game is None or self.player not in game.players:
+                    return "Only a player can withdraw review."
+                if game.review_sent:
+                    return "The review was already submitted."
+                game.review_requested = False
+                game.exchanges.clear()
+            return "Review withdrawn. No further exchanges will be sent."
         if self.games.active(key):
             if normalized in _STOP_COMMANDS:
                 return self.run({"action": "stop"})
             if normalized in shared or normalized in shared_direct or _shared_start(normalized):
                 return self.run({"action": "shared_now" if normalized in shared_direct or normalized.endswith(" now")
                                  else "shared"})
-            if normalized in ("withdraw review", "cancel review"):
-                with self.games._lock:
-                    game = self.games._get(key)
-                    if game is None or self.player not in game.players:
-                        return "Only a player can withdraw review."
-                    if game.review_sent:
-                        return "The review was already submitted."
-                    game.review_requested = False
-                    game.exchanges.clear()
-                return "Review withdrawn. No further exchanges will be sent."
             if normalized in ("game score", "what is the score", "what s the score"):
                 return self.run({"action": "status"})
             if self.games.skip_lobby(key, self.player, normalized):
@@ -1042,7 +1201,7 @@ class RoomQuestions:
             return self.games.move(key, self.player, text, judge, opponent, guard=guard)
         if self.games.exists(key) and normalized in ("game score", "what is the score", "what s the score"):
             return self.run({"action": "status"})
-        if self.games.exists(key) and normalized in _STOP_COMMANDS:
+        if self.games.exists(key) and not self.paused() and normalized in _STOP_COMMANDS:
             return self.run({"action": "stop"})
         if normalized in ("start the game of questions playtest", "start a playtest game of questions"):
             if not self.review_allowed:

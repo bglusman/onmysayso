@@ -84,12 +84,12 @@ def test_question_review_requires_explicit_playtest_consent(monkeypatch):
     game = RoomQuestions(Questions(review_sink=saved.append), "g", "r", "p")
     game.command("Start the game of questions now")
     game.command("Why do you ask?", lambda a, b: "ok")
-    game.command("Stop the game")
+    game.command("End the game")
     game.command("Start a playtest game of questions")
     game.command("No")
     game.command("I know the rules")
     game.command("Why do you ask?", lambda a, b: "ok")
-    game.command("Stop the game")
+    game.command("End the game")
     assert saved == []
 
     # Positive control establishes that this path can actually enqueue a review.
@@ -104,7 +104,7 @@ def test_question_review_requires_explicit_playtest_consent(monkeypatch):
     second.command("I agree")
     first.command("We know the rules")
     first.command("Why do you ask?", lambda *_: "ok")
-    first.command("Stop the game")
+    first.command("End the game")
     assert len(saved) == 1
 
 
@@ -124,7 +124,7 @@ def test_question_review_never_writes_private_queue_without_consent(monkeypatch,
     game.command("No")
     game.command("I know the rules")
     game.command("Why do you ask?", lambda a, b: "ok")
-    game.command("Stop the game")
+    game.command("End the game")
     assert not queue.exists()
 
 
