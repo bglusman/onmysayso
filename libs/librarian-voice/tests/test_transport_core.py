@@ -22,6 +22,7 @@ from librarian_voice.transport import (
 from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 from librarian_voice.transport.child_training import ChildTraining
 from librarian_voice.transport.raw_audio import CallAudioLog
+from librarian_voice.transport.segment import LEAD_MS
 from librarian_voice.transport.types import TurnCheck
 
 SEED = 20261217
@@ -115,7 +116,7 @@ def segs(*chunks: bytes) -> list[bytes]:
 def test_speech_then_silence_makes_one_utterance_trimmed_of_the_hang():
     out = segs(QUIET(300), LOUD(600), QUIET(900))
     assert len(out) == 1
-    assert 600 * 32 <= len(out[0]) <= (600 + 150) * 32  # speech plus at most the lead-in, no trailing silence
+    assert 600 * 32 <= len(out[0]) <= (600 + LEAD_MS) * 32  # speech plus at most the lead-in, no trailing silence
 
 
 def test_two_phrases_are_two_utterances_and_a_click_is_none():
@@ -128,6 +129,20 @@ def test_chunk_size_does_not_change_the_result():
     whole = segs(audio)
     odd = segs(*[audio[i:i + 777] for i in range(0, len(audio), 777)])  # not frame aligned
     assert whole == odd
+
+
+def test_a_first_word_the_detector_notices_late_is_kept():
+    class Late:
+        """Notices speech 390 ms after it began, as Silero does with a quiet voice."""
+        def __init__(self):
+            self.loud = 0
+
+        def is_speech(self, frame):
+            self.loud = self.loud + 1 if EnergyVad().is_speech(frame) else 0
+            return self.loud > 13
+
+    out = Segmenter(Late()).push(QUIET(900) + LOUD(900) + QUIET(900))
+    assert len(out) == 1 and len(out[0]) >= len(LOUD(900))
 
 
 def test_max_length_cuts_a_never_ending_utterance():

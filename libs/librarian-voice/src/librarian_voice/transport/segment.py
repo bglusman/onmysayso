@@ -10,6 +10,8 @@ from librarian_voice.transport.types import SAMPLE_RATE
 
 FRAME_MS = 30
 FRAME_BYTES = SAMPLE_RATE * FRAME_MS // 1000 * 2
+# Kept from before speech was noticed. A model VAD needs 200 to 400 ms to notice a quiet voice, and the first word is lost without them.
+LEAD_MS = 450
 
 
 class VoiceActivity(Protocol):
@@ -35,7 +37,7 @@ class Segmenter:
     utterance ends after ``hang_ms`` of silence or at ``max_s``; speech shorter than ``min_ms`` is dropped."""
 
     def __init__(self, vad: VoiceActivity, *, hang_ms: int = 600, min_ms: int = 240, max_s: float = 15.0,
-                 lead_ms: int = 150) -> None:
+                 lead_ms: int = LEAD_MS) -> None:
         self._vad = vad
         self._hang, self._min = hang_ms // FRAME_MS, max(1, min_ms // FRAME_MS)
         self._max, self._lead = int(max_s * 1000) // FRAME_MS, lead_ms // FRAME_MS
