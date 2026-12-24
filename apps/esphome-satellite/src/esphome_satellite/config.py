@@ -141,7 +141,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
     kind = str(room.get("kind") or "").strip().lower()
     if kind not in ("private", "shared"):  # no default: whether every speaker is treated as one person must be a decision
         errors.append("[room] kind must be \"private\" (whoever speaks is treated as [room] account) or \"shared\" (guests only)")
-    account = str(room.get("account") or "").strip()
+    people = _people(t["people"], kind, errors) if "people" in raw else None
+    # With [people] only a voice says who somebody is: the button and the wake words stand for nobody.
+    account = people.unknown if people is not None else str(room.get("account") or "").strip()
     if not account or account != account.lower() or len(account) > 128:
         errors.append("[room] account is required: the lowercase account name of this device's entry in the core's attested_accounts")
     word = str(dev.get("wake_word") or "").strip()
@@ -150,6 +152,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         errors.append("[device] wake_word and [wake_words] cannot both be set")
     elif word:
         wake_words = {word: account}
+    if people is not None:
+        wake_words = dict.fromkeys(wake_words, account)
     for w, a in wake_words.items():
         if not a or a != a.lower() or len(a) > 128:
             errors.append(f"[wake_words] {w} must be a lowercase account name from this device's entry in the core's attested_accounts")
@@ -175,7 +179,6 @@ def parse_config(raw: dict[str, Any]) -> Config:
         if not 5 <= words[key] <= 2000:  # the core refuses a turn that says anything else
             errors.append(f"[reply] {key} must be between 5 and 2000")
     stream = flag(reply, "stream_first_sentence", "[reply] stream_first_sentence", True, errors)
-    people = _people(t["people"], kind, errors) if "people" in raw else None
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(

@@ -46,6 +46,15 @@ async def test_the_voice_decides_whose_turn_it_is_whatever_the_wake_word():
         assert brain.asked == ["one", "two", "three"]
 
 
+async def test_neither_the_button_nor_a_wake_word_says_who_it_is():
+    dev = FakeDevice()
+    async with running(dev, Stt(), picker=Picker(), **PEOPLE, wake_words={"okay_nabu": ACCOUNT, "hey_jarvis": KID}) as s:
+        for word in (None, "Okay Nabu", "Hey Jarvis"):
+            await dev.wake(word)
+            assert s.transport.speaker.identity == SOMEONE
+            await until(lambda: dev.state == "IDLE")
+
+
 async def test_the_real_core_gives_each_voice_its_own_rights(tmp_path):
     core = CoreProcess(tmp_path)
     raw = json.loads(core.cfg_path.read_text())
@@ -85,7 +94,7 @@ def test_a_shared_room_has_no_people_and_a_private_one_lists_all_its_accounts():
     with pytest.raises(ConfigError, match="private"):
         config(room={"kind": "shared"}, **PEOPLE)
     cfg = config(**PEOPLE)
-    assert [s.identity for s in cfg.speakers()] == [ACCOUNT, ALEX, KID, SOMEONE]
+    assert [s.identity for s in cfg.speakers()] == [SOMEONE, ALEX, KID]  # and [room] account is nobody here
     assert SOMEONE in cfg.who_line() and "not a lock" in cfg.who_line() and "ONE OF THEM" not in cfg.who_line()
     assert "ONE OF THEM" in config(people=PEOPLE["people"] | {"unknown": ALEX}).who_line()  # a household may choose that, and sees it
 
@@ -212,7 +221,7 @@ async def test_a_late_answer_about_the_last_request_does_not_touch_the_next_one(
         picker.go.set()
         await until(lambda: not picker.accounts, 15)
         await next_one
-        assert before.identity == ACCOUNT and len(stt.heard) == 2 and len(stt.heard[1]) > 1.1 * 32000  # one whole sentence
+        assert before.identity == SOMEONE and len(stt.heard) == 2 and len(stt.heard[1]) > 1.1 * 32000  # one whole sentence
     for f in (tmp_path / "raw").rglob("*.wav"):
         with wave.open(str(f)) as w:
             pcm = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(int)
@@ -250,7 +259,7 @@ async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
         t.turn_started()
         t.turn_started()
         t.talking_with(KID)
-        assert t.speaker.identity == ACCOUNT
+        assert t.speaker.identity == SOMEONE
         t.turn_ended()
         t.talking_with(KID)
         assert t.speaker.identity == KID
@@ -259,7 +268,7 @@ async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
 @pytest.mark.parametrize("account", [ACCOUNT, SOMEONE])
 def test_only_the_account_of_an_enrolled_voice_can_be_recorded(tmp_path, account):
     env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": account, "ESP_TOKEN": "x"}
-    with pytest.raises(ConfigError, match="one of the voices"):
+    with pytest.raises(ConfigError, match="one of the voices|not an account of this device"):
         Session(config(**PEOPLE), environ=env, picker=Picker(), vad_factory=EnergyVad)
 
 

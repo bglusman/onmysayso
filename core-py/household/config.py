@@ -653,7 +653,7 @@ def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAcco
         person = spec.get("person")
         if not isinstance(person, str) or not person.strip():
             raise ValueError(f"gateway device {dev_id!r}: attested account requires non-empty person")
-        ceiling = str(spec.get("ceiling") or "").strip().lower()
+        ceiling = str(spec.get("ceiling", "unknown") or "").strip().lower()  # left out: the least
         if ceiling not in PROFILES:
             raise ValueError(f"gateway device {dev_id!r}: unknown attested account ceiling {ceiling!r}")
         caps_raw = spec.get("caps")
