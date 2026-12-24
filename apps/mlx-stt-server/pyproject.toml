@@ -1,0 +1,26 @@
+[project]
+name = "mlx-stt-server"
+version = "0.0.0"
+description = "Wyoming speech-to-text server for the MLX transcription models of mlx-audio (Apple silicon)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "wyoming>=1.12.0",
+]
+
+# Not declared here: mlx-audio==0.6.13, the Apple-silicon runtime, imported when the model loads. It goes in the server's own
+# environment (docs/matrix-voice-operations.md): ha-chatterbox-tts pins an older one, and a workspace has one lock.
+
+[project.scripts]
+mlx-stt-server = "mlx_stt_server.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

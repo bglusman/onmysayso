@@ -23,6 +23,7 @@ members = [
     "librarian-voice",
     "livekit-agent",
     "local-satellite",
+    "mlx-stt-server",
     "ptt-demo",
     "web-client",
 ]
@@ -1637,6 +1638,29 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e7/a3/d8420d6f61fb704fd14be453eb1993baa01310155783c128739db3d7acd7/mlx_metal-0.32.5-py3-none-macosx_26_0_arm64.whl", hash = "sha256:b63657c86bcdce634536717b2415464da7b944ef09134cb96e90b3dc8ad043eb", size = 80318564 },
     { url = "https://files.pythonhosted.org/packages/dc/a6/e139699af937908de4d570f2ab26c04be6aa16091da814c346186514c694/mlx_metal-0.32.5-py3-none-macosx_27_0_arm64.whl", hash = "sha256:4dc95a2960b5431ceb8f6a1bd7621449c09b71c43a4b864c92dbbf7ec8e01570", size = 80312622 },
 ]
+
+[[package]]
+name = "mlx-stt-server"
+version = "0.0.0"
+source = { editable = "apps/mlx-stt-server" }
+dependencies = [
+    { name = "numpy" },
+    { name = "wyoming" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "wyoming", specifier = ">=1.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "mlx-whisper"
