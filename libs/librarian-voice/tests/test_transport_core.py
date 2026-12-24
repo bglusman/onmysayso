@@ -2173,3 +2173,68 @@ def test_the_echo_of_the_next_reply_does_not_make_a_murmur_a_turn():
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first", "second"]
+
+
+class AwayTransport(FakeTransport):
+    """A speaker that is away for its first ``fails`` replies."""
+
+    def __init__(self, fails: int) -> None:
+        super().__init__()
+        self.fails, self.tries = fails, 0
+
+    async def play(self, pcm: bytes, sample_rate: int) -> None:
+        self.tries += 1
+        if self.tries <= self.fails:
+            raise ConnectionError("the voice device is not connected")
+        await super().play(pcm, sample_rate)
+
+
+def away_make(monkeypatch, fails, waits, stt=()):
+    monkeypatch.setattr("librarian_voice.transport.core.ANNOUNCE_RETRY_S", waits)
+    t, brain = AwayTransport(fails), StubBrain("hello there")
+    return t, brain, VoiceCore(transcriber=StubTranscriber(*stt), synthesizer=StubSynthesizer(), brain=brain, guard_s=0)
+
+
+def test_a_due_timer_is_announced_again_when_the_speaker_was_away(monkeypatch):
+    t, _, core = away_make(monkeypatch, 2, (0.02, 0.02, 0.02))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.02)
+        core._on_notify(ADULT.identity, "timer", "The timer is done.", None, None)
+        await asyncio.sleep(0.3)
+
+    run(drive(core, t, script))
+    assert t.tries == 3 and len(t.played) == 1  # heard once, and not again
+
+
+def test_an_announcement_is_given_up_in_the_end_and_the_call_goes_on(monkeypatch, caplog):
+    t, brain, core = away_make(monkeypatch, 3, (0.01, 0.01), ("hello",))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.02)
+        core._on_notify(ADULT.identity, "timer", "The timer is done.", None, None)
+        await asyncio.sleep(0.2)
+        assert t.tries == 3 and not t.played
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert "announcement given up" in caplog.text
+    assert len(brain.asked) == 1 and len(t.played) == 1
+
+
+def test_a_turn_is_answered_while_an_announcement_waits_to_be_tried_again(monkeypatch):
+    t, brain, core = away_make(monkeypatch, 1, (30.0,), ("hello",))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.02)
+        core._on_notify(ADULT.identity, "timer", "The timer is done.", None, None)
+        await asyncio.sleep(0.05)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+        assert len(brain.asked) == 1 and len(t.played) == 1
+
+    run(drive(core, t, script))  # and the end of the call does not wait for the next try

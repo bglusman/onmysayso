@@ -38,6 +38,8 @@ _CLOCK_DOMAIN = uuid.uuid4().hex  # one process lifetime, so restarts cannot be 
 HISTORY_TURNS = 3  # turns (question and answer) kept per ACCOUNT for the life of the call (never shared between accounts)
 REST_TTL_S = 90.0  # the part of a long reply held back for "go on" is forgotten after this long
 NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a short window needs no wake phrase
+# A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
+ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
@@ -1114,21 +1116,28 @@ class VoiceCore:
         return text
 
     async def _announce(self, transport: Transport, account: str, kind: str, text: str) -> None:
-        try:
-            talk = _Talk()
-            talk.announcement = True
-            async with self._floor:
-                # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
-                owner = self._speakers.get(account.lower())
-                self._tell("announce", account)
-                heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text), talk=talk)
-            if heard and owner is not None:
-                self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)
-            log.info("announcement spoken kind=%s heard=%s", kind, heard)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001 - an announcement must not end the call
-            log.warning("announcement failed: %s", type(e).__name__)
+        for wait in (*ANNOUNCE_RETRY_S, None):
+            try:
+                await self._announce_once(transport, account, kind, text)
+                return
+            except Exception as e:  # noqa: BLE001 - an announcement must not end the call
+                if wait is None:
+                    log.error("announcement given up kind=%s: %s", kind, type(e).__name__)
+                    return
+                log.warning("announcement failed kind=%s: %s; trying again in %g s", kind, type(e).__name__, wait)
+            await asyncio.sleep(wait)  # without the floor: the call goes on meanwhile
+
+    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str) -> None:
+        talk = _Talk()
+        talk.announcement = True
+        async with self._floor:
+            # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
+            owner = self._speakers.get(account.lower())
+            self._tell("announce", account)
+            heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text), talk=talk)
+        if heard and owner is not None:
+            self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)
+        log.info("announcement spoken kind=%s heard=%s", kind, heard)
 
     def _apply_listening_request(self, who: Speaker, access: TurnAccess) -> None:
         """The brain asked to change the listening mode for the rest of this call. The core (``set_listening_mode``) has
