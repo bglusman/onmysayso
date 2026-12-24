@@ -19,9 +19,9 @@ SPEECH = noise(0.6)
 
 
 @contextlib.asynccontextmanager
-async def running(dev: FakeDevice, stt: Stt, tts: Tts | None = None, brain: Brain | None = None, environ=None, loudspeaker=None, **sections):
+async def running(dev: FakeDevice, stt: Stt, tts: Tts | None = None, brain: Brain | None = None, environ=None, loudspeaker=None, picker=None, **sections):
     s = Session(config(**sections), environ=environ or {}, stt=stt, tts=tts or Tts(), brain=brain or Brain(), vad_factory=EnergyVad,
-                make_client=dev.client, retry_s=0.02, loudspeaker=loudspeaker)
+                make_client=dev.client, retry_s=0.02, loudspeaker=loudspeaker, picker=picker)
     task = asyncio.create_task(s.run())
     try:
         await until(lambda: s.transport.problem != "connecting")

@@ -19,6 +19,19 @@ name = "kitchen"
 kind = "shared"
 account = "kitchen-voice"             # the account in this device's own entry in the core's config (attested_accounts)
 
+# Several people at one microphone, told apart by voice. Needs kind = "private". The voice decides, whatever the wake word was. Learn
+# each voice first (`esphome-satellite learn alex --role adult alex.wav`), from half a minute or more spoken at this device.
+# [people]
+# profiles = "~/.config/librarian/voices.npz"
+# unknown = "kitchen-someone"           # the account of any other or unclear voice
+# # What each account may do is its ceiling in the core's config, and nothing here: give `unknown` and a child's account a low one.
+# accounts = { alex = "kitchen-alex", sam = "kitchen-sam" }
+# threshold = 0.4                       # how alike a voice must be. A model has its own scale: look with `esphome-satellite who`
+# margin = 0.05                         # how far ahead of the next voice it must be
+# keep_s = 60                           # a short reply ("yes") may stay this long with whoever was recognized last (0: never),
+# short_s = 1.5                         # when it is shorter than this, with about half a second of lead-in,
+# short_threshold = 0.3                 # and at least this much like that person
+
 [core]
 url = "ws://127.0.0.1:18765/ws"
 device_id = "kitchen-voice"

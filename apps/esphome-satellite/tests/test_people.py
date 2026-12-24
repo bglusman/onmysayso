@@ -1,0 +1,302 @@
+"""Several people at one device, told apart by voice (here: by how loud the noise is)."""
+
+import asyncio
+import json
+import wave
+
+import numpy as np
+import pytest
+import soundfile as sf
+from core_fixture import CoreProcess, sha256_hex
+from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, noise, until
+from test_session import running
+
+from esphome_satellite import people
+from esphome_satellite.__main__ import check, main
+from esphome_satellite.config import People
+from esphome_satellite.session import Session
+from librarian_client.settings import ConfigError
+from librarian_voice.speakerid.policy import ProfileStore, Role
+from librarian_voice.transport import EnergyVad
+
+ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
+PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
+SPEECH = noise(0.6)
+TOKEN = "CANARY_ESPHOME_TOKEN_1234"
+
+
+class Picker:
+    def __init__(self, *accounts: str) -> None:
+        self.accounts = list(accounts)
+
+    async def pick(self, pcm: bytes) -> str:
+        return self.accounts.pop(0)
+
+
+async def test_the_voice_decides_whose_turn_it_is_whatever_the_wake_word():
+    dev, brain = FakeDevice(), Brain()
+    sections = PEOPLE | {"wake_words": {"okay_nabu": ACCOUNT, "hey_jarvis": KID}}
+    async with running(dev, Stt("one", "two", "three"), brain=brain, picker=Picker(ALEX, KID, SOMEONE), **sections) as s:
+        await dev.wake("Hey Jarvis")
+        for n, who in enumerate((ALEX, KID, SOMEONE), 1):
+            await dev.say(SPEECH)
+            await until(lambda n=n: len(dev.heard) == n)
+            assert brain.access[-1].person == who and s.transport.speaker.identity == who
+            await until(lambda n=n: dev.runs == n + 1)  # it listens on, without a wake word, whoever spoke
+        assert brain.asked == ["one", "two", "three"]
+
+
+async def test_the_real_core_gives_each_voice_its_own_rights(tmp_path):
+    core = CoreProcess(tmp_path)
+    raw = json.loads(core.cfg_path.read_text())
+    raw["devices"].append({"device_id": "kitchen-voice", "token_sha256": sha256_hex(TOKEN), "user": None, "ceiling": "unknown",
+                           "gateway": True, "attested_accounts": {
+                               ACCOUNT: {"person": "Alice", "ceiling": "adult"}, ALEX: {"person": "Alice", "ceiling": "adult"},
+                               KID: {"person": "Kid", "ceiling": "child"}, SOMEONE: {"person": "Someone", "ceiling": "unknown"}}})
+    core.cfg_path.write_text(json.dumps(raw))
+    core.start()
+    dev = FakeDevice()
+    said = "turn on the office light"
+    s = Session(config(core={"url": core.ws_url}, **PEOPLE), environ={"ESP_TOKEN": TOKEN}, stt=Stt(said, said, said), tts=Tts(),
+                picker=Picker(KID, SOMEONE, ALEX), vad_factory=EnergyVad, make_client=dev.client, retry_s=0.05)
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.core_problem is None and s.transport.problem is None, 15)
+        await dev.wake()
+        for n, lights in enumerate((0, 0, 1), 1):
+            await dev.say(noise(0.6))
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1, 15)
+            assert len(core.ha.requests) == lights
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 10)
+        core.stop()
+
+
+@pytest.mark.parametrize("change, problem", [
+    ({"unknown": ""}, "lowercase account"), ({"accounts": {}}, "accounts is required"),
+    ({"model": "x"}, "model must be"), ({"profiles": ""}, "profiles is required")])
+def test_problems_with_the_people_are_named(change, problem):
+    with pytest.raises(ConfigError, match=problem):
+        config(people=PEOPLE["people"] | change)
+
+
+def test_a_shared_room_has_no_people_and_a_private_one_lists_all_its_accounts():
+    with pytest.raises(ConfigError, match="private"):
+        config(room={"kind": "shared"}, **PEOPLE)
+    cfg = config(**PEOPLE)
+    assert [s.identity for s in cfg.speakers()] == [ACCOUNT, ALEX, KID, SOMEONE]
+    assert SOMEONE in cfg.who_line() and "not a lock" in cfg.who_line() and "ONE OF THEM" not in cfg.who_line()
+    assert "ONE OF THEM" in config(people=PEOPLE["people"] | {"unknown": ALEX}).who_line()  # a household may choose that, and sees it
+
+
+def test_a_voice_is_learned_from_recordings_and_then_recognized(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.abs(np.fft.rfft(x[:16000]))[:8000].reshape(80, -1).sum(1))
+    rate, files = 48000, {}
+    for name, hz in (("alex", 200), ("kid", 3000)):
+        files[name] = tmp_path / f"{name}.wav"
+        sf.write(files[name], 0.3 * np.sin(2 * np.pi * hz * np.arange(rate * 4) / rate), rate)
+    who = People(tmp_path / "v" / "voices.npz", "campplus", {"alex": ALEX, "kid": KID}, SOMEONE, 0.5, 0.05, 60.0)
+    with pytest.raises(ConfigError, match="cannot read the voice profiles"):
+        people.load_picker(who)
+    assert "30 s or more" in people.learn_voice(who, "alex", "adult", [files["alex"]])
+    with pytest.raises(ConfigError, match="no enrolled voice for: kid"):
+        people.load_picker(who)
+    people.learn_voice(who, "kid", "child", [files["kid"]])
+    assert who.profiles.stat().st_mode & 0o777 == 0o600
+    assert people.who(who, [files["kid"]])[0].startswith("kid.wav: kid 1.00")
+    pcm = (people.read(files["alex"]) * 32767).astype("<i2").tobytes()
+    assert asyncio.run(people.load_picker(who).pick(pcm)) == ALEX
+
+
+def test_a_profiles_name_without_its_ending_is_the_file_that_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    sf.write(tmp_path / "a.wav", np.full(32000, 0.1), 16000)
+    who = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices")}).people
+    for name in ("alex", "kid"):
+        people.learn_voice(who, name, "adult", [tmp_path / "a.wav"])
+    assert [f.name for f in tmp_path.glob("voices*")] == ["voices.npz"] and who.profiles.stat().st_mode & 0o777 == 0o600
+    assert set(ProfileStore.load(who.profiles).roles) == {"alex", "kid"}
+
+
+def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    for name in ("alex", "kid"):
+        store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    picker = people.load_picker(config(people=PEOPLE["people"] | {
+        "profiles": str(tmp_path / "v.npz"), "threshold": 0.7, "margin": 0.2, "keep_s": 9, "short_s": 2, "short_threshold": 0.35}).people)
+    assert (picker._policy.threshold, picker._policy.margin, picker._keep_s, picker._short_s, picker._short_threshold) == (0.7, 0.2, 9, 2, 0.35)
+
+
+async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0] if np.abs(x).max() > 0.3 else [0.0, 1.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("one", "two"), brain=brain, people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")}):
+        await dev.wake()
+        for n, (level, who) in enumerate(((0.5, ALEX), (0.2, KID)), 1):
+            await dev.say(noise(1.2, level=level))
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1)
+            assert brain.access[-1].person == who
+
+
+async def test_only_what_the_consenting_persons_voice_said_is_recorded(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    dev = FakeDevice()
+    async with running(dev, Stt("one", "two", "three", "", "four"), picker=Picker(ALEX, KID, ALEX, ALEX), environ=env,
+                       room={"account": ALEX}, **PEOPLE):
+        await dev.wake()
+        for n, level in enumerate((0.2, 0.8, 0.4), 1):
+            await dev.say(noise(0.6, level=level))
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1)
+        await dev.say(noise(0.6, level=0.9))  # no words, so nobody was recognized
+        await until(lambda: dev.state == "IDLE")
+        await dev.wake()
+        await dev.say(noise(0.6, level=0.3))
+        await until(lambda: len(dev.heard) == 4)
+    (call,) = (tmp_path / "raw").iterdir()
+    loudest = []
+    for f in call.glob("*.wav"):
+        with wave.open(str(f)) as w:
+            loudest.append(np.abs(np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(int)))
+    mic = max(loudest, key=len) / 32767
+    assert 0.35 < mic.max() < 0.45
+    starts = [e["offset_bytes"] // 2 for e in map(json.loads, (call / "events.jsonl").read_text().splitlines()) if e["event"] == "run_start"]
+    each = [mic[a:b] for a, b in zip(starts, [*starts[1:], len(mic)], strict=True)]
+    assert [round(float(m.max()), 1) for m in each] == [0.2, 0.4, 0.3]  # each of that person's requests, whole, and no other
+    assert all((m > 0).sum() > 0.55 * 16000 for m in each)
+
+
+async def test_the_rest_of_a_long_reply_is_not_read_to_somebody_else():
+    class Long(Brain):
+        async def reply(self, text, history, access, **kw):
+            await super().reply(text, history, access, **kw)
+            return " ".join(f"This is sentence number {i} of it." for i in range(20)) if text == "one" else "Hm."
+
+    dev, brain = FakeDevice(speed=40), Long()
+    async with running(dev, Stt("one", "go on", "go on"), brain=brain, picker=Picker(ALEX, KID, ALEX), **PEOPLE):
+        await dev.wake()
+        for n in (1, 2, 3):
+            await dev.say(SPEECH)
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1, 15)
+    assert brain.asked == ["one", "go on"] and brain.access[-1].person == KID  # and then it is read to Alex, whose it is
+
+
+class SlowPicker(Picker):
+    def __init__(self, *accounts: str) -> None:
+        super().__init__(*accounts)
+        self.go = asyncio.Event()
+
+    async def pick(self, pcm: bytes) -> str:
+        await self.go.wait()
+        return self.accounts.pop(0)
+
+
+async def test_a_late_answer_about_the_last_request_does_not_touch_the_next_one(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    dev, picker, stt = FakeDevice(), SlowPicker(ALEX, KID), Stt("one", "two")
+    async with running(dev, stt, picker=picker, environ=env, **PEOPLE) as s:
+        await dev.wake()
+        await dev.say(noise(0.6))
+        await until(lambda: len(stt.heard) == 1)
+        await dev.button()
+        await dev.wake()
+        next_one = asyncio.create_task(dev.say(noise(1.2, level=0.8)))
+        await asyncio.sleep(0.02)
+        before = s.transport.speaker
+        picker.go.set()
+        await until(lambda: not picker.accounts, 15)
+        await next_one
+        assert before.identity == ACCOUNT and len(stt.heard) == 2 and len(stt.heard[1]) > 1.1 * 32000  # one whole sentence
+    for f in (tmp_path / "raw").rglob("*.wav"):
+        with wave.open(str(f)) as w:
+            pcm = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(int)
+        assert not len(pcm) or np.abs(pcm).max() < 0.3 * 32767
+
+
+async def test_a_late_answer_does_not_record_a_run_that_was_called_off_meanwhile(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    dev, picker, stt = FakeDevice(), SlowPicker(ALEX), Stt("one")
+    async with running(dev, stt, picker=picker, environ=env, **PEOPLE):
+        await dev.wake()
+        await dev.say(noise(0.6))
+        await until(lambda: len(stt.heard) == 1)
+        await dev.button()
+        await dev.wake()
+        other = asyncio.create_task(dev.say(noise(3, level=0.8)))
+        await asyncio.sleep(0.03)
+        await dev.button()
+        await other
+        picker.go.set()
+        await until(lambda: not picker.accounts)
+        await asyncio.sleep(0.05)
+    peaks = []
+    for f in (tmp_path / "raw").rglob("*.wav"):
+        with wave.open(str(f)) as w:
+            pcm = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(int)
+        peaks.append(np.abs(pcm).max() / 32767 if len(pcm) else 0)
+    assert 0.15 < max(peaks) < 0.3  # the request itself, and nothing of the other person
+
+
+async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    async with running(FakeDevice(), Stt(), picker=Picker(), environ=env, **PEOPLE) as s:
+        t = s.transport
+        t.turn_started()
+        t.turn_started()
+        t.talking_with(KID)
+        assert t.speaker.identity == ACCOUNT
+        t.turn_ended()
+        t.talking_with(KID)
+        assert t.speaker.identity == KID
+
+
+@pytest.mark.parametrize("account", [ACCOUNT, SOMEONE])
+def test_only_the_account_of_an_enrolled_voice_can_be_recorded(tmp_path, account):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": account, "ESP_TOKEN": "x"}
+    with pytest.raises(ConfigError, match="one of the voices"):
+        Session(config(**PEOPLE), environ=env, picker=Picker(), vad_factory=EnergyVad)
+
+
+def test_the_unknown_account_is_not_recorded_even_when_it_is_somebodys(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX, "ESP_TOKEN": "x"}
+    with pytest.raises(ConfigError, match="one of the voices"):
+        Session(config(people=PEOPLE["people"] | {"unknown": ALEX}), environ=env, picker=Picker(), vad_factory=EnergyVad)
+
+
+def test_learn_and_who_from_the_command_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    monkeypatch.setattr("esphome_satellite.__main__.load_config", lambda path: config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices")}))
+    wav = str(tmp_path / "a.wav")
+    sf.write(wav, np.full(32000, 0.1), 16000)
+    assert main(["learn", "alex", "--role", "adult", wav]) == 0 and main(["who", wav]) == 0
+    out = capsys.readouterr().out
+    assert "learned 'alex' (adult)" in out and "a.wav: alex 1.00" in out
+    assert main(["learn", "alex", wav]) == 2
+
+
+async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    monkeypatch.setattr("esphome_satellite.__main__.APIClient", lambda *a, **k: FakeDevice())
+    monkeypatch.delenv("ESP_TOKEN", raising=False)
+    monkeypatch.setattr("esphome_satellite.__main__.WyomingSynthesizer", lambda *a, **k: Tts())
+    monkeypatch.setattr("esphome_satellite.__main__.WyomingTranscriber", lambda *a, **k: Stt())
+
+    async def info(self):
+        from types import SimpleNamespace as NS
+        return NS(name="x", voice_assistant_feature_flags=4, project_version="1", esphome_version="1")
+
+    async def connect(self, **kw):
+        pass
+
+    monkeypatch.setattr(FakeDevice, "device_info", info)
+    monkeypatch.setattr(FakeDevice, "connect", connect)
+    assert await check(config(**PEOPLE)) == 1
+    out = capsys.readouterr().out
+    assert "PROBLEM  [people] cannot read the voice profiles" in out

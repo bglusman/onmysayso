@@ -212,6 +212,11 @@ class WakeGate:
         if self._mode == WAKE_WORD and seconds > 0:
             self._open_until[identity] = max(self._open_until.get(identity, 0.0), self._clock() + seconds)
 
+    def hand_over(self, old: str, new: str) -> None:
+        """The conversation at one microphone goes on with another person."""
+        if old in self._open_until:
+            self._open_until[new] = max(self._open_until.get(new, 0.0), self._open_until[old])
+
     def close_window(self, identity: str) -> None:
         """End ``identity``'s conversation without a word (they muted their microphone): the phrase is needed again."""
         self._open_until.pop(identity, None)

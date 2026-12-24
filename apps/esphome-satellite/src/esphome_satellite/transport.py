@@ -186,6 +186,12 @@ class EspTransport(Transport):
             self.device.event(Ev.VOICE_ASSISTANT_INTENT_START)
             self._set(Phase.THINKING)
 
+    def talking_with(self, account: str) -> None:
+        """The voice says whose turn this is: what follows without a wake word is theirs too."""
+        if self._turns != 1 or self.phase is Phase.LISTENING:
+            return  # a late answer about an earlier request, while somebody already speaks or waits for the next one
+        self.speaker = next((s for s in self.speakers if s.identity == account.lower()), self.speaker)
+
     def announcing_for(self, account: str) -> None:
         """The assistant is about to speak first, to this account: what is said back is theirs."""
         if not self._turns and self.phase is Phase.IDLE:

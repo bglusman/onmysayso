@@ -340,6 +340,12 @@ class VoiceId(Protocol):
         """Who this voice is, or None without evidence. Can only lower the transport's ceiling."""
 
 
+class PersonPicker(Protocol):
+    async def pick(self, pcm: bytes) -> str:
+        """The account of whoever is speaking, one of the transport's own speakers."""
+        ...
+
+
 class TurnChecker(Protocol):
     async def check(self, who: Speaker, pcm: bytes) -> TurnCheck | None:
         """Per-turn voice check (returns filtered PCM when mixed, or None when no check applies)."""
@@ -364,7 +370,7 @@ def _disagrees_materially(initial: TurnCheck | None, late: TurnCheck | None) -> 
 
 class VoiceCore:
     def __init__(self, *, transcriber: Transcriber, synthesizer: Synthesizer, brain: Brain,
-                 policy: PlaybackPolicy | None = None, voice_id: VoiceId | None = None,
+                 policy: PlaybackPolicy | None = None, voice_id: VoiceId | None = None, person_picker: PersonPicker | None = None,
                  turn_checker: TurnChecker | None = None, keep_history: bool = True,
                  vad_factory: Callable[[], VoiceActivity] = EnergyVad,
                  segmenter_factory: Callable[[VoiceActivity], Segmenter] = Segmenter,
@@ -378,10 +384,12 @@ class VoiceCore:
                  on_event: Callable[[str, str], None] | None = None) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
-        # ("announce", the account) before speaking outside a turn. Never any text.
+        # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is.
+        # Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
+        self._person_picker = person_picker
         self._turn_checker, self._keep_history = turn_checker, keep_history
         self._policy: PlaybackPolicy = policy if policy is not None else MuteWhilePlaying()
         self._vad_factory, self._segmenter_factory = vad_factory, segmenter_factory
@@ -954,6 +962,17 @@ class VoiceCore:
                 await e.abort(cancelled=False)
             raise
 
+    async def _person(self, who: Speaker, utt: bytes) -> Speaker:
+        """Whose turn this is, for a microphone that several people share. From here on the conversation is theirs."""
+        assert self._person_picker is not None
+        account = await self._person_picker.pick(utt)
+        person = self._speakers.get(account.lower())
+        if person is None:
+            raise RuntimeError("the voice belongs to an account that is not in this room")
+        self._gate.hand_over(who.identity, person.identity)
+        self._tell("person", person.identity)
+        return person
+
     async def _turn_body(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
                          marks: dict[str, float], echo_of: Collection[_Spoken],
@@ -998,6 +1017,8 @@ class VoiceCore:
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"
         text = verdict.text
+        if self._person_picker is not None:
+            who = await self._person(who, utt)
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.

@@ -2,6 +2,8 @@
 
     esphome-satellite check    connect to the device, the core and the speech servers (does not listen, makes no sound)
     esphome-satellite run      talk to it (Ctrl-C ends)
+    esphome-satellite learn NAME --role adult|teen|child FILE...   learn a voice from recordings, for [people]
+    esphome-satellite who FILE...                                  how much a recording is like each voice
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import asyncio
 import logging
 import signal
 import sys
+from pathlib import Path
 
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
@@ -20,6 +23,7 @@ from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer, Wy
 from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
+from esphome_satellite.people import learn_voice, load_picker, who
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
 
 
@@ -66,6 +70,12 @@ async def check(cfg: Config) -> int:
         report(True, "voice activity model")
     except ConfigError as e:
         report(False, str(e))
+    if cfg.people is not None:
+        try:
+            load_picker(cfg.people)
+            report(True, f"voices of {', '.join(sorted(cfg.people.accounts))}")
+        except ConfigError as e:
+            report(False, str(e))
     if (token := secret(cfg.core.token_env)) is None:
         report(False, f"set {cfg.core.token_env} in the environment (this device's own token)")
     else:
@@ -106,14 +116,26 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="esphome-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="TOML file (default: $ESPHOME_SATELLITE_CONFIG or ~/.config/librarian/esphome-satellite.toml)")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
-    ap.add_argument("command", choices=("check", "run"))
-    a = ap.parse_args(argv)
+    ap.add_argument("command", choices=("check", "run", "learn", "who"))
+    ap.add_argument("args", nargs="*", metavar="NAME or FILE")
+    ap.add_argument("--role", choices=("adult", "teen", "child"), help="for learn: what this person is")
+    a = ap.parse_intermixed_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aioesphomeapi").setLevel(logging.WARNING)  # its debug log holds the audio
     try:
         cfg = load_config(a.config)
         if a.command == "check":
             return asyncio.run(check(cfg))
+        if a.command in ("learn", "who"):
+            if cfg.people is None:
+                raise ConfigError("this needs the [people] section")
+            if a.command == "who":
+                print("\n".join(who(cfg.people, [Path(f) for f in a.args])))
+            elif len(a.args) < 2 or a.role is None:
+                raise ConfigError("usage: esphome-satellite learn NAME --role adult|teen|child FILE...")
+            else:
+                print(learn_voice(cfg.people, a.args[0], a.role, [Path(f) for f in a.args[1:]]))
+            return 0
         print(cfg.who_line())
         asyncio.run(run(cfg))
         return 0

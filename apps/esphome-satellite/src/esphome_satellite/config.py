@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from librarian_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
+from librarian_voice.speakerid.embedders import MODELS
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport import Speaker
 
@@ -18,6 +19,7 @@ CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
 DEFAULT_PATH = "~/.config/librarian/esphome-satellite.toml"
 _KEYS = {
     "device": {"host", "port", "key_env", "wake_word", "audio_port"},
+    "people": {"profiles", "model", "unknown", "threshold", "margin", "keep_s", "short_s", "short_threshold", "accounts"},
     "wake_words": None,  # wake word id -> account, checked below
     "room": {"name", "kind", "account"},
     "core": None,  # checked by ``core_section``
@@ -26,6 +28,21 @@ _KEYS = {
     "listening": {"listen_s", "conversation_max_s", "vad_gain_db", "models_dir"},
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
+
+
+@dataclass(frozen=True)
+class People:
+    """Telling the people of a private room apart by voice."""
+
+    profiles: Path
+    model: str
+    accounts: dict[str, str]  # enrolled voice -> account
+    unknown: str  # the account of a voice that is not clearly one of them
+    threshold: float
+    margin: float
+    keep_s: float  # a reply too short to tell stays this long with the person recognized last; 0: never
+    short_s: float = 1.5
+    short_threshold: float = 0.3  # how alike that person such a reply must still be
 
 
 @dataclass(frozen=True)
@@ -51,20 +68,54 @@ class Config:
     target_words: int
     detail_words: int
     stream_first_sentence: bool
+    people: People | None
     speaker: str | None  # an output of this computer that speaks in place of the device
 
     def speakers(self) -> list[Speaker]:
         """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
         limit; this side only lowers."""
+        others = (*self.people.accounts.values(), self.people.unknown) if self.people is not None else ()
         tier = Tier.ADULT if self.private else Tier.RESTRICTED
-        return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values()))]
+        return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values(), *others))]
 
     def who_line(self) -> str:
+        if self.people is not None:
+            return (f"PEOPLE BY VOICE: {', '.join(sorted(self.people.accounts))}. Any other or unclear voice is "
+                    f"{self.people.unknown!r}{', ONE OF THEM' if self.people.unknown in self.people.accounts.values() else ''}. A voice can be imitated or mistaken: it is not a lock.")
         if self.private:
             words = "".join(f", after {w!r} as {a!r}" for w, a in self.wake_words.items() if a != self.account)
             return (f"PRIVATE ROOM: whoever speaks is treated as {self.account!r}{words}, with that person's memory and "
                     "permissions. A wake word is a label, not a lock: use this only where everyone may be each of them.")
         return "SHARED ROOM: nobody is identified here, so every speaker gets guest permissions only."
+
+
+def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
+    where = "[people]"
+    accounts = section.get("accounts")
+    accounts = {str(k): str(v).strip() for k, v in accounts.items()} if isinstance(accounts, dict) else {}
+    unknown = str(section.get("unknown") or "").strip()
+    if kind != "private":
+        errors.append(f"{where} needs [room] kind = \"private\"")
+    if not accounts:
+        errors.append(f"{where} accounts is required: a table of enrolled voice = account")
+    for a in (*accounts.values(), unknown):
+        if not a or a != a.lower() or len(a) > 128:
+            errors.append(f"{where} unknown and each of its accounts must be a lowercase account name from this device's entry in the core")
+            break
+    profiles, model = str(section.get("profiles") or "").strip(), str(section.get("model") or "campplus")
+    if not profiles:
+        errors.append(f"{where} profiles is required: the file `learn` writes")
+    if model not in MODELS:
+        errors.append(f"{where} model must be one of {', '.join(MODELS)}")
+    file = Path(profiles).expanduser()
+    if file.name and file.suffix != ".npz":  # the name numpy gives it when it is written
+        file = file.with_name(file.name + ".npz")
+    return People(file, model, accounts, unknown,
+                  number(section, "threshold", f"{where} threshold", 0.4, float, errors, positive=True),
+                  number(section, "margin", f"{where} margin", 0.05, float, errors, minimum=0),
+                  number(section, "keep_s", f"{where} keep_s", 60.0, float, errors, minimum=0),
+                  number(section, "short_s", f"{where} short_s", 1.5, float, errors, minimum=0),
+                  number(section, "short_threshold", f"{where} short_threshold", 0.3, float, errors, positive=True))
 
 
 def parse_config(raw: dict[str, Any]) -> Config:
@@ -122,6 +173,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         if not 5 <= words[key] <= 2000:  # the core refuses a turn that says anything else
             errors.append(f"[reply] {key} must be between 5 and 2000")
     stream = flag(reply, "stream_first_sentence", "[reply] stream_first_sentence", True, errors)
+    people = _people(t["people"], kind, errors) if "people" in raw else None
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -130,7 +182,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
         tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
-        target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream,
+        target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None)
 
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
+from esphome_satellite.config import People
 from librarian_client.recording import check_recording_env
 from librarian_client.settings import ConfigError
 from librarian_voice.transport import SAMPLE_RATE
+from librarian_voice.transport.core import PersonPicker
 from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, CallAudioLog, RawAudioCapture
 
 log = logging.getLogger("esphome_satellite.hearing")
@@ -15,28 +17,50 @@ log = logging.getLogger("esphome_satellite.hearing")
 
 class Recorder:
     """The microphone of ONE consenting account, as the device sent it, in the layout of the call recorder. Other people's runs are
-    left out: their wake word is not a consent."""
+    left out: their wake word is not a consent. ``by_voice``: what is kept is the very sound that was recognized as that account's
+    (``recognized``), and nothing else the microphone heard."""
 
-    def __init__(self, directory: str, account: str) -> None:
-        self.account = account
+    def __init__(self, directory: str, account: str, *, by_voice: bool = False) -> None:
+        self.account, self._by_voice, self._open = account, by_voice, True
         self._log = CallAudioLog(directory, SAMPLE_RATE)
         self._mic = RawAudioCapture(str(self._log.path), account)
         self._log.event("microphone_start", identity=account, file=self._mic.path.name, rate=SAMPLE_RATE)
 
+    def _begin(self) -> None:
+        self._log.event("run_start", offset_bytes=self._mic.bytes_written)
+
     def run_started(self, account: str) -> None:
-        if account == self.account:
-            self._log.event("run_start", offset_bytes=self._mic.bytes_written)
+        if not self._by_voice and account == self.account:
+            self._begin()
 
     def write(self, account: str, pcm: bytes) -> None:
-        if account == self.account:
+        if not self._by_voice and account == self.account:
+            self._mic.write(pcm)
+
+    def recognized(self, account: str, pcm: bytes) -> None:
+        if self._by_voice and self._open and account.lower() == self.account:
+            self._begin()
             self._mic.write(pcm)
 
     def close(self) -> None:
+        self._open = False
         self._mic.close()
         self._log.close()
 
 
-def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: bool) -> Recorder | None:
+class RecordingPicker:
+    """A ``PersonPicker`` that hands each request to the recorder together with whose it is, so that the two cannot be mixed up."""
+
+    def __init__(self, picker: PersonPicker, recorder: Recorder) -> None:
+        self._picker, self._recorder = picker, recorder
+
+    async def pick(self, pcm: bytes) -> str:
+        account = await self._picker.pick(pcm)
+        self._recorder.recognized(account, pcm)
+        return account
+
+
+def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: bool, people: People | None = None) -> Recorder | None:
     if not check_recording_env(environ, log=log).enabled:
         return None
     account = environ[ACCOUNT_ENV].strip()
@@ -44,4 +68,7 @@ def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: b
         raise ConfigError(f"recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset {DIR_ENV}")
     if account not in accounts:
         raise ConfigError(f"{ACCOUNT_ENV} is not an account of this device: nothing would be recorded")
-    return Recorder(environ[DIR_ENV].strip(), account)
+    if people is not None and (account == people.unknown or account not in people.accounts.values()):
+        raise ConfigError(f"{ACCOUNT_ENV} must be the account of one of the voices in [people] accounts, and not `unknown`: only a "
+                          "recognized voice is recorded")
+    return Recorder(environ[DIR_ENV].strip(), account, by_voice=people is not None)

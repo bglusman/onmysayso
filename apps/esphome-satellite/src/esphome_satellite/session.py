@@ -13,13 +13,15 @@ import numpy as np
 from librarian_client.core_brain import CoreBrain
 from librarian_client.settings import ConfigError, secret
 from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
+from librarian_voice.transport.core import PersonPicker
 from librarian_voice.transport import Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from librarian_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from esphome_satellite.hearing import make_recorder
+from esphome_satellite.hearing import RecordingPicker, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
+from esphome_satellite.people import load_picker
 from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S = 20.0, 10.0
@@ -45,7 +47,7 @@ class SileroFrames:
 
 class Session:
     def __init__(self, cfg: Config, *, environ: Mapping[str, str] | None = None, stt: Transcriber | None = None,
-                 tts: Synthesizer | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
+                 tts: Synthesizer | None = None, picker: PersonPicker | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
                  loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, **device: Any) -> None:
         env = os.environ if environ is None else environ
         token = secret(cfg.core.token_env, env)
@@ -65,13 +67,18 @@ class Session:
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, on_change=on_change)
-        self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private)
+        recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private,
+                                                           people=cfg.people)
+        picker = picker or (load_picker(cfg.people) if cfg.people is not None else None)
+        if picker is not None and recorder is not None:
+            picker = RecordingPicker(picker, recorder)
         policy = ResetPolicy()
         policy.transport = self.transport
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
+            person_picker=picker,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, on_event=self._event)
         self.transport.on_cut = self.core.interrupt
@@ -83,6 +90,8 @@ class Session:
                 self.transport.turn_started()
             else:
                 self.transport.turn_ended()
+        elif event == "person":
+            self.transport.talking_with(detail)
         elif event == "announce":
             self.transport.announcing_for(detail)
 
