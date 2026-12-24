@@ -75,8 +75,8 @@ class Decision:
 def _norm(text: str) -> str:
     # Curly apostrophes (ASR/LLM output) must match the straight ones in the phrase lists: "I’m." is "i'm".
     text = text.lower().replace("\u2019", "'").replace("\u2018", "'")
-    # Hyphens and other punctuation become spaces: "mm-hmm" -> "mm hmm".
-    return " ".join(re.sub(r"[^a-z0-9' ]+", " ", text).split())
+    # Hyphens and other punctuation become spaces: "mm-hmm" -> "mm hmm". Letters of any script stay.
+    return " ".join(re.sub(r"[^\w' ]+|_", " ", text).split())
 
 
 def speech_evidence(audio: np.ndarray, sr: int, cfg: FilterConfig | None = None) -> Evidence:
@@ -152,5 +152,6 @@ class SttFilter:
     def decide(self, u: Utterance) -> Decision:
         d = self._decide(u)
         if not d.keep:
-            log.info("stt_filter drop backend=%s reason=%s evidence=%s text=%r", u.backend, d.reason, d.evidence, u.text)
+            log.info("stt_filter drop backend=%s reason=%s evidence=%s chars=%d", u.backend, d.reason, d.evidence,
+                     len(u.text))  # never the words: it may have been someone speaking softly
         return d

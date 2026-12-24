@@ -18,7 +18,7 @@ from librarian_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from esphome_satellite.hearing import CarefulTranscriber, make_recorder
+from esphome_satellite.hearing import make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
 
@@ -65,7 +65,7 @@ class Session:
         policy = ResetPolicy()
         policy.transport = self.transport
         self.core = VoiceCore(
-            transcriber=CarefulTranscriber(stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)),
+            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,

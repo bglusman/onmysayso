@@ -179,6 +179,24 @@ async def drive(core, t, script):
     await task
 
 
+FAINT = lambda ms: pcm(ms, 900)  # noise that passes the test's speech detector, below the level of clear speech
+
+
+@pytest.mark.parametrize("text, sound, answered", [
+    ("Thank you.", FAINT, False), ("Bye-bye.", FAINT, False), ("Thank you.", LOUD, True),
+    ("Yes.", FAINT, True), ("Turn it off.", FAINT, True), ("\u0421\u043f\u0430\u0441\u0438\u0431\u043e", FAINT, True)])
+def test_a_phrase_invented_from_noise_is_not_answered_and_one_really_said_is(text, sound, answered):
+    t, brain, stt, _, core = make(stt=StubTranscriber(text))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + sound(600) + QUIET(900))
+        await asyncio.sleep(0.05)
+
+    run(drive(core, t, script))
+    assert len(stt.heard) == 1 and [a[0] for a in brain.asked] == ([text] if answered else [])
+
+
 def test_one_turn_goes_through_every_stage_and_is_played():
     t, brain, stt, tts, core = make(chunks=2)
 
@@ -1304,6 +1322,22 @@ def gated_make(stt, **kw):
     return t, brain, core
 
 
+def test_a_phrase_invented_from_noise_does_not_cut_the_reply():
+    t, brain, core = barge_make(StubTranscriber("first", "Thank you for watching.", "Thank you for watching."))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+        stops = t.stops
+        t.feed(ADULT.identity, FAINT(1000) + QUIET(900))
+        await asyncio.sleep(0.2)
+        assert t.stops == stops and core.playing
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["first"]
+
+
 def test_a_tap_over_the_reply_is_not_a_candidate_and_is_never_sent_to_the_stt():
     stt = StubTranscriber("first", "wait a second", "wait a second")
     t, brain, core = gated_make(stt)
@@ -1724,7 +1758,7 @@ def test_the_check_does_not_replace_the_voice_filter_of_a_mixed_turn():
     """The overlap was transcribed whole to decide the cut; the turn is what the voice check left of it."""
     class Checker:
         async def check(self, who, pcm_):
-            return TurnCheck(None, mixed=True, pcm=b"\x01\x00" * 100)
+            return TurnCheck(None, mixed=True, pcm=LOUD(450))
 
     stt = StubTranscriber("first", "wait a second turn it up", "wait a second")
     t, brain, core = gated_make(stt, turn_checker=Checker())
@@ -1737,7 +1771,7 @@ def test_the_check_does_not_replace_the_voice_filter_of_a_mixed_turn():
         await asyncio.sleep(0.2)
 
     run(drive(core, t, script))
-    assert [a[0] for a in brain.asked] == ["first", "wait a second"] and stt.heard[2] == b"\x01\x00" * 100
+    assert [a[0] for a in brain.asked] == ["first", "wait a second"] and stt.heard[2] == LOUD(450)
 
 
 def test_an_interruption_is_in_the_recording(tmp_path):
@@ -1820,11 +1854,12 @@ class FailingCheck(SlowCheck):
 @pytest.mark.parametrize("delay", [0.0, 0.9])  # the first check has answered / still runs when the sentence ends
 def test_words_that_cut_a_reply_are_a_turn_though_the_check_of_the_whole_sentence_fails(delay):
     said = "wait what about tomorrow"
-    t, brain, core = barge_make(FailingCheck(delay, said, "first", "second", said, "fails", said), play_seconds=0.6)
+    stt = FailingCheck(delay, said, "first", "second", said, "fails", said)
+    t, brain, core = barge_make(stt, play_seconds=0.6)
 
     async def script():
         second_reply_waiting(t)
-        await until(lambda: core.playing and len(core._stt.heard) == 2)
+        await until(lambda: core.playing and len(stt.heard) == 2)
         await asyncio.sleep(0.15)
         gen = core._play_gen
         for _ in range(8):

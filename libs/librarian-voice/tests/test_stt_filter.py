@@ -95,10 +95,10 @@ def test_without_audio_backend_signals_decide(filt):
     assert (d.keep, d.reason) == (False, "known_phrase_weak_speech")
 
 
-def test_every_drop_is_logged(filt, caplog):
+def test_every_drop_is_logged_without_its_words(filt, caplog):
     with caplog.at_level("INFO", logger="librarian_voice.stt_filter"):
-        filt.decide(Utterance("x", backend="b", audio=np.zeros(SR, np.float32), sr=SR))
-    assert "no_speech_energy" in caplog.text
+        filt.decide(Utterance("private words", backend="b", audio=np.zeros(SR, np.float32), sr=SR))
+    assert "no_speech_energy" in caplog.text and "private" not in caplog.text
 
 
 # ---------------------------------------------------------------- review fixes

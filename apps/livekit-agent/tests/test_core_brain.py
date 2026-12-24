@@ -217,11 +217,11 @@ async def test_game_timeout_uses_existing_gateway_connection_without_text() -> N
 async def test_2_mixed_turn_keeps_identity_and_stt_gets_filtered_pcm(tmp_path: Path) -> None:
     core_proc = CoreProcess(tmp_path)
     core_proc.start()
-    filtered_audio = b"\x22\x00" * 800
+    filtered_audio = b"\x00\x20" * 6400  # loud enough to be speech
     checker = ScriptedTurnChecker([
         TurnCheck(score=0.05, mixed=True, pcm=filtered_audio),
         TurnCheck(score=0.05, mixed=True, pcm=filtered_audio),
-        TurnCheck(score=0.9, mixed=False, pcm=b"\x33\x00" * 800),
+        TurnCheck(score=0.9, mixed=False, pcm=b"\x00\x21" * 6400),
     ])
     brain = CoreBrain(_core_cfg(core_proc.ws_url), GW_TOKEN, room="kitchen")
     t = FakeTransport()

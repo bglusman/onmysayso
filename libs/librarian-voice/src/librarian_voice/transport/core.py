@@ -24,6 +24,7 @@ from librarian_voice.speakerid.access import Cap, TurnAccess
 from librarian_voice.speakerid.policy import Decision, Tier
 from librarian_voice.transport.access import access_for
 from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy, count_real_words, echo_words
+from librarian_voice.transport.careful_stt import CarefulTranscriber
 from librarian_voice.transport.child_training import ChildTraining
 from librarian_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, prune_old_calls, recording_status
 from librarian_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
@@ -351,7 +352,7 @@ class VoiceCore:
         # ("announce", the account) before speaking outside a turn. Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
-        self._stt, self._tts, self._brain, self._voice_id = transcriber, synthesizer, brain, voice_id
+        self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
         self._turn_checker, self._keep_history = turn_checker, keep_history
         self._policy: PlaybackPolicy = policy if policy is not None else MuteWhilePlaying()
         self._vad_factory, self._segmenter_factory = vad_factory, segmenter_factory
