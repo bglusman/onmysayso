@@ -80,8 +80,10 @@ class Session:
             brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
             person_picker=picker,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, on_event=self._event)
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
         self.transport.on_cut = self.core.interrupt
+        self.transport.on_abandon = self.core.abandon
+        self.transport.on_mic_closed = self.core.microphone_closed
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
 
     def _event(self, event: str, detail: str) -> None:

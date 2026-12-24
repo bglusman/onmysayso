@@ -29,7 +29,7 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
-    "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "tone", "score", "threshold", "models_dir",
+    "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
                   "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
@@ -61,6 +61,7 @@ class Config:
     phrases: tuple[str, ...]
     idle_s: float
     conversation_max_s: float
+    unfinished_wait_s: float  # how much longer to wait for the rest of a sentence that trails off
     tone: bool
     wake_score: float
     wake_threshold: float
@@ -143,6 +144,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         errors.append("[listening] phrases must be a list with at least one phrase")
     idle = number(listening, "idle_s", "[listening] idle_s", 20.0, float, errors, positive=True)
     longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
+    unfinished = number(listening, "unfinished_wait_s", "[listening] unfinished_wait_s", 0.8, float, errors, minimum=0)
     score = number(listening, "score", "[listening] score", 2.0, float, errors, positive=True)
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
@@ -169,7 +171,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     return Config(
         input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=stt_ep,
         stt_language=str(stt.get("language") or "en"), tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None,
-        tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, tone=tone, wake_score=score, wake_threshold=threshold,
+        tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,

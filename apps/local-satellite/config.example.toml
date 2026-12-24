@@ -37,6 +37,7 @@ wake = "acoustic"
 phrases = ["librarian", "hey librarian"]
 idle_s = 20                           # after an answer, follow-ups need no phrase for this long
 conversation_max_s = 300              # and after this long without the phrase it is needed again, so a TV cannot keep a talk going
+unfinished_wait_s = 0.8               # a sentence that trails off ("turn on the ...") gets this much longer to go on (0: no wait)
 tone = true                           # a short quiet tone when it wakes
 yield_to_calls = true                 # close this microphone and stop talking while another app (a call) uses one; macOS 14.2+
 # ignore_apps = ["Audio Hijack"]     # apps that may use a microphone without that; the name is the one shown after ON A CALL

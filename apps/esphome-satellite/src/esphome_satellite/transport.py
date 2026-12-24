@@ -46,6 +46,8 @@ class EspTransport(Transport):
         self.device, self.server, self._gate, self._vad = device, server, wake_gate, vad
         self._listen_s, self._longest_s, self._changed = listen_s, conversation_max_s, on_change
         self.on_cut: Callable[[], Awaitable[None]] | None = None  # the person stopped the reply on the device
+        self.on_abandon: Callable[[], None] = lambda: None
+        self.on_mic_closed: Callable[[], None] = lambda: None
         self.recorder: Recorder | None = None
         self.phase, self.problem = Phase.IDLE, "connecting"
         self.resetting: set[str] = set()  # whose stream is at a reset marker right now
@@ -230,6 +232,8 @@ class EspTransport(Transport):
     async def on_stop(self, abort: bool) -> None:
         """The person ended it with the button or a wake word (or, not ``abort``, the device ended its audio)."""
         if self.phase is Phase.LISTENING:
+            if abort:
+                self.on_abandon()
             self._forget()
             self._end_run()
         elif self.phase is Phase.THINKING and abort:
@@ -252,6 +256,7 @@ class EspTransport(Transport):
     def on_state(self, problem: str | None) -> None:
         self.problem = problem
         if problem is not None:
+            self.on_mic_closed()
             self._going_on = False
             self._forget()
             self.server.cut()
@@ -260,6 +265,11 @@ class EspTransport(Transport):
         self._changed()
 
     def on_mute(self) -> None:
+        if self.device.muted:
+            self.on_mic_closed()
+            if self.phase is Phase.LISTENING:
+                self._forget()
+                self._end_run()
         self._changed()
 
     # -- helpers -------------------------------------------------------------------------------------------------------------

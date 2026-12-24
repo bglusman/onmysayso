@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coro
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
+from librarian_voice.handsfree import looks_unfinished
 from librarian_voice.speakerid.access import Cap, TurnAccess
 from librarian_voice.speakerid.policy import Decision, Tier
 from librarian_voice.transport.access import access_for
@@ -30,7 +31,7 @@ from librarian_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, p
 from librarian_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, wants_detail)
 from librarian_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
-from librarian_voice.transport.types import Speaker, SpeakerStream, Transport, TurnCheck
+from librarian_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
 from librarian_voice.transport.wake_gate import LISTENING_MODES, WakeGate
 
 log = logging.getLogger("librarian_voice.transport")
@@ -45,6 +46,9 @@ ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the 
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
 RECORDING_MAX_S = 86400.0  # one recording covers at most this long
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
+REST_NOISES, REST_MAX_S = 3, 15.0  # it is not waited for longer than this, whatever noise there is
+REST_WINDOW_S = 2.0  # a conversation that ran out while a sentence waited for its rest stays open this long for it
+MAX_JOINED_BYTES = 30 * 2 * SAMPLE_RATE  # halves of a sentence are joined up to about half a minute
 QUEUE = 4  # finished utterances waiting for one speaker; more are dropped (and counted in the log)
 ENGAGED_TTL_S = 30.0  # speech that interrupted a game's countdown counts as the player's answer for this long
 ECHO_MIN_WORDS, ECHO_SHARE = 3, 0.8  # speech over a reply that is 3+ words, 80% of them the reply's own, is its echo
@@ -279,7 +283,9 @@ class _Heard:
     speech_end: float
     endpoint: float
     echo_of: Collection[_Spoken]  # if it began under a reply: that one and any later one it was heard over
-    text: str | None = None  # its transcript, when the word check already needed one
+    text: str | None = None  # its transcript, when a check before the turn already needed one
+    read: tuple[float, float] | None = None  # when that transcription began and ended, if the turn would have had to do it
+    error: Exception | None = None  # why it failed
 
 
 @dataclass
@@ -379,13 +385,13 @@ class VoiceCore:
                  game_timeout_s: float = 8.0, wake_gate: WakeGate | None = None,
                  reply_target_words: int | None = None, reply_absolute_words: int | None = None,
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
-                 stream_first_sentence: bool = False, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
+                 stream_first_sentence: bool = False, unfinished_wait_s: float = 0.8, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
                  on_event: Callable[[str, str], None] | None = None) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
-        # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is.
-        # Never any text.
+        # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is,
+        # ("holding", "start" | "end") while what was said is transcribed and, if unfinished, waits for its rest. Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
@@ -434,9 +440,11 @@ class VoiceCore:
         self._gate = wake_gate if wake_gate is not None else WakeGate()
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
+        self._abandoned = self._mic_closed = 0
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
         self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
+        self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
         self._more_to_hear: dict[str, Callable[[], bool]] = {}  # by identity: is that speaker talking, or an utterance of theirs waiting?
         self._speakers: dict[str, Speaker] = {}  # lower-cased identity -> speaker, for who is in the call now
@@ -892,10 +900,95 @@ class VoiceCore:
             if (item := await queue.get()) is None:
                 return
             try:
+                if (item := await self._whole(transport, who, item, queue)) is None:
+                    continue
                 await self._turn(transport, who, item.pcm, bg_tasks, speech_end=item.speech_end, endpoint=item.endpoint,
-                                 echo_of=item.echo_of, text=item.text)
+                                 echo_of=item.echo_of, text=item.text, read=item.read, error=item.error)
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
+
+    async def _whole(self, transport: Transport, who: Speaker, item: _Heard, queue: asyncio.Queue[_Heard | None]) -> _Heard | None:
+        """``item``, or with what follows it when it trails off ("turn on the ..."): the answer waits a little for the rest.
+        None when the speaker dropped it meanwhile (``abandon``)."""
+        # The check decides which part is transcribed; the picker tells one person per sound, and the rest may be somebody else's.
+        if self._unfinished_wait_s <= 0 or self._turn_checker is not None or self._person_picker is not None:
+            return item
+        dropped, closed, noises = self._abandoned, self._mic_closed, 0
+        self._tell("holding", "start")
+        try:
+            while True:
+                await self._read(item)
+                if self._abandoned != dropped:
+                    log.info("a request of %s was called off before it was answered", who.identity)
+                    self._return_countdown(transport, who.identity, self._take_engaged(who.identity))
+                    return None
+                if not self._trails_off(who, item) or len(item.pcm) >= MAX_JOINED_BYTES:
+                    return item
+                until = item.endpoint + self._unfinished_wait_s
+                while (queue.empty() and self._abandoned == dropped and self._mic_closed == closed  # noqa: ASYNC110 - speech dying away sets no event
+                       and (time.perf_counter() < until
+                            or (self.has_more_to_hear(who.identity) and time.perf_counter() < until + REST_MAX_S))):
+                    await asyncio.sleep(0.03)
+                if self._mic_closed != closed and queue.empty():
+                    log.info("an unfinished sentence of %s was dropped: the microphone was closed", who.identity)
+                    self._return_countdown(transport, who.identity, self._take_engaged(who.identity))
+                    return None
+                if self._abandoned != dropped:
+                    continue  # to the check above
+                self._gate.open_window(who.identity, REST_WINDOW_S)  # it was open, or this is a wake, when these words were said
+                if queue.empty():
+                    return item
+                if (rest := queue.get_nowait()) is None:
+                    queue.put_nowait(None)  # the speaker left: that is for the worker
+                    return item
+                await self._read(rest)
+                if self._abandoned != dropped:
+                    continue
+                if rest.error is not None:
+                    log.info("an unfinished sentence of %s was dropped: its rest could not be read", who.identity)
+                    return rest  # its turn reports the failure; half a request is not carried out
+                if rest.text and self._gate.starts_anew(rest.text, rest.pcm):
+                    log.info("an unfinished sentence of %s was dropped for the next one", who.identity)
+                    item = rest
+                    continue
+                if not rest.text or self._is_echo(rest.text, rest.echo_of):
+                    noises += 1  # or our own voice: the rest may still come
+                    if noises >= REST_NOISES:
+                        return item
+                    continue
+                log.info("joined an utterance of %s to the unfinished one before it", who.identity)
+                item = _Heard(item.pcm + rest.pcm, rest.speech_end, rest.endpoint, (*item.echo_of, *rest.echo_of),
+                              f"{(item.text or '').rstrip(' .\u2026')} {rest.text}", rest.read)
+        finally:
+            self._tell("holding", "end")
+
+    async def _read(self, item: _Heard) -> None:
+        """Its transcript. A failure is kept for the turn, which reports it."""
+        if item.text is not None or item.error is not None:
+            return
+        began = time.perf_counter()
+        try:
+            item.text = (await self._stt.transcribe(item.pcm)).strip()
+        except Exception as e:  # noqa: BLE001 - raised again by the turn
+            item.error = e
+        item.read = (began, time.perf_counter())
+
+    def _trails_off(self, who: Speaker, item: _Heard) -> bool:
+        text = item.text
+        if not text or not looks_unfinished(text) or is_continue(text) or self._is_echo(text, item.echo_of):
+            return False  # "go on" is whole
+        asked = self._game_timer_identity == who.identity or (self._engaged is not None and self._engaged[0] == who.identity)
+        return asked or self._gate.for_us(who.identity, text, item.pcm)
+
+    def abandon(self) -> None:
+        """The person called off what they were saying (a button): a request that has not become a turn yet is dropped."""
+        self._abandoned += 1
+        self._ack_owed.clear()
+
+    def microphone_closed(self) -> None:
+        """The rest of an unfinished sentence cannot come any more: it is dropped. What was said whole is still answered."""
+        self._mic_closed += 1
+        self._ack_owed.clear()
 
     async def _pay_ack(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None]) -> None:
         """Say the "Yes?" that was held back for more words, if what followed the bare phrase was only noise."""
@@ -929,13 +1022,18 @@ class VoiceCore:
     async def _turn(self, transport: Transport, who: Speaker, utt: bytes,
                     bg_tasks: set[asyncio.Task[None]] | None = None, *, speech_end: float | None = None,
                     endpoint: float | None = None,
-                    echo_of: Collection[_Spoken] = (), text: str | None = None) -> None:
+                    echo_of: Collection[_Spoken] = (), text: str | None = None,
+                    read: tuple[float, float] | None = None, error: Exception | None = None) -> None:
         origin = speech_end if speech_end is not None else time.perf_counter()
         marks = {"speech_end_estimate": 0.0, "vad_end": ((endpoint or origin) - origin) * 1000,
                  "processing_start": (time.perf_counter() - origin) * 1000}
+        if read is not None:
+            marks |= {"processing_start": (read[0] - origin) * 1000, "stt_start": (read[0] - origin) * 1000, "stt_end": (read[1] - origin) * 1000}
         outcome = "error"
         self._tell("turn", "start")
         try:
+            if error is not None:
+                raise error
             outcome = await self._turn_impl(transport, who, utt, bg_tasks, origin, marks, echo_of, text)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -983,12 +1081,15 @@ class VoiceCore:
 
         check = await self._turn_checker.check(who, utt) if self._turn_checker is not None else None
         stt_pcm = check.pcm if check is not None else utt
-        mark("stt_start")
-        if heard_text is not None and stt_pcm == utt:  # the word check transcribed this very audio
+        if heard_text is not None and stt_pcm == utt:  # this very audio is transcribed already
             text = heard_text
+            for name in ("stt_start", "stt_end"):
+                if name not in marks:
+                    mark(name)
         else:
+            mark("stt_start")
             text = (await self._stt.transcribe(stt_pcm)).strip()
-        mark("stt_end")
+            mark("stt_end")
         if self._child_training is not None and not self._recording_stopped:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:

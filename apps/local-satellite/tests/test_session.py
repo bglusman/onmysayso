@@ -129,6 +129,16 @@ async def test_mute_mode_hears_the_whole_of_an_answer_that_starts_right_after_th
         assert (heard > 0.02).sum() > 0.8 * (np.abs(noise(0.9, SPEECH_LEVEL).astype(np.float32)) / 32768 > 0.02).sum()
 
 
+async def test_mute_drops_a_sentence_that_waits_for_its_rest():
+    async with Running(FakeRoom(), config(listening={"unfinished_wait_s": 1.0}), stt=Stt("Librarian, turn off all the")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.stt.heard) == 1, 10)
+        await asyncio.sleep(0.1)
+        await r.s.set_mute(True)
+        await asyncio.sleep(1.3)
+        assert r.brain.asked == []
+
+
 async def test_with_an_echo_cancelling_device_a_spoken_stop_cuts_the_reply():
     async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", "stop"), tts=Tts(6.0)) as r:
         r.room.speak(wake_and())

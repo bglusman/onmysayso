@@ -88,9 +88,13 @@ def test_eot_times_out_without_speech_and_caps_long_turns():
 
 def test_looks_unfinished():
     assert looks_unfinished("set a timer for")
+    assert looks_unfinished("Turn off the.") and looks_unfinished("So I was...") and looks_unfinished("Well, um\u2026")
+    assert not looks_unfinished("Turn it on.") and not looks_unfinished("What is it for?") and not looks_unfinished("Turn off the?")
     assert looks_unfinished("turn on the light and")
     assert looks_unfinished("well,")
     assert not looks_unfinished("set a timer for five minutes")
+    for whole in ("Set a timer for 10", "Set the volume to 5.", "log me in", "I don't think so", "yes I can"):
+        assert not looks_unfinished(whole)
     assert not looks_unfinished("")
     assert not looks_unfinished("is it on?")
 

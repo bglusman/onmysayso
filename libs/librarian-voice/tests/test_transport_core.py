@@ -1528,7 +1528,7 @@ def test_an_interruption_that_ends_while_its_check_runs_is_a_turn_once_the_check
     class TurnText(SlowCheck):
         async def transcribe(self, pcm_):
             text = await super().transcribe(pcm_)
-            return "uh" if len(self.heard) == 3 and text == "whole" else text
+            return "hm" if len(self.heard) == 3 and text == "whole" else text
 
     stt = TurnText(0.3, "wait a second", "first", "wait a second", "whole")
     t, brain, core = barge_make(stt)
@@ -1546,7 +1546,7 @@ def test_an_interruption_that_ends_while_its_check_runs_is_a_turn_once_the_check
         assert t.stops > stops
 
     run(drive(core, t, script))
-    assert [a[0] for a in brain.asked] == ["first", "uh"]
+    assert [a[0] for a in brain.asked] == ["first", "hm"]
 
 
 def test_a_voice_heard_in_the_self_trigger_window_does_not_vouch_for_noise_after_it():
@@ -2041,7 +2041,7 @@ async def _events_of_a_cut_reply():
     t.end_speaker("a")
     t.close()
     await task
-    assert events == [("ready", ""), ("turn", "start"), ("speech", "start"), ("cut", ""), ("speech", "end"), ("turn", "cut")]
+    assert events == [("ready", ""), ("holding", "start"), ("holding", "end"), ("turn", "start"), ("speech", "start"), ("cut", ""), ("speech", "end"), ("turn", "cut")]
 
 
 @pytest.mark.parametrize("reply,heard,cuts", [
@@ -2239,6 +2239,258 @@ def test_a_turn_is_answered_while_an_announcement_waits_to_be_tried_again(monkey
         assert len(brain.asked) == 1 and len(t.played) == 1
 
     run(drive(core, t, script))  # and the end of the call does not wait for the next try
+
+
+def trailing(texts, script, **settings):
+    t, brain, stt = FakeTransport(), StubBrain("Done."), StubTranscriber(*texts)
+    core = VoiceCore(transcriber=stt, synthesizer=StubSynthesizer(), brain=brain, guard_s=0, **settings)
+
+    async def whole():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.02)
+        await script(t, brain)
+
+    run(drive(core, t, whole))
+    return [a[0] for a in brain.asked]
+
+
+def in_turn(*waits):
+    async def script(t, brain):
+        for w in waits:
+            await speak(t, ADULT)
+            await asyncio.sleep(w)
+    return script
+
+
+@pytest.mark.parametrize("anew", ["Librarian, what time is it?", "Librarian, stop."])
+def test_talk_that_is_not_for_us_does_not_swallow_the_wake_phrase_after_it(anew):
+    gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+    asked = trailing(["So I told them that the", anew], in_turn(0.05, 0.2), unfinished_wait_s=0.4, wake_gate=gate)
+    assert len(asked) == 1 and "told" not in asked[0]
+
+
+def test_stop_after_an_unfinished_sentence_ends_the_conversation_and_the_sentence_is_dropped():
+    gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+    gate.open_window(ADULT.identity, 60)
+    assert trailing(["Turn off all the", "Stop."], in_turn(0.05, 0.2), wake_gate=gate) == []
+    assert not gate.window_open(ADULT.identity)
+
+
+@pytest.mark.parametrize("anew", ["Never mind.", "Stop.", "Librarian, what time is it?"])
+def test_a_dismissal_or_the_wake_phrase_is_never_joined(anew):
+    assert trailing(["Turn off all the", anew], in_turn(0.05, 0.2)) == [anew]
+
+
+def test_a_restart_with_the_wake_phrase_waits_for_its_own_rest():
+    assert trailing(["Turn on the", "Librarian, turn off the", "kitchen light."], in_turn(0.05, 0.05, 0.2)) == [
+        "Librarian, turn off the kitchen light."]
+
+
+def test_noise_between_the_halves_does_not_end_the_wait():
+    assert trailing(["Turn on the", "", "office light."], in_turn(0.05, 0.05, 0.2)) == ["Turn on the office light."]
+
+
+def test_noise_that_never_ends_does_not_keep_the_request_for_ever():
+    assert trailing(["Turn on the", "", "", "", "office light."], in_turn(0.05, 0.05, 0.05, 0.05, 0.3)) == ["Turn on the", "office light."]
+
+
+@pytest.mark.parametrize(("heard", "asked"), [(["Turn off all the"], []), (["What time is it?"], ["What time is it?"])])
+def test_closing_the_microphone_drops_an_unfinished_sentence_and_not_a_whole_one(heard, asked):
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm):
+            await asyncio.sleep(0.1)
+            return await super().transcribe(pcm)
+
+    t, brain = FakeTransport(), StubBrain("Done.")
+    core = VoiceCore(transcriber=Slow(*heard), synthesizer=StubSynthesizer(), brain=brain, guard_s=0, unfinished_wait_s=0.4)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.05)  # still being transcribed
+        core.microphone_closed()
+        await asyncio.sleep(0.8)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == asked
+
+
+def test_closing_the_microphone_after_the_rest_was_said_still_answers_the_whole():
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm):
+            await asyncio.sleep(0.4)
+            return await super().transcribe(pcm)
+
+    t, brain = FakeTransport(), StubBrain("Done.")
+    core = VoiceCore(transcriber=Slow("Turn on the", "office light."), synthesizer=StubSynthesizer(), brain=brain, guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.05)
+        core.microphone_closed()
+        await asyncio.sleep(1.2)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["Turn on the office light."]
+
+
+def test_half_a_request_is_not_carried_out_when_the_other_half_could_not_be_transcribed(caplog):
+    class Fails(StubTranscriber):
+        async def transcribe(self, pcm):
+            text = await super().transcribe(pcm)
+            if text == "FAIL":
+                raise ConnectionError("down")
+            return text
+
+    t, brain = FakeTransport(), StubBrain("Done.")
+    core = VoiceCore(transcriber=Fails("Turn off all the", "FAIL"), synthesizer=StubSynthesizer(), brain=brain, guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+
+    run(drive(core, t, script))
+    assert not brain.asked and "failed: ConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize("second", ["", "Librarian, what time is it?", "office light."])
+def test_calling_off_while_the_second_half_is_transcribed_drops_both(second):
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm):
+            text = await super().transcribe(pcm)
+            await asyncio.sleep(0.2 if text == second else 0)
+            return text
+
+    t, brain = FakeTransport(), StubBrain("Done.")
+    core = VoiceCore(transcriber=Slow("Turn on the", second), synthesizer=StubSynthesizer(), brain=brain, guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.05)
+        core.abandon()
+        await asyncio.sleep(0.4)
+
+    run(drive(core, t, script))
+    assert not brain.asked
+
+
+def test_noise_after_an_unfinished_sentence_leaves_it_as_it_was():
+    assert trailing(["Turn on the", ""], in_turn(0.05, 1.1)) == ["Turn on the"]
+
+
+def test_a_conversation_that_runs_out_during_the_wait_still_takes_the_sentence():
+    gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+
+    async def script(t, brain):
+        gate.open_window(ADULT.identity, 0.15)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.6)
+
+    assert trailing(["Turn on the"], script, unfinished_wait_s=0.4, wake_gate=gate) == ["Turn on the"]
+
+
+def test_what_was_called_off_before_it_became_a_turn_is_dropped_and_the_next_request_is_not():
+    t, brain, events = FakeTransport(), StubBrain("Done."), []
+    core = VoiceCore(transcriber=StubTranscriber("Turn on the", "What time is it?"), synthesizer=StubSynthesizer(), brain=brain, guard_s=0,
+                     unfinished_wait_s=0.4, on_event=lambda e, d: events.append((e, d)))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        assert events[-1] == ("holding", "start")
+        core.abandon()
+        await asyncio.sleep(0.1)
+        assert events[-1] == ("holding", "end")
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+
+    run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["What time is it?"]
+
+
+def test_a_failed_transcription_is_a_failed_turn_and_is_tried_once(caplog):
+    class Down:
+        calls = 0
+
+        async def transcribe(self, pcm):
+            self.calls += 1
+            raise ConnectionError("down")
+
+    t, stt, events = FakeTransport(), Down(), []
+    core = VoiceCore(transcriber=stt, synthesizer=StubSynthesizer(), brain=StubBrain("x"), guard_s=0, on_event=lambda e, d: events.append((e, d)))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+
+    run(drive(core, t, script))
+    assert [e for e in events if e[0] == "turn"] == [("turn", "start"), ("turn", "error")]
+    assert "failed: ConnectionError" in caplog.text
+
+
+def test_the_transcription_before_a_turn_is_in_its_times(caplog):
+    class Slow(StubTranscriber):
+        async def transcribe(self, pcm):
+            await asyncio.sleep(0.1)
+            return await super().transcribe(pcm)
+
+    caplog.set_level("INFO")
+    t = FakeTransport()
+    core = VoiceCore(transcriber=Slow("What time is it?"), synthesizer=StubSynthesizer(), brain=StubBrain("x"), guard_s=0)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.3)
+
+    run(drive(core, t, script))
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("voice_turn ")]
+    ms = json.loads(line.removeprefix("voice_turn "))["timestamps_ms"]
+    assert ms["stt_end"] - ms["stt_start"] >= 95 and ms["processing_start"] <= ms["stt_start"]
+
+
+def test_a_sentence_that_trails_off_is_answered_once_with_its_rest():
+    async def script(t, brain):
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        assert not brain.asked  # it waits
+        await speak(t, ADULT)
+        await asyncio.sleep(0.2)
+
+    assert trailing(["Turn on the...", "office light."], script) == ["Turn on the office light."]
+    assert trailing(["Turn on the", "um, the", "office light."], in_turn(0.05, 0.05, 0.2)) == ["Turn on the um, the office light."]
+
+
+def test_a_sentence_that_trails_off_for_good_is_answered_after_the_wait_and_a_whole_one_at_once():
+    async def script(t, brain):
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        assert len(brain.asked) == 1
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+        assert len(brain.asked) == 1
+        await asyncio.sleep(0.4)
+        assert len(brain.asked) == 2
+
+    assert trailing(["What time is it?", "So, um..."], script, unfinished_wait_s=0.4) == ["What time is it?", "So, um..."]
+
+
+def test_the_wait_can_be_turned_off_and_a_command_that_ends_in_on_is_whole():
+    async def one(t, brain):
+        await speak(t, ADULT)
+        await asyncio.sleep(0.1)
+
+    assert trailing(["Turn on the"], one, unfinished_wait_s=0) == ["Turn on the"]
+    for whole in ("office light on", "go on"):
+        assert trailing([whole], one, unfinished_wait_s=5) == [whole]
 
 
 @pytest.mark.parametrize(("written", "said"), [

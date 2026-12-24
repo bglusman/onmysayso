@@ -35,6 +35,7 @@ _MAX_FILLERS = 3
 _BARE_ONLY = frozenset({"library"})  # a mishearing of "librarian" that counts only when it is the whole utterance
 _CLOSERS = frozenset({"stop", "stop listening", "that's all", "that is all", "thats all", "that will be all",
                       "that's it", "that is it", "all done"})
+_DISMISSALS = frozenset({"never mind", "nevermind", "forget it", "forget about it", "cancel", "cancel that"})
 _CLOSER_LEAD = ("ok ", "okay ", "alright ", "all right ", "thanks ", "thank you ", "um ", "uh ")
 _CLOSER_TAIL = (" thanks", " thank you", " please", " now")
 
@@ -225,6 +226,14 @@ class WakeGate:
         """Activity (a reply was heard): an open window restarts its idle timer, so a long answer cannot eat it."""
         if self._mode == WAKE_WORD and identity in self._open_until:  # even if the idle time ran out during a long reply
             self._open_until[identity] = self._clock() + self._idle_s
+
+    def for_us(self, identity: str, text: str, pcm: bytes) -> bool:
+        """Whether ``admit`` would let this through, without changing anything."""
+        return self._mode == ALWAYS or self.window_open(identity) or self._detector.detect(text, pcm) is not None
+
+    def starts_anew(self, text: str, pcm: bytes) -> bool:
+        """A goodbye, a "never mind" or the wake phrase: never the rest of the sentence before it."""
+        return is_closer(text) or _closer_core(text) in _DISMISSALS or self._detector.detect(text, pcm) is not None
 
     def commands(self, text: str, pcm: bytes) -> bool:
         """``text`` asks for silence or attention in any mode: a closer ("stop") or something that starts with the wake phrase."""

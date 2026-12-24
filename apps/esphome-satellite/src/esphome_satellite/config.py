@@ -25,7 +25,7 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
-    "listening": {"listen_s", "conversation_max_s", "vad_gain_db", "models_dir"},
+    "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir"},
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -63,6 +63,7 @@ class Config:
     tts_sample_rate: int
     listen_s: float
     conversation_max_s: float
+    unfinished_wait_s: float  # how much longer to wait for the rest of a sentence that trails off
     vad_gain_db: float  # how much louder the speech detector hears the microphone than it is
     vad_model: Path
     target_words: int
@@ -164,6 +165,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     rate = number(t["tts"], "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
     listen = number(listening, "listen_s", "[listening] listen_s", 7.0, float, errors, positive=True)
     longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
+    unfinished = number(listening, "unfinished_wait_s", "[listening] unfinished_wait_s", 0.8, float, errors, minimum=0)
     gain = number(listening, "vad_gain_db", "[listening] vad_gain_db", 15.0, float, errors, minimum=0)
     if gain > 25:  # more than this clips a voice nearby so hard that the detector loses it
         errors.append("[listening] vad_gain_db must be between 0 and 25")
@@ -180,7 +182,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         host=host, port=port, key_env=str(dev.get("key_env") or "") or None, wake_words=wake_words,
         audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=stt,
         stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
-        tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, vad_gain_db=gain,
+        tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None)

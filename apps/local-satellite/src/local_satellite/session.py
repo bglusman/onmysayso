@@ -129,7 +129,7 @@ class Session:
             raw_audio_dir=env.get(DIR_ENV) if self.recording else None,
             raw_audio_account=cfg.account if self.recording else None, wake_gate=self.wake_gate,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, barge_words=cfg.barge_in_min_words,
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
         self._recordings = env.get(DIR_ENV)
@@ -183,6 +183,8 @@ class Session:
             else:
                 self._turns -= 1
                 self.gate.turn_ended()
+        elif event == "holding":  # the rest of a sentence may still come: the microphone stays open for it
+            (self.gate.turn_started if detail == "start" else self.gate.turn_ended)()
         elif event == "speech":
             self._playing = detail == "start"
             self.gate.speech(self._playing)
@@ -236,6 +238,8 @@ class Session:
             # What is said after this needs the phrase again. Also when it opens: a turn that was still being transcribed, or a
             # timer, may have opened the window meanwhile.
             self.wake_gate.close_window(self.cfg.account)
+            if self.muted or self.in_call:
+                self.core.microphone_closed()
             await self.transport.mute(self.muted or self.in_call)
         self._on_change()
 

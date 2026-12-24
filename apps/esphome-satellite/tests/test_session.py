@@ -375,3 +375,57 @@ async def test_silence_after_a_run_with_speech_is_not_taken_for_speech():
         await dev.say(b"")
         await until(lambda: dev.state == "IDLE", 3)  # after listen_s, not after the limit for someone who is talking
     assert [e.name for e in dev.events].count("VOICE_ASSISTANT_STT_VAD_START") == 1
+
+
+async def test_the_button_calls_off_a_request_whose_rest_is_awaited():
+    dev, brain, stt = FakeDevice(), Brain(), Stt("turn on the", "what time is it")
+    async with running(dev, stt, brain=brain, listening={"listen_s": 3, "unfinished_wait_s": 1.5}):
+        await dev.wake()
+        talk = asyncio.create_task(dev.say(SPEECH))
+        await until(lambda: len(stt.heard) == 1)
+        await asyncio.sleep(0.05)
+        await dev.button()
+        await talk
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: len(dev.heard) == 1)
+    assert brain.asked == ["what time is it"]
+
+
+async def test_the_mute_switch_drops_a_request_whose_rest_is_awaited():
+    dev, brain, stt = FakeDevice(), Brain(), Stt("turn off all the")
+    async with running(dev, stt, brain=brain, listening={"listen_s": 3, "unfinished_wait_s": 0.5}):
+        await dev.wake()
+        talk = asyncio.create_task(dev.say(SPEECH))
+        await until(lambda: len(stt.heard) == 1)
+        await asyncio.sleep(0.05)
+        dev._tell_state(SwitchState(key=2, state=True))
+        await until(lambda: dev.state == "IDLE", 1)  # and it does not listen on
+        await talk
+        await asyncio.sleep(0.8)
+    assert brain.asked == []
+
+
+async def test_a_lost_connection_drops_a_request_whose_rest_is_awaited():
+    dev, brain, stt = FakeDevice(), Brain(), Stt("turn off all the")
+    async with running(dev, stt, brain=brain, listening={"listen_s": 3, "unfinished_wait_s": 0.5}):
+        await dev.wake()
+        talk = asyncio.create_task(dev.say(SPEECH))
+        await until(lambda: len(stt.heard) == 1)
+        await asyncio.sleep(0.05)
+        await dev.drop()
+        talk.cancel()
+        await asyncio.sleep(0.8)
+    assert brain.asked == []
+
+
+async def test_where_the_voice_tells_who_speaks_two_utterances_are_never_joined():
+    class Picker:
+        async def pick(self, pcm):
+            return ACCOUNT
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("turn off all the", "office lights"), brain=brain, picker=Picker(), listening={"unfinished_wait_s": 5}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked, 3)
+    assert brain.asked == ["turn off all the"]

@@ -63,8 +63,10 @@ class RingBuffer:
 
 
 # Words a sentence rarely ends on: a candidate end of turn after one of these waits longer.
-_UNFINISHED = frozenset(["and", "or", "but", "so", "because", "if", "when", "then", "to", "the", "a", "an", "of", "for", "with", "my", "your", "in", "on", "at", "from", "um", "uh", "er", "like", "about", "set", "turn", "what", "how", "is", "are", "can", "could", "would"])
-_WORD = re.compile(r"[a-z']+")
+_UNFINISHED = frozenset(["and", "or", "but", "because", "if", "when", "then", "to", "the", "a", "an", "of", "for", "with", "my", "your", "at", "from", "um", "uh", "er", "about", "set", "turn", "what", "is"])
+# No sentence ends on these, even when the transcriber puts a full stop after them.
+_NEVER_LAST = frozenset(["and", "or", "but", "because", "the", "a", "an", "my", "your", "um", "uh", "er"])
+_WORD = re.compile(r"[a-z0-9']+")
 
 
 def looks_unfinished(text: str) -> bool:
@@ -72,10 +74,10 @@ def looks_unfinished(text: str) -> bool:
     t = (text or "").strip().lower()
     if not t:
         return False
-    if t[-1] in ",-–—":
+    if t[-1] in ",-–—…" or t.endswith("..."):
         return True
     words = _WORD.findall(t)
-    return bool(words) and words[-1] in _UNFINISHED and t[-1] not in ".?!"
+    return bool(words) and t[-1] not in "?!" and words[-1] in (_NEVER_LAST if t[-1] == "." else _UNFINISHED)
 
 
 @dataclass
