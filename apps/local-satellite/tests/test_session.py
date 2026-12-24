@@ -298,6 +298,14 @@ async def test_the_recorder_is_off_by_default_and_when_on_holds_nothing_from_bef
     assert 1.0 < _seconds(mic) < 10
 
 
+async def test_everyone_may_be_recorded_and_the_state_line_says_when_nothing_is_while_the_core_debugs(tmp_path):
+    async with Running(FakeRoom(), stt=Stt(), environ=recorder_env(tmp_path, "*")) as r:
+        assert "[RECORDING]" in r.s.state_line()
+    async with Running(FakeRoom(), stt=Stt()) as r:
+        r.brain.sound_not_saved = True
+        assert "NOT RECORDED" in r.s.state_line()
+
+
 async def test_a_recorder_that_could_not_start_is_not_shown_as_recording(tmp_path):
     (tmp_path / "raw").mkdir(mode=0o755)
     async with Running(FakeRoom(), stt=Stt(), environ=recorder_env(tmp_path)) as r:

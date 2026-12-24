@@ -11,9 +11,11 @@ from typing import Any
 import numpy as np
 
 from librarian_client.core_brain import CoreBrain
+from librarian_client.recording import records_everyone
 from librarian_client.settings import ConfigError, secret
 from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from librarian_voice.transport.core import PersonPicker
+from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
 from librarian_voice.transport import Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from librarian_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
@@ -24,7 +26,7 @@ from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from esphome_satellite.people import load_picker
 from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
 
-HEARTBEAT_S, RECONNECT_S = 20.0, 10.0
+HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
 
 
@@ -48,7 +50,8 @@ class SileroFrames:
 class Session:
     def __init__(self, cfg: Config, *, environ: Mapping[str, str] | None = None, stt: Transcriber | None = None,
                  tts: Synthesizer | None = None, picker: PersonPicker | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
-                 loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, **device: Any) -> None:
+                 loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, stand_in: Any = None, **device: Any) -> None:
+        """``stand_in``: used in place of the device (a replay)."""
         env = os.environ if environ is None else environ
         token = secret(cfg.core.token_env, env)
         if brain is None and token is None:
@@ -57,16 +60,18 @@ class Session:
         if cfg.key_env is not None and key is None:
             raise ConfigError(f"set {cfg.key_env} in the environment (the device's encryption key)")
         self.cfg, self._on_change = cfg, on_change
-        self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room)
+        self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
+                                          records_all=records_everyone(env, [s.identity for s in cfg.speakers()]))
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
         gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
             loudspeaker = ComputerSpeaker(cfg.speaker)
         server = AudioServer(loudspeaker)
-        self.device = Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
+        self.device = stand_in or Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, on_change=on_change)
+        self._recordings = env.get(DIR_ENV)
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private,
                                                            people=cfg.people)
         picker = picker or (load_picker(cfg.people) if cfg.people is not None else None)
@@ -106,7 +111,9 @@ class Session:
         else:
             state = {Phase.IDLE: "ASLEEP       say its wake word or press its button", Phase.LISTENING: "LISTENING",
                      Phase.THINKING: "THINKING", Phase.SPEAKING: "SPEAKING"}[t.phase]
-        return state + (f"   [{self.core_problem}]" if self.core_problem else "") + ("   [RECORDING]" if t.recorder else "")
+        return state + (f"   [{self.core_problem}]" if self.core_problem else "") + (
+            "" if t.recorder is None else "   [NOT RECORDING: it failed, see the log]" if t.recorder.failed else "   [RECORDING]") + (
+            "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "")
 
     def quit(self) -> None:
         self.transport.hang_up()
@@ -122,12 +129,18 @@ class Session:
                 self._on_change()
             await asyncio.sleep(RECONNECT_S)
 
+    async def _expire_recordings(self) -> None:
+        while True:
+            await asyncio.to_thread(expire_at_startup, self._recordings)
+            await asyncio.sleep(PRUNE_S)
+
     async def run(self) -> None:
-        keeper = asyncio.create_task(self._stay_connected())
+        keepers = [asyncio.create_task(self._stay_connected()), asyncio.create_task(self._expire_recordings())]
         try:
             await self.core.run(self.transport)
         finally:
-            keeper.cancel()
-            await asyncio.gather(keeper, return_exceptions=True)
+            for keeper in keepers:
+                keeper.cancel()
+            await asyncio.gather(*keepers, return_exceptions=True)
             if (close := getattr(self._brain, "close", None)) is not None:
                 await close()  # the keeper may have opened it again

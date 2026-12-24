@@ -2,6 +2,9 @@
 
 import asyncio
 import contextlib
+import json
+import os
+import time
 import wave
 
 import numpy as np
@@ -10,10 +13,14 @@ from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, noise,
 from aioesphomeapi import SwitchState
 
 from esphome_satellite import session
+from esphome_satellite.hearing import Recorder
+from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase
 from librarian_client.settings import ConfigError
 from librarian_voice.transport import EnergyVad
+from librarian_voice.transport.core import RECORDING_MAX_S
+from librarian_voice.transport.raw_audio import RETENTION_S
 
 SPEECH = noise(0.6)
 
@@ -282,6 +289,62 @@ async def test_only_the_consenting_accounts_microphone_is_recorded(tmp_path):
             sounds.append(np.frombuffer(w.readframes(w.getnframes()), "<i2"))
     mic = max(sounds, key=len)
     assert SPEECH in mic.tobytes() and abs(mic.astype(int)).max() < 0.3 * 32767
+
+
+async def test_everyone_is_recorded_when_that_is_asked_for(tmp_path):
+    dev, where = FakeDevice(), tmp_path / "raw"
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(where), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    other = noise(0.6, level=0.5)
+    async with running(dev, Stt(), environ=env, wake_words=TWO):
+        for word, said in (("Hey Jarvis", other), ("Okay Nabu", SPEECH)):
+            await dev.wake(word)
+            await dev.say(said)
+            await until(lambda: dev.state == "IDLE")
+    (call,) = where.iterdir()
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    mic = next(e["file"] for e in events if e["event"] == "microphone_start")
+    with wave.open(str(call / mic)) as w:
+        heard = w.readframes(w.getnframes())
+    assert bytes(other) in heard and bytes(SPEECH) in heard
+    assert len({e["identity"] for e in events if e["event"] == "run_start"}) == 2
+
+
+async def test_a_recording_covers_a_day_and_what_is_a_week_old_is_deleted(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    dev = FakeDevice()
+    async with running(dev, Stt(), environ=env) as s:
+        async def speak():
+            await dev.wake()
+            await dev.say(SPEECH)
+            await until(lambda: dev.state == "IDLE")
+        await speak()
+        (first,) = tmp_path.iterdir()
+        s.transport.recorder._log.opened -= RECORDING_MAX_S + 1
+        os.utime(first, (time.time() - RETENTION_S - 60,) * 2)
+        await speak()
+        (second,) = tmp_path.iterdir()
+        assert second != first and "[RECORDING]" in s.state_line()
+        s.transport.recorder._mic.failed = True
+        assert "NOT RECORDING" in s.state_line()
+    assert [r.pcm.startswith(SPEECH[:1000]) for r in load_runs(second)][:1] == [True]
+
+
+async def test_a_device_that_nobody_talks_to_deletes_old_recordings_too(tmp_path):
+    Recorder(str(tmp_path), "*").close()
+    (old,) = tmp_path.iterdir()
+    async with running(FakeDevice(), Stt(), environ={"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}) as s:
+        old.mkdir(exist_ok=True)
+        os.utime(old, (time.time() - RETENTION_S - 60,) * 2)
+        keeper = asyncio.create_task(s._expire_recordings())
+        await until(lambda: not old.exists())
+        keeper.cancel()
+
+
+async def test_the_state_line_says_when_the_core_debugs_and_not_everyone_is_recorded():
+    async with running(FakeDevice(), Stt()) as s:
+        assert "NOT EVERYONE" not in s.state_line()
+        s._brain.sound_not_saved = True
+        assert "NOT EVERYONE" in s.state_line()
 
 
 async def test_recording_is_refused_in_a_shared_room(tmp_path):

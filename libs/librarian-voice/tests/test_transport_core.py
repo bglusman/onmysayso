@@ -319,6 +319,28 @@ def test_call_recording_requires_one_consented_adult_account(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_everyone_in_the_call_is_recorded_when_that_is_asked_for(tmp_path):
+    t, _, _, _, core = make(raw_audio_dir=str(tmp_path), raw_audio_account="*")
+
+    async def script():
+        for who in (ADULT, CHILD):
+            t.add_speaker(who)
+            await speak(t, who)
+        for who in (ADULT, CHILD):
+            t.end_speaker(who.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert not core.recording_stopped
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    mics = {e["identity"]: call / e["file"] for e in events if e["event"] == "microphone_start"}
+    assert set(mics) == {ADULT.identity, CHILD.identity}
+    for path in mics.values():
+        with wave.open(str(path)) as recorded:
+            assert any(recorded.readframes(recorded.getnframes()))
+
+
 def test_recording_stops_when_another_account_joins(tmp_path):
     t, _, _, _, core = make(raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
     other = Speaker("other-adult", Tier.ADULT)

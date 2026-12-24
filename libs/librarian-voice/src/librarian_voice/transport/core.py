@@ -27,7 +27,7 @@ from librarian_voice.transport.access import access_for
 from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy, count_real_words, echo_words
 from librarian_voice.transport.careful_stt import CarefulTranscriber
 from librarian_voice.transport.child_training import ChildTraining
-from librarian_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, prune_old_calls, recording_status
+from librarian_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudioCapture, prune_old_calls, recording_status
 from librarian_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, wants_detail)
 from librarian_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
@@ -663,7 +663,7 @@ class VoiceCore:
         capture = None
         # Whole-call capture is an explicit single-adult consent mode. Stop the
         # recording if another account joins, including assistant playback.
-        if self._raw_audio_dir and (who.identity != self._raw_audio_account or who.ceiling != Tier.ADULT):
+        if self._raw_audio_dir and self._raw_audio_account != EVERYONE and (who.identity != self._raw_audio_account or who.ceiling != Tier.ADULT):
             self._recording_stopped = True
             self._child_training = None
             log.warning("full call audio capture stopped: unconsented speaker")

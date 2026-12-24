@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Mapping
 
 from esphome_satellite.config import People
 from librarian_client.recording import check_recording_env
 from librarian_client.settings import ConfigError
 from librarian_voice.transport import SAMPLE_RATE
-from librarian_voice.transport.core import PersonPicker
-from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, CallAudioLog, RawAudioCapture
+from librarian_voice.transport.core import RECORDING_MAX_S, PersonPicker
+from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
 
 log = logging.getLogger("esphome_satellite.hearing")
 
@@ -18,28 +19,59 @@ log = logging.getLogger("esphome_satellite.hearing")
 class Recorder:
     """The microphone of ONE consenting account, as the device sent it, in the layout of the call recorder. Other people's runs are
     left out: their wake word is not a consent. ``by_voice``: what is kept is the very sound that was recognized as that account's
-    (``recognized``), and nothing else the microphone heard."""
+    (``recognized``), and nothing else the microphone heard. ``EVERYONE`` as the account: all runs are kept, with whose they were."""
 
     def __init__(self, directory: str, account: str, *, by_voice: bool = False) -> None:
-        self.account, self._by_voice, self._open = account, by_voice, True
-        self._log = CallAudioLog(directory, SAMPLE_RATE)
-        self._mic = RawAudioCapture(str(self._log.path), account)
-        self._log.event("microphone_start", identity=account, file=self._mic.path.name, rate=SAMPLE_RATE)
+        self.account, self._by_voice, self._open, self._all = account, by_voice, True, account == EVERYONE
+        self._directory = directory
+        self._log, self._mic = self._start()
 
-    def _begin(self) -> None:
-        self._log.event("run_start", offset_bytes=self._mic.bytes_written)
+    def _start(self) -> tuple[CallAudioLog, RawAudioCapture]:
+        log_ = CallAudioLog(self._directory, SAMPLE_RATE)  # which also deletes what is too old
+        try:
+            mic = RawAudioCapture(str(log_.path), self.account)
+        except BaseException:
+            log_.close()
+            raise
+        log_.event("microphone_start", identity=self.account, file=mic.path.name, rate=SAMPLE_RATE)
+        return log_, mic
+
+    @property
+    def failed(self) -> bool:
+        return self._mic.failed
+
+    def _roll(self) -> None:
+        """This program runs for months. Retention deletes whole recordings, so one covers a day at most."""
+        if time.monotonic() - self._log.opened < RECORDING_MAX_S:
+            return
+        old = self._log, self._mic
+        try:
+            self._log, self._mic = self._start()
+        except OSError as e:
+            log.error("a new recording could not be started, the old one goes on: %s", e)
+            return
+        old[1].close()
+        old[0].close()
+
+    def _begin(self, account: str) -> None:
+        self._roll()
+        self._log.event("run_start", identity=account, offset_bytes=self._mic.bytes_written)
 
     def run_started(self, account: str) -> None:
-        if not self._by_voice and account == self.account:
-            self._begin()
+        if self._all or (not self._by_voice and account == self.account):
+            self._begin(account)
 
     def write(self, account: str, pcm: bytes) -> None:
-        if not self._by_voice and account == self.account:
+        if self._all or (not self._by_voice and account == self.account):
             self._mic.write(pcm)
 
     def recognized(self, account: str, pcm: bytes) -> None:
-        if self._by_voice and self._open and account.lower() == self.account:
-            self._begin()
+        if not self._open:
+            return
+        if self._all:
+            self._log.event("recognized", identity=account)
+        elif self._by_voice and account.lower() == self.account:
+            self._begin(self.account)
             self._mic.write(pcm)
 
     def close(self) -> None:
@@ -66,6 +98,8 @@ def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: b
     account = environ[ACCOUNT_ENV].strip()
     if not private:
         raise ConfigError(f"recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset {DIR_ENV}")
+    if account == EVERYONE:
+        return Recorder(environ[DIR_ENV].strip(), account)
     if account not in accounts:
         raise ConfigError(f"{ACCOUNT_ENV} is not an account of this device: nothing would be recorded")
     if people is not None and (account == people.unknown or account not in people.accounts.values()):

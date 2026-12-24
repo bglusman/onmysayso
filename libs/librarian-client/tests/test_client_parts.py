@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from librarian_client.recording import check_recording_env
+from librarian_client.recording import check_recording_env, records_everyone
 from librarian_client.settings import ConfigError, core_section, on_house_network
 from librarian_client.wyoming_client import WyomingError, WyomingTranscriber
 
@@ -34,3 +34,11 @@ async def test_an_unreachable_speech_server_is_a_wyoming_error_without_the_audio
         raise ConnectionRefusedError
     with pytest.raises(WyomingError, match="ConnectionRefusedError"):
         await WyomingTranscriber("192.0.2.1", 1, client_factory=refuse).transcribe(b"\0\0")
+
+
+def test_a_device_records_everyone_when_told_to_or_when_nobody_else_can_speak_on_it():
+    assert records_everyone(ON | {"LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}, ["owner", "other"])
+    assert records_everyone(ON, ["owner"])
+    assert not records_everyone(ON, ["owner", "other"])
+    assert not records_everyone(ON)  # a call: anyone can join
+    assert not records_everyone({"LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}, ["owner"])

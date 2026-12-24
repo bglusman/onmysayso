@@ -4,6 +4,7 @@
     esphome-satellite run      talk to it (Ctrl-C ends)
     esphome-satellite learn NAME --role adult|teen|child FILE...   learn a voice from recordings, for [people]
     esphome-satellite who FILE...                                  how much a recording is like each voice
+    esphome-satellite replay CALL_DIR [--requests DIR]             what this version makes of a saved recording (nothing is carried out)
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
 from esphome_satellite.people import learn_voice, load_picker, who
+from esphome_satellite.replay import load_requests, load_runs, replay
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
 
 
@@ -116,9 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="esphome-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="TOML file (default: $ESPHOME_SATELLITE_CONFIG or ~/.config/librarian/esphome-satellite.toml)")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
-    ap.add_argument("command", choices=("check", "run", "learn", "who"))
+    ap.add_argument("command", choices=("check", "run", "learn", "who", "replay"))
     ap.add_argument("args", nargs="*", metavar="NAME or FILE")
     ap.add_argument("--role", choices=("adult", "teen", "child"), help="for learn: what this person is")
+    ap.add_argument("--requests", type=Path, help="for replay: the core's request-log directory, to compare with what was asked then")
     a = ap.parse_intermixed_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aioesphomeapi").setLevel(logging.WARNING)  # its debug log holds the audio
@@ -126,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(a.config)
         if a.command == "check":
             return asyncio.run(check(cfg))
+        if a.command == "replay":
+            if len(a.args) != 1:
+                raise ConfigError("usage: esphome-satellite replay CALL_DIR [--requests DIR]")
+            return min(1, asyncio.run(replay(cfg, load_runs(Path(a.args[0])), before=load_requests(a.requests) if a.requests else None)))
         if a.command in ("learn", "who"):
             if cfg.people is None:
                 raise ConfigError("this needs the [people] section")

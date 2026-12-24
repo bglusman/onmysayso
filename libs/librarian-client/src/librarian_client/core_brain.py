@@ -22,6 +22,7 @@ from librarian_protocol import messages as m
 from librarian_voice.speakerid.access import TurnAccess
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport.access import access_for
+from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from librarian_voice.transport.types import TurnCheck
 
 from librarian_client.settings import CoreConfig, ip_on_house_network
@@ -95,8 +96,10 @@ class _CoreClient:
         room: str,
         account: str,
         get_session: Any,
+        records_all: bool = True,
     ) -> None:
         self._cfg = cfg
+        self._records_all = records_all
         self._token = token
         self._room = room
         self._account = account
@@ -117,6 +120,7 @@ class _CoreClient:
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
         self.notify_sink: NotifySink | None = None  # where a ``notify`` frame goes (the voice core speaks it into the call)
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
+        self.core_saves_requests = False  # the core keeps a debug log of what is said
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
 
@@ -188,6 +192,11 @@ class _CoreClient:
             features = data.get("features")
             if not isinstance(features, list) or "speaker_attestation" not in features:
                 raise CoreProtocolError("core does not support speaker attestation (upgrade core-py)")
+            saves = "debug_log" in features
+            if saves and not self.core_saves_requests and not self._records_all:
+                log.warning("the core saves what is said for debugging, but this device does not save how everyone sounded: "
+                            "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
+            self.core_saves_requests = saves
 
             limits = data.get("limits")
             if isinstance(limits, dict):
@@ -545,8 +554,11 @@ class CoreBrain:
         room: str = "",
         *,
         session: aiohttp.ClientSession | None = None,
+        records_all: bool = False,
     ) -> None:
+        """``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs."""
         self._cfg = core_cfg
+        self._records_all = records_all
         self._token = token
         self._room = room
         self._session = session
@@ -554,6 +566,11 @@ class CoreBrain:
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
         self._notify_sink: NotifySink | None = None
+
+    @property
+    def sound_not_saved(self) -> bool:
+        """The core saves what is said for debugging, but this device does not save how it sounded."""
+        return not self._records_all and any(c.core_saves_requests for c in self._clients.values())
 
     def __repr__(self) -> str:
         room_tag = account_tag(self._room) if self._room else "-"
@@ -576,7 +593,7 @@ class CoreBrain:
     def _client_for(self, account_key: str) -> _CoreClient:
         client = self._clients.get(account_key)
         if client is None:
-            client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session)
+            client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session, self._records_all)
             self._clients[account_key] = client
         client.notify_sink = self._notify_sink
         return client

@@ -57,6 +57,18 @@ def test_a_turn_is_saved_exactly_as_the_model_got_it(tmp_path: Path) -> None:
     assert turn["calls"][1]["text"] == "It is on." and turn["calls"][1]["total_ms"] is not None
 
 
+@pytest.mark.parametrize("debug", [ON, None])
+def test_a_voice_device_is_told_whether_requests_are_saved(tmp_path: Path, debug: dict[str, Any] | None) -> None:
+    told: list[Any] = []
+
+    async def go() -> None:
+        async with rig.voice_call(tmp_path, lambda body: [("text", "Hi.")], **({"debug": debug} if debug else {})) as (call, _, _):
+            told.append("debug_log" in call.features)
+
+    asyncio.run(go())
+    assert told == [bool(debug)]
+
+
 def test_nothing_is_saved_unless_asked_for(tmp_path: Path) -> None:
     talk(tmp_path, ("Is the lamp glowing?", None))
     assert not (tmp_path / "state" / "request-log").exists()

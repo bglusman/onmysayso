@@ -229,7 +229,9 @@ class Call:
         assert (await self._recv())["type"] == "websocket.accept"
         await self._send({"type": "hello", "protocol": 1, "device_id": "gw", "token": "gw-tok", "client_kind": "satellite",
                           "room": "!room:example.org", "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
-        assert (await self._recv())["type"] == "hello.ok"
+        hello = await self._recv()
+        assert hello["type"] == "hello.ok"
+        self.features: list[str] = hello["features"]
         await self._send({"type": "speaker.identify", "account": ALICE, "score": 0.9, "method": "both"})
         assert (await self._recv())["state"] == "identified"
 

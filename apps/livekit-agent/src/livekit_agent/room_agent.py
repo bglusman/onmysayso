@@ -16,7 +16,7 @@ from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActi
 from librarian_voice.transport.raw_audio import RecordingStatus
 
 from librarian_client.core_brain import CoreBrain
-from librarian_client.recording import check_recording_env
+from librarian_client.recording import check_recording_env, records_everyone
 from librarian_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, load_config
@@ -110,7 +110,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         token = secret(cfg.core.token_env, environ)
         if token is None:
             raise ConfigError(f"set {cfg.core.token_env} in the environment (the core gateway device token)")
-        brain = CoreBrain(cfg.core, token, room=room)
+        brain = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ))
         try:
             timeout_s = float((os.environ if environ is None else environ).get("LIBRARIAN_QUESTIONS_HESITATION_S", "8"))
         except (TypeError, ValueError) as exc:

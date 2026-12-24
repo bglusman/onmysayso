@@ -13,13 +13,13 @@ from pathlib import Path
 import numpy as np
 
 from librarian_client.core_brain import CoreBrain
-from librarian_client.recording import check_recording_env
+from librarian_client.recording import check_recording_env, records_everyone
 from librarian_client.settings import ConfigError, secret
 from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from librarian_voice.transport import (
     BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
 )
-from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, expire_at_startup
+from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup
 from librarian_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -79,7 +79,7 @@ def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bo
         if cfg.kind is not RoomKind.PRIVATE:
             raise ConfigError("recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset "
                               f"{DIR_ENV}")
-        if (env.get(ACCOUNT_ENV) or "").strip() != cfg.account:
+        if (env.get(ACCOUNT_ENV) or "").strip() not in (cfg.account, EVERYONE):
             raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
                               "to this device's account")
     return status.enabled
@@ -102,7 +102,8 @@ class Session:
             token = secret(cfg.core.token_env, env)
             if token is None:
                 raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
-            brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room)
+            brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room,
+                              records_all=records_everyone(env, [cfg.account]))
         self._brain = brain
         if vad_factory is None:
             silero = silero_model(cfg)
@@ -127,7 +128,7 @@ class Session:
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=voice, brain=brain, policy=gated, vad_factory=vad_factory, keep_history=False, guard_s=cfg.guard_s,
             raw_audio_dir=env.get(DIR_ENV) if self.recording else None,
-            raw_audio_account=cfg.account if self.recording else None, wake_gate=self.wake_gate,
+            raw_audio_account=env.get(ACCOUNT_ENV) if self.recording else None, wake_gate=self.wake_gate,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms,
@@ -225,7 +226,8 @@ class Session:
         if self.transport.microphone_silent and not self.muted and not self.in_call:
             state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
         return state + (f"   [{self._core_problem}]" if self._core_problem else "") + (
-            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if self.core.recording_stopped else "   [RECORDING]")
+            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if self.core.recording_stopped else "   [RECORDING]") + (
+            "   [NOT RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "")
 
     # -- control -----------------------------------------------------------------------------------------------------
     async def set_mute(self, on: bool) -> None:

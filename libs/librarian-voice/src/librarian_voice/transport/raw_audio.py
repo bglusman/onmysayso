@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 
 RETENTION_S = 7 * 86400
 DIR_ENV, ACCOUNT_ENV = "LIBRARIAN_RAW_AUDIO_DIR", "LIBRARIAN_RAW_AUDIO_ACCOUNT"
+EVERYONE = "*"  # as the account: whoever speaks here, children and guests included. For a household that debugs together
 
 
 @dataclass(frozen=True)
@@ -37,12 +38,14 @@ def recording_status(directory: str | None, account: str | None) -> RecordingSta
     """What the two recording settings add up to. Both are needed: the directory alone silently records nothing."""
     d, a = (directory or "").strip(), (account or "").strip()
     if d and not a:
-        err = f"{DIR_ENV} is set but {ACCOUNT_ENV} is not: no call will be recorded. Set {ACCOUNT_ENV} to the consenting adult's account"
+        err = f"{DIR_ENV} is set but {ACCOUNT_ENV} is not: no call will be recorded. Set {ACCOUNT_ENV} to the consenting adult's account, or to {EVERYONE} for everyone"
         return RecordingStatus(False, f"call recording OFF (misconfigured): {err}", err)
     if a and not d:
         return RecordingStatus(False, f"call recording OFF: {ACCOUNT_ENV} is set but {DIR_ENV} is not")
     if not d:
         return RecordingStatus(False, "call recording OFF (not configured)")
+    if a == EVERYONE:
+        return RecordingStatus(True, "call recording ON for EVERYONE who speaks here")
     tag = hashlib.sha256(a.encode("utf-8")).hexdigest()[:12]
     return RecordingStatus(True, f"call recording ON for 1 account (acct={tag})")
 KEEP_MARKER = "keep"  # a file of this name in a call directory holds it until removed (e.g. training not finished)

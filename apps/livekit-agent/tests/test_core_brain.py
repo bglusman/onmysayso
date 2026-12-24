@@ -140,6 +140,29 @@ async def test_1b_wire_sequence_sends_speaker_identify_at_connect() -> None:
     assert seen[2]["speaker"] == {"account": "@alice:example.org"}
 
 
+@pytest.mark.parametrize(("features", "records_all", "missing"), [
+    (["speaker_attestation", "debug_log"], False, True), (["speaker_attestation", "debug_log"], True, False),
+    (["speaker_attestation"], False, False)])
+async def test_a_device_says_so_when_the_core_debugs_and_it_does_not_save_the_sound(caplog, features, records_all, missing) -> None:
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": features})
+            else:
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified", "reason": "identified"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, records_all=records_all)
+        try:
+            assert await brain.ensure_connected(ALICE.identity) is None
+            assert brain.sound_not_saved is missing
+        finally:
+            await brain.close()
+    assert ("cannot be replayed" in caplog.text) is missing
+
+
 async def test_a_client_can_connect_before_anyone_speaks_and_is_told_why_it_could_not() -> None:
     seen: list[str] = []
     features, state, reason = ["speaker_attestation"], "identified", "identified"

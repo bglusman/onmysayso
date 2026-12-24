@@ -944,6 +944,7 @@ class HouseholdBrain:
         request_dir = cfg.state_dir / DIR_NAME
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
+        self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
         self._local_llm = AbortableOpenAIToolChat(
             cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local"
