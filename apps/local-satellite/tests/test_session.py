@@ -153,6 +153,17 @@ async def test_with_an_echo_cancelling_device_a_spoken_stop_cuts_the_reply():
         assert r.brain.asked == ["talk"]
 
 
+async def test_a_murmur_silences_a_reply_until_it_is_known_to_be_one():
+    async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", "um"), tts=Tts(4.0)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.s._playing and r.room.sounding())
+        await asyncio.sleep(0.6)
+        r.room.speak(np.concatenate([noise(0.8, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: not r.room.sounding(), 2)
+        assert r.s._playing
+        await until(r.room.sounding, 3)
+
+
 async def test_words_cut_a_reply_and_a_murmur_does_not():
     for said, answers in (("um", ["talk"]), ("what about tomorrow", ["talk", "what about tomorrow"])):
         async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", said), tts=Tts(4.0)) as r:
@@ -175,6 +186,7 @@ def test_interruption_uses_the_call_agents_settings_and_asks_the_speech_model_on
     assert device._policy._inner._min == 250 and device._voice_gate is not None
     assert core(mode="mute")._voice_gate is None
     assert core(mode="device", barge_in_voice_ms=0)._voice_gate is None
+    assert core(mode="device")._barge_pause and not core(mode="device", barge_in_pause=False)._barge_pause
     assert core(mode="device", barge_in_min_words=0)._voice_gate is None
 
 

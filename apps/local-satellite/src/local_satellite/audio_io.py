@@ -126,6 +126,7 @@ class Playout:
         self._q: deque[np.ndarray] = deque()
         self._n = 0
         self._last_audio = 0.0  # when the device last took real samples
+        self.held = False  # silent, and nothing is lost
 
     def put(self, pcm: bytes) -> None:
         if pcm:
@@ -136,7 +137,7 @@ class Playout:
     def take(self, n: int) -> bytes:
         out, i = np.zeros(n, "<i2"), 0
         with self._lock:
-            while i < n and self._q:
+            while i < n and self._q and not self.held:
                 head = self._q[0]
                 k = min(len(head), n - i)
                 out[i:i + k] = head[:k]
@@ -154,6 +155,7 @@ class Playout:
         with self._lock:
             self._q.clear()
             self._n = 0
+            self.held = False
 
     def heard(self, latency_s: float) -> bool:
         """Nothing is queued and the last samples have left the device."""
@@ -367,6 +369,9 @@ class DuplexAudio:
                 return
             await asyncio.sleep(0.01)
         raise AudioLost("the output device went away while playing")
+
+    def hold(self, on: bool) -> None:
+        self._playout.held = on
 
     def stop(self) -> None:
         self._playout.clear()

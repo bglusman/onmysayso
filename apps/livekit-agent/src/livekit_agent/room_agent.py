@@ -125,12 +125,14 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          reply_target_words=cfg.reply_target_max_words, reply_absolute_words=cfg.reply_absolute_max_words,
                          reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,
                          rest_min_score=cfg.core.reidentify_min_score, barge_words=cfg.barge_in_min_words,
-                         barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms)
+                         barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
+                         barge_pause=cfg.barge_in_pause)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
                      drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, barge_words=cfg.barge_in_min_words,
-                     barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms)
+                     barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
+                     barge_pause=cfg.barge_in_pause)
 
 
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.

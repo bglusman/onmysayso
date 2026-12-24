@@ -49,12 +49,13 @@ yield_to_calls = true                 # close this microphone and stop talking w
 # "device":   the hardware cancels its own sound: a USB speakerphone, or a microphone array playing through its own jack.
 # "software": cancels the echo here (WebRTC), for a separate microphone and speaker.
 mode = "mute"
-# The next four are not used in "mute". Speech over a reply is transcribed while the reply plays on, and cuts it only when it is a
+# The next five are not used in "mute". Speech over a reply pauses it, is transcribed, and cuts it only when it is a
 # voice and holds enough words. "Stop", "that's all" and the wake phrase always cut.
 barge_in_ms = 250                     # how much sound over a reply is looked at at all
 barge_in_min_words = 2                # how many real words cut it (0: sound alone cuts, nothing is checked)
 barge_in_verify_ms = 700              # how much is captured before it is first transcribed
 barge_in_voice_ms = 240               # how much of it the speech model must call a voice (0: not asked)
+barge_in_pause = true                 # the reply falls silent at once and goes on if no words came of it (false: it plays on meanwhile)
 guard_ms = 400                        # this long after a reply only talk that goes on past it counts (only in "mute")
 
 [reply]

@@ -45,6 +45,7 @@ DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
 RECORDING_MAX_S = 86400.0  # one recording covers at most this long
+BARGE_PAUSE_MAX_S = 3.0  # a reply that fell silent for somebody goes on after this long when no words came of it
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
 REST_NOISES, REST_MAX_S = 3, 15.0  # it is not waited for longer than this, whatever noise there is
 REST_WINDOW_S = 2.0  # a conversation that ran out while a sentence waited for its rest stays open this long for it
@@ -127,6 +128,7 @@ class _Talk:
     left of it is not said, even when the word check answers between two of its playbacks."""
 
     cut = False
+    paused = False  # it fell silent for somebody once already
     announcement = False  # a due timer, not an answer: ``hold_replies`` leaves it alone
 
 
@@ -387,7 +389,7 @@ class VoiceCore:
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
                  stream_first_sentence: bool = False, unfinished_wait_s: float = 0.8, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
-                 on_event: Callable[[str, str], None] | None = None) -> None:
+                 barge_pause: bool = True, on_event: Callable[[str, str], None] | None = None) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
         # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is,
@@ -422,8 +424,12 @@ class VoiceCore:
         self._play_gen = 0
         self._play_s = 0.0  # seconds of audio queued in this playback
         self._ignore_ms = int(getattr(self._policy, "ignore_ms", 0))
-        # With barge_words > 0 what the policy calls a barge-in is only a candidate: the reply plays on while the overlap is
-        # transcribed, and is cut only by a voice (at least barge_voice_ms, by the speech model) saying that many real words.
+        self._drain_limit: asyncio.Timeout | None = None  # on the playback that is being heard out
+        self._paused_at: float | None = None  # the playback is silent since then, for somebody who talks over it
+        # With barge_words > 0 what the policy calls a barge-in is only a candidate: the reply falls silent (``barge_pause``, once
+        # per reply, so that its echo cannot make it stutter) or plays on while the overlap is transcribed, and is cut only by a
+        # voice (at least barge_voice_ms, by the speech model) saying that many real words. Otherwise it goes on where it was.
+        self._barge_pause = barge_pause
         self._barge_words, self._barge_verify_ms = barge_words, barge_verify_ms
         self._voice_gate, self._barge_voice_ms = voice_gate, barge_voice_ms
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -562,7 +568,7 @@ class VoiceCore:
         """How much of the audio queued in this playback has not been heard yet, by the clock."""
         if self._play_start is None:
             return 0.0
-        return max(0.0, self._play_start + self._play_s - asyncio.get_running_loop().time())
+        return max(0.0, self._play_start + self._play_s - (self._paused_at or asyncio.get_running_loop().time()))
 
     @property
     def recording_stopped(self) -> bool:
@@ -678,6 +684,7 @@ class VoiceCore:
         ov = _Overlap()
         checks: set[asyncio.Task[None]] = set()  # word checks running, beside the worker (it may be speaking the very reply)
         last_vet: asyncio.Task[None] | None = None
+        pause: asyncio.Task[None] | None = None
 
         def put(item: _Heard) -> None:
             try:
@@ -787,6 +794,12 @@ class VoiceCore:
                     offer(utt, silence[index] if index < len(silence) else 0, cutting)
                 if done or not seg.speaking:  # too short to be an utterance, or handed on: the next one starts afresh
                     ov, voice.ms = _Overlap(self._spoken if seg.speaking and played_ms is not None else None), 0
+                talk = self._spoken.talk
+                if (cutting and checking and self._barge_pause and seg.speaking and voice.heard(self._barge_voice_ms)
+                        and not talk.paused and not talk.cut):
+                    talk.paused = True
+                    pause = asyncio.create_task(self._pause(transport, talk, lambda: seg.speaking or bool(checks)))
+                    pause.add_done_callback(_report)
                 if cutting and not checking:
                     await self._cut(transport)
                 elif (cutting and not done and not self._spoken.talk.cut and (ov.check is None or ov.check.done())
@@ -804,9 +817,9 @@ class VoiceCore:
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         finally:
-            for c in list(checks):
+            for c in (waiting := [*checks, *([pause] if pause is not None else [])]):
                 c.cancel()
-            await asyncio.gather(*list(checks), return_exceptions=True)
+            await asyncio.gather(*waiting, return_exceptions=True)
             if self._child_training is not None:
                 self._child_training.reset_if_owner(who.identity)
             if self._game_timer_identity == who.identity:
@@ -843,7 +856,28 @@ class VoiceCore:
     def _played_ms(self, now: float) -> int | None:
         if not self._playing or self._play_start is None:
             return None
-        return int((now - self._play_start) * 1000)
+        return int(((self._paused_at or now) - self._play_start) * 1000)
+
+    async def _pause(self, transport: Transport, talk: _Talk, talking: Callable[[], bool]) -> None:
+        """Silent while somebody talks over ``talk`` and until it is known whether that was words. A cut ends it; otherwise ``talk``
+        goes on where it was."""
+        playback, began = self._play_gen, asyncio.get_running_loop().time()
+        if not await transport.hold(True):
+            return
+        self._paused_at = began
+        if (limit := self._drain_limit) is not None and (when := limit.when()) is not None and not limit.expired():
+            limit.reschedule(when + BARGE_PAUSE_MAX_S)  # the silence is not the reply's
+        try:
+            while (self._playing and self._play_gen == playback and not talk.cut and talking()  # noqa: ASYNC110 - no event for these
+                   and asyncio.get_running_loop().time() < began + BARGE_PAUSE_MAX_S):
+                await asyncio.sleep(0.03)
+        finally:
+            self._paused_at = None
+            if self._play_start is not None and self._play_gen == playback:
+                self._play_start += asyncio.get_running_loop().time() - began
+            await transport.hold(False)
+            if not talk.cut:
+                log.info("the reply goes on: no words so far in what was heard over it")
 
     async def interrupt(self) -> None:
         """Cut what is being said (a stop key), as a barge-in would: also what is still to come of a reply that is spoken while the
@@ -1341,7 +1375,8 @@ class VoiceCore:
                 if audio_log is not None and not self._recording_stopped:
                     audio_log.event("reply_queued", offset_bytes=audio_log.reply.bytes_written)
                 # the reply is "playing" until it has been heard, not until it is queued
-                await asyncio.wait_for(transport.drain(), self._drain_timeout_s)
+                async with asyncio.timeout(self._drain_timeout_s + (BARGE_PAUSE_MAX_S if spoken.talk.paused else 0)) as self._drain_limit:
+                    await transport.drain()
                 log.info("reply playout drained bytes=%d", audio_bytes)
                 if audio_log is not None and not self._recording_stopped:
                     audio_log.event("reply_drained", offset_bytes=audio_log.reply.bytes_written)
@@ -1369,6 +1404,7 @@ class VoiceCore:
         finally:
             self._playing = False
             self._play_start = None
+            self._drain_limit = None
             self._playback = None
             self._muted_until = asyncio.get_running_loop().time() + self._guard_s
             self._tell("speech", "end")

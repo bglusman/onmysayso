@@ -31,7 +31,7 @@ _KEYS = {
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
                   "yield_to_calls", "ignore_apps"},
-    "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "guard_ms"},
+    "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -71,6 +71,7 @@ class Config:
     barge_in_min_words: int
     barge_in_verify_ms: int
     barge_in_voice_ms: int
+    barge_in_pause: bool
     guard_s: float
     target_words: int
     detail_words: int
@@ -159,6 +160,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     barge_words = number(echo, "barge_in_min_words", "[echo] barge_in_min_words", 2, int, errors, minimum=0)
     barge_verify = number(echo, "barge_in_verify_ms", "[echo] barge_in_verify_ms", 700, int, errors, positive=True)
     barge_voice = number(echo, "barge_in_voice_ms", "[echo] barge_in_voice_ms", 240, int, errors, minimum=0)
+    barge_pause = flag(echo, "barge_in_pause", "[echo] barge_in_pause", True, errors)
     guard = number(echo, "guard_ms", "[echo] guard_ms", 400, int, errors, minimum=0)
     target = number(reply, "target_max_words", "[reply] target_max_words", 40, int, errors, positive=True)
     detail = number(reply, "detail_max_words", "[reply] detail_max_words", 75, int, errors, positive=True)
@@ -173,7 +175,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         stt_language=str(stt.get("language") or "en"), tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None,
         tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
-        barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice,
+        barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
         ignore_apps=ignored)
 

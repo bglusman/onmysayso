@@ -86,6 +86,25 @@ async def test_stop_silences_at_once_and_drain_returns():
         await a.close()
 
 
+async def test_a_held_sound_goes_on_where_it_was():
+    room = FakeRoom()
+    a, _, _ = audio(room)
+    await a.start()
+    try:
+        a.play(noise(0.5, 0.3, 24000).tobytes(), 24000)
+        await until(room.sounding)
+        a.hold(True)
+        await asyncio.sleep(0.06)
+        assert not room.sounding()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(a.drain(), 0.6)  # it is not over
+        a.hold(False)
+        await until(room.sounding)
+        await asyncio.wait_for(a.drain(), 2)
+    finally:
+        await a.close()
+
+
 async def test_a_microphone_replugged_while_muted_works_after_the_unmute():
     room = FakeRoom()
     a, got, _ = audio(room)

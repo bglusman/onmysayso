@@ -27,6 +27,7 @@ def directory_resolver(directory: ParticipantDirectory) -> Resolve:
 
 log = logging.getLogger("livekit_agent.transport")
 FRAME_MS = 10
+SOURCE_QUEUE_MS = 1000  # how much LiveKit takes in advance (its default)
 
 
 class LiveKitTransport(Transport):
@@ -41,6 +42,10 @@ class LiveKitTransport(Transport):
         self._track: Any = None
         self._attached = False
         self._tasks: set[asyncio.Task[None]] = set()
+        self._recent = bytearray()  # the last sound handed over, a little more than LiveKit can have queued
+        self._unheard = b""  # taken back by ``hold``
+        self._sounding = asyncio.Event()
+        self._sounding.set()
         self._dropped: dict[str, Any] = {}  # accounts reconcile dropped (left or removed) -> their last microphone track
 
     async def join(self) -> None:
@@ -81,6 +86,8 @@ class LiveKitTransport(Transport):
         for ident in list(self._open):
             await self._close(self._open.pop(ident)[1])
         self._new.put_nowait(None)
+        self._unheard = b""
+        self._sounding.set()
         if self._source is not None:
             await self._source.aclose()
             self._source = None
@@ -101,14 +108,44 @@ class LiveKitTransport(Transport):
             pcm = b"".join(bytes(f.data) for f in frames)
         step = self._rate * FRAME_MS // 1000 * 2
         for i in range(0, len(pcm) - len(pcm) % 2, step):
-            chunk = pcm[i:i + step]
-            await src.capture_frame(rtc.AudioFrame(chunk, self._rate, 1, len(chunk) // 2))
+            await self._sounding.wait()
+            await self._hand_over(src, pcm[i:i + step])
+
+    async def _hand_over(self, src: Any, chunk: bytes) -> None:
+        self._recent += chunk
+        del self._recent[:-(2 * self._rate * (SOURCE_QUEUE_MS + 100) // 1000)]
+        await src.capture_frame(rtc.AudioFrame(chunk, self._rate, 1, len(chunk) // 2))
 
     async def drain(self) -> None:
-        if self._source is not None:
-            await self._source.wait_for_playout()
+        while (src := self._source) is not None:
+            await self._sounding.wait()
+            await src.wait_for_playout()  # also returns when ``hold`` takes the queue back
+            if self._sounding.is_set():
+                return
+
+    async def hold(self, on: bool) -> bool:
+        """LiveKit cannot pause: what it has not sent yet is taken back and handed over again."""
+        if (src := self._source) is None:
+            return False
+        if on and self._sounding.is_set():
+            self._sounding.clear()
+            unheard = min(len(self._recent), 2 * round(src.queued_duration * self._rate))
+            self._unheard = bytes(self._recent[len(self._recent) - unheard:])
+            src.clear_queue()
+        elif not on and not self._sounding.is_set():
+            step = self._rate * FRAME_MS // 1000 * 2
+            try:
+                while self._unheard:  # ``stop`` empties it
+                    chunk, self._unheard = self._unheard[:step], self._unheard[step:]
+                    await self._hand_over(src, chunk)
+            finally:
+                self._sounding.set()  # whatever happens: a reply must not wait for ever
+        return True
 
     async def stop(self) -> None:
+        self._unheard = b""
+        self._recent.clear()
+        self._sounding.set()
         if self._source is not None:
             self._source.clear_queue()
 

@@ -78,6 +78,11 @@ class Transport(ABC):
     async def drain(self) -> None:
         """Return when everything queued by ``play`` has been heard, or ``stop`` was called."""
 
+    async def hold(self, on: bool) -> bool:
+        """``on``: fall silent at once and keep what has not been heard; ``drain`` then waits. Off: go on from there. ``stop`` ends it
+        too. False when the transport cannot do this."""
+        return False
+
     @abstractmethod
     async def stop(self) -> None:
         """Cut whatever is playing now. Safe to call when nothing is playing."""

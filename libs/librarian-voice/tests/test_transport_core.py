@@ -1345,6 +1345,116 @@ def gated_make(stt, **kw):
     return t, brain, core
 
 
+class PausableTransport(FakeTransport):
+    """Its playout stands still while it is held."""
+
+    def __init__(self, play_seconds: float = 1.0) -> None:
+        super().__init__()
+        self.left_s, self.held, self.holds = play_seconds, False, []
+
+    async def hold(self, on):
+        if on != self.held:
+            self.held = on
+            self.holds.append(on)
+        return True
+
+    async def stop(self):
+        self.held = False
+        await super().stop()
+
+    async def drain(self):
+        self.drains += 1
+        left = self.left_s
+        while left > 0:
+            await asyncio.sleep(0.02)
+            left -= 0 if self.held else 0.02
+
+
+def paused_over(*texts, sound=None, then=None, **kw):
+    """A reply with ``sound`` over it. Returns the transport, the brain, and then: was the reply still being said, how often was it stopped."""
+    _, brain, core = gated_make(StubTranscriber("first", *texts), **kw)
+    t, playing = PausableTransport(), []
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, sound or LOUD(400))
+        await asyncio.sleep(0.05)
+        if then is not None:
+            await then(t, core)
+        t.feed(ADULT.identity, QUIET(900))
+        await asyncio.sleep(0.2)
+        playing.append((core.playing, t.stops))
+        await asyncio.sleep(1.0)
+
+    run(drive(core, t, script))
+    return t, brain, playing[0]
+
+
+def test_a_reply_falls_silent_for_a_voice_and_goes_on_when_it_was_no_words():
+    silent = []
+
+    async def then(t, core):
+        def now():
+            return t.held, core._played_ms(asyncio.get_running_loop().time()), core.audio_left_s()
+        core._play_s = 5.0  # as if that much were queued
+        silent.append(now())
+        await asyncio.sleep(0.3)
+        silent.append(now())
+        t.feed(ADULT.identity, QUIET(900))
+        await asyncio.sleep(0.1)
+        silent.append(now())
+
+    t, brain, playing = paused_over("hmm", then=then)
+    assert silent[0] == silent[1] and silent[0][0]  # held, and its clock stands still
+    assert not silent[2][0] and silent[2][1] < silent[0][1] + 200  # and leaves the pause out afterwards
+    assert t.holds == [True, False] and playing == (True, 0)
+    assert [a[0] for a in brain.asked] == ["first"]
+
+
+def test_a_reply_that_fell_silent_is_cut_by_words():
+    t, brain, playing = paused_over("wait a second")
+    assert t.holds == [True] and playing[1] == 1 and not t.held
+    assert [a[0] for a in brain.asked] == ["first", "wait a second"]
+
+
+def test_a_pause_does_not_use_up_the_time_a_reply_may_take():
+    async def then(t, core):
+        await asyncio.sleep(0.5)
+
+    t, _, playing = paused_over("hmm", then=then, drain_timeout_s=1.2)
+    assert playing == (True, 0) and t.holds == [True, False] and t.stops == 1  # the end of the call, and no cut before
+
+
+def test_a_reply_falls_silent_only_once():
+    async def then(t, core):
+        t.feed(ADULT.identity, QUIET(900))
+        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, LOUD(400))
+        await asyncio.sleep(0.05)
+
+    t, _, _ = paused_over("hmm", "hmm", then=then)
+    assert t.holds == [True, False]
+
+
+def test_a_reply_does_not_stay_silent_for_ever(monkeypatch):
+    monkeypatch.setattr("librarian_voice.transport.core.BARGE_PAUSE_MAX_S", 0.1)
+
+    async def then(t, core):
+        assert t.held
+        await asyncio.sleep(0.2)  # still talking, and nothing is known of it
+        assert not t.held and core.playing
+
+    t, _, _ = paused_over("hmm", then=then)
+    assert t.holds == [True, False]
+
+
+def test_a_tap_does_not_silence_a_reply_and_the_pause_can_be_turned_off():
+    assert paused_over("hmm", sound=TAP(400))[0].holds == []
+    assert paused_over("hmm", barge_pause=False)[0].holds == []
+
+
 def test_a_phrase_invented_from_noise_does_not_cut_the_reply():
     t, brain, core = barge_make(StubTranscriber("first", "Thank you for watching.", "Thank you for watching."))
 

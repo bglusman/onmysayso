@@ -275,6 +275,105 @@ async def test_play_queues_audio_without_waiting_and_drain_waits_for_playout():
     assert waits == [1]
 
 
+class QueueSource:
+    """Plays what it was handed, 10 ms at a time, when the test says so."""
+
+    def __init__(self, rate, _channels):
+        self.queue, self.heard, self.waiting, self._empty = [], [], 0, asyncio.Event()
+
+    @property
+    def queued_duration(self):
+        return sum(map(len, self.queue)) / 48000 + self.waiting  # LiveKit counts a frame that still waits for room
+
+    async def capture_frame(self, f):
+        self.waiting += len(f.data) / 24000
+        while sum(map(len, self.queue)) >= 48000:  # noqa: ASYNC110 - a fake
+            await asyncio.sleep(0)
+        self.waiting -= len(f.data) / 24000
+        self.queue.append(bytes(f.data))
+        self._empty.clear()
+
+    def tick(self, n):
+        self.heard += self.queue[:n]
+        del self.queue[:n]
+        if not self.queue:
+            self._empty.set()
+
+    async def wait_for_playout(self):
+        await self._empty.wait()
+
+    def clear_queue(self):
+        self.queue.clear()
+        self._empty.set()
+
+    async def aclose(self): ...
+
+
+@pytest.mark.parametrize("chunk", [2400, 1024])  # samples as the speech server sends them: whole frames, or not
+async def test_a_reply_that_is_held_goes_on_where_it_was_and_nothing_is_lost_or_said_twice(chunk):
+    t = LiveKitTransport(FakeRoom(), directory_resolver(ParticipantDirectory({})), agent_identity="x", audio_source=QueueSource,
+                         make_track=lambda n, s: (n, s))
+    await t.join()
+    src = t._source
+    said = b"".join(i.to_bytes(2, "little") for i in range(60000))
+
+    async def reply():
+        for i in range(0, len(said), 2 * chunk):
+            await t.play(said[i:i + 2 * chunk], 24000)
+        await t.drain()
+
+    async def settle():
+        for _ in range(500):
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(reply())
+    await settle()
+    src.tick(30)
+    await settle()
+    assert await t.hold(True) and not src.queue  # silent at once
+    await settle()
+    assert len(src.queue) <= 1 and not task.done()  # at most the frame that was on its way
+    src.queue.clear()
+    resume = asyncio.create_task(t.hold(False))
+    for _ in range(30):
+        await settle()
+        src.tick(20)
+    await asyncio.wait_for(asyncio.gather(task, resume), 2)
+    assert b"".join(src.heard) == said
+
+
+async def test_a_held_reply_is_not_over_and_a_failed_resume_does_not_hold_it_for_ever():
+    t = LiveKitTransport(FakeRoom(), directory_resolver(ParticipantDirectory({})), agent_identity="x", audio_source=QueueSource,
+                         make_track=lambda n, s: (n, s))
+    await t.join()
+    await t.play(b"\x10\x00" * 2400, 24000)
+    drained = asyncio.create_task(t.drain())
+    await asyncio.sleep(0.01)
+    await t.hold(True)
+    await asyncio.sleep(0.05)
+    assert not drained.done()
+
+    async def fail(_frame):
+        raise RuntimeError("capture failed")
+
+    t._source.capture_frame = fail
+    with pytest.raises(RuntimeError):
+        await t.hold(False)
+    await asyncio.wait_for(drained, 1)
+
+
+async def test_a_held_reply_that_is_stopped_stays_stopped():
+    t = LiveKitTransport(FakeRoom(), directory_resolver(ParticipantDirectory({})), agent_identity="x", audio_source=QueueSource,
+                         make_track=lambda n, s: (n, s))
+    await t.join()
+    await t.play(b"\x10\x00" * 2400, 24000)
+    await t.hold(True)
+    await t.stop()
+    await t.hold(False)
+    assert t._source.queue == []
+    await asyncio.wait_for(t.drain(), 1)
+
+
 async def test_the_core_entrypoint_runs_the_transport_with_the_identity_the_job_joined_with(cfg, monkeypatch):
     import dataclasses
 
@@ -480,6 +579,7 @@ def test_the_speech_model_gate_reaches_the_core_and_can_be_turned_off(raw, brain
     assert core._barge_voice_ms == 240 and core._voice_gate is SileroVoice
     assert _agent_core(raw, brain, barge_in_voice_ms=300)._barge_voice_ms == 300
     assert _agent_core(raw, brain, barge_in_voice_ms=0)._voice_gate is None
+    assert _agent_core(raw, brain)._barge_pause and not _agent_core(raw, brain, barge_in_pause=False)._barge_pause
     with pytest.raises(ConfigError, match="barge_in_voice_ms"):
         _agent_core(raw, brain, barge_in_voice_ms=-1)
 

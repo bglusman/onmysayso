@@ -68,6 +68,10 @@ class LocalTransport(Transport):
     async def drain(self) -> None:
         await self.audio.drain()
 
+    async def hold(self, on: bool) -> bool:
+        self.audio.hold(on)
+        return True
+
     async def stop(self) -> None:
         self.audio.stop()
 

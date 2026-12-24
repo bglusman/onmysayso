@@ -131,7 +131,7 @@ class Session:
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording else None, wake_gate=self.wake_gate,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
-            barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms,
+            barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
         self._recordings = env.get(DIR_ENV)
         self._ready = asyncio.Event()  # announcements can be spoken

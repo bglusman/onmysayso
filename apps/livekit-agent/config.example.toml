@@ -44,12 +44,14 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # With barge_in on, the mic stays open while a reply plays and after it: echo_guard_ms
                                     # does not apply. In a shared call any participant, a guest included, can cut
                                     # another account's reply (the cut reply is not remembered).
-# barge_in_min_words = 2            # engine core: speech over a reply is transcribed while the reply plays on, and cuts it only with
+# barge_in_min_words = 2            # engine core: speech over a reply is transcribed, and cuts it only with
                                     # this many real words (not "um", not what the STT invents from noise, not the reply's own
                                     # echo). A closing phrase ("stop", "that's all") and a wake phrase cut whatever this
                                     # is, in any wake_word mode. A run of the reply's own words never cuts it. Other one-word answers ("yes") over a
                                     # reply are ignored at 2. 0: energy alone cuts, nothing is checked.
 # barge_in_voice_ms = 240           # engine core: audio the Silero speech model must call a voice before that transcription (0: off)
+# barge_in_pause = true             # engine core: the reply falls silent for a voice over it, at most once, and goes on where it was if no
+                                    # words came of it (false: it plays on until it is cut)
 # barge_in_verify_ms = 700          # engine core: speech captured before the first transcription
 # wake_word = "off"                 # engine core: "off" = every utterance is a turn. "required" = a turn must start with a wake
                                     # phrase (stripped before the core sees it); a bare phrase answers "Yes?" and opens the
