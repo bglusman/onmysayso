@@ -8,7 +8,7 @@ All from facts (``librarian_tools.outcome``: a tool states whether it changed so
 - A failure is told unless (1) the same call works later, (2) the call was malformed and the same tool (any, if there was no such tool)
   gives a result that is no error in a later step, or (3) it was the core's own plain switch, before the model had the turn, and the home
   tool changes something later. Nothing guesses whether a different call made up for it.
-- Nothing was changed, attempted or refused, although the turn has a word of this home or of the media skill in it or a call was tried in vain:
+- Nothing was changed, attempted or refused, although the turn has a word of this home, of the media skill or of timers in it or a call was tried in vain:
   the reply is held, and the model is asked one short question about the user's words (``ASKS``). Talk: the held words are spoken. A question
   about devices whose state the core read when the turn began: the core says that state itself. A change of those devices: the core sends
   the request the model worded, as if the model had called the home tool. Else the model must choose once, between a
@@ -46,7 +46,7 @@ CHOOSE = ("The user has not heard that yet, and nothing in the home was changed 
           "Write no other text: it would not be heard. If you cannot call a tool, write just no_action.")
 CHOICE_TEXT_CHARS = 120  # a model that writes more than this instead of choosing is repeating itself
 ASKS = ('Classify the last thing a user said to a home assistant. Return only JSON: {"asks": "change"} if the user wants something in the home '
-        'done, played or set, {"asks": "state"} if the user asks or says what a device in the home is doing or was made to do, or {"asks": "talk"} '
+        'done, played or set, or a timer set or cancelled, {"asks": "state"} if the user asks or says what a device in the home is doing or was made to do, or what is left on a timer, or {"asks": "talk"} '
         'for anything else, such as a story, an opinion, thanks or general knowledge. For a change of one of '
         'the devices listed, add "request": the whole command in plain words with the name of the device, on or off, or a percentage, like '
         '{"asks": "change", "request": "set the hall lamp to 40% brightness"}.')
@@ -60,6 +60,11 @@ def declines(text: str) -> bool:
 
 def _words(text: str) -> frozenset[str]:
     return frozenset(w.removesuffix("s") for w in re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def says_any(text: str, phrases: Iterable[str]) -> bool:
+    said = _words(text)
+    return any(_words(p) <= said for p in phrases)
 
 
 def _same(name: str, args: dict[str, Any]) -> tuple[Any, ...]:
@@ -87,7 +92,7 @@ class _Failure:
 class TurnFacts:
     command: str
     concerns: bool  # the turn has a word of this home, or of a skill that changes things, in it, or follows up on a device
-    now: list[str] = field(default_factory=list)  # what the turn's devices are doing, as the core read it at the start
+    now: list[str] = field(default_factory=list)  # what the turn's devices are doing and which timers run, as the core read it at the start
     step: int = 0
     spoken: str = ""
     called: bool = False  # something was changed, or a change was attempted or refused
@@ -98,8 +103,7 @@ class TurnFacts:
 
     @classmethod
     def of(cls, command: str, phrases: Iterable[str]) -> TurnFacts:
-        said = _words(command)
-        return cls(command, any(_words(p) <= said for p in phrases))
+        return cls(command, says_any(command, phrases))
 
     @property
     def must_choose(self) -> bool:

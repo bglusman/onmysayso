@@ -286,6 +286,49 @@ def test_no_action_may_be_written_too(tmp_path: Path) -> None:
     assert declines(' "No_action". ') and not declines("no_action, the light is off") and not declines("")
 
 
+def sets_when_made_to(body: Any) -> list[tuple[Any, ...]]:
+    if classifies(body):
+        return [("text", '{"asks": "change"}')]
+    if tool_results(body):
+        return [("text", "Your timer is set.")]
+    return [("call", "set_timer", {"seconds": 300})] if body.get("tool_choice") else [("text", "The 5-minute timer is set.")]
+
+
+def test_a_timer_that_is_only_claimed_is_set_after_all(tmp_path: Path) -> None:
+    said, _, seen = talk(tmp_path, sets_when_made_to, "set a timer for five minutes", "how long is left")
+    assert said[0] == "Your timer is set." and any("Timer set for 5 minutes" in r for b in seen[0] for r in tool_results(b))
+
+
+@pytest.mark.parametrize("command", ["Set a timer for five minutes.", "Remind me in ten minutes.", "Cancel the timers."])
+def test_a_timer_no_tool_was_called_for_is_not_claimed(tmp_path: Path, command: str) -> None:
+    said, _, _ = talk(tmp_path, bad_model({command: "Done, that's taken care of."}, {command: '{"asks": "change"}'}), command)
+    assert said == ["I haven't changed anything. There are no timers running." if "timer" in command
+                    else "Sorry, I haven't done or checked anything for that."]
+
+
+@pytest.mark.parametrize("command", ["Is the alarm armed?", "Did the smoke alarm go off?", "Did you remind Sam?"])
+def test_a_question_that_only_sounds_like_a_timer_gets_no_timers_for_an_answer(tmp_path: Path, command: str) -> None:
+    said, _, _ = talk(tmp_path, bad_model({command: "I can't check that from here."}, {command: '{"asks": "state"}'}), command)
+    assert "timer" not in said[0]
+
+
+def test_a_question_about_a_timer_is_answered_from_the_timers(tmp_path: Path) -> None:
+    ask = "How long is left on the pasta timer?"
+
+    def model(body: Any) -> list[tuple[Any, ...]]:
+        if user_said(body).startswith("set") and not tool_results(body):
+            return [("call", "set_timer", {"seconds": 3000, "label": "pasta"})]
+        return bad_model({ask: "About a minute."}, {ask: '{"asks": "state"}'})(body)
+    said, _, _ = talk(tmp_path, model, ask, "set a pasta timer", ask)
+    assert said[0] == "There are no timers running." and re.fullmatch(r"\d+ minutes( \d+ seconds)? left on the pasta timer\.", said[2])
+
+
+def test_talk_about_timers_is_answered(tmp_path: Path) -> None:
+    command = "Why do people call it an egg timer?"
+    assert talk(tmp_path, bad_model({command: "It was made for boiling eggs."}, {command: '{"asks": "talk"}'}), command)[0] == [
+        "It was made for boiling eggs."]
+
+
 def test_a_turn_that_is_not_about_the_home_costs_nothing_also_after_one_that_was(tmp_path: Path) -> None:
     turns = ["thanks", "what time is it", "tell me a joke about cats", "who wrote that book"]
     said, ha, seen = talk(tmp_path, lambda body: [("text", "Fine.")], "turn on the office lights", *turns)

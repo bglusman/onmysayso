@@ -43,14 +43,14 @@ from librarian_tools.media import MEDIA_TOOL, MediaTool
 from librarian_tools.outcome import Changed, Failed, Outcome
 from librarian_tools.recipes import RecipeTool
 from librarian_tools.spotify import SpotifyClient
-from librarian_tools.logic import weather_say
-from librarian_tools.tools import ToolContext
+from librarian_tools.logic import describe_timers, weather_say
+from librarian_tools.tools import TIMER_WORDS, ToolContext
 from librarian_voice.speakerid.access import Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
 from web_client.server import Config, InterimText
 
-from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines
+from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
     ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, offered_tools,
 )
@@ -652,8 +652,12 @@ class HouseholdAgent(Agent):
         tail = ""  # the last character spoken so far, so the next step's text does not run into it
         turn_log.facts = facts = TurnFacts.of(command, [
             *(home.phrases() if home is not None and HOME_TOOL in names else ()),
-            *(media.phrases() if media is not None and MEDIA_TOOL in names else ())])
+            *(media.phrases() if media is not None and MEDIA_TOOL in names else ()),
+            *(TIMER_WORDS if "set_timer" in names else ())])
         facts.concerns, facts.now = facts.concerns or bool(about), now
+        # What the core says itself when the model checks nothing. An alarm can be the house's, and "remind me" is said of anything.
+        if "set_timer" in names and says_any(command, ("timer", "countdown")):
+            facts.now = [*now, describe_timers(self.assistant.timers.remaining()).rstrip(".")]
         for tried, came_back in switch_out:  # the plain switch above failed, and the model has the turn now
             facts.add(HOME_TOOL, tried, came_back)
         asks: str | None = None  # what the user wants, as the model of this turn sees it: see ``ASKS``
@@ -781,7 +785,7 @@ class HouseholdAgent(Agent):
                     # The model said "it's already on" where it should have called the tool: the call is made for it.
                     turn_log.notes.append("the core made the home call the model did not make")
                     calls, text, held = [{"id": f"core{step}", "name": HOME_TOOL, "args": {"request": request}}], [], ""
-                elif asks == "talk" or asks == "state" and now:
+                elif asks == "talk" or asks == "state" and facts.now:
                     facts.asked = True
                     if asks == "state" and not facts.looked:  # the house is asked, not the conversation; a tool's answer stands
                         held = facts.unproven(asks)

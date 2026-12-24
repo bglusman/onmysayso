@@ -98,6 +98,9 @@ class PrivacyRefused(PermissionError):
 
 # ------------------------------------------------------------------------------------------- timers
 
+# Words that make a turn one about timers: a reply to it that rests on no tool is not believed (``household.action_facts``).
+TIMER_WORDS: tuple[str, ...] = ("timer", "alarm", "countdown", "remind", "reminder")
+
 def _set_timer(c: ToolContext, a: dict[str, Any]) -> str:
     try:
         s = int(a["seconds"])
