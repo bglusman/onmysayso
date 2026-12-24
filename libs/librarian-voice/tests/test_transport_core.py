@@ -21,6 +21,7 @@ from librarian_voice.transport import (
 )
 from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 from librarian_voice.transport.child_training import ChildTraining
+from librarian_voice.transport.core import spoken_times
 from librarian_voice.transport.raw_audio import CallAudioLog
 from librarian_voice.transport.segment import LEAD_MS
 from librarian_voice.transport.types import TurnCheck
@@ -2238,3 +2239,55 @@ def test_a_turn_is_answered_while_an_announcement_waits_to_be_tried_again(monkey
         assert len(brain.asked) == 1 and len(t.played) == 1
 
     run(drive(core, t, script))  # and the end of the call does not wait for the next try
+
+
+@pytest.mark.parametrize(("written", "said"), [
+    ("It's currently 11:47 PM on Wednesday.", "It's currently eleven forty-seven PM on Wednesday."),
+    ("The timer ends at 7:05 a.m.", "The timer ends at seven oh five a.m."),
+    ("Dinner is at 6:00 PM, not 6:00.", "Dinner is at six PM, not six o'clock."),
+    ("Open 9:30-10:20, or 4:00 PM \u2013 5:30 PM", "Open nine thirty to ten twenty, or four PM to five thirty PM"),
+    ("The train leaves at 17:10, 17:00 or 00:15.", "The train leaves at seventeen ten, seventeen hundred or twelve fifteen."),
+    ("Lunch is at 12:00.", "Lunch is at twelve o'clock."),
+    ("It is 11:47PM, not 6:00pm or 7:05a.m.", "It is eleven forty-seven PM, not six pm or seven oh five a.m."),
+    ("0:45 left, at 6:00 amid 1.2:30 and 2:30.5", "0:45 left, at six o'clock amid 1.2:30 and 2:30.5"),
+    ("1:45 left", "one forty-five left"),
+    ("It took 1:02:03, or 12:345, or 10:99.", "It took 1:02:03, or 12:345, or 10:99."),
+    ("Room 1147 has 3.5 beds.", "Room 1147 has 3.5 beds."),
+])
+def test_a_clock_time_is_put_in_words_for_the_voice(written, said):
+    assert spoken_times(written) == said
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_the_voice_gets_the_time_in_words_and_the_history_keeps_the_digits(streamed):
+    class Streaming(StubBrain):
+        accepts_stream = True
+
+        async def reply(self, text, history, access, on_delta):
+            for word in "It is 11:47 PM. Bedtime is 9:05.".split(" "):
+                on_delta(word + " ")
+                await asyncio.sleep(0.01)
+            return await super().reply(text, history, access)
+
+    t, brain = FakeTransport(), (Streaming if streamed else StubBrain)("It is 11:47 PM. Bedtime is 9:05.")
+    said: list[str] = []
+
+    class Voice(StubSynthesizer):
+        async def synthesize_pcm(self, text):
+            said.append(text)
+            async for chunk in super().synthesize_pcm(text):
+                yield chunk
+
+    core = VoiceCore(transcriber=StubTranscriber("what time is it"), synthesizer=Voice(), brain=brain, guard_s=0,
+                     stream_first_sentence=streamed)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.02)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.3)
+
+    run(drive(core, t, script))
+    assert " ".join(said) == "It is eleven forty-seven PM. Bedtime is nine oh five."
+    assert core._history[ADULT.identity][-1].reply == "It is 11:47 PM. Bedtime is 9:05."
+    assert (len(said) > 1) == streamed

@@ -57,6 +57,33 @@ _MD_NUMBER = re.compile(r"^[ \t]*\d+[.)][ \t]+")
 _MD_MARK = re.compile(r"\*{1,3}|`+|~~|__")
 
 
+_ONES = ("twelve one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
+         "eighteen nineteen").split()
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty")
+_CLOCK = re.compile(r"(?<![\d:.])(0\d|1?\d|2[0-3]):([0-5]\d)(?![\d:]|\.\d)(?=(\s*[ap]\.?m\b)?)", re.I)
+_RANGE = re.compile(r"(:[0-5]\d(?:\s*[ap]\.?m\b\.?)?)\s*[-\u2013]\s*(?=\d{1,2}:[0-5]\d)", re.I)
+
+
+def _in_words(n: int) -> str:
+    return _ONES[n] if n < 20 else _TENS[n // 10] + (f"-{_ONES[n % 10]}" if n % 10 else "")
+
+
+def spoken_times(text: str) -> str:
+    """"11:47" as "eleven forty-seven". A speech model reads the digits as "eleven thousand forty-seven" or as another time.
+    Only for the voice: what is shown and remembered keeps the digits."""
+
+    def say(m: re.Match[str]) -> str:
+        hour, minute = int(m[1]), int(m[2])
+        if m[1] == "0":
+            return m[0]  # "0:45" is how long, not when
+        after = " " if m[3] and not m[3][0].isspace() else ""
+        if minute == 0:
+            return _in_words(hour) + (after if m[3] else " o'clock" if hour <= 12 else " hundred")
+        return f"{_in_words(hour)} {'oh ' if minute < 10 else ''}{_in_words(minute)}{after}"
+
+    return _CLOCK.sub(say, _RANGE.sub(r"\1 to ", text))
+
+
 def plain_speech(text: str) -> str:
     """Markdown the text-to-speech voice would read out ("star star", bullets, links) turned into plain sentences; a
     reply is meant to be plain already, so this is a net for a model that ignores that."""
@@ -1176,7 +1203,7 @@ class VoiceCore:
                         spoken.asked = spoken.asked or "?" in part.removesuffix(OFFER)
                     if pieces is not None and not part.strip():
                         continue
-                    async for chunk in self._tts.synthesize_pcm(part):
+                    async for chunk in self._tts.synthesize_pcm(spoken_times(part)):
                         if chunk and self._play_start is None:
                             self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
                         if not audio_bytes and chunk and first_audio is not None:
