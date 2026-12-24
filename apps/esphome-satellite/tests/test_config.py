@@ -16,7 +16,8 @@ def test_the_example_is_valid():
 @pytest.mark.parametrize("sections, problem", [
     ({"room": {"kind": ""}}, "[room] kind"), ({"device": {"host": "8.8.8.8"}}, "house network"),
     ({"wake_words": {"okay_nabu": "Not Lower"}}, "lowercase account"),
-    ({"device": {"key": "x"}}, "unknown key"), ({"reply": {"target_max_words": 2}}, "between 5 and 2000")])
+    ({"device": {"key": "x"}}, "unknown key"), ({"reply": {"target_max_words": 2}}, "between 5 and 2000"),
+    ({"listening": {"vad_gain_db": 30}}, "between 0 and 25")])
 def test_problems_are_named(sections, problem):
     with pytest.raises(ConfigError, match=problem.replace("[", r"\[")):
         config(**sections)

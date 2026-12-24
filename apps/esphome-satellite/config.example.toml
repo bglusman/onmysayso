@@ -37,6 +37,7 @@ sample_rate = 24000
 [listening]
 listen_s = 7                          # after a wake or an answer, how long it waits for someone to speak
 conversation_max_s = 300              # after this long without a wake it is needed again, so a TV cannot keep a talk going
+vad_gain_db = 15                      # these microphones are quiet, and the speech detector misses quiet voices. Lower it if noise sets it off
 # models_dir = "~/onmysayso-data/vendor"   # holds silero-vad/silero_vad.onnx
 
 [reply]

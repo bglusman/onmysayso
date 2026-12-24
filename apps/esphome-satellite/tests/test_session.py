@@ -9,7 +9,8 @@ import pytest
 from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, noise, until
 from aioesphomeapi import SwitchState
 
-from esphome_satellite.session import Session
+from esphome_satellite import session
+from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase
 from librarian_client.settings import ConfigError
 from librarian_voice.transport import EnergyVad
@@ -338,3 +339,39 @@ async def test_the_device_speaks_when_the_other_loudspeaker_cannot():
         await dev.say(SPEECH)
         await until(lambda: dev.heard)
         assert dev.heard == [tts.pcm]
+
+
+@pytest.mark.parametrize("gain, heard", [({}, 0.1 * 10 ** (15 / 20)), ({"vad_gain_db": 0}, 0.1), ({"vad_gain_db": 25}, 1.0)])
+def test_the_speech_detector_hears_the_quiet_microphone_louder(monkeypatch, gain, heard):
+    got = []
+    monkeypatch.setattr(session, "StreamVad", lambda model: type("Vad", (), {"feed": lambda _, x: got.append(x) or True})())
+    frame = np.full(480, round(0.1 * 32768), "<i2").tobytes()
+    assert SileroFrames(config(listening=gain)).is_speech(frame)
+    assert np.allclose(got[0], heard, atol=1e-3)
+
+
+async def test_silence_after_a_run_with_speech_is_not_taken_for_speech():
+    class Sticky:
+        """Like the real detector: once it hears speech it says so until it has heard silence, or is reset."""
+
+        def __init__(self) -> None:
+            self.on, self.quiet = False, 0
+
+        def reset(self) -> None:
+            self.on, self.quiet = False, 0
+
+        def is_speech(self, frame: bytes) -> bool:
+            loud = np.abs(np.frombuffer(frame, "<i2")).mean() > 500
+            self.quiet = 0 if loud else self.quiet + 1
+            self.on = loud or (self.on and self.quiet < 6)
+            return self.on
+
+    dev = FakeDevice()
+    async with running(dev, Stt("what time is it")) as s:
+        s.transport._vad = Sticky()
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2)  # it listens on after the answer
+        await dev.say(b"")
+        await until(lambda: dev.state == "IDLE", 3)  # after listen_s, not after the limit for someone who is talking
+    assert [e.name for e in dev.events].count("VOICE_ASSISTANT_STT_VAD_START") == 1

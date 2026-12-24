@@ -32,11 +32,15 @@ class SileroFrames:
     def __init__(self, cfg: Config) -> None:
         try:
             self._vad = StreamVad(model=cfg.vad_model)
+            self._gain = 10 ** (cfg.vad_gain_db / 20)
         except FileNotFoundError as e:
             raise ConfigError(f"the voice activity model is not at {cfg.vad_model}") from e
 
+    def reset(self) -> None:
+        self._vad.reset()
+
     def is_speech(self, frame: bytes) -> bool:
-        return self._vad.feed(np.frombuffer(frame, "<i2").astype(np.float32) / 32768)
+        return self._vad.feed(np.clip(np.frombuffer(frame, "<i2").astype(np.float32) / 32768 * self._gain, -1, 1))
 
 
 class Session:

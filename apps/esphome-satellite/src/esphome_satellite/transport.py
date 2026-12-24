@@ -294,6 +294,8 @@ class EspTransport(Transport):
             self._deadline.cancel()
             self._deadline = None
         self._carry, self._speech, self._spoke = b"", 0, False
+        if (reset := getattr(self._vad, "reset", None)) is not None:
+            reset()  # it was not fed to the end of the speech, and would take the silence of the next run for speech
         if not self._over.is_set():
             self._frames[self.speaker.identity].put_nowait(_RESET)
 
