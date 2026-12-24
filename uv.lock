@@ -2,11 +2,13 @@ version = 1
 requires-python = "==3.12.*"
 resolution-markers = [
     "platform_system == 'Linux'",
-    "platform_system != 'Linux'",
+    "platform_machine == 'x86_64' and platform_system == 'Darwin'",
+    "(platform_machine != 'x86_64' and platform_system == 'Darwin') or (platform_system != 'Darwin' and platform_system != 'Linux')",
 ]
 
 [manifest]
 members = [
+    "esphome-satellite",
     "ha-chatterbox-tts",
     "ha-voice-shim",
     "librarian-bench",
@@ -41,6 +43,66 @@ requirements = [
     { name = "torch", specifier = ">=2.15.0" },
     { name = "torchaudio", specifier = ">=2.11.1" },
     { name = "transformers", specifier = ">=5.26.0" },
+]
+
+[[package]]
+name = "aioesphomeapi"
+version = "46.28.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and platform_system == 'Darwin'",
+]
+dependencies = [
+    { name = "aiohappyeyeballs", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "async-interrupt", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "backports-zstd", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "chacha20poly1305-reuseable", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "noiseprotocol", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "protobuf", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "tzdata", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "tzlocal", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "zeroconf", marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/77/9a/76fda2d4837c604fc8d382907798200df6dde21b36cc07cb2b7942fce70f/aioesphomeapi-46.28.0.tar.gz", hash = "sha256:4c4e0a4c82e712da42c1b2add607ba716edcdad934222010d3961c2a6f52b63a", size = 290095 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8d/da/49b3eaaf5308d87fa4f51c8a0c947be8c4690fd9b62813ee2ee58b7c6a9e/aioesphomeapi-46.28.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:7e8ceba406db6cd90089219ad9406437fd14a624e1f0fa2066f31ec4b681d44c", size = 713052 },
+    { url = "https://files.pythonhosted.org/packages/bb/e3/93cdbdd035f92d81281c2dd3a3b2e6575af956dd55af02e9acb9ea012a2d/aioesphomeapi-46.28.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f72b2d5b64a86ca6f974214067bccae59d7f9f7bf0f6c22260ef50acdba4de79", size = 695062 },
+]
+
+[[package]]
+name = "aioesphomeapi"
+version = "46.35.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_system == 'Linux'",
+    "(platform_machine != 'x86_64' and platform_system == 'Darwin') or (platform_system != 'Darwin' and platform_system != 'Linux')",
+]
+dependencies = [
+    { name = "aiohappyeyeballs", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "async-interrupt", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "backports-zstd", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "chacha20poly1305-reuseable", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "noiseprotocol", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "protobuf", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "tzdata", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "tzlocal", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "zeroconf", marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/37/78/a551f60664cd1cd6b25f33c01c74eb2a87a14d675123a654feb973102ee9/aioesphomeapi-46.35.1.tar.gz", hash = "sha256:7a927c75e80db6c89d0bc8c4adf9594874546faf4c2205e1b59024e880142780", size = 308962 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e3/cd/411584ec3afe6d9f028e4df34b1045fd03a216766ebd7262a8dc1ea3cf68/aioesphomeapi-46.35.1-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:205321e43fc0c502d169288267ab45fe2b47eccacf3ebd3343165507995b77b9", size = 730878 },
+    { url = "https://files.pythonhosted.org/packages/27/61/bceee673849f308686d8709469de0686fe9288003d5a3810fd6aba0b9ac4/aioesphomeapi-46.35.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:b9bd594f49413d510e4fd0f0e9c9d591c4b4aea2f289ababca235cf9917cb7ed", size = 712590 },
+    { url = "https://files.pythonhosted.org/packages/4d/e6/6053633dc21eda2bdb0b833447892e373d22a4562b236ff92bc747e55207/aioesphomeapi-46.35.1-cp312-cp312-manylinux1_i686.manylinux_2_28_i686.manylinux_2_5_i686.whl", hash = "sha256:f4314519fd3259cc98c7e6e5a40510dd74c4d841487158ecd1eb9eead4c4b79f", size = 865936 },
+    { url = "https://files.pythonhosted.org/packages/51/68/e645008254fc91229c4890ae9df703775b2e5ba561eec8cee60f7f232b9c/aioesphomeapi-46.35.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3f8db332e7aecdb0c8ad5c712b42c4e1b6fc9da1d340f555a41d5c19c7e78ff1", size = 802229 },
+    { url = "https://files.pythonhosted.org/packages/1b/2f/1df51a87217eecff5c90f6b369c6d8282a7d68bb85da606e59e2ba9d5d87/aioesphomeapi-46.35.1-cp312-cp312-manylinux2014_armv7l.manylinux_2_17_armv7l.manylinux_2_31_armv7l.whl", hash = "sha256:90faa6a07a11e92a0071e0a6258ac025a97467d46a9bde6cc21426f13b1c3be5", size = 782365 },
+    { url = "https://files.pythonhosted.org/packages/e2/5a/88c194a05725e261fa96b730cf1ef60b77bc645da65c5a9456bbbad5b7b7/aioesphomeapi-46.35.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:429fba11edbf27a428b4c57bc984df53bcda0cfb236afb83212d359f7ee0dbd8", size = 836902 },
+    { url = "https://files.pythonhosted.org/packages/62/bc/12c229f4ed62178e95684e6cf41efe04bb64491743dc29a1b0efe6fd8f96/aioesphomeapi-46.35.1-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:46a4c646d9be50a748a9955b9219ee9449de0965911a56d39250e82283518789", size = 810752 },
+    { url = "https://files.pythonhosted.org/packages/dc/80/18f7027d687c7da6f04d60380caf57cd3fbda111b928062f703e7d6312cd/aioesphomeapi-46.35.1-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:72786d5efe560809f1340b6a238fcbb80580c04b6cec99f1f9aa5c0a51651145", size = 877077 },
+    { url = "https://files.pythonhosted.org/packages/00/0e/cb4eb7c0fcdaca453ce2d28512cac7035906e787183eced0f391342590fe/aioesphomeapi-46.35.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:997fe6df94cce7b86d572ff56d8740ae00c662abc7d9d71e98383351f02162b6", size = 844816 },
+    { url = "https://files.pythonhosted.org/packages/ab/e4/a71c118fcaed2bdf7f9cc9649e5af088bddb0cec675adec8b7423600e302/aioesphomeapi-46.35.1-cp312-cp312-win32.whl", hash = "sha256:0acac518665979e0c0345f84b2b9a0083589038aed66844834115d825310e850", size = 593331 },
+    { url = "https://files.pythonhosted.org/packages/8e/e8/9384a2277327661231f1e7bf00f35219b717bf3d41967746df33cd211139/aioesphomeapi-46.35.1-cp312-cp312-win_amd64.whl", hash = "sha256:25b28a73ed79beabefd8677cb512f02525db34a2fb896427d1fd5ec26345fbeb", size = 659573 },
 ]
 
 [[package]]
@@ -143,6 +205,15 @@ wheels = [
 ]
 
 [[package]]
+name = "async-interrupt"
+version = "1.2.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/79/732a581e3ceb09f938d33ad8ab3419856181d95bb621aa2441a10f281e10/async_interrupt-1.2.2.tar.gz", hash = "sha256:be4331a029b8625777905376a6dc1370984c8c810f30b79703f3ee039d262bf7", size = 8484 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5a/77/060b972fa7819fa9eea9a70acf8c7c0c58341a1e300ee5ccb063e757a4a7/async_interrupt-1.2.2-py3-none-any.whl", hash = "sha256:0a8deb884acfb5fe55188a693ae8a4381bbbd2cb6e670dac83869489513eec2c", size = 8907 },
+]
+
+[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -187,7 +258,8 @@ version = "1.27.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-core" },
-    { name = "cryptography" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
     { name = "msal" },
     { name = "msal-extensions" },
     { name = "typing-extensions" },
@@ -203,13 +275,45 @@ version = "12.31.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-core" },
-    { name = "cryptography" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
     { name = "isodate" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6f/18/eb2ade6eede419d33493016ec3243ca9860f67d0bc71aa0461cda2cad0c4/azure_storage_blob-12.31.1.tar.gz", hash = "sha256:0d6e5b860a1357efc602db04cfa7c9950ac86126edcf7db89320cde281555fe5", size = 672417 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1a/93/b9f0dc477827887aef64012946bdba65e9aad67084ad38044661a72fe47d/azure_storage_blob-12.31.1-py3-none-any.whl", hash = "sha256:9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0", size = 455904 },
+]
+
+[[package]]
+name = "backports-zstd"
+version = "1.9.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/8e/e5/241430e573ebe55e03d2d1405b2c9e61a79ced7a0220046f870f25c039b8/backports_zstd-1.9.0.tar.gz", hash = "sha256:18d072683dbfb748642acb90a42a115d67486892828ef39601d1ccd35e7bbe66", size = 1034323 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/86/2791fd4779fbec3eed239154fde877257cbd02e0dc69423498aa6f8ca40b/backports_zstd-1.9.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:9b81b4ad566c338eaea844edeacd9b93d89383ea2bc184ad4bbf7362a04a08e3", size = 442356 },
+    { url = "https://files.pythonhosted.org/packages/07/7b/bae19590399070dfa2e24238849fec9a8f21c6d8e7ecfe07cee94b260f7a/backports_zstd-1.9.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:8b1de28c01cd0fb0e51bd818409c8ff55aadff618780b35c461fd81be215280d", size = 375351 },
+    { url = "https://files.pythonhosted.org/packages/8a/09/d66dd18db9e673c769d13625335c3ae590dd3b97c229dade5e8df1a8d248/backports_zstd-1.9.0-cp312-cp312-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:4587d07312bda1e3d421b07c4b9909eaf83261d2ed88fdbc24b24add76b66372", size = 510678 },
+    { url = "https://files.pythonhosted.org/packages/03/83/e014c369c5dcb936df35faeeca2ce4aac5c9f1cbb64e0b146a11b7cf7c2e/backports_zstd-1.9.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:de9f13201ddeb311cc6674a2306468157c800ca494f5683f96c8f277b09dc79f", size = 483590 },
+    { url = "https://files.pythonhosted.org/packages/3f/e6/8bf46bd282af4deffb46771f4c1c0928e188e9a6ea87c1203f4daea019e3/backports_zstd-1.9.0-cp312-cp312-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:8fe53ae89d764376163a7a3e607a1a80b468347dac7b2e024d09baad9f10d618", size = 591385 },
+    { url = "https://files.pythonhosted.org/packages/66/05/e6df19945be29ad3b70371e8f6cf500ce67ecdd566d1e8e12a59bc56ff43/backports_zstd-1.9.0-cp312-cp312-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:1078621b3bdfd132b552c922fddde9f6761e16ea79292767d8f2b10dccc29959", size = 648130 },
+    { url = "https://files.pythonhosted.org/packages/28/93/08814055f3cfc7b94bc47480b3d01dc216f15193ac34cc03ebd13cf5150d/backports_zstd-1.9.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:30d3589e6aeee6253a06333efc5452b8eef96e8f2deca6c6fea532bcf01eed32", size = 498930 },
+    { url = "https://files.pythonhosted.org/packages/dc/c7/8a88a201ace87158dccf72a70d556455cffb7052f99a1d04c9ed1d5984e5/backports_zstd-1.9.0-cp312-cp312-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:88a2f70255624e3dfd9f8fa099d26960eaea0e25b1617e2a72802e19ae89e715", size = 576769 },
+    { url = "https://files.pythonhosted.org/packages/19/81/23f883418d5ddec02f7f58761aa50d7c149e0304467f65d858b52246b08d/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:511891cd742bb3882e6a551a51fef2b6b8eafb3b7894f9292adb8fc5730e8707", size = 490165 },
+    { url = "https://files.pythonhosted.org/packages/95/7a/58e599baca03fda97918f859d45f50512237ab993f263477924a6a1c6852/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:9f1074eac1af3e6a6201d8abc28933a80d46b8fd0daf8921fac61d93754f3d84", size = 514089 },
+    { url = "https://files.pythonhosted.org/packages/e0/28/4f05a11f6dcaa0ee1a817666a5d511c35b580be88e74e58b2f9b6f804534/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_ppc64le.whl", hash = "sha256:86047dd13835f18a3b158ced6dc643b767a0538cd41241b598fae2c8b6e91c2b", size = 595644 },
+    { url = "https://files.pythonhosted.org/packages/fd/6f/073223856ce60a21ae2649f4ff7bcb2dce0f01b46d99c38cf198d04325b5/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_riscv64.whl", hash = "sha256:44ff12e77bec8be9aa609b04cce5d3722da380db56a5db760fe4b379e1cbfe4e", size = 574052 },
+    { url = "https://files.pythonhosted.org/packages/b4/2c/f6700d3c619a3c7d2ff8227b8abac0af10496007470b45bff9a1c2489ca7/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_s390x.whl", hash = "sha256:893844fb34f79983db53a317f5d575f1132a0ade3e8fb8955765299d136eba68", size = 636938 },
+    { url = "https://files.pythonhosted.org/packages/0b/85/cf4a9b417d2ad85c377838a946ea4d2620bf4673fca30266d09c979d5f2f/backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:591e0b53fac82afea1835d512e7a8002814f6c1807f3d962c429a35a52befdfd", size = 502767 },
+    { url = "https://files.pythonhosted.org/packages/1f/83/8bdd211a91995b8d6c0ae6c5cd8338a8d73e4a40f11a56e46af8a7759977/backports_zstd-1.9.0-cp312-cp312-win32.whl", hash = "sha256:d9bc4a86af1eacda9f8925823147559b1ab74dc78b826cdb54de9a4ab074b8f2", size = 291496 },
+    { url = "https://files.pythonhosted.org/packages/55/ed/81919fd71b06a77d72fb617d74e8ba03e46ab4d2a451d420849680c7f009/backports_zstd-1.9.0-cp312-cp312-win_amd64.whl", hash = "sha256:5deb0144ceaa8f37cfbe3a41dafe421473ab2c99a48f72ffe5ec94bb7bcdfd38", size = 321598 },
+    { url = "https://files.pythonhosted.org/packages/c5/15/df2e17e5455ac008efae8a8e56772115365159f76add8695b5c0895a96db/backports_zstd-1.9.0-cp312-cp312-win_arm64.whl", hash = "sha256:37cccc752ecbaa2cdda9a88cb9fc4739fa1d3374903d2d8e057e6d4e931a9d21", size = 302531 },
+    { url = "https://files.pythonhosted.org/packages/e4/4f/c9b4bc0cec7291f003d370eaed2fbcef2315eb05a9df29adf1a31a23a9f5/backports_zstd-1.9.0-pp312-pypy312_pp81-macosx_10_15_x86_64.whl", hash = "sha256:3c08c0fc4120f6f93592566075f87b02a63867fa8917b2169ed34a0ac846c0c2", size = 424862 },
+    { url = "https://files.pythonhosted.org/packages/e5/5d/3fe1686405bf9ee65c0ac2197bc4a83bbc13cae2961dfe95057beda4dcdc/backports_zstd-1.9.0-pp312-pypy312_pp81-macosx_11_0_arm64.whl", hash = "sha256:3cc97ebf49c6dded060ba6491ea07e651cacd939fed38694fcba34f0773dd32d", size = 361212 },
+    { url = "https://files.pythonhosted.org/packages/c4/4c/7781cecb8ea641de0a7ef218951f1cde977ae38f3e44b8bdf441137f4c27/backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:c0e1dc383e4be1245c6301040e75f6d663f18b1f793f1c95f0baa7d9f2b0f63b", size = 424563 },
+    { url = "https://files.pythonhosted.org/packages/e1/80/812535289a4f58c184c07ea38c3b4af30d16e508a33d320060dab24a912f/backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:41a590ce8383b78d582db270e0d425bafc07006b5317a17c28ec59472fba0f10", size = 400977 },
+    { url = "https://files.pythonhosted.org/packages/5d/8f/0a24069b8e69ea813757f90fdcc92adb4675dac95c8536a2333ce942bfe4/backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:701c772f72e527987a8e081dde29982d4eec8a8b30f55f6f9f7b9c02c3bfcbab", size = 419396 },
+    { url = "https://files.pythonhosted.org/packages/20/8c/0fa1267f4882c67230c20aeb9169251ab6f782518db7d47c5235a53280a6/backports_zstd-1.9.0-pp312-pypy312_pp81-win_amd64.whl", hash = "sha256:bf4e905da7fccf87372be9b8d38a62fa37090e037999ae49cc9761634d267d7d", size = 404181 },
 ]
 
 [[package]]
@@ -242,6 +346,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/80/fb/0bb75b7039588c074b37ae99f40d9bfddf990ecb2fbc346ebccd2e56b9be/cffi-2.1.1-cp312-cp312-win32.whl", hash = "sha256:046bfc24911b37851ee1b51aab8bffe713d89c68c6a057b09484ce9fd5f69b4e", size = 175292 },
     { url = "https://files.pythonhosted.org/packages/d9/79/615cc094e2fb508cade7de88d3b4f6c4ec2bab695c97bce9153dc65aadf5/cffi-2.1.1-cp312-cp312-win_amd64.whl", hash = "sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a", size = 185919 },
     { url = "https://files.pythonhosted.org/packages/70/c6/d0ea84713fe46b243a436a18fcd47d639732747e21635c8a27191b06dc30/cffi-2.1.1-cp312-cp312-win_arm64.whl", hash = "sha256:7bde5e4cc5c10140859842b9d383af292b22639a4dffb725314baf45968cef80", size = 180093 },
+]
+
+[[package]]
+name = "chacha20poly1305-reuseable"
+version = "0.13.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c1/ff/6ca12ab8f4d804cfe423e67d7e5de168130b106a0cb749a1043943c23b6b/chacha20poly1305_reuseable-0.13.2.tar.gz", hash = "sha256:dd8be876e25dfc51909eb35602b77a76e0d01a364584756ab3fa848e2407e4ec", size = 8892 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/30/a4e44159996e832512f93ec6db89756ed72fe454ce3de1978e3a39c10bcd/chacha20poly1305_reuseable-0.13.2-py3-none-any.whl", hash = "sha256:c7dba7c3604a9fa51bcfef9e4bfdaa3bfaadd88b6c5436a27be1c7e9c4081048", size = 8587 },
 ]
 
 [[package]]
@@ -305,10 +422,30 @@ wheels = [
 
 [[package]]
 name = "cryptography"
+version = "48.0.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and platform_system == 'Darwin'",
+]
+dependencies = [
+    { name = "cffi", marker = "platform_machine == 'x86_64' and platform_python_implementation != 'PyPy' and platform_system == 'Darwin'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/12/45/870e7f4bef50e5f53b9f51d4428aee5290eedf58ba443f16b1ebb7ab8e66/cryptography-48.0.1.tar.gz", hash = "sha256:266f4ee051abb2f725b74ef8072b521ce1feacf685a3364fa6a6b45548db791a", size = 832989 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1b/bc/ee4137cbbe105652c0ee4252792b78fc8e7afa4b8e61d9d5dc05a7f45731/cryptography-48.0.1-cp311-abi3-macosx_10_9_universal2.whl", hash = "sha256:3e4a1a3232eef2e6c732827d5722db29a0cc8b27af2a4d865b094cf954be9ca1", size = 8008324 },
+    { url = "https://files.pythonhosted.org/packages/ca/6c/00fa2a95997164c8b2072ce327c23d4ab20809ccc323ea5fab91e53a4bba/cryptography-48.0.1-cp39-abi3-macosx_10_9_universal2.whl", hash = "sha256:4fdc69f8e4316bcf0c8c8ec1f26f285d12e8142d88d96c876a59a03be3f6ae67", size = 7987408 },
+]
+
+[[package]]
+name = "cryptography"
 version = "51.0.1"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_system == 'Linux'",
+    "(platform_machine != 'x86_64' and platform_system == 'Darwin') or (platform_system != 'Darwin' and platform_system != 'Linux')",
+]
 dependencies = [
-    { name = "cffi", marker = "platform_python_implementation != 'PyPy'" },
+    { name = "cffi", marker = "(platform_machine != 'x86_64' and platform_python_implementation != 'PyPy') or (platform_python_implementation != 'PyPy' and platform_system != 'Darwin')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e5/a7/3c9b78fd33e9c264b88fb9233dba784eb3516c892386b404f93e4cb5c68b/cryptography-51.0.1.tar.gz", hash = "sha256:1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483", size = 909613 }
 wheels = [
@@ -435,6 +572,36 @@ sdist = { url = "https://files.pythonhosted.org/packages/e0/4d/f332313098c1de1b2
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/5f/ed01f9a3cdffbd5a008556fc7b2a08ddb1cc6ace7effa7340604b1d16699/docstring_parser-0.18.0-py3-none-any.whl", hash = "sha256:b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b", size = 22484 },
 ]
+
+[[package]]
+name = "esphome-satellite"
+version = "0.0.0"
+source = { editable = "apps/esphome-satellite" }
+dependencies = [
+    { name = "aioesphomeapi", version = "46.28.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "aioesphomeapi", version = "46.35.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+    { name = "librarian-client" },
+    { name = "librarian-voice" },
+    { name = "numpy" },
+    { name = "sounddevice" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aioesphomeapi", specifier = ">=46.3" },
+    { name = "librarian-client", editable = "libs/librarian-client" },
+    { name = "librarian-voice", editable = "libs/librarian-voice" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "sounddevice", specifier = ">=0.5.6" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "eval-type-backport"
@@ -683,6 +850,15 @@ wheels = [
 ]
 
 [[package]]
+name = "ifaddr"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/ac/fb4c578f4a3256561548cd825646680edcadb9440f3f68add95ade1eb791/ifaddr-0.2.0.tar.gz", hash = "sha256:cc0cbfcaabf765d44595825fb96a99bb12c79716b73b44330ea38ee2b0c4aed4", size = 10485 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9c/1f/19ebc343cc71a7ffa78f17018535adc5cbdd87afb31d7c34874680148b32/ifaddr-0.2.0-py3-none-any.whl", hash = "sha256:085e0305cfe6f16ab12d72e2024030f5d52674afad6911bb1eee207177b8a748", size = 12314 },
+]
+
+[[package]]
 name = "iniconfig"
 version = "2.3.1"
 source = { registry = "https://pypi.org/simple" }
@@ -889,7 +1065,8 @@ azure = [
     { name = "azure-storage-blob" },
 ]
 crypto = [
-    { name = "cryptography" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
 ]
 
 [package.dev-dependencies]
@@ -1503,7 +1680,8 @@ name = "msal"
 version = "1.40.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cryptography" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "requests" },
 ]
@@ -1594,6 +1772,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/18/01/22d97ca72213f66cc386ee638db30c2e62757fdf761c6029074bced83d1c/nodejs_wheel_binaries-24.19.0-py2.py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:28d078b2ced9e2069516e652dc4b1380e7a1a7f2d3934eccd1611586d283ba4c", size = 63250653 },
     { url = "https://files.pythonhosted.org/packages/88/d1/e3be8fa327a795bcaf7a19cd84299e338a7bce32ff0665fdce9cfa22573c/nodejs_wheel_binaries-24.19.0-py2.py3-none-win_amd64.whl", hash = "sha256:67e3abeb9c3830cae8c8487ae8a2af7cc27dfa75af06145cee5ca7d1857c81bd", size = 42448503 },
     { url = "https://files.pythonhosted.org/packages/1d/37/34cf28ba1691a060174948a9927fe61091982d6048b2e403071a9acce443/nodejs_wheel_binaries-24.19.0-py2.py3-none-win_arm64.whl", hash = "sha256:d9074c665ea68b04e183d82482c86dc907d3a9bd15eb6cf85542cb785266bb36", size = 40090155 },
+]
+
+[[package]]
+name = "noiseprotocol"
+version = "0.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/76/17/fcf8a90dcf36fe00b475e395f34d92f42c41379c77b25a16066f63002f95/noiseprotocol-0.3.1.tar.gz", hash = "sha256:b092a871b60f6a8f07f17950dc9f7098c8fe7d715b049bd4c24ee3752b90d645", size = 16890 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9d/e1/76e4694201d67b93a6f1644b2588b4a3d965419fe189416e3496cf415db5/noiseprotocol-0.3.1-py3-none-any.whl", hash = "sha256:2e1a603a38439636cf0ffd8b3e8b12cee27d368a28b41be7dbe568b2abb23111", size = 20546 },
 ]
 
 [[package]]
@@ -2204,7 +2395,8 @@ wheels = [
 
 [package.optional-dependencies]
 crypto = [
-    { name = "cryptography" },
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
 ]
 
 [[package]]
@@ -2230,7 +2422,7 @@ name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "platform_system != 'Linux' and sys_platform == 'win32'" },
+    { name = "colorama", marker = "(platform_machine != 'x86_64' and platform_system == 'Darwin' and sys_platform == 'win32') or (platform_system != 'Darwin' and platform_system != 'Linux' and sys_platform == 'win32')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -2724,6 +2916,27 @@ wheels = [
 ]
 
 [[package]]
+name = "tzdata"
+version = "2026.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7a/29/6a1391d31cd00ff9e927215a224a880e1e84e826b64ba80a499e51c074d8/tzdata-2026.6.tar.gz", hash = "sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d", size = 201017 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl", hash = "sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec", size = 348210 },
+]
+
+[[package]]
+name = "tzlocal"
+version = "5.4.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "tzdata", marker = "platform_system == 'Windows'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d8/89/2bd035df331499589fc92e59375c17c6cea6a500453b2c5f6a6ec9572825/tzlocal-5.4.5.tar.gz", hash = "sha256:ba976898bad27945178c9ca25c222c19e322b30c10342b9f40b46714f70d2d5f", size = 31483 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/c1/9be4e1a8a30db8729a86628073910e56f85aaf8a659e053f376a2e6ea5a8/tzlocal-5.4.5-py3-none-any.whl", hash = "sha256:ecab534f6d65d9deb4c4ea52c121ab6dd5958e9b878e71dcb102578269752454", size = 18215 },
+]
+
+[[package]]
 name = "urllib3"
 version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2870,4 +3083,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bb/cc/51a7b4abf4ac593b8e7eb3794b28e5a35ae26eed8bc04787628d215af82f/yarl-1.25.1-cp312-cp312-win_amd64.whl", hash = "sha256:7d575b54cb3863ef9bc290ea4b009999d55dc237326131e4853cf33e888fee03", size = 102593 },
     { url = "https://files.pythonhosted.org/packages/9d/21/0941a6b93a58b59a1ec75e5333bf06929b671309c43c0cd201c172d9c39f/yarl-1.25.1-cp312-cp312-win_arm64.whl", hash = "sha256:bc3ac7bf569f6b64dad04dd7808c7872dae8a97df657856eac05e9b7e3614a85", size = 97697 },
     { url = "https://files.pythonhosted.org/packages/54/22/318c7980066769c6bcd9221ed2248294f5698811da099013098c670565ed/yarl-1.25.1-py3-none-any.whl", hash = "sha256:681c758b0490f9e96b78e5fa8e8dc6e648e9185bb6eaebe73183c33ea0c445f3", size = 63617 },
+]
+
+[[package]]
+name = "zeroconf"
+version = "0.154.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "ifaddr" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/66/84/bfbf32f777495ff9d96aff380570cd1b38e05f8787c0d6d4cc6a144c2033/zeroconf-0.154.1.tar.gz", hash = "sha256:2fca3578ef75cbb4d623b35679849b7dfbb2ed956910153039354d297e1910b9", size = 234922 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d7/54/61efcbab7b8d2737b72487ae19f386c359aa63e76988d734d3d246538d48/zeroconf-0.154.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:570a2adcd83026135588c9bd327aed8a8345aad531f2d34e5c2c9d586d819a7d", size = 1223666 },
+    { url = "https://files.pythonhosted.org/packages/fd/46/1c34861ba21ae819124b347db4f6f867793a0ff20ced96ac0633f4a8f234/zeroconf-0.154.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c294a388015f8a36af2b01577aadb25d9be3a817cf48a45f6f32cee742a290a4", size = 1394703 },
+    { url = "https://files.pythonhosted.org/packages/86/80/70a576bd0790cf3c44cf26145a852d6e1d8081df7b8c259726e5dc0ee02e/zeroconf-0.154.1-cp312-cp312-manylinux2014_armv7l.manylinux_2_17_armv7l.manylinux_2_31_armv7l.whl", hash = "sha256:d1ccc1520f0e2cd5c253c9bb97413ff8ab3fa66ec2f834b3bd13d8e4a74d462d", size = 1341882 },
+    { url = "https://files.pythonhosted.org/packages/30/6e/a6ba4a780f855d4c827dba5ae1a9731cca47532fde82cf775be59dd11640/zeroconf-0.154.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ba24a4ea126d683c03fc55289cbd262f5af82ba0643940235ec7950b45b738ae", size = 1455221 },
+    { url = "https://files.pythonhosted.org/packages/4a/f8/ccf9be222612b59863df81c56b1193ad174977a6babd4c41598d006c7bf2/zeroconf-0.154.1-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:817ecc30c41889336c12b28838cf583ff044c0a6d863a762a4a50483003d4276", size = 1413862 },
+    { url = "https://files.pythonhosted.org/packages/a9/fb/4438e6be316c77bc4e069810a45389ad012b8a92ec05ac1d413cca85536f/zeroconf-0.154.1-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:ca625315a850b695573bc27505eba47257bdd4e743a909f8914b818b444ea555", size = 1359058 },
+    { url = "https://files.pythonhosted.org/packages/63/b4/638d05d19c3e72dca29bf32fd65898f70ebee28421f806c97af9d407fd6f/zeroconf-0.154.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:35e8f3375ece386d98cad458c879d80481243871b2705a594867a3f37951d49e", size = 1471627 },
+    { url = "https://files.pythonhosted.org/packages/aa/60/d1380025491b300d38571b52101ba9eb0a7f002bc589e9db7b270431651e/zeroconf-0.154.1-cp312-cp312-win32.whl", hash = "sha256:ad39bf29b0618482092bba3cf70372d556f50f1a89dce5ce967182d908055667", size = 958957 },
+    { url = "https://files.pythonhosted.org/packages/e9/85/671c7ffb1de2e252dc25ed322417df64553c43b57cfee213458cce87b949/zeroconf-0.154.1-cp312-cp312-win_amd64.whl", hash = "sha256:43e50e928db669df37b2da8971ec0705a82a43aea74f1233058a4ec9ad9690ef", size = 1091480 },
+    { url = "https://files.pythonhosted.org/packages/49/ec/13068f42a991f453163e67ae10600f96181899fd11ef1dad829d09934708/zeroconf-0.154.1-cp312-cp312-win_arm64.whl", hash = "sha256:80a24da03564841c604fd7bd02722595f9e3c20a8a5651720771529e32d012cb", size = 1027597 },
 ]

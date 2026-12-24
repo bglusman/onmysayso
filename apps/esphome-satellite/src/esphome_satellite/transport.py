@@ -1,0 +1,322 @@
+"""An ESPHome voice device as a ``Transport``.
+
+The device works in runs. A wake word, its button, or the end of a reply that asked for one starts a run: its microphone streams
+until we end it. Which wake word it was decides whose run it is. We tell it when the speaker has finished, then give it a URL to play. It reports when that has been heard, and
+starts the next run by itself when the reply said to go on. Its microphone is closed while it plays; its own "stop" and wake
+words, and its button, cut a reply."""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+
+from librarian_voice.transport import PlaybackPolicy, Speaker, SpeakerStream, Transport, VoiceActivity, WakeGate
+from librarian_voice.transport.segment import FRAME_BYTES
+from esphome_satellite.audio_server import AudioServer, Clip
+from esphome_satellite.device import Device, Ev
+from esphome_satellite.hearing import Recorder
+
+log = logging.getLogger("esphome_satellite.transport")
+_RESET = bytes(2)  # handed over with the policy saying "do not listen", which makes the core drop a half-heard utterance
+UTTERANCE_S = 17.0  # longer than the longest utterance the core takes
+SPEECH_FRAMES = 4  # this much speech in a row counts as someone talking
+FETCH_S = 5.0
+STOP_S = 2.0
+CUT_S = 1.0  # a reply that ends this much early was stopped by the person
+SETTLE_S = 0.2
+
+
+class Phase(enum.Enum):
+    IDLE = "idle"
+    LISTENING = "listening"
+    THINKING = "thinking"
+    SPEAKING = "speaking"
+
+
+class EspTransport(Transport):
+    def __init__(self, speakers: list[Speaker], device: Device, server: AudioServer, wake_gate: WakeGate, vad: VoiceActivity, *,
+                 listen_s: float, conversation_max_s: float, wake_words: Mapping[str, str] | None = None,
+                 on_change: Callable[[], None] = lambda: None) -> None:
+        """``speakers``: everyone this device can stand for, first the one for its button. ``wake_words``: id -> identity."""
+        self.speakers, self.speaker = speakers, speakers[0]
+        self._by_word = {w: next(s for s in speakers if s.identity == a) for w, a in (wake_words or {}).items()}
+        self.device, self.server, self._gate, self._vad = device, server, wake_gate, vad
+        self._listen_s, self._longest_s, self._changed = listen_s, conversation_max_s, on_change
+        self.on_cut: Callable[[], Awaitable[None]] | None = None  # the person stopped the reply on the device
+        self.recorder: Recorder | None = None
+        self.phase, self.problem = Phase.IDLE, "connecting"
+        self.resetting: set[str] = set()  # whose stream is at a reset marker right now
+        self._frames: dict[str, asyncio.Queue[bytes | None]] = {s.identity: asyncio.Queue() for s in speakers}
+        self._over = asyncio.Event()
+        self._clip: Clip | None = None
+        self._played = asyncio.Event()
+        self._turns = 0
+        self._cancelled = False  # the person ended this turn before its answer came
+        self._going_on = False  # the next run is a follow-up, not a new conversation
+        self._began = float("-inf")
+        self._deadline: asyncio.TimerHandle | None = None
+        self._carry, self._speech, self._spoke = b"", 0, False
+        self._runner: asyncio.Task[None] | None = None
+
+    # -- Transport ---------------------------------------------------------------------------------------------------------
+    async def join(self) -> None:
+        self._runner = asyncio.create_task(self.device.run(self))
+
+    async def leave(self) -> None:
+        self.hang_up()
+        if self.phase is not Phase.IDLE:
+            self.device.event(Ev.VOICE_ASSISTANT_RUN_END)
+        if self._runner is not None:
+            self._runner.cancel()
+            await asyncio.gather(self._runner, return_exceptions=True)
+        self._set(Phase.IDLE)
+        await self.server.close()
+        if self.recorder is not None:
+            self.recorder.close()
+            self.recorder = None
+
+    def hang_up(self) -> None:
+        if not self._over.is_set():
+            self._over.set()
+            for q in self._frames.values():
+                q.put_nowait(None)
+
+    async def streams(self) -> AsyncIterator[SpeakerStream]:
+        for s in self.speakers:
+            yield SpeakerStream(s, self._stream(s.identity))
+        await self._over.wait()
+
+    async def _stream(self, identity: str) -> AsyncIterator[bytes]:
+        while (f := await self._frames[identity].get()) is not None:
+            (self.resetting.add if f is _RESET else self.resetting.discard)(identity)
+            yield f
+
+    async def play(self, pcm: bytes, sample_rate: int) -> None:
+        if self._cancelled:
+            return
+        if self._clip is None:
+            await self._begin(sample_rate)
+        assert self._clip is not None
+        self._clip.add(pcm)  # ignored once the device has reported the end
+
+    async def _begin(self, rate: int) -> None:
+        if not self.device.up:
+            raise ConnectionError("the voice device is not connected")
+        was = self.phase
+        self._clip = clip = Clip(rate)
+        self._played.clear()
+        url = self.server.offer(clip)
+        go_on = self._go_on()
+        self._set(Phase.SPEAKING)
+        if was is Phase.THINKING:
+            self.device.event(Ev.VOICE_ASSISTANT_INTENT_END, continue_conversation="1" if go_on else "0")
+            self.device.event(Ev.VOICE_ASSISTANT_TTS_START, text="…")  # it needs a text; what is said is not sent
+            self.device.event(Ev.VOICE_ASSISTANT_TTS_END, url=url)
+            self.device.event(Ev.VOICE_ASSISTANT_RUN_END)
+        else:  # it asked for nothing: a timer is due, or an answer has a second part
+            if was is Phase.LISTENING:
+                self._forget()
+                self.device.event(Ev.VOICE_ASSISTANT_STT_VAD_END)  # closes its microphone
+                await asyncio.sleep(SETTLE_S)
+            if not self._turns and not self._going_on:
+                self._began = time.monotonic()
+            self.device.announce(url, then_listen=go_on)
+        self._going_on = go_on
+
+    def _go_on(self) -> bool:
+        """Listen again after this reply? Not after a goodbye, and not for ever: a television must not keep a conversation going."""
+        if not self._turns:
+            return True  # the assistant spoke first: "stop" or "snooze" may follow
+        return ((self._gate.mode == "always" or self._gate.window_open(self.speaker.identity))
+                and time.monotonic() - self._began < self._longest_s)
+
+    async def drain(self) -> None:
+        clip = self._clip
+        if clip is None:
+            return
+        clip.close()
+        try:
+            if clip.fetched_at is None:
+                try:
+                    await asyncio.wait_for(self._played.wait(), FETCH_S)
+                except TimeoutError:
+                    pass
+            if clip.fetched_at is None:
+                raise ConnectionError(f"the device did not fetch the reply from {self.server.where}: is a firewall in the way?")
+            try:
+                await asyncio.wait_for(self._played.wait(), max(0.0, clip.seconds_left()) + FETCH_S)
+            except TimeoutError:
+                log.warning("the device did not report the end of a reply")
+            if not self.device.up:
+                raise ConnectionError("the device went away during a reply")
+        finally:
+            if self._clip is clip:
+                self._clip = None
+                if self.phase is Phase.SPEAKING:
+                    self._set(Phase.IDLE)
+
+    async def stop(self) -> None:
+        clip = self._clip
+        if clip is None:
+            return
+        clip.close()
+        if not self._played.is_set():
+            self._going_on = False
+            self.server.cut()
+            self.device.stop_playing()
+            try:  # its report of this end must not be taken for the end of the next reply
+                await asyncio.wait_for(self._played.wait(), STOP_S)
+            except TimeoutError:
+                log.warning("the device did not confirm a stop")
+        if self._clip is clip:
+            self._clip = None
+            if self.phase is Phase.SPEAKING:
+                self._set(Phase.IDLE)
+
+    # -- what the voice loop tells us ----------------------------------------------------------------------------------------
+    def turn_started(self) -> None:
+        self._turns += 1
+        self._cancelled = False
+        if self.phase is Phase.LISTENING:
+            self._forget()
+            self.device.event(Ev.VOICE_ASSISTANT_STT_VAD_END)
+            self.device.event(Ev.VOICE_ASSISTANT_INTENT_START)
+            self._set(Phase.THINKING)
+
+    def announcing_for(self, account: str) -> None:
+        """The assistant is about to speak first, to this account: what is said back is theirs."""
+        if not self._turns and self.phase is Phase.IDLE:
+            self.speaker = next((s for s in self.speakers if s.identity == account.lower()), self.speaker)
+
+    def turn_ended(self) -> None:
+        self._turns = max(0, self._turns - 1)
+        if not self._turns:
+            self._cancelled = False
+            if self.phase is Phase.THINKING:  # nothing was said: not for us, or not understood
+                self._end_run()
+
+    # -- what the device tells us (``device.Handler``) -------------------------------------------------------------------------
+    async def on_start(self, wake_word: str | None) -> None:
+        if wake_word is not None or not self._going_on:
+            self._began = time.monotonic()
+            self.speaker = self._by_word.get(wake_word or "", self.speakers[0])
+        self._going_on = False
+        self._forget()
+        self._gate.open_window(self.speaker.identity, self._listen_s + UTTERANCE_S)  # it woke by its own means: no phrase needed
+        if self.recorder is not None:
+            self.recorder.run_started(self.speaker.identity)
+        self._set(Phase.LISTENING)
+        self._deadline = asyncio.get_running_loop().call_later(self._listen_s, self._nobody_spoke)
+        self.device.event(Ev.VOICE_ASSISTANT_RUN_START)
+        self.device.event(Ev.VOICE_ASSISTANT_STT_START)
+
+    async def on_audio(self, pcm: bytes) -> None:
+        if self.phase is not Phase.LISTENING or self._over.is_set():
+            return
+        if self.recorder is not None:
+            self.recorder.write(self.speaker.identity, pcm)
+        self._notice_speech(pcm)
+        self._frames[self.speaker.identity].put_nowait(pcm)
+
+    async def on_stop(self, abort: bool) -> None:
+        """The person ended it with the button or a wake word (or, not ``abort``, the device ended its audio)."""
+        if self.phase is Phase.LISTENING:
+            self._forget()
+            self._end_run()
+        elif self.phase is Phase.THINKING and abort:
+            self._cancelled = True
+            self._end_run()
+
+    async def on_played(self) -> None:
+        clip = self._clip
+        if clip is None or self._played.is_set():
+            return
+        early = clip.fetched_at is not None and (not clip.closed or clip.seconds_left() > CUT_S)
+        self._played.set()
+        if early:
+            clip.close()
+            self.server.cut()
+            self._going_on = False
+            if self.on_cut is not None:
+                await self.on_cut()
+
+    def on_state(self, problem: str | None) -> None:
+        self.problem = problem
+        if problem is not None:
+            self._going_on = False
+            self._forget()
+            self.server.cut()
+            self._played.set()  # nothing more will be heard: whoever waits must not wait on
+            self._set(Phase.IDLE)
+        self._changed()
+
+    def on_mute(self) -> None:
+        self._changed()
+
+    # -- helpers -------------------------------------------------------------------------------------------------------------
+    def _notice_speech(self, pcm: bytes) -> None:
+        """Only for the device's lights and the "nobody spoke" limit. Where an utterance ends is the core's decision."""
+        if self._spoke:
+            return
+        data = self._carry + pcm
+        n = len(data) // FRAME_BYTES * FRAME_BYTES
+        self._carry = data[n:]
+        for i in range(0, n, FRAME_BYTES):
+            self._speech = self._speech + 1 if self._vad.is_speech(data[i:i + FRAME_BYTES]) else 0
+            if self._speech >= SPEECH_FRAMES:
+                self._spoke = True
+                self.device.event(Ev.VOICE_ASSISTANT_STT_VAD_START)
+                self._until(UTTERANCE_S)
+                return
+
+    def _until(self, seconds: float) -> None:
+        if self._deadline is not None:
+            self._deadline.cancel()
+        self._deadline = asyncio.get_running_loop().call_later(seconds, self._nobody_spoke)
+
+    def _nobody_spoke(self) -> None:
+        self._deadline = None
+        if self.phase is Phase.LISTENING:
+            self._forget()
+            self._end_run()
+
+    def _end_run(self) -> None:
+        self._going_on = False
+        self.device.event(Ev.VOICE_ASSISTANT_RUN_END)
+        self._set(Phase.IDLE)
+
+    def _forget(self) -> None:
+        """This stretch of audio is over: it must not run into the next one."""
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+        self._carry, self._speech, self._spoke = b"", 0, False
+        if not self._over.is_set():
+            self._frames[self.speaker.identity].put_nowait(_RESET)
+
+    def _set(self, phase: Phase) -> None:
+        if phase is not self.phase:
+            self.phase = phase
+            log.info("phase %s", phase.value)
+            self._changed()
+
+
+class ResetPolicy:
+    """The microphone is closed while the device plays, so there is nothing to mute here: only the reset marker is not heard."""
+
+    ignore_ms = 0
+
+    def __init__(self) -> None:
+        self.transport: EspTransport | None = None
+
+    def listen(self, speaker: Speaker, *, playing: bool) -> bool:
+        return not (self.transport is not None and speaker.identity in self.transport.resetting)
+
+    def barge_in(self, speaker: Speaker, *, playing: bool, speaking: bool, speech_ms: int = 0, played_ms: int = 0) -> bool:
+        return False
+
+
+_: type[PlaybackPolicy] = ResetPolicy

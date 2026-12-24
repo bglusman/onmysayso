@@ -1,0 +1,46 @@
+# One ESPHome voice device. Copy to ~/.config/librarian/esphome-satellite.toml and never commit your copy.
+
+[device]
+host = "home-assistant-voice-xxxxxx.local"
+wake_word = "okay_nabu"               # one of those `check` lists; leave it out to keep what the device has
+# key_env = "VOICE_DEVICE_KEY"        # the NAME of the variable that holds the device's encryption key, when it has one
+# audio_port = 18790                  # a fixed port for the device to fetch replies from, for a firewall rule (default: any)
+
+# For a wake word each, use this table instead of wake_word. The word decides who is speaking until the conversation ends; the
+# button is [room] account. It is a label, not a lock: anyone can say either word.
+# [wake_words]
+# okay_nabu = "kitchen-first"
+# hey_jarvis = "kitchen-second"
+
+[room]
+name = "kitchen"
+# "private": WHOEVER SPEAKS IS TREATED AS THE ACCOUNT BELOW, with that person's memory and permissions.
+# "shared":  nobody is identified, and every speaker gets guest permissions only.
+kind = "shared"
+account = "kitchen-voice"             # the account in this device's own entry in the core's config (attested_accounts)
+
+[core]
+url = "ws://127.0.0.1:18765/ws"
+device_id = "kitchen-voice"
+token_env = "LIBRARIAN_ESPHOME_TOKEN" # the NAME of the environment variable that holds this device's own token
+
+[stt]
+host = "127.0.0.1"
+port = 10300
+
+[tts]
+host = "127.0.0.1"
+port = 10210
+voice = "librarian"
+sample_rate = 24000
+
+[listening]
+listen_s = 7                          # after a wake or an answer, how long it waits for someone to speak
+conversation_max_s = 300              # after this long without a wake it is needed again, so a TV cannot keep a talk going
+# models_dir = "~/onmysayso-data/vendor"   # holds silero-vad/silero_vad.onnx
+
+[reply]
+# speaker = "default"                 # speak on this computer instead of the device: "default", or part of an output's name
+target_max_words = 40
+detail_max_words = 75
+stream_first_sentence = true

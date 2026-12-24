@@ -347,7 +347,8 @@ class VoiceCore:
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
                  on_event: Callable[[str, str], None] | None = None) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
-        # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts. Never any text.
+        # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
+        # ("announce", the account) before speaking outside a turn. Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = transcriber, synthesizer, brain, voice_id
@@ -1118,6 +1119,7 @@ class VoiceCore:
             async with self._floor:
                 # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
                 owner = self._speakers.get(account.lower())
+                self._tell("announce", account)
                 heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text), talk=talk)
             if heard and owner is not None:
                 self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)

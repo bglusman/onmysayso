@@ -1,0 +1,30 @@
+[project]
+name = "esphome-satellite"
+version = "0.0.0"
+description = "Librarian on an ESPHome voice device (Home Assistant Voice PE), talking to the core directly"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aioesphomeapi>=46.3",
+    "numpy>=2.5.5",
+    "sounddevice>=0.5.6",
+    "librarian-client",
+    "librarian-voice",
+]
+
+[tool.uv.sources]
+librarian-client = { workspace = true }
+librarian-voice = { workspace = true }
+
+[project.scripts]
+esphome-satellite = "esphome_satellite.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

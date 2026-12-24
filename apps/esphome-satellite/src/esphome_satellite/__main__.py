@@ -1,0 +1,126 @@
+"""``esphome-satellite``: Librarian on an ESPHome voice device.
+
+    esphome-satellite check    connect to the device, the core and the speech servers (does not listen, makes no sound)
+    esphome-satellite run      talk to it (Ctrl-C ends)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+
+from aioesphomeapi.client import APIClient
+from aioesphomeapi.core import APIConnectionError
+from librarian_client.core_brain import CoreBrain
+from librarian_client.settings import ConfigError, secret
+from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
+from esphome_satellite.config import Config, load_config
+from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
+from esphome_satellite.loudspeaker import ComputerSpeaker
+from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
+
+
+async def check(cfg: Config) -> int:
+    bad = 0
+
+    def report(ok: bool, what: str) -> None:
+        nonlocal bad
+        bad += not ok
+        print(("ok       " if ok else "PROBLEM  ") + what)
+
+    try:
+        address = await ipv4_address(cfg.host, cfg.port)
+    except OSError:
+        print(f"PROBLEM  no device named {cfg.host} on the network")
+        return 1
+    client = APIClient(address, cfg.port, None, noise_psk=secret(cfg.key_env), client_info="librarian-check")
+    try:
+        async with asyncio.timeout(CONNECT_S):
+            await client.connect(login=True)
+            info = await client.device_info()
+            words = await client.get_voice_assistant_configuration(CONNECT_S)
+        report(bool(info.voice_assistant_feature_flags & 4), f"device {info.name}, firmware {info.project_version or info.esphome_version}")
+        ids = [w.id for w in words.available_wake_words]
+        if ids:
+            report(set(cfg.wake_words) <= set(ids),
+                   f"wake words it has: {', '.join(ids)}; in use: {', '.join(words.active_wake_words) or 'none (button only)'}")
+        else:  # it lists them only to the client that holds its voice channel, which this check never takes
+            print("note     its wake words can be read only while `run` holds the device")
+        print("         it will fetch replies from " + await local_address(address, cfg.port))
+        if cfg.key_env is None:
+            print("note     the connection to the device is not encrypted")
+    except (APIConnectionError, OSError, TimeoutError) as e:
+        report(False, f"cannot reach the device at {cfg.host}: {type(e).__name__}")
+    finally:
+        await client.disconnect(force=True)
+    if cfg.speaker is not None:
+        try:
+            report(True, f"replies are spoken on this computer: {ComputerSpeaker(cfg.speaker).check()}")
+        except (OSError, ValueError) as e:
+            report(False, f"[reply] speaker {cfg.speaker!r}: {e}")
+    try:
+        SileroFrames(cfg)
+        report(True, "voice activity model")
+    except ConfigError as e:
+        report(False, str(e))
+    if (token := secret(cfg.core.token_env)) is None:
+        report(False, f"set {cfg.core.token_env} in the environment (this device's own token)")
+    else:
+        brain = CoreBrain(cfg.core, token, room=cfg.room)
+        try:
+            problem = await brain.ensure_connected(cfg.account)
+        finally:
+            await brain.close()
+        report(problem is None, "the core knows this device and its account" if problem is None else
+               f"{CORE_PROBLEMS.get(problem, problem)} at {cfg.core.url}")
+    try:
+        tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        report(bool(b"".join([c async for c in tts.synthesize_pcm("Ready.")])), "text to speech answers")
+        await WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).transcribe(bytes(32000))
+        report(True, "speech to text answers")
+    except WyomingError as e:
+        report(False, str(e))
+    return 1 if bad else 0
+
+
+async def run(cfg: Config) -> None:
+    last = ""
+
+    def show() -> None:
+        nonlocal last
+        if (line := session.state_line()) != last:
+            last = line
+            print(line, flush=True)
+
+    session = Session(cfg, on_change=show)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, session.quit)
+    await session.run()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="esphome-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", help="TOML file (default: $ESPHOME_SATELLITE_CONFIG or ~/.config/librarian/esphome-satellite.toml)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
+    ap.add_argument("command", choices=("check", "run"))
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("aioesphomeapi").setLevel(logging.WARNING)  # its debug log holds the audio
+    try:
+        cfg = load_config(a.config)
+        if a.command == "check":
+            return asyncio.run(check(cfg))
+        print(cfg.who_line())
+        asyncio.run(run(cfg))
+        return 0
+    except ConfigError as e:
+        print(e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

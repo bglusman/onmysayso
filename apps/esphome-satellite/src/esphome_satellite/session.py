@@ -1,0 +1,118 @@
+"""Wires one device to the shared ``VoiceCore`` and ``CoreBrain``. No voice loop here."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from typing import Any
+
+import numpy as np
+
+from librarian_client.core_brain import CoreBrain
+from librarian_client.settings import ConfigError, secret
+from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
+from librarian_voice.transport import Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from librarian_voice.wakeword import StreamVad
+from esphome_satellite.audio_server import AudioServer
+from esphome_satellite.config import Config
+from esphome_satellite.device import Device
+from esphome_satellite.hearing import CarefulTranscriber, make_recorder
+from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
+from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
+
+HEARTBEAT_S, RECONNECT_S = 20.0, 10.0
+CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
+
+
+class SileroFrames:
+    """Silero as the core's ``VoiceActivity`` (one stream each)."""
+
+    def __init__(self, cfg: Config) -> None:
+        try:
+            self._vad = StreamVad(model=cfg.vad_model)
+        except FileNotFoundError as e:
+            raise ConfigError(f"the voice activity model is not at {cfg.vad_model}") from e
+
+    def is_speech(self, frame: bytes) -> bool:
+        return self._vad.feed(np.frombuffer(frame, "<i2").astype(np.float32) / 32768)
+
+
+class Session:
+    def __init__(self, cfg: Config, *, environ: Mapping[str, str] | None = None, stt: Transcriber | None = None,
+                 tts: Synthesizer | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
+                 loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, **device: Any) -> None:
+        env = os.environ if environ is None else environ
+        token = secret(cfg.core.token_env, env)
+        if brain is None and token is None:
+            raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
+        key = secret(cfg.key_env, env)
+        if cfg.key_env is not None and key is None:
+            raise ConfigError(f"set {cfg.key_env} in the environment (the device's encryption key)")
+        self.cfg, self._on_change = cfg, on_change
+        self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room)
+        vad_factory = vad_factory or (lambda: SileroFrames(cfg))
+        gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+        if loudspeaker is None and cfg.speaker is not None:
+            loudspeaker = ComputerSpeaker(cfg.speaker)
+        server = AudioServer(loudspeaker)
+        self.device = Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
+                             on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
+        self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
+                                      conversation_max_s=cfg.conversation_max_s, on_change=on_change)
+        self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private)
+        policy = ResetPolicy()
+        policy.transport = self.transport
+        self.core = VoiceCore(
+            transcriber=CarefulTranscriber(stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)),
+            synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
+            brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
+            reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
+            stream_first_sentence=cfg.stream_first_sentence, on_event=self._event)
+        self.transport.on_cut = self.core.interrupt
+        self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
+
+    def _event(self, event: str, detail: str) -> None:
+        if event == "turn":
+            if detail == "start":
+                self.transport.turn_started()
+            else:
+                self.transport.turn_ended()
+        elif event == "announce":
+            self.transport.announcing_for(detail)
+
+    def state_line(self) -> str:
+        t = self.transport
+        if t.problem is not None:
+            return f"NO DEVICE    {t.problem}"
+        if self.device.muted:
+            state = "MUTED        its microphone is off (the switch on its side)"
+        else:
+            state = {Phase.IDLE: "ASLEEP       say its wake word or press its button", Phase.LISTENING: "LISTENING",
+                     Phase.THINKING: "THINKING", Phase.SPEAKING: "SPEAKING"}[t.phase]
+        return state + (f"   [{self.core_problem}]" if self.core_problem else "") + ("   [RECORDING]" if t.recorder else "")
+
+    def quit(self) -> None:
+        self.transport.hang_up()
+
+    async def _stay_connected(self) -> None:
+        connect = getattr(self._brain, "ensure_connected", None)
+        while connect is not None:
+            answers = [await connect(s.identity) for s in self.transport.speakers]  # all of them: a timer can be anyone's
+            problem = next((a for a in answers if a), None)
+            shown = CORE_PROBLEMS.get(problem, problem) if problem else None
+            if shown != self.core_problem:
+                self.core_problem = shown
+                self._on_change()
+            await asyncio.sleep(RECONNECT_S)
+
+    async def run(self) -> None:
+        keeper = asyncio.create_task(self._stay_connected())
+        try:
+            await self.core.run(self.transport)
+        finally:
+            keeper.cancel()
+            await asyncio.gather(keeper, return_exceptions=True)
+            if (close := getattr(self._brain, "close", None)) is not None:
+                await close()  # the keeper may have opened it again

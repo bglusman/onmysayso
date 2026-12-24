@@ -1,0 +1,340 @@
+"""A whole satellite against a fake device: what a person would notice."""
+
+import asyncio
+import contextlib
+import wave
+
+import numpy as np
+import pytest
+from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, noise, until
+from aioesphomeapi import SwitchState
+
+from esphome_satellite.session import Session
+from esphome_satellite.transport import Phase
+from librarian_client.settings import ConfigError
+from librarian_voice.transport import EnergyVad
+
+SPEECH = noise(0.6)
+
+
+@contextlib.asynccontextmanager
+async def running(dev: FakeDevice, stt: Stt, tts: Tts | None = None, brain: Brain | None = None, environ=None, loudspeaker=None, **sections):
+    s = Session(config(**sections), environ=environ or {}, stt=stt, tts=tts or Tts(), brain=brain or Brain(), vad_factory=EnergyVad,
+                make_client=dev.client, retry_s=0.02, loudspeaker=loudspeaker)
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.transport.problem != "connecting")
+        yield s
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 10)
+
+
+async def test_a_question_is_answered_and_a_follow_up_needs_no_wake_word():
+    dev, brain, tts = FakeDevice(), Brain(), Tts()
+    async with running(dev, Stt("what time is it", "and tomorrow"), tts, brain) as s:
+        assert dev.words == ["okay_nabu"]
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2)  # its microphone opened again by itself, after the answer
+        assert dev.heard == [tts.pcm]
+        await dev.say(SPEECH)
+        await until(lambda: len(dev.heard) == 2)
+        assert brain.asked == ["what time is it", "and tomorrow"]
+        await until(lambda: dev.runs == 3)
+        await until(lambda: dev.state == "IDLE")  # nobody spoke: it goes back to sleep
+        assert s.transport.phase is Phase.IDLE
+
+
+async def test_the_light_shows_listening_then_thinking_in_the_order_the_firmware_needs():
+    dev = FakeDevice()
+    async with running(dev, Stt("hello")):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard)
+    assert [e.name.removeprefix("VOICE_ASSISTANT_") for e in dev.events[:9]] == [
+        "RUN_START", "STT_START", "STT_VAD_START", "STT_VAD_END", "INTENT_START", "INTENT_END", "TTS_START", "TTS_END", "RUN_END"]
+
+
+async def test_a_goodbye_does_not_open_the_microphone_again():
+    dev, tts = FakeDevice(), Tts()
+    async with running(dev, Stt("that's all"), tts):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard and dev.state == "IDLE")
+        await asyncio.sleep(0.05)
+        assert tts.said == ["Okay."] and dev.runs == 1
+
+
+async def test_a_wake_with_nothing_said_ends_by_itself():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt(), brain=brain):
+        await dev.wake()
+        await until(lambda: dev.state == "IDLE", 3)
+        assert brain.asked == [] and dev.urls == []
+
+
+async def test_speech_that_is_not_understood_puts_it_back_to_sleep():
+    dev = FakeDevice()
+    async with running(dev, Stt("")) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+        assert dev.urls == []
+
+
+async def test_half_a_sentence_cut_off_by_the_button_is_not_joined_to_the_next_one():
+    dev, stt = FakeDevice(), Stt("one", "two")
+    async with running(dev, stt):
+        await dev.wake()
+        for i in range(0, 9600, 1024):
+            await dev._audio(SPEECH[i:i + 1024])
+        await dev.button()
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard)
+        assert len(stt.heard) == 1 and len(stt.heard[0]) < len(SPEECH) + 8000
+
+
+async def test_stopping_an_answer_on_the_device_drops_the_rest_and_the_next_question_works():
+    dev, brain = FakeDevice(speed=1.0), Brain()
+    async with running(dev, Stt("tell me a story", "what time is it"), Tts(seconds=6), brain) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "STREAMING_RESPONSE")
+        await asyncio.sleep(0.2)
+        await dev.button()
+        await until(lambda: s.transport.phase is Phase.IDLE, 2)
+        assert dev.runs == 1 and dev.heard == []
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "STREAMING_RESPONSE")
+        assert len(brain.asked) == 2
+
+
+async def test_the_button_while_it_thinks_means_no_answer_is_spoken():
+    dev, brain = FakeDevice(), Brain(wait_s=0.3)
+    async with running(dev, Stt("what time is it"), brain=brain) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: bool(brain.asked))
+        await dev.button()
+        await until(lambda: not s.transport._turns)
+        assert dev.urls == [] and s.transport.phase is Phase.IDLE and dev.state == "IDLE"
+
+
+async def test_a_timer_rings_while_the_device_sleeps_and_stop_needs_no_wake_word():
+    dev, brain, tts = FakeDevice(), Brain(), Tts()
+    async with running(dev, Stt("stop"), tts, brain) as s:
+        s.core._on_notify(ACCOUNT, "timer", "Your tea timer is done.", "tea", 60)
+        await until(lambda: dev.runs == 1)
+        assert tts.said == ["Your tea timer is done."] and dev.heard == [tts.pcm]
+
+
+async def test_a_conversation_ends_after_its_limit_so_a_television_cannot_keep_it_going():
+    dev = FakeDevice()
+    async with running(dev, Stt("one", "two"), listening={"conversation_max_s": 0.01}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard and dev.state == "IDLE")
+        await asyncio.sleep(0.05)
+        assert dev.runs == 1
+
+
+async def test_a_shared_room_is_a_guest():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("hello"), brain=brain, room={"kind": "shared"}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: bool(brain.access))
+        assert brain.access[0].profile != "adult"
+
+
+async def test_it_says_so_when_home_assistant_holds_the_device_and_takes_it_when_it_is_free(caplog):
+    dev = FakeDevice(busy=True)
+    async with running(dev, Stt("hello")) as s:
+        await until(lambda: "Home Assistant" in s.state_line())
+        assert "no wake word" not in caplog.text
+        dev.busy = False
+        await until(lambda: "ASLEEP" in s.state_line() and dev.words == ["okay_nabu"])
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: bool(dev.heard))
+
+
+async def test_it_says_so_when_the_device_is_muted():
+    dev = FakeDevice()
+    async with running(dev, Stt()) as s:
+        dev._tell_state(SwitchState(key=2, state=True))
+        assert s.state_line().startswith("MUTED")
+
+
+async def test_it_comes_back_after_the_device_drops_out_in_the_middle_of_an_answer():
+    dev = FakeDevice(speed=0.5)
+    async with running(dev, Stt("one", "two"), Tts(seconds=3)) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "STREAMING_RESPONSE")
+        await dev.drop()
+        await until(lambda: dev.connects == 2 and s.device.up and s.transport._clip is None)
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: len(dev.urls) == 2)
+
+
+async def test_a_reply_the_device_never_fetched_is_an_error_not_an_answer(caplog):
+    dev = FakeDevice(fetches=False)
+    async with running(dev, Stt("one")) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: bool(dev.urls) and not s.transport._turns)
+        assert "turn from kitchen-voice failed" in caplog.text
+
+
+async def test_a_reply_can_be_fetched_once_and_only_by_its_exact_address():
+    dev = FakeDevice()
+    async with running(dev, Stt("one")):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: bool(dev.heard))
+        assert (await fetch(dev.urls[0]))[0] == 404
+        assert (await fetch(dev.urls[0].rsplit("/", 1)[0] + "/x.wav"))[0] == 404
+
+
+TWO = {"okay_nabu": ACCOUNT, "hey_jarvis": "kitchen-second"}
+
+
+async def test_each_wake_word_is_its_own_person_also_in_the_follow_up():
+    dev, seen = FakeDevice(), []
+
+    class Who(Brain):
+        async def reply(self, text, history, access):
+            seen.append((text, s.transport.speaker.identity))
+            return "Yes."
+
+    async with running(dev, Stt("one", "two", "three"), brain=Who(), wake_words=TWO) as s:
+        assert sorted(dev.words) == ["hey_jarvis", "okay_nabu"]
+        await dev.wake("Hey Jarvis")
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2)
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 3)
+        await until(lambda: dev.state == "IDLE")
+        await dev.wake("Okay Nabu")
+        await dev.say(SPEECH)
+        await until(lambda: len(seen) == 3)
+    assert seen == [("one", "kitchen-second"), ("two", "kitchen-second"), ("three", ACCOUNT)]
+
+
+async def test_what_is_said_back_to_a_timer_is_from_the_person_whose_timer_it_was():
+    dev = FakeDevice()
+    async with running(dev, Stt("stop"), wake_words=TWO) as s:
+        s.core._on_notify("kitchen-second", "timer", "The tea timer is done.", "tea", 60)
+        await until(lambda: dev.runs == 1)
+        assert s.transport.speaker.identity == "kitchen-second"
+
+
+async def test_in_a_shared_room_neither_wake_word_gives_more_than_a_guest_gets():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("one", "two"), brain=brain, wake_words=TWO, room={"kind": "shared"},
+                       listening={"conversation_max_s": 0.01}):
+        for n, word in enumerate(("Okay Nabu", "Hey Jarvis"), 1):
+            await dev.wake(word)
+            await dev.say(SPEECH)
+            await until(lambda n=n: len(dev.heard) == n and dev.state == "IDLE")
+    assert [a.profile for a in brain.access] == ["unknown", "unknown"]  # the core gives it what a guest gets, and no person
+
+
+async def test_the_device_is_reached_by_ipv4_because_it_must_fetch_replies_from_a_plain_address():
+    dev = FakeDevice()
+    async with running(dev, Stt(), device={"host": "localhost"}):  # resolves to ::1 as well
+        assert dev.asked_for == "127.0.0.1"
+
+
+async def test_thank_you_heard_in_a_faint_noise_is_not_answered_but_said_aloud_it_is():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("Thank you.", "Thank you."), brain=brain):
+        await dev.wake()
+        await dev.say(noise(0.5, level=0.027))  # over the test's speech threshold, under -35 dBFS
+        await until(lambda: dev.state == "IDLE")
+        assert brain.asked == []
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked == ["Thank you."])
+
+
+async def test_only_the_consenting_accounts_microphone_is_recorded(tmp_path):
+    dev, where = FakeDevice(), tmp_path / "raw"
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(where), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    async with running(dev, Stt(), environ=env, wake_words=TWO) as s:
+        assert "[RECORDING]" in s.state_line()
+        await dev.wake("Hey Jarvis")
+        await dev.say(noise(0.6, level=0.5))
+        await until(lambda: dev.state == "IDLE")
+        await dev.wake("Okay Nabu")
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "IDLE")
+    (call,) = where.iterdir()
+    sounds = []
+    for f in call.glob("*.wav"):
+        with wave.open(str(f)) as w:
+            sounds.append(np.frombuffer(w.readframes(w.getnframes()), "<i2"))
+    mic = max(sounds, key=len)
+    assert SPEECH in mic.tobytes() and abs(mic.astype(int)).max() < 0.3 * 32767
+
+
+async def test_recording_is_refused_in_a_shared_room(tmp_path):
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    with pytest.raises(ConfigError, match="shared"):
+        async with running(FakeDevice(), Stt(), environ=env, room={"kind": "shared"}):
+            pass
+
+
+class OtherSpeaker:
+    def __init__(self, works: bool = True) -> None:
+        self.works, self.did, self.pcm = works, [], b""
+
+    def begin(self, rate: int) -> bool:
+        self.did.append(f"begin {rate}")
+        return self.works
+
+    def add(self, pcm: bytes) -> None:
+        self.pcm += pcm
+
+    def end(self) -> None:
+        self.did.append("end")
+
+    def cut(self) -> None:
+        self.did.append("cut")
+
+
+async def test_another_loudspeaker_says_the_reply_while_the_device_plays_silence_and_then_listens_again():
+    dev, tts, other = FakeDevice(), Tts(), OtherSpeaker()
+    async with running(dev, Stt("what time is it"), tts, loudspeaker=other):
+        other.did.clear()
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2)
+        assert other.pcm == tts.pcm and other.did == ["begin 24000", "end"]
+        assert not any(dev.heard[0]) and len(dev.heard[0]) > len(tts.pcm)
+
+
+async def test_the_button_silences_the_other_loudspeaker():
+    dev, other = FakeDevice(speed=1.0), OtherSpeaker()
+    async with running(dev, Stt("tell me a story"), Tts(seconds=6), loudspeaker=other) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: other.pcm)
+        other.did.clear()
+        await dev.button()
+        await until(lambda: s.transport.phase is Phase.IDLE, 2)
+        assert "cut" in other.did
+
+
+async def test_the_device_speaks_when_the_other_loudspeaker_cannot():
+    dev, tts = FakeDevice(), Tts()
+    async with running(dev, Stt("what time is it"), tts, loudspeaker=OtherSpeaker(works=False)):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard)
+        assert dev.heard == [tts.pcm]

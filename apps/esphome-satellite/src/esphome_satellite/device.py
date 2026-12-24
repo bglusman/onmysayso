@@ -1,0 +1,174 @@
+"""The connection to one ESPHome voice device: connects, takes its voice channel, and comes back after a drop.
+
+A device has ONE voice client. While another one (Home Assistant) holds it, ours is refused; the only sign is an error line in the
+device's own log, which is why that log is read here."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Protocol
+
+from aioesphomeapi import LogLevel, MediaPlayerCommand, MediaPlayerInfo, SwitchInfo, SwitchState, VoiceAssistantEventType
+from aioesphomeapi.client import APIClient
+from aioesphomeapi.core import APIConnectionError
+
+log = logging.getLogger("esphome_satellite.device")
+CONNECT_S = 15.0
+BUSY = "another client (Home Assistant?) holds this device's voice channel: disable the device there first"
+Ev = VoiceAssistantEventType
+
+
+class Handler(Protocol):
+    """What the device reports."""
+
+    async def on_start(self, wake_word: str | None) -> None: ...
+    async def on_audio(self, pcm: bytes) -> None: ...
+    async def on_stop(self, abort: bool) -> None: ...
+    async def on_played(self) -> None: ...
+    def on_state(self, problem: str | None) -> None: ...
+    def on_mute(self) -> None: ...
+
+
+class Device:
+    def __init__(self, host: str, port: int = 6053, *, key: str | None = None, wake_words: Sequence[str] = (),
+                 on_address: Callable[[str, str], Awaitable[None]], retry_s: float = 5.0,
+                 make_client: Callable[..., Any] = APIClient) -> None:
+        """``on_address`` gets (our address, the device's) before the voice channel is taken."""
+        self._host, self._port, self._key, self._wake_words = host, port, key, list(wake_words)
+        self._on_address, self._retry_s, self._make = on_address, retry_s, make_client
+        self._client: Any = None
+        self._player: int | None = None
+        self._mute: int | None = None
+        self._pending: asyncio.Task[None] | None = None  # kept so that it is not collected while it runs
+        self.muted = False
+        self.name = host
+        self._ids: dict[str, str] = {}  # what the device calls a wake word when it reports one -> its id
+
+    async def run(self, handler: Handler) -> None:
+        while True:
+            gone = asyncio.Event()
+            self._refused = False
+            try:
+                address = await ipv4_address(self._host, self._port)
+            except OSError as e:
+                handler.on_state(f"cannot find the device on the network ({type(e).__name__})")
+                await asyncio.sleep(self._retry_s)
+                continue
+            client = self._make(address, self._port, None, noise_psk=self._key, client_info="librarian")
+
+            async def stopped(_expected: bool, gone: asyncio.Event = gone) -> None:
+                gone.set()
+
+            try:
+                async with asyncio.timeout(CONNECT_S):
+                    await client.connect(on_stop=stopped, login=True)
+                    await self._set_up(client, address, handler, gone)
+                await gone.wait()
+                handler.on_state(BUSY if self._refused else "the device disconnected")
+            except (APIConnectionError, OSError, TimeoutError) as e:
+                handler.on_state(f"cannot reach the device ({type(e).__name__})")
+            finally:
+                self._client = None
+                try:
+                    await client.disconnect(force=gone.is_set())
+                except (APIConnectionError, OSError, TimeoutError) as e:
+                    log.debug("disconnect: %s", type(e).__name__)
+            await asyncio.sleep(self._retry_s)
+
+    async def _set_up(self, client: Any, address: str, handler: Handler, gone: asyncio.Event) -> None:
+        await self._on_address(await local_address(address, self._port), address)
+        info = await client.device_info()
+        self.name = info.name
+        entities, _ = await client.list_entities_services()
+        self._player = next((e.key for e in entities if isinstance(e, MediaPlayerInfo)), None)
+        self._mute = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id == "mute"), None)
+
+        def state(s: Any) -> None:
+            if isinstance(s, SwitchState) and s.key == self._mute and s.state != self.muted:
+                self.muted = s.state
+                handler.on_mute()
+
+        def line(entry: Any) -> None:
+            if b"Multiple API Clients" in entry.message:
+                self._refused = True
+                gone.set()  # it is not offered again on this connection: come back and ask
+
+        client.subscribe_states(state)
+        client.subscribe_logs(line, log_level=LogLevel.LOG_LEVEL_ERROR)
+
+        async def start(_conversation: str, _flags: int, _settings: Any, wake_word: str | None) -> int:
+            await handler.on_start(None if wake_word is None else self._ids.get(wake_word, wake_word))
+            return 0  # audio comes over this connection, not UDP
+
+        async def audio(data: bytes, _second_channel: bytes | None = None) -> None:
+            await handler.on_audio(data)
+
+        async def finished(_msg: Any) -> None:
+            await handler.on_played()
+
+        self._client = client
+        handler.on_state(None)
+        client.subscribe_voice_assistant(handle_start=start, handle_stop=handler.on_stop, handle_audio=audio,
+                                         handle_announcement_finished=finished)
+        if self._wake_words:
+            known = await client.get_voice_assistant_configuration(CONNECT_S)
+            self._ids = {w.wake_word: w.id for w in known.available_wake_words}
+            if not self._ids:
+                return  # another client holds the voice channel: the device's log says so next
+            if missing := [w for w in self._wake_words if w not in self._ids.values()]:
+                log.error("the device has no wake word %s, only: %s", ", ".join(missing), ", ".join(self._ids.values()))
+            wanted = [w for w in self._wake_words if w not in missing]
+            if wanted and sorted(known.active_wake_words) != sorted(wanted):
+                # More than one works although firmware 25.6 announces a limit of one: it turns on each word it is sent.
+                await client.set_voice_assistant_configuration(wanted)
+
+    # -- to the device; all of them do nothing while it is away -----------------------------------------------------------
+    @property
+    def up(self) -> bool:
+        return self._client is not None
+
+    def event(self, kind: VoiceAssistantEventType, **data: str) -> None:
+        self._send(lambda c: c.send_voice_assistant_event(kind, data or None))
+
+    def announce(self, url: str, *, then_listen: bool) -> None:
+        """Play ``url`` although the device did not ask for anything. ``on_played`` follows."""
+        async def go(client: Any) -> None:
+            try:
+                await client.send_voice_assistant_announcement_await_response(url, 600.0, "…", start_conversation=then_listen)
+            except (APIConnectionError, TimeoutError) as e:
+                log.warning("announcement not confirmed: %s", type(e).__name__)
+
+        def start(client: Any) -> None:
+            self._pending = asyncio.create_task(go(client))  # the finish itself is heard by the subscription
+        self._send(start)
+
+    def stop_playing(self) -> None:
+        if self._player is not None:
+            key = self._player
+            self._send(lambda c: c.media_player_command(key, command=MediaPlayerCommand.STOP, announcement=True))
+
+    def _send(self, what: Callable[[Any], None]) -> None:
+        if self._client is None:
+            return
+        try:
+            what(self._client)
+        except APIConnectionError as e:
+            log.warning("could not send to the device: %s", type(e).__name__)
+
+
+async def ipv4_address(host: str, port: int) -> str:
+    """The device's IPv4 address. A name often resolves to a link-local IPv6 address first, and that cannot be written in the URL the
+    device fetches a reply from: it means nothing without the name of a network interface."""
+    found = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    return str(found[0][4][0])
+
+
+async def local_address(device: str, port: int) -> str:
+    """This machine's address as the device sees it. Sends nothing."""
+    family, kind, proto, _, where = (await asyncio.get_running_loop().getaddrinfo(device, port, type=socket.SOCK_DGRAM))[0]
+    with socket.socket(family, kind, proto) as s:
+        s.connect(where)
+        return s.getsockname()[0]

@@ -1,0 +1,142 @@
+"""Settings of one ESPHome satellite: a TOML file outside the repo (``config.example.toml``). Every problem is listed at once, and
+secrets are named by environment variable, never written in the file."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from librarian_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
+from librarian_voice.speakerid.policy import Tier
+from librarian_voice.transport import Speaker
+
+CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
+DEFAULT_PATH = "~/.config/librarian/esphome-satellite.toml"
+_KEYS = {
+    "device": {"host", "port", "key_env", "wake_word", "audio_port"},
+    "wake_words": None,  # wake word id -> account, checked below
+    "room": {"name", "kind", "account"},
+    "core": None,  # checked by ``core_section``
+    "stt": {"host", "port", "language"},
+    "tts": {"host", "port", "voice", "sample_rate"},
+    "listening": {"listen_s", "conversation_max_s", "models_dir"},
+    "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    host: str
+    port: int
+    key_env: str | None
+    wake_words: dict[str, str]  # id -> the account it speaks for; empty: leave the device's own choice alone
+    audio_port: int
+    room: str
+    private: bool
+    account: str
+    core: CoreConfig
+    stt: Endpoint
+    stt_language: str
+    tts: Endpoint
+    tts_voice: str | None
+    tts_sample_rate: int
+    listen_s: float
+    conversation_max_s: float
+    vad_model: Path
+    target_words: int
+    detail_words: int
+    stream_first_sentence: bool
+    speaker: str | None  # an output of this computer that speaks in place of the device
+
+    def speakers(self) -> list[Speaker]:
+        """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
+        limit; this side only lowers."""
+        tier = Tier.ADULT if self.private else Tier.RESTRICTED
+        return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values()))]
+
+    def who_line(self) -> str:
+        if self.private:
+            words = "".join(f", after {w!r} as {a!r}" for w, a in self.wake_words.items() if a != self.account)
+            return (f"PRIVATE ROOM: whoever speaks is treated as {self.account!r}{words}, with that person's memory and "
+                    "permissions. A wake word is a label, not a lock: use this only where everyone may be each of them.")
+        return "SHARED ROOM: nobody is identified here, so every speaker gets guest permissions only."
+
+
+def parse_config(raw: dict[str, Any]) -> Config:
+    errors: list[str] = []
+    if unknown := sorted(set(raw) - set(_KEYS)):
+        errors.append(f"unknown section(s): {', '.join(unknown)}")
+    t: dict[str, dict[str, Any]] = {}
+    for name, allowed in _KEYS.items():
+        section = raw.get(name, {})
+        if not isinstance(section, dict):
+            errors.append(f"[{name}] must be a table")
+            section = {}
+        elif allowed is not None and (extra := sorted(set(section) - allowed)):
+            errors.append(f"[{name}] unknown key(s): {', '.join(extra)}")
+        t[name] = section
+    dev, room, listening, reply = t["device"], t["room"], t["listening"], t["reply"]
+    host = str(dev.get("host") or "").strip()
+    if not host:
+        errors.append("[device] host is required: the device's name on the network, such as home-assistant-voice-xxxxxx.local")
+    elif not on_house_network(f"http://{host}"):
+        errors.append("[device] host is not on the house network")
+    kind = str(room.get("kind") or "").strip().lower()
+    if kind not in ("private", "shared"):  # no default: whether every speaker is treated as one person must be a decision
+        errors.append("[room] kind must be \"private\" (whoever speaks is treated as [room] account) or \"shared\" (guests only)")
+    account = str(room.get("account") or "").strip()
+    if not account or account != account.lower() or len(account) > 128:
+        errors.append("[room] account is required: the lowercase account name of this device's entry in the core's attested_accounts")
+    word = str(dev.get("wake_word") or "").strip()
+    wake_words = {str(k): str(v).strip() for k, v in t["wake_words"].items()}
+    if word and wake_words:
+        errors.append("[device] wake_word and [wake_words] cannot both be set")
+    elif word:
+        wake_words = {word: account}
+    for w, a in wake_words.items():
+        if not a or a != a.lower() or len(a) > 128:
+            errors.append(f"[wake_words] {w} must be a lowercase account name from this device's entry in the core's attested_accounts")
+    name = str(room.get("name") or "").strip()
+    if not name:
+        errors.append("[room] name is required")
+    core = core_section(raw, errors)
+    if core is None and "core" not in raw:
+        errors.append("[core] is required")
+    stt, tts = endpoint(t, "stt", errors), endpoint(t, "tts", errors)
+    port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
+    audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
+    rate = number(t["tts"], "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
+    listen = number(listening, "listen_s", "[listening] listen_s", 7.0, float, errors, positive=True)
+    longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
+    words = {}
+    for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
+        words[key] = number(reply, key, f"[reply] {key}", default, int, errors, positive=True)
+        if not 5 <= words[key] <= 2000:  # the core refuses a turn that says anything else
+            errors.append(f"[reply] {key} must be between 5 and 2000")
+    stream = flag(reply, "stream_first_sentence", "[reply] stream_first_sentence", True, errors)
+    if errors or core is None:
+        raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
+    return Config(
+        host=host, port=port, key_env=str(dev.get("key_env") or "") or None, wake_words=wake_words,
+        audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=stt,
+        stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
+        tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest,
+        vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
+        target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream,
+        speaker=str(reply.get("speaker") or "").strip() or None)
+
+
+def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:
+    env = os.environ if environ is None else environ
+    p = Path(path or env.get(CONFIG_ENV) or DEFAULT_PATH).expanduser()
+    try:
+        raw = tomllib.loads(p.read_text())
+    except OSError as e:
+        raise ConfigError(f"cannot read {p}: {e.strerror} (copy config.example.toml there)") from e
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{p} is not valid TOML: {e}") from e
+    return parse_config(raw)
