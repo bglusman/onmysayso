@@ -42,6 +42,11 @@ class TurnDecision:
         return self.access.reason == _LOWERED_TO_TEEN
 
     @property
+    def lowered(self) -> bool:
+        """The gateway lowered this account for this turn, mostly because the voice did not match its holder."""
+        return self.access.reason in (_LOWERED_TO_TEEN, _LOWERED_TO_RESTRICTED)
+
+    @property
     def own_private_reader(self) -> bool:
         """A teen reads their own private memory; an adult account lowered to teen for one turn does not."""
         return self.profile == ProfileName.TEEN and not self.lowered_adult
@@ -94,6 +99,7 @@ class TurnDecision:
 # An adult account lowered to teen for this turn: it gets the teen's limits, not a teen's right to read this account's
 # private memory (which would be more than the adult attestation itself grants).
 _LOWERED_TO_TEEN = "gateway_limit"
+_LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 
 def _gateway_access(*, speaker: SlotView, guest_hint: bool, limit: str | None) -> TurnAccess:
@@ -112,7 +118,7 @@ def _gateway_access(*, speaker: SlotView, guest_hint: bool, limit: str | None) -
             elif limit == "restricted":
                 caps &= PROFILES[ProfileName.UNKNOWN.value]
                 if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
-                    prof = ProfileName.CHILD
+                    prof, reason = ProfileName.CHILD, _LOWERED_TO_RESTRICTED
             restricted = limit == "restricted" or prof in (ProfileName.CHILD, ProfileName.UNKNOWN)
             dp = DeviceProfile.CHILD if restricted else DeviceProfile.SHARED
             if prof == ProfileName.TEEN:

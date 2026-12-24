@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -467,6 +468,14 @@ def _parse_recipes(raw: Any) -> RecipesConfig | None:
 
 
 @dataclass(frozen=True)
+class PersonStyle:
+    """How one person is talked to. A preference: it never grants or takes away a permission."""
+
+    style: str = ""  # added to the model's instructions, in the household's own words
+    ask_first: bool = False  # ask what they think before telling them, until they turn it off for a while
+
+
+@dataclass(frozen=True)
 class HouseholdConfig:
     """Validated top-level household configuration."""
 
@@ -482,6 +491,8 @@ class HouseholdConfig:
     memory: MemoryConfig | None = None
     announce: CoreAnnounceConfig | None = None
     programs: ProgramsConfig | None = None
+    language: str | None = "English"  # the language of every reply; None = answer in the language of the question
+    people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
     debug: DebugConfig = field(default_factory=DebugConfig)
@@ -662,6 +673,36 @@ def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAcco
     return out
 
 
+def _parse_language(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not re.fullmatch(r"[^\W\d_][^\W\d_ ()-]*(?:[ -][^\W\d_ ()-]+){0,3}", raw.strip()) or len(raw) > 40:
+        raise ValueError('language must be the name of a language, such as "English", or null to answer in the language of the question')
+    return raw.strip()
+
+
+def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("people must be an object of person name to settings")
+    out: dict[str, PersonStyle] = {}
+    for name, spec in raw.items():
+        if name not in known:
+            raise ValueError(f"people: {name!r} is not the person of any device or attested account")
+        if not isinstance(spec, dict):
+            raise ValueError(f"people.{name} must be an object")
+        if extra := set(spec) - {"style", "ask_first"}:
+            raise ValueError(f"people.{name}: unknown key(s): {sorted(extra)}")
+        style, ask_first = spec.get("style", ""), spec.get("ask_first", False)
+        if not isinstance(style, str) or len(style) > 1000:
+            raise ValueError(f"people.{name}.style must be text of at most 1000 characters")
+        if not isinstance(ask_first, bool):
+            raise ValueError(f"people.{name}.ask_first must be boolean")
+        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first)
+    return out
+
+
 def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = None) -> HouseholdConfig:
     """Validate a decoded household JSON object into a ``HouseholdConfig``. ``environ`` defaults to ``os.environ``."""
     env = os.environ if environ is None else environ
@@ -680,6 +721,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     recipes = _parse_recipes(raw.get("recipes"))
     debug = _parse_debug(raw.get("debug"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
+    language = _parse_language(raw.get("language", "English"))
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
         raise ValueError("questions_judge must be local or gemini-decision-2")
@@ -722,6 +764,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
             gateway=is_gateway,
             attested_accounts=attested,
         ))
+
+    people = _parse_people(raw.get("people"), known={d.user for d in devices if d.user}
+                           | {a.person for d in devices for a in d.attested_accounts.values()})
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
     hosted_raw = raw.get("hosted")
@@ -779,6 +824,8 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         media=media,
         recipes=recipes,
         wait_line_after_s=wait_line_after_s,
+        language=language,
+        people=people,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
         debug=debug,

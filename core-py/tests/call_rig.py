@@ -271,7 +271,7 @@ class Call:
 @asynccontextmanager
 async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAssistant | None = None,
                      library: Library | None = None, music: dict[str, Any] | None = None, before: Callable[[Any], None] | None = None,
-                     caps: str | list[str] | None = "all", llm_key: str | None = None, **extra: Any) -> AsyncIterator[tuple[Call, HomeAssistant, Server]]:
+                     caps: str | list[str] | None = "all", accounts: dict[str, Any] | None = None, llm_key: str | None = None, **extra: Any) -> AsyncIterator[tuple[Call, HomeAssistant, Server]]:
     """``model(request body)`` returns what the model streams for one completion. ``caps=None``: the default grant (no locks)."""
     ha = ha or HomeAssistant()
     llm = Server(lambda method, path, body: model(body))
@@ -279,7 +279,7 @@ async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAs
         "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 8.0,
         "devices": [{"device_id": "gw", "token_sha256": hashlib.sha256(b"gw-tok").hexdigest(), "user": None, "ceiling": "unknown",
                      "gateway": True, "attested_accounts": {ALICE: {"person": "Alice", "ceiling": "adult",
-                                                                         **({"caps": caps} if caps is not None else {})}}}],
+                                                                         **({"caps": caps} if caps is not None else {})}, **(accounts or {})}}],
         "llm": {"url": f"{llm.url}/v1", "model": "stub", **({"api_key_env": "LLM_T"} if llm_key else {})},
         "ha": {"url": ha.url, "token": "ha-secret-token", "dry_run": False, "home_tool": True, "home_refresh_s": 60.0}, **extra}
     if library is not None or music is not None:

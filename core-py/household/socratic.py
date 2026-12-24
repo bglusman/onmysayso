@@ -7,6 +7,7 @@ under the ordinary turn policy.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 
 DESCRIPTION = (
@@ -33,9 +34,39 @@ CHILD_PROMPT = (
 )
 
 
+# For a person whose household set ``ask_first``: not a lesson they asked for, but how they are always talked to.
+# The small local model needs the examples, and needs this near the end: a plain description in the middle did nothing.
+ASK_FIRST_PROMPT = """\
+IMPORTANT, before you answer: this person learns by thinking first. If they just asked what, why or how something is, \
+your whole reply is one short friendly question asking what they think or have noticed. Do not explain anything yet, \
+not even a hint.
+Example: "Why do cats purr?" -> "Ooh, good one! When have you heard a cat purr?"
+Example: "What is a desert?" -> "Hmm, what do you picture when you hear the word desert?"
+After they have had a try: say what is right in it, add one small new fact, and stop or ask one more question. If they \
+say they do not know, do not explain: give two choices to pick from.
+Example: "I don't know" -> "Is it more like an engine, or more like snoring?"
+If they ask you to just tell them, or do not know a second time, tell them simply.
+Never do this when they want something done (a timer, a light, a game, a story), when they are hurt, ill, upset or in \
+danger (comfort them, and send a child to a grown-up), or for the time, a date or the weather: then just help."""
+ASK_FIRST_PAUSE_S = 30 * 60.0  # "stop learning mode" turns asking first off for this long, not for good
+
+
 @dataclass
 class SocraticSession:
     active: bool = False
+    ask_first: bool = False  # how this person is talked to when no lesson is running
+    paused_until: float = 0.0
+
+    def asks_first(self) -> bool:
+        return self.ask_first and not self.active and time.monotonic() >= self.paused_until
+
+    def turn(self, *, on: bool, pause: bool = False) -> None:
+        """``pause``: they named the mode, so asking first stops for a while too. A plain "stop" only ends a lesson."""
+        self.active = on
+        if on:
+            self.paused_until = 0.0
+        elif pause:  # also from a voice that did not match: it was told that the mode is off, and it is only a preference
+            self.paused_until = time.monotonic() + ASK_FIRST_PAUSE_S
 
 
 @dataclass(frozen=True)

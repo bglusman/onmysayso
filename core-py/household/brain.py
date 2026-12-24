@@ -69,7 +69,7 @@ from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_q
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skills import capability_prompt, skill_listing
-from household.socratic import CHILD_PROMPT, PROMPT, SocraticSession, directive
+from household.socratic import ASK_FIRST_PROMPT, CHILD_PROMPT, PROMPT, SocraticSession, directive
 from household.reviews import review_sink
 from household.timers import (
     DEVICE_OWNER,
@@ -107,6 +107,8 @@ class _AssistantAdapter:
         questions: RoomQuestions | None = None,
         questions_judge: DecisionQuestionsJudge | None = None,
         socratic: SocraticSession | None = None,
+        language: str | None = None,
+        style: str = "",
         listening: ListeningRequest | None = None,
         fixed_listening: bool = False,
         listening_mode: str | None = None,
@@ -133,6 +135,8 @@ class _AssistantAdapter:
         self.questions = questions
         self.questions_judge = questions_judge
         self.socratic = socratic
+        self.language = language  # of every reply; None: the language of the question
+        self.style = style  # how the person of this turn is talked to
         self.listening = listening
         self.fixed_listening = fixed_listening  # a voice device that does not say how it listens: nobody can change it by asking
         self.listening_mode = listening_mode  # what the voice call reports it is doing now (None: not a voice call)
@@ -154,6 +158,9 @@ class _AssistantAdapter:
 NO_EMPTY_PROMISES = ("Never say that you will do something later, or go on doing it, unless a tool call of this turn has set that up: "
                      "a timer only announces, run_program acts.")
 
+ONE_LANGUAGE = ("Reply only in {language}. The household speaks only {language}, so words in another language are a mishearing: answer them "
+                "in {language}, or ask in {language} what they said. You may still say a foreign word when asked how to say it.")
+
 # After one of these, "it" is no longer the light of an earlier turn. The routes without a model run them too.
 _NOT_THE_HOME = frozenset({MEDIA_TOOL, "recipe", "questions_game", "set_listening_mode"})
 
@@ -167,6 +174,7 @@ class _TurnLog:
     notes: list[str] = field(default_factory=list)
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
     socratic_action: str | None = None
+    socratic_named: bool = False  # "stop learning mode", not a plain "stop"
     private_context: bool = False
     facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
     running: tuple[str, dict[str, Any]] | None = None  # the tool call that has not answered yet
@@ -336,7 +344,7 @@ class HouseholdAgent(Agent):
         if mode_directive is not None:
             assert socratic is not None
             if mode_directive.action == "stop":
-                turn_log.socratic_action = "stop"
+                turn_log.socratic_action, turn_log.socratic_named = "stop", not mode_directive.generic
                 turn_log.route["tools"] = []
                 yield f"Socratic dialogue is off. {review_notice}".strip()
                 return
@@ -644,7 +652,12 @@ class HouseholdAgent(Agent):
              + (" " + extra if (extra := capability_prompt(names)) else "")
              + (f"\n\n{NO_EMPTY_PROMISES} {prog.note(words=not decision.lowered_adult, zone=decision.memory_zone)}"
                 if prog is not None and prog.goes_on is not None and PROGRAM_TOOL in names else "")
-             + ("\n\n" + READ_NOW.format(now="; ".join(now)) if now else "")},
+             + ("\n\n" + READ_NOW.format(now="; ".join(now)) if now else "")
+             # These come last: a small model does not follow them from the middle.
+             + (f"\n\nHow this person wants to be talked to: {style}" if (style := getattr(self.assistant, "style", "")) else "")
+             + (f"\n\n{ASK_FIRST_PROMPT}" if socratic is not None and socratic.asks_first() and not socratic_starting
+                and not (game is not None and game.active()) else "")
+             + (("\n\n" + ONE_LANGUAGE.format(language=language)) if (language := getattr(self.assistant, "language", None)) else "")},
             {"role": "user", "content": command},
         ]
         turn_log.route["tools"] = []
@@ -900,6 +913,7 @@ class HouseholdBrain:
         self._cfg = cfg
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
+        self._language, self._people = cfg.language, dict(cfg.people)
         self._roster: Roster | None = None
         self._zone_registry: ZoneRegistry | None = None
         self._zone_policies: dict[str, MemoryPolicy] = {}
@@ -1025,6 +1039,9 @@ class HouseholdBrain:
             if rec.gateway:
                 resolved_accts = resolve_gateway_accounts(rec.attested_accounts, roster)
                 resolved_records[dev_id] = replace(rec, attested_accounts=resolved_accts)
+                for acct, spec in rec.attested_accounts.items():  # a turn knows them by the roster's name from here on
+                    if spec.person in self._cfg.people:
+                        self._people[resolved_accts[acct].person] = self._cfg.people[spec.person]
             else:
                 resolved_records[dev_id] = rec
         self._records = resolved_records
@@ -1396,6 +1413,10 @@ class HouseholdBrain:
         socratic_session = (state.socratic_sessions.setdefault(conversation_key, SocraticSession())
                             if decision.person is not None and not decision.guest
                             and decision.allows(Cap.LOCAL_ANSWER) else None)
+        person_style = (self._people.get(decision.person)
+                        if decision.person is not None and not decision.guest and not decision.lowered else None)
+        if socratic_session is not None:
+            socratic_session.ask_first = person_style is not None and person_style.ask_first
 
         if rec is not None and rec.gateway:
             if acct is not None and decision.person is not None and not decision.guest:
@@ -1482,6 +1503,8 @@ class HouseholdBrain:
             questions=room_questions,
             questions_judge=self._questions_judge,
             socratic=socratic_session,
+            language=self._language,
+            style=person_style.style if person_style is not None else "",
             listening=listening_request,
             fixed_listening=rec is not None and rec.gateway and listening_mode is None,
             listening_mode=listening_mode if rec is not None and rec.gateway else None,
@@ -1712,7 +1735,7 @@ class HouseholdBrain:
         # Commit dialogue state only after a completed turn, on the event loop.
         if socratic_session is not None and still_valid() and not cancel.is_set():
             if turn_log.socratic_action is not None:
-                socratic_session.active = turn_log.socratic_action == "start"
+                socratic_session.turn(on=turn_log.socratic_action == "start", pause=turn_log.socratic_named)
             elif room_questions is not None and room_questions.active():
                 socratic_session.active = False
 
