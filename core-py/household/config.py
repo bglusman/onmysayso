@@ -380,6 +380,7 @@ class MediaSettings:
 @dataclass(frozen=True)
 class RecipesConfig:
     api_key: str = field(default="1", repr=False)  # TheMealDB's published test key
+    file: Path | None = None  # the household's own recipes, looked in first
 
 
 _MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases"})
@@ -450,8 +451,8 @@ def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | Non
 def _parse_recipes(raw: Any) -> RecipesConfig | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {"enabled", "backend", "api_key"}:
-        raise ValueError("recipes must be an object with enabled, backend, api_key")
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "backend", "api_key", "file"}:
+        raise ValueError("recipes must be an object with enabled, backend, api_key, file")
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError("recipes.enabled must be boolean")
@@ -459,7 +460,10 @@ def _parse_recipes(raw: Any) -> RecipesConfig | None:
         raise ValueError("recipes.backend must be 'themealdb'")
     if not enabled:
         return None
-    return RecipesConfig(api_key=str(raw.get("api_key") or "1"))
+    file = raw.get("file")
+    if file is not None and (not isinstance(file, str) or not file.strip()):
+        raise ValueError("recipes.file must be the path of a JSON file with the household's recipes")
+    return RecipesConfig(api_key=str(raw.get("api_key") or "1"), file=Path(file).expanduser() if file else None)
 
 
 @dataclass(frozen=True)

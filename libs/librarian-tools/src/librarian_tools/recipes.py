@@ -8,18 +8,26 @@ a private turn or to a child, and the dispatcher refuses it there too. No connec
 The tool keeps no per-person state: each step call carries the recipe id and the step number. The core's recipe route
 (``household/recipe_route.py``) keeps a short-lived cursor per device, account and tier so a plain "next step" knows where
 it is; when the model calls the tool itself it reads both from the conversation (a step result says "step 2 of 5").
+
+``file``: the household's own recipes, a JSON list of ``{"name", "also": [other names], "ingredients": [...], "steps": [...]}``.
+They are looked in first, a match there asks nobody outside, and a change to the file counts from the next question on.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import urllib.parse
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("librarian_tools.recipes")
 
 RECIPE_TOOL = "recipe"
 HOST = "https://www.themealdb.com/api/json/v1"
@@ -27,10 +35,22 @@ MAX_BODY = 200_000
 STEP_SPLIT_WORDS = 60  # a paragraph longer than this is regrouped into shorter spoken steps
 STEP_TARGET_WORDS = 45
 _ID = re.compile(r"\d{1,10}")
+_WORD = re.compile(r"[^\W_]+")
+_PLURAL = re.compile(r"ies?$|(?<=o)es?$|(?<=[sc]h)es$|s$")
+_FILLER = frozenset({"a", "an", "the", "of", "with", "and", "for", "recipe", "recipes"})
+# Words about size or praise that no dish needs in its name: left out when nothing is found with them.
+_LOOSE = frozenset({"mini", "miniature", "small", "little", "tiny", "big", "large", "easy", "simple", "quick", "fast", "best", "good",
+                    "homemade", "classic", "basic", "traditional", "healthy", "party"})
 _KEY = re.compile(r"[A-Za-z0-9]{1,40}")
 # a numbered-list marker ("3." or "Step 3:"), never a leading quantity such as "350 degrees" or "1/2 cup"
 _NUMBERING = re.compile(r"^\s*(?:step\s+\d+\s*[.:)\-]*|\d+\s*[.:)\-]+)\s+", re.IGNORECASE)
 _STEP_HEADER = re.compile(r"^\s*(?:step\s*)?\d+\s*[.:)\-]*\s*$", re.IGNORECASE)
+
+
+def _words(text: str) -> frozenset[str]:
+    """The words of a dish's name that tell it from others, singular and plural alike."""
+    return frozenset(_PLURAL.sub(lambda m: "y" if m[0].startswith("ie") else "", w) if len(w) > 3 else w
+                     for w in _WORD.findall(text.lower()) if w not in _FILLER)
 
 
 @dataclass(frozen=True)
@@ -79,6 +99,28 @@ def parse_recipe(meal: Mapping[str, Any]) -> Recipe | None:
                   str(meal.get("strCategory") or ""), tuple(items), split_steps(str(meal.get("strInstructions") or "")))
 
 
+def load_household(path: Path) -> dict[str, tuple[Recipe, tuple[frozenset[str], ...]]]:
+    """The household's recipes by id, each with the names it is found by. An id comes from the name, so it stays the same when
+    the file changes, and starts with 0, which TheMealDB's never do."""
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, list):
+        raise ValueError("it must be a list of recipes")
+    out = {}
+    for i, r in enumerate(raw):
+        name = r.get("name") if isinstance(r, dict) else None
+        parts = [r.get(k, []) for k in ("also", "ingredients", "steps")] if isinstance(r, dict) else []
+        if (not isinstance(name, str) or not name.strip() or set(r) - {"name", "also", "ingredients", "steps"}
+                or not all(isinstance(p, list) and all(isinstance(x, str) and x.strip() for x in p) for p in parts)
+                or not parts[1] or not parts[2]):
+            raise ValueError(f"recipe {i + 1} needs a name, ingredients and steps (lists of text), and may have also (other names)")
+        also, ingredients, steps = parts
+        rid = f"0{zlib.crc32(name.strip().lower().encode()) % 10**9}"
+        if rid in out:
+            raise ValueError(f"recipe {i + 1} has the name of an earlier one")
+        out[rid] = (Recipe(rid, name.strip(), "", "", tuple(ingredients), tuple(steps)), tuple(_words(n) for n in (name, *also)))
+    return out
+
+
 def recipe_schema() -> dict[str, Any]:
     return {"type": "function", "function": {
         "name": RECIPE_TOOL,
@@ -101,6 +143,9 @@ def recipe_schema() -> dict[str, Any]:
 class RecipeTool:
     api_key: str = field(default="1", repr=False)
     cache_size: int = 32
+    file: Path | None = None
+    _house: dict[str, tuple[Recipe, tuple[frozenset[str], ...]]] = field(default_factory=dict)
+    _house_at: int | None = None
     _cache: OrderedDict[str, Recipe] = field(default_factory=OrderedDict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -111,6 +156,29 @@ class RecipeTool:
     def schema(self) -> dict[str, Any]:
         return recipe_schema()
 
+    def _household(self) -> dict[str, tuple[Recipe, tuple[frozenset[str], ...]]]:
+        """The household's own recipes as the file is now. A file that cannot be read leaves what was known, with a log line."""
+        if self.file is None:
+            return {}
+        with self._lock:
+            try:
+                changed = self.file.stat().st_mtime_ns
+                if changed != self._house_at:
+                    self._house = load_household(self.file)
+                    self._house_at = changed
+            except (OSError, ValueError) as e:
+                log.error("cannot read the household's recipes at %s: %s", self.file, e)
+            return self._house
+
+    def _own(self, wanted: frozenset[str], *, by_ingredient: bool = False) -> list[dict[str, str]]:
+        """The household's recipes that fit, one named exactly so first."""
+        fits = []
+        for rid, (r, names) in self._household().items():
+            texts = [_words(i) for i in r.ingredients] if by_ingredient else names
+            if wanted and any(wanted <= t for t in texts):
+                fits.append((wanted not in texts, {"id": rid, "name": r.name, "area": ""}))
+        return [hit for _, hit in sorted(fits, key=lambda f: f[0])][:4]
+
     def _get(self, opener: Callable[..., Any], endpoint: str, param: str, value: str) -> list[dict[str, Any]]:
         url = f"{HOST}/{self.api_key}/{endpoint}.php?{param}={urllib.parse.quote(value, safe='')}"
         with opener(url, timeout=8) as r:
@@ -119,6 +187,9 @@ class RecipeTool:
         return [m for m in meals if isinstance(m, dict)] if isinstance(meals, list) else []
 
     def _recipe(self, opener: Callable[..., Any], rid: str) -> Recipe | None:
+        if rid.startswith("0"):
+            own = self._household().get(rid)
+            return own[0] if own is not None else None
         with self._lock:
             if rid in self._cache:
                 self._cache.move_to_end(rid)
@@ -154,15 +225,27 @@ class RecipeTool:
         query = str(args.get("query") or "").strip()[:100]
         if not query:
             return "error: missing argument(s) ['query']"
-        if args.get("by") == "ingredient":
+        by_ingredient, shorter = args.get("by") == "ingredient", " ".join(w for w in query.split() if w.lower() not in _LOOSE)
+        if own := self._own(_words(query), by_ingredient=by_ingredient):
+            return self._found(own)
+        if by_ingredient:
             meals = self._get(opener, "filter", "i", re.sub(r"\s+", "_", query.lower()))
         else:
             meals = self._get(opener, "search", "s", query)
+            if not meals and shorter and shorter != query:
+                if own := self._own(_words(shorter)):
+                    return self._found(own)
+                meals = self._get(opener, "search", "s", shorter)
         hits = [{"id": str(m["idMeal"]), "name": str(m.get("strMeal") or ""),
                  "area": str(m.get("strArea") or m.get("strCountry") or "")}
                 for m in meals if _ID.fullmatch(str(m.get("idMeal") or ""))][:4]
         if not hits:
-            return f"No recipes found for {query!r}."
+            return (f"No recipes found for {query!r}. This is a small collection: say so, and look on the web for one with web_search "
+                    "if you have it, or offer to.")
+        return self._found(hits)
+
+    @staticmethod
+    def _found(hits: list[dict[str, str]]) -> str:
         return json.dumps({"results": hits, "next": "say the names; on a choice call action=ingredients with its id"})
 
     @staticmethod

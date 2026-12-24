@@ -178,9 +178,9 @@ def run_recipe_ask(ask: RecipeAsk, call: Callable[[dict[str, object]], str], cur
         try:
             hits = json.loads(out)["results"]
         except (ValueError, KeyError, TypeError):
-            return f"I couldn't find a recipe for {query}."
+            return f"I couldn't find a recipe for {query} in my collection. Should I look on the web?"
         if not hits:
-            return f"I couldn't find a recipe for {query}."
+            return f"I couldn't find a recipe for {query} in my collection. Should I look on the web?"
         more = [h["name"] for h in hits[1:3] if isinstance(h, dict) and h.get("name")]
         return ingredients(str(hits[0]["id"]), f" Other matches: {', '.join(more)}." if more else "")
 

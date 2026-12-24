@@ -124,7 +124,7 @@ def test_nothing_found_is_said_plainly(tmp_path: Path) -> None:
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     out = run_recipe_ask(recipe_directive("find me a recipe for moonrock stew"),
                          lambda a: dispatch_tool(RECIPE_TOOL, a, ctx, decision=dec), RecipeCursors(), KEY)
-    assert out == "I couldn't find a recipe for moonrock stew."
+    assert out == "I couldn't find a recipe for moonrock stew in my collection. Should I look on the web?"
 
 
 # ------------------------------------------------------------------------------------ over the websocket

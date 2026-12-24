@@ -966,7 +966,7 @@ class HouseholdBrain:
                       SpotifyClient(media_cfg.spotify.client_id, media_cfg.spotify.client_secret, media_cfg.spotify.market)
                       if media_cfg.spotify is not None else None)
             if media_cfg is not None else None)
-        self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key) if cfg.recipes is not None else None
+        self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key, file=cfg.recipes.file) if cfg.recipes is not None else None
         self._recipe_cursors = RecipeCursors()
         self._home_stop: threading.Event | None = None
         self._home_thread: threading.Thread | None = None

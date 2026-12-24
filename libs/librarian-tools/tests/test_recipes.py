@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,7 @@ def test_search_by_ingredient_uses_the_filter_endpoint():
 
 def test_no_match_says_so():
     o = Opener(search="themealdb_search_none.json")
-    assert RecipeTool().run({"action": "search", "query": "zzzzqq"}, opener=o) == "No recipes found for 'zzzzqq'."
+    assert RecipeTool().run({"action": "search", "query": "zzzzqq"}, opener=o).startswith("No recipes found for 'zzzzqq'.")
 
 
 def test_ingredients_come_first_with_counts_and_a_pointer_to_step_one():
@@ -106,3 +107,84 @@ def test_split_steps_drops_numbering_and_headers_and_regroups_long_paragraphs():
 def test_split_steps_keeps_leading_quantities_and_temperatures():
     text = "350 degrees is the oven.\r\n2 tbsp oil goes in.\r\n1/2 cup milk next.\r\n450g flour too."
     assert split_steps(text) == ("350 degrees is the oven.", "2 tbsp oil goes in.", "1/2 cup milk next.", "450g flour too.")
+
+
+OWN = [{"name": "Mini meatballs", "also": ["little beef balls"], "ingredients": ["1 pound ground beef", "1 egg"], "steps": ["Mix.", "Bake."]},
+       {"name": "Pancakes", "ingredients": ["flour"], "steps": ["Fry."]}]
+
+
+def own(tmp_path, recipes=OWN):
+    path = tmp_path / "recipes.json"
+    path.write_text(json.dumps(recipes))
+    return RecipeTool(file=path)
+
+
+@pytest.mark.parametrize("query", ["mini meatballs", "Meatball", "beef balls"])
+def test_the_households_own_recipe_is_found_first_and_nothing_is_asked_outside(tmp_path, query):
+    t, o = own(tmp_path), Opener()
+    (hit,) = json.loads(t.run({"action": "search", "query": query}, opener=o))["results"]
+    assert hit["name"] == "Mini meatballs"
+    assert "1 pound ground beef; 1 egg" in t.run({"action": "ingredients", "id": hit["id"]}, opener=o)
+    assert t.run({"action": "step", "id": hit["id"], "n": 2}, opener=o) == "Step 2 of 2: Bake. That is the last step."
+    assert o.urls == []
+
+
+def test_a_recipe_keeps_its_id_when_the_file_changes(tmp_path):
+    t = own(tmp_path)
+    ask = {"action": "search", "query": "pancakes"}
+    (before,) = json.loads(t.run(ask, opener=Opener()))["results"]
+    t.file.write_text(json.dumps([{"name": "Soup", "ingredients": ["water"], "steps": ["Boil."]}, *OWN]))
+    os.utime(t.file, ns=(1, 1))
+    assert json.loads(t.run(ask, opener=Opener()))["results"] == [before]
+
+
+def test_the_collection_is_asked_with_every_word_before_an_own_recipe_that_fits_loosely(tmp_path):
+    t, found, none = own(tmp_path), Opener(search="themealdb_search_arrabiata.json"), Opener(search="themealdb_search_none.json")
+    ask = {"action": "search", "query": "easy pancakes"}
+    assert "Arrabiata" in t.run(ask, opener=found)
+    assert "Pancakes" in t.run(ask, opener=none) and len(none.urls) == 1
+
+
+def test_the_dish_with_exactly_that_name_comes_first(tmp_path):
+    more = [{"name": f"{k} meatballs", "ingredients": ["beef"], "steps": ["Fry."]} for k in ("Swedish", "Turkey", "Italian", "BBQ")]
+    t = own(tmp_path, [*more, {"name": "Meatballs", "ingredients": ["beef"], "steps": ["Fry."]}])
+    assert json.loads(t.run({"action": "search", "query": "meatballs"}, opener=Opener()))["results"][0]["name"] == "Meatballs"
+
+
+@pytest.mark.parametrize("name, query", [("Mashed potato", "mashed potatoes"), ("Berry pie", "berries pie"), ("Cookies", "cookie"),
+                                         ("Tomato soup", "tomatoes soup"), ("Cheese sandwiches", "cheese sandwich")])
+def test_singular_and_plural_are_the_same(tmp_path, name, query):
+    t = own(tmp_path, [{"name": name, "ingredients": ["x"], "steps": ["y"]}])
+    assert name in t.run({"action": "search", "query": query}, opener=Opener())
+
+
+def test_own_recipes_are_found_by_an_ingredient(tmp_path):
+    assert "Mini meatballs" in own(tmp_path).run({"action": "search", "query": "ground beef", "by": "ingredient"}, opener=Opener())
+
+
+def test_another_dish_still_goes_to_the_collection(tmp_path):
+    out = json.loads(own(tmp_path).run({"action": "search", "query": "arrabiata"}, opener=ARR))
+    assert out["results"][0]["id"] == "90001"
+
+
+def test_a_changed_file_counts_at_once_and_a_broken_one_keeps_what_was_known(tmp_path, caplog):
+    t, o = own(tmp_path, []), Opener(search="themealdb_search_none.json")
+    ask = {"action": "search", "query": "pancakes"}
+    assert t.run(ask, opener=o).startswith("No recipes found")
+    for n, (text, logged) in enumerate(((json.dumps(OWN), False), ("{", True), ('[{"name": "x", "steps": "Fry."}]', True),
+                                         ('[{"name": "x", "ingredient": ["y"], "steps": ["z"]}]', True), (json.dumps([OWN[1]] * 2), True)), 1):
+        t.file.write_text(text)
+        os.utime(t.file, ns=(n, n))
+        caplog.clear()
+        assert "Pancakes" in t.run(ask, opener=o) and bool(caplog.records) is logged
+
+
+def test_a_word_about_size_is_left_out_when_nothing_is_found_with_it():
+    class Picky(Opener):
+        def __call__(self, url, timeout=0):
+            self.by_endpoint = {"search": "themealdb_search_none.json" if "mini" in url else "themealdb_search_arrabiata.json"}
+            return super().__call__(url, timeout)
+
+    o = Picky()
+    assert "Arrabiata" in RecipeTool().run({"action": "search", "query": "mini arrabiata"}, opener=o)
+    assert [u.rsplit("=", 1)[1] for u in o.urls] == ["mini%20arrabiata", "arrabiata"]
