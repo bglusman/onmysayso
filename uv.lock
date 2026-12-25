@@ -585,6 +585,7 @@ dependencies = [
     { name = "librarian-voice" },
     { name = "numpy" },
     { name = "sounddevice" },
+    { name = "soundfile" },
 ]
 
 [package.dev-dependencies]
@@ -599,6 +600,7 @@ requires-dist = [
     { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "sounddevice", specifier = ">=0.5.6" },
+    { name = "soundfile", specifier = ">=0.14.0" },
 ]
 
 [package.metadata.requires-dev]

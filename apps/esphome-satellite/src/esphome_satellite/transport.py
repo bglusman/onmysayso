@@ -113,7 +113,7 @@ class EspTransport(Transport):
         if not self.device.up:
             raise ConnectionError("the voice device is not connected")
         was = self.phase
-        self._clip = clip = Clip(rate)
+        self._clip = clip = Clip(rate, flac=self.device.wants_flac)
         self._played.clear()
         url = self.server.offer(clip)
         go_on = self._go_on()

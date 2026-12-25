@@ -5,12 +5,22 @@ It fetches replies over real HTTP and "plays" them faster than real time (``spee
 from __future__ import annotations
 
 import asyncio
+import bisect
+import io
 import time
 from collections.abc import Callable
 from types import SimpleNamespace as NS
 
 import numpy as np
-from aioesphomeapi import MediaPlayerInfo, SwitchInfo, SwitchState, VoiceAssistantEventType as Ev
+import soundfile
+from aioesphomeapi import (
+    MediaPlayerFormatPurpose as For,
+    MediaPlayerInfo,
+    MediaPlayerSupportedFormat as Format,
+    SwitchInfo,
+    SwitchState,
+    VoiceAssistantEventType as Ev,
+)
 
 from esphome_satellite.config import Config, parse_config
 
@@ -39,11 +49,13 @@ def config(**sections) -> Config:
 class FakeDevice:
     """One device; ``client`` is what the code under test gets each time it connects."""
 
-    def __init__(self, *, speed: float = 4.0, busy: bool = False, fetches: bool = True) -> None:
+    def __init__(self, *, speed: float = 4.0, busy: bool = False, fetches: bool = True, satellite1: bool = False) -> None:
+        """``satellite1``: that firmware's names, and its player, which has no WAV decoder."""
+        self.satellite1 = satellite1
         self.speed, self.busy, self.fetches = speed, busy, fetches
         self.state, self.go_on = "IDLE", False
         self.events: list[Ev] = []
-        self.heard: list[bytes] = []  # WAV bodies, header removed
+        self.heard: list[bytes] = []  # the sound of each reply
         self.urls: list[str] = []
         self.words = ["hey_jarvis"]
         self.connects = self.runs = 0
@@ -65,6 +77,11 @@ class FakeDevice:
         return NS(name="fake-voice")
 
     async def list_entities_services(self):
+        if self.satellite1:
+            formats = [Format("flac", 48000, 1, For.ANNOUNCEMENT), Format("flac", 48000, 2, For.DEFAULT)]
+            return [SwitchInfo(key=3, object_id="wake_sound", name="Wake sound"),
+                    MediaPlayerInfo(key=1, object_id="media_player", name="Media Player", supported_formats=formats),
+                    SwitchInfo(key=2, object_id="mute_microphones", name="Mute Microphones")], []
         return [MediaPlayerInfo(key=1, object_id="media_player", name="Media Player"),
                 SwitchInfo(key=2, object_id="mute", name="Mute")], []
 
@@ -164,24 +181,49 @@ class FakeDevice:
             await self.wake(None)
 
     async def _fetch(self, url: str) -> None:
-        status, got = await fetch(url, lambda n: asyncio.sleep(n / 48000 / self.speed))
+        status, got, kind = await fetch(url, lambda n: asyncio.sleep(n / 48000 / self.speed))
+        assert self.satellite1 == (kind == "audio/flac")
+        if self.satellite1:
+            assert url.endswith(".flac"), "this device cannot play a WAV"
+            self.heard.append(from_flac(got)[0])
+            return
         assert status == 200 and got[:4] == b"RIFF" and got[40:44] == bytes(4)  # length unknown: it plays to the end
         self.heard.append(got[44:])
 
 
-async def fetch(url: str, pace: Callable = lambda n: asyncio.sleep(0)) -> tuple[int, bytes]:
+def from_flac(data: bytes) -> tuple[bytes, int]:
+    """Its sound and rate. It must not state its length (36 bits in its header). This reader fails on one that is too long, so the
+    right one is searched for."""
+    assert data[:4] == b"fLaC" and not data[21] & 15 and data[22:26] == bytes(4)
+    rate = int.from_bytes(data[18:21]) >> 4
+
+    def first(n: int) -> bytes | None:
+        try:
+            with soundfile.SoundFile(io.BytesIO(data[:22] + n.to_bytes(4) + data[26:])) as f:
+                got = f.read(n, dtype="int16")
+        except soundfile.LibsndfileError:
+            return None
+        return got.astype("<i2").tobytes() if len(got) == n else None
+
+    n = bisect.bisect_left(range(1, 60 * rate), True, key=lambda n: first(n) is None)
+    return first(n) or b"", rate
+
+
+async def fetch(url: str, pace: Callable = lambda n: asyncio.sleep(0)) -> tuple[int, bytes, str]:
     where, path = url.removeprefix("http://").split("/", 1)
     host, port = where.rsplit(":", 1)
     r, w = await asyncio.open_connection(host, int(port))
     try:
         w.write(f"GET /{path} HTTP/1.1\r\nHost: {where}\r\n\r\n".encode())
-        status = int((await r.readuntil(b"\r\n\r\n")).split()[1])
+        head = (await r.readuntil(b"\r\n\r\n")).decode()
+        status = int(head.split()[1])
+        kind = head.partition("Content-Type: ")[2].partition("\r\n")[0]
         got = b""
         while status == 200 and (n := int(await r.readline(), 16)):
             got += await r.readexactly(n)
             await r.readexactly(2)
             await pace(n)
-        return status, got
+        return status, got, kind
     finally:
         w.close()
 

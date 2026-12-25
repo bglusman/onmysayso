@@ -11,13 +11,22 @@ import socket
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from aioesphomeapi import LogLevel, MediaPlayerCommand, MediaPlayerInfo, SwitchInfo, SwitchState, VoiceAssistantEventType
+from aioesphomeapi import (
+    LogLevel,
+    MediaPlayerCommand,
+    MediaPlayerFormatPurpose,
+    MediaPlayerInfo,
+    SwitchInfo,
+    SwitchState,
+    VoiceAssistantEventType,
+)
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
 
 log = logging.getLogger("esphome_satellite.device")
 CONNECT_S = 15.0
 BUSY = "another client (Home Assistant?) holds this device's voice channel: disable the device there first"
+MUTES = ("mute", "mute_microphones")  # Voice PE and Atom, Satellite1
 Ev = VoiceAssistantEventType
 
 
@@ -44,6 +53,7 @@ class Device:
         self._mute: int | None = None
         self._pending: asyncio.Task[None] | None = None  # kept so that it is not collected while it runs
         self.muted = False
+        self.wants_flac = False  # what it says its announcements must be; one that says nothing takes a WAV
         self.name = host
         self._ids: dict[str, str] = {}  # what the device calls a wake word when it reports one -> its id
 
@@ -83,8 +93,10 @@ class Device:
         info = await client.device_info()
         self.name = info.name
         entities, _ = await client.list_entities_services()
-        self._player = next((e.key for e in entities if isinstance(e, MediaPlayerInfo)), None)
-        self._mute = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id == "mute"), None)
+        player = next((e for e in entities if isinstance(e, MediaPlayerInfo)), None)
+        self._player = player.key if player is not None else None
+        self.wants_flac = player is not None and wants_flac(player)
+        self._mute = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id in MUTES), None)
 
         def state(s: Any) -> None:
             if isinstance(s, SwitchState) and s.key == self._mute and s.state != self.muted:
@@ -157,6 +169,11 @@ class Device:
             what(self._client)
         except APIConnectionError as e:
             log.warning("could not send to the device: %s", type(e).__name__)
+
+
+def wants_flac(player: MediaPlayerInfo) -> bool:
+    spoken = {f.format for f in player.supported_formats if f.purpose == MediaPlayerFormatPurpose.ANNOUNCEMENT}
+    return "flac" in spoken and "wav" not in spoken
 
 
 async def ipv4_address(host: str, port: int) -> str:

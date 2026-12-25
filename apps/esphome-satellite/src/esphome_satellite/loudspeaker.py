@@ -1,4 +1,4 @@
-"""Replies on a loudspeaker of this computer, for a device whose own is too quiet. The device gets silence of the same length, so
+"""Replies on a loudspeaker of this computer, for a device whose own is too quiet. The device gets silence (or noise too faint to hear) of the same length, so
 it still knows when a reply ends, listens again after it, and can stop it."""
 
 from __future__ import annotations

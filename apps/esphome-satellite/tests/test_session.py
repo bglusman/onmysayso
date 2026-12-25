@@ -9,10 +9,12 @@ import wave
 
 import numpy as np
 import pytest
-from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, noise, until
-from aioesphomeapi import SwitchState
+from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, from_flac, noise, until
+from aioesphomeapi import MediaPlayerFormatPurpose, MediaPlayerInfo, MediaPlayerSupportedFormat, SwitchState
 
 from esphome_satellite import session
+from esphome_satellite.audio_server import TAIL_S, Flac
+from esphome_satellite.device import wants_flac
 from esphome_satellite.hearing import Recorder
 from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
@@ -52,6 +54,16 @@ async def test_a_question_is_answered_and_a_follow_up_needs_no_wake_word():
         await until(lambda: dev.runs == 3)
         await until(lambda: dev.state == "IDLE")  # nobody spoke: it goes back to sleep
         assert s.transport.phase is Phase.IDLE
+
+
+async def test_a_satellite1_gets_flac_because_its_firmware_cannot_play_a_wav():
+    dev, tts = FakeDevice(satellite1=True), Tts()
+    async with running(dev, Stt("what time is it", "and tomorrow"), tts):
+        for answers in (1, 2):
+            await (dev.wake() if answers == 1 else until(lambda: dev.runs == 2))
+            await dev.say(SPEECH)
+            await until(lambda n=answers: len(dev.heard) == n)
+        assert dev.heard == [tts.pcm, tts.pcm]
 
 
 async def test_the_light_shows_listening_then_thinking_in_the_order_the_firmware_needs():
@@ -170,8 +182,9 @@ async def test_it_says_so_when_home_assistant_holds_the_device_and_takes_it_when
         await until(lambda: bool(dev.heard))
 
 
-async def test_it_says_so_when_the_device_is_muted():
-    dev = FakeDevice()
+@pytest.mark.parametrize("satellite1", [False, True])
+async def test_it_says_so_when_the_device_is_muted(satellite1):
+    dev = FakeDevice(satellite1=satellite1)
     async with running(dev, Stt()) as s:
         dev._tell_state(SwitchState(key=2, state=True))
         assert s.state_line().startswith("MUTED")
@@ -372,15 +385,17 @@ class OtherSpeaker:
         self.did.append("cut")
 
 
-async def test_another_loudspeaker_says_the_reply_while_the_device_plays_silence_and_then_listens_again():
-    dev, tts, other = FakeDevice(), Tts(), OtherSpeaker()
+@pytest.mark.parametrize("satellite1, loudest", [(False, 0), (True, 2)])
+async def test_another_loudspeaker_says_the_reply_while_the_device_plays_silence_and_then_listens_again(satellite1, loudest):
+    dev, tts, other = FakeDevice(satellite1=satellite1), Tts(), OtherSpeaker()
     async with running(dev, Stt("what time is it"), tts, loudspeaker=other):
         other.did.clear()
         await dev.wake()
         await dev.say(SPEECH)
         await until(lambda: dev.runs == 2)
         assert other.pcm == tts.pcm and other.did == ["begin 24000", "end"]
-        assert not any(dev.heard[0]) and len(dev.heard[0]) > len(tts.pcm)
+        assert np.abs(np.frombuffer(dev.heard[0], "<i2")).max() == loudest
+        assert len(dev.heard[0]) == len(tts.pcm) + 2 * int(24000 * TAIL_S)
 
 
 async def test_the_button_silences_the_other_loudspeaker():
@@ -492,6 +507,27 @@ async def test_where_the_voice_tells_who_speaks_two_utterances_are_never_joined(
         await dev.say(SPEECH)
         await until(lambda: brain.asked, 3)
     assert brain.asked == ["turn off all the"]
+
+
+def test_flac_is_sent_as_it_is_made_and_is_the_same_sound():
+    pcm, sent = noise(1.0, rate=24000), []
+    flac = Flac(24000)
+    for i in range(0, len(pcm), 4801):  # an odd number of bytes: half a sample waits for the next call
+        sent.append(flac.add(pcm[i:i + 4801]))
+    assert all(sent) and sent[0][:4] == b"fLaC"
+    assert from_flac(b"".join([*sent, flac.end()])) == (pcm, 24000)
+
+
+def test_silence_in_flac_is_big_enough_for_the_device_to_start_playing_it():
+    assert len(Flac(24000).silence(0.5)) > 2048
+
+
+@pytest.mark.parametrize("announcements, media, flac", [
+    ([], [], False), (["wav"], [], False), (["flac"], [], True), (["flac", "wav"], [], False), ([], ["flac"], False), (["flac"], ["wav"], True)])
+def test_flac_is_for_a_device_that_lists_it_and_no_wav_for_what_it_says(announcements, media, flac):
+    formats = [MediaPlayerSupportedFormat(f, 48000, 1, use) for use, names in
+               ((MediaPlayerFormatPurpose.ANNOUNCEMENT, announcements), (MediaPlayerFormatPurpose.DEFAULT, media)) for f in names]
+    assert wants_flac(MediaPlayerInfo(supported_formats=formats)) == flac
 
 
 async def test_a_noise_does_not_close_the_microphone_on_somebody_who_is_about_to_speak():

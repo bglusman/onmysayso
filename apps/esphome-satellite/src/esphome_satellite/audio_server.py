@@ -1,5 +1,6 @@
-"""Serves what is being said to the device, which only plays sound it fetches itself: one WAV per reply, sent while it is still being
-synthesized. The device's decoder plays a WAV with no stated length until the stream ends."""
+"""Serves what is being said to the device, which only plays sound it fetches itself: one file per reply, sent while it is still being
+synthesized. It is a WAV, or a FLAC for a device that asks for that: newer firmware can leave the WAV decoder out. Neither states its
+length; the device's decoder plays it until the stream ends."""
 
 from __future__ import annotations
 
@@ -9,6 +10,10 @@ import logging
 import secrets
 import struct
 import time
+from typing import BinaryIO, cast
+
+import numpy as np
+import soundfile
 
 from esphome_satellite.loudspeaker import Loudspeaker
 
@@ -23,11 +28,76 @@ def wav_header(rate: int) -> bytes:
             + b"data" + struct.pack("<I", 0))
 
 
+class Wav:
+    kind = "wav"
+
+    def __init__(self, rate: int) -> None:
+        self.rate, self._head = rate, wav_header(rate)
+
+    def add(self, pcm: bytes) -> bytes:
+        head, self._head = self._head, b""
+        return head + pcm
+
+    def silence(self, seconds: float) -> bytes:
+        return self.add(bytes(2 * int(self.rate * seconds)))
+
+    def end(self) -> bytes:
+        return self.add(b"")
+
+
+class Flac:
+    """``add`` returns what is ready to send; up to 1152 samples wait for the next call. This object is the file the encoder writes to."""
+
+    kind = "flac"
+
+    def __init__(self, rate: int) -> None:
+        self.rate = rate
+        self._ready, self._at, self._size, self._odd = bytearray(), 0, 0, b""
+        self._encoder = soundfile.SoundFile(cast(BinaryIO, self), "w", rate, 1, "PCM_16", format="FLAC", compression_level=0.0)
+
+    def add(self, pcm: bytes) -> bytes:
+        pcm = self._odd + pcm
+        whole = len(pcm) // 2 * 2
+        self._odd = pcm[whole:]
+        self._encoder.write(np.frombuffer(pcm[:whole], "<i2"))
+        return self._take()
+
+    def silence(self, seconds: float) -> bytes:
+        """Too faint to hear, but not zeros: those shrink to nothing, and the device, which reads 2 KB at a time, would start late."""
+        return self.add(np.random.default_rng().integers(-2, 3, int(self.rate * seconds)).astype("<i2").tobytes())
+
+    def end(self) -> bytes:
+        self._encoder.close()
+        return self._take()
+
+    def _take(self) -> bytes:
+        ready = bytes(self._ready)
+        self._ready.clear()
+        return ready
+
+    # -- for the encoder -------------------------------------------------------------------------------------------------
+    def write(self, data: bytes) -> int:
+        n = len(data)
+        if self._at == self._size:  # at its end it goes back to fill in the length, which has been sent by then
+            self._ready += data
+            self._size += n
+        self._at += n
+        return n
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._at = (0, self._at, self._size)[whence] + offset
+        return self._at
+
+    def tell(self) -> int:
+        return self._at
+
+
 class Clip:
     """One reply. ``fetched_at`` is when the device asked for it, None until then."""
 
-    def __init__(self, rate: int) -> None:
-        self.rate, self.path = rate, f"/{secrets.token_urlsafe(18)}.wav"
+    def __init__(self, rate: int, *, flac: bool = False) -> None:
+        self.rate, self.encoder = rate, Flac(rate) if flac else Wav(rate)
+        self.path = f"/{secrets.token_urlsafe(18)}.{self.encoder.kind}"
         self.bytes, self.closed = 0, False
         self.fetched_at: float | None = None
         self._chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -104,22 +174,24 @@ class AudioServer:
                 await writer.drain()
                 return
             clip.fetched_at = time.monotonic()
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-store\r\n"
-                         b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/%b\r\nCache-Control: no-store\r\n"
+                         b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" % clip.encoder.kind.encode())
 
             def chunk(data: bytes) -> None:
-                writer.write(b"%x\r\n%b\r\n" % (len(data), data))
+                if data:  # an empty one would end the reply
+                    writer.write(b"%x\r\n%b\r\n" % (len(data), data))
 
             other = self._loudspeaker if self._loudspeaker is not None and self._loudspeaker.begin(clip.rate) else None
-            chunk(wav_header(clip.rate))
+            chunk(clip.encoder.add(b""))
             async for pcm in clip.chunks():
                 if other is not None:
                     other.add(pcm)
-                chunk(pcm if other is None else bytes(len(pcm)))
+                chunk(clip.encoder.add(pcm) if other is None else clip.encoder.silence(len(pcm) / (2 * clip.rate)))
                 await writer.drain()
             if other is not None:
                 other.end()
-                chunk(bytes(2 * int(clip.rate * TAIL_S)))
+                chunk(clip.encoder.silence(TAIL_S))
+            chunk(clip.encoder.end())
             writer.write(b"0\r\n\r\n")
             await writer.drain()
         except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as e:
