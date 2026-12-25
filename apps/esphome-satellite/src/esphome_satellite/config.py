@@ -27,7 +27,8 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
-    "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir"},
+    "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
+                  "barge_in", "barge_in_ms", "barge_in_min_words"},
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -84,6 +85,9 @@ class Config:
     unfinished_wait_s: float  # how much longer to wait for the rest of a sentence that trails off
     vad_gain_db: float  # how much louder the speech detector hears the microphone than it is
     vad_model: Path
+    barge_in: bool  # talking over a reply stops it; only for a device that cancels its own echo
+    barge_in_ms: int  # this much speech over a reply is looked at
+    barge_in_min_words: int  # and stops it with this many words; 0: at once, whatever it is
     target_words: int
     detail_words: int
     stream_first_sentence: bool
@@ -218,6 +222,12 @@ def parse_config(raw: dict[str, Any]) -> Config:
     gain = number(listening, "vad_gain_db", "[listening] vad_gain_db", 15.0, float, errors, minimum=0)
     if gain > 25:  # more than this clips a voice nearby so hard that the detector loses it
         errors.append("[listening] vad_gain_db must be between 0 and 25")
+    barge = flag(listening, "barge_in", "[listening] barge_in", False, errors)
+    if barge and str(reply.get("speaker") or "").strip():
+        errors.append("[listening] barge_in cannot be used with [reply] speaker: the device cancels only the echo of its own loudspeaker, "
+                      "so the reply would interrupt itself")
+    barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
+    barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
         words[key] = number(reply, key, f"[reply] {key}", default, int, errors, positive=True)
@@ -232,6 +242,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
         tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
+        barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None)
 

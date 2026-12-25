@@ -565,3 +565,23 @@ async def test_noises_do_not_keep_the_microphone_open_for_ever():
             await dev.say(SPEECH)
             await asyncio.sleep(0.02)
         assert brain.asked == [] and dev.runs > 1
+
+
+async def test_a_reply_that_was_stopped_ends_only_when_the_device_says_so_and_not_when_its_player_falls_silent():
+    class Late(FakeDevice):
+        async def _playback(self, url):
+            await self._sound(url)
+            await asyncio.sleep(0.3)
+            self.state = "IDLE"
+            await self._finished(None)
+
+    dev = Late(speed=1.0)
+    async with running(dev, Stt(), listening={"listen_s": 3}) as s:
+        t, pcm = s.transport, noise(2, rate=24000)
+        await t.play(pcm, 24000)
+        await until(lambda: t._clip.fetched_at is not None)
+        await asyncio.sleep(0.2)
+        await t.stop()
+        await t.play(pcm, 24000)
+        await t.drain()
+        assert dev.heard == [pcm]  # the late report of the first did not end the second

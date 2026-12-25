@@ -14,8 +14,10 @@ from types import SimpleNamespace as NS
 import numpy as np
 import soundfile
 from aioesphomeapi import (
+    MediaPlayerEntityState,
     MediaPlayerFormatPurpose as For,
     MediaPlayerInfo,
+    MediaPlayerState,
     MediaPlayerSupportedFormat as Format,
     SwitchInfo,
     SwitchState,
@@ -49,9 +51,10 @@ def config(**sections) -> Config:
 class FakeDevice:
     """One device; ``client`` is what the code under test gets each time it connects."""
 
-    def __init__(self, *, speed: float = 4.0, busy: bool = False, fetches: bool = True, satellite1: bool = False) -> None:
-        """``satellite1``: that firmware's names, and its player, which has no WAV decoder."""
-        self.satellite1 = satellite1
+    def __init__(self, *, speed: float = 4.0, busy: bool = False, fetches: bool = True, satellite1: bool = False,
+                 project: str = "") -> None:
+        """``satellite1``: that firmware's names, and its player, which has no WAV decoder. ``project``: what its firmware is called."""
+        self.satellite1, self.project = satellite1, project
         self.speed, self.busy, self.fetches = speed, busy, fetches
         self.state, self.go_on = "IDLE", False
         self.events: list[Ev] = []
@@ -74,7 +77,7 @@ class FakeDevice:
         self.state = "IDLE"
 
     async def device_info(self):
-        return NS(name="fake-voice")
+        return NS(name="fake-voice", project_name=self.project)
 
     async def list_entities_services(self):
         if self.satellite1:
@@ -116,11 +119,14 @@ class FakeDevice:
 
     async def say(self, pcm: bytes) -> None:
         """Speech, then silence for as long as the microphone stays open (1.5 s at most), 32 ms at a time."""
-        for i in range(0, len(pcm) + 48000, 1024):
+        await self.hear(pcm + bytes(48000))
+
+    async def hear(self, pcm: bytes, pace_s: float = 0.001) -> None:
+        for i in range(0, len(pcm), 1024):
             if self.state != "STREAMING_MICROPHONE":
                 return
             await self._audio(pcm[i:i + 1024].ljust(1024, b"\0"))
-            await asyncio.sleep(0.001)
+            await asyncio.sleep(pace_s)
 
     async def button(self) -> None:
         """``request_stop``."""
@@ -154,9 +160,14 @@ class FakeDevice:
         self.go_on = start_conversation
         self._respond(url)
 
-    def media_player_command(self, key, *, command, announcement) -> None:
+    def media_player_command(self, key, *, command=None, media_url=None, announcement) -> None:
         assert (key, announcement) == (1, True)
-        self._stopping.set()
+        if media_url is None:
+            self._stopping.set()
+            return
+        self.urls.append(media_url)  # its voice assistant knows nothing of this one: its state stays, and so does its microphone
+        self._stopping.clear()
+        self._play = asyncio.create_task(self._sound(media_url))
 
     def _respond(self, url: str) -> None:
         self.state = "STREAMING_RESPONSE"
@@ -164,16 +175,24 @@ class FakeDevice:
         self._stopping.clear()
         self._play = asyncio.create_task(self._playback(url))
 
-    async def _playback(self, url: str) -> None:
+    def _player(self, state: MediaPlayerState) -> None:
+        self._tell_state(MediaPlayerEntityState(key=1, state=state))
+
+    async def _sound(self, url: str) -> None:
         if self.fetches:
+            self._player(MediaPlayerState.ANNOUNCING)
             stop = asyncio.create_task(self._stopping.wait())
             body = asyncio.create_task(self._fetch(url))
             await asyncio.wait({stop, body}, return_when=asyncio.FIRST_COMPLETED)
             for t in (stop, body):
                 t.cancel()
             await asyncio.gather(stop, body, return_exceptions=True)
+            self._player(MediaPlayerState.IDLE)
         else:
             await asyncio.sleep(0.05)  # the firmware's own time-out, which it also reports as "finished"
+
+    async def _playback(self, url: str) -> None:
+        await self._sound(url)
         self.state = "IDLE"
         await self._finished(NS(success=True))
         if self.go_on and self.state == "IDLE":

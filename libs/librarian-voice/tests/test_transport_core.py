@@ -1455,6 +1455,14 @@ def test_a_tap_does_not_silence_a_reply_and_the_pause_can_be_turned_off():
     assert paused_over("hmm", barge_pause=False)[0].holds == []
 
 
+@pytest.mark.parametrize("over, why", [("wait a second", "it stops: 3 words"), ("stop", "it stops: a stop or wake phrase"),
+                                       ("lamp", "it goes on: 1 of 2 words"), ("hello there", "it goes on: its own echo")])
+def test_it_is_told_why_speech_over_a_reply_stops_it_or_not(over, why):
+    told = []
+    paused_over(over, on_event=lambda event, detail: told.append(detail) if event == "overlap" else None)
+    assert told == [why]
+
+
 def test_a_phrase_invented_from_noise_does_not_cut_the_reply():
     t, brain, core = barge_make(StubTranscriber("first", "Thank you for watching.", "Thank you for watching."))
 

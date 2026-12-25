@@ -289,6 +289,7 @@ class _Heard:
     text: str | None = None  # its transcript, when a check before the turn already needed one
     read: tuple[float, float] | None = None  # when that transcription began and ended, if the turn would have had to do it
     error: Exception | None = None  # why it failed
+    abandoned: int = 0  # how often the speaker had called something off before they said this
 
 
 @dataclass
@@ -396,7 +397,8 @@ class VoiceCore:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
         # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is,
-        # ("holding", "start" | "end") while what was said is transcribed and, if unfinished, waits for its rest. Never any text.
+        # ("holding", "start" | "end") while what was said is transcribed and, if unfinished, waits for its rest,
+        # ("overlap", why) when it is decided whether speech over a reply stops it. Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
@@ -743,7 +745,8 @@ class VoiceCore:
             """``cutting``: the utterance is long enough to cut the reply that is playing."""
             nonlocal last_vet
             endpoint = time.perf_counter()
-            item = _Heard(utt, endpoint - silence_ms / 1000, endpoint, ov.replies if ov.began is not None else ())
+            item = _Heard(utt, endpoint - silence_ms / 1000, endpoint, ov.replies if ov.began is not None else (),
+                          abandoned=self._abandoned)
             waiting = last_vet if last_vet is not None and not last_vet.done() else None
             over = ov.began is not None and self._play_start is not None and ov.began.talk is self._spoken.talk
             can_cut = cutting and voice.heard(self._barge_voice_ms)
@@ -751,6 +754,8 @@ class VoiceCore:
             # a turn: queued, it would be answered after the reply, out of context. An utterance that began before the reply,
             # or over the one before it, is a real turn that merely ended late.
             if ov.began is not None and ov.check is None and not (can_cut if over else voice.heard(1)):
+                if over:
+                    self._judged(who, "too little speech", stops=False)
                 drop("spoken over a playing reply" if over else "not a voice")
             elif checking and (can_cut or (ov.began is not None and not ov.confirmed)):
                 last_vet = start(vet(item, ov, self._spoken.talk if can_cut else None, over, waiting))
@@ -809,6 +814,7 @@ class VoiceCore:
                     pause = asyncio.create_task(self._pause(transport, talk, lambda: seg.speaking or bool(checks)))
                     pause.add_done_callback(_report)
                 if cutting and not checking:
+                    self._judged(who, "somebody spoke", stops=True)
                     await self._cut(transport)
                 elif (cutting and not done and not self._spoken.talk.cut and (ov.check is None or ov.check.done())
                       and voice.heard(self._barge_voice_ms) and speech_ms >= max(ov.next_ms, self._barge_verify_ms)):
@@ -917,6 +923,11 @@ class VoiceCore:
             log.info("reply cut")
             await self._cut(transport)
 
+    def _judged(self, who: Speaker, why: str, *, stops: bool) -> None:
+        what = f"{'it stops' if stops else 'it goes on'}: {why}"
+        log.info("speech of %s over the reply, %s", who.identity, what)
+        self._tell("overlap", what)
+
     async def _overlap_words(self, who: Speaker, pcm: bytes, replies: Collection[_Spoken]) -> tuple[str | None, int, bool]:
         """The transcript of speech over ``replies``, how many real words it holds (none when it is the echo of one), and
         whether they cut the reply. Enough words do, and so does a closer or the wake phrase alone; but never a run of a
@@ -926,14 +937,19 @@ class VoiceCore:
             text = (await self._stt.transcribe(pcm)).strip()
         except Exception as e:  # noqa: BLE001 - a failed check leaves the reply playing; logged
             log.error("barge-in check for %s failed: %s", who.identity, type(e).__name__)
+            self._judged(who, "it could not be transcribed", stops=False)
             return None, 0, False
         if self._is_echo(text, replies):
+            self._judged(who, "its own echo", stops=False)
             return text, 0, False
         count, words = count_real_words(text), echo_words(text)
         own = [r for r in replies if f" {' '.join(words)} " in f" {' '.join(r.words)} "]
         if len(words) > 1 and any(not r.asked for r in own):
             count = 0  # no option of a question was picked: it is a part of the echo
-        return text, count, not own and (count >= self._barge_words or self._gate.commands(text, pcm))
+        cuts = not own and (count >= self._barge_words or self._gate.commands(text, pcm))
+        self._judged(who, "its own echo" if own else f"{count} words" if count >= self._barge_words else "a stop or wake phrase" if cuts
+                     else f"{count} of {self._barge_words} words", stops=cuts)
+        return text, count, cuts
 
     async def _work(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None],
                     bg_tasks: set[asyncio.Task[None]]) -> None:
@@ -941,6 +957,10 @@ class VoiceCore:
             await self._pay_ack(transport, who, queue)
             if (item := await queue.get()) is None:
                 return
+            if item.abandoned != self._abandoned:
+                log.info("a request of %s was called off before it was looked at", who.identity)
+                self._return_countdown(transport, who.identity, self._take_engaged(who.identity))
+                continue
             try:
                 if (item := await self._whole(transport, who, item, queue)) is None:
                     continue

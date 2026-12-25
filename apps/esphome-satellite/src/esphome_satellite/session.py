@@ -17,7 +17,7 @@ from librarian_client.settings import ConfigError, secret
 from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from librarian_voice.transport.core import PersonPicker
 from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
-from librarian_voice.transport import Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from librarian_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from librarian_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
@@ -25,7 +25,7 @@ from esphome_satellite.device import Device
 from esphome_satellite.hearing import RecordingPicker, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from esphome_satellite.people import introductions, load_picker
-from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
+from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
@@ -72,10 +72,10 @@ class Session:
         self.device = stand_in or Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
-                                      conversation_max_s=cfg.conversation_max_s, on_change=on_change)
+                                      conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
         self._recordings = env.get(DIR_ENV)
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private,
-                                                           people=cfg.people)
+                                                           people=cfg.people, reply_rate=cfg.tts_sample_rate)
         if picker is None and cfg.people is not None:
             if cfg.people.newcomers or cfg.people.still_learning:
                 picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
@@ -83,16 +83,18 @@ class Session:
                 picker = load_picker(cfg.people, self._brain, clock=clock)
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
-        policy = ResetPolicy()
+        policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
-            person_picker=picker,
+            person_picker=picker, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
+            barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
         self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
+        self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
@@ -106,6 +108,12 @@ class Session:
                 self.transport.turn_ended()
         elif event == "person":
             self.transport.talking_with(detail)
+        elif event == "holding":
+            self.transport.holding = detail == "start"
+        elif event == "speech" and detail == "end":
+            self.transport.announced = None
+        elif event == "overlap":
+            self.transport.heard_over(detail)
         elif event == "announce":
             self.transport.announcing_for(detail)
 

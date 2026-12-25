@@ -72,6 +72,10 @@ listen_s = 7                          # after a wake or an answer, how long it w
 conversation_max_s = 300              # after this long without a wake it is needed again, so a TV cannot keep a talk going
 unfinished_wait_s = 0.8               # a sentence that trails off ("turn on the ...") gets this much longer to go on (0: no wait; none with [people])
 vad_gain_db = 15                      # these microphones are quiet, and the speech detector misses quiet voices. Lower it if noise sets it off
+# barge_in = true                     # talking over an answer stops it. Only for a device that cancels its own echo: the Voice Preview
+#                                     # Edition does, an M5Stack Atom cannot (default: off; the README says what it costs)
+# barge_in_ms = 250                   # how much speech over an answer is looked at at all
+# barge_in_min_words = 2              # how many words stop it ("stop" alone always does). More: a TV stops it less. 0: any voice, at once
 # models_dir = "~/onmysayso-data/vendor"   # holds silero-vad/silero_vad.onnx
 
 [reply]

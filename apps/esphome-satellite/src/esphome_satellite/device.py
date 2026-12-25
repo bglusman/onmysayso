@@ -14,8 +14,10 @@ from typing import Any, Protocol
 from aioesphomeapi import (
     LogLevel,
     MediaPlayerCommand,
+    MediaPlayerEntityState,
     MediaPlayerFormatPurpose,
     MediaPlayerInfo,
+    MediaPlayerState,
     SwitchInfo,
     SwitchState,
     VoiceAssistantEventType,
@@ -26,6 +28,7 @@ from aioesphomeapi.core import APIConnectionError
 log = logging.getLogger("esphome_satellite.device")
 CONNECT_S = 15.0
 BUSY = "another client (Home Assistant?) holds this device's voice channel: disable the device there first"
+HALF_DUPLEX = ("m5stack.atom",)  # firmware whose microphone is off while it plays: microphone and speaker share one audio bus
 MUTES = ("mute", "mute_microphones")  # Voice PE and Atom, Satellite1
 Ev = VoiceAssistantEventType
 
@@ -37,6 +40,7 @@ class Handler(Protocol):
     async def on_audio(self, pcm: bytes) -> None: ...
     async def on_stop(self, abort: bool) -> None: ...
     async def on_played(self) -> None: ...
+    async def on_player_quiet(self) -> None: ...
     def on_state(self, problem: str | None) -> None: ...
     def on_mute(self) -> None: ...
 
@@ -52,6 +56,9 @@ class Device:
         self._player: int | None = None
         self._mute: int | None = None
         self._pending: asyncio.Task[None] | None = None  # kept so that it is not collected while it runs
+        self._quiet: asyncio.Task[None] | None = None
+        self._announcing = False
+        self.can_listen_while_playing = False
         self.muted = False
         self.wants_flac = False  # what it says its announcements must be; one that says nothing takes a WAV
         self.name = host
@@ -96,12 +103,18 @@ class Device:
         player = next((e for e in entities if isinstance(e, MediaPlayerInfo)), None)
         self._player = player.key if player is not None else None
         self.wants_flac = player is not None and wants_flac(player)
+        self._announcing = False
+        self.can_listen_while_playing = player is not None and not str(getattr(info, "project_name", "")).lower().startswith(HALF_DUPLEX)
         self._mute = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id in MUTES), None)
 
         def state(s: Any) -> None:
             if isinstance(s, SwitchState) and s.key == self._mute and s.state != self.muted:
                 self.muted = s.state
                 handler.on_mute()
+            elif isinstance(s, MediaPlayerEntityState) and s.key == self._player:
+                was, self._announcing = self._announcing, s.state is MediaPlayerState.ANNOUNCING
+                if was and not self._announcing:
+                    self._quiet = asyncio.create_task(handler.on_player_quiet())
 
         def line(entry: Any) -> None:
             if b"Multiple API Clients" in entry.message:
@@ -156,6 +169,12 @@ class Device:
         def start(client: Any) -> None:
             self._pending = asyncio.create_task(go(client))  # the finish itself is heard by the subscription
         self._send(start)
+
+    def play(self, url: str) -> None:
+        """Play ``url`` beside the voice run, whose microphone stays open. ``on_player_quiet`` follows."""
+        if self._player is not None:
+            key = self._player
+            self._send(lambda c: c.media_player_command(key, media_url=url, announcement=True))
 
     def stop_playing(self) -> None:
         if self._player is not None:
