@@ -1,6 +1,7 @@
 """The command with an ssh host: site trust (confirmation required, nothing written without it) and the doctor
 reporting an unreachable ssh host. A fake runner replaces ssh; no connection is opened."""
 
+import io
 import json
 import stat as statmod
 
@@ -54,6 +55,15 @@ def test_trust_needs_a_typed_yes_and_writes_nothing_otherwise(env, monkeypatch, 
     known = env / "state" / "librarian" / "known_hosts"
     assert not known.exists() or known.read_text() == ""
     assert "SHA256:exampleFingerprint" in capsys.readouterr().out
+
+
+def test_trust_with_nobody_to_answer_trusts_nothing(env, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "RUNNER", _runner())
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["site", "trust", "dock"]) == 1
+    known = env / "state" / "librarian" / "known_hosts"
+    assert not known.exists() or known.read_text() == ""
+    assert "Nothing was trusted" in capsys.readouterr().out
 
 
 def test_trust_on_yes_writes_the_doctor_owned_file_only(env, monkeypatch):

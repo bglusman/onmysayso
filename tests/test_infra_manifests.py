@@ -3,6 +3,7 @@
 
 import argparse
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -435,6 +436,17 @@ def test_the_core_venv_syncs_every_workspace_library_the_core_imports():
             synced.add(dep)
             todo.append(dep)
     assert imported and (imported & libraries) - synced == set()
+
+
+def test_the_core_install_leaves_the_developer_packages_out_of_the_lock():
+    """The wizard's uv installs what the gate's older uv wrote as plain requirements. Without them the lock is otherwise the same."""
+    venv = next(s for s in load_manifests(PATHS)["core"].install if s.id == "venv")
+    sed = next(c for c in venv.params["argv"] if c[0] == "sed")
+    assert sed[1] == "-i" and sed[3] == "${app_dir}/uv.lock"
+    assert not any("sync" in c for c in venv.params["argv"][:venv.params["argv"].index(sed)])  # it comes first
+    lock = ROOT / "uv.lock"
+    before, after = (tomllib.loads(t) for t in (lock.read_text(), subprocess.run(["sed", sed[2], lock], capture_output=True, text=True, check=True).stdout))
+    assert before["manifest"].pop("requirements") and after == before
 
 
 @pytest.mark.parametrize("bind, reach", [(None, "this machine only"), ("0.0.0.0", "every machine"), ("192.0.2.7", "every machine")])

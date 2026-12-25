@@ -72,7 +72,10 @@ def _init(a: argparse.Namespace) -> int:
              if getattr(a, k.replace("-", "_")) is not None}
 
     def ask(question: str, default: str) -> str:
-        got = input(f"{question} [{default}] ").strip()
+        try:
+            got = input(f"{question} [{default}] ").strip()
+        except EOFError:
+            raise site_init.InitError("nobody is here to answer; give every answer as an option (librarian site init --help)") from None
         return got or default
     try:
         text = site_init.run_init(given, Path(a.out), ask, force=a.force)
@@ -107,7 +110,11 @@ def _trust(a: argparse.Namespace) -> int:
     print(f"Host {a.host} offers these keys. Compare each fingerprint with one you got another way (on the host: ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub):")
     for k in keys:
         print(f"  {k.fingerprint}")
-    if input("Type 'yes' to trust these keys for the doctor: ").strip() != "yes":
+    try:
+        answer = input("Type 'yes' to trust these keys for the doctor: ").strip()
+    except EOFError:
+        answer = ""
+    if answer != "yes":
         print("Nothing was trusted.")
         return 1
     try:

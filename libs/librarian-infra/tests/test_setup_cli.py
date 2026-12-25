@@ -1,6 +1,7 @@
 """`librarian setup` end to end into a staging directory: plan is read-only, apply needs the reviewed hash,
 a second apply does nothing, rollback leaves the staging directory empty."""
 
+import io
 import re
 
 import pytest
@@ -94,6 +95,18 @@ def test_a_second_apply_does_nothing_and_confirmation_is_required_without_yes(en
     h2 = _hash(capsys)
     assert cli.main(["setup", "apply", "--plan-hash", h2, "--yes", *common]) == 0
     assert "Nothing to do" in capsys.readouterr().out
+
+
+def test_with_no_terminal_it_changes_nothing_and_names_the_option(env, capsys, monkeypatch):
+    _, common, stage = env
+    cli.main(["setup", "plan", *common])
+    h = _hash(capsys)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["setup", "apply", *common, "--plan-hash", h]) == 1
+    assert list(stage.iterdir()) == []
+    assert "--yes" in capsys.readouterr().out
+    cli.main(["setup", "plan", *common])
+    assert _hash(capsys) == h and cli.main(["setup", "apply", *common, "--plan-hash", h, "--yes"]) == 0
 
 
 def test_rollback_by_run_id_empties_the_staging_directory(env, capsys):

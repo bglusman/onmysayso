@@ -74,7 +74,7 @@ doc = "Home Assistant address. The core currently REQUIRES one; the wizard sets 
 key = "turn_deadline_s"
 type = "int"
 default = 20
-doc = "seconds the core waits for a model answer before giving up on a turn; the default suits a small CPU model, a fast model server can use 3"
+doc = "seconds the core waits for a model answer before giving up on a turn; the small model that is installed without an llm_url needs about 60 on a slow computer (`site init` sets that), a fast model server can use 3"
 [[config]]
 key = "core_args"
 type = "string"
@@ -156,7 +156,9 @@ id = "venv"
 kind = "run"
 # uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
 # (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
-argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "librarian-tools", "--package", "librarian-voice", "--package", "librarian-programs", "--package", "librarian-memory", "--package", "librarian-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+# The repository's older uv lists the developer groups in uv.lock as plain requirements, which this uv installs whatever it is told
+# (6 GB, with CUDA): that list is taken out of the installed copy first. Not needed once both are the same version.
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["sed", "-i", "/^requirements = \\[$/,/^\\]$/d", "${app_dir}/uv.lock"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "librarian-tools", "--package", "librarian-voice", "--package", "librarian-programs", "--package", "librarian-memory", "--package", "librarian-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
 undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
 creates = ["${app_dir}/.venv"]

@@ -55,6 +55,7 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
         lines += ["", f"[components.{cid}]", f"host = {_q(host)}"]
         if cid == "core":
             lines += ["[components.core.config]", f"commit = {_q(commit)}",
+                      *(["turn_deadline_s = 60   # the small model is slow, most of all on the first question"] if local_model else []),
                       f"llm_url = {_q(llm_url or 'http://127.0.0.1:18090')}", f"llm_model = {_q(llm_model or 'qwen3.5-0.8b')}"]
         if cid == "livekit-sfu":
             lines += ["[components.livekit-sfu.config]", 'node_ip = "CHANGE-ME"   # the LAN address other devices reach this host on (not 127.0.0.1)']
@@ -79,7 +80,8 @@ def run_init(answers: dict[str, str], out: Path, ask: Callable[[str, str], str],
         need("user", "Which user should the installer log in as?", "root")
         need("identity_file", "Path of the ssh private key to use (the key itself is never read or stored)", "")
     need("commit", "Which version to install (a full 40-character commit sha of the repository)?", "")
-    need("llm_url", "Model server URL (empty = install a small local CPU model, no key needed)", "")
+    need("llm_url", "Model server URL? Empty installs a small model on this computer: it needs no key, but it can take 30 seconds to answer on a small computer and "
+         "often misunderstands. It is good for a first try. For daily use, give the address of a stronger one", "")
     if a["llm_url"]:
         need("llm_model", "Model name at that server?", "")
     chans = a.get("channels")

@@ -99,6 +99,14 @@ def describe_undo(kind: str, p: Mapping[str, Any]) -> str:
     return f"undo {kind}"
 
 
+def _confirmed(question: str) -> bool:
+    try:
+        return input(question).strip() == "yes"
+    except EOFError:   # no terminal to ask on
+        print("\nNobody is here to answer. Pass --yes to go ahead without being asked.")
+        return False
+
+
 def _root_of(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
@@ -185,7 +193,7 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
             print(f"  {sid}  ({rec.get('kind')})  " + describe_undo(str(rec.get("kind")), rec.get("params") or {}))
         for sid in restart:
             print(f"  {sid}  start it again, so that it reads its restored files")
-        if not getattr(a, "yes", False) and input("Undo these? Type 'yes': ").strip() != "yes":
+        if not getattr(a, "yes", False) and not _confirmed("Undo these? Type 'yes': "):
             print("Nothing was changed.")
             return 1
         try:
@@ -203,7 +211,7 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     if not todo:
         print(f"Nothing to do: {host} already matches the plan.")
         return 0
-    if not a.yes and input(f"Apply {len(todo)} step(s) on {host}? Type 'yes': ").strip() != "yes":
+    if not a.yes and not _confirmed(f"Apply {len(todo)} step(s) on {host}? Type 'yes': "):
         print("Nothing was changed.")
         return 1
     run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(2)

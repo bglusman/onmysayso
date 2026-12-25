@@ -1,3 +1,4 @@
+import io
 import stat as statmod
 import tomllib
 
@@ -47,7 +48,7 @@ def test_it_asks_only_for_what_is_missing_and_never_overwrites(tmp_path):
         return {"commit": SHA}.get(next((k for k in ("commit",) if k in q.lower() or "commit" in q), ""), d) if "commit" in q else d
     out = tmp_path / "s.toml"
     run_init({"transport": "local"}, out, ask)
-    assert any("commit" in q for q in asked) and not any("address" in q for q in asked)
+    assert any("commit" in q for q in asked) and not any("computer's address" in q for q in asked)
     with pytest.raises(InitError):
         run_init({"transport": "local", "commit": SHA, "llm_url": "", "channels": "none"}, out, ask)
     run_init({"transport": "local", "commit": SHA, "llm_url": "", "channels": "none"}, out, ask, force=True)
@@ -69,3 +70,15 @@ def test_a_model_endpoint_needs_its_own_model_name():
 def test_only_plain_http_urls_are_accepted_as_a_model_endpoint(url):
     with pytest.raises(InitError, match="http"):
         render(**{**BASE, "llm_url": url, "llm_model": "m"})
+
+
+def test_only_the_slow_local_model_gets_a_longer_wait():
+    core = tomllib.loads(render(**BASE))["components"]["core"]["config"]
+    other = tomllib.loads(render(**{**BASE, "llm_url": "http://192.0.2.5:8080", "llm_model": "m"}))["components"]["core"]["config"]
+    assert core["turn_deadline_s"] == 60 and "turn_deadline_s" not in other
+
+
+def test_init_with_no_terminal_says_how_to_answer(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["site", "init", "--out", str(tmp_path / "s.toml")]) == 2
+    assert "as an option" in capsys.readouterr().err and not (tmp_path / "s.toml").exists()
