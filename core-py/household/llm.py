@@ -17,7 +17,7 @@ import ssl
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from librarian_tools.agent import OpenAIToolChat, _args, _openai_msgs
@@ -148,9 +148,13 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         timeout: float = 60.0,
         *,
         label_prefix: str = "local",
+        headers: Mapping[str, str] | None = None,
+        body: Mapping[str, Any] | None = None,
     ) -> None:
+        """``headers`` and ``body``: what this server wants besides the usual (None in ``body``: leave that field out)."""
         super().__init__(model=model, base=normalize_llm_base(base), api_key=api_key, timeout=timeout)
         self.name = f"{label_prefix}:{model}"
+        self._headers, self._body = dict(headers or {}), dict(body or {})
 
     def _open_connection(self, parsed: urllib.parse.SplitResult) -> http.client.HTTPConnection:
         host = parsed.hostname
@@ -188,11 +192,12 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
             "reasoning_effort": "off",
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        body = {k: v for k, v in {**body, **self._body}.items() if v is not None}
         if tools:
             body["tools"] = tools
             if must_call_within is not None:
                 body["tool_choice"] = "required"
-        headers = {"Content-Type": "application/json", "Connection": "close"}
+        headers = {"Content-Type": "application/json", "Connection": "close", **self._headers}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         payload = json.dumps(body).encode("utf-8")

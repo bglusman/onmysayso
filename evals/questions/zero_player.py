@@ -27,7 +27,7 @@ def main() -> None:
         raise SystemExit("usage: zero_player.py CORE_CONFIG.json")
     cfg = load_config(Path(sys.argv[1]))
     local = AbortableOpenAIToolChat(cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key,
-                                   timeout=12, label_prefix="local")
+                                   timeout=12, label_prefix="local", headers=cfg.llm.headers, body=cfg.llm.body)
     go = OpenCodeGo(timeout=8, retries=0)
     decision = DecisionQuestionsJudge(go)
     games = Questions()

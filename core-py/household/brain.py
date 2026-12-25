@@ -983,11 +983,13 @@ class HouseholdBrain:
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
         self._local_llm = AbortableOpenAIToolChat(
-            cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local"
+            cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local",
+            headers=cfg.llm.headers, body=cfg.llm.body,
         )
         self._hosted_llm = (
             AbortableOpenAIToolChat(
-                cfg.hosted.model, cfg.hosted.url, api_key=cfg.hosted.api_key, timeout=llm_timeout, label_prefix="hosted"
+                cfg.hosted.model, cfg.hosted.url, api_key=cfg.hosted.api_key, timeout=llm_timeout, label_prefix="hosted",
+                headers=cfg.hosted.headers, body=cfg.hosted.body,
             )
             if cfg.hosted is not None and cfg.hosted.prefer
             else None

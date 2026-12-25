@@ -247,6 +247,8 @@ class LLMEndpoint:
     model: str
     prefer: bool = False
     api_key: str | None = field(default=None, repr=False)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)  # what this server wants besides the usual
+    body: Mapping[str, Any] = field(default_factory=dict, repr=False)  # added to every request; null leaves a usual field out
 
     @property
     def base_url(self) -> str:
@@ -525,6 +527,10 @@ def _secret(raw: dict[str, Any], literal: str, env_key: str, *, name: str, envir
     return value
 
 
+_FIXED_HEADERS = {"authorization", "content-type", "content-length", "connection", "host", "transfer-encoding"}
+_FIXED_BODY = {"model", "messages", "tools", "tool_choice", "stream"}
+
+
 def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEndpoint:
     if not isinstance(raw, dict):
         raise ValueError(f"{name} must be an object")
@@ -537,7 +543,17 @@ def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEn
     if not isinstance(prefer, bool):
         raise ValueError(f"{name}.prefer must be boolean")
     api_key = _secret(raw, "api_key", "api_key_env", name=name, environ=environ)
-    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=api_key)
+    headers, body = raw.get("headers", {}), raw.get("body", {})
+    if not isinstance(headers, dict) or not all(re.fullmatch(r"[A-Za-z0-9-]+", k) and isinstance(v, str) and v.isascii() and v.isprintable()
+                                                for k, v in headers.items()):
+        raise ValueError(f"{name}.headers must be an object of header name to plain text")
+    if taken := sorted(k for k in headers if k.lower() in _FIXED_HEADERS):
+        raise ValueError(f"{name}.headers: {', '.join(taken)} cannot be set here (the model's key goes in api_key_env)")
+    if not isinstance(body, dict):
+        raise ValueError(f"{name}.body must be an object")
+    if taken := sorted(_FIXED_BODY & set(body)):
+        raise ValueError(f"{name}.body: {', '.join(taken)} cannot be set here")
+    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=api_key, headers=dict(headers), body=dict(body))
 
 
 def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:
