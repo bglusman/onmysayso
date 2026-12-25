@@ -2,10 +2,10 @@
 import sys
 from pathlib import Path
 
-from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
-from librarian_tools.home import HomeTool
-from librarian_tools.outcome import Failed
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_tools.home import HomeTool
+from onmysayso_tools.outcome import Failed
+from onmysayso_tools.tools import ToolContext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.authority import access_for_turn
@@ -76,8 +76,8 @@ def test_a_private_forget_does_not_send_its_words_and_an_unstorable_fact_is_not_
 
 
 def test_a_forgotten_seed_fact_stays_forgotten_on_restart(tmp_path):
-    from librarian_memory import seed as seed_mod
-    from librarian_memory.storage import LocalSQLiteStorage
+    from onmysayso_memory import seed as seed_mod
+    from onmysayso_memory.storage import LocalSQLiteStorage
 
     storage = LocalSQLiteStorage(LogMemory(tmp_path / "m.sqlite"))
     fact = seed_mod.SeedFact("seed:test.0", "person", "Likes jazz")

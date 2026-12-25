@@ -20,7 +20,7 @@ import numpy as np
 from livekit import rtc
 from livekit.agents import APIConnectOptions
 
-from librarian_client.settings import ConfigError
+from onmysayso_client.settings import ConfigError
 from livekit_agent.config import Config, load_config
 from livekit_agent.encryption import encryption_for
 from livekit_agent.token import mint

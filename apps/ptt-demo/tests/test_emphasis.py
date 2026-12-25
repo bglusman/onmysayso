@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 
-from librarian_voice.emphasis import (
+from onmysayso_voice.emphasis import (
     EmphResult,
     KeywordStats,
     UserCalibration,
@@ -170,7 +170,7 @@ def test_add_emphasis_uses_the_resolved_user_not_the_raw_flag(monkeypatch, tmp_p
     import argparse
 
     from ptt_demo import __main__ as cli
-    from librarian_voice import emphasis
+    from onmysayso_voice import emphasis
     monkeypatch.setattr(emphasis, "STORE_DIR", tmp_path / "cal")
     monkeypatch.setattr(emphasis, "EmphasisScorer", lambda mode: Loud())
     a, *_ = make("hi")

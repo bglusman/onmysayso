@@ -6,8 +6,8 @@
 //   core-py/household/policy.py    : TurnDecision (private_turn, holds_private, no_store, child, guest, hosted_allowed,
 //                                    logs_text, lowered_adult, own_private_reader), decide_turn (its device-record half;
 //                                    the gateway half is Gateway.dfy)
-//   libs/librarian-tools/.../tools.py : TOOLS (names, network flag), offered(), dispatch() refusals
-//   libs/librarian-voice/.../access.py: TurnAccess.logs_text
+//   libs/onmysayso-tools/.../tools.py : TOOLS (names, network flag), offered(), dispatch() refusals
+//   libs/onmysayso-voice/.../access.py: TurnAccess.logs_text
 // Abstracted: ceiling strings are matched after trimming spaces and ASCII-lowercasing (Python strip()/lower() are
 // wider; the vectors only use ASCII and spaces). The tool bodies and their argument checks are out of scope: a
 // dispatch that passes the policy is reported as `Allowed`, never executed; what the policy tells a body it may do is
@@ -168,7 +168,7 @@ module Policy {
 
   datatype Tool = Tool(name: string, cap: Cap, network: bool, rule: Rule)
 
-  // librarian_tools.tools.TOOLS order, with TOOL_CAP from authority.py and the network flag from tools.py.
+  // onmysayso_tools.tools.TOOLS order, with TOOL_CAP from authority.py and the network flag from tools.py.
   const Tools: seq<Tool> := [
     Tool("set_timer", Timers, false, NotPrivateTurn), Tool("query_timer", Timers, false, NotPrivateTurn), Tool("list_timers", Timers, false, NotPrivateTurn),
     Tool("cancel_timer", Timers, false, NotPrivateTurn), Tool("office_light", DeviceControl, false, Ordinary), Tool("weather", LocalAnswer, false, Ordinary),

@@ -23,10 +23,10 @@ from household.authority import TOOL_CAP, dispatch_tool, may_use_hosted, offered
 from household.config import AttestedAccount, GatewayConfig  # noqa: E402
 from household.gateway import GatewayRegistry  # noqa: E402
 from household.policy import TurnDecision, decide_turn  # noqa: E402
-from librarian_programs.types import ProgramLimits  # noqa: E402
-from librarian_protocol import messages as m  # noqa: E402
-from librarian_tools.tools import BY_NAME, ToolContext  # noqa: E402
-from librarian_voice.speakerid.access import Cap  # noqa: E402
+from onmysayso_programs.types import ProgramLimits  # noqa: E402
+from onmysayso_protocol import messages as m  # noqa: E402
+from onmysayso_tools.tools import BY_NAME, ToolContext  # noqa: E402
+from onmysayso_voice.speakerid.access import Cap  # noqa: E402
 
 ACCT = "@a:example.org"
 IN_PROCESS_GAPS = HERE.parents[1] / "spec" / "known-gaps" / "core-py-in-process.txt"

@@ -21,12 +21,12 @@ from household import brain  # noqa: E402
 from household.action_facts import NO_ACTION, declines  # noqa: E402
 from household.home_route import switch_directive  # noqa: E402
 from household.memory_view import FOLLOW_S, ConnectionHistory, HistoryTurn  # noqa: E402
-from librarian_memory.memory import Viewer  # noqa: E402
-from librarian_tools import home as home_mod  # noqa: E402
-from librarian_tools.ha import OFFICE_LIGHT, HaClient, abilities  # noqa: E402
-from librarian_tools.home import HomeTool, say_name, state_sentence  # noqa: E402
-from librarian_tools.ha import Device  # noqa: E402
-from librarian_tools.outcome import Untried  # noqa: E402
+from onmysayso_memory.memory import Viewer  # noqa: E402
+from onmysayso_tools import home as home_mod  # noqa: E402
+from onmysayso_tools.ha import OFFICE_LIGHT, HaClient, abilities  # noqa: E402
+from onmysayso_tools.home import HomeTool, say_name, state_sentence  # noqa: E402
+from onmysayso_tools.ha import Device  # noqa: E402
+from onmysayso_tools.outcome import Untried  # noqa: E402
 
 LIGHT = "light.office_spots"
 

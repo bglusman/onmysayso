@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from librarian_memory.memory import LogMemory, MemoryPolicy
-from librarian_memory.people import PersonId
-from librarian_protocol import messages as m
-from librarian_tools.announce import AnnounceConfig, Announcer
-from librarian_tools.ha import HaClient, HaError
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import LogMemory, MemoryPolicy
+from onmysayso_memory.people import PersonId
+from onmysayso_protocol import messages as m
+from onmysayso_tools.announce import AnnounceConfig, Announcer
+from onmysayso_tools.ha import HaClient, HaError
+from onmysayso_tools.tools import ToolContext
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))

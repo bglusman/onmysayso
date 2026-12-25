@@ -19,10 +19,10 @@ from esphome_satellite.hearing import Recorder
 from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase
-from librarian_client.settings import ConfigError
-from librarian_voice.transport import EnergyVad
-from librarian_voice.transport.core import RECORDING_MAX_S
-from librarian_voice.transport.raw_audio import RETENTION_S
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.transport import EnergyVad
+from onmysayso_voice.transport.core import RECORDING_MAX_S
+from onmysayso_voice.transport.raw_audio import RETENTION_S
 
 SPEECH = noise(0.6)
 
@@ -286,7 +286,7 @@ async def test_thank_you_heard_in_a_faint_noise_is_not_answered_but_said_aloud_i
 
 async def test_only_the_consenting_accounts_microphone_is_recorded(tmp_path):
     dev, where = FakeDevice(), tmp_path / "raw"
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(where), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(where), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
     async with running(dev, Stt(), environ=env, wake_words=TWO) as s:
         assert "[RECORDING]" in s.state_line()
         await dev.wake("Hey Jarvis")
@@ -306,7 +306,7 @@ async def test_only_the_consenting_accounts_microphone_is_recorded(tmp_path):
 
 async def test_everyone_is_recorded_when_that_is_asked_for(tmp_path):
     dev, where = FakeDevice(), tmp_path / "raw"
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(where), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(where), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     other = noise(0.6, level=0.5)
     async with running(dev, Stt(), environ=env, wake_words=TWO):
         for word, said in (("Hey Jarvis", other), ("Okay Nabu", SPEECH)):
@@ -323,7 +323,7 @@ async def test_everyone_is_recorded_when_that_is_asked_for(tmp_path):
 
 
 async def test_a_recording_covers_a_day_and_what_is_a_week_old_is_deleted(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     dev = FakeDevice()
     async with running(dev, Stt(), environ=env) as s:
         async def speak():
@@ -345,7 +345,7 @@ async def test_a_recording_covers_a_day_and_what_is_a_week_old_is_deleted(tmp_pa
 async def test_a_device_that_nobody_talks_to_deletes_old_recordings_too(tmp_path):
     Recorder(str(tmp_path), "*").close()
     (old,) = tmp_path.iterdir()
-    async with running(FakeDevice(), Stt(), environ={"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}) as s:
+    async with running(FakeDevice(), Stt(), environ={"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}) as s:
         old.mkdir(exist_ok=True)
         os.utime(old, (time.time() - RETENTION_S - 60,) * 2)
         keeper = asyncio.create_task(s._expire_recordings())
@@ -361,7 +361,7 @@ async def test_the_state_line_says_when_the_core_debugs_and_not_everyone_is_reco
 
 
 async def test_recording_is_refused_in_a_shared_room(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
     with pytest.raises(ConfigError, match="shared"):
         async with running(FakeDevice(), Stt(), environ=env, room={"kind": "shared"}):
             pass

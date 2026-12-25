@@ -1,0 +1,20 @@
+[project]
+name = "onmysayso-providers"
+version = "0.0.0"
+description = "Clients for the hosted and LAN model APIs the household assistant calls"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "soundfile>=0.14.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

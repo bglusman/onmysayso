@@ -1,5 +1,5 @@
 """One list of utterances through two implementations of the spoken privacy phrases: the Python policy
-(`librarian_memory.memory.Privacy.phrase_mode`, a `\\b` regex) and the server under test. Both must name the same
+(`onmysayso_memory.memory.Privacy.phrase_mode`, a `\\b` regex) and the server under test. Both must name the same
 mode. Against the Python mock this is the policy agreeing with itself; against another core it checks that
 core's tokenizer against Python's idea of a word character, which is where a
 phrase can be hidden: `private` followed by a punctuation mark Python treats as a boundary but a tokenizer

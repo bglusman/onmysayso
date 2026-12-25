@@ -16,11 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from librarian_client.settings import (
+from onmysayso_client.settings import (
     ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network, secret, url_setting,
 )
-from librarian_voice.speakerid.livekit import ParticipantDirectory
-from librarian_voice.speakerid.policy import Role
+from onmysayso_voice.speakerid.livekit import ParticipantDirectory
+from onmysayso_voice.speakerid.policy import Role
 
 log = logging.getLogger("livekit_agent.config")
 CONFIG_ENV = "LIVEKIT_AGENT_CONFIG"
@@ -247,7 +247,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None, tts_sample_rate=sample_rate,
         llm_base_url=base, allow_hosted_llm=allow_hosted, llm_model=str(llm.get("model") or ""),
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
-        agent_name=str(agent.get("name") or "librarian-agent"),
+        agent_name=str(agent.get("name") or "onmysayso-agent"),
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
         min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout,
         engine=engine, participants=directory, brain=brain, core=core_cfg,

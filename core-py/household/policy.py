@@ -11,8 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import assert_never
 
-from librarian_memory.memory import MODES
-from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+from onmysayso_memory.memory import MODES
+from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
 from household.authority import ProfileName, access_for_turn, parse_profile
 from household.gateway import SlotState, SlotView

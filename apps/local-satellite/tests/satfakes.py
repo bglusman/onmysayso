@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from librarian_voice.transport import EnergyVad
+from onmysayso_voice.transport import EnergyVad
 from local_satellite.audio_io import BLOCK_MS, DeviceInfo
 from local_satellite.config import Config, parse_config
 

@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from librarian_voice.speakerid.embedders import MODELS, load_embedder
+from onmysayso_voice.speakerid.embedders import MODELS, load_embedder
 
 rng = np.random.default_rng(0)
 for m in sys.argv[1:] or list(MODELS):

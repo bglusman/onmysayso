@@ -12,15 +12,15 @@ from pathlib import Path
 
 import numpy as np
 
-from librarian_client.core_brain import CoreBrain
-from librarian_client.recording import check_recording_env, records_everyone
-from librarian_client.settings import ConfigError, secret
-from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
-from librarian_voice.transport import (
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.recording import check_recording_env, records_everyone
+from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
+from onmysayso_voice.transport import (
     BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
 )
-from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup
-from librarian_voice.wakeword import KwsWake, StreamVad
+from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup
+from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
 from local_satellite.echo import SoftwareEcho

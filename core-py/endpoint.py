@@ -1,7 +1,7 @@
 """Part (a) of the Python reference core: the client-protocol endpoint.
 
-The endpoint already exists in Python: ``apps/web-client`` (uvicorn, ``websockets``, ``librarian_protocol``, the privacy policy
-of ``librarian_memory``) is the server the conformance suite is checked against. A second implementation would only copy it, so
+The endpoint already exists in Python: ``apps/web-client`` (uvicorn, ``websockets``, ``onmysayso_protocol``, the privacy policy
+of ``onmysayso_memory``) is the server the conformance suite is checked against. A second implementation would only copy it, so
 this entry point reuses it and adds what a server needs: the same ``--port`` / ``--log-level`` command line a ``--server-cmd``
 takes, plus ``--config PATH`` for real in-process household turns.
 

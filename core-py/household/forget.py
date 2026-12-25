@@ -12,10 +12,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from librarian_memory.memory import Event, Viewer, fts_query, words
-from librarian_protocol.messages import SpeakerVoice
-from librarian_tools.outcome import Failed, Looked, Malformed, Untried
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import Event, Viewer, fts_query, words
+from onmysayso_protocol.messages import SpeakerVoice
+from onmysayso_tools.outcome import Failed, Looked, Malformed, Untried
+from onmysayso_tools.tools import ToolContext
 
 log = logging.getLogger("household.forget")
 ANSWER_S = 60.0  # for the yes

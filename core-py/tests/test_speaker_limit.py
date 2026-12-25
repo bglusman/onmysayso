@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from librarian_tools.home import HomeTool
-from librarian_voice.speakerid.access import PROFILES, Cap
+from onmysayso_tools.home import HomeTool
+from onmysayso_voice.speakerid.access import PROFILES, Cap
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.authority import dispatch_tool, offered_tools

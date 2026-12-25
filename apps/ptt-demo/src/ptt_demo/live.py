@@ -1,6 +1,6 @@
 """--engine gemini-live: the whole turn goes to Gemini Live (audio in, audio out) instead of the cascade.
 
-Reuses the raw websocket Session and URL from librarian_providers.gemini_live. Tool calls go through the same
+Reuses the raw websocket Session and URL from onmysayso_providers.gemini_live. Tool calls go through the same
 TimerManager and office-light allowlist as the cascade. Privacy rules do not apply on this engine (Gemini
 Live is an explicit per-device mode); audio leaves the house to Google.
 """
@@ -16,8 +16,8 @@ from typing import Any
 
 import numpy as np
 
-from librarian_tools.ha import AllowlistError
-from librarian_tools.logic import describe_duration
+from onmysayso_tools.ha import AllowlistError
+from onmysayso_tools.logic import describe_duration
 from ptt_demo.pipeline import Assistant, TurnLog
 
 SYSTEM = ("You are Librarian, a concise household voice assistant. Reply in one or two short spoken sentences. "
@@ -50,7 +50,7 @@ def _tool(asst: Assistant, name: str, args: dict[str, Any], t: TurnLog) -> str:
 async def _turn(asst: Assistant, audio: np.ndarray, t: TurnLog, t_release: float) -> None:
     import websockets
 
-    from librarian_providers.gemini_live import MODEL, URL, Session
+    from onmysayso_providers.gemini_live import MODEL, URL, Session
     setup = {"setup": {"model": f"models/{MODEL}", "generationConfig": {"responseModalities": ["AUDIO"]},
                        "systemInstruction": {"parts": [{"text": SYSTEM}]}, "tools": TOOLS,
                        "inputAudioTranscription": {}, "outputAudioTranscription": {},

@@ -1,6 +1,6 @@
 // Formal reference model for the call budget and wait (sleep) budget of the
 // sandboxed tool-chaining program runner:
-//   Python source: libs/librarian-programs/src/librarian_programs/runner.py
+//   Python source: libs/onmysayso-programs/src/onmysayso_programs/runner.py
 //
 // Deliberately abstracted away:
 //   - Python AST / bytecode execution, sandbox isolation, and restricted builtins

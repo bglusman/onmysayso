@@ -1,0 +1,20 @@
+[project]
+name = "onmysayso-infra"
+version = "0.0.0"
+description = "Per-install infrastructure: site config, component manifests and the onmysayso doctor"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.scripts]
+onmysayso = "onmysayso_infra.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

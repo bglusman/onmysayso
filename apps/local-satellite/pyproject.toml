@@ -1,22 +1,22 @@
 [project]
 name = "local-satellite"
 version = "0.0.0"
-description = "Librarian on a computer's own microphone and speaker: a voice client of the core, with no call platform"
+description = "On My Say-So on a computer's own microphone and speaker: a voice client of the core, with no call platform"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "livekit>=1.2",  # only its WebRTC audio processing module (software echo cancellation); no room, no connection
     "numpy>=2.5.5",
     "sounddevice>=0.5.6",
     "soxr>=1.2.0",
-    "librarian-client",
-    "librarian-protocol",
-    "librarian-voice",
+    "onmysayso-client",
+    "onmysayso-protocol",
+    "onmysayso-voice",
 ]
 
 [tool.uv.sources]
-librarian-client = { workspace = true }
-librarian-protocol = { workspace = true }
-librarian-voice = { workspace = true }
+onmysayso-client = { workspace = true }
+onmysayso-protocol = { workspace = true }
+onmysayso-voice = { workspace = true }
 
 [project.scripts]
 local-satellite = "local_satellite.__main__:main"

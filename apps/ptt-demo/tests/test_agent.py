@@ -5,9 +5,9 @@ import json
 import numpy as np
 import pytest
 
-from librarian_tools import tools
-from librarian_tools.ha import OFFICE_LIGHTS, HaClient
-from librarian_memory.memory import (
+from onmysayso_tools import tools
+from onmysayso_tools.ha import OFFICE_LIGHTS, HaClient
+from onmysayso_memory.memory import (
     LogMemory,
     MemoryPolicy,
     Privacy,
@@ -15,8 +15,8 @@ from librarian_memory.memory import (
     privacy_from_config,
 )
 from ptt_demo.pipeline import Assistant, Components
-from librarian_router.hedged import HedgedRouter
-from librarian_router.route import RouteResult, extract_params
+from onmysayso_router.hedged import HedgedRouter
+from onmysayso_router.route import RouteResult, extract_params
 
 AUDIO = np.zeros(16000, np.float32)
 
@@ -190,7 +190,7 @@ def test_private_turn_never_reaches_hosted_context(tmp_path):
     a.turn(AUDIO)
     mem.flush()
     assert "kayak" not in json.dumps(hosted.calls)
-    stored = mem.backend.search("kayak", __import__("librarian_memory.memory", fromlist=["Viewer"]).Viewer("robin", True))
+    stored = mem.backend.search("kayak", __import__("onmysayso_memory.memory", fromlist=["Viewer"]).Viewer("robin", True))
     assert stored and all(e.visibility == "person" for e in stored)
 
 
@@ -220,7 +220,7 @@ def test_page_text_extracts_recipe_json_ld():
 
 
 def test_go_client_drops_tool_message_name_and_checks_billing():
-    from librarian_tools.agent import GoToolChat
+    from onmysayso_tools.agent import GoToolChat
 
     class Client:
         def __init__(self):
@@ -251,7 +251,7 @@ def rows(mem):
 
 def test_guest_never_writes_and_gets_marker_on_every_reply(tmp_path):
     mem = MemoryPolicy(LogMemory(tmp_path / "m.sqlite"))
-    mem.backend.append(__import__("librarian_memory.memory", fromlist=["Event"]).Event(
+    mem.backend.append(__import__("onmysayso_memory.memory", fromlist=["Event"]).Event(
         session_id="old", said_by="robin", kind="remember", text="Robin's PIN hint is kayak"))
     hosted = FakeLLM("hosted")
     llm = FakeLLM("local", [[("text", "Hello there.")], [("text", "Sure.")], [("text", "Again.")]])
@@ -291,7 +291,7 @@ def test_guest_remember_refuses(tmp_path):
 
 def test_guest_memory_search_sees_only_own_window(tmp_path):
     mem = MemoryPolicy(LogMemory(tmp_path / "m.sqlite"))
-    mem.backend.append(__import__("librarian_memory.memory", fromlist=["Event"]).Event(
+    mem.backend.append(__import__("onmysayso_memory.memory", fromlist=["Event"]).Event(
         session_id="old", said_by="robin", kind="remember", text="the safe code is kayak"))
     llm = FakeLLM("local", [call("memory_search", query="kayak", scope="household"), [("text", "No.")]])
     t = make(["what's the safe code kayak"], hosted=FakeLLM("hosted"), local=llm, memory=mem, user="guest",
@@ -414,7 +414,7 @@ def test_remember_off_the_record_refuses_honestly(tmp_path):
 
 
 def test_hosted_forget_cannot_touch_or_reveal_private_memories(tmp_path):
-    from librarian_memory.memory import Event
+    from onmysayso_memory.memory import Event
     mem = MemoryPolicy(LogMemory(tmp_path / "m.sqlite"))
     mem.backend.append(Event(session_id="old", said_by="robin", kind="remember", text="kayak lock is 1234",
                              visibility="person"))
@@ -437,7 +437,7 @@ class StateHa(HaClient):
 def ha_ctx(ha, **kw):
     class A:
         c = type("C", (), {"ha": ha})()
-    return tools.ToolContext(A(), MemoryPolicy(__import__("librarian_memory.memory", fromlist=["NoMemory"]).NoMemory()),
+    return tools.ToolContext(A(), MemoryPolicy(__import__("onmysayso_memory.memory", fromlist=["NoMemory"]).NoMemory()),
                              "robin", "s1", **kw)
 
 

@@ -21,8 +21,8 @@ from call_rig import ALICE, Call, HouseThatKnows, tool_results, voice_call
 from household.config import parse_config
 from household.programs import STARTED, lowered
 from household.policy import decide_turn
-from librarian_programs.schema import program_schema
-from librarian_voice.speakerid.access import Cap
+from onmysayso_programs.schema import program_schema
+from onmysayso_voice.speakerid.access import Cap
 
 LIGHT = "light.office_spots"
 
@@ -719,8 +719,8 @@ def test_the_core_stops_cleanly_with_one_running(tmp_path: Path) -> None:
 
 def test_words_of_a_private_talk_are_not_repeated(tmp_path: Path) -> None:
     from household.programs import BackgroundPrograms, GoesOn, TurnPrograms, _Job
-    from librarian_programs.registry import ActiveProgramRegistry
-    from librarian_programs.types import ProgramLimits
+    from onmysayso_programs.registry import ActiveProgramRegistry
+    from onmysayso_programs.types import ProgramLimits
 
     def note(asked: str, *, owner: str = "alice", words: bool = True) -> str:
         programs = BackgroundPrograms(limits=ProgramLimits(), per_person=2, tell=lambda *a: None, clock=lambda: 0.0)
@@ -804,5 +804,5 @@ def test_programs_can_be_kept_inside_the_turn(tmp_path: Path) -> None:
 def test_the_tools_say_which_one_acts_later() -> None:
     plain, later = (json.dumps(program_schema(600, 50, max_sleep_s=600, goes_on=on)) for on in (False, True))
     assert "it only announces" in later and "it only announces" not in plain and "600s each" in later
-    from librarian_tools.tools import BY_NAME
+    from onmysayso_tools.tools import BY_NAME
     assert "cannot switch or change anything" in BY_NAME["set_timer"].description

@@ -22,7 +22,7 @@ from typing import Any, Protocol
 import numpy as np
 import soxr
 
-from librarian_voice.transport.types import SAMPLE_RATE
+from onmysayso_voice.transport.types import SAMPLE_RATE
 
 log = logging.getLogger("local_satellite.audio")
 BLOCK_MS = 10

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libs" / "librarian-tools" / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libs" / "onmysayso-tools" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
@@ -30,9 +30,9 @@ from household.mcp_tools import KNOWN_FILE, McpHub, TurnMcp, _spoken
 from household.policy import TurnDecision, decide_turn
 from household.programs import CoreHostTools
 from household.skills import skill_listing
-from librarian_memory.memory import LogMemory, MemoryPolicy, Viewer
-from librarian_tools.outcome import Changed, Failed, Looked, Unsure
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import LogMemory, MemoryPolicy, Viewer
+from onmysayso_tools.outcome import Changed, Failed, Looked, Unsure
+from onmysayso_tools.tools import ToolContext
 
 LIST, CREATE, SLOW = "calendar__list_events", "calendar__create_event", "calendar__slow"
 DENTIST = {"title": "Dentist", "start": "2027-03-05T15:00"}
@@ -137,7 +137,7 @@ def test_who_may_use_what(who: Any, decision: TurnDecision, within: str, without
 
 def test_a_voice_that_does_not_fit_the_account_is_not_the_person_named() -> None:
     from household.gateway import SlotState, SlotView
-    from librarian_voice.speakerid.access import ALL
+    from onmysayso_voice.speakerid.access import ALL
     slot = SlotView(account="@alex:example.org", state=SlotState.IDENTIFIED, person="Alex", ceiling="adult", caps=ALL)
     cfg = parsed(server(who=["Alex"], outside=False)).servers[0]
     for limit, may in ((None, True), ("teen", False), ("restricted", False)):

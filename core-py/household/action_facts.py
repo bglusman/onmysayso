@@ -1,6 +1,6 @@
 """What the tools did in one turn, and what the core says when a change failed. The model's English is never judged.
 
-All from facts (``librarian_tools.outcome``: a tool states whether it changed something, failed or cannot tell):
+All from facts (``onmysayso_tools.outcome``: a tool states whether it changed something, failed or cannot tell):
 
 - Something failed: the closing reply is ``report``, from the tools' own sentences. The model's closing words are dropped, unless
   nothing was even attempted (not found or malformed): then they follow the report. A
@@ -31,8 +31,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from librarian_tools.home import HOME_TOOL, UNANSWERED
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried, went_wrong
+from onmysayso_tools.home import HOME_TOOL, UNANSWERED
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried, went_wrong
 
 from household.authority import may_change
 

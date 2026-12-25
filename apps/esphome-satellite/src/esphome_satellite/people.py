@@ -11,13 +11,13 @@ import soundfile as sf
 import soxr
 
 from esphome_satellite.config import People
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.embedders import load_embedder
-from librarian_voice.speakerid.introduce import Introductions
-from librarian_voice.speakerid.picker import Embed, SavedVoices, VoicePicker, learn
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role, changing
-from librarian_voice.speakerid.windows import MODEL_RATE
-from librarian_voice.transport import Brain
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.embedders import load_embedder
+from onmysayso_voice.speakerid.introduce import Introductions
+from onmysayso_voice.speakerid.picker import Embed, SavedVoices, VoicePicker, learn
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, changing
+from onmysayso_voice.speakerid.windows import MODEL_RATE
+from onmysayso_voice.transport import Brain
 
 
 def _embedder(model: str) -> Embed:

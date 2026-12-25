@@ -24,12 +24,12 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps/livekit-agent/tests"))
 from core_fixture import CoreProcess, GW_TOKEN  # noqa: E402
-from librarian_voice.speakerid.policy import Tier  # noqa: E402
-from librarian_voice.speakerid.access import Cap, HIGH_HARM  # noqa: E402
-from librarian_voice.transport import Speaker, TurnCheck, VoiceCore  # noqa: E402
-from librarian_voice.transport.fake import FakeTransport, StubSynthesizer  # noqa: E402
+from onmysayso_voice.speakerid.policy import Tier  # noqa: E402
+from onmysayso_voice.speakerid.access import Cap, HIGH_HARM  # noqa: E402
+from onmysayso_voice.transport import Speaker, TurnCheck, VoiceCore  # noqa: E402
+from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer  # noqa: E402
 from livekit_agent.config import CoreConfig  # noqa: E402
-from librarian_client.core_brain import CoreBrain, SPOKEN_ERRORS  # noqa: E402
+from onmysayso_client.core_brain import CoreBrain, SPOKEN_ERRORS  # noqa: E402
 
 
 class SimulatedSpeech:
@@ -300,7 +300,7 @@ def main() -> None:
     args = parser.parse_args()
     if bool(args.model_url) != bool(args.model):
         parser.error("provide both --model-url and --model")
-    with tempfile.TemporaryDirectory(prefix="librarian-household-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="onmysayso-household-") as tmp:
         result = asyncio.run(exercise(Path(tmp), args.model_url, args.model, args.model_key_env))
     result["git"] = git_revision()
     output = json.dumps(result, indent=2) + "\n"

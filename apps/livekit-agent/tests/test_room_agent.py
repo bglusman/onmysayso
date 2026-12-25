@@ -280,8 +280,8 @@ def test_a_recording_directory_without_an_account_refuses_to_start(caplog):
     """With only the directory set, every call would go unrecorded, silently."""
     from livekit_agent.room_agent import check_recording
 
-    with caplog.at_level("ERROR", logger="livekit_agent"), pytest.raises(ConfigError, match="LIBRARIAN_RAW_AUDIO_ACCOUNT"):
-        check_recording({"LIBRARIAN_RAW_AUDIO_DIR": "/var/calls"})
+    with caplog.at_level("ERROR", logger="livekit_agent"), pytest.raises(ConfigError, match="ONMYSAYSO_RAW_AUDIO_ACCOUNT"):
+        check_recording({"ONMYSAYSO_RAW_AUDIO_DIR": "/var/calls"})
     assert "call recording OFF (misconfigured)" in caplog.text
 
 
@@ -290,7 +290,7 @@ def test_startup_says_whether_recording_is_on_and_never_prints_the_account(caplo
 
     from livekit_agent.room_agent import check_recording
 
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": "/var/calls", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": "/var/calls", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
     with caplog.at_level("INFO", logger="livekit_agent"):
         status = check_recording(env)
         off = check_recording({})
@@ -306,19 +306,19 @@ def test_a_trial_that_must_be_recorded_refuses_when_recording_is_off():
     assert check_recording({}).enabled is False  # fine when recording is optional
     with pytest.raises(ConfigError, match="recording is required"):
         check_recording({}, require=True)
-    assert check_recording({"LIBRARIAN_RAW_AUDIO_DIR": "/c", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}, require=True).enabled
+    assert check_recording({"ONMYSAYSO_RAW_AUDIO_DIR": "/c", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}, require=True).enabled
 
 
 def test_the_matrix_preflight_reports_recording_as_ok_or_fail(monkeypatch):
     from livekit_agent.matrix_main import recording_line
 
-    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_DIR", raising=False)
-    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_DIR", raising=False)
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", raising=False)
     assert recording_line().startswith("ok   call recording OFF")
     assert recording_line(require=True).startswith("FAIL recording is required")
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
-    assert recording_line().startswith("FAIL LIBRARIAN_RAW_AUDIO_DIR is set but LIBRARIAN_RAW_AUDIO_ACCOUNT is not")
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/var/calls")
+    assert recording_line().startswith("FAIL ONMYSAYSO_RAW_AUDIO_DIR is set but ONMYSAYSO_RAW_AUDIO_ACCOUNT is not")
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
     assert recording_line(require=True).startswith("ok   call recording ON for 1 account")
 
 
@@ -328,7 +328,7 @@ def test_recording_is_reported_off_when_the_selected_engine_or_brain_cannot_reco
 
     from livekit_agent.room_agent import check_recording
 
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": "/c", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": "/c", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
     assert check_recording(env, cfg=dataclasses.replace(cfg, engine="core", brain="core")).enabled
     for changed in ({"brain": "shim"}, {"engine": "session"}):
         other = dataclasses.replace(cfg, **changed)
@@ -350,12 +350,12 @@ def test_the_worker_entry_point_refuses_to_start_when_recording_is_misconfigured
     monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)
     monkeypatch.setattr(entry.cli, "run_app", lambda _server: started.append(True))
     monkeypatch.setattr(entry, "expire_at_startup", lambda _d: None)
-    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", raising=False)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/var/calls")
     with pytest.raises(SystemExit) as stop:
         entry.main()
-    assert "LIBRARIAN_RAW_AUDIO_ACCOUNT" in str(stop.value) and started == []
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    assert "ONMYSAYSO_RAW_AUDIO_ACCOUNT" in str(stop.value) and started == []
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
     entry.main()  # positive control: a consistent setting starts
     assert started == [True]
 
@@ -389,19 +389,19 @@ async def test_the_matrix_entry_point_checks_recording_before_it_watches_and_whe
     monkeypatch.setattr(matrix_main, "run_until_signal", lambda work: work)
     monkeypatch.setattr(matrix_main, "load_matrix", lambda _path: (cfg, type("M", (), {
         "homeserver_url": "http://x", "access_token_env": "T", "jwt_service_url": None})()))
-    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_DIR", raising=False)
-    monkeypatch.delenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", raising=False)
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_DIR", raising=False)
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", raising=False)
 
     with pytest.raises(ConfigError, match="recording is required"):
         await matrix_main._run("run", None, True)
     assert watched == []  # refused before watching any room
     assert await matrix_main._run("check", None, True) == 1
     assert "FAIL recording is required" in capsys.readouterr().out
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/c")
-    with pytest.raises(ConfigError, match="LIBRARIAN_RAW_AUDIO_ACCOUNT"):
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/c")
+    with pytest.raises(ConfigError, match="ONMYSAYSO_RAW_AUDIO_ACCOUNT"):
         await matrix_main._run("run", None, False)
     assert watched == []
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
     assert await matrix_main._run("run", None, True) == 0 and watched == [True]
 
 
@@ -414,8 +414,8 @@ def test_the_entry_points_hand_the_selected_config_to_the_recording_preflight(mo
     from livekit_agent import matrix_main
 
     shim = dataclasses.replace(cfg, engine="core", brain="shim")
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", "/var/calls")
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", ACCOUNT)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/var/calls")
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
     started = []
     monkeypatch.setattr(entry, "main_config", lambda: shim)
     monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)

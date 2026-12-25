@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from ptt_demo import teach
-from librarian_voice import emphasis
+from onmysayso_voice import emphasis
 
 
 def test_prompts_are_stressed_flat_mention_per_keyword():

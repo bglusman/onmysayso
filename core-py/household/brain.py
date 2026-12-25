@@ -1,6 +1,6 @@
-"""In-process household brain wiring ``librarian_tools.agent.Agent`` into ``web_client.server``.
+"""In-process household brain wiring ``onmysayso_tools.agent.Agent`` into ``web_client.server``.
 
-Runs ``HouseholdAgent`` (subclass of ``librarian_tools.agent.Agent``) over ``AbortableOpenAIToolChat`` in a daemon
+Runs ``HouseholdAgent`` (subclass of ``onmysayso_tools.agent.Agent``) over ``AbortableOpenAIToolChat`` in a daemon
 worker thread feeding an ``asyncio.Queue``, enforces ``turn_deadline_s`` around the whole turn with
 ``asyncio.wait_for``, aborts the active HTTP connection on cancel or timeout, persists memory in ``LogMemory`` and
 timers in ``PersistentTimerScheduler`` under ``state_dir``, and enforces ``TurnAccess`` on routing, memory, offered
@@ -25,27 +25,27 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
-from librarian_memory.people import PersonId, Roster, load_people_config
-from librarian_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
-from librarian_memory.zones import TurnContext, ZoneRegistry, load_zones_config
-from librarian_programs.registry import ActiveProgramRegistry
-from librarian_programs.schema import PROGRAM_TOOL
-from librarian_programs.types import ClockFn, ProgramLimits, WaitFn
-from librarian_protocol import messages as m
-from librarian_tools.agent import FILLERS, Agent
-from librarian_tools.announce import Announcer
-from librarian_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
-from librarian_tools.ha import Device as HomeDevice
-from librarian_tools.audiobookshelf import AbsClient, AbsError
-from librarian_tools.home import HOME_TOOL, HomeTool
-from librarian_tools.media import MEDIA_TOOL, MediaTool
-from librarian_tools.outcome import Changed, Failed, Outcome
-from librarian_tools.recipes import RecipeTool
-from librarian_tools.spotify import SpotifyClient
-from librarian_tools.logic import describe_timers, weather_say
-from librarian_tools.tools import TIMER_WORDS, ToolContext
-from librarian_voice.speakerid.access import Cap
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_memory.people import PersonId, Roster, load_people_config
+from onmysayso_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
+from onmysayso_memory.zones import TurnContext, ZoneRegistry, load_zones_config
+from onmysayso_programs.registry import ActiveProgramRegistry
+from onmysayso_programs.schema import PROGRAM_TOOL
+from onmysayso_programs.types import ClockFn, ProgramLimits, WaitFn
+from onmysayso_protocol import messages as m
+from onmysayso_tools.agent import FILLERS, Agent
+from onmysayso_tools.announce import Announcer
+from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
+from onmysayso_tools.ha import Device as HomeDevice
+from onmysayso_tools.audiobookshelf import AbsClient, AbsError
+from onmysayso_tools.home import HOME_TOOL, HomeTool
+from onmysayso_tools.media import MEDIA_TOOL, MediaTool
+from onmysayso_tools.outcome import Changed, Failed, Outcome
+from onmysayso_tools.recipes import RecipeTool
+from onmysayso_tools.spotify import SpotifyClient
+from onmysayso_tools.logic import describe_timers, weather_say
+from onmysayso_tools.tools import TIMER_WORDS, ToolContext
+from onmysayso_voice.speakerid.access import Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
 from web_client.server import Config, InterimText
@@ -96,7 +96,7 @@ class _AssistantComponents:
 
 
 class _AssistantAdapter:
-    """Minimal ``assistant`` surface expected by ``librarian_tools.tools`` (``.timers``, ``.c.ha``, ``._weather``, ``.home``, ``.programs``)."""
+    """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools`` (``.timers``, ``.c.ha``, ``._weather``, ``.home``, ``.programs``)."""
 
     def __init__(
         self,
@@ -1045,13 +1045,13 @@ class HouseholdBrain:
                                               tell=self.timers.tell,
                                               clock=lambda: (self._program_clock or time.monotonic)()) if later is not None and cfg.programs is not None else None
         self.questions = Questions(
-            review_sink=review_sink(os.environ.get("LIBRARIAN_QUESTIONS_REVIEW_DIR")),
-            hesitation_s=float(os.environ.get("LIBRARIAN_QUESTIONS_HESITATION_S", "8")),
+            review_sink=review_sink(os.environ.get("ONMYSAYSO_QUESTIONS_REVIEW_DIR")),
+            hesitation_s=float(os.environ.get("ONMYSAYSO_QUESTIONS_HESITATION_S", "8")),
             bare_stop=cfg.questions_stop,
         )
         self._questions_judge = None
         if cfg.questions_judge == "gemini-decision-2":
-            from librarian_providers.opencode_go import OpenCodeGo
+            from onmysayso_providers.opencode_go import OpenCodeGo
             self._questions_judge = DecisionQuestionsJudge(OpenCodeGo(timeout=3, retries=0))
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None

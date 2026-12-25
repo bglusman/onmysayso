@@ -10,8 +10,8 @@ from test_session import SPEECH, TWO, running
 
 from esphome_satellite.replay import Reply, Run, load_runs, replay
 from esphome_satellite.transport import Phase
-from librarian_client.settings import ConfigError
-from librarian_voice.transport import EnergyVad
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.transport import EnergyVad
 
 OPEN = {"barge_in": True}
 LONG = Tts(seconds=6)
@@ -293,7 +293,7 @@ def events_of(where) -> list[dict]:
 
 @pytest.mark.parametrize("recorded, kept", [(ACCOUNT, False), ("*", True)])
 async def test_a_recording_of_one_person_holds_nothing_said_for_another(tmp_path, recorded, kept):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": recorded}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": recorded}
     dev, over = FakeDevice(speed=2.0), noise(0.6, level=0.4)
     async with running(dev, Stt("lamp"), Tts(seconds=3), environ=env, wake_words=TWO, listening={**OPEN, "listen_s": 5}) as s:
         await dev.wake()
@@ -319,7 +319,7 @@ async def test_what_is_decided_after_the_reply_has_ended_is_recorded_too(tmp_pat
         async def transcribe(self, pcm):
             await asyncio.sleep(0.9 if self.heard else 0)
             return await super().transcribe(pcm)
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     dev, judged = FakeDevice(speed=2.0), []
     async with running(dev, Slow("tell me a story", "hmm"), Tts(seconds=1.6), environ=env, listening={**OPEN, "listen_s": 3}) as s:
         s.transport.on_judged = judged.append
@@ -354,7 +354,7 @@ async def test_a_timer_is_not_taken_for_the_answer_in_a_replay():
 
 
 async def recorded_interruption(tmp_path, *texts):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     dev = FakeDevice(speed=1.0)
     async with running(dev, Stt("tell me a story", *texts), Tts(seconds=5), environ=env, listening=OPEN) as s:
         await dev.wake()
@@ -422,7 +422,7 @@ async def test_the_button_drops_a_second_request_with_and_without_the_setting(li
 
 
 async def test_a_reply_stopped_on_the_device_is_no_changed_judgement_in_a_replay(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     dev = FakeDevice(speed=1.0)
     async with running(dev, Stt("tell me a story"), Tts(seconds=5), environ=env, listening=OPEN) as s:
         await ask_and_wait_for_the_reply(dev, s)
@@ -449,7 +449,7 @@ class NeverDone(Tts):
 
 @pytest.mark.parametrize("player", [FakeDevice, LateToFallSilent])
 async def test_a_timer_behind_a_reply_cut_while_it_was_being_made_is_heard_and_recorded_for_nobody_else(player, tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
     dev, tts = player(speed=1.0), NeverDone(seconds=2)
     async with running(dev, Stt("tell me a story", "no wait a second"), tts, environ=env, wake_words=TWO, listening={**OPEN, "listen_s": 4}) as s:
         await ask_and_wait_for_the_reply(dev, s)

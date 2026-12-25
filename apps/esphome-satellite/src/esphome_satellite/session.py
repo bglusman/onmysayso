@@ -11,14 +11,14 @@ from typing import Any
 
 import numpy as np
 
-from librarian_client.core_brain import CoreBrain
-from librarian_client.recording import records_everyone
-from librarian_client.settings import ConfigError, secret
-from librarian_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
-from librarian_voice.transport.core import PersonPicker
-from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
-from librarian_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from librarian_voice.wakeword import StreamVad
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.recording import records_everyone
+from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
+from onmysayso_voice.transport.core import PersonPicker
+from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
+from onmysayso_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device

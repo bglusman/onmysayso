@@ -9,7 +9,7 @@ import sys
 
 import uvicorn
 
-from librarian_protocol import messages as m
+from onmysayso_protocol import messages as m
 from web_client.server import Config, create_app
 
 MAX_WS_BYTES = int(m.LIMITS["max_audio_frame_bytes"]) + 1024  # uvicorn drops anything larger than this

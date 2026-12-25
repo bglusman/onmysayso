@@ -19,8 +19,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from household.forget import repeats
-from librarian_memory.memory import Event, MemoryPolicy, Viewer
-from librarian_voice.speakerid.access import Cap, TurnAccess
+from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
+from onmysayso_voice.speakerid.access import Cap, TurnAccess
 
 MAX_HISTORY_TURNS = 8
 FOLLOW_TURNS = 3

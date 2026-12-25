@@ -1,4 +1,4 @@
-"""``esphome-satellite``: Librarian on an ESPHome voice device.
+"""``esphome-satellite``: On My Say-So on an ESPHome voice device.
 
     esphome-satellite check    connect to the device, the core and the speech servers (does not listen, makes no sound)
     esphome-satellite run      talk to it (Ctrl-C ends)
@@ -18,9 +18,9 @@ from pathlib import Path
 
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
-from librarian_client.core_brain import CoreBrain
-from librarian_client.settings import ConfigError, secret
-from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
@@ -42,7 +42,7 @@ async def check(cfg: Config) -> int:
     except OSError:
         print(f"PROBLEM  no device named {cfg.host} on the network")
         return 1
-    client = APIClient(address, cfg.port, None, noise_psk=secret(cfg.key_env), client_info="librarian-check")
+    client = APIClient(address, cfg.port, None, noise_psk=secret(cfg.key_env), client_info="onmysayso-check")
     try:
         async with asyncio.timeout(CONNECT_S):
             await client.connect(login=True)
@@ -118,7 +118,7 @@ async def run(cfg: Config) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="esphome-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", help="TOML file (default: $ESPHOME_SATELLITE_CONFIG or ~/.config/librarian/esphome-satellite.toml)")
+    ap.add_argument("--config", help="TOML file (default: $ESPHOME_SATELLITE_CONFIG or ~/.config/onmysayso/esphome-satellite.toml)")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
     ap.add_argument("command", choices=("check", "run", "learn", "who", "replay"))
     ap.add_argument("args", nargs="*", metavar="NAME or FILE")

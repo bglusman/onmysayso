@@ -3,7 +3,7 @@
 ``IdentityRuntime`` resolves one turn's ``TurnAccess`` BEFORE any logging, hosted call or tool use. With
 ``identity.mode`` off (the shipped default) it is never built: the shim behaves exactly as before. Otherwise it claims
 the STT-side voice evidence for the turn's exact words on this device, resolves it through the device profile and the
-configured switches (``librarian_voice.speakerid.access``), writes a decision record (no text, no audio) and returns
+configured switches (``onmysayso_voice.speakerid.access``), writes a decision record (no text, no audio) and returns
 the access. A device profile or a LiveKit token names a CEILING; a voice may lower a turn and, only if configured, raise
 a shared device's turn to an adult's standing. Nothing here grants a high-harm action: ``gate.authorize`` does that
 only with a second factor.
@@ -19,14 +19,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from librarian_voice.speakerid.access import (
+from onmysayso_voice.speakerid.access import (
     Cap, DecisionLog, DeviceProfile, IdentityConfig, IdentityMode, Resolution, TurnAccess, decision_record, device_access,
     resolve_access,
 )
-from librarian_voice.speakerid.context import ContextGuard, turn_key
-from librarian_voice.speakerid.gate import NoSecondFactor, SecondFactor
-from librarian_voice.speakerid.ledger import IdentityLedger
-from librarian_voice.speakerid.policy import Decision, Policy, Role
+from onmysayso_voice.speakerid.context import ContextGuard, turn_key
+from onmysayso_voice.speakerid.gate import NoSecondFactor, SecondFactor
+from onmysayso_voice.speakerid.ledger import IdentityLedger
+from onmysayso_voice.speakerid.policy import Decision, Policy, Role
 
 log = logging.getLogger("ha_voice_shim")
 

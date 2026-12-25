@@ -17,8 +17,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-from librarian_protocol import messages as m
-from librarian_tools.agent import _KNOWN_HOW, _UNKNOWN_WHY, speaker_note
+from onmysayso_protocol import messages as m
+from onmysayso_tools.agent import _KNOWN_HOW, _UNKNOWN_WHY, speaker_note
 from web_client.server import Config, create_app
 
 HERE = Path(__file__).resolve().parent
@@ -1259,7 +1259,7 @@ def test_dispatching_the_tool_is_refused_without_the_adult_decision() -> None:
     from household.authority import dispatch_tool
     from household.listening import ListeningRequest
     from household.policy import decide_turn
-    from librarian_tools.tools import ToolContext
+    from onmysayso_tools.tools import ToolContext
 
     class _Assistant:
         listening = ListeningRequest()
@@ -1618,7 +1618,7 @@ def test_a_teens_or_childs_game_moves_never_reach_the_hosted_judge(tmp_path: Pat
 def test_private_and_context_private_turns_send_no_words_to_a_remote_memory(tmp_path: Path,
                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
     import household.brain as brain_module
-    from librarian_memory.memory import Viewer
+    from onmysayso_memory.memory import Viewer
 
     local, ha = _StubLLM(), _StubHA()
     alice, tina = "@alice:example.org", "@tina:example.org"

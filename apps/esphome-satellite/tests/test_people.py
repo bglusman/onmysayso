@@ -17,10 +17,10 @@ from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
 from esphome_satellite.hearing import Recorder, RecordingPicker
 from esphome_satellite.session import Session
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.picker import KnownBy, VoicePicker
-from librarian_voice.speakerid.policy import ProfileStore, Role, changing
-from librarian_voice.transport import EnergyVad
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, changing
+from onmysayso_voice.transport import EnergyVad
 
 ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
 PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
@@ -173,7 +173,7 @@ def test_a_device_does_not_start_while_somebodys_voice_is_missing(tmp_path, monk
 
 
 async def test_only_what_the_consenting_persons_voice_said_is_recorded(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX}
     dev = FakeDevice()
     async with running(dev, Stt("one", "two", "three", "", "four"), picker=Picker(ALEX, KID, ALEX, ALEX), environ=env,
                        room={"account": ALEX}, **PEOPLE):
@@ -299,7 +299,7 @@ class SlowPicker(Picker):
 
 
 async def test_a_late_answer_about_the_last_request_does_not_touch_the_next_one(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX}
     dev, picker, stt = FakeDevice(), SlowPicker(ALEX, KID), Stt("one", "two")
     async with running(dev, stt, picker=picker, environ=env, **PEOPLE) as s:
         await dev.wake()
@@ -321,7 +321,7 @@ async def test_a_late_answer_about_the_last_request_does_not_touch_the_next_one(
 
 
 async def test_a_late_answer_does_not_record_a_run_that_was_called_off_meanwhile(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX}
     dev, picker, stt = FakeDevice(), SlowPicker(ALEX), Stt("one")
     async with running(dev, stt, picker=picker, environ=env, **PEOPLE):
         await dev.wake()
@@ -345,7 +345,7 @@ async def test_a_late_answer_does_not_record_a_run_that_was_called_off_meanwhile
 
 
 async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX}
     async with running(FakeDevice(), Stt(), picker=Picker(), environ=env, **PEOPLE) as s:
         t = s.transport
         t.turn_started()
@@ -359,13 +359,13 @@ async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
 
 @pytest.mark.parametrize("account", [ACCOUNT, SOMEONE])
 def test_only_the_account_of_an_enrolled_voice_can_be_recorded(tmp_path, account):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": account, "ESP_TOKEN": "x"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": account, "ESP_TOKEN": "x"}
     with pytest.raises(ConfigError, match="one of the voices|not an account of this device"):
         Session(config(**PEOPLE), environ=env, picker=Picker(), vad_factory=EnergyVad)
 
 
 def test_the_unknown_account_is_not_recorded_even_when_it_is_somebodys(tmp_path):
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX, "ESP_TOKEN": "x"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX, "ESP_TOKEN": "x"}
     with pytest.raises(ConfigError, match="one of the voices"):
         Session(config(people=PEOPLE["people"] | {"unknown": ALEX}), environ=env, picker=Picker(), vad_factory=EnergyVad)
 
@@ -454,7 +454,7 @@ async def test_a_households_own_words_for_private_reach_the_running_device(tmp_p
 @pytest.mark.parametrize("recorded", [False, True])
 async def test_a_name_that_is_said_counts_where_voices_are_still_learned(tmp_path, monkeypatch, recorded):
     monkeypatch.setitem(globals(), "by_loudness", embed_of(by_loudness))
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX} if recorded else None
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX} if recorded else None
     _, brain, _ = await talk(tmp_path, monkeypatch, [(6, "Hi, it's Alex.")], environ=env, still_learning=True)
     assert [a.person for a in brain.access] == [ALEX]
 
@@ -534,7 +534,7 @@ async def test_the_assistant_and_the_recording_are_told_how_a_voice_was_known(tm
             return await super().reply(text, history, access)
 
     told, dev = [], FakeDevice()
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     async with running(dev, Stt("one", "two"), brain=Told(), picker=Knowing(ALEX, SOMEONE), environ=env, **PEOPLE):
         await dev.wake()
         for n in (1, 2):

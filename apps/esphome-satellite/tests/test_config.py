@@ -5,7 +5,7 @@ import pytest
 from espfakes import config
 
 from esphome_satellite.config import parse_config
-from librarian_client.settings import ConfigError
+from onmysayso_client.settings import ConfigError
 
 
 def test_the_example_is_valid():

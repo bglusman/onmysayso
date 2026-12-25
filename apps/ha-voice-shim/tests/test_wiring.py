@@ -10,7 +10,7 @@ def test_off_mode_builds_no_fast_path():
 
 
 def test_hedged_wiring_matches_the_demo(monkeypatch, tmp_path, kit):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
     built = {}
     monkeypatch.setattr(fac, "make_hosted_router", lambda: built.setdefault("hosted", kit.FakeRouter()))
     monkeypatch.setattr(fac, "make_local_router", lambda model, base, fb, backup=None: built.setdefault(
@@ -27,7 +27,7 @@ def test_hedged_wiring_matches_the_demo(monkeypatch, tmp_path, kit):
 
 
 def test_missing_hosted_credentials_leave_a_local_only_router(monkeypatch, tmp_path, kit):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
 
     def no_key():
         raise RuntimeError("OPENCODE_GO_API_KEY not set")
@@ -42,7 +42,7 @@ def test_missing_hosted_credentials_leave_a_local_only_router(monkeypatch, tmp_p
 
 
 def test_local_mode_never_builds_the_hosted_router(monkeypatch, tmp_path, kit):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
 
     def hosted():
         raise AssertionError("local mode must not build or call hosted Jev")
@@ -57,7 +57,7 @@ def test_local_mode_never_builds_the_hosted_router(monkeypatch, tmp_path, kit):
 
 
 def _stub_local(monkeypatch, built):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
 
     class Local:
         def route(self, text):
@@ -66,8 +66,8 @@ def _stub_local(monkeypatch, built):
 
 
 def test_gemini_choice_wiring_uses_the_frozen_v4_router_and_a_400ms_budget(monkeypatch, tmp_path, kit):
-    import librarian_router.factory as fac
-    from librarian_router.hedged import ChoiceRouter
+    import onmysayso_router.factory as fac
+    from onmysayso_router.hedged import ChoiceRouter
 
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key-not-real")
 
@@ -88,7 +88,7 @@ def test_gemini_choice_wiring_uses_the_frozen_v4_router_and_a_400ms_budget(monke
 
 
 def test_default_router_is_still_jev_hedged(monkeypatch, tmp_path, kit):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
     monkeypatch.setattr(fac, "make_hosted_router", lambda: kit.FakeRouter())
     _stub_local(monkeypatch, {})
     fp = fastpath.build_fastpath("hedged", timeout=1.5, omlx_base="http://omlx:1", model="Qwen",
@@ -108,7 +108,7 @@ def test_unknown_router_is_rejected(tmp_path):
 def test_gemini_choice_without_credentials_keeps_private_turns_local(monkeypatch, tmp_path, kit):
     monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
-    monkeypatch.setattr("librarian_providers.opencode_go._key_from_env", lambda: (_ for _ in ()).throw(RuntimeError("no key")))
+    monkeypatch.setattr("onmysayso_providers.opencode_go._key_from_env", lambda: (_ for _ in ()).throw(RuntimeError("no key")))
     _stub_local(monkeypatch, {})
     fp = fastpath.build_fastpath("hedged", timeout=1.5, omlx_base="http://omlx:1", model="Qwen",
                                  log_path=tmp_path / "r.jsonl", ha=kit.FakeHA(), memory_db=tmp_path / "m.sqlite",

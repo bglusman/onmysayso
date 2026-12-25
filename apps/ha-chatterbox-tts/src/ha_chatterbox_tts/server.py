@@ -26,7 +26,7 @@ from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
 from wyoming.server import AsyncEventHandler, AsyncServer
 from wyoming.tts import Synthesize
 
-from librarian_voice.voices import VoiceBook, VoiceProfile, load_book
+from onmysayso_voice.voices import VoiceBook, VoiceProfile, load_book
 
 log = logging.getLogger("ha_chatterbox_tts")
 
@@ -111,7 +111,7 @@ def build_info(voices: dict[str, VoiceProfile]) -> Info:
                  attribution=ATTRIBUTION, installed=True, version=None, languages=LANGUAGES)
         for name, p in voices.items()
     ]
-    return Info(tts=[TtsProgram(name="chatterbox-turbo", description="Librarian household voice",
+    return Info(tts=[TtsProgram(name="chatterbox-turbo", description="On My Say-So household voice",
                                 attribution=ATTRIBUTION, installed=True, version=None, voices=tts_voices,
                                 supports_synthesize_streaming=False)])
 

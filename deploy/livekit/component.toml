@@ -1,10 +1,10 @@
-# Component manifest (schema 2): what this component needs, how to check it and how to undo it. `librarian doctor`
+# Component manifest (schema 2): what this component needs, how to check it and how to undo it. `onmysayso doctor`
 # runs the [[health]] checks and the config and secret-file checks derived from [[config]] and [[secrets]]. The
 # [[install]], [rollback] and other tables are data for the setup wizard (not built yet): declarative, no values.
 schema = 2
 id = "livekit-voice"
 version = "1.0.0"
-summary = "LiveKit SFU plus the Librarian room agent (full-duplex voice in a browser room)"
+summary = "LiveKit SFU plus the On My Say-So room agent (full-duplex voice in a browser room)"
 phase = "P1"                      # LAN only; remote mode is a config switch, off by default
 depends_on = ["wyoming-stt", "wyoming-tts", "ha-voice-shim"]
 

@@ -21,11 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from librarian_memory.memory import Privacy
-from librarian_router.route import extract_params
-from librarian_voice.speakerid.access import ALL, TurnAccess
-from librarian_voice.speakerid.context import session_key
-from librarian_voice.speakerid.gate import privacy_from_text
+from onmysayso_memory.memory import Privacy
+from onmysayso_router.route import extract_params
+from onmysayso_voice.speakerid.access import ALL, TurnAccess
+from onmysayso_voice.speakerid.context import session_key
+from onmysayso_voice.speakerid.gate import privacy_from_text
 
 from ha_voice_shim.identity import SKILL_CAP, IdentityRuntime, acts_as_device_owner
 from ha_voice_shim.routelog import RouteLog
@@ -221,10 +221,10 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
         return None
     if router not in ROUTERS:
         raise ValueError(f"router must be one of {ROUTERS}, got {router!r}")
-    from librarian_memory.memory import make_memory
-    from librarian_router.factory import make_hosted_router, make_local_router
-    from librarian_router.hedged import ChoiceRouter, HedgedRouter
-    from librarian_tools.ha import HaClient
+    from onmysayso_memory.memory import make_memory
+    from onmysayso_router.factory import make_hosted_router, make_local_router
+    from onmysayso_router.hedged import ChoiceRouter, HedgedRouter
+    from onmysayso_tools.ha import HaClient
 
     from ha_voice_shim.skills import ShimTools
 
@@ -251,8 +251,8 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
              "DRY-RUN" if ha.dry_run else "REAL")
 
     def choice_factory() -> ChoiceRouter:
-        from librarian_providers.opencode_go import OpenCodeGo
-        from librarian_router.gemini_decision import GeminiDecisionRouter
+        from onmysayso_providers.opencode_go import OpenCodeGo
+        from onmysayso_router.gemini_decision import GeminiDecisionRouter
         hosted = None
         try:  # frozen v4, tau 0.7, nu 0.1; a call past the budget is abandoned, so no retries and a short timeout
             hosted = GeminiDecisionRouter(client=OpenCodeGo(timeout=CHOICE_TIMEOUT_S * 3, retries=0))

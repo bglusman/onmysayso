@@ -15,7 +15,7 @@ from typing import Any
 from livekit.agents import APIConnectionError, APIConnectOptions, tts
 from wyoming.client import AsyncTcpClient
 
-from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer
+from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer
 
 log = logging.getLogger("livekit_agent.tts")
 

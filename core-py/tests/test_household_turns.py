@@ -21,14 +21,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from librarian_memory.memory import Viewer
-from librarian_protocol import messages as m
+from onmysayso_memory.memory import Viewer
+from onmysayso_protocol import messages as m
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from household.authority import access_for_turn  # noqa: E402
-from librarian_voice.speakerid.access import PROFILES, Cap  # noqa: E402
+from onmysayso_voice.speakerid.access import PROFILES, Cap  # noqa: E402
 from web_client.mock_brain import GUEST_MARKER  # noqa: E402
 from household.brain import HouseholdBrain, _holds_private  # noqa: E402
 from household.config import parse_config  # noqa: E402
@@ -688,7 +688,7 @@ class _Mem:
 
 
 def _ev(text: str) -> Any:
-    from librarian_memory.memory import Event
+    from onmysayso_memory.memory import Event
 
     return Event(session_id="s", said_by="Alice", kind="utterance", text=text)
 
@@ -858,7 +858,7 @@ def test_timer_cancellation_commits_only_on_success(tmp_path):
 
 def test_teen_guest_hint_cannot_restore_web_egress():
     from household.policy import decide_turn
-    from librarian_voice.speakerid.access import Cap
+    from onmysayso_voice.speakerid.access import Cap
 
     normal = decide_turn(ceiling="teen", user="Teen", mode="normal", guest_hint=False)
     hinted = decide_turn(ceiling="teen", user="Teen", mode="normal", guest_hint=True)

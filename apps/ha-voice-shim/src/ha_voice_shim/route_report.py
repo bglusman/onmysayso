@@ -11,7 +11,7 @@ confidence when the router flagged it ambiguous, or the top score is below ``--l
 router's skill.
 
 Labelling: ``--label-template`` writes one row per low-confidence utterance with the router's guess and empty gold
-fields. Fill ``skill`` (a name from librarian_router.route.SKILLS, or null), ``kind`` (skill | open | ambiguous) and
+fields. Fill ``skill`` (a name from onmysayso_router.route.SKILLS, or null), ``kind`` (skill | open | ambiguous) and
 ``params`` and run ``--append-labeled``; it validates every row and appends it to ``intents.jsonl`` with the next id
 (split ``dev`` unless the row says ``test``; the dev split trains the head, so a new dev row changes routing).
 """
@@ -122,7 +122,7 @@ def label_template(rows: list[dict[str, Any]], low: float = 0.85) -> list[dict[s
 
 def append_labeled(labeled: list[dict[str, Any]], intents: Path) -> list[dict[str, Any]]:
     """Validate owner-labelled rows and append them to intents.jsonl. Raises ValueError before writing anything."""
-    from librarian_router.route import SKILLS
+    from onmysayso_router.route import SKILLS
     existing = [json.loads(line) for line in intents.read_text().splitlines() if line.strip()]
     known = {r["text"] for r in existing}
     nid = max((r["id"] for r in existing), default=-1) + 1
@@ -155,10 +155,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     ap.add_argument("--label-template", type=Path, help="write unlabelled low-confidence rows here")
     ap.add_argument("--append-labeled", type=Path, help="append this file's labelled rows to intents.jsonl")
-    ap.add_argument("--intents", type=Path, default=None, help="intents.jsonl (default: the librarian_router copy)")
+    ap.add_argument("--intents", type=Path, default=None, help="intents.jsonl (default: the onmysayso_router copy)")
     a = ap.parse_args(argv)
     if a.append_labeled:
-        from librarian_router.intents import INTENTS
+        from onmysayso_router.intents import INTENTS
         labeled = [json.loads(x) for x in a.append_labeled.read_text(encoding="utf-8").splitlines() if x.strip()]
         added = append_labeled(labeled, a.intents or INTENTS)
         print(f"appended {len(added)} rows (of {len(labeled)}) to {a.intents or INTENTS}")

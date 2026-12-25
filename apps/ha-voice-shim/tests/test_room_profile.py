@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from librarian_voice.speakerid.access import PROFILES, DeviceProfile, IdentityConfig, TurnAccess, device_access
+from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile, IdentityConfig, TurnAccess, device_access
 
 from ha_voice_shim import server
 from ha_voice_shim.identity import IdentityRuntime
@@ -49,7 +49,7 @@ def test_a_room_turn_cannot_be_restored_or_pass_for_the_device_itself(monkeypatc
 
 
 def test_an_adult_room_turn_holds_no_high_harm_capability_and_is_not_the_device_owner(monkeypatch):
-    from librarian_voice.speakerid.access import HIGH_HARM
+    from onmysayso_voice.speakerid.access import HIGH_HARM
 
     from ha_voice_shim.identity import acts_as_device_owner
     a = ask(monkeypatch, "adult")

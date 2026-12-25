@@ -14,15 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from librarian_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
-from librarian_voice.speakerid.policy import Tier
-from librarian_voice.transport import Speaker
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker
 from local_satellite.echo import ECHO_MODES
 
 CONFIG_ENV = "LOCAL_SATELLITE_CONFIG"
-DEFAULT_PATH = "~/.config/librarian/satellite.toml"
+DEFAULT_PATH = "~/.config/onmysayso/satellite.toml"
 WAKE_MODES = ("acoustic", "transcript", "off")
-DEFAULT_MODELS = "~/.local/share/librarian/models"
+DEFAULT_MODELS = "~/.local/share/onmysayso/models"
 _KEYS = {
     "device": {"input", "output"},
     "room": {"name", "kind", "account"},

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from satfakes import SPEECH_LEVEL, WAKE_LEVEL, LoudWake, noise
 
-from librarian_voice.transport import EnergyVad
+from onmysayso_voice.transport import EnergyVad
 from local_satellite.mic_gate import Block, MicGate
 
 

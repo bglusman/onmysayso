@@ -15,15 +15,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from librarian_tools.home import HomeTool
-from librarian_voice.speakerid.access import (
+from onmysayso_tools.home import HomeTool
+from onmysayso_voice.speakerid.access import (
     DeviceProfile,
     IdentityConfig,
     IdentityMode,
     UnknownVoice,
     resolve_access,
 )
-from librarian_voice.speakerid.policy import Decision, Evidence, Policy, Role, Tier, WindowEvidence
+from onmysayso_voice.speakerid.policy import Decision, Evidence, Policy, Role, Tier, WindowEvidence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import spec_adapter as sa

@@ -19,8 +19,8 @@ from call_rig import Library, voice_call  # noqa: E402
 from household.authority import dispatch_tool  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.recipe_route import RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask  # noqa: E402
-from librarian_tools import recipes as recipes_mod  # noqa: E402
-from librarian_tools.recipes import RECIPE_TOOL, RecipeTool  # noqa: E402
+from onmysayso_tools import recipes as recipes_mod  # noqa: E402
+from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("tmr_helpers", HERE / "test_media_recipes.py")
 assert _spec is not None and _spec.loader is not None
@@ -188,7 +188,7 @@ def test_a_recipe_request_over_the_websocket_reaches_the_tool_and_never_the_mode
 
 def test_the_prompts_say_recipes_come_only_from_the_tool() -> None:
     from household.skills import RECIPE_PROMPT
-    from librarian_tools.agent import AGENT_SYSTEM
+    from onmysayso_tools.agent import AGENT_SYSTEM
     assert "ONLY from the recipe tool" in RECIPE_PROMPT
     # the shared prompt is for agents with no recipe tool too (ptt-demo, teen and household turns): it keeps its old advice
     assert "ONLY from the recipe tool" not in AGENT_SYSTEM

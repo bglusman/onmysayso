@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from librarian_voice.transport import VoiceCore
+from onmysayso_voice.transport import VoiceCore
 
 from livekit_agent import matrix_rtc as rtc_rules
 from livekit_agent.config import Config

@@ -10,14 +10,14 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from librarian_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
-from librarian_voice.speakerid.embedders import MODELS
-from librarian_voice.speakerid.picker import SENSITIVITY
-from librarian_voice.speakerid.policy import Tier
-from librarian_voice.transport import Speaker
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
+from onmysayso_voice.speakerid.embedders import MODELS
+from onmysayso_voice.speakerid.picker import SENSITIVITY
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker
 
 CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
-DEFAULT_PATH = "~/.config/librarian/esphome-satellite.toml"
+DEFAULT_PATH = "~/.config/onmysayso/esphome-satellite.toml"
 _KEYS = {
     "device": {"host", "port", "key_env", "wake_word", "audio_port"},
     "people": {"profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold", "joined_threshold", "joined_margin", "stay_threshold", "judge_s", "close_call_ends", "accounts", "newcomers", "children", "still_learning",

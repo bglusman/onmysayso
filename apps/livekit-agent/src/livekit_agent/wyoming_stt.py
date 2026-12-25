@@ -1,6 +1,6 @@
 """LiveKit Agents STT plugin for a Wyoming ASR server (Whisper and compatible).
 
-The Wyoming exchange itself is ``librarian_client.wyoming_client``. It is not streaming, so wrap it with ``livekit.agents.stt.StreamAdapter`` and a VAD (``WyomingSTT.streaming``).
+The Wyoming exchange itself is ``onmysayso_client.wyoming_client``. It is not streaming, so wrap it with ``livekit.agents.stt.StreamAdapter`` and a VAD (``WyomingSTT.streaming``).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from wyoming.client import AsyncTcpClient
 
-from librarian_client.wyoming_client import WIRE_RATE, WyomingError, WyomingTranscriber
+from onmysayso_client.wyoming_client import WIRE_RATE, WyomingError, WyomingTranscriber
 
 log = logging.getLogger("livekit_agent.stt")
 

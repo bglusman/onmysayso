@@ -48,7 +48,7 @@ default = "/opt/livekit"
 [[config]]
 key = "env_dir"
 type = "path"
-default = "/etc/librarian"
+default = "/etc/onmysayso"
 doc = "holds livekit.env (the key pair), mode 0600, shared with the token service"
 
 [[secrets]]

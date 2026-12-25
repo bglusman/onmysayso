@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from librarian_tools.outcome import Unsure
+from onmysayso_tools.outcome import Unsure
 
 _LEAD = (r"^(?:(?:please|librarian|hey|hi|ok|okay|so|well|yes|yeah|can you|could you|would you|will you|just|i want you to|i(?: would| d) like"
          r"(?: you)? to|let s|try to) )*")

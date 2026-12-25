@@ -5,7 +5,7 @@ synthetic experiments. For the collection in docs/voice-id-collection-protocol.m
     <root>/roles.toml           [speakers]  label = "adult" | "teen" | "child" | "guest"   (guest is never enrolled)
 
 Run (outside the repo tree; audio never leaves the machine, nothing is printed per clip):
-    PYTHONPATH=libs/librarian-voice/src ~/onmysayso-data/venv-speech/bin/python scripts/voice_id/real_eval.py ROOT \
+    PYTHONPATH=libs/onmysayso-voice/src ~/onmysayso-data/venv-speech/bin/python scripts/voice_id/real_eval.py ROOT \
         --model redimnet2_b3 --enroll-seconds 30 [--enroll-root DIR] [--policy-json results.json]
 
 ``--enroll-root``: enrol from DIR/<label>/*.wav instead (synthetic clones of the same people), but still score the
@@ -27,8 +27,8 @@ import soxr
 sys.path.insert(0, str(Path(__file__).parent))
 from experiments import COLS, bucket, table
 
-from librarian_voice.speakerid.evaluation import Trial, by_tag, metrics
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role
+from onmysayso_voice.speakerid.evaluation import Trial, by_tag, metrics
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role
 
 SR = 16000
 CHUNK_S = 4.0  # long recordings are cut into windows of at most this length (an utterance-sized unit)
@@ -113,7 +113,7 @@ def main() -> None:
     ap.add_argument("--uncalibrated", action="store_true", help="use a placeholder policy (0.5/0.05); numbers do not test the recommendation")
     ap.add_argument("--out", type=Path, help="write the metrics JSON here (outside the repo)")
     a = ap.parse_args()
-    from librarian_voice.speakerid.embedders import load_embedder
+    from onmysayso_voice.speakerid.embedders import load_embedder
 
     pol = Policy(0.5, 0.05, 1.0)
     if not a.policy_json and not a.uncalibrated:

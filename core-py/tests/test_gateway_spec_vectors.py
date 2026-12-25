@@ -16,7 +16,7 @@ import spec_adapter as sa
 import vectors as sv
 from household.config import AttestedAccount, GatewayConfig
 from household.gateway import GatewayRegistry, caps_for
-from librarian_protocol import messages as m
+from onmysayso_protocol import messages as m
 
 CAPS = sv.load("attested_caps")
 DEMOTION = sv.load("demotion")

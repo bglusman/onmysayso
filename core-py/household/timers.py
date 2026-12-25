@@ -23,15 +23,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, assert_never
 
-from librarian_protocol import messages as m
-from librarian_tools.announce import announcement
-from librarian_tools.logic import _norm_label, describe_duration
+from onmysayso_protocol import messages as m
+from onmysayso_tools.announce import announcement
+from onmysayso_tools.logic import _norm_label, describe_duration
 
 from household.authority import ProfileName
 from household.config import AnnounceMode
 
 if TYPE_CHECKING:
-    from librarian_memory.people import PersonId
+    from onmysayso_memory.people import PersonId
 
     from household.llm import CancelHandle
     from household.policy import TurnDecision

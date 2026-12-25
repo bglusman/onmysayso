@@ -11,19 +11,19 @@ members = [
     "esphome-satellite",
     "ha-chatterbox-tts",
     "ha-voice-shim",
-    "librarian-bench",
-    "librarian-client",
-    "librarian-infra",
-    "librarian-memory",
-    "librarian-programs",
-    "librarian-protocol",
-    "librarian-providers",
-    "librarian-router",
-    "librarian-tools",
-    "librarian-voice",
     "livekit-agent",
     "local-satellite",
     "mlx-stt-server",
+    "onmysayso-bench",
+    "onmysayso-client",
+    "onmysayso-infra",
+    "onmysayso-memory",
+    "onmysayso-programs",
+    "onmysayso-protocol",
+    "onmysayso-providers",
+    "onmysayso-router",
+    "onmysayso-tools",
+    "onmysayso-voice",
     "ptt-demo",
     "web-client",
 ]
@@ -581,9 +581,9 @@ source = { editable = "apps/esphome-satellite" }
 dependencies = [
     { name = "aioesphomeapi", version = "46.28.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
     { name = "aioesphomeapi", version = "46.35.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
-    { name = "librarian-client" },
-    { name = "librarian-voice" },
     { name = "numpy" },
+    { name = "onmysayso-client" },
+    { name = "onmysayso-voice" },
     { name = "sounddevice" },
     { name = "soundfile" },
 ]
@@ -596,9 +596,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aioesphomeapi", specifier = ">=46.3" },
-    { name = "librarian-client", editable = "libs/librarian-client" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-client", editable = "libs/onmysayso-client" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "sounddevice", specifier = ">=0.5.6" },
     { name = "soundfile", specifier = ">=0.14.0" },
 ]
@@ -713,8 +713,8 @@ name = "ha-chatterbox-tts"
 version = "0.0.0"
 source = { editable = "apps/ha-chatterbox-tts" }
 dependencies = [
-    { name = "librarian-voice" },
     { name = "numpy" },
+    { name = "onmysayso-voice" },
     { name = "ptt-demo" },
     { name = "wyoming" },
 ]
@@ -731,9 +731,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "mlx-audio", marker = "extra == 'mlx'", specifier = "==0.6.9" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "ptt-demo", editable = "apps/ptt-demo" },
     { name = "wyoming", specifier = ">=1.12.0" },
 ]
@@ -746,10 +746,10 @@ name = "ha-voice-shim"
 version = "0.0.0"
 source = { editable = "apps/ha-voice-shim" }
 dependencies = [
-    { name = "librarian-memory" },
-    { name = "librarian-router" },
-    { name = "librarian-tools" },
-    { name = "librarian-voice" },
+    { name = "onmysayso-memory" },
+    { name = "onmysayso-router" },
+    { name = "onmysayso-tools" },
+    { name = "onmysayso-voice" },
 ]
 
 [package.dev-dependencies]
@@ -759,10 +759,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "librarian-memory", editable = "libs/librarian-memory" },
-    { name = "librarian-router", editable = "libs/librarian-router" },
-    { name = "librarian-tools", editable = "libs/librarian-tools" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
+    { name = "onmysayso-memory", editable = "libs/onmysayso-memory" },
+    { name = "onmysayso-router", editable = "libs/onmysayso-router" },
+    { name = "onmysayso-tools", editable = "libs/onmysayso-tools" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
 ]
 
 [package.metadata.requires-dev]
@@ -991,249 +991,6 @@ wheels = [
 ]
 
 [[package]]
-name = "librarian-bench"
-version = "0.0.0"
-source = { editable = "libs/librarian-bench" }
-dependencies = [
-    { name = "librarian-providers" },
-    { name = "librarian-router" },
-    { name = "numpy" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "librarian-providers", editable = "libs/librarian-providers" },
-    { name = "librarian-router", editable = "libs/librarian-router" },
-    { name = "numpy", specifier = ">=2.5.5" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-client"
-version = "0.0.0"
-source = { editable = "libs/librarian-client" }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "librarian-protocol" },
-    { name = "librarian-voice" },
-    { name = "wyoming" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9" },
-    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
-    { name = "wyoming", specifier = ">=1.12.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-infra"
-version = "0.0.0"
-source = { editable = "libs/librarian-infra" }
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-memory"
-version = "0.0.0"
-source = { editable = "libs/librarian-memory" }
-
-[package.optional-dependencies]
-azure = [
-    { name = "azure-identity" },
-    { name = "azure-storage-blob" },
-]
-crypto = [
-    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
-    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.15" },
-    { name = "azure-storage-blob", marker = "extra == 'azure'", specifier = ">=12.19" },
-    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-programs"
-version = "0.0.0"
-source = { editable = "libs/librarian-programs" }
-dependencies = [
-    { name = "lupa" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "lupa", specifier = "==2.9" }]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-protocol"
-version = "0.0.0"
-source = { editable = "libs/librarian-protocol" }
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-providers"
-version = "0.0.0"
-source = { editable = "libs/librarian-providers" }
-dependencies = [
-    { name = "numpy" },
-    { name = "soundfile" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy", specifier = ">=2.5.5" },
-    { name = "soundfile", specifier = ">=0.14.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-router"
-version = "0.0.0"
-source = { editable = "libs/librarian-router" }
-dependencies = [
-    { name = "librarian-providers" },
-    { name = "numpy" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "librarian-providers", editable = "libs/librarian-providers" },
-    { name = "numpy", specifier = ">=2.5.5" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-tools"
-version = "0.0.0"
-source = { editable = "libs/librarian-tools" }
-dependencies = [
-    { name = "librarian-memory" },
-    { name = "librarian-providers" },
-    { name = "librarian-router" },
-    { name = "librarian-voice" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "librarian-memory", editable = "libs/librarian-memory" },
-    { name = "librarian-providers", editable = "libs/librarian-providers" },
-    { name = "librarian-router", editable = "libs/librarian-router" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
-name = "librarian-voice"
-version = "0.0.0"
-source = { editable = "libs/librarian-voice" }
-dependencies = [
-    { name = "librarian-providers" },
-    { name = "numpy" },
-    { name = "praat-parselmouth" },
-    { name = "scipy" },
-    { name = "sherpa-onnx" },
-    { name = "soundfile" },
-    { name = "soxr" },
-]
-
-[package.optional-dependencies]
-mlx = [
-    { name = "mlx-whisper" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "librarian-providers", editable = "libs/librarian-providers" },
-    { name = "mlx-whisper", marker = "extra == 'mlx'", specifier = ">=0.4.3" },
-    { name = "numpy", specifier = ">=2.5.5" },
-    { name = "praat-parselmouth", specifier = ">=0.4.7" },
-    { name = "scipy", specifier = ">=1.18.1" },
-    { name = "sherpa-onnx", specifier = ">=2.0.3" },
-    { name = "soundfile", specifier = ">=0.14.0" },
-    { name = "soxr", specifier = ">=1.2.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
-
-[[package]]
 name = "livekit"
 version = "1.2.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1259,11 +1016,11 @@ version = "0.0.0"
 source = { editable = "apps/livekit-agent" }
 dependencies = [
     { name = "aiohttp" },
-    { name = "librarian-client" },
-    { name = "librarian-protocol" },
-    { name = "librarian-voice" },
     { name = "livekit-agents", extra = ["openai", "silero"] },
     { name = "numpy" },
+    { name = "onmysayso-client" },
+    { name = "onmysayso-protocol" },
+    { name = "onmysayso-voice" },
     { name = "wyoming" },
 ]
 
@@ -1279,11 +1036,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
-    { name = "librarian-client", editable = "libs/librarian-client" },
-    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "livekit-agents", extras = ["openai", "silero"], specifier = "==1.9.3" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-client", editable = "libs/onmysayso-client" },
+    { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "wyoming", specifier = ">=1.12.0" },
 ]
 
@@ -1453,11 +1210,11 @@ name = "local-satellite"
 version = "0.0.0"
 source = { editable = "apps/local-satellite" }
 dependencies = [
-    { name = "librarian-client" },
-    { name = "librarian-protocol" },
-    { name = "librarian-voice" },
     { name = "livekit" },
     { name = "numpy" },
+    { name = "onmysayso-client" },
+    { name = "onmysayso-protocol" },
+    { name = "onmysayso-voice" },
     { name = "sounddevice" },
     { name = "soxr" },
 ]
@@ -1469,11 +1226,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "librarian-client", editable = "libs/librarian-client" },
-    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "livekit", specifier = ">=1.2" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-client", editable = "libs/onmysayso-client" },
+    { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "sounddevice", specifier = ">=0.5.6" },
     { name = "soxr", specifier = ">=1.2.0" },
 ]
@@ -2008,6 +1765,249 @@ wheels = [
 ]
 
 [[package]]
+name = "onmysayso-bench"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-bench" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onmysayso-providers" },
+    { name = "onmysayso-router" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
+    { name = "onmysayso-router", editable = "libs/onmysayso-router" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-client"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-client" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "onmysayso-protocol" },
+    { name = "onmysayso-voice" },
+    { name = "wyoming" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9" },
+    { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
+    { name = "wyoming", specifier = ">=1.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-infra"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-infra" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-memory"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-memory" }
+
+[package.optional-dependencies]
+azure = [
+    { name = "azure-identity" },
+    { name = "azure-storage-blob" },
+]
+crypto = [
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.15" },
+    { name = "azure-storage-blob", marker = "extra == 'azure'", specifier = ">=12.19" },
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-programs"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-programs" }
+dependencies = [
+    { name = "lupa" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "lupa", specifier = "==2.9" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-protocol"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-protocol" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-providers"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-providers" }
+dependencies = [
+    { name = "numpy" },
+    { name = "soundfile" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "soundfile", specifier = ">=0.14.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-router"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-router" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onmysayso-providers" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-tools"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-tools" }
+dependencies = [
+    { name = "onmysayso-memory" },
+    { name = "onmysayso-providers" },
+    { name = "onmysayso-router" },
+    { name = "onmysayso-voice" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "onmysayso-memory", editable = "libs/onmysayso-memory" },
+    { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
+    { name = "onmysayso-router", editable = "libs/onmysayso-router" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-voice"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-voice" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onmysayso-providers" },
+    { name = "praat-parselmouth" },
+    { name = "scipy" },
+    { name = "sherpa-onnx" },
+    { name = "soundfile" },
+    { name = "soxr" },
+]
+
+[package.optional-dependencies]
+mlx = [
+    { name = "mlx-whisper" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "mlx-whisper", marker = "extra == 'mlx'", specifier = ">=0.4.3" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
+    { name = "praat-parselmouth", specifier = ">=0.4.7" },
+    { name = "scipy", specifier = ">=1.18.1" },
+    { name = "sherpa-onnx", specifier = ">=2.0.3" },
+    { name = "soundfile", specifier = ">=0.14.0" },
+    { name = "soxr", specifier = ">=1.2.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "onnxruntime"
 version = "1.32.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2317,13 +2317,13 @@ name = "ptt-demo"
 version = "0.0.0"
 source = { editable = "apps/ptt-demo" }
 dependencies = [
-    { name = "librarian-bench" },
-    { name = "librarian-memory" },
-    { name = "librarian-providers" },
-    { name = "librarian-router" },
-    { name = "librarian-tools" },
-    { name = "librarian-voice" },
     { name = "numpy" },
+    { name = "onmysayso-bench" },
+    { name = "onmysayso-memory" },
+    { name = "onmysayso-providers" },
+    { name = "onmysayso-router" },
+    { name = "onmysayso-tools" },
+    { name = "onmysayso-voice" },
     { name = "soundfile" },
 ]
 
@@ -2334,13 +2334,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "librarian-bench", editable = "libs/librarian-bench" },
-    { name = "librarian-memory", editable = "libs/librarian-memory" },
-    { name = "librarian-providers", editable = "libs/librarian-providers" },
-    { name = "librarian-router", editable = "libs/librarian-router" },
-    { name = "librarian-tools", editable = "libs/librarian-tools" },
-    { name = "librarian-voice", editable = "libs/librarian-voice" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-bench", editable = "libs/onmysayso-bench" },
+    { name = "onmysayso-memory", editable = "libs/onmysayso-memory" },
+    { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
+    { name = "onmysayso-router", editable = "libs/onmysayso-router" },
+    { name = "onmysayso-tools", editable = "libs/onmysayso-tools" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "soundfile", specifier = ">=0.14.0" },
 ]
 
@@ -3017,8 +3017,8 @@ name = "web-client"
 version = "0.0.0"
 source = { editable = "apps/web-client" }
 dependencies = [
-    { name = "librarian-memory" },
-    { name = "librarian-protocol" },
+    { name = "onmysayso-memory" },
+    { name = "onmysayso-protocol" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
@@ -3030,8 +3030,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "librarian-memory", editable = "libs/librarian-memory" },
-    { name = "librarian-protocol", editable = "libs/librarian-protocol" },
+    { name = "onmysayso-memory", editable = "libs/onmysayso-memory" },
+    { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
     { name = "uvicorn", specifier = ">=0.40" },
     { name = "websockets", specifier = ">=15" },
 ]

@@ -1,20 +1,20 @@
 [project]
 name = "esphome-satellite"
 version = "0.0.0"
-description = "Librarian on an ESPHome voice device (Home Assistant Voice PE), talking to the core directly"
+description = "On My Say-So on an ESPHome voice device (Home Assistant Voice PE), talking to the core directly"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "aioesphomeapi>=46.3",
     "numpy>=2.5.5",
     "sounddevice>=0.5.6",
     "soundfile>=0.14.0",
-    "librarian-client",
-    "librarian-voice",
+    "onmysayso-client",
+    "onmysayso-voice",
 ]
 
 [tool.uv.sources]
-librarian-client = { workspace = true }
-librarian-voice = { workspace = true }
+onmysayso-client = { workspace = true }
+onmysayso-voice = { workspace = true }
 
 [project.scripts]
 esphome-satellite = "esphome_satellite.__main__:main"

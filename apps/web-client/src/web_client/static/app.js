@@ -120,8 +120,8 @@ function connect() {
   const token = $('token').value || (st.pairing && st.pairing.deviceId === deviceId ? st.pairing.token : '');
   if (!deviceId || !token) { setStatus('enter a device id and token'); return; }
   st.pairing = { deviceId, token };
-  if ($('remember').checked) localStorage.setItem('librarian.pairing', JSON.stringify({ deviceId, token }));
-  else localStorage.removeItem('librarian.pairing');
+  if ($('remember').checked) localStorage.setItem('onmysayso.pairing', JSON.stringify({ deviceId, token }));
+  else localStorage.removeItem('onmysayso.pairing');
   $('token').value = '';                 // not kept in the DOM; a reconnect reuses st.pairing (memory only)
 
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -324,14 +324,14 @@ function wire() {
     input.value = '';
   });
 
-  const saved = localStorage.getItem('librarian.pairing');
+  const saved = localStorage.getItem('onmysayso.pairing');
   if (saved) {
     try {
       const p = JSON.parse(saved);
       $('device-id').value = p.deviceId || '';
       $('token').value = p.token || '';
       $('remember').checked = true;
-    } catch (_) { localStorage.removeItem('librarian.pairing'); }
+    } catch (_) { localStorage.removeItem('onmysayso.pairing'); }
   }
   if (!window.isSecureContext) setStatus('not connected (microphone needs https or localhost)');
 }

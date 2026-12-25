@@ -1,4 +1,4 @@
-"""Sandbox call and wait budgets (``sandbox_budget`` vectors) against ``librarian_programs.runner.run_program``.
+"""Sandbox call and wait budgets (``sandbox_budget`` vectors) against ``onmysayso_programs.runner.run_program``.
 
 Each vector's op list becomes a short Lua program run under a fake clock (integer milliseconds) with the runner's
 injectable ``clock`` and ``wait_fn``; a tool call advances the clock by its duration, a sleep by the slept time.
@@ -26,7 +26,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vectors as sv
 
-from librarian_programs import runner, types
+from onmysayso_programs import runner, types
 
 VECS = sv.load("sandbox_budget")
 TICK_SECS_PER_MS = 1e-8  # a tick of N ms is sleep(N * 1e-8); the fake wait recognises it by being below 1e-4 s

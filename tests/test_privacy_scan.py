@@ -79,8 +79,8 @@ def test_names_cannot_be_allowlisted(tmp_path):
 def test_names_sources(tmp_path):
     none = tmp_path / "none"
     assert ps.load_names({}, none) is None
-    assert ps.load_names({"LIBRARIAN_PRIVACY_NAMES": "# only a comment\n"}, none) is None
-    assert ps.load_names({"LIBRARIAN_PRIVACY_NAMES": "a, b\n# c\nd"}, none) == ["a", "b", "d"]
+    assert ps.load_names({"ONMYSAYSO_PRIVACY_NAMES": "# only a comment\n"}, none) is None
+    assert ps.load_names({"ONMYSAYSO_PRIVACY_NAMES": "a, b\n# c\nd"}, none) == ["a", "b", "d"]
     f = tmp_path / "names"
     f.write_text("x\ny # note\n")
     assert ps.load_names({}, f) == ["x", "y"]
@@ -101,10 +101,10 @@ def test_tracked_tree_is_clean_apart_from_names():
 def test_empty_names_source_does_not_shadow_a_later_one(tmp_path):
     empty = tmp_path / "names"
     empty.write_text("# nothing\n")
-    assert ps.load_names({"LIBRARIAN_PRIVACY_NAMES": "zed"}, empty) == ["zed"]
-    assert ps.load_names({"LIBRARIAN_PRIVACY_NAMES_FILE": str(empty), "LIBRARIAN_PRIVACY_NAMES": "amy"}, tmp_path / "none") == ["amy"]
+    assert ps.load_names({"ONMYSAYSO_PRIVACY_NAMES": "zed"}, empty) == ["zed"]
+    assert ps.load_names({"ONMYSAYSO_PRIVACY_NAMES_FILE": str(empty), "ONMYSAYSO_PRIVACY_NAMES": "amy"}, tmp_path / "none") == ["amy"]
     with pytest.raises(SystemExit):
-        ps.load_names({"LIBRARIAN_PRIVACY_NAMES_FILE": str(tmp_path / "missing")}, tmp_path / "none")
+        ps.load_names({"ONMYSAYSO_PRIVACY_NAMES_FILE": str(tmp_path / "missing")}, tmp_path / "none")
 
 
 def test_binary_views_find_data_a_nul_would_hide():
@@ -133,7 +133,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setattr(ps, "ROOT", root)
     monkeypatch.setattr(ps, "ALLOWLIST", allow)
     monkeypatch.setattr(ps, "NAMES_FILE", root / ".privacy-names")
-    for k in ("LIBRARIAN_PRIVACY_NAMES", "LIBRARIAN_PRIVACY_NAMES_FILE", "GITHUB_ACTIONS", "CI", "LIBRARIAN_PRIVACY_NAMES_OPTIONAL"):
+    for k in ("ONMYSAYSO_PRIVACY_NAMES", "ONMYSAYSO_PRIVACY_NAMES_FILE", "GITHUB_ACTIONS", "CI", "ONMYSAYSO_PRIVACY_NAMES_OPTIONAL"):
         monkeypatch.delenv(k, raising=False)
 
     def commit(files: dict[str, bytes]):
@@ -160,13 +160,13 @@ def test_in_ci_a_missing_names_list_fails_unless_the_opt_out_is_explicit(repo, c
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     assert ps.main([]) == 1
     assert "children's names are not being checked" in capsys.readouterr().err
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES_OPTIONAL", "1")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES_OPTIONAL", "1")
     assert ps.main([]) == 0
     assert "::warning title=privacy_scan::" in capsys.readouterr().out
 
 
 def test_main_fails_on_each_kind_and_never_prints_a_name(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "Zed")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "Zed")
     repo.commit({"a.md": b"hi Zed\n", "b.py": f"x='{LAN}8'\n".encode(), "c.bin": b"\x00\x01" + MX.encode(),
                  "bad/u.wav": b"RIFF", "ok/a.wav": WAV})
     assert ps.main([]) == 1
@@ -233,7 +233,7 @@ def test_uv_pin_check_requires_a_pin(tmp_path):
 
 
 def test_a_name_in_a_path_is_masked_in_every_printed_hit(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "Zed")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "Zed")
     repo.commit({"docs/zed-notes.md": f"{LAN}8\n".encode(), "clips/zed.wav": b"RIFF"})
     assert ps.main([]) == 1
     out = capsys.readouterr().out
@@ -241,7 +241,7 @@ def test_a_name_in_a_path_is_masked_in_every_printed_hit(repo, capsys, monkeypat
 
 
 def test_a_decomposed_name_in_a_path_is_masked(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "José")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "José")
     repo.commit({"docs/Jose\u0301.md": f"{LAN}8\n".encode()})
     assert ps.main([]) == 1
     out = capsys.readouterr().out
@@ -299,7 +299,7 @@ def test_names_are_matched_in_identifiers_plurals_and_unicode_variants():
 def test_the_names_of_every_source_are_combined(tmp_path):
     f = tmp_path / ".privacy-names"
     f.write_text("alpha\n")
-    got = ps.load_names({"LIBRARIAN_PRIVACY_NAMES": "beta, gamma"}, names_file=f)
+    got = ps.load_names({"ONMYSAYSO_PRIVACY_NAMES": "beta, gamma"}, names_file=f)
     assert got == ["alpha", "beta", "gamma"]
 
 
@@ -316,7 +316,7 @@ def test_every_allowlisted_clip_lies_under_the_dirs_forbidden_files_allows():
 
 
 def test_a_name_inside_a_camelcase_path_is_masked_in_the_printed_hits(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "wren")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "wren")
     repo.commit({"notes/wrenPrefs.md": b"ok\n", "ok/a.wav": WAV})
     assert ps.main([]) == 1
     out = capsys.readouterr().out
@@ -392,7 +392,7 @@ def test_the_ci_opt_out_is_exactly_one(repo, capsys, monkeypatch):
     repo.commit({"ok/a.wav": WAV})
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     for v in ("0", "false", ""):
-        monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES_OPTIONAL", v)
+        monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES_OPTIONAL", v)
         assert ps.main([]) == 1, v
 
 
@@ -456,7 +456,7 @@ def test_a_wave_file_with_another_first_chunk_inside_a_container_is_found(repo, 
 
 
 def test_a_name_glued_to_letters_in_a_file_name_is_masked_in_the_printed_hit(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "wren")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "wren")
     repo.commit({"ok/a.wav": WAV, "wrenmac.wav": b"RIFF"})
     assert ps.main([]) == 1
     out = capsys.readouterr().out
@@ -464,7 +464,7 @@ def test_a_name_glued_to_letters_in_a_file_name_is_masked_in_the_printed_hit(rep
 
 
 def test_when_one_name_is_a_prefix_of_another_the_longer_one_is_masked_whole(repo, capsys, monkeypatch):
-    monkeypatch.setenv("LIBRARIAN_PRIVACY_NAMES", "wr\nwren")
+    monkeypatch.setenv("ONMYSAYSO_PRIVACY_NAMES", "wr\nwren")
     repo.commit({"ok/a.wav": WAV, "wrenmac.wav": b"RIFF"})
     assert ps.main([]) == 1
     out = capsys.readouterr().out

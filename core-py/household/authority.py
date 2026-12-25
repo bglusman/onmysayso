@@ -5,7 +5,7 @@ Follows AGENTS.md authority patterns 1-5:
   routing, memory, tool offering, or tool dispatch is decided. Never Optional, never defaulted.
 - Closed vocabulary ``ProfileName`` is consumed with ``match`` and ``assert_never``; any unknown ceiling string fails
   closed to ``ProfileName.UNKNOWN``.
-- ``TOOL_CAP`` covers every tool in ``librarian_tools.tools.BY_NAME``; an unknown tool name maps to ``Cap.LOCKS``
+- ``TOOL_CAP`` covers every tool in ``onmysayso_tools.tools.BY_NAME``; an unknown tool name maps to ``Cap.LOCKS``
   (most restrictive, denied unless explicitly permitted).
 - Tool capability is checked both when building the offered schema list AND again at dispatch time.
 """
@@ -18,15 +18,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, assert_never
 
-from librarian_programs.schema import PROGRAM_TOOL, program_schema
-from librarian_programs.types import ProgramLimits
-from librarian_tools.home import HOME_TOOL, HomeTool
-from librarian_tools.media import MEDIA_TOOL, BookOffer, MediaTool
-from librarian_tools.media import changes as media_changes
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, went_wrong
-from librarian_tools.recipes import RECIPE_TOOL, RecipeTool
-from librarian_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
-from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
+from onmysayso_programs.types import ProgramLimits
+from onmysayso_tools.home import HOME_TOOL, HomeTool
+from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
+from onmysayso_tools.media import changes as media_changes
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, went_wrong
+from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
+from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
+from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
 from household.mcp_config import McpServerConfig, McpToolConfig, Who
 
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 
 class ProfileName(enum.Enum):
-    """Closed vocabulary of ceiling profile names from ``librarian_voice.speakerid.access.PROFILES``."""
+    """Closed vocabulary of ceiling profile names from ``onmysayso_voice.speakerid.access.PROFILES``."""
 
     ADULT = "adult"
     TEEN = "teen"
@@ -118,7 +118,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
     return base
 
 
-# Capability required by every tool in librarian_tools.tools.BY_NAME plus HOME_TOOL and PROGRAM_TOOL.
+# Capability required by every tool in onmysayso_tools.tools.BY_NAME plus HOME_TOOL and PROGRAM_TOOL.
 TOOL_CAP: dict[str, Cap] = {
     "set_timer": Cap.TIMERS,
     "query_timer": Cap.TIMERS,

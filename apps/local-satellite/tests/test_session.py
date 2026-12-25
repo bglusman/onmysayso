@@ -10,8 +10,8 @@ from satfakes import (
     ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, Stt, Tts, config, noise, parts, until, wake_and,
 )
 
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.access import PROFILES
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.access import PROFILES
 from local_satellite.session import Session
 
 
@@ -292,7 +292,7 @@ async def test_a_private_room_is_its_owner_and_a_shared_room_is_nobody():
 
 
 def recorder_env(tmp_path, account=ACCOUNT):
-    return {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": account}
+    return {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": account}
 
 
 async def test_the_recorder_is_off_by_default_and_when_on_holds_nothing_from_before_the_wake(tmp_path):
@@ -359,9 +359,9 @@ def test_a_recorder_never_runs_where_everything_said_would_reach_it(tmp_path):
 
 
 @pytest.mark.parametrize(("env", "kind", "why"), [
-    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x"}, "private", "LIBRARIAN_RAW_AUDIO_ACCOUNT"),
-    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x", "LIBRARIAN_RAW_AUDIO_ACCOUNT": "someone-else"}, "private", "another account"),
-    ({"LIBRARIAN_RAW_AUDIO_DIR": "/x", "LIBRARIAN_RAW_AUDIO_ACCOUNT": ACCOUNT}, "shared", "shared"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x"}, "private", "ONMYSAYSO_RAW_AUDIO_ACCOUNT"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "someone-else"}, "private", "another account"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}, "shared", "shared"),
 ])
 def test_a_recorder_that_is_set_up_wrong_stops_the_start(env, kind, why):
     with pytest.raises(ConfigError, match=why):

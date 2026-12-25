@@ -1,4 +1,4 @@
-# One ESPHome voice device. Copy to ~/.config/librarian/esphome-satellite.toml and never commit your copy.
+# One ESPHome voice device. Copy to ~/.config/onmysayso/esphome-satellite.toml and never commit your copy.
 
 [device]
 host = "home-assistant-voice-xxxxxx.local"
@@ -23,7 +23,7 @@ account = "kitchen-voice"             # the account in this device's own entry i
 # stand for nobody, and [room] account is not used. Learn
 # each voice first (`esphome-satellite learn alex --role adult alex.wav`), from half a minute or more spoken at this device.
 # [people]
-# profiles = "~/.config/librarian/voices.npz"
+# profiles = "~/.config/onmysayso/voices.npz"
 # unknown = "kitchen-someone"           # the account of everybody until their voice is recognized, and of any other voice
 # # What each account may do is its ceiling in the core's config, and nothing here: give a child's account a low
 # # one. `unknown` may be a guest or a child; what is right for it is up to the household ("unknown": the least, up to "adult").
@@ -55,7 +55,7 @@ account = "kitchen-voice"             # the account in this device's own entry i
 [core]
 url = "ws://127.0.0.1:18765/ws"
 device_id = "kitchen-voice"
-token_env = "LIBRARIAN_ESPHOME_TOKEN" # the NAME of the environment variable that holds this device's own token
+token_env = "ONMYSAYSO_ESPHOME_TOKEN" # the NAME of the environment variable that holds this device's own token
 
 [stt]
 host = "127.0.0.1"

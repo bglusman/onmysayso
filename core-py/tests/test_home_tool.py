@@ -9,13 +9,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from librarian_memory.memory import LogMemory, MemoryPolicy
-from librarian_programs.schema import PROGRAM_TOOL
-from librarian_protocol import messages as m
-from librarian_tools.ha import HaClient
-from librarian_tools.home import HOME_TOOL, REFUSED_LOCKS, HomeTool
-from librarian_tools.tools import BY_NAME, ToolContext
-from librarian_voice.speakerid.access import Cap
+from onmysayso_memory.memory import LogMemory, MemoryPolicy
+from onmysayso_programs.schema import PROGRAM_TOOL
+from onmysayso_protocol import messages as m
+from onmysayso_tools.ha import HaClient
+from onmysayso_tools.home import HOME_TOOL, REFUSED_LOCKS, HomeTool
+from onmysayso_tools.tools import BY_NAME, ToolContext
+from onmysayso_voice.speakerid.access import Cap
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))

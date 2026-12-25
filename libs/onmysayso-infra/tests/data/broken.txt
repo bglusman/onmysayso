@@ -1,0 +1,14 @@
+onmysayso doctor  (site: golden, 1 host, 2 components)
+
+alpha  on one
+  FAIL  server answers
+        http://192.0.2.10:7880/ answered 503, expected 200.
+        Try: Start the container.
+  warn  agent.env is private
+        /srv/alpha/agent.env has mode 0644, expected at most 0600.
+
+beta  on one
+  skip  port answers
+        Not checked: alpha has a problem.
+
+Summary: 0 ok, 1 warning, 1 failed, 1 skipped.  Result: NOT OK

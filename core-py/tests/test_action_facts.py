@@ -24,10 +24,10 @@ from household.authority import TOOL_CAP, may_change  # noqa: E402
 from household import brain  # noqa: E402
 from household.llm import AbortableOpenAIToolChat, BrainError  # noqa: E402
 from household.listening import ListeningRequest  # noqa: E402
-from librarian_tools import media  # noqa: E402
-from librarian_tools.home import HomeTool  # noqa: E402
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried  # noqa: E402
-from librarian_tools.tools import BY_NAME  # noqa: E402
+from onmysayso_tools import media  # noqa: E402
+from onmysayso_tools.home import HomeTool  # noqa: E402
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried  # noqa: E402
+from onmysayso_tools.tools import BY_NAME  # noqa: E402
 
 DEVICES = {"light.office_spots": "Office Lights", "light.kitchen": "Kitchen Lights", "light.game": "Game Room Lights",
            "fan.bedroom": "Bedroom Fan", "lock.front": "Front Door", "scene.movie": "Movie Time", "sensor.outdoor": "Outdoor Temperature"}

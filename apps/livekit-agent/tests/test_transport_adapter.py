@@ -7,8 +7,8 @@ import types
 import pytest
 from lkhelpers import FakeClient, FakeRoom, FakeSource, FakeStream, audio, participant
 from livekit import rtc
-from librarian_voice.speakerid.livekit import ParticipantDirectory
-from librarian_voice.speakerid.policy import Role, Tier
+from onmysayso_voice.speakerid.livekit import ParticipantDirectory
+from onmysayso_voice.speakerid.policy import Role, Tier
 from wyoming.asr import Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 
@@ -30,7 +30,7 @@ def make(room, streams):
         streams.append(s)
         return s
 
-    return LiveKitTransport(room, directory_resolver(DIRECTORY), agent_identity="librarian-agent", audio_stream=factory,
+    return LiveKitTransport(room, directory_resolver(DIRECTORY), agent_identity="onmysayso-agent", audio_stream=factory,
                             audio_source=FakeSource, make_track=lambda n, s: ("track", n, s))
 
 
@@ -56,7 +56,7 @@ async def test_the_agents_own_track_screen_audio_and_video_are_not_speakers():
     room, streams = FakeRoom(), []
     t = make(room, streams)
     await t.join()
-    room.emit("track_subscribed", *audio(), participant("librarian-agent"))
+    room.emit("track_subscribed", *audio(), participant("onmysayso-agent"))
     room.emit("track_subscribed", *audio(src=rtc.TrackSource.SOURCE_SCREENSHARE_AUDIO), participant("alice"))
     room.emit("track_subscribed", *audio(kind=rtc.TrackKind.KIND_VIDEO), participant("alice"))
     assert streams == []
@@ -186,7 +186,7 @@ async def test_brain_sends_history_and_the_profile_and_joins_the_streamed_text()
             seen["extra"] = extra_kwargs
             return Stream()
 
-    from librarian_voice.transport import access_for
+    from onmysayso_voice.transport import access_for
     out = await ShimBrain(LLM(), "be brief").reply(
         "time?", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], access_for(Tier.TEEN, None))
     assert out == "It is noon."
@@ -422,7 +422,7 @@ def test_participants_that_is_not_a_table_is_a_config_error(raw):
 def test_each_participants_list_maps_to_its_own_ceiling(raw, key, role_tier):
     raw["participants"] = {key: ["someone"]}
     d = parse_config(raw, ENV).participants
-    from librarian_voice.transport import ceiling_for
+    from onmysayso_voice.transport import ceiling_for
     assert ceiling_for("someone", d) == role_tier
     assert {k for k in ("adults", "teens", "children") if k != key}  # the other lists stay empty
     assert d.members["someone"][1] == {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}[key]
@@ -457,7 +457,7 @@ async def test_a_microphone_unsubscribed_then_resubscribed_before_the_close_runs
 
 
 def test_barge_in_is_off_by_default_and_the_switch_reaches_the_core(raw, cfg):
-    from librarian_voice.transport import BargeIn, MuteWhilePlaying, Speaker
+    from onmysayso_voice.transport import BargeIn, MuteWhilePlaying, Speaker
     SPEAKER = Speaker("a", Tier.ADULT)
     assert not cfg.barge_in and cfg.barge_in_ms == 250 and isinstance(build_core(cfg, ENV)._policy, MuteWhilePlaying)
     raw["agent"] = {"brain": "shim", "barge_in": True, "barge_in_ms": 400}
@@ -504,8 +504,8 @@ def test_the_echo_guard_is_configurable_and_reaches_the_core(raw, cfg):
 
 
 async def test_reconcile_drops_accounts_that_left_reopens_changed_ones_and_keeps_the_rest():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     cur = {"lk-a": Speaker("@a:x", Tier.ADULT), "lk-b": Speaker("@b:x", Tier.ADULT), "lk-u": Speaker("lk-u", Tier.RESTRICTED),
            "lk-c": Speaker("lk-c", Tier.RESTRICTED)}
 
@@ -541,7 +541,7 @@ async def test_reconcile_drops_accounts_that_left_reopens_changed_ones_and_keeps
 
 async def test_the_roster_lists_everyone_in_the_room_listeners_included_but_not_the_agent():
     """A child who listens without publishing a microphone is in the call: the announcement path must know."""
-    room = FakeRoom(existing=[participant("alice"), participant("kid"), participant("librarian-agent"), participant("stranger")])
+    room = FakeRoom(existing=[participant("alice"), participant("kid"), participant("onmysayso-agent"), participant("stranger")])
     t = make(room, [])
     got = await t.roster()
     assert sorted((s.identity, s.ceiling) for s in got if s is not None) == [
@@ -550,7 +550,7 @@ async def test_the_roster_lists_everyone_in_the_room_listeners_included_but_not_
     async def broken(identity):
         raise RuntimeError("lookup failed")
 
-    failing = LiveKitTransport(FakeRoom(existing=[participant("alice")]), broken, agent_identity="librarian-agent")
+    failing = LiveKitTransport(FakeRoom(existing=[participant("alice")]), broken, agent_identity="onmysayso-agent")
     assert await failing.roster() == [None]  # an identity nothing explains counts as not an adult
 
 
@@ -587,7 +587,7 @@ def test_the_speech_model_gate_reaches_the_core_and_can_be_turned_off(raw, brain
 # ---------------------------------------------------------------------------------------------- stage 1: a voice, not a noise
 
 def _voiced_ms(pcm_bytes):
-    from librarian_voice.transport.segment import FRAME_BYTES, FRAME_MS
+    from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS
 
     from livekit_agent.silero_gate import SileroVoice
     gate = SileroVoice()
@@ -624,8 +624,8 @@ def test_the_real_speech_model_lets_a_voice_cut_a_reply_and_noise_not():
     import wave
     from pathlib import Path
 
-    from librarian_voice.transport import BargeIn, Speaker, VoiceCore
-    from librarian_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+    from onmysayso_voice.transport import BargeIn, Speaker, VoiceCore
+    from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 
     from livekit_agent.silero_gate import SileroVoice
 

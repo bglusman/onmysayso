@@ -13,8 +13,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from livekit import rtc
-from librarian_voice.speakerid.livekit import ParticipantDirectory
-from librarian_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for
+from onmysayso_voice.speakerid.livekit import ParticipantDirectory
+from onmysayso_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for
 
 Resolve = Callable[[str], Awaitable[Speaker | None]]  # LiveKit identity -> the speaker it stands for (None: not a speaker)
 

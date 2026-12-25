@@ -40,12 +40,12 @@ from typing import Any
 
 import numpy as np
 
-from librarian_voice.speakerid.policy import Tier
-from librarian_voice.transport import Speaker, Transport, VoiceCore, access_for
-from librarian_voice.transport.policy import BargeIn
-from librarian_voice.transport.types import SAMPLE_RATE, SpeakerStream
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker, Transport, VoiceCore, access_for
+from onmysayso_voice.transport.policy import BargeIn
+from onmysayso_voice.transport.types import SAMPLE_RATE, SpeakerStream
 from livekit_agent.config import CoreConfig
-from librarian_client.core_brain import CoreBrain
+from onmysayso_client.core_brain import CoreBrain
 from livekit_agent.lk_transport import FRAME_MS  # the frame size the LiveKit transport delivers
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
@@ -361,7 +361,7 @@ async def one_run(level_name: str, duration: float, ports: dict[str, Any], *, st
                      keep_history=False, game_timeout_s=0, reply_target_words=40, stream_first_sentence=stream_first_sentence)
     script = Script(transport, speech or noise_pool(4000, 150, 3), noise_pool(100, 50, 5))
     turns = TurnLog()
-    voice_log = logging.getLogger("librarian_voice.transport")
+    voice_log = logging.getLogger("onmysayso_voice.transport")
     previous_level = voice_log.level
     voice_log.setLevel(logging.INFO)  # the core's voice_turn timing line is an INFO record
     voice_log.addHandler(turns)

@@ -238,7 +238,7 @@ def test_a_cancelled_turn_says_nothing_more(tmp_path: Path, after: float) -> Non
 
 
 def test_the_lines_are_long_enough_to_be_spoken_early() -> None:
-    from librarian_voice.transport.reply_budget import early_sentence
+    from onmysayso_voice.transport.reply_budget import early_sentence
     for line in LINES:
         assert early_sentence(line + " ", 40) == line and len(line.split()) <= 5
 
@@ -254,7 +254,7 @@ def test_a_bad_delay_is_a_startup_error(bad: Any, tmp_path: Path) -> None:
 
 def test_a_look_up_keeps_its_own_filler_in_the_reply(tmp_path: Path, monkeypatch: Any) -> None:
     """The filler is part of the reply, so a voice client hears it whether or not it speaks early."""
-    from librarian_tools.tools import BY_NAME
+    from onmysayso_tools.tools import BY_NAME
 
     async def case() -> None:
         monkeypatch.setattr(BY_NAME["web_search"], "fn", lambda ctx, args: "a result")

@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 
 import numpy as np
 
-from librarian_voice.transport import PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, Transport
+from onmysayso_voice.transport import PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, Transport
 from local_satellite.audio_io import Backend, DuplexAudio
 from local_satellite.echo import SoftwareEcho
 from local_satellite.mic_gate import Block, MicGate

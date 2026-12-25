@@ -15,11 +15,11 @@ import os
 import signal
 import sys
 
-from librarian_client.core_brain import CoreBrain
-from librarian_client.settings import ConfigError, secret
-from librarian_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
-from librarian_voice.transport import SAMPLE_RATE
-from librarian_voice.transport.raw_audio import DIR_ENV, expire_at_startup
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
+from onmysayso_voice.transport import SAMPLE_RATE
+from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
 from local_satellite.audio_io import DeviceNotFound, Resampler, SoundDeviceBackend, find_device
 from local_satellite.config import Config, load_config
 from local_satellite.other_apps import microphone_user
@@ -160,7 +160,7 @@ async def check(cfg: Config) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="local-satellite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", help="satellite TOML file (default: $LOCAL_SATELLITE_CONFIG or ~/.config/librarian/satellite.toml)")
+    ap.add_argument("--config", help="satellite TOML file (default: $LOCAL_SATELLITE_CONFIG or ~/.config/onmysayso/satellite.toml)")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what happens (never what is said)")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("devices", help="list audio devices by name")

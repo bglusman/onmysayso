@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 
 import pytest
-from librarian_memory.memory import Privacy
-from librarian_protocol import messages as m
+from onmysayso_memory.memory import Privacy
+from onmysayso_protocol import messages as m
 from websockets.exceptions import InvalidStatus
 from privacy_vectors import VECTORS
 from ws_client import CAPS, TOKENS, Conn, modes_of, open_ws, other_port_origin, text_of, types

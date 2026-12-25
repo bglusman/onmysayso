@@ -1,4 +1,4 @@
-"""Zone routing (``zone_route`` vectors) against ``librarian_memory.zones.ZoneRouter``.
+"""Zone routing (``zone_route`` vectors) against ``onmysayso_memory.zones.ZoneRouter``.
 
 The model abstracts regex, time-window and string matching into one hit flag per rule and trigger; this adapter makes
 those flags true or false for real: a phrase hit is the rule's phrase in the utterance, an account/device/room hit is
@@ -19,7 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vectors as sv
 
-from librarian_memory import zones
+from onmysayso_memory import zones
 
 VECS = sv.load("zone_route")
 BASE = datetime.datetime(2026, 1, 5, 10, 0, tzinfo=datetime.UTC)  # a Monday; every window below is on UTC

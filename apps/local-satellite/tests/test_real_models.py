@@ -9,7 +9,7 @@ import soundfile as sf
 import soxr
 from satfakes import Brain, FakeRoom, Stt, Tts, config, until
 
-from librarian_voice.wakeword import KWS_DIR, SILERO_VAD, VENDOR
+from onmysayso_voice.wakeword import KWS_DIR, SILERO_VAD, VENDOR
 from local_satellite.session import Session
 
 CLIPS = Path(__file__).parents[2] / "ptt-demo" / "src" / "ptt_demo" / "clips"

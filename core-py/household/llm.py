@@ -1,4 +1,4 @@
-"""Abortable OpenAI-compatible streaming chat client built on ``librarian_tools.agent.OpenAIToolChat``.
+"""Abortable OpenAI-compatible streaming chat client built on ``onmysayso_tools.agent.OpenAIToolChat``.
 
 Uses ``http.client`` so an in-flight streaming or hung HTTP request can be aborted immediately from another thread
 via ``CancelHandle.abort()`` (shutting down the underlying socket and closing response and connection), allowing
@@ -20,7 +20,7 @@ import urllib.parse
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from librarian_tools.agent import OpenAIToolChat, _args, _openai_msgs
+from onmysayso_tools.agent import OpenAIToolChat, _args, _openai_msgs
 
 from household.config import normalize_llm_base
 from household.request_log import ModelCall, TurnTrace

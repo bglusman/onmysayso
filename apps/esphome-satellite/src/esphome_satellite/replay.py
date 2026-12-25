@@ -26,11 +26,11 @@ from esphome_satellite.audio_server import AudioServer, Clip
 from esphome_satellite.config import Config
 from esphome_satellite.device import Handler
 from esphome_satellite.session import Session
-from librarian_client.settings import ConfigError
-from librarian_client.wyoming_client import WyomingTranscriber
-from librarian_voice.speakerid.access import TurnAccess
-from librarian_voice.transport import SAMPLE_RATE, Transcriber
-from librarian_voice.transport.raw_audio import DIR_ENV
+from onmysayso_client.settings import ConfigError
+from onmysayso_client.wyoming_client import WyomingTranscriber
+from onmysayso_voice.speakerid.access import TurnAccess
+from onmysayso_voice.transport import SAMPLE_RATE, Transcriber
+from onmysayso_voice.transport.raw_audio import DIR_ENV
 
 CHUNK = 1024  # bytes, 32 ms: what a device sends
 FINISH_S = 30.0  # a request that takes longer to understand is given up

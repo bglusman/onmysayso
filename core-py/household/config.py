@@ -19,11 +19,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from librarian_memory.memory import MODES
-from librarian_programs.types import DEFAULT_LIMITS, ProgramLimits
-from librarian_tools.announce import AnnounceConfig
-from librarian_tools.media import MediaConfig
-from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_memory.memory import MODES
+from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
+from onmysayso_tools.announce import AnnounceConfig
+from onmysayso_tools.media import MediaConfig
+from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who

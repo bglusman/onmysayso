@@ -17,8 +17,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeGuard
 
-from librarian_protocol import messages as m
-from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 
 from household.authority import parse_profile
 

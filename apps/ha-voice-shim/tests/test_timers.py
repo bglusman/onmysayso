@@ -5,7 +5,7 @@ import logging
 import sqlite3
 
 import pytest
-from librarian_tools.ha import AllowlistError, HaClient, HaError, check_announce
+from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_announce
 
 from ha_voice_shim.server import chat
 from ha_voice_shim.skills import SKILL_PHRASES, TIMER_TOOLS
@@ -70,7 +70,7 @@ def test_one_failing_target_does_not_stop_the_other_and_a_timer_still_fires_once
     class Flaky(kit.FakeHA):
         def _req(self, method, path, body=None):
             if "notify" in path:
-                from librarian_tools.ha import HaError
+                from onmysayso_tools.ha import HaError
                 raise HaError("phone service down")
             return super()._req(method, path, body)
     ha = Flaky()
@@ -257,7 +257,7 @@ def test_reply_and_prompt_do_not_promise_a_send_when_ha_cannot_deliver(make_fast
 
 def test_startup_sets_can_deliver_from_the_ha_client(tmp_path, kit, caplog, monkeypatch):
     """Dry-run, tokenless, and both: nothing can be sent, so can_deliver is False; a real client with a token is True."""
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
 
     from ha_voice_shim import fastpath
     monkeypatch.setattr(fac, "make_hosted_router", lambda: kit.FakeRouter())
@@ -411,7 +411,7 @@ def test_no_target_means_no_announcer_and_a_logged_notice_at_fire_time(tmp_path,
 
 
 def test_startup_warns_clearly_when_no_target_is_configured(tmp_path, kit, caplog, monkeypatch):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
     from ha_voice_shim import fastpath
     monkeypatch.setattr(fac, "make_hosted_router", lambda: kit.FakeRouter())
     monkeypatch.setattr(fac, "make_local_router", lambda *a, **k: type("L", (), {"route": lambda s, t: None})())
@@ -423,7 +423,7 @@ def test_startup_warns_clearly_when_no_target_is_configured(tmp_path, kit, caplo
 
 
 def test_startup_wires_the_configured_targets(tmp_path, kit, caplog, monkeypatch):
-    import librarian_router.factory as fac
+    import onmysayso_router.factory as fac
     from ha_voice_shim import fastpath
     monkeypatch.setattr(fac, "make_hosted_router", lambda: kit.FakeRouter())
     monkeypatch.setattr(fac, "make_local_router", lambda *a, **k: type("L", (), {"route": lambda s, t: None})())
@@ -522,7 +522,7 @@ def test_private_and_off_the_record_turns_gain_no_timer_tools(make_fast, kit, ph
 
 
 def test_prompt_lists_exactly_the_registered_skills_and_tools(make_fast, kit):
-    from librarian_tools.tools import BY_NAME
+    from onmysayso_tools.tools import BY_NAME
     fp = make_fast(kit.FakeRouter(None, scores={"timer": 0.1}), announce=BOTH, memory=kit.FakeMemory())
     up = llm_calls({"content": "I can set timers."})
     body = {**kit.user("what can you do?"), "tools": [
@@ -557,6 +557,6 @@ def test_private_prompt_lists_only_the_tools_that_turn_has(make_fast, kit):
 
 
 def test_every_shim_skill_phrase_is_a_real_router_skill_with_a_handler(make_fast, kit):
-    from librarian_router.route import SKILLS
+    from onmysayso_router.route import SKILLS
     fp = make_fast()
     assert set(SKILL_PHRASES) <= set(SKILLS) and set(SKILL_PHRASES) == set(fp.skills.handlers)

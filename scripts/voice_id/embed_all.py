@@ -1,6 +1,6 @@
 """Embed every test/enroll clip of the synthetic family under every condition. Cache: RUN/emb/<model>.npz.
 
-Run with ~/onmysayso-data/venv-speech/bin/python (PYTHONPATH=libs/librarian-voice/src). One model per invocation.
+Run with ~/onmysayso-data/venv-speech/bin/python (PYTHONPATH=libs/onmysayso-voice/src). One model per invocation.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import augment
 from family import RUN
 
-from librarian_voice.speakerid.embedders import load_embedder
+from onmysayso_voice.speakerid.embedders import load_embedder
 
 
 LIGHT = ["clean", "far_field", "tv_10db", "living_room", *augment.CROPS]  # model comparison under load

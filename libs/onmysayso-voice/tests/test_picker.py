@@ -1,0 +1,334 @@
+"""Who is speaking at a shared microphone. The "voices" are directions; the embedder reads them from the first samples."""
+
+import asyncio
+
+import numpy as np
+import pytest
+
+from onmysayso_voice.speakerid.picker import SENSITIVITY, VoicePicker, learn
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role
+
+ACCOUNTS = {"alex": "room-alex", "sam": "room-sam", "kid": "room-kid"}
+VOICES = {"alex": (1, 0, 0, 0), "sam": (0, 1, 0, 0), "kid": (0, 0, 1, 0), "guest": (0, 0, 0, 1), "alex or kid": (1, 0, 1, 0)}
+
+
+def embed(x):
+    return np.asarray(x[:4], dtype=np.float64)
+
+
+def said(voice, seconds=2.0):
+    x = np.zeros(int(16000 * seconds), "<i2")
+    x[:4] = np.array(VOICES[voice]) * 8000
+    return x.tobytes()
+
+
+@pytest.fixture
+def picker():
+    store, now = ProfileStore(), [0.0]
+    for name, role in (("alex", Role.ADULT), ("sam", Role.ADULT), ("kid", Role.CHILD)):
+        store.enroll(name, role, [np.array(VOICES[name], dtype=float)])
+    p = VoicePicker(embed, store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), clock=lambda: now[0])
+    p.now = now
+    return p
+
+
+def picks(p, *clips):
+    return [asyncio.run(p.pick(c)) for c in clips]
+
+
+def test_each_voice_gets_its_own_account(picker):
+    assert picks(picker, said("alex"), said("sam"), said("kid")) == ["room-alex", "room-sam", "room-kid"]
+
+
+def test_a_strange_or_unclear_voice_is_nobodys(picker):
+    assert picks(picker, said("guest"), said("alex or kid"), b"") == ["room-someone"] * 3
+
+
+def weak(seconds, much, other="guest"):
+    """A turn that is this much like Alex, and otherwise like ``other``."""
+    x = np.zeros(int(16000 * seconds), "<i2")
+    x[:4] = np.array([much, 0, 0, 0]) * 8000 + np.array(VOICES[other]) * (1 - much**2) ** 0.5 * 8000
+    return x.tobytes()
+
+
+def test_short_turns_after_a_match_stay_with_that_person_however_weak(picker):
+    assert picks(picker, said("alex", 0.5)) == ["room-someone"]  # nobody was recognized yet
+    assert picks(picker, said("alex")) == ["room-alex"] and picker.certain
+    for clip in (said("alex", 0.5), weak(1.2, 0.21), weak(1.1, 0.0), weak(0.6, 0.1), weak(1.2, 0.21)):
+        assert picks(picker, clip) == ["room-alex"]
+        assert picker.known_by.how == "session" and not picker.certain
+
+
+@pytest.mark.parametrize("like, stays", [(0.5, True), (0.2, True), (0.1, False)])
+def test_a_longer_turn_ends_it_only_when_it_is_clearly_unlike_that_person(picker, like, stays):
+    after = said("alex", 0.5)
+    assert picks(picker, said("alex"), weak(3.0, like), after) == ["room-alex"] + ["room-alex" if stays else "room-someone"] * 2
+    assert picker.known_by.how == ("session" if stays else "none")
+
+
+def test_every_turn_can_be_judged_whatever_its_length(picker):
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), judge_s=0)
+    assert picks(p, said("alex"), weak(0.6, 0.2), weak(0.6, 0.1)) == ["room-alex", "room-alex", "room-someone"]
+
+
+def test_another_voice_that_reaches_the_limit_takes_over(picker):
+    assert picks(picker, said("alex"), said("kid"), weak(1.2, 0.0)) == ["room-alex", "room-kid", "room-kid"]
+
+
+def test_a_very_short_turn_that_is_clearly_another_voice_ends_it_and_is_nobodys(picker):
+    assert picks(picker, said("alex"), said("kid", 0.5), said("alex", 0.5)) == ["room-alex", "room-someone", "room-someone"]
+
+
+def blend(seconds, **much):
+    """Exactly this much like each of these, and otherwise like nobody."""
+    v = np.array([much.get(n, 0) for n in ("alex", "sam", "kid")], dtype=float)
+    x = np.zeros(int(16000 * seconds), "<i2")
+    x[:4] = np.array([*v, (1 - v @ v) ** 0.5]) * 8000
+    return x.tobytes()
+
+
+@pytest.mark.parametrize("seconds", [0.6, 1.2, 3.0])
+@pytest.mark.parametrize("much, stays", [
+    ({"kid": 0.55, "alex": 0.52}, False), ({"kid": 0.5, "alex": 0.5}, False), ({"sam": 0.55, "alex": 0.52}, False),
+    ({"kid": 0.7, "sam": 0.68, "alex": 0.2}, False),  # two others, and neither ahead
+    ({"kid": 0.52, "alex": 0.55}, True), ({"kid": 0.38, "alex": 0.2}, True), ({"alex": 0.2}, True)])  # less like Alex, and nobody fits better
+def test_a_turn_as_much_like_another_saved_voice_is_nobodys_and_ends_the_session(picker, seconds, much, stays):
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.4))
+    assert picks(p, said("alex"), blend(seconds, **much)) == ["room-alex", "room-alex" if stays else "room-someone"]
+    assert (p._last is not None) == stays
+
+
+def test_it_lasts_from_the_last_turn_of_that_person_and_ends_after_a_pause(picker):
+    picks(picker, said("alex"))
+    for at, account in ((170, "room-alex"), (340, "room-alex"), (520, "room-someone"), (521, "room-someone")):
+        picker.now[0] = at
+        assert picks(picker, weak(1.2, 0.3)) == [account]
+
+
+@pytest.mark.parametrize("level", SENSITIVITY)
+@pytest.mark.parametrize("seconds", [0.9, 3.0])
+@pytest.mark.parametrize("other, much, sure", [("kid", 0.52, False), ("sam", 0.52, False), ("kid", 0.4, True)])
+def test_a_close_call_stays_with_the_person_who_fits_best_but_is_not_sure(picker, level, seconds, other, much, sure):
+    limits = SENSITIVITY[level]
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=limits.threshold, margin=limits.margin), keep_s=limits.keep_s,
+                    stay_threshold=limits.stay_threshold, judge_s=limits.judge_s, close_call_ends=limits.close_call_ends, clock=lambda: 7.0)
+    p._last = "alex", 5.0
+    ends = level == "strict" and other == "kid" and not sure  # it may be a child after an adult
+    assert picks(p, blend(seconds, alex=0.55, **{other: much})) == ["room-someone" if ends else "room-alex"]
+    if sure and seconds > 1:
+        assert p.certain
+    else:
+        assert not p.certain and p.known_by.nearest == ("alex" if sure else "")
+        assert p._last == (None if ends else ("alex", 7.0 if sure else 5.0))  # nor does it make the session last longer
+
+
+@pytest.mark.parametrize("level", SENSITIVITY)
+@pytest.mark.parametrize("seconds", [0.9, 3.0])
+@pytest.mark.parametrize("alex, other, much", [(a, o, a - 0.01) for a in (0.27, 0.3, 0.39, 0.45, 0.49, 0.7) for o in ("kid", "sam")] + [(0.38, "kid", 0.6), (0.29, "kid", 0.295)])
+def test_a_near_tie_is_unsure_however_high_or_low_the_scores(picker, level, seconds, alex, other, much):
+    limits = SENSITIVITY[level]
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=limits.threshold, margin=limits.margin), keep_s=limits.keep_s,
+                    stay_threshold=limits.stay_threshold, judge_s=limits.judge_s, close_call_ends=limits.close_call_ends, clock=lambda: 7.0)
+    p._last = "alex", 5.0
+    got = picks(p, blend(seconds, alex=alex, **{other: much}))
+    if much == 0.6 and seconds > 1:
+        assert got == ["room-kid"] and p.certain
+    elif much == 0.6 or (level == "strict" and other == "kid"):
+        assert got == ["room-someone"] and p._last is None
+    else:
+        assert got == ["room-alex"] and p._last == ("alex", 5.0)
+        assert (p.known_by.how, p.known_by.nearest, p.certain) == ("session", "", False)
+
+
+def test_an_adults_voice_near_a_childs_does_not_end_the_childs_session(picker):
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.5, margin=0.1), judge_s=0, close_call_ends=True)
+    assert picks(p, said("kid"), blend(0.9, kid=0.55, alex=0.52)) == ["room-kid"] * 2 and p.known_by.nearest == ""
+
+
+def test_turns_that_do_not_sound_most_like_that_person_do_not_make_it_last_longer(picker):
+    picks(picker, said("alex"))
+    for at, much, account in ((100, 0.0, "room-alex"), (179, 0.2, "room-alex"), (300, 0.1, "room-alex"), (358, 0.0, "room-alex"), (360, 0.0, "room-someone")):
+        picker.now[0] = at
+        assert picks(picker, weak(1.2, much)) == [account], at
+
+
+def test_there_is_no_session_while_the_core_does_not_know_them(picker):
+    known = [False]
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), sessions=lambda: known[0])
+    assert picks(p, said("alex"), said("alex", 0.5)) == ["room-alex", "room-someone"]
+    known[0] = True
+    assert picks(p, said("alex"), said("alex", 0.5)) == ["room-alex", "room-alex"]
+
+
+def test_it_can_be_turned_off_and_ended(picker):
+    picks(picker, said("alex"))
+    picker.end_session()
+    assert picks(picker, said("alex", 0.5)) == ["room-someone"]
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), keep_s=0)
+    assert picks(p, said("alex"), said("alex", 0.5)) == ["room-alex", "room-someone"]
+
+
+@pytest.mark.parametrize("clip, nearest", [(weak(1.2, 0.22), "alex"), (weak(1.2, 0.1), ""), (weak(1.2, 0.4, "kid"), "")])
+def test_a_session_turn_tells_whether_it_sounds_most_like_that_person(picker, clip, nearest):
+    """Enough to confirm something with. Not by chance (0.1), and not when it is more like somebody else."""
+    p = VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.95))
+    assert picks(p, said("alex"), clip) == ["room-alex"] * 2
+    assert (p.known_by.how, p.known_by.nearest) == ("session", nearest)
+
+
+def test_a_check_that_fails_makes_the_voice_unknown_and_forgets_who_it_was(picker):
+    picks(picker, said("alex"))
+    good, picker._embed = picker._embed, lambda x: 1 / 0
+    assert picks(picker, said("alex")) == ["room-someone"]
+    picker._embed = good
+    assert picks(picker, said("alex", 0.5)) == ["room-someone"]
+
+
+def test_an_enrolled_voice_without_an_account_is_unknown_and_an_account_needs_a_voice(picker):
+    p = VoicePicker(embed, picker._store, {"alex": "room-alex"}, "room-someone", policy=Policy(threshold=0.6))
+    assert picks(p, said("sam")) == ["room-someone"]
+    with pytest.raises(ValueError, match="nora"):
+        VoicePicker(embed, picker._store, {"nora": "room-nora"}, "room-someone")
+
+
+def test_learning_leaves_out_silence_and_needs_speech():
+    store, loud = ProfileStore(), np.full(16000 * 7, 0.1, dtype=np.float32)
+    assert learn(store, "alex", Role.ADULT, [loud, np.zeros(16000 * 5, dtype=np.float32)], embed) == 7
+    assert store.roles == {"alex": Role.ADULT}
+    with pytest.raises(ValueError, match="no speech"):
+        learn(store, "sam", Role.ADULT, [np.zeros(16000 * 5, dtype=np.float32)], embed)
+
+
+def test_the_picker_tells_how_it_knows_or_why_it_does_not(picker):
+    def after(clip):
+        picks(picker, clip)
+        known = picker.known_by
+        assert known.saved == ("alex", "kid", "sam")
+        return known.how, known.why, known.nearest
+
+    def like(alex, sam):
+        x = np.zeros(32000, "<i2")
+        x[:4] = np.array([alex, sam, 0, (1 - alex**2 - sam**2) ** 0.5]) * 8000
+        return x.tobytes()
+
+    assert after(said("alex", 0.5)) == ("none", "too_short", "alex")
+    assert after(said("alex")) == ("voice", "", "")
+    assert after(said("alex", 0.5)) == ("session", "", "alex")
+    picker.end_session()
+    assert after(like(0.4, 0)) == ("none", "not_alike", "alex")
+    assert after(said("guest")) == ("none", "not_alike", "")
+    assert after(said("alex or kid")) == ("none", "between_two", "")
+    assert after(like(0.7, 0.7)) == ("none", "between_two", "")  # two adults
+    assert after(like(0.2, 0)) == ("none", "not_alike", "")  # nearest to Alex, but by chance
+    picker._embed = lambda x: 1 / 0
+    assert after(said("alex")) == ("none", "failed", "")
+
+
+@pytest.mark.parametrize("clip", [said("sam"), said("sam", 0.5)])
+def test_a_voice_that_is_nobodys_of_this_device_is_not_called_recognized_or_named(picker, clip):
+    p = VoicePicker(embed, picker._store, {"alex": "room-alex"}, "room-someone", policy=Policy(threshold=0.6))
+    assert picks(p, said("sam"), clip) == ["room-someone"] * 2
+    assert (p.known_by.how, p.known_by.nearest, p.known_by.saved) == ("none", "", ("alex",))
+
+
+# -- unclear turns that add up --------------------------------------------------------------------------------
+
+
+def mean(x):
+    """A voice that is the average of what is heard, so that sounds can be added."""
+    return x[: len(x) // 4 * 4].reshape(-1, 4).mean(0).astype(np.float64)
+
+
+def like(seconds=1.2, **much):
+    v = np.array([much.get(n, 0) for n in ("alex", "sam", "kid", "guest")], dtype=float)
+    return np.tile((v * 8000).astype("<i2"), int(16000 * seconds) // 4).tobytes()
+
+
+@pytest.fixture
+def adding(picker):
+    picker._embed = mean
+    return picker
+
+
+HALF_A, HALF_B = like(1.6, alex=0.55, guest=0.83), like(1.6, alex=0.55, guest=-0.83)  # each unclear, together Alex
+
+
+def test_two_unclear_turns_together_are_recognized_but_not_for_certain(adding):
+    assert picks(adding, HALF_A, HALF_B) == ["room-someone", "room-alex"]
+    assert adding.known_by.how == "voice" and not adding.certain
+    adding._last = None
+    assert picks(adding, HALF_B) == ["room-someone"]  # what was added is used up
+
+
+def test_turns_together_need_at_least_what_one_turn_needs(adding):
+    p = VoicePicker(mean, adding._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.7, margin=0.2))
+    assert (p._joined.threshold, p._joined.margin) == (0.7, 0.2)
+
+
+@pytest.mark.parametrize("between, wait", [((like(sam=1),), 0), ((like(alex=1),), 0), ((like(alex=0.7, kid=0.7),), 0), ((), 60)])
+def test_what_was_said_before_does_not_count_after_a_recognized_turn_or_a_long_wait(adding, between, wait):
+    picks(adding, HALF_A, *between)
+    adding._last = None  # what is left is the sound
+    adding.now[0] = wait
+    assert picks(adding, HALF_B) == ["room-someone"]
+
+
+@pytest.mark.parametrize("off", [{"keep_s": 0}, {"sessions": lambda: False}])
+def test_unclear_turns_do_not_add_up_when_every_turn_is_judged_by_itself(adding, off):
+    p = VoicePicker(mean, adding._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), **off)
+    assert picks(p, HALF_A, HALF_B) == ["room-someone"] * 2 and not p._unclear
+
+
+@pytest.mark.parametrize("bad", [{"alex": np.nan, "sam": 0.1, "kid": 0.1}, {"alex": 0.5, "sam": np.nan, "kid": 0.1}, {"alex": np.inf, "sam": 0.1, "kid": 0.1}])
+def test_scores_that_are_no_numbers_end_the_session_and_are_nobodys(picker, monkeypatch, bad):
+    picks(picker, said("alex"))
+    with monkeypatch.context() as m:
+        m.setattr(picker._store, "scores", lambda mark: bad)
+        assert picks(picker, said("alex", 0.5)) == ["room-someone"]
+    assert picks(picker, said("alex", 0.5)) == ["room-someone"]
+
+
+def test_a_check_that_fails_drops_what_was_said_before(adding):
+    picks(adding, HALF_A)
+    good, adding._embed = adding._embed, lambda x: 1 / 0
+    picks(adding, HALF_B)
+    adding._embed = good
+    assert picks(adding, HALF_B) == ["room-someone"]
+
+
+@pytest.mark.parametrize("last", [like(0.4, alex=0.2, guest=-0.98), like(0.4, alex=0.4, sam=0.5, guest=-0.77)])
+def test_somebody_else_does_not_pass_on_what_was_said_before_them(adding, last):
+    """Together these are Alex. The last one alone is nothing like Alex, or more like Sam."""
+    assert picks(adding, like(3, alex=0.59, guest=0.81), last) == ["room-someone"] * 2
+
+
+def test_only_the_last_two_unclear_turns_are_kept_and_the_joined_limit_is_its_own(adding):
+    for n in (1.1, 1.2, 1.3, 1.4):
+        picks(adding, like(n, guest=1))
+    assert [round(len(x) / 16000, 1) for x, _ in adding._unclear] == [1.3, 1.4]
+    strict = VoicePicker(mean, adding._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.6), joined=Policy(threshold=1.01))
+    assert picks(strict, HALF_A, HALF_B) == ["room-someone"] * 2
+
+
+def test_turns_that_add_up_start_a_session_too(adding):
+    assert picks(adding, HALF_A, HALF_B, like(0.5, guest=1)) == ["room-someone", "room-alex", "room-alex"]
+    assert adding.known_by.how == "session" and adding.known_by.nearest == ""
+
+
+def test_the_turn_that_ends_a_session_can_add_up_with_the_next_one(adding):
+    assert picks(adding, like(alex=1), like(3, sam=0.55, alex=-0.83)) == ["room-alex", "room-someone"]
+    assert picks(adding, like(3, sam=0.55, alex=0.45, guest=0.7)) == ["room-sam"]
+
+
+def test_ending_a_session_drops_what_was_unclear(adding):
+    picks(adding, HALF_A)
+    adding.end_session()
+    assert picks(adding, HALF_B) == ["room-someone"]
+
+
+@pytest.mark.parametrize("kid, account", [(0.44, "room-someone"), (0.41, "room-someone"), (0.3, "room-alex")])
+def test_the_last_turn_of_several_must_itself_be_ahead_of_every_other_voice(adding, kid, account):
+    adding._policy = Policy(threshold=0.5)
+    adding._joined = Policy(threshold=0.5)
+    first = like(1.6, alex=0.49, guest=0.87)
+    assert picks(adding, first, like(0.9, alex=0.45, kid=kid, guest=-(1 - 0.45**2 - kid**2) ** 0.5)) == ["room-someone", account]

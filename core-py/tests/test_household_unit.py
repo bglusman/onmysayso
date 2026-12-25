@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
-from librarian_programs.schema import PROGRAM_TOOL
-from librarian_protocol import messages as m
-from librarian_tools.home import HOME_TOOL
-from librarian_tools.tools import BY_NAME, ToolContext
-from librarian_voice.speakerid.access import PROFILES, Cap
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_programs.schema import PROGRAM_TOOL
+from onmysayso_protocol import messages as m
+from onmysayso_tools.home import HOME_TOOL
+from onmysayso_tools.tools import BY_NAME, ToolContext
+from onmysayso_voice.speakerid.access import PROFILES, Cap
 from web_client.devices import authenticate
 
 HERE = Path(__file__).resolve().parent

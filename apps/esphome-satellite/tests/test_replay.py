@@ -10,9 +10,9 @@ from esphome_satellite import people
 from esphome_satellite.hearing import Recorder
 from esphome_satellite.replay import Run, load_requests, load_runs, replay
 from espfakes import FakeDevice, Stt, Tts, config, noise, until
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.policy import ProfileStore, Role
-from librarian_voice.transport import EnergyVad
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.policy import ProfileStore, Role
+from onmysayso_voice.transport import EnergyVad
 from test_session import SPEECH, TWO, running
 
 PARTS = {"tts": Tts(), "vad_factory": EnergyVad}
@@ -20,7 +20,7 @@ PARTS = {"tts": Tts(), "vad_factory": EnergyVad}
 
 async def recorded(tmp_path, *texts):
     dev = FakeDevice()
-    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     async with running(dev, Stt(*texts), environ=env, wake_words=TWO):
         for word in ("Hey Jarvis", "Okay Nabu"):
             await dev.wake(word)
@@ -60,8 +60,8 @@ async def test_a_replay_gives_a_weak_turn_to_the_person_before_as_the_live_run_d
 
 async def test_a_replay_is_not_recorded_again(tmp_path, monkeypatch):
     runs = load_runs(await recorded(tmp_path, "lamp on", "", "and off"))
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_DIR", str(tmp_path))
-    monkeypatch.setenv("LIBRARIAN_RAW_AUDIO_ACCOUNT", "*")
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path))
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
     await replay(config(wake_words=TWO), runs[:1], stt=Stt("lamp on"), say=lambda _: None, **PARTS)
     assert len(list(tmp_path.iterdir())) == 1
 

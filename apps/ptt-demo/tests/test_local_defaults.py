@@ -5,7 +5,7 @@ import pytest
 
 from ptt_demo import backends as b
 from ptt_demo.__main__ import parse
-from librarian_router.route import RouteResult
+from onmysayso_router.route import RouteResult
 
 
 def test_defaults_point_at_studio_a_omlx_then_b_then_ollama(monkeypatch):
@@ -103,7 +103,7 @@ def test_no_studio_b_backup_goes_straight_to_ollama():
 
 
 def test_router_and_tool_chat_chains_include_studio_b():
-    from librarian_tools.agent import make_local_tool_chat
+    from onmysayso_tools.agent import make_local_tool_chat
     bk = ("http://192.0.2.11:18090", "Qwen4-35B-A3B-oQ4e-mtp")
     r = b.make_local_router("Qwen4-35B-A3B-4bit", "http://192.0.2.10:18090", "llama3.2:3b", backup=bk)
     assert r.primary.base == "http://192.0.2.10:18090/v1" and r.fallback.primary.base == bk[0] + "/v1"

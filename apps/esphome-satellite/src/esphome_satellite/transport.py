@@ -17,8 +17,8 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
-from librarian_voice.transport import BargeIn, PlaybackPolicy, Speaker, SpeakerStream, Transport, VoiceActivity, WakeGate
-from librarian_voice.transport.segment import FRAME_BYTES
+from onmysayso_voice.transport import BargeIn, PlaybackPolicy, Speaker, SpeakerStream, Transport, VoiceActivity, WakeGate
+from onmysayso_voice.transport.segment import FRAME_BYTES
 from esphome_satellite.audio_server import AudioServer, Clip
 from esphome_satellite.device import Device, Ev
 from esphome_satellite.hearing import Recorder

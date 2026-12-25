@@ -6,10 +6,10 @@ Mode off (the shipped default) must leave every behaviour as it was. Synthetic d
 import json
 
 import pytest
-from librarian_voice.speakerid import Decision, IdentityLedger, Policy, Role, Tier
-from librarian_voice.speakerid.access import DecisionLog, DeviceProfile, IdentityConfig, IdentityMode
-from librarian_voice.speakerid.gate import FakeSecondFactor
-from librarian_voice.speakerid.policy import Evidence
+from onmysayso_voice.speakerid import Decision, IdentityLedger, Policy, Role, Tier
+from onmysayso_voice.speakerid.access import DecisionLog, DeviceProfile, IdentityConfig, IdentityMode
+from onmysayso_voice.speakerid.gate import FakeSecondFactor
+from onmysayso_voice.speakerid.policy import Evidence
 
 from ha_voice_shim.hermes import HermesBackend
 from ha_voice_shim.identity import IdentityRuntime
@@ -217,7 +217,7 @@ def test_a_shared_device_starts_household_and_a_pure_adult_match_raises_it(make_
 # ------------------------------------------------------------------------------------------- tools and the gate
 
 def test_a_tool_the_tier_lacks_is_refused_even_if_the_model_names_it(make_fast, kit):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     fp = make_fast(kit.FakeRouter(None), memory=kit.FakeMemory())
     child = device_access(IdentityConfig()).lower_to("child", "voice_lower")
     assert fp.tools.run("remember", {"text": "x"}, access=child).startswith("refused")
@@ -226,7 +226,7 @@ def test_a_tool_the_tier_lacks_is_refused_even_if_the_model_names_it(make_fast, 
 
 
 def test_reading_private_memory_needs_a_second_factor_even_for_the_full_adult(make_fast, kit):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     mem = kit.FakeMemory()
     fp = make_fast(kit.FakeRouter(None), memory=mem)
     adult = device_access(IdentityConfig(mode=IdentityMode.ENFORCE))
@@ -239,7 +239,7 @@ def test_reading_private_memory_needs_a_second_factor_even_for_the_full_adult(ma
 
 
 def test_a_teen_asking_while_private_never_reads_as_a_local_viewer(make_fast, kit):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
 
     class Spy(kit.FakeMemory):
         def search(self, query, viewer, scope="person", limit=5):
@@ -253,7 +253,7 @@ def test_a_teen_asking_while_private_never_reads_as_a_local_viewer(make_fast, ki
 
 
 def test_config_error_does_not_start_half_configured(monkeypatch):
-    from librarian_voice.speakerid.access import IdentityConfig as C
+    from onmysayso_voice.speakerid.access import IdentityConfig as C
     with pytest.raises(ValueError):
         C.from_env({"SHIM_IDENTITY_MODE": "enforcing"})
 
@@ -333,7 +333,7 @@ SHARED_RAISE = dict(mode=IdentityMode.ENFORCE, device_profile=DeviceProfile.SHAR
 
 
 def _raised_mum():
-    from librarian_voice.speakerid.access import enforce_access
+    from onmysayso_voice.speakerid.access import enforce_access
     acc = enforce_access(IdentityConfig(**SHARED_RAISE), ADULT, ROLES, Policy(0.5, 0.05))
     assert (acc.profile, acc.basis, acc.person) == ("adult", "voice_raise", "mum")
     return acc
@@ -352,7 +352,7 @@ def test_a_voice_raised_adult_remembers_and_searches_as_herself_not_the_device_o
 
 
 def test_the_device_owner_on_a_personal_device_still_acts_as_the_owner(make_fast, kit):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     mem = kit.FakeMemory()
     fp = make_fast(kit.FakeRouter(None), memory=mem)
     fp.tools.run("remember", {"fact": "owner likes tea"}, access=device_access(IdentityConfig(mode=IdentityMode.ENFORCE)))
@@ -515,8 +515,8 @@ def test_the_stt_step_and_the_shim_meet_in_one_ledger_with_the_default_device_na
     """A SpeakerIdStep built with its defaults records into the ledger the shim's runtime (built from the environment
     with no SHIM_DEVICE_ID) claims from: the turn resolves to the speaker's tier, not to 'no evidence'."""
     import numpy as np
-    from librarian_voice.speakerid import ProfileStore
-    from librarian_voice.speakerid.stt_step import SpeakerIdStep
+    from onmysayso_voice.speakerid import ProfileStore
+    from onmysayso_voice.speakerid.stt_step import SpeakerIdStep
 
     from ha_voice_shim import __main__ as m
     store = ProfileStore()
@@ -555,7 +555,7 @@ def test_every_router_skill_has_a_capability_and_no_mapping_is_stale():
 
 
 def test_a_name_with_no_capability_is_adult_only():
-    from librarian_voice.speakerid.access import ALL
+    from onmysayso_voice.speakerid.access import ALL
     from ha_voice_shim.identity import SKILL_CAP, TOOL_CAP
     assert TOOL_CAP.get("brand_new_tool", ALL) == ALL and SKILL_CAP.get("brand_new_skill", ALL) == ALL
 
@@ -589,7 +589,7 @@ def test_a_same_words_adult_turn_does_not_raise_a_pending_childs_follow_up(make_
 
 
 def test_a_later_lower_turn_lowers_a_pending_record_and_an_expired_record_is_unknown(tmp_path):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     clk = _Clock()
     rt = IdentityRuntime(IdentityConfig(**ENFORCE), device="d", ledger=IdentityLedger(), roles=ROLES, clock=clk, ttl_s=120.0)
     msgs = body("turn it on")["messages"]
@@ -605,7 +605,7 @@ def test_a_later_lower_turn_lowers_a_pending_record_and_an_expired_record_is_unk
     assert rt.recall(msgs).profile == "adult"
 
 
-# --------------- the HA context tool bypasses the librarian_tools read denylist: only a device adult is offered it (P2)
+# --------------- the HA context tool bypasses the onmysayso_tools read denylist: only a device adult is offered it (P2)
 
 CONTEXT = "homeassistant__GetLiveContext"
 
@@ -672,7 +672,7 @@ def test_a_model_emitted_ha_context_call_is_stripped_for_a_child_and_the_follow_
 
 @pytest.mark.parametrize("profile", ["child", "unknown"])
 def test_child_and_unknown_cannot_write_memory(make_fast, kit, profile):
-    from librarian_voice.speakerid.access import PROFILES, Cap, device_access
+    from onmysayso_voice.speakerid.access import PROFILES, Cap, device_access
     assert not PROFILES[profile] & Cap.MEMORY_WRITE
     mem = kit.FakeMemory()
     fp = make_fast(kit.FakeRouter(None), memory=mem)
@@ -681,7 +681,7 @@ def test_child_and_unknown_cannot_write_memory(make_fast, kit, profile):
 
 
 def test_household_and_teen_memory_writes_are_explicit_saves_and_store_the_speaker(make_fast, kit):
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     mem = kit.FakeMemory()
     fp = make_fast(kit.FakeRouter(None), memory=mem)
     fp.tools.run("remember", {"fact": "we are out of milk"},
@@ -710,7 +710,7 @@ def test_a_sub_adult_remember_in_the_real_flow_is_person_private_and_not_readabl
     chat(kit.user("remember we are out of milk"), lambda b: next(replies), "Q", fp)
     assert [(e.visibility, e.text) for e in mem.events] == [("person", "we are out of milk")]
     assert mem.events[0].said_by in ("household", "kid")
-    from librarian_voice.speakerid.access import device_access
+    from onmysayso_voice.speakerid.access import device_access
     low = device_access(IdentityConfig()).lower_to(profile, "voice_lower", "kid")
     fp.tools.run("memory_search", {"query": "we"}, access=low, private=True)
     assert mem.viewer.local is False  # a sub-adult search reads household-visible items only, so it never sees the save
@@ -747,7 +747,7 @@ def test_a_voice_raised_adult_does_not_reach_hermes_but_the_device_adult_does(ma
 
 def _main_env(monkeypatch, tmp_path, **env):
     import numpy as np
-    from librarian_voice.speakerid import ProfileStore
+    from onmysayso_voice.speakerid import ProfileStore
     store = ProfileStore()
     store.enroll("mum", Role.ADULT, [np.array([1.0, 0.0])])
     path = tmp_path / "p.npz"

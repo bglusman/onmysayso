@@ -18,8 +18,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-VOICE_SRC = "libs/librarian-voice/src"
-ACCESS = f"{VOICE_SRC}/librarian_voice/speakerid/access.py"
+VOICE_SRC = "libs/onmysayso-voice/src"
+ACCESS = f"{VOICE_SRC}/onmysayso_voice/speakerid/access.py"
 RUNNERS = ("test_spec_vectors.py", "test_gateway_spec_vectors.py", "test_reauth_vectors.py")
 
 

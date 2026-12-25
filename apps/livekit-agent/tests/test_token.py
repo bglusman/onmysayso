@@ -51,7 +51,7 @@ def test_missing_api_credentials_are_a_clear_error(cfg):
         mint(cfg, "alice", "house", {})
 
 
-@pytest.mark.parametrize("identity", ["", " ", "\t", "librarian-agent", " librarian-agent "])
+@pytest.mark.parametrize("identity", ["", " ", "\t", "onmysayso-agent", " onmysayso-agent "])
 def test_given_a_blank_or_the_agents_own_identity_when_minting_then_it_is_refused(cfg, identity):
     with pytest.raises(ConfigError, match="identity"):
         mint(cfg, identity, "house", ENV)

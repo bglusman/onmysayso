@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from librarian_client.settings import ConfigError, flag, number, on_house_network, secret
+from onmysayso_client.settings import ConfigError, flag, number, on_house_network, secret
 from livekit_agent.config import CONFIG_ENV, Config, load_config
 
 MEMBERSHIPS = ("legacy", "sticky")

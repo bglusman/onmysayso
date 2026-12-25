@@ -208,8 +208,8 @@ def test_skills_the_shim_does_not_run_go_to_the_llm(make_fast, skill, kit):
 
 
 def test_a_private_turn_never_calls_the_real_hedged_routers_hosted_arm(kit, make_fast):
-    from librarian_router.hedged import HedgedRouter
-    from librarian_router.route import RouteResult
+    from onmysayso_router.hedged import HedgedRouter
+    from onmysayso_router.route import RouteResult
 
     class Hosted:
         name = "hosted"
@@ -256,20 +256,20 @@ class LocalMock:
         self.calls = []
 
     def route(self, text):
-        from librarian_router.route import RouteResult
+        from onmysayso_router.route import RouteResult
         self.calls.append(text)
         return RouteResult(None, {"time": 0.1}, {}, False, 2.0)
 
 
 def _choice_fast(make_fast, hosted, local, timeout=0.05):
-    from librarian_router.hedged import ChoiceRouter
+    from onmysayso_router.hedged import ChoiceRouter
     fp = make_fast(ChoiceRouter(hosted, local, timeout))
     fp.mode = "gemini-choice"
     return fp
 
 
 def _result(skill, params=None):
-    from librarian_router.route import RouteResult
+    from onmysayso_router.route import RouteResult
     return RouteResult(skill, {"time": 0.95, "none": 0.01}, params or {}, False, 5.0)
 
 

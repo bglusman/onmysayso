@@ -1,4 +1,4 @@
-# One satellite. Copy to ~/.config/librarian/satellite.toml (or name it in LOCAL_SATELLITE_CONFIG) and never commit your copy:
+# One satellite. Copy to ~/.config/onmysayso/satellite.toml (or name it in LOCAL_SATELLITE_CONFIG) and never commit your copy:
 # account names, rooms, devices and addresses belong to one installation.
 
 [device]
@@ -15,7 +15,7 @@ account = "office-owner"              # the account in this device's own entry i
 [core]
 url = "ws://127.0.0.1:18765/ws"       # by default the core listens on loopback only: use an ssh tunnel (see the README), or its wss:// address
 device_id = "office-satellite"        # this device's own id, never another gateway's
-token_env = "LIBRARIAN_SATELLITE_TOKEN"  # the NAME of the environment variable that holds this device's own token
+token_env = "ONMYSAYSO_SATELLITE_TOKEN"  # the NAME of the environment variable that holds this device's own token
 
 [stt]                                 # Wyoming speech-to-text
 host = "127.0.0.1"
@@ -42,7 +42,7 @@ tone = true                           # a short quiet tone when it wakes
 yield_to_calls = true                 # close this microphone and stop talking while another app (a call) uses one; macOS 14.2+
 # ignore_apps = ["Audio Hijack"]     # apps that may use a microphone without that; the name is the one shown after ON A CALL
 # threshold = 0.15                    # wake sensitivity: lower wakes more easily (and more often by mistake)
-# models_dir = "~/.local/share/librarian/models"  # holds kws/ and silero-vad/ (see the README, Models)
+# models_dir = "~/.local/share/onmysayso/models"  # holds kws/ and silero-vad/ (see the README, Models)
 
 [echo]
 # "mute":     does not listen while it speaks (always safe; you cannot interrupt by voice, but the s key works).

@@ -28,10 +28,10 @@ from urllib.parse import urlsplit
 
 from evals.audio_loop.run import FRAME_BYTES, FRAME_MS, PacedTransport, TurnLog, noise_pool, perf, resample_24k_to_16k
 from evals.household.run import GW_TOKEN, CoreProcess
-from librarian_voice.transport import VoiceCore
-from librarian_voice.transport.policy import BargeIn
+from onmysayso_voice.transport import VoiceCore
+from onmysayso_voice.transport.policy import BargeIn
 from livekit_agent.config import CoreConfig
-from librarian_client.core_brain import CoreBrain
+from onmysayso_client.core_brain import CoreBrain
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 
@@ -110,8 +110,8 @@ async def run(args: argparse.Namespace, directory: Path) -> dict[str, Any]:
     proc.start()
     quiet = noise_pool(100, 50, 5)
     turns = TurnLog()
-    logging.getLogger("librarian_voice.transport").setLevel(logging.INFO)  # the voice_turn timing line is an INFO record
-    logging.getLogger("librarian_voice.transport").addHandler(turns)
+    logging.getLogger("onmysayso_voice.transport").setLevel(logging.INFO)  # the voice_turn timing line is an INFO record
+    logging.getLogger("onmysayso_voice.transport").addHandler(turns)
     arms: dict[bool, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     try:
@@ -132,7 +132,7 @@ async def run(args: argparse.Namespace, directory: Path) -> dict[str, Any]:
                 for flag in order:
                     rows.append(await one_turn(arms[flag], flag, index, repeat, frames, quiet, turns))
     finally:
-        logging.getLogger("librarian_voice.transport").removeHandler(turns)
+        logging.getLogger("onmysayso_voice.transport").removeHandler(turns)
         for arm in arms.values():
             arm["transport"].end()
             await asyncio.wait_for(arm["task"], 30)
@@ -209,7 +209,7 @@ def main() -> None:
     args = parser.parse_args()
     if not 1 <= args.repeats <= 10:
         parser.error("use 1 to 10 repeats")
-    with tempfile.TemporaryDirectory(prefix="librarian-stream-latency-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="onmysayso-stream-latency-") as tmp:
         report = asyncio.run(run(args, Path(tmp)))
     text = json.dumps(report, indent=1) + "\n"
     if args.output:

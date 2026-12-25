@@ -1,8 +1,8 @@
 """One push-to-talk turn: STT -> wake strip -> privacy -> router -> skill fast path or tool agent -> streamed TTS.
 
 Skills are only a fast path: any turn the router does not confidently own (no skill, a follow-up such as "make it
-ten minutes", or a second unresolved clarify) goes to the tool-enabled agent (librarian_tools.agent) when one is
-configured, else to plain LLM chat. Every turn is written to memory (librarian_memory.memory) after it is spoken.
+ten minutes", or a second unresolved clarify) goes to the tool-enabled agent (onmysayso_tools.agent) when one is
+configured, else to plain LLM chat. Every turn is written to memory (onmysayso_memory.memory) after it is spoken.
 
 Components are injected so tests can swap in fakes. No stage failure crashes a turn: hosted stages fall back to
 local, and anything else speaks a short error.
@@ -20,8 +20,8 @@ from typing import Any
 
 import numpy as np
 
-from librarian_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient
-from librarian_tools.logic import (
+from onmysayso_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient
+from onmysayso_tools.logic import (
     Action,
     TimerManager,
     describe_duration,
@@ -31,11 +31,11 @@ from librarian_tools.logic import (
     strip_wake,
     weather_say,
 )
-from librarian_memory.memory import Privacy, mode_flags, most_restrictive
-from librarian_router.hedged import HedgedRouter, scores_brief
-from librarian_voice.chunking import clause_chunks
-from librarian_voice.wake import match_wake
-from librarian_router.route import extract_params
+from onmysayso_memory.memory import Privacy, mode_flags, most_restrictive
+from onmysayso_router.hedged import HedgedRouter, scores_brief
+from onmysayso_voice.chunking import clause_chunks
+from onmysayso_voice.wake import match_wake
+from onmysayso_router.route import extract_params
 
 log = logging.getLogger(__name__)
 STT = Callable[[np.ndarray], tuple[str, dict[str, Any]]]
@@ -58,19 +58,19 @@ class Components:
     tts_local: tuple[int, Callable[[str], Iterator]] | None = None
     tts_local_name: str = "local fallback"
     tts_hosted: bool = True  # private turns switch to tts_local only when the chosen voice is hosted
-    # Emphasis SHADOW scoring (librarian_voice.emphasis): runs after the reply is spoken, is printed and logged, and is
+    # Emphasis SHADOW scoring (onmysayso_voice.emphasis): runs after the reply is spoken, is printed and logged, and is
     # never read by routing or actions. ``calibration`` is the speaker's store (None = guest, always untrained).
     emphasis: Any | None = None  # .score(audio, calibration) -> EmphResult
     calibration: Any | None = None
     emph_learn: bool = False  # organic training from mentions and repair turns (needs a known user)
     emph_log: Any | None = None  # Path: one JSON line of features and score per turn (numbers only, no audio)
-    # General agent (librarian_tools.agent): tool-calling clients; None for both = plain chat via llm/local_llm.
+    # General agent (onmysayso_tools.agent): tool-calling clients; None for both = plain chat via llm/local_llm.
     agent_hosted: Any | None = None  # .chat(messages, tools) -> Iterator[(kind, value)]; .name
     agent_local: Any | None = None
-    memory: Any | None = None  # librarian_memory.memory.MemoryPolicy
+    memory: Any | None = None  # onmysayso_memory.memory.MemoryPolicy
     user: str = "household"
     max_steps: int = 4
-    # Privacy and guest mode. privacy: librarian_memory.memory.Privacy (None = household
+    # Privacy and guest mode. privacy: onmysayso_memory.memory.Privacy (None = household
     # defaults). guest: nothing persisted, own session window only, and every reply carries a marker.
     privacy: Any | None = None
     guest: bool = False
@@ -119,8 +119,8 @@ class Assistant:
         if c.memory is not None and c.memory.open_items_fn is None:
             c.memory.open_items_fn = self.open_items
         if c.agent_hosted is not None or c.agent_local is not None:
-            from librarian_tools.agent import Agent
-            from librarian_memory.memory import MemoryPolicy, NoMemory
+            from onmysayso_tools.agent import Agent
+            from onmysayso_memory.memory import MemoryPolicy, NoMemory
             if c.memory is None:
                 c.memory = MemoryPolicy(NoMemory(), open_items=self.open_items)
             self.agent = Agent(c.agent_hosted, c.agent_local, c.memory, self, c.user, c.max_steps, guest=c.guest)
@@ -355,8 +355,8 @@ class Assistant:
         m = self.c.memory
         if m is None:
             return
-        from librarian_tools.agent import TOOL_NOTE_CHARS
-        from librarian_memory.memory import Event
+        from onmysayso_tools.agent import TOOL_NOTE_CHARS
+        from onmysayso_memory.memory import Event
         vis, no_store = mode_flags(t.mode)
         sid = m.session_id()
         base = {"session_id": sid, "said_by": self.c.user, "turn_id": t.tag, "visibility": vis,
@@ -376,7 +376,7 @@ class Assistant:
         if self.c.emphasis is None:
             return
         keep = not (t.guest or t.no_store or self.c.guest)
-        from librarian_voice.emphasis import organic_label
+        from onmysayso_voice.emphasis import organic_label
         t0 = time.perf_counter()
         try:
             r = self.c.emphasis.score(audio, self.c.calibration)

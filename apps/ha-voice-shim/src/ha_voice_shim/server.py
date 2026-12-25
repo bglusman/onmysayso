@@ -17,8 +17,8 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
-from librarian_voice.speakerid.access import ALL as _ALL
-from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, IdentityConfig, TurnAccess, device_access
+from onmysayso_voice.speakerid.access import ALL as _ALL
+from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, IdentityConfig, TurnAccess, device_access
 
 from ha_voice_shim.allowlist import READ_ONLY_TOOLS, STATE_CHANGING_TOOLS
 from ha_voice_shim.identity import acts_as_device_owner
@@ -26,7 +26,7 @@ from ha_voice_shim.hermes import NOTICE, PRIVATE_NOTICE, HermesBackend, HermesEr
 from ha_voice_shim.skills import ROOM_SHIM_TOOLS
 from ha_voice_shim.translate import from_openai_response, new_user_text, to_openai_request
 
-if TYPE_CHECKING:  # the fast path pulls in the librarian libs; the plain shim does not need them
+if TYPE_CHECKING:  # the fast path pulls in the onmysayso libs; the plain shim does not need them
     from ha_voice_shim.fastpath import FastPath, Turn
     from ha_voice_shim.identity import IdentityRuntime
 
@@ -91,7 +91,7 @@ def hermes_upstream(base: str, key: str | None, timeout: float = 15.0, model: st
 
 
 # HA's own context tool returns the state of EVERY exposed entity (locks, alarm, cameras, people), so it bypasses the
-# librarian_tools read denylist for guests and children: only a turn the device itself makes an adult is offered it.
+# onmysayso_tools read denylist for guests and children: only a turn the device itself makes an adult is offered it.
 OWNER_ONLY_TOOLS: frozenset[str] = frozenset({"homeassistant__GetLiveContext"})
 MAX_SHIM_STEPS = 3  # LLM calls that may follow shim-run tools; the last one is offered no tools
 
@@ -227,7 +227,7 @@ DIRECTIVE_REFUSED = "Sorry, I can't change that from here."
 def _refuse_directive(ident: IdentityRuntime, access: TurnAccess, text: str) -> str | None:
     """A spoken "use Gemini" or "tell everyone" loosens privacy: it needs a certain adult from the DEVICE or a second
     factor, so a child, guest, household or voice-raised turn is told no. None: nothing is refused."""
-    from librarian_voice.speakerid.gate import authorize, classify_directives
+    from onmysayso_voice.speakerid.gate import authorize, classify_directives
     for action in sorted(classify_directives(text), key=lambda a: a.value):
         if not authorize(access, action, ident.factor, device=ident.device).allowed:
             return DIRECTIVE_REFUSED

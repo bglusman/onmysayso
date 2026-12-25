@@ -1,26 +1,26 @@
 [project]
 name = "ptt-demo"
 version = "0.0.0"
-description = "Push-to-talk household voice assistant demo, wiring the librarian libs together"
+description = "Push-to-talk household voice assistant demo, wiring the onmysayso libs together"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.5.5",
     "soundfile>=0.14.0",
-    "librarian-bench",
-    "librarian-memory",
-    "librarian-providers",
-    "librarian-router",
-    "librarian-tools",
-    "librarian-voice",
+    "onmysayso-bench",
+    "onmysayso-memory",
+    "onmysayso-providers",
+    "onmysayso-router",
+    "onmysayso-tools",
+    "onmysayso-voice",
 ]
 
 [tool.uv.sources]
-librarian-bench = { workspace = true }
-librarian-memory = { workspace = true }
-librarian-providers = { workspace = true }
-librarian-router = { workspace = true }
-librarian-tools = { workspace = true }
-librarian-voice = { workspace = true }
+onmysayso-bench = { workspace = true }
+onmysayso-memory = { workspace = true }
+onmysayso-providers = { workspace = true }
+onmysayso-router = { workspace = true }
+onmysayso-tools = { workspace = true }
+onmysayso-voice = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest>=8"]

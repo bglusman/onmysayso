@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from librarian_providers.opencode_go import BillingSourceError, OpenCodeGo, OpenCodeGoError
+from onmysayso_providers.opencode_go import BillingSourceError, OpenCodeGo, OpenCodeGoError
 
 log = logging.getLogger(__name__)
 

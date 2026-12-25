@@ -513,7 +513,7 @@ def test_program_logs_never_leak_source_args_output_or_utterance(
         llm.stop()
         ha.stop()
 
-    prog_records = [r for r in caplog.records if r.name.startswith("librarian_programs")]
+    prog_records = [r for r in caplog.records if r.name.startswith("onmysayso_programs")]
     assert len(prog_records) == 1
     assert prog_records[0].tool_calls == 1
     assert prog_records[0].tools_called == {"home_assistant": 1}

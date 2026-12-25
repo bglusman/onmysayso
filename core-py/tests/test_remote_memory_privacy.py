@@ -3,8 +3,8 @@
 import sys
 from pathlib import Path
 
-from librarian_memory.memory import Event, MemoryPolicy, Viewer
-from librarian_memory.storage_azure import AzureBlobStorage
+from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
+from onmysayso_memory.storage_azure import AzureBlobStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.authority import access_for_turn
@@ -21,7 +21,7 @@ def test_child_guest_and_private_turns_never_upload(tmp_path):
 
     remote = Container()
     storage = AzureBlobStorage(
-        "https://acme.blob.core.windows.net", "librarian-memory", "zones/work",
+        "https://acme.blob.core.windows.net", "onmysayso-memory", "zones/work",
         local_cache=tmp_path / "cache.sqlite", container_client_factory=lambda: remote,
     )
     policy = MemoryPolicy(storage)

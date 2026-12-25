@@ -1,7 +1,7 @@
 """Skills the shim runs itself when the router is confident, and the read-only tools it runs for the LLM.
 
 A skill hit never reaches the LLM: it runs here and the reply is spoken as-is. The skills are the ones the router
-can name (``librarian_router.route.SKILLS``) that librarian-tools already implements: timers, weather, the clock and
+can name (``onmysayso_router.route.SKILLS``) that onmysayso-tools already implements: timers, weather, the clock and
 home-device switching. Anything the shim cannot do safely is DECLINED (``handled=False``) and goes to the LLM
 exactly as before, so a router mistake can cost a spoken refusal but never an unvetted action.
 
@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-from librarian_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient, HaError
-from librarian_tools.logic import (
+from onmysayso_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient, HaError
+from onmysayso_tools.logic import (
     MAX_TIMER_S,
     TimerManager,
     describe_duration,
@@ -31,7 +31,7 @@ from librarian_tools.logic import (
     plan_action,
     weather_say,
 )
-from librarian_tools.tools import ToolContext, dispatch
+from onmysayso_tools.tools import ToolContext, dispatch
 
 from ha_voice_shim.allowlist import vet_call
 from ha_voice_shim.timers import TimerScheduler
@@ -227,7 +227,7 @@ TIMER_TOOLS: tuple[str, ...] = ("set_timer", "query_timer", "list_timers", "canc
 
 
 class _ToolHost:
-    """What librarian_tools.tools expects of ``ctx.assistant``: timers, the HA client and an honest weather."""
+    """What onmysayso_tools.tools expects of ``ctx.assistant``: timers, the HA client and an honest weather."""
 
     def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler) -> None:
         self.timers, self.c = timers, SimpleNamespace(ha=ha, child=False)
@@ -242,10 +242,10 @@ class _ToolHost:
 class ShimTools:
     """The tools the shim runs itself when the LLM calls them, then feeds the result back for the spoken answer:
     read-only ones, ``remember`` (household memory store only) and, on a normal turn, the timer tools. Tool bodies are
-    librarian_tools'."""
+    onmysayso_tools'."""
 
     def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler, memory: Any | None, user: str = "robin") -> None:
-        from librarian_tools.tools import BY_NAME
+        from onmysayso_tools.tools import BY_NAME
         self.host, self.memory, self.user = _ToolHost(ha, timers), memory, user
         base = tuple(n for n in SHIM_TOOLS if memory is not None or n not in ("memory_search", "remember"))
         self.base_names = base
@@ -289,8 +289,8 @@ class ShimTools:
         model names it, and reading private memory needs the second factor whatever the tier."""
         user, child = self.user, False
         if access is not None:
-            from librarian_voice.speakerid.access import ALL as ALL_CAPS
-            from librarian_voice.speakerid.gate import Action, authorize
+            from onmysayso_voice.speakerid.access import ALL as ALL_CAPS
+            from onmysayso_voice.speakerid.gate import Action, authorize
 
             from ha_voice_shim.identity import TOOL_CAP, acts_as_device_owner
             if name in self.names and not access.allows(TOOL_CAP.get(name, ALL_CAPS)):

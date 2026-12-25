@@ -2,9 +2,9 @@ import json
 from dataclasses import dataclass, field
 
 import pytest
-from librarian_router.hedged import Routed
-from librarian_router.route import RouteResult
-from librarian_tools.ha import HaClient
+from onmysayso_router.hedged import Routed
+from onmysayso_router.route import RouteResult
+from onmysayso_tools.ha import HaClient
 
 from ha_voice_shim.fastpath import FastPath
 from ha_voice_shim.routelog import RouteLog
@@ -21,7 +21,7 @@ class FakeHA(HaClient):
 
     def _req(self, method, path, body=None):
         if self.down:
-            from librarian_tools.ha import HaError
+            from onmysayso_tools.ha import HaError
             raise HaError("down")
         if path == "/api/template":
             room = body["template"].split("| lower == '")[1].split("'")[0]

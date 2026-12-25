@@ -19,7 +19,7 @@ from household.config import load_config  # noqa: E402
 from household.llm import AbortableOpenAIToolChat, CancelHandle  # noqa: E402
 from household.questions import Questions, RoomQuestions, ai_question, parse_generated_question  # noqa: E402
 from household.questions_judge import DecisionQuestionsJudge  # noqa: E402
-from librarian_providers.opencode_go import OpenCodeGo, OpenCodeGoError  # noqa: E402
+from onmysayso_providers.opencode_go import OpenCodeGo, OpenCodeGoError  # noqa: E402
 
 
 def main() -> None:

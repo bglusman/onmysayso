@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from livekit import rtc
 
-from librarian_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import Config
 
 

@@ -1,14 +1,14 @@
-"""librarian-protocol has no internal deps, so it keeps its own copy of the privacy-mode order. Here, where both
-libs may be imported, the copy must agree with librarian_memory (the owner of the order), pair by pair."""
+"""onmysayso-protocol has no internal deps, so it keeps its own copy of the privacy-mode order. Here, where both
+libs may be imported, the copy must agree with onmysayso_memory (the owner of the order), pair by pair."""
 
 import itertools
 
 import pytest
-from librarian_memory import memory
-from librarian_protocol import messages as m
+from onmysayso_memory import memory
+from onmysayso_protocol import messages as m
 
 
-def test_mode_order_matches_librarian_memory():
+def test_mode_order_matches_onmysayso_memory():
     assert m.MODES == memory.MODES
 
 

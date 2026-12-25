@@ -12,8 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from librarian_protocol.messages import LISTENING_MODES
-from librarian_tools.outcome import Changed, Malformed
+from onmysayso_protocol.messages import LISTENING_MODES
+from onmysayso_tools.outcome import Changed, Malformed
 
 log = logging.getLogger(__name__)
 

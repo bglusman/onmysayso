@@ -30,16 +30,16 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from librarian_protocol import messages as m
-from librarian_voice.speakerid.picker import KnownBy
-from librarian_voice.speakerid.policy import Tier
-from librarian_voice.transport import Speaker, TurnCheck, VoiceCore, access_for
-from librarian_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker, TurnCheck, VoiceCore, access_for
+from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
 from lkhelpers import ENV
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import ConfigError, CoreConfig, parse_config
-from librarian_client.core_brain import SPOKEN_ERRORS, CoreBrain, _CoreClient, account_tag
+from onmysayso_client.core_brain import SPOKEN_ERRORS, CoreBrain, _CoreClient, account_tag
 from livekit_agent.room_agent import build_core
 
 ALICE = Speaker("@alice:example.org", Tier.ADULT)
@@ -519,7 +519,7 @@ async def test_6_old_core_without_speaker_attestation_speaks_core_old_logs_error
                         payload["features"] = features_field
                     await ws.send_json(payload)
 
-    caplog.set_level(logging.ERROR, logger="librarian_client.core_brain")
+    caplog.set_level(logging.ERROR, logger="onmysayso_client.core_brain")
     async with StubWSServer(handler) as srv:
         brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="kitchen")
         t = FakeTransport()
@@ -656,12 +656,12 @@ def test_8_backend_selection_and_config_validation(raw: dict[str, Any], caplog: 
     assert isinstance(core_vc._brain, CoreBrain) and core_vc._keep_history is False
     assert core_vc._game_timeout_s == 8
     tuned_vc = build_core(cfg_core, {**ENV, "MY_CORE_TOKEN": canary,
-                                     "LIBRARIAN_QUESTIONS_HESITATION_S": "2.5"}, room="!r:example.org")
+                                     "ONMYSAYSO_QUESTIONS_HESITATION_S": "2.5"}, room="!r:example.org")
     assert tuned_vc._game_timeout_s == 2.5
     for value in ("0", "", "not-a-number", "nan", "inf"):
         with pytest.raises(ConfigError, match="HESITATION_S"):
             build_core(cfg_core, {**ENV, "MY_CORE_TOKEN": canary,
-                                  "LIBRARIAN_QUESTIONS_HESITATION_S": value}, room="!r:example.org")
+                                  "ONMYSAYSO_QUESTIONS_HESITATION_S": value}, room="!r:example.org")
     assert canary not in repr(core_vc._brain)
     assert canary not in caplog.text
 
@@ -684,9 +684,9 @@ def test_8_backend_selection_and_config_validation(raw: dict[str, Any], caplog: 
 def test_8_voice_windows_loads_local_profiles(raw: dict[str, Any], tmp_path: Path,
                                              monkeypatch: pytest.MonkeyPatch) -> None:
     import numpy as np
-    from librarian_voice.speakerid.policy import ProfileStore, Role
-    from librarian_voice.speakerid.turn_check import WindowTurnChecker
-    from librarian_voice.speakerid import embedders
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+    from onmysayso_voice.speakerid.turn_check import WindowTurnChecker
+    from onmysayso_voice.speakerid import embedders
 
     store = ProfileStore()
     store.enroll("alice", Role.ADULT, [np.array([1.0, 0.0])])
@@ -910,7 +910,7 @@ async def test_spoken_errors_timeout_cancel_refused_malformed_and_log_privacy(
             elif mtype == "turn.cancel":
                 await ws.send_json({"type": "reply.done", "turn_id": data["turn_id"], "reason": "cancelled"})
 
-    caplog.set_level(logging.DEBUG, logger="librarian_client.core_brain")
+    caplog.set_level(logging.DEBUG, logger="onmysayso_client.core_brain")
     async with StubWSServer(handler) as srv:
         brain = CoreBrain(_core_cfg(srv.ws_url, turn_timeout_s=0.3), GW_TOKEN, room="r1")
         acc = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
@@ -954,7 +954,7 @@ SAM = Speaker("@sam:example.org", Tier.RESTRICTED)  # a listed child: the transp
 
 
 async def _listening_call(tmp_path: Path, who: Speaker, *utterances: str, mode: str = "wake_word") -> tuple[VoiceCore, list[str]]:
-    from librarian_voice.transport import WakeGate
+    from onmysayso_voice.transport import WakeGate
 
     core_proc = CoreProcess(tmp_path)
     core_proc.start()
@@ -1144,7 +1144,7 @@ async def test_a_notify_from_the_core_is_spoken_into_the_active_call() -> None:
 
 
 async def test_the_voice_call_sends_its_listening_mode_and_word_limit_with_each_turn() -> None:
-    from librarian_voice.transport import WakeGate
+    from onmysayso_voice.transport import WakeGate
 
     sent: list[dict[str, Any]] = []
     async with StubWSServer(_announcing_handler([], sent)) as srv:
@@ -1357,7 +1357,7 @@ async def test_gateway_redirect_never_sends_credentials(external_session):
 
 def test_gateway_peer_address_is_checked_before_authentication():
     from types import SimpleNamespace
-    from librarian_client.core_brain import _CoreConnectionError, _require_local_peer
+    from onmysayso_client.core_brain import _CoreConnectionError, _require_local_peer
 
     def response(peer):
         transport = SimpleNamespace(get_extra_info=lambda _key: peer)
@@ -1476,7 +1476,7 @@ async def test_a_core_outside_the_house_gets_the_token_over_tls_only(url, sent):
 
 
 async def test_how_a_shared_microphone_knows_the_speaker_goes_to_the_core() -> None:
-    from librarian_voice.speakerid.picker import KnownBy
+    from onmysayso_voice.speakerid.picker import KnownBy
 
     sent: list[dict[str, Any]] = []
     async with StubWSServer(_announcing_handler([], sent)) as srv:

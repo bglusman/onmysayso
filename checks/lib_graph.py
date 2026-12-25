@@ -16,10 +16,10 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PREFIX = "librarian-"
+PREFIX = "onmysayso-"
 # Files outside libs/ whose change re-runs every standalone lib job (the gate itself and the workspace root).
 GATE = ("scripts/check", "scripts/uv-pin-check", "scripts/uv-pin.env", "checks/privacy_scan.py", "checks/privacy_allowlist.toml", "checks/lib_graph.py", "pyproject.toml", "uv.lock", ".github/workflows/ci.yml")
-ROW = re.compile(r"^\|\s*`(librarian-[a-z]+)`[^|]*\|\s*([^|]*)\|")
+ROW = re.compile(r"^\|\s*`(onmysayso-[a-z]+)`[^|]*\|\s*([^|]*)\|")
 APP_ROW = re.compile(r"^\|\s*app\s+`([a-z-]+)`[^|]*\|\s*([^|]*)\|")
 
 
@@ -39,7 +39,7 @@ def declared(root: Path = ROOT) -> dict[str, set[str]]:
 
 
 def documented(root: Path = ROOT) -> dict[str, set[str]]:
-    """lib -> deps from the table in docs/STRUCTURE.md (short names: `router` means librarian-router)."""
+    """lib -> deps from the table in docs/STRUCTURE.md (short names: `router` means onmysayso-router)."""
     out = {}
     for line in (root / "docs" / "STRUCTURE.md").read_text().splitlines():
         if m := ROW.match(line):
@@ -66,7 +66,7 @@ def declared_apps(root: Path = ROOT) -> dict[str, set[str]]:
 
 
 def documented_apps(root: Path = ROOT) -> dict[str, set[str]]:
-    """app -> deps from the `app` rows of docs/STRUCTURE.md. A short name is a lib (`voice` = librarian-voice) or an
+    """app -> deps from the `app` rows of docs/STRUCTURE.md. A short name is a lib (`voice` = onmysayso-voice) or an
     app; `none` is no deps and `all libs except X, Y` is every documented lib but those."""
     libs = documented(root)
     out = {}

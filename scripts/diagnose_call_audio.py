@@ -1,6 +1,6 @@
 """Summarize a private call recording without exporting audio or transcript text.
 
-Usage: python scripts/diagnose_call_audio.py "$LIBRARIAN_RAW_AUDIO_DIR/CALL_DIRECTORY"
+Usage: python scripts/diagnose_call_audio.py "$ONMYSAYSO_RAW_AUDIO_DIR/CALL_DIRECTORY"
 Time alignment is approximate: it uses the microphone start event and the WAV sample clock.
 """
 

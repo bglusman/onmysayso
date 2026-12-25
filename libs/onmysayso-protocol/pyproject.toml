@@ -1,0 +1,17 @@
+[project]
+name = "onmysayso-protocol"
+version = "0.0.0"
+description = "Client WebSocket protocol (web, iOS, watch, satellite): typed messages, validation, limits"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

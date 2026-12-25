@@ -22,7 +22,7 @@ from ha_chatterbox_tts.server import (
     pcm16,
     servable,
 )
-from librarian_voice.voices import VoiceBook, VoiceProfile, load_book
+from onmysayso_voice.voices import VoiceBook, VoiceProfile, load_book
 
 SR = 24000
 

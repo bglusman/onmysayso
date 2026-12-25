@@ -15,10 +15,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from librarian_memory.memory import LogMemory, MemoryPolicy
-from librarian_programs.types import ProgramLimits
-from librarian_tools.tools import BY_NAME, ToolContext
-from librarian_voice.speakerid.access import Cap
+from onmysayso_memory.memory import LogMemory, MemoryPolicy
+from onmysayso_programs.types import ProgramLimits
+from onmysayso_tools.tools import BY_NAME, ToolContext
+from onmysayso_voice.speakerid.access import Cap
 from web_client.server import create_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

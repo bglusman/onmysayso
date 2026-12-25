@@ -20,12 +20,12 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from evals.household.run import CoreProcess, GW_TOKEN, model_wording, until
-from librarian_voice.speakerid.policy import Tier
-from librarian_voice.transport import Speaker, VoiceCore
-from librarian_voice.transport.fake import FakeTransport
-from librarian_voice.transport.segment import Segmenter, EnergyVad
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker, VoiceCore
+from onmysayso_voice.transport.fake import FakeTransport
+from onmysayso_voice.transport.segment import Segmenter, EnergyVad
 from livekit_agent.config import CoreConfig
-from librarian_client.core_brain import CoreBrain, SPOKEN_ERRORS
+from onmysayso_client.core_brain import CoreBrain, SPOKEN_ERRORS
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
 
@@ -239,7 +239,7 @@ def main() -> None:
     args = parser.parse_args()
     if bool(args.owner_audio_root) != bool(args.owner_roster) or not 1 <= args.rounds <= 12:
         parser.error("provide both owner audio options and use 1–12 rounds")
-    with tempfile.TemporaryDirectory(prefix="librarian-voice-games-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="onmysayso-voice-games-") as tmp:
         report = asyncio.run(run(args, Path(tmp)))
     output = json.dumps(report, indent=2) + "\n"
     if args.output:

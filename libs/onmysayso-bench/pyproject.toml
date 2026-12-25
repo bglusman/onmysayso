@@ -1,0 +1,25 @@
+[project]
+name = "onmysayso-bench"
+version = "0.0.0"
+description = "Results recorder, local LLM bench and eval harnesses for the household assistant"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "onmysayso-providers",
+    "onmysayso-router",
+]
+
+[tool.uv.sources]
+onmysayso-providers = { workspace = true }
+onmysayso-router = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

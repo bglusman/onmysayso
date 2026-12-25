@@ -16,13 +16,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-from librarian_memory.memory import LogMemory, MemoryPolicy
-from librarian_tools.ha import HaClient
-from librarian_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, _Playing
-from librarian_tools.recipes import RECIPE_TOOL, RecipeTool
-from librarian_tools.spotify import SpotifyClient
-from librarian_tools.tools import ToolContext
-from librarian_voice.speakerid.access import Cap
+from onmysayso_memory.memory import LogMemory, MemoryPolicy
+from onmysayso_tools.ha import HaClient
+from onmysayso_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, _Playing
+from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
+from onmysayso_tools.spotify import SpotifyClient
+from onmysayso_tools.tools import ToolContext
+from onmysayso_voice.speakerid.access import Cap
 from web_client.server import create_app
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +34,7 @@ from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skills import capability_prompt, skill_listing  # noqa: E402
 
-FIXTURES = HERE.parent.parent / "libs" / "librarian-tools" / "tests" / "fixtures"
+FIXTURES = HERE.parent.parent / "libs" / "onmysayso-tools" / "tests" / "fixtures"
 BAR = "media_player.test_bar"
 
 

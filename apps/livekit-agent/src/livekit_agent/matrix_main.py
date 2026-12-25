@@ -15,9 +15,9 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
-from librarian_voice.transport.raw_audio import expire_at_startup
+from onmysayso_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
-from librarian_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import CONFIG_ENV
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="refuse to start (run) or FAIL (check) unless whole-call recording is on")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    expire_at_startup(os.environ.get("LIBRARIAN_RAW_AUDIO_DIR"))
+    expire_at_startup(os.environ.get("ONMYSAYSO_RAW_AUDIO_DIR"))
     try:
         sys.exit(asyncio.run(_run(a.mode, a.config, a.require_recording, a.account)))
     except (ConfigError, MatrixError) as e:

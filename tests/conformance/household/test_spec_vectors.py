@@ -17,7 +17,7 @@ Per vector, ``test_turn_decision_through_the_protocol`` compares what the protoc
 
 ``test_dispatch_refuses_through_the_protocol`` exercises dispatch: the fake model is told (``[call:NAME]``) to call every
 tool the decision does NOT allow, offered or not, and the tool result the core hands back to the model must be a refusal,
-by the convention of ``librarian_tools``: ``refused:`` for a policy refusal (caps, private turn, child) and ``error:`` for an
+by the convention of ``onmysayso_tools``: ``refused:`` for a policy refusal (caps, private turn, child) and ``error:`` for an
 unknown tool. Allowed tools are not called (their bodies have side effects). For ``office_light`` the Home Assistant fake
 must also see no request. Only the refusal class is compared (``refused`` vs ``error``), not which of caps, private or
 child refused.

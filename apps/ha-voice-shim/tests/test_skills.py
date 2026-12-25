@@ -223,7 +223,7 @@ def test_a_failure_part_way_through_a_room_says_how_many_were_switched(kit, make
     class Flaky(kit.FakeHA):
         def _req(self, method, path, body=None):
             if method == "POST" and path.startswith("/api/services") and self.sent:
-                from librarian_tools.ha import HaError
+                from onmysayso_tools.ha import HaError
                 raise HaError("gone")
             return super()._req(method, path, body)
     ha = Flaky(areas={"kitchen": ["light.kitchen_ceiling", "light.kitchen_island"]})

@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from librarian_memory.memory import Privacy, most_restrictive
-from librarian_protocol import messages as m
+from onmysayso_memory.memory import Privacy, most_restrictive
+from onmysayso_protocol import messages as m
 from web_client import mock_brain
 from web_client.devices import Device, authenticate, mock_devices
 

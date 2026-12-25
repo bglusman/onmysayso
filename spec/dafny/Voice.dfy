@@ -1,7 +1,7 @@
 // Voice identification can only lower a turn, except the one declared raise on a shared device, which is bounded by
 // the device ceiling (never a high-harm capability).
 //
-// Python source modeled: libs/librarian-voice/src/librarian_voice/speakerid/access.py
+// Python source modeled: libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py
 //   device_access, enforce_access, resolve_access, TurnAccess.lower_to (TurnAccess.only_lower is NOT modeled).
 // Abstracted: the audio/Decision/Evidence evaluation is summarised by VoiceFacts (the booleans enforce_access computes
 // from a Decision before it branches); how a score becomes a fact is the voice library's job, not this model's.

@@ -1,6 +1,6 @@
 """Silence-hang comparison (default 600 ms against 400 ms) on consented call recordings: counts only.
 
-Reads the microphone tracks listed in each call's ``events.jsonl`` (the capture ``LIBRARIAN_RAW_AUDIO_DIR`` writes for a
+Reads the microphone tracks listed in each call's ``events.jsonl`` (the capture ``ONMYSAYSO_RAW_AUDIO_DIR`` writes for a
 single consenting adult) and cuts them with the production segmenter (``EnergyVad``, ``Segmenter``) at each hang. Prints
 numbers: how many utterances each hang makes, how many pauses inside a 600 ms-hang utterance a 400 ms hang would split, how
 many fragments the shorter hang leaves too short to keep, and the endpoint time it saves. No audio, file name, account
@@ -18,8 +18,8 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from librarian_voice.transport.segment import FRAME_BYTES, FRAME_MS, EnergyVad, Segmenter
-from librarian_voice.transport.types import SAMPLE_RATE
+from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, EnergyVad, Segmenter
+from onmysayso_voice.transport.types import SAMPLE_RATE
 
 MIN_MS = 240  # the Segmenter default: shorter speech is dropped
 

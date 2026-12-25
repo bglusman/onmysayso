@@ -19,12 +19,12 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from livekit import rtc
-from librarian_voice.speakerid.livekit import ParticipantDirectory
-from librarian_voice.transport import Speaker, VoiceCore, ceiling_for
-from librarian_voice.speakerid.policy import Tier
+from onmysayso_voice.speakerid.livekit import ParticipantDirectory
+from onmysayso_voice.transport import Speaker, VoiceCore, ceiling_for
+from onmysayso_voice.speakerid.policy import Tier
 
 from livekit_agent import matrix_rtc as rtc_rules
-from librarian_client.settings import on_house_network
+from onmysayso_client.settings import on_house_network
 from livekit_agent.config import Config
 from livekit_agent.lk_transport import LiveKitTransport
 from livekit_agent.matrix_client import MatrixClient, MatrixError

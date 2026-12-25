@@ -1,0 +1,26 @@
+[project]
+name = "onmysayso-client"
+version = "0.0.0"
+description = "The voice-client side of the core: CoreBrain over the client protocol, shared settings, Wyoming STT/TTS clients"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aiohttp>=3.9",
+    "wyoming>=1.12.0",
+    "onmysayso-protocol",
+    "onmysayso-voice",
+]
+
+[tool.uv.sources]
+onmysayso-protocol = { workspace = true }
+onmysayso-voice = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

@@ -29,8 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from librarian_tools.ha import AllowlistError, HaClient, HaError
-from librarian_tools.logic import describe_duration, describe_timers
+from onmysayso_tools.ha import AllowlistError, HaClient, HaError
+from onmysayso_tools.logic import describe_duration, describe_timers
 
 log = logging.getLogger("ha_voice_shim")
 
@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS timers (
 
 
 class TimerScheduler:
-    """Drop-in for ``librarian_tools.logic.TimerManager`` (set, cancel_all, cancel_label, remaining) that persists.
+    """Drop-in for ``onmysayso_tools.logic.TimerManager`` (set, cancel_all, cancel_label, remaining) that persists.
 
     ``clock`` is wall-clock seconds (injectable); ``announce(text)`` is called once per due timer. Tests call
     ``tick`` directly; production calls ``start`` for the background loop and the startup catch-up.
@@ -176,7 +176,7 @@ class TimerScheduler:
 
     def cancel_label(self, label: str) -> int:
         """Cancel the timers whose label matches (case-insensitive; "10 minutes" also matches "ten minutes")."""
-        from librarian_tools.logic import _norm_label
+        from onmysayso_tools.logic import _norm_label
         want = _norm_label(label)
         n = 0
         with self._lock:

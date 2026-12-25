@@ -1,7 +1,7 @@
-// Formal reference model of the Librarian core speaker-attestation demotion state machine
+// Formal reference model of the On My Say-So core speaker-attestation demotion state machine
 // ("sticky-but-revocable identity").
 //
-// Abstracts: the per-account attestation slot state machine in Librarian core (Identify,
+// Abstracts: the per-account attestation slot state machine in On My Say-So core (Identify,
 // Turn, late Check within the 32-turn sliding window, consecutive-bad and hard-threshold
 // demotion, and resolved capability profile).
 //

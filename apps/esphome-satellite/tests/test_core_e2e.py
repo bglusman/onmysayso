@@ -7,7 +7,7 @@ from core_fixture import CoreProcess, sha256_hex
 from espfakes import ACCOUNT, FakeDevice, Stt, Tts, config, noise, until
 
 from esphome_satellite.session import Session
-from librarian_voice.transport import EnergyVad
+from onmysayso_voice.transport import EnergyVad
 
 TOKEN = "CANARY_ESPHOME_TOKEN_1234"
 

@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from librarian_protocol import messages as m
-from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))

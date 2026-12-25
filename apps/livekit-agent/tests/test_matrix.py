@@ -13,8 +13,8 @@ import pytest
 from aiohttp import web
 from fake_homeserver import BOT, DEVICE, ROOM, ROOM_V12, TOKEN, FakeHomeserver, bodies, event, member, power
 from lkhelpers import ENV, FakeRoom
-from librarian_voice.speakerid.livekit import ParticipantDirectory
-from librarian_voice.speakerid.policy import Role, Tier
+from onmysayso_voice.speakerid.livekit import ParticipantDirectory
+from onmysayso_voice.speakerid.policy import Role, Tier
 
 from livekit_agent import matrix_rtc as R
 from livekit_agent.config import ConfigError, parse_config
@@ -1487,8 +1487,8 @@ async def test_a_room_that_becomes_encrypted_mid_call_ends_the_call_when_no_key_
 
 
 async def test_a_dropped_account_is_not_heard_again_when_its_microphone_comes_back_until_a_membership_explains_it():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
     from livekit_agent.lk_transport import LiveKitTransport
     explained = {"lk-a": Speaker("@a:x", Tier.ADULT)}
@@ -1521,8 +1521,8 @@ async def test_a_dropped_account_is_not_heard_again_when_its_microphone_comes_ba
 
 
 async def test_a_reopened_stream_whose_participant_leaves_before_it_is_announced_is_closed_not_leaked():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
     from livekit_agent.lk_transport import LiveKitTransport
 
@@ -1554,8 +1554,8 @@ async def test_a_reopened_stream_whose_participant_leaves_before_it_is_announced
 
 
 async def test_a_stale_reopened_stream_is_closed_and_never_announced_when_the_microphone_is_republished_first():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
 
     from livekit_agent.lk_transport import LiveKitTransport
@@ -1623,8 +1623,8 @@ async def test_an_encryption_event_alone_wakes_the_running_call_and_makes_it_lea
 
 
 async def test_a_participant_that_leaves_while_its_identity_is_being_resolved_is_never_announced():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
 
     from livekit_agent.lk_transport import LiveKitTransport
@@ -1654,8 +1654,8 @@ async def test_a_participant_that_leaves_while_its_identity_is_being_resolved_is
 
 
 async def test_a_dropped_account_that_leaves_the_call_is_forgotten_so_a_later_join_is_not_blocked_or_resurrected():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
 
     from livekit_agent.lk_transport import LiveKitTransport
@@ -1688,8 +1688,8 @@ async def test_a_dropped_account_that_leaves_the_call_is_forgotten_so_a_later_jo
 
 
 async def test_a_microphone_republished_while_the_first_lookup_is_pending_is_announced_once():
-    from librarian_voice.speakerid.policy import Tier
-    from librarian_voice.transport import Speaker
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport import Speaker
     from lkhelpers import FakeSource, FakeStream, audio, participant
 
     from livekit_agent.lk_transport import LiveKitTransport

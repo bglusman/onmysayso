@@ -16,8 +16,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from real_eval import SR, clips, load_roles, split_enrol
 
-from librarian_voice.speakerid.embedders import MODELS, load_embedder
-from librarian_voice.speakerid.policy import ProfileStore, Role, assert_outside_git
+from onmysayso_voice.speakerid.embedders import MODELS, load_embedder
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, assert_outside_git
 
 
 def enroll(root: Path, embed, seconds: float) -> tuple[ProfileStore, dict[str, int]]:

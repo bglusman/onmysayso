@@ -1,8 +1,8 @@
 """Model and service backends for the PTT demo. Heavy imports are lazy so the pure tests stay light.
 
 Every backend reuses library code by import: Qwen3-ASR + SttFilter (onmysayso_voice.stt /
-stt_filter), Kokoro / Qwen3-TTS, Jev via OpenCode Go (librarian_router.hosted),
-the llama3.2 3B local router (librarian_router.route), the Go chat client (librarian_providers.opencode_go).
+stt_filter), Kokoro / Qwen3-TTS, Jev via OpenCode Go (onmysayso_router.hosted),
+the llama3.2 3B local router (onmysayso_router.route), the Go chat client (onmysayso_providers.opencode_go).
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from typing import Any
 
 import numpy as np
 
-from librarian_providers.local import studio_key, tcp_reachable
-from librarian_router.factory import FallbackRouter, make_hosted_router, make_local_router  # noqa: F401  (demo and tests)
+from onmysayso_providers.local import studio_key, tcp_reachable
+from onmysayso_router.factory import FallbackRouter, make_hosted_router, make_local_router  # noqa: F401  (demo and tests)
 
 log = logging.getLogger(__name__)
 SR = 16000
@@ -72,11 +72,11 @@ class FilteredSTT:
     """Any transcriber behind the hallucination filter in VAD mode."""
 
     def __init__(self, name: str, transcribe) -> None:
-        from librarian_voice.stt_filter import SttFilter
+        from onmysayso_voice.stt_filter import SttFilter
         self.name, self._transcribe, self.filter = name, transcribe, SttFilter()
 
     def __call__(self, x: np.ndarray) -> tuple[str, dict[str, Any]]:
-        from librarian_voice.stt_filter import Utterance
+        from onmysayso_voice.stt_filter import Utterance
         text, info = self._transcribe(x)
         speech = vad_speech_s(x)
         d = self.filter.decide(Utterance(text=text, backend=self.name, audio=x, sr=SR, vad_speech_s=speech,
@@ -86,7 +86,7 @@ class FilteredSTT:
 
 
 def make_local_stt(size: str = "1.7b") -> FilteredSTT:
-    from librarian_voice.stt import make_qwen3_asr
+    from onmysayso_voice.stt import make_qwen3_asr
     repo = {"1.7b": "mlx-community/Qwen3-ASR-1.7B-8bit", "0.6b": "mlx-community/Qwen3-ASR-0.6B-8bit"}[size]
     b = make_qwen3_asr(repo)
     return FilteredSTT(f"qwen3-asr-{size}", lambda x: b.transcribe(x, ["Librarian"]))
@@ -123,7 +123,7 @@ def make_gemini_stt(model: str = "gemini-3.5-flash-lite") -> FilteredSTT:
 
 # --------------------------------------------------------------------------------------------- routers
 
-# Router factories live in librarian_router.factory (shared with the HA voice shim) and are imported above.
+# Router factories live in onmysayso_router.factory (shared with the HA voice shim) and are imported above.
 
 
 # ------------------------------------------------------------------------------------------------- LLM
@@ -132,7 +132,7 @@ class HostedLLM:
     """OpenCode Go chat (subscription, cost 0; the client raises if billing_source != "go")."""
 
     def __init__(self, model: str = "claude-haiku-5-5") -> None:
-        from librarian_providers.opencode_go import OpenCodeGo
+        from onmysayso_providers.opencode_go import OpenCodeGo
         self.model, self.client, self.name = model, OpenCodeGo(timeout=20, retries=1), f"go:{model}"
 
     def stream(self, text: str) -> Iterator[str]:
@@ -293,7 +293,7 @@ def cached_reference(path: Path, target_sr: int, backend: str) -> Path:
 
     import soundfile as sf
 
-    from librarian_voice.voices import prepare_reference
+    from onmysayso_voice.voices import prepare_reference
     path = Path(path).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"voice reference {path} not found")
@@ -314,13 +314,13 @@ def make_tts(name: str = EMERGENCY_TTS, voice: str | None = None, style: str | N
              exaggeration: float | None = None, model: str | None = None,
              reference: Path | str | None = None, reference_text: str | None = None, fx: str | None = None):
     """(sample_rate, synth(text) -> iterator of float32 chunks)."""
-    from librarian_voice.fx import apply_fx
+    from onmysayso_voice.fx import apply_fx
     if name in HOSTED_TTS:
         if reference is not None:
             raise ValueError(f"refusing to send a reference voice to hosted {name}; cloning is local only")
         sr, synth = make_hosted_tts(name, voice, style, model)
         return sr, apply_fx(fx, sr, synth)
-    from librarian_voice.voices import NEEDS_REF_TEXT
+    from onmysayso_voice.voices import NEEDS_REF_TEXT
     if reference is not None and name in NEEDS_REF_TEXT and not reference_text:
         raise ValueError(f"{name} clones only with the exact transcript of the reference (--voice-ref-text)")
     tts_kwargs(name, voice, style, exaggeration)  # validate flags before a slow load

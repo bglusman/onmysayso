@@ -74,7 +74,7 @@ class Device:
                 handler.on_state(f"cannot find the device on the network ({type(e).__name__})")
                 await asyncio.sleep(self._retry_s)
                 continue
-            client = self._make(address, self._port, None, noise_psk=self._key, client_info="librarian")
+            client = self._make(address, self._port, None, noise_psk=self._key, client_info="onmysayso")
 
             async def stopped(_expected: bool, gone: asyncio.Event = gone) -> None:
                 gone.set()

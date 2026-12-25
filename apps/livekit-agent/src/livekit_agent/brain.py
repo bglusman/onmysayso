@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from livekit.agents.llm import ChatContext
-from librarian_voice.speakerid.access import TurnAccess
+from onmysayso_voice.speakerid.access import TurnAccess
 
 
 class ShimBrain:

@@ -24,7 +24,7 @@ from typing import Protocol
 
 import numpy as np
 
-from librarian_voice.transport.segment import FRAME_BYTES, FRAME_MS
+from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS
 
 log = logging.getLogger("local_satellite.gate")
 

@@ -24,8 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from librarian_tools.mcp import MODERN, HttpClient, McpClient, McpError, McpTool, RpcError, StdioClient
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Unsure
+from onmysayso_tools.mcp import MODERN, HttpClient, McpClient, McpError, McpTool, RpcError, StdioClient
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure
 
 from household.confirm import ANSWER_S, read_answer
 from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig

@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from librarian_voice.handsfree import EndOfTurn, HandsFree, looks_unfinished
+from onmysayso_voice.handsfree import EndOfTurn, HandsFree, looks_unfinished
 
 SR = 16000
 FRAME = 512  # 32 ms, one Silero window
@@ -24,7 +24,7 @@ FRAME = 512  # 32 ms, one Silero window
 def make_unfinished(a: Any, asst: Any) -> Callable[[np.ndarray], bool] | None:
     """The optional "wait longer if mid-sentence" check, asked once at the first candidate end of turn."""
     if a.turn == "duplexjev":
-        from librarian_providers.duplexjev import TURN_Q, decide
+        from onmysayso_providers.duplexjev import TURN_Q, decide
 
         def jev(x: np.ndarray) -> bool:
             try:
@@ -55,7 +55,7 @@ class Stage:
     """Wake detector + VAD + state machine, fed one frame at a time."""
 
     def __init__(self, a: Any, asst: Any) -> None:
-        from librarian_voice.wakeword import KwsWake, StreamVad
+        from onmysayso_voice.wakeword import KwsWake, StreamVad
         self.kws = KwsWake(score=a.wake_score, threshold=a.wake_threshold)
         self.vad = StreamVad()
         self.h = new_machine(a)

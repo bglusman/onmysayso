@@ -12,8 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 
-from librarian_memory.people import PersonId, Roster
-from librarian_voice.speakerid.access import PROFILES
+from onmysayso_memory.people import PersonId, Roster
+from onmysayso_voice.speakerid.access import PROFILES
 
 from household.config import AttestedAccount
 from household.gateway import account_tag

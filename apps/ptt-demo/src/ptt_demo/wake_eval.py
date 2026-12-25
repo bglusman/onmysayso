@@ -88,8 +88,8 @@ def stream(det, x: np.ndarray) -> tuple[int, float]:
 def run(score: float, threshold: float, groups: dict[str, list[Path]], cache: dict[Path, np.ndarray],
         confirm=None) -> dict:
     """confirm: optional STT callable; a trigger then only counts if match_wake() accepts the transcript."""
-    from librarian_voice.wakeword import KwsWake
-    from librarian_voice.wake import match_wake
+    from onmysayso_voice.wakeword import KwsWake
+    from onmysayso_voice.wake import match_wake
     det = KwsWake(score=score, threshold=threshold)
     out: dict = {"score": score, "threshold": threshold}
     cpu = audio_s = 0.0

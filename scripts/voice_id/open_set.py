@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from experiments import COLS, UNENROLLED_CHILD_CAVEAT, Data, table
 
-from librarian_voice.speakerid.evaluation import calibrate, metrics
+from onmysayso_voice.speakerid.evaluation import calibrate, metrics
 
 model = sys.argv[1] if len(sys.argv) > 1 else "redimnet2_b3"
 D = Data(model)

@@ -20,12 +20,12 @@ from pathlib import Path
 
 import numpy as np
 
-from librarian_voice.fx import PRESETS as FX_PRESETS
-from librarian_tools.ha import HaClient
+from onmysayso_voice.fx import PRESETS as FX_PRESETS
+from onmysayso_tools.ha import HaClient
 from ptt_demo.keys import HoldDetector, macos_repeat_windows
 from ptt_demo.pipeline import Assistant, Components
-from librarian_router.hedged import HedgedRouter
-from librarian_voice.voices import (
+from onmysayso_router.hedged import HedgedRouter
+from onmysayso_voice.voices import (
     DEFAULT_PACKS,
     USER_CHOICES,
     VoiceProfile,
@@ -195,14 +195,14 @@ def build(a: argparse.Namespace) -> Assistant:
 
 def agent_kw(a: argparse.Namespace) -> dict:
     """Tool-calling clients and memory for the general agent (none with --no-agent)."""
-    from librarian_memory.memory import (
+    from onmysayso_memory.memory import (
         GUEST,
         known_users,
         load_config,
         make_memory,
         privacy_from_config,
     )
-    from librarian_tools.tools import search_provider
+    from onmysayso_tools.tools import search_provider
     cfg = load_config(a.config or DEFAULT_CONFIG)
     mem = make_memory(a.memory, cfg)
     steps = a.max_steps or int(cfg.get("agent", {}).get("max_steps", 4))
@@ -221,7 +221,7 @@ def agent_kw(a: argparse.Namespace) -> dict:
     if not a.agent:
         print(f"agent: off (plain chat); memory={mem.name}", flush=True)
         return common
-    from librarian_tools.agent import GoToolChat, make_local_tool_chat
+    from onmysayso_tools.agent import GoToolChat, make_local_tool_chat
     hosted = None
     if a.llm == "hosted":
         try:
@@ -260,7 +260,7 @@ def add_emphasis(asst: Assistant, a: argparse.Namespace) -> None:
     """Shadow emphasis scorer and the user's calibration (guests: none, always untrained)."""
     if a.emphasis == "off" or a.engine != "cascade":
         return
-    from librarian_voice.emphasis import EmphasisScorer, UserCalibration
+    from onmysayso_voice.emphasis import EmphasisScorer, UserCalibration
     asst.c.emphasis = EmphasisScorer(a.emphasis)
     # The RESOLVED user (asst.c.user), never the raw --user: an unknown name is a guest, and guests get no
     # calibration, no learning and no emphasis.jsonl.

@@ -1,5 +1,5 @@
 """Voice-id experiments on the synthetic family. Reads RUN/emb/<model>.npz (embed_all.py); writes RUN/results.json
-and RUN/results.md. Run: PYTHONPATH=libs/librarian-voice/src python3 scripts/voice_id/experiments.py [model ...]"""
+and RUN/results.md. Run: PYTHONPATH=libs/onmysayso-voice/src python3 scripts/voice_id/experiments.py [model ...]"""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import augment
 from family import RUN
 
-from librarian_voice.speakerid.evaluation import Trial, by_tag, calibrate, eer, metrics
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role
+from onmysayso_voice.speakerid.evaluation import Trial, by_tag, calibrate, eer, metrics
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role
 
 ROLES = {"adult1": Role.ADULT, "adult2": Role.ADULT, "child1": Role.CHILD, "child2": Role.CHILD, "teen": Role.TEEN}
 # These trials give every non-household speaker Trial(None, None): there are no unenrolled-child trials, so the

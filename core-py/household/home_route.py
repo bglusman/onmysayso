@@ -13,8 +13,8 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from librarian_tools.home import LOCK_WORDS, say_name
-from librarian_tools.outcome import Changed
+from onmysayso_tools.home import LOCK_WORDS, say_name
+from onmysayso_tools.outcome import Changed
 
 _LEAD = r"^(?:(?:please|librarian|hey|hi|ok|okay|alright|can you|could you|would you|will you|go ahead and|just|now)[ ,]+)*"
 _TAIL = r"(?: (?:please|now|for me|thanks|thank you|again|right now|librarian))*$"

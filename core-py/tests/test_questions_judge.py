@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.questions_judge import DecisionQuestionsJudge
-from librarian_providers.opencode_go import BillingSourceError
+from onmysayso_providers.opencode_go import BillingSourceError
 
 
 class FakeDecision:

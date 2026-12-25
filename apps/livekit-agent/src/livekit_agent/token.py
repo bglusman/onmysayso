@@ -13,7 +13,7 @@ from datetime import timedelta
 
 from livekit import api
 
-from librarian_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import Config, load_config
 
 

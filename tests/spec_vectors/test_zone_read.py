@@ -1,4 +1,4 @@
-"""Zone read isolation (``zone_read`` vectors) against ``librarian_memory.zones``: what a person reads in a turn routed to a zone.
+"""Zone read isolation (``zone_read`` vectors) against ``onmysayso_memory.zones``: what a person reads in a turn routed to a zone.
 
 Each vector builds real log-engine zones (a sqlite file each), a roster of the people the household knows, stores the
 vector's events directly in each zone's storage (household visibility, so only the zone ACL decides), and reads back
@@ -18,7 +18,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vectors as sv
 
-from librarian_memory import memory, people, zones
+from onmysayso_memory import memory, people, zones
 
 VECS = sv.load("zone_read")
 

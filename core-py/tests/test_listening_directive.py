@@ -57,7 +57,7 @@ def test_nothing_said_about_the_wake_word_names_one() -> None:
     """The phrase is the voice agent's setting (``wake_phrases``) and the core is not told it: naming one may be wrong."""
     from types import SimpleNamespace
 
-    from librarian_tools.agent import Agent
+    from onmysayso_tools.agent import Agent
 
     said = [spoken_result(mode, ListeningRequest(current=now).run({"mode": mode}))
             for mode in ("wake_word", "always") for now in (None, "wake_word", "always")]

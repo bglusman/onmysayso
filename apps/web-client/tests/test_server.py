@@ -7,8 +7,8 @@ import json
 import logging
 
 import pytest
-from librarian_memory.memory import most_restrictive
-from librarian_protocol import messages as m
+from onmysayso_memory.memory import most_restrictive
+from onmysayso_protocol import messages as m
 from web_client import mock_brain
 from web_client.devices import mock_devices
 from web_client.server import create_app

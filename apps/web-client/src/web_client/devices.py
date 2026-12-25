@@ -7,7 +7,7 @@ import hashlib
 import hmac
 from dataclasses import dataclass
 
-from librarian_memory.memory import MODES
+from onmysayso_memory.memory import MODES
 
 
 @dataclass(frozen=True)

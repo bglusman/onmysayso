@@ -35,7 +35,7 @@ api_key_env = ""                    # leave empty when the endpoint needs no key
 # allow_hosted_llm = true           # off by default: base_url must be on the house network, or every room transcript leaves it
 
 [agent]
-name = "librarian-agent"
+name = "onmysayso-agent"
 min_interruption_duration = 0.5     # seconds of speech before the agent is interrupted (barge-in)
 # playout_timeout_s = 30            # engine core: a reply still playing after this long is cut (frees the one reply voice)
 # echo_guard_ms = 300               # engine core: keep the mic muted this long after a reply was heard (room echo)
@@ -122,10 +122,10 @@ udp_start = 50000
 udp_end = 50200
 # placeholder digest: render.py refuses it; replace it with the real pinned digest of the server image
 livekit_image = "docker.io/livekit/livekit-server@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-agent_image = "librarian-livekit:local"
+agent_image = "onmysayso-livekit:local"
 agent_mem_limit = "1g"
 client_port = 8088                 # only used with `--profile client`: serves the browser page on localhost
 shim_port = 11500                   # only used with `docker compose --profile shim`
 model_server_url = "http://192.0.2.20:18090"
-model_name = "librarian-model"
+model_name = "onmysayso-model"
 shim_router_mode = "local"

@@ -13,9 +13,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from librarian_tools import tools
-from librarian_memory.memory import LogMemory, MemoryPolicy, Privacy
-from librarian_router.hedged import HedgedRouter
+from onmysayso_tools import tools
+from onmysayso_memory.memory import LogMemory, MemoryPolicy, Privacy
+from onmysayso_router.hedged import HedgedRouter
 from test_agent import AUDIO, FakeLLM, Rules, SpyRouter, call, make
 
 MODES = ("normal", "private", "off_the_record")

@@ -22,14 +22,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from librarian_programs.registry import ActiveProgramRegistry
-from librarian_programs.schema import PROGRAM_TOOL
-from librarian_programs.types import ClockFn, ProgramLimits, ProgramResult, WaitFn
-from librarian_tools.home import HOME_TOOL, HomeTool
-from librarian_tools.logic import describe_duration
-from librarian_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, Unsure, Untried, went_wrong
-from librarian_tools.tools import ToolContext
-from librarian_voice.speakerid.access import Cap
+from onmysayso_programs.registry import ActiveProgramRegistry
+from onmysayso_programs.schema import PROGRAM_TOOL
+from onmysayso_programs.types import ClockFn, ProgramLimits, ProgramResult, WaitFn
+from onmysayso_tools.home import HOME_TOOL, HomeTool
+from onmysayso_tools.logic import describe_duration
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, Unsure, Untried, went_wrong
+from onmysayso_tools.tools import ToolContext
+from onmysayso_voice.speakerid.access import Cap
 
 from household.authority import ProgramTerms, cap_for_tool, dispatch_tool, offered_tools
 from household.config import DEFAULT_FOREGROUND_S
@@ -49,20 +49,20 @@ def program_key(conn_session: str, turn_id: str) -> str:
 
 
 def require_programs_runtime() -> None:
-    """Verify ``librarian_programs.runner`` and ``lupa`` are importable at startup when ``programs`` is configured."""
+    """Verify ``onmysayso_programs.runner`` and ``lupa`` are importable at startup when ``programs`` is configured."""
     try:
-        importlib.import_module("librarian_programs.runner")
+        importlib.import_module("onmysayso_programs.runner")
     except ImportError as exc:
         raise RuntimeError(
-            "programs config section requires package 'librarian-programs' and 'lupa'"
+            "programs config section requires package 'onmysayso-programs' and 'lupa'"
         ) from exc
     try:
-        from librarian_programs.sandbox import load_lupa
+        from onmysayso_programs.sandbox import load_lupa
 
         load_lupa()
     except ImportError as exc:
         raise RuntimeError(
-            "programs config section requires package 'lupa' (install librarian-programs / lupa)"
+            "programs config section requires package 'lupa' (install onmysayso-programs / lupa)"
         ) from exc
 
 
@@ -350,7 +350,7 @@ class TurnPrograms:
         """Run ``code`` with per-channel/per-turn cancellation; return the tool result string. ``Changed`` with ``STARTED``: it goes on."""
         if self.goes_on is not None and not decision.guest and not decision.private_turn:
             return self._run_or_go_on(code, self.goes_on, ctx=ctx, decision=decision, still_valid=still_valid)
-        from librarian_programs.runner import run_program
+        from onmysayso_programs.runner import run_program
 
         made: list[tuple[str, dict[str, Any], str]] = []
         host = CoreHostTools(ctx, decision=decision, still_valid=still_valid, made=made)
@@ -380,7 +380,7 @@ class TurnPrograms:
     def _run_or_go_on(self, code: str, on: GoesOn, *, ctx: ToolContext, decision: TurnDecision, still_valid: Callable[[], bool]) -> str:
         """The program runs in a thread of its own, and the turn waits for it: until it is done, until it starts a sleep that is too
         long to wait for, or until the turn has to end."""
-        from librarian_programs.runner import run_program
+        from onmysayso_programs.runner import run_program
 
         now = self._clock()
         left = max(0.0, self._turn_ends - now)

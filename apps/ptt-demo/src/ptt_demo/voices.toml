@@ -1,4 +1,4 @@
-# Per-user response voices for the PTT demo (libs/librarian-voice/src/librarian_voice/voices.py). Keyed by user name now; the speaker-ID
+# Per-user response voices for the PTT demo (libs/onmysayso-voice/src/onmysayso_voice/voices.py). Keyed by user name now; the speaker-ID
 # label will select the same keys later. Unknown or uncertain speakers get [default].
 # The household default is Chatterbox Turbo. Kokoro is not offered (hidden fallback only).
 # Backends: chatterbox-turbo, chatterbox, qwen3-tts-1.7b, qwen3-tts, ming, breeze-tts-2 (personal use only),

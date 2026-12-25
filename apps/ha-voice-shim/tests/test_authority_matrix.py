@@ -12,10 +12,10 @@ import sys
 import types
 
 import pytest
-from librarian_memory.memory import Viewer
-from librarian_voice.speakerid import Decision, IdentityLedger, Policy, Role, Tier
-from librarian_voice.speakerid.access import ALL, PROFILES, Cap, DeviceProfile, IdentityConfig, IdentityMode
-from librarian_voice.speakerid.policy import Evidence
+from onmysayso_memory.memory import Viewer
+from onmysayso_voice.speakerid import Decision, IdentityLedger, Policy, Role, Tier
+from onmysayso_voice.speakerid.access import ALL, PROFILES, Cap, DeviceProfile, IdentityConfig, IdentityMode
+from onmysayso_voice.speakerid.policy import Evidence
 
 from ha_voice_shim.identity import TOOL_CAP, IdentityRuntime
 from ha_voice_shim.server import chat

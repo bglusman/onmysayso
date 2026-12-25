@@ -12,8 +12,8 @@ from time import monotonic
 from threading import Lock
 from typing import Any, Callable, Literal, Mapping
 
-from librarian_tools.outcome import Failed, Malformed, Untried
-from librarian_voice.transport.wake_gate import TranscriptWakeDetector, is_closer
+from onmysayso_tools.outcome import Failed, Malformed, Untried
+from onmysayso_voice.transport.wake_gate import TranscriptWakeDetector, is_closer
 
 Judge = Callable[..., str | None]  # judge(previous, reply, claim=None, ruling=None) -> verdict; ``ruling``: the fault being disputed
 Opponent = Callable[[str], str | None]

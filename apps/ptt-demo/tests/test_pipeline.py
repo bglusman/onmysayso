@@ -2,10 +2,10 @@
 
 import numpy as np
 
-from librarian_tools.ha import OFFICE_LIGHTS, HaClient
+from onmysayso_tools.ha import OFFICE_LIGHTS, HaClient
 from ptt_demo.pipeline import Assistant, Components
-from librarian_router.hedged import HedgedRouter
-from librarian_router.route import RouteResult, extract_params
+from onmysayso_router.hedged import HedgedRouter
+from onmysayso_router.route import RouteResult, extract_params
 
 AUDIO = np.zeros(16000, np.float32)
 
@@ -259,7 +259,7 @@ def stt_pair(a):
 
 
 def test_private_or_off_the_record_default_or_guest_forces_local_stt():
-    from librarian_memory.memory import Privacy
+    from onmysayso_memory.memory import Privacy
     for kw in ({"privacy": Privacy(device_mode="off_the_record")}, {"privacy": Privacy(user_mode="private")},
                {"guest": True}):
         a, *_ = make("hello")
@@ -278,7 +278,7 @@ def test_normal_turn_keeps_the_chosen_stt():
 
 
 def test_local_only_turn_without_local_stt_sends_nothing():
-    from librarian_memory.memory import Privacy
+    from onmysayso_memory.memory import Privacy
     a, *_ = make("hello")
     calls = stt_pair(a)
     a.c.stt_fallback, a.c.privacy = None, Privacy(user_mode="private")

@@ -1,0 +1,38 @@
+# Example household seed file (FAKE DATA ONLY).
+# Real seed files live in site config (e.g. /etc/onmysayso/seed.toml) and are NEVER committed to the repository.
+
+[meta]
+version = 1
+target_zone = "home"
+
+[people.alex]
+name = "Alex Rivera"
+tier = "adult"
+birthday = "1980-01-01"
+routines = ["Walks the dog at 07:00", "Works from home Tue/Thu"]
+preferences = ["Prefers metric units", "Likes jazz while cooking"]
+
+[people.kid]
+name = "Leo Rivera"
+tier = "child"
+birthday = "2012-01-01"
+routines = ["Bedtime is 20:30 on school nights"]
+preferences = ["Loves dinosaurs"]
+
+[guests.maya]
+name = "Maya Patel"
+relationship = "Alex's sister"
+tier = "guest"
+preferences = ["Drinks chamomile tea"]
+dietary = ["Vegetarian", "Peanut allergy"]
+
+[house]
+rooms = ["kitchen", "living_room", "office"]
+
+[house.devices.kitchen-mic]
+area = "kitchen"
+label = "Kitchen counter speaker"
+
+[house.devices.desk-work-mic]
+area = "office"
+label = "Alex's desk mic"

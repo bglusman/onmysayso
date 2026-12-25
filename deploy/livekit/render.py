@@ -5,7 +5,7 @@ doctor reads too; a site may leave out a key that has a default. Reads the [depl
 apps/livekit-agent/config.example.toml), fails on a missing or unknown key or a value of the wrong type, and writes
 docker-compose.yaml and livekit.yaml into OUTDIR (not .env: secrets are written by you, mode 0600, never here).
 The type rules (including what counts as a pinned, non-placeholder image digest) are the doctor's: the one module
-libs/librarian-infra/src/librarian_infra/config_types.py, loaded from this checkout.
+libs/onmysayso-infra/src/onmysayso_infra/config_types.py, loaded from this checkout.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def _load_config_types() -> Any:
-    path = HERE.parents[1] / "libs" / "librarian-infra" / "src" / "librarian_infra" / "config_types.py"
-    spec = importlib.util.spec_from_file_location("librarian_infra_config_types", path)
+    path = HERE.parents[1] / "libs" / "onmysayso-infra" / "src" / "onmysayso_infra" / "config_types.py"
+    spec = importlib.util.spec_from_file_location("onmysayso_infra_config_types", path)
     mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod

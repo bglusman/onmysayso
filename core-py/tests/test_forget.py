@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
 from household.forget import ANSWER_S, MOST, Asked, ForgetRequest, closest, repeats
-from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
-from librarian_tools.outcome import Changed, Failed, Looked, Untried
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_tools.outcome import Changed, Failed, Looked, Untried
+from onmysayso_tools.tools import ToolContext
 
 SOUP, STEW, CAR = "The pasta recipe with lemon is my favorite.", "My aunt's stew recipe needs thyme.", "The car is parked on Elm Street."
 ASK = "Forget what I said about the pasta recipe."

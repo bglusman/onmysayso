@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from satfakes import config
 
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.policy import Tier
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.policy import Tier
 from local_satellite import __main__ as cli
 from local_satellite.config import load_config, parse_config
 

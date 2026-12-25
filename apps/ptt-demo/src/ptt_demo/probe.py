@@ -6,13 +6,13 @@ import os
 import sys
 import time
 
-from librarian_tools.agent import GoToolChat, OllamaToolChat, OpenAIToolChat
+from onmysayso_tools.agent import GoToolChat, OllamaToolChat, OpenAIToolChat
 
 
 def probe() -> int:
     """List Go models and check tool calling on the hosted and local clients (one tiny call each)."""
     from ptt_demo.backends import STUDIO, STUDIO_MODEL, studio_key
-    from librarian_providers.opencode_go import OpenCodeGo
+    from onmysayso_providers.opencode_go import OpenCodeGo
     tool = [{"type": "function", "function": {"name": "get_time", "description": "Current time",
                                                "parameters": {"type": "object", "properties": {}}}}]
     msgs = [{"role": "system", "content": "Use tools when useful."}, {"role": "user", "content": "What time is it?"}]

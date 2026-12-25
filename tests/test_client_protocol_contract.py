@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from librarian_protocol import messages as m
+from onmysayso_protocol import messages as m
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs" / "interfaces" / "client-protocol.md"

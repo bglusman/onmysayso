@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from checks.infra_literals import scan_text
-from librarian_infra.manifest import find_manifests, load_manifest, load_manifests
+from onmysayso_infra.manifest import find_manifests, load_manifest, load_manifests
 
 ROOT = Path(__file__).resolve().parents[1]
 PATHS = find_manifests(ROOT)
@@ -33,8 +33,8 @@ def test_dependencies_form_a_graph_with_no_cycle_or_unknown_id():
 
 def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     """The real core manifest turns into ordered steps with every ${} filled, from a minimal site."""
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
 
     site_file = tmp_path / "site.toml"
     site_file.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.core]\nhost = "h"\n'
@@ -45,7 +45,7 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/source", "core/venv", "core/etc-dir", "core/device-token",
                    "core/household-inputs", "core/household", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
-    assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/librarian/household.json" in unit.params["content"] and "${" not in unit.params["content"]
+    assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/onmysayso/household.json" in unit.params["content"] and "${" not in unit.params["content"]
     assert next(s for s in steps if s.kind == "tree").params["commit"] == "a" * 40
     assert all("${" not in str(s.params) for s in steps)
     uv = next(s for s in steps if s.id == "core/uv")
@@ -67,8 +67,8 @@ def test_the_household_script_writes_valid_json_with_the_token_digest_and_a_priv
     import os
     import subprocess
 
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
 
     site_file = tmp_path / "site.toml"
     out = tmp_path / "household.json"
@@ -94,8 +94,8 @@ def test_household_values_are_json_escaped_not_spliced(tmp_path):
     import json
     import subprocess
 
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
 
     out = tmp_path / "household.json"
     site_file = tmp_path / "site.toml"
@@ -116,8 +116,8 @@ def test_household_values_are_json_escaped_not_spliced(tmp_path):
 def test_the_wizard_refuses_a_hostile_model_name_before_it_reaches_any_file(tmp_path):
     import pytest
 
-    from librarian_infra.setup import SetupError, steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import SetupError, steps_for_host
+    from onmysayso_infra.site import load_site
 
     site_file = tmp_path / "site.toml"
     site_file.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.core]\nhost = "h"\n'
@@ -127,8 +127,8 @@ def test_the_wizard_refuses_a_hostile_model_name_before_it_reaches_any_file(tmp_
 
 
 def _core_steps(tmp_path, **extra):
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
     site_file = tmp_path / "site.toml"
     body = "".join(f'{k} = "{v}"\n' for k, v in extra.items())
     site_file.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.core]\nhost = "h"\n'
@@ -144,7 +144,7 @@ def test_the_household_backup_command_copies_the_existing_file_aside_with_a_time
     assert subprocess.run(backup_cmd, capture_output=True).returncode == 0           # nothing to back up: fine
     cfg.write_text("hand-edited")
     assert subprocess.run(backup_cmd, capture_output=True).returncode == 0
-    saved = [p for p in tmp_path.iterdir() if ".librarian-prev-" in p.name]
+    saved = [p for p in tmp_path.iterdir() if ".onmysayso-prev-" in p.name]
     assert len(saved) == 1 and saved[0].read_text() == "hand-edited"
 
 
@@ -167,7 +167,7 @@ def test_regenerating_the_household_file_keeps_hand_edits_and_other_devices_and_
     assert [x["device_id"] for x in d["devices"]] == ["owner-device", "kitchen"] and d["devices"][1]["ceiling"] == "guest"
     assert d["llm"] == {"url": "http://192.0.2.20:8080", "model": "m", "api_key_env": "MY_KEY"}      # managed keys updated, a hand-added key kept
     assert d["ha"] == {"url": "http://ha", "dry_run": False, "token_env": "HA_T"}                     # a hand-set live ha.url and dry_run=false are left alone
-    assert d["state_dir"] == "/var/lib/librarian" and d["turn_deadline_s"] == 20
+    assert d["state_dir"] == "/var/lib/onmysayso" and d["turn_deadline_s"] == 20
 
 
 def _household(tmp_path, existing=None):
@@ -234,8 +234,8 @@ def test_the_household_step_is_not_done_when_the_token_digest_is_missing_or_stal
     assert subprocess.run(py, capture_output=True, text=True).returncode == 0
     (tmp_path / "household.inputs").write_text("same")
     (tmp_path / "household.applied").write_text("same")
-    chk = [str(tmp_path / "household.inputs") if a == "/etc/librarian/household.inputs" else str(tmp_path / "household.applied") if a == "/etc/librarian/household.applied"
-           else envf if a == "/etc/librarian/core.env" else a for a in step.params["check"]]
+    chk = [str(tmp_path / "household.inputs") if a == "/etc/onmysayso/household.inputs" else str(tmp_path / "household.applied") if a == "/etc/onmysayso/household.applied"
+           else envf if a == "/etc/onmysayso/core.env" else a for a in step.params["check"]]
     assert subprocess.run(chk).returncode == 0                                                       # digest matches the token in the env file
     (tmp_path / "core.env").write_text("CORE_DEVICE_TOKEN=regenerated\n")
     assert subprocess.run(chk).returncode != 0                                                       # a regenerated token is merged again
@@ -253,8 +253,8 @@ def test_the_household_step_is_not_done_when_the_token_digest_is_missing_or_stal
 def test_install_checks_for_pinned_artifacts_pass_only_for_the_pinned_version(tmp_path):
     """The `done` check of each pinned install must be false when the marker/version differs (so changing a pin re-installs)."""
     import subprocess
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
     site = tmp_path / "site.toml"
     site.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.livekit-sfu]\nhost = "h"\n'
                     '[components.livekit-sfu.config]\nnode_ip = "192.0.2.10"\nbin_dir = "' + str(tmp_path) + '"\n')
@@ -311,8 +311,8 @@ def test_the_wizard_uv_is_tied_to_the_gate_pin_by_an_explicit_exception():
 
 def test_livekit_needs_a_lan_address_and_refuses_loopback(tmp_path):
     import pytest
-    from librarian_infra.setup import SetupError, steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import SetupError, steps_for_host
+    from onmysayso_infra.site import load_site
     for body in ("", 'node_ip = "127.0.0.1"\n', 'node_ip = "0.0.0.0"\n'):
         site = tmp_path / "s.toml"
         site.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.livekit-sfu]\nhost = "h"\n'
@@ -326,8 +326,8 @@ def test_every_committed_manifest_builds_an_install_plan_with_every_placeholder_
     import re
     import tomllib
 
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
     manifests = load_manifests(PATHS)
     given = {"core": 'commit = "' + "a" * 40 + '"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n',
              "livekit-sfu": 'node_ip = "192.0.2.10"\n', "matrix-homeserver": 'server_name = "example.org"\n'}
@@ -348,8 +348,8 @@ def test_the_version_checks_of_the_pip_installs_pass_only_for_the_installed_vers
     import subprocess
     import sys
 
-    from librarian_infra.setup import steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
     site = tmp_path / "s.toml"
     site.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.wyoming-piper]\nhost = "h"\n'
                     '[components.wyoming-piper.config]\nversion = "1.0"\npiper_version = "2.0"\n')
@@ -367,8 +367,8 @@ def test_the_version_checks_of_the_pip_installs_pass_only_for_the_installed_vers
 def test_a_remote_model_endpoint_needs_the_explicit_opt_in(tmp_path):
     import pytest
 
-    from librarian_infra.setup import SetupError, steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import SetupError, steps_for_host
+    from onmysayso_infra.site import load_site
     for url, ok_without_flag in (("http://127.0.0.1:18090", True), ("http://192.0.2.9:8080", True), ("http://198.51.100.5/v1", True),
                                  ("http://api.example.com/v1", False), ("https://8.8.8.8/v1", False), ("http://[::1]:1/v1", True),
                                  ("http://[::ffff:8.8.8.8]:80/v1", False), ("http://[::ffff:198.51.100.5]:80/v1", True),
@@ -421,7 +421,7 @@ def test_the_core_venv_syncs_every_workspace_library_the_core_imports():
     for source in root.glob("core-py/**/*.py"):
         if "tests" in source.parts or ".venv" in source.parts:
             continue
-        for module in re.findall(r"^\s*(?:from|import) (librarian_[a-z]+)", source.read_text(), re.M):
+        for module in re.findall(r"^\s*(?:from|import) (onmysayso_[a-z]+)", source.read_text(), re.M):
             imported.add(module.replace("_", "-"))
     data = tomllib.loads((root / "deploy/core/component.toml").read_text())
     synced = {w for s in data["install"] if s["id"] == "venv" for argv in s["argv"] for i, w in enumerate(argv[1:], 1) if argv[i - 1] == "--package"}
@@ -451,8 +451,8 @@ def test_the_core_install_leaves_the_developer_packages_out_of_the_lock():
 
 @pytest.mark.parametrize("bind, reach", [(None, "this machine only"), ("0.0.0.0", "every machine"), ("192.0.2.7", "every machine")])
 def test_the_speech_servers_listen_on_this_machine_unless_told_otherwise_and_the_plan_says_so(tmp_path, bind, reach):
-    from librarian_infra.setup import listens, steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import listens, steps_for_host
+    from onmysayso_infra.site import load_site
 
     ids = ["wyoming-piper", "wyoming-faster-whisper"]
     text = 'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'
@@ -470,8 +470,8 @@ def test_the_speech_servers_listen_on_this_machine_unless_told_otherwise_and_the
 
 @pytest.mark.parametrize("cid", ["matrix-homeserver", "wyoming-piper", "wyoming-faster-whisper"])
 def test_a_new_bind_address_changes_the_unit_so_that_the_service_is_restarted_and_ipv6_is_refused(tmp_path, cid):
-    from librarian_infra.setup import SetupError, steps_for_host
-    from librarian_infra.site import load_site
+    from onmysayso_infra.setup import SetupError, steps_for_host
+    from onmysayso_infra.site import load_site
 
     def unit(bind: str) -> str:
         name = 'server_name = "example.org"\n' if cid == "matrix-homeserver" else ""
@@ -489,8 +489,8 @@ class Homeserver:
     """A machine with the homeserver on it. A start reads the configuration only when the service is stopped."""
 
     def __init__(self, tmp_path):
-        from librarian_infra.engine import Journal
-        from librarian_infra.targets import LocalTarget
+        from onmysayso_infra.engine import Journal
+        from onmysayso_infra.targets import LocalTarget
         (tmp_path / "stage/etc/systemd/system").mkdir(parents=True)
         self.path, self.config, self.running = tmp_path, tmp_path / "stage/etc/tuwunel/tuwunel.toml", ""
         self.no_reload = False
@@ -498,7 +498,7 @@ class Homeserver:
         self.target, self.journal = LocalTarget(tmp_path / "stage", self.run, allow_commands=True), Journal(tmp_path / "journal.jsonl")
 
     def run(self, argv, timeout):
-        from librarian_infra.ssh_transport import RunResult, TransportError
+        from onmysayso_infra.ssh_transport import RunResult, TransportError
         if argv[0] != "systemctl":
             return RunResult(0, "")
         if argv[1] == self.cut:
@@ -516,16 +516,16 @@ class Homeserver:
         return RunResult(3 if argv[1] == "is-active" and not self.running else 0, "")
 
     def change(self, bind, run):
-        from librarian_infra.engine import apply, make_plan
-        from librarian_infra.setup import steps_for_host
-        from librarian_infra.site import load_site
+        from onmysayso_infra.engine import apply, make_plan
+        from onmysayso_infra.setup import steps_for_host
+        from onmysayso_infra.site import load_site
         (self.path / "site.toml").write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.matrix-homeserver]\nhost = "h"\n'
                                              f'[components.matrix-homeserver.config]\nserver_name = "example.org"\nbind = "{bind}"\n')
         self.plan = make_plan(steps_for_host(load_site(self.path / "site.toml"), load_manifests(PATHS), "h"), self.target)
         return apply(self.plan, self.plan.hash, self.target, self.journal, run)
 
     def undo(self, run):
-        from librarian_infra.engine import rollback
+        from onmysayso_infra.engine import rollback
         return rollback(self.plan, self.target, self.journal, run)
 
 
@@ -544,7 +544,7 @@ def test_undoing_a_new_address_leaves_the_homeserver_as_it_was(tmp_path, refused
 
 @pytest.mark.parametrize("cut", ["file", "start"])
 def test_an_undo_that_was_cut_off_is_finished_by_running_it_again(tmp_path, monkeypatch, cut):
-    from librarian_infra.ssh_transport import TransportError
+    from onmysayso_infra.ssh_transport import TransportError
     m = Homeserver(tmp_path)
     m.change("127.0.0.1", "one")
     m.change("192.0.2.7", "two")
@@ -567,7 +567,7 @@ def test_an_undo_that_was_cut_off_is_finished_by_running_it_again(tmp_path, monk
 
 @pytest.mark.parametrize("verb", ["daemon-reload", "enable", "start"])
 def test_an_undo_cut_off_while_it_puts_the_unit_back_is_finished_by_running_it_again(tmp_path, verb):
-    from librarian_infra.ssh_transport import TransportError
+    from onmysayso_infra.ssh_transport import TransportError
     m = Homeserver(tmp_path)
     m.change("127.0.0.1", "one")
     m.change("192.0.2.7", "two")
@@ -588,7 +588,7 @@ def test_undo_does_not_start_a_service_systemd_may_know_by_its_changed_unit(tmp_
 
 
 def test_the_command_line_shows_and_finishes_a_restart(tmp_path, monkeypatch, capsys):
-    from librarian_infra import setup_cli
+    from onmysayso_infra import setup_cli
     m = Homeserver(tmp_path)
     m.change("127.0.0.1", "one")
     m.change("192.0.2.7", "two")

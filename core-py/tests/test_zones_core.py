@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from librarian_memory.memory import Viewer
-from librarian_memory.people import PersonId, Roster
-from librarian_memory.testing import FakeHoncho
-from librarian_tools.tools import ToolContext
+from onmysayso_memory.memory import Viewer
+from onmysayso_memory.people import PersonId, Roster
+from onmysayso_memory.testing import FakeHoncho
+from onmysayso_tools.tools import ToolContext
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))

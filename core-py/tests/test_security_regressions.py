@@ -3,7 +3,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -101,7 +101,7 @@ def _teen_access():
 
 
 def test_teen_remember_is_person_visible(tmp_path: Path):
-    from librarian_tools.tools import ToolContext, _remember
+    from onmysayso_tools.tools import ToolContext, _remember
 
     store = LogMemory(tmp_path / "memory.sqlite")
     policy = MemoryPolicy(store)

@@ -15,8 +15,8 @@ WRONG = "def f(x: int) -> str:\n    return x\n"
 UNANNOTATED = "def f(x):\n    return x\n"  # an error only under strict
 # The files that decide permissions and voice access. Named here too, so that none can leave the config unnoticed.
 STRICT = {"core-py/household/authority.py", "core-py/household/gateway.py", "core-py/household/people.py",
-          "core-py/household/policy.py", "libs/librarian-voice/src/librarian_voice/speakerid/access.py",
-          "libs/librarian-voice/src/librarian_voice/speakerid/policy.py"}
+          "core-py/household/policy.py", "libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py",
+          "libs/onmysayso-voice/src/onmysayso_voice/speakerid/policy.py"}
 
 
 def seeded(root, pyproject=PYPROJECT, **files):
@@ -61,8 +61,8 @@ def test_an_include_that_matches_nothing_fails_the_gate(tmp_path):
 
 
 def test_a_library_left_out_of_include_fails_the_gate(tmp_path):
-    seeded(tmp_path, **{"libs/librarian-voice/src/seed.py": CLEAN})
-    short = PYPROJECT.replace('    "libs/librarian-voice/src",\n', "", 1)
+    seeded(tmp_path, **{"libs/onmysayso-voice/src/seed.py": CLEAN})
+    short = PYPROJECT.replace('    "libs/onmysayso-voice/src",\n', "", 1)
     assert short != PYPROJECT
     (tmp_path / "pyproject.toml").write_text(short)
     assert any("are in scope" in p for p in problems(tmp_path, floor=1))

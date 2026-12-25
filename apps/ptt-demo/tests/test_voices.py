@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ptt_demo.__main__ import DEFAULT_BOOK, parse, voice_profile
-from librarian_voice.voices import (
+from onmysayso_voice.voices import (
     DEFAULT_PACKS,
     VoiceProfile,
     load_book,

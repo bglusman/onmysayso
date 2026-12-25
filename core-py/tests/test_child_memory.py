@@ -18,7 +18,7 @@ from household.authority import Cap
 from household.config import parse_config
 from household.gateway import SlotState, SlotView
 from household.policy import decide_turn
-from librarian_memory.memory import Event
+from onmysayso_memory.memory import Event
 
 KID = {rig.ALICE: {"person": "Kid", "ceiling": "child"}}
 OWN = {"people": {"Kid": {"memory": True}}}

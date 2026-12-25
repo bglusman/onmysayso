@@ -2,7 +2,7 @@
 
 For each keyword the user says three prompts: the command with the keyword STRESSED, the same command FLAT, and
 a sentence that only MENTIONS the word. Each recording is turned into per-word, speaker-normalised cue z-scores
-(librarian_voice.emphasis.EmphasisScorer.features) and the keyword's row is stored in ~/onmysayso-data/emphasis/<user>.json.
+(onmysayso_voice.emphasis.EmphasisScorer.features) and the keyword's row is stored in ~/onmysayso-data/emphasis/<user>.json.
 The audio is dropped as soon as the features exist.
 """
 
@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from librarian_voice.emphasis import CUES, UserCalibration, canonical
+from onmysayso_voice.emphasis import CUES, UserCalibration, canonical
 
 SR = 16000
 
@@ -69,7 +69,7 @@ def record_until_enter() -> np.ndarray:
 
 
 def run(a: Any, recorder=record_until_enter, scorer=None) -> UserCalibration:
-    from librarian_voice.emphasis import EmphasisScorer
+    from onmysayso_voice.emphasis import EmphasisScorer
     if not a.user:
         sys.exit("--teach needs --user NAME (guests always stay untrained)")
     scorer = scorer or EmphasisScorer()

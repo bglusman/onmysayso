@@ -8,12 +8,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from esphome_satellite.config import People
-from librarian_client.recording import check_recording_env
-from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.picker import KnownBy
-from librarian_voice.transport import SAMPLE_RATE
-from librarian_voice.transport.core import RECORDING_MAX_S, PersonPicker
-from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
+from onmysayso_client.recording import check_recording_env
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.transport import SAMPLE_RATE
+from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
+from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
 
 log = logging.getLogger("esphome_satellite.hearing")
 

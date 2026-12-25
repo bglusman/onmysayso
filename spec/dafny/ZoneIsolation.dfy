@@ -1,7 +1,7 @@
 // Formal reference model for memory-zone routing and isolation.
 //
 // Abstracts Python source:
-//   libs/librarian-memory/src/librarian_memory/zones.py
+//   libs/onmysayso-memory/src/onmysayso_memory/zones.py
 //   - ZoneRouter.select (6-tier precedence, phrase override TTL, exit/default clearing)
 //   - ZoneConfig.allows_reader (guest/unknown denial, wildcard vs explicit reader allowlist)
 //   - ZoneToolStore read paths (single-zone reads, cross_zone_read forbidden by parse_zones_config)

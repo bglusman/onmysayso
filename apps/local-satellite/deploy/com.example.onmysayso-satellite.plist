@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TEMPLATE for an always-on satellite on a machine of its own. Not installed by anything. Replace every /Users/EXAMPLE and the label,
+     copy to ~/Library/LaunchAgents and load it by hand (README, "As a service"). Do not use it on a laptop that leaves the room.
+     The wrapper script reads the token from the Keychain, so no secret is in this file. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.onmysayso-satellite</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/EXAMPLE/onmysayso/apps/local-satellite/deploy/run-satellite.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>LOCAL_SATELLITE_CONFIG</key><string>/Users/EXAMPLE/.config/onmysayso/satellite.toml</string></dict>
+  <!-- An agent of the logged-in user: microphone permission belongs to a user session, never to a daemon. -->
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- With the USB device unplugged at start it exits and is tried again this often. -->
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/Users/EXAMPLE/Library/Logs/onmysayso-satellite.log</string>
+  <key>StandardErrorPath</key><string>/Users/EXAMPLE/Library/Logs/onmysayso-satellite.log</string>
+</dict>
+</plist>

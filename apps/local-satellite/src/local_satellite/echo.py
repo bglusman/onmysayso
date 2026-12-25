@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from librarian_voice.transport.types import SAMPLE_RATE
+from onmysayso_voice.transport.types import SAMPLE_RATE
 
 ECHO_MODES = ("mute", "device", "software")
 _TEN_MS = SAMPLE_RATE // 100 * 2  # the module takes exactly 10 ms at a time

@@ -1,4 +1,4 @@
-"""The Librarian voice agent: wires config, the Wyoming STT/TTS plugins and the shim's LLM into a LiveKit session."""
+"""The On My Say-So voice agent: wires config, the Wyoming STT/TTS plugins and the shim's LLM into a LiveKit session."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHan
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
-from librarian_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from librarian_voice.transport.raw_audio import RecordingStatus
+from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from onmysayso_voice.transport.raw_audio import RecordingStatus
 
-from librarian_client.core_brain import CoreBrain
-from librarian_client.recording import check_recording_env, records_everyone
-from librarian_client.settings import ConfigError, secret
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.recording import check_recording_env, records_everyone
+from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, load_config
 from livekit_agent.encryption import encryption_for
@@ -85,9 +85,9 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         if cfg.core.voice_check == "windows":
             from pathlib import Path
 
-            from librarian_voice.speakerid.embedders import load_embedder
-            from librarian_voice.speakerid.policy import ProfileStore
-            from librarian_voice.speakerid.turn_check import WindowTurnChecker
+            from onmysayso_voice.speakerid.embedders import load_embedder
+            from onmysayso_voice.speakerid.policy import ProfileStore
+            from onmysayso_voice.speakerid.turn_check import WindowTurnChecker
 
             if not cfg.core.voice_model or not cfg.core.voice_profiles:
                 raise ConfigError("[core] voice_model and voice_profiles are required for windows")
@@ -112,15 +112,15 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             raise ConfigError(f"set {cfg.core.token_env} in the environment (the core gateway device token)")
         brain = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ))
         try:
-            timeout_s = float((os.environ if environ is None else environ).get("LIBRARIAN_QUESTIONS_HESITATION_S", "8"))
+            timeout_s = float((os.environ if environ is None else environ).get("ONMYSAYSO_QUESTIONS_HESITATION_S", "8"))
         except (TypeError, ValueError) as exc:
-            raise ConfigError("LIBRARIAN_QUESTIONS_HESITATION_S must be positive") from exc
+            raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ConfigError("LIBRARIAN_QUESTIONS_HESITATION_S must be positive")
+            raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive")
         return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, guard_s=cfg.echo_guard_s,
                          drain_timeout_s=cfg.playout_timeout_s, keep_history=False,
-                         raw_audio_dir=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_DIR"),
-                         raw_audio_account=(os.environ if environ is None else environ).get("LIBRARIAN_RAW_AUDIO_ACCOUNT"),
+                         raw_audio_dir=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_DIR"),
+                         raw_audio_account=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_ACCOUNT"),
                          game_timeout_s=timeout_s, policy=policy, wake_gate=gate,
                          reply_target_words=cfg.reply_target_max_words, reply_absolute_words=cfg.reply_absolute_max_words,
                          reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,

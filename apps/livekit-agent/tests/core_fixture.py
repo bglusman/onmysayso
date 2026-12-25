@@ -26,7 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from aiohttp import web
-from librarian_voice.transport import Speaker, TurnCheck
+from onmysayso_voice.transport import Speaker, TurnCheck
 
 ROOT = Path(__file__).resolve().parents[3]
 ENDPOINT = ROOT / "core-py" / "endpoint.py"

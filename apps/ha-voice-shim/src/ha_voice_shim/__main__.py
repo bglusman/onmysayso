@@ -47,9 +47,9 @@ if TYPE_CHECKING:
 def _identity_runtime() -> "IdentityRuntime | None":
     from pathlib import Path
 
-    from librarian_voice.speakerid.access import DecisionLog, DeviceProfile, IdentityConfig, IdentityMode
-    from librarian_voice.speakerid.ledger import IdentityLedger
-    from librarian_voice.speakerid.policy import Policy, ProfileStore
+    from onmysayso_voice.speakerid.access import DecisionLog, DeviceProfile, IdentityConfig, IdentityMode
+    from onmysayso_voice.speakerid.ledger import IdentityLedger
+    from onmysayso_voice.speakerid.policy import Policy, ProfileStore
 
     from ha_voice_shim.identity import IdentityRuntime
 
@@ -74,7 +74,7 @@ def main() -> None:
     p.add_argument("--host", default=os.environ.get("SHIM_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("SHIM_PORT", "11500")))
     p.add_argument("--omlx", default=os.environ.get("OMLX_BASE", "http://127.0.0.1:18090"))
-    p.add_argument("--model", default=os.environ.get("LIBRARIAN_MODEL", "Qwen4-35B-A3B-4bit"))
+    p.add_argument("--model", default=os.environ.get("ONMYSAYSO_MODEL", "Qwen4-35B-A3B-4bit"))
     p.add_argument("--router-mode", choices=["hedged", "hosted", "local", "off"],
                    default=os.environ.get("SHIM_ROUTER_MODE", "hedged"))
     p.add_argument("--router", choices=["jev-hedged", "gemini-choice"],

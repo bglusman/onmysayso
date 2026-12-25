@@ -1,6 +1,6 @@
-// Capability sets and the profile table of the Librarian household core.
+// Capability sets and the profile table of the On My Say-So household core.
 //
-// Python source modeled: libs/librarian-voice/src/librarian_voice/speakerid/access.py
+// Python source modeled: libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py
 //   Cap (enum.Flag), HIGH_HARM, ALL, _CHILD, _GUEST, _TEEN, PROFILES, DeviceProfile.base / .ceiling.
 // A Python Cap flag set is a Dafny `set<Cap>`; `&` is `*`, `|` is `+`, `& ~X` is `- X`, "subset" is `<=`.
 // Left out: the Flag integer values (only set algebra matters here).
