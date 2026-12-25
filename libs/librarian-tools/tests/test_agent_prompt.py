@@ -2,6 +2,8 @@
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
 from librarian_tools.agent import Agent
 
@@ -11,10 +13,32 @@ def _prompt(viewer: Viewer) -> str:
     return agent.system_prompt(viewer, "who am I", SimpleNamespace(ms={}), hosted=False)
 
 
-def test_prompt_names_the_access_identity_and_disclaims_voice_identity():
+def test_prompt_names_the_access_identity_and_how_it_is_known():
     prompt = _prompt(Viewer("Alice", local=True))
     assert "Current user identity from the access policy: Alice." in prompt
-    assert "does not establish the speaker's voice identity" in prompt
+    assert "from the account or device they use. You were told nothing about their voice" in prompt
+
+
+def SpeakerVoice(how, why=None, nearest=None, saved=()):
+    return SimpleNamespace(how=how, why=why, nearest=nearest, saved=saved)
+
+
+@pytest.mark.parametrize("voice, says", [
+    (SpeakerVoice("voice", saved=("alice", "bob")), "matches the voice saved for them"),
+    (SpeakerVoice("short_reply", saved=("alice", "bob")), "recognized just before"),
+    (SpeakerVoice("name", saved=("alice", "bob")), "still learning how they sound"),
+    (SpeakerVoice("none", "too_short", "bob", ("alice", "bob")), "too little was said to tell. It sounds most like Bob"),
+])
+def test_the_model_is_told_how_the_speaker_is_known_and_a_hosted_one_or_a_guest_gets_no_names(voice, says):
+    def prompt(hosted, guest):
+        agent = Agent(None, None, MemoryPolicy(LogMemory(":memory:")), assistant=SimpleNamespace(speaker_voice=voice), user="Alice", guest=guest)
+        return agent.system_prompt(Viewer("Alice", local=not hosted, guest=guest), "who am I", SimpleNamespace(ms={}), hosted=hosted)
+
+    own = prompt(False, False)
+    assert says in own and "Voices saved on this device: Alice, Bob." in own
+    for other in (prompt(True, False), prompt(False, True)):
+        assert says.partition(". It sounds")[0] in other
+        assert "Alice" not in other and "Bob" not in other
 
 
 def test_a_prompt_that_may_go_to_a_hosted_model_leaves_the_name_out():

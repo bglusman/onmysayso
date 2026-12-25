@@ -11,6 +11,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,22 @@ PIECE_S = 3.0  # what is learned from a longer recording is cut into pieces of a
 MIN_RMS = 0.005  # quieter than this is not speech
 
 Embed = Callable[[np.ndarray], np.ndarray]
+
+
+@dataclass(frozen=True)
+class KnownBy:
+    """How a picker knows whose turn this is, or why it does not: the assistant is told, so that it does not make something up when
+    it is asked. It says nothing about what the turn may do."""
+
+    how: str  # voice | short_reply (stays with who spoke just before) | name (said, and the voice fits it) | none
+    why: str = ""  # of none: too_short | not_alike | between_two | nobody_saved | failed
+    nearest: str = ""  # of none: the one it sounds most like, when that is more than chance
+    saved: tuple[str, ...] = ()  # the people of this device who have a saved voice
+
+
+_WHY = {"ambiguous_lower_tier": "between_two", "ambiguous_same_tier": "between_two",
+        "ambiguous_adult_unlabelled": "between_two", "below_threshold": "not_alike", "too_short": "too_short",
+        "no_profiles": "nobody_saved", "ok": "not_alike"}  # ok: recognized, but nobody of this device
 
 
 def samples_of(pcm: bytes) -> np.ndarray:
@@ -47,6 +64,8 @@ class VoicePicker:
         self._short_s, self._short_threshold = short_s, short_threshold
         self._last: tuple[str, float] | None = None  # (voice, when) of the last one recognized for certain
         self.certain = False  # the last turn was recognized by itself, not as a short reply that stays with who spoke before
+        self._saved = tuple(sorted(accounts))
+        self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
 
     def goes_on_from(self, before: VoicePicker) -> None:
         """Takes the place of ``before``, whose voices changed: a short reply still belongs to who spoke last."""
@@ -55,7 +74,7 @@ class VoicePicker:
 
     async def pick(self, pcm: bytes) -> str:
         """The account this utterance belongs to."""
-        self.certain = False
+        self.certain, self.known_by = False, KnownBy("none", "failed", saved=self._saved)
         try:
             return await asyncio.to_thread(self._pick, samples_of(pcm))
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
@@ -74,6 +93,12 @@ class VoicePicker:
             voice, why = max(scores, key=lambda n: scores[n]), "short_same_voice"
         else:
             self._last = None
+        if voice in self._accounts:
+            self.known_by = KnownBy("voice" if self.certain else "short_reply", saved=self._saved)
+        else:
+            best = max(scores, key=lambda n: scores[n], default="")
+            near = best in self._accounts and d.confidence >= self._short_threshold and d.margin_to_next >= self._policy.margin
+            self.known_by = KnownBy("none", _WHY.get(d.reason, "failed"), best if near else "", self._saved)
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown
         log.info("voice of %s (%s): best %.2f, ahead by %.2f, %.1f s", account, why, d.confidence, d.margin_to_next, seconds)
         return account
@@ -95,6 +120,7 @@ class SavedVoices:
     def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker]) -> None:
         self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
         self._picker: VoicePicker | None = None
+        self.certain, self.known_by = False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
         self.read()
 
     def read(self) -> None:
@@ -122,13 +148,13 @@ class SavedVoices:
         except (OSError, ValueError, KeyError) as e:
             log.error("the changed voice profiles cannot be read, the old ones stay: %s", type(e).__name__)
 
-    @property
-    def certain(self) -> bool:
-        return self._picker is not None and self._picker.certain
-
     async def pick(self, pcm: bytes) -> str:
         await asyncio.to_thread(self.refresh)
-        return self._unknown if self._picker is None else await self._picker.pick(pcm)
+        picker = self._picker
+        account = self._unknown if picker is None else await picker.pick(pcm)
+        self.certain = picker is not None and picker.certain
+        self.known_by = KnownBy("none", "nobody_saved") if picker is None else picker.known_by
+        return account
 
 
 def learn(store: ProfileStore, name: str, role: Role, clips: list[np.ndarray], embed: Embed) -> float:

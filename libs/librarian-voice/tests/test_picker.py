@@ -99,3 +99,34 @@ def test_learning_leaves_out_silence_and_needs_speech():
     assert store.roles == {"alex": Role.ADULT}
     with pytest.raises(ValueError, match="no speech"):
         learn(store, "sam", Role.ADULT, [np.zeros(16000 * 5, dtype=np.float32)], embed)
+
+
+def test_the_picker_tells_how_it_knows_or_why_it_does_not(picker):
+    def after(clip):
+        picks(picker, clip)
+        known = picker.known_by
+        assert known.saved == ("alex", "kid", "sam")
+        return known.how, known.why, known.nearest
+
+    def like(alex, sam):
+        x = np.zeros(32000, "<i2")
+        x[:4] = np.array([alex, sam, 0, (1 - alex**2 - sam**2) ** 0.5]) * 8000
+        return x.tobytes()
+
+    assert after(said("alex", 0.5)) == ("none", "too_short", "alex")
+    assert after(said("alex")) == ("voice", "", "")
+    assert after(said("alex", 0.5)) == ("short_reply", "", "")
+    assert after(like(0.4, 0)) == ("none", "not_alike", "alex")
+    assert after(said("guest")) == ("none", "not_alike", "")
+    assert after(said("alex or kid")) == ("none", "between_two", "")
+    assert after(like(0.7, 0.7)) == ("none", "between_two", "")  # two adults
+    assert after(like(0.2, 0)) == ("none", "not_alike", "")  # nearest to Alex, but by chance
+    picker._embed = lambda x: 1 / 0
+    assert after(said("alex")) == ("none", "failed", "")
+
+
+@pytest.mark.parametrize("clip", [said("sam"), said("sam", 0.5)])
+def test_a_voice_that_is_nobodys_of_this_device_is_not_called_recognized_or_named(picker, clip):
+    p = VoicePicker(embed, picker._store, {"alex": "room-alex"}, "room-someone", policy=Policy(threshold=0.6))
+    assert picks(p, said("sam"), clip) == ["room-someone"] * 2
+    assert (p.known_by.how, p.known_by.nearest, p.known_by.saved) == ("none", "", ("alex",))

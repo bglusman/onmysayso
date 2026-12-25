@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from librarian_protocol import messages as m
+from librarian_tools.agent import _KNOWN_HOW, _UNKNOWN_WHY, speaker_note
 from web_client.server import Config, create_app
 
 HERE = Path(__file__).resolve().parent
@@ -1550,3 +1551,51 @@ def test_private_and_context_private_turns_send_no_words_to_a_remote_memory(tmp_
     finally:
         local.stop()
         ha.stop()
+
+
+def test_the_model_is_told_how_a_shared_microphone_knows_who_speaks(tmp_path: Path) -> None:
+    async def scenario(s: _WSSession, local: _StubLLM) -> None:
+        await _identify(s, "@alice:example.org")
+
+        async def told(tid: str, voice: dict[str, Any] | None) -> str:
+            speaker = {"account": "@alice:example.org", **({} if voice is None else {"voice": voice})}
+            await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": "hello there", "speaker": speaker})
+            await s.until("reply.done")
+            return str(local.requests[-1]["messages"][0]["content"])
+
+        assert "You recognized this person by their voice" in await told("k1", {"how": "voice", "saved": ["alice"]})
+        assert "It sounds most like Bob" in await told("k2", {"how": "none", "why": "not_alike", "nearest": "bob"})
+        assert "told nothing about their voice" in await told("k3", None)  # a device of one person, or an older client
+
+    _listening_case(tmp_path, scenario)
+
+
+def test_everything_a_device_can_say_about_a_voice_has_words() -> None:
+    for how in m.VOICE_HOW:
+        for why in (None, *m.VOICE_WHY):
+            assert speaker_note(m.SpeakerVoice(how, why), names=True)
+    assert set(m.VOICE_HOW) == set(_KNOWN_HOW) and set(m.VOICE_WHY) == set(_UNKNOWN_WHY)
+
+
+def test_only_a_gateway_device_can_say_how_a_voice_is_known(tmp_path: Path) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                assert (await s.hello("hh-alice", "alice-secret-token"))["type"] == "hello.ok"
+                voice = {"how": "none", "why": "not_alike", "nearest": "bob", "saved": ["bob"]}
+                await s.send({"type": "turn.start", "turn_id": "k1", "input": "text", "text": "hello there",
+                              "speaker": {"account": "@alice:example.org", "voice": voice}})
+                await s.until("reply.done")
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+        prompt = str(local.requests[-1]["messages"][0]["content"])
+    finally:
+        local.stop()
+        ha.stop()
+    assert "told nothing about their voice" in prompt and "Bob" not in prompt

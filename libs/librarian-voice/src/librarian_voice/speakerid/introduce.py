@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from librarian_voice.speakerid.picker import MIN_RMS, PIECE_S, Embed, SavedVoices, VoicePicker, samples_of
+from librarian_voice.speakerid.picker import MIN_RMS, PIECE_S, Embed, KnownBy, SavedVoices, VoicePicker, samples_of
 from librarian_voice.speakerid.policy import ProfileStore, Role, changing, cosine
 from librarian_voice.speakerid.windows import MODEL_RATE
 
@@ -185,6 +185,11 @@ class Introductions:
         return getattr(self._brain, name)
 
     accepts_text = True  # pick() takes what was said
+
+    @property
+    def known_by(self) -> KnownBy:
+        known = self._voices.known_by
+        return KnownBy("name", saved=known.saved) if self._only_said else known
 
     # -- the picker ------------------------------------------------------------------------------------------------------
     async def pick(self, pcm: bytes, text: str = "") -> str:

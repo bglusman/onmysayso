@@ -225,6 +225,39 @@ def render_window(events: list[Event]) -> str:
     return "\n".join(lines)
 
 
+_KNOWN_HOW = {
+    "voice": "You recognized this person by their voice: it matches the voice saved for them on this device.",
+    "short_reply": "This was too short to recognize by itself. It sounds like the person whose voice you recognized just before, so it is taken as theirs.",
+    "name": "They told you who they are, and their voice fits that better than anybody else's, but not well enough yet to recognize them by "
+            "voice alone: you are still learning how they sound on this device.",
+    "none": "You did not recognize whose voice this is",
+}
+_UNKNOWN_WHY = {
+    "too_short": "too little was said to tell",
+    "not_alike": "it is not enough like any voice saved on this device",
+    "between_two": "it sounds like more than one of the voices saved on this device",
+    "nobody_saved": "no voice is saved on this device yet",
+    "failed": "the voice check did not work this time",
+}
+
+
+def speaker_note(voice: Any | None, *, names: bool) -> str:
+    """What the assistant knows about who is speaking and how it knows it. ``voice``: a turn's ``SpeakerVoice``. ``names``: whether the names
+    of other people may be in it."""
+    if voice is None:
+        return "You know this from the account or device they use. You were told nothing about their voice."
+    note = _KNOWN_HOW[voice.how]
+    if voice.how == "none":
+        note += f": {_UNKNOWN_WHY.get(voice.why, _UNKNOWN_WHY['failed'])}."
+        if names and voice.nearest:
+            note += f" It sounds most like {voice.nearest.title()}, but that is not certain."
+        note += " So you do not know who this is, whatever was said before."
+    if names and voice.saved:
+        note += f" Voices saved on this device: {', '.join(n.title() for n in voice.saved)}."
+    return note + (" This is about what was said just now and counts more than earlier replies. Asked who they are, whether you know their "
+                   "voice, or how you know, answer from this.")
+
+
 class Agent:
     def __init__(self, hosted: Any | None, local: Any | None, memory: MemoryPolicy, assistant: Any,
                  user: str = "household", max_steps: int = 4, guest: bool = False) -> None:
@@ -255,9 +288,11 @@ class Agent:
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
         """``hosted``: this prompt may be sent to a hosted model (the default: leave out what must stay in the house)."""
         parts = [AGENT_SYSTEM, time.strftime("Now: %A %B %-d %Y, %-I:%M %p.")]
+        voice = getattr(self.assistant, "speaker_voice", None)
         if not viewer.guest and not hosted:  # the member's name tells the local model who is asking; it never leaves the house
-            parts.append(f"Current user identity from the access policy: {viewer.profile}. "
-                         "This identity does not establish the speaker's voice identity.")
+            parts.append(f"Current user identity from the access policy: {viewer.profile}. {speaker_note(voice, names=True)}")
+        elif voice is not None:
+            parts.append(speaker_note(voice, names=False))
         home_offered = getattr(self.assistant, "home", None) is not None
         parts.append(HOME_NOTE if home_offered else OFFICE_ONLY_NOTE)
         parts.extend(self._voice_lines())

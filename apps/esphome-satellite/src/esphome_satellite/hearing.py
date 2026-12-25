@@ -10,6 +10,7 @@ from typing import Any
 from esphome_satellite.config import People
 from librarian_client.recording import check_recording_env
 from librarian_client.settings import ConfigError
+from librarian_voice.speakerid.picker import KnownBy
 from librarian_voice.transport import SAMPLE_RATE
 from librarian_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -66,11 +67,11 @@ class Recorder:
         if self._all or (not self._by_voice and account == self.account):
             self._mic.write(pcm)
 
-    def recognized(self, account: str, pcm: bytes) -> None:
+    def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None) -> None:
         if not self._open:
             return
         if self._all:
-            self._log.event("recognized", identity=account)
+            self._log.event("recognized", identity=account, **({} if known is None else {"how": known.how, "why": known.why, "nearest": known.nearest}))
         elif self._by_voice and account.lower() == self.account:
             self._begin(self.account)
             self._mic.write(pcm)
@@ -91,8 +92,12 @@ class RecordingPicker:
 
     async def pick(self, pcm: bytes, **words: str) -> str:
         account = await self._picker.pick(pcm, **words)
-        self._recorder.recognized(account, pcm)
+        self._recorder.recognized(account, pcm, self.known_by)
         return account
+
+    @property
+    def known_by(self) -> KnownBy | None:
+        return getattr(self._picker, "known_by", None)
 
 
 def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: bool, people: People | None = None) -> Recorder | None:

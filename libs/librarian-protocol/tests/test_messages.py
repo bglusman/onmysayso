@@ -209,3 +209,16 @@ def test_reply_done_can_say_to_speak_it_verbatim():
     assert m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete"}').verbatim is None
     with pytest.raises(m.ProtocolError):
         m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","verbatim":"yes"}')
+
+
+@pytest.mark.parametrize("voice", [m.SpeakerVoice("voice", saved=("alex", "sam")), m.SpeakerVoice("none", "not_alike", "alex"), m.SpeakerVoice("name")])
+def test_a_turn_says_how_the_speaker_is_known(voice):
+    turn = m.TurnStart("t1", "text", text="hi", speaker=m.TurnSpeaker("@a:x", voice=voice))
+    assert m.parse_client(m.encode(turn)) == turn
+
+
+@pytest.mark.parametrize("voice", ["voice", {}, {"how": "guess"}, {"how": "none", "why": "bored"}, {"how": "none", "nearest": "a\nb"},
+                                   {"how": "voice", "saved": "alex"}, {"how": "voice", "saved": [""]}, {"how": "voice", "saved": ["x"] * 65}])
+def test_an_odd_account_of_how_the_speaker_is_known_is_left_out(voice):
+    frame = {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi", "speaker": {"account": "@a:x", "voice": voice}}
+    assert m.parse_client(json.dumps(frame)).speaker == m.TurnSpeaker("@a:x")

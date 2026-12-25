@@ -16,6 +16,7 @@ from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
 from esphome_satellite.session import Session
 from librarian_client.settings import ConfigError
+from librarian_voice.speakerid.picker import KnownBy
 from librarian_voice.speakerid.policy import ProfileStore, Role, changing
 from librarian_voice.transport import EnergyVad
 
@@ -436,3 +437,30 @@ def test_private_phrases_are_a_list_of_words(phrases):
 def test_children_are_newcomers(children):
     with pytest.raises(ConfigError, match="children"):
         config(people=PEOPLE["people"] | {"newcomers": {"robin": "kitchen-robin"}, "children": children})
+
+
+async def test_the_assistant_and_the_recording_are_told_how_a_voice_was_known(tmp_path):
+    class Knowing(Picker):
+        async def pick(self, pcm):
+            account = await super().pick(pcm)
+            self.known_by = KnownBy("voice") if account == ALEX else KnownBy("none", "not_alike", "alex")
+            return account
+
+    class Told(Brain):
+        accepts_known_by = True
+
+        async def reply(self, text, history, access, *, known_by=None):
+            told.append(known_by)
+            return await super().reply(text, history, access)
+
+    told, dev = [], FakeDevice()
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path), "LIBRARIAN_RAW_AUDIO_ACCOUNT": "*"}
+    async with running(dev, Stt("one", "two"), brain=Told(), picker=Knowing(ALEX, SOMEONE), environ=env, **PEOPLE):
+        await dev.wake()
+        for n in (1, 2):
+            await dev.say(SPEECH)
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1)
+    assert told == [KnownBy("voice"), KnownBy("none", "not_alike", "alex")]
+    (log,) = tmp_path.glob("*/events.jsonl")
+    seen = [e for e in map(json.loads, log.read_text().splitlines()) if e["event"] == "recognized"]
+    assert [(e["how"], e["why"], e["nearest"]) for e in seen] == [("voice", "", ""), ("none", "not_alike", "alex")]

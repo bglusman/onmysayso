@@ -1356,3 +1356,20 @@ async def test_what_the_participants_list_withholds_travels_with_the_turn(tier, 
             assert hints == [hint]
         finally:
             await brain.close()
+
+
+async def test_how_a_shared_microphone_knows_the_speaker_goes_to_the_core() -> None:
+    from librarian_voice.speakerid.picker import KnownBy
+
+    sent: list[dict[str, Any]] = []
+    async with StubWSServer(_announcing_handler([], sent)) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+        try:
+            await brain.reply("hi", [], access, known_by=KnownBy("none", "not_alike", "alex", ("alex", "sam")))
+            await brain.reply("hi", [], access)
+        finally:
+            await brain.close()
+    assert sent[0]["speaker"]["voice"] == {"how": "none", "why": "not_alike", "nearest": "alex", "saved": ["alex", "sam"]}
+    assert "voice" not in sent[1]["speaker"]
+    assert all(m.parse_client(json.dumps(s)) for s in sent)

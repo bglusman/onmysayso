@@ -124,7 +124,9 @@ class _AssistantAdapter:
         books_offered: bool = False,
         last_devices: Callable[[Viewer], tuple[tuple[str, ...], bool]] = lambda viewer: ((), False),
         forgetting: ForgetRequest | None = None,
+        speaker_voice: m.SpeakerVoice | None = None,
     ) -> None:
+        self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
         self.books_offered = books_offered  # the turn just before listed audiobooks: "pick one" means one of them
@@ -1549,6 +1551,7 @@ class HouseholdBrain:
             books_offered=history.just_offered_books(),
             last_devices=history.last_devices,
             forgetting=forgetting,
+            speaker_voice=speaker.voice if speaker is not None and rec is not None and rec.gateway else None,
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)

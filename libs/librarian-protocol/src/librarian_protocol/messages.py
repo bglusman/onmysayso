@@ -187,6 +187,35 @@ def _inline_check(v: Any) -> InlineSpeakerCheck:
     return InlineSpeakerCheck(score=score, mixed=mixed)
 
 
+def _names(v: Any) -> tuple[str, ...]:
+    if not isinstance(v, list) or len(v) > MOST_NAMES:
+        raise _bad("speaker.voice.saved", f"expected a list of up to {MOST_NAMES} names")
+    return tuple(_name("speaker.voice.saved", x) for x in v)
+
+
+def _name(field_name: str, v: Any) -> str:
+    if not isinstance(v, str) or len(v) > 64 or not v.isprintable() or not v.strip():
+        raise _bad(field_name, "expected a printable name of 1-64 chars")
+    return v
+
+
+def _voice(v: Any) -> SpeakerVoice | None:
+    """It is only for the assistant to say. One that is not understood, such as a newer device's, is left out: it must not cost the turn."""
+    try:
+        return _parse_voice(v)
+    except ProtocolError:
+        return None
+
+
+def _parse_voice(v: Any) -> SpeakerVoice:
+    if not isinstance(v, dict):
+        raise _bad("speaker.voice", "expected an object")
+    how = _enum("speaker.voice.how", VOICE_HOW)(v.get("how"))
+    return SpeakerVoice(how=how, why=_opt(_enum("speaker.voice.why", VOICE_WHY))(v.get("why")),
+                        nearest=None if v.get("nearest") is None else _name("speaker.voice.nearest", v["nearest"]),
+                        saved=() if v.get("saved") is None else _names(v["saved"]))
+
+
 def _speaker(v: Any) -> TurnSpeaker:
     if not isinstance(v, dict):
         raise _bad("speaker", "expected an object")
@@ -194,7 +223,8 @@ def _speaker(v: Any) -> TurnSpeaker:
         raise _bad("speaker.account", "required")
     account = _account(v["account"])
     check = None if v.get("check") is None else _inline_check(v["check"])
-    return TurnSpeaker(account=account, check=check)
+    voice = None if v.get("voice") is None else _voice(v["voice"])
+    return TurnSpeaker(account=account, check=check, voice=voice)
 
 
 # ------------------------------------------------------------------------------------------------ messages
@@ -218,10 +248,26 @@ class InlineSpeakerCheck:
     mixed: bool = False
 
 
+MOST_NAMES = 64
+VOICE_HOW = ("voice", "short_reply", "name", "none")
+VOICE_WHY = ("too_short", "not_alike", "between_two", "nobody_saved", "failed")
+
+
+@dataclass(frozen=True)
+class SpeakerVoice:
+    """How a device that several people share knows whose turn this is, or why it does not. For the assistant to say, never a right."""
+
+    how: str
+    why: str | None = None
+    nearest: str | None = None
+    saved: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class TurnSpeaker:
     account: str
     check: InlineSpeakerCheck | None = None
+    voice: SpeakerVoice | None = None
 
 
 @dataclass(frozen=True)
@@ -465,7 +511,12 @@ def _encode_value(v: Any) -> Any:
         out: dict[str, Any] = {"account": v.account}
         if v.check is not None:
             out["check"] = _encode_value(v.check)
+        if v.voice is not None:
+            out["voice"] = _encode_value(v.voice)
         return out
+    if isinstance(v, SpeakerVoice):
+        return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),
+                **({"saved": list(v.saved)} if v.saved else {})}
     if isinstance(v, InlineSpeakerCheck):
         out = {"mixed": v.mixed}
         if v.score is not None:

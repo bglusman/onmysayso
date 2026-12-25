@@ -21,6 +21,7 @@ import aiohttp
 from librarian_protocol import messages as m
 from librarian_voice.speakerid.access import TurnAccess
 from librarian_voice.speakerid.policy import Tier
+from librarian_voice.speakerid.picker import KnownBy
 from librarian_voice.transport.access import access_for
 from librarian_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from librarian_voice.transport.types import TurnCheck
@@ -387,6 +388,7 @@ class _CoreClient:
 
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
+                   known_by: KnownBy | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
@@ -418,7 +420,9 @@ class _CoreClient:
             self.listening_request = None
 
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
-                score=check.score, mixed=bool(check.mixed)) if check is not None else None)
+                score=check.score, mixed=bool(check.mixed)) if check is not None else None,
+                voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
+                                     saved=known_by.saved) if known_by is not None else None)
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
                                       listening_mode=listening_mode, reply_max_words=reply_max_words,
@@ -544,6 +548,7 @@ class CoreBrain:
 
     accepts_check = True
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
+    accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
 
@@ -624,6 +629,7 @@ class CoreBrain:
         check: TurnCheck | None = None,
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
+        known_by: KnownBy | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
     ) -> str:
@@ -640,7 +646,7 @@ class CoreBrain:
         client._listening_frame = None
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    known_by=known_by, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             log.error("core protocol error at %s: %s", self._cfg.url, exc)
             return SPOKEN_ERRORS["core_old"]

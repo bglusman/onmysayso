@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from librarian_voice.speakerid.introduce import CONFIRM_S, EXPIRES_S, Introductions, answered, introduced
-from librarian_voice.speakerid.picker import VoicePicker
+from librarian_voice.speakerid.picker import KnownBy, VoicePicker
 from librarian_voice.speakerid.policy import Policy, ProfileStore, Role, changing
 
 ALEX, KID, SAM, PAT, NOBODY = 1, 2, 3, 4, 5
@@ -814,3 +814,34 @@ async def test_without_saved_voices_nobody_is_recognized(house, how):
     with changing(house.path) as store:
         store.enroll("alex", Role.ADULT, [np.eye(8)[ALEX]])
     assert await house.device.pick(sound(ALEX)) == "k-alex"
+
+
+@sync
+async def test_a_believed_name_is_not_called_a_recognized_voice(learning):
+    saved = ("alex", "kid")
+    await learning.say(ODD_ALEX, "What time is it?")
+    assert learning.device.known_by == KnownBy("none", "not_alike", "alex", saved)
+    await learning.say(ODD_ALEX, "Hi, it's Alex.")
+    assert learning.device.known_by == KnownBy("name", saved=saved)
+    await learning.say(ALEX, "What time is it?")
+    assert learning.device.known_by == KnownBy("voice", saved=saved)
+
+
+@sync
+async def test_without_saved_voices_nobody_can_be_recognized(house):
+    house.path.unlink()
+    await house.say(ALEX, "What time is it?")
+    assert house.device.known_by == KnownBy("none", "nobody_saved")
+
+
+@sync
+async def test_voices_saved_during_a_turn_do_not_change_how_it_was_known(learning, monkeypatch):
+    voices, real = learning.device._voices, learning.device._practise
+
+    async def saved_meanwhile(*args, **kwargs):
+        voices.read()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(learning.device, "_practise", saved_meanwhile)
+    await learning.say(ALEX, "What time is it?")
+    assert learning.device.known_by.how == "voice" and voices.certain

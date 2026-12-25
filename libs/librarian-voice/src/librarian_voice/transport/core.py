@@ -23,6 +23,7 @@ from typing import Any, Protocol
 from librarian_voice.handsfree import looks_unfinished
 from librarian_voice.speakerid.access import Cap, TurnAccess
 from librarian_voice.speakerid.policy import Decision, Tier
+from librarian_voice.speakerid.picker import KnownBy
 from librarian_voice.transport.access import access_for
 from librarian_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy, count_real_words, echo_words
 from librarian_voice.transport.careful_stt import CarefulTranscriber
@@ -351,7 +352,8 @@ class VoiceId(Protocol):
 class PersonPicker(Protocol):
     async def pick(self, pcm: bytes) -> str:
         """The account of whoever is speaking, one of the transport's own speakers. A picker with ``accepts_text`` also takes
-        ``text``, what was said: a name counts for something there."""
+        ``text``, what was said: a name counts for something there. One with ``known_by`` (``speakerid.picker.KnownBy``) says how it
+        knows, about the last turn; a brain with ``accepts_known_by`` is told."""
         ...
 
 
@@ -1100,17 +1102,18 @@ class VoiceCore:
                 await e.abort(cancelled=False)
             raise
 
-    async def _person(self, who: Speaker, utt: bytes, text: str) -> Speaker:
-        """Whose turn this is, for a microphone that several people share. From here on the conversation is theirs."""
+    async def _person(self, who: Speaker, utt: bytes, text: str) -> tuple[Speaker, KnownBy | None]:
+        """Whose turn this is and how that is known, for a microphone that several people share. From here on the conversation is theirs."""
         assert self._person_picker is not None
         picker: Any = self._person_picker
         account = await (picker.pick(utt, text=text) if getattr(picker, "accepts_text", False) else picker.pick(utt))
+        known: KnownBy | None = getattr(picker, "known_by", None)
         person = self._speakers.get(account.lower())
         if person is None:
             raise RuntimeError("the voice belongs to an account that is not in this room")
         self._gate.hand_over(who.identity, person.identity)
         self._tell("person", person.identity)
-        return person
+        return person, known
 
     async def _turn_body(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
@@ -1161,8 +1164,9 @@ class VoiceCore:
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"
         text = verdict.text
+        known: KnownBy | None = None
         if self._person_picker is not None:
-            who = await self._person(who, utt, text)
+            who, known = await self._person(who, utt, text)
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
@@ -1193,6 +1197,8 @@ class VoiceCore:
         kwargs: dict[str, Any] = {}
         if getattr(self._brain, "accepts_check", False):
             kwargs["check"] = check
+        if known is not None and getattr(self._brain, "accepts_known_by", False):
+            kwargs["known_by"] = known
         if getattr(self._brain, "accepts_voice_context", False):
             if self._gate.switchable:  # without it the core offers no way to change the mode
                 kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
