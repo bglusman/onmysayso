@@ -26,6 +26,7 @@ SPEECH_FRAMES = 4  # this much speech in a row counts as someone talking
 FETCH_S = 5.0
 STOP_S = 2.0
 CUT_S = 1.0  # a reply that ends this much early was stopped by the person
+AGAIN_MIN_S, AGAIN_RATE = 1.5, 24000  # a noise ended the run: listen on when this much is left of the time to speak
 SETTLE_S = 0.2
 
 
@@ -62,6 +63,10 @@ class EspTransport(Transport):
         self._deadline: asyncio.TimerHandle | None = None
         self._carry, self._speech, self._spoke = b"", 0, False
         self._runner: asyncio.Task[None] | None = None
+        self.floor: asyncio.Lock | None = None  # held by whatever speaks
+        self._heard_until, self._again = 0.0, False
+        self.outcome: str | None = None  # how the last turn ended, as the voice loop names it
+        self._reopening: asyncio.Task[None] | None = None
 
     # -- Transport ---------------------------------------------------------------------------------------------------------
     async def join(self) -> None:
@@ -181,7 +186,7 @@ class EspTransport(Transport):
     # -- what the voice loop tells us ----------------------------------------------------------------------------------------
     def turn_started(self) -> None:
         self._turns += 1
-        self._cancelled = False
+        self._cancelled, self.outcome = False, None
         if self.phase is Phase.LISTENING:
             self._forget()
             self.device.event(Ev.VOICE_ASSISTANT_STT_VAD_END)
@@ -204,20 +209,41 @@ class EspTransport(Transport):
         if not self._turns:
             self._cancelled = False
             if self.phase is Phase.THINKING:  # nothing was said: not for us, or not understood
-                self._end_run()
+                if self.floor is not None and self.outcome in (None, "empty", "echo") and self._heard_until - time.monotonic() > AGAIN_MIN_S:
+                    self._reopening = asyncio.create_task(self._listen_on(self.floor))
+                else:
+                    self._end_run()
+
+    async def _listen_on(self, floor: asyncio.Lock) -> None:
+        """A noise ended this run early. The device opens its microphone again only after a reply, so it gets a silent one."""
+        async with floor:
+            if self.phase is not Phase.THINKING or self._turns:
+                return
+            self._again = True
+            try:
+                await self.play(bytes(int(AGAIN_RATE * 0.1) * 2), AGAIN_RATE)
+                await self.drain()
+            except ConnectionError as e:
+                log.warning("the microphone could not be opened again: %s", e)
+                self._again = False
+                if self.phase is not Phase.IDLE:
+                    self._end_run()
 
     # -- what the device tells us (``device.Handler``) -------------------------------------------------------------------------
     async def on_start(self, wake_word: str | None) -> None:
         if wake_word is not None or not self._going_on:
             self._began = time.monotonic()
             self.speaker = self._by_word.get(wake_word or "", self.speakers[0])
+        again, self._again = self._again and self._going_on and wake_word is None, False
+        if not again:
+            self._heard_until = time.monotonic() + self._listen_s
         self._going_on = False
         self._forget()
         self._gate.open_window(self.speaker.identity, self._listen_s + UTTERANCE_S)  # it woke by its own means: no phrase needed
         if self.recorder is not None:
             self.recorder.run_started(self.speaker.identity)
         self._set(Phase.LISTENING)
-        self._deadline = asyncio.get_running_loop().call_later(self._listen_s, self._nobody_spoke)
+        self._deadline = asyncio.get_running_loop().call_later(max(0.0, self._heard_until - time.monotonic()), self._nobody_spoke)
         self.device.event(Ev.VOICE_ASSISTANT_RUN_START)
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
 

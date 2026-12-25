@@ -16,7 +16,7 @@ from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
 from esphome_satellite.session import Session
 from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.policy import ProfileStore, Role
+from librarian_voice.speakerid.policy import ProfileStore, Role, changing
 from librarian_voice.transport import EnergyVad
 
 ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
@@ -124,7 +124,7 @@ def test_a_profiles_name_without_its_ending_is_the_file_that_is_written(tmp_path
     who = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices")}).people
     for name in ("alex", "kid"):
         people.learn_voice(who, name, "adult", [tmp_path / "a.wav"])
-    assert [f.name for f in tmp_path.glob("voices*")] == ["voices.npz"] and who.profiles.stat().st_mode & 0o777 == 0o600
+    assert [f.name for f in tmp_path.glob("voices*") if f.suffix != ".lock"] == ["voices.npz"] and who.profiles.stat().st_mode & 0o777 == 0o600
     assert set(ProfileStore.load(who.profiles).roles) == {"alex", "kid"}
 
 
@@ -136,6 +136,7 @@ def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
     store.save(tmp_path / "v.npz")
     picker = people.load_picker(config(people=PEOPLE["people"] | {
         "profiles": str(tmp_path / "v.npz"), "threshold": 0.7, "margin": 0.2, "keep_s": 9, "short_s": 2, "short_threshold": 0.35}).people)
+    picker = picker._picker
     assert (picker._policy.threshold, picker._policy.margin, picker._keep_s, picker._short_s, picker._short_threshold) == (0.7, 0.2, 9, 2, 0.35)
 
 
@@ -152,6 +153,16 @@ async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeyp
             await dev.say(noise(1.2, level=level))
             await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1)
             assert brain.access[-1].person == who
+
+
+@pytest.mark.parametrize("more", [{}, {"newcomers": {"robin": "kitchen-robin"}}])
+def test_a_device_does_not_start_while_somebodys_voice_is_missing(tmp_path, monkeypatch, more):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    with pytest.raises(ConfigError, match="no enrolled voice for: kid"):
+        Session(config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")} | more), environ={"ESP_TOKEN": "x"}, vad_factory=EnergyVad)
 
 
 async def test_only_what_the_consenting_persons_voice_said_is_recorded(tmp_path):
@@ -309,3 +320,119 @@ async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys):
     assert await check(config(**PEOPLE)) == 1
     out = capsys.readouterr().out
     assert "PROBLEM  [people] cannot read the voice profiles" in out
+
+
+def by_loudness(x):  # a voice is how loud it is
+    return np.eye(8)[round(float(np.sqrt(np.mean(np.square(x[len(x) // 4:len(x) // 2])))) * 20)]
+
+
+async def talk(tmp_path, monkeypatch, said, *, environ=None, **more):
+    """What is said at a device where Robin may be introduced: (loudness, words)."""
+    def voice(k: int, seconds: float = 6.0) -> bytes:
+        return noise(seconds, k / 20 * 3 ** 0.5)
+
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.eye(8)[2]])
+    store.save(tmp_path / "voices.npz")
+    monkeypatch.setattr(people, "load_embedder", lambda model: by_loudness)
+    new = {"people": {"profiles": str(tmp_path / "voices.npz"), "unknown": SOMEONE, "accounts": {"alex": ALEX}, "newcomers": {"robin": "kitchen-robin"}} | more}
+    dev, brain, tts = FakeDevice(speed=20), Brain(), Tts()
+    async with running(dev, Stt(*[t for _, t in said]), tts, brain, **({"environ": environ} if environ else {}), **new) as s:
+        assert "kitchen-robin" in [p.identity for p in s.transport.speakers]
+        for i, (who, words) in enumerate(said, 1):
+            then = "IDLE" if words == "Stop." else "STREAMING_MICROPHONE"
+            if dev.state == "IDLE":
+                await dev.wake()
+            await dev.say(voice(who))
+            await until(lambda i=i, then=then: len(dev.heard) == i and dev.state == then)
+    return tts, brain, ProfileStore.load(tmp_path / "voices.npz")
+
+
+async def test_somebody_new_is_introduced_aloud_and_then_has_their_own_turns(tmp_path, monkeypatch):
+    tts, brain, _ = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (6, "Yes."), *[(6, "A story.")] * 4, (6, "What time is it?")])
+    assert tts.said[0].startswith("Hi Robin") and brain.asked == ["What time is it?"]
+    assert brain.access[-1].person == "kitchen-robin"
+
+
+async def test_a_child_is_introduced_with_the_yes_of_an_adult_and_stays_a_child(tmp_path, monkeypatch):
+    tts, _, store = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (6, "Yes."), (2, "Yes."), *[(6, "A story.")] * 5], children=["robin"])
+    assert tts.said[0].endswith("learn Robin's voice.") and tts.said[1].endswith("learn Robin's voice.") and store.roles["robin"] is Role.CHILD
+
+
+async def test_stop_ends_an_introduction_at_the_device(tmp_path, monkeypatch):
+    _, brain, store = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (2, "Stop."), (6, "Yes.")])
+    assert brain.asked == ["Yes."] and "robin" not in store.roles
+
+
+async def test_a_households_own_words_for_private_reach_the_running_device(tmp_path, monkeypatch):
+    said = [(2, "Meet Robin."), (6, "Yes."), (6, "Between us, I was ill.")]
+    _, brain, _ = await talk(tmp_path, monkeypatch, said, private_phrases=["between us"])
+    assert brain.asked == ["Between us, I was ill."]
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_a_name_that_is_said_counts_where_voices_are_still_learned(tmp_path, monkeypatch, recorded):
+    monkeypatch.setitem(globals(), "by_loudness", embed_of(by_loudness))
+    env = {"LIBRARIAN_RAW_AUDIO_DIR": str(tmp_path / "raw"), "LIBRARIAN_RAW_AUDIO_ACCOUNT": ALEX} if recorded else None
+    _, brain, _ = await talk(tmp_path, monkeypatch, [(6, "Hi, it's Alex.")], environ=env, still_learning=True)
+    assert [a.person for a in brain.access] == [ALEX]
+
+
+def embed_of(plain):
+    return lambda x: v if (v := plain(x))[2] else np.array([0, 0, 0.3, 0, 0, 0, 0.95, 0])
+
+
+async def test_a_device_without_introductions_stops_knowing_a_forgotten_voice(tmp_path, monkeypatch):
+    path, store = tmp_path / "voices.npz", ProfileStore()
+    for k, name in ((2, "alex"), (6, "kid")):
+        store.enroll(name, Role.ADULT, [np.eye(8)[k]])
+    store.save(path)
+    monkeypatch.setattr(people, "load_embedder", lambda model: by_loudness)
+    dev, brain = FakeDevice(speed=20), Brain()
+    async with running(dev, Stt("One.", "Two."), Tts(), brain, people=PEOPLE["people"] | {"profiles": str(path)}):
+        await dev.wake()
+        await dev.say(noise(3, 6 / 20 * 3 ** 0.5))
+        await until(lambda: len(brain.asked) == 1 and dev.runs == 2)
+        with changing(path) as now:
+            now.forget("kid")
+        await dev.say(noise(3, 6 / 20 * 3 ** 0.5))
+        await until(lambda: len(brain.asked) == 2)
+    assert [a.person for a in brain.access] == [KID, SOMEONE]
+
+
+def test_learning_from_a_file_keeps_what_a_running_device_changed_meanwhile(tmp_path, monkeypatch):
+    path = tmp_path / "voices.npz"
+    store = ProfileStore()
+    for k, name in enumerate(("alex", "sam")):
+        store.enroll(name, Role.ADULT, [np.eye(8)[k]])
+    store.save(path)
+
+    def embed(x):
+        with changing(path) as now:
+            if "sam" in now.roles:
+                now.forget("sam")
+        return np.eye(8)[5]
+
+    monkeypatch.setattr(people, "load_embedder", lambda model: embed)
+    monkeypatch.setattr(people, "read", lambda f: np.full(16000 * 4, 0.1, dtype=np.float32))
+    who = config(people={"profiles": str(path), "unknown": SOMEONE, "accounts": {"alex": ALEX}}).people
+    people.learn_voice(who, "kid", "child", [tmp_path / "a.wav"])
+    assert set(ProfileStore.load(path).roles) == {"alex", "kid"}
+
+
+@pytest.mark.parametrize("newcomers", [{"alex": "kitchen-new"}, {"Robin": "kitchen-new"}, {"robin": SOMEONE}, {"robin": ALEX}, {"robin": "x", "pat": "x"}, "robin"])
+def test_each_newcomer_needs_a_name_and_an_account_of_their_own(newcomers):
+    with pytest.raises(ConfigError, match="newcomers"):
+        config(people=PEOPLE["people"] | {"newcomers": newcomers})
+
+
+@pytest.mark.parametrize("phrases", ["between us", [""], [1]])
+def test_private_phrases_are_a_list_of_words(phrases):
+    with pytest.raises(ConfigError, match="private_phrases"):
+        config(people=PEOPLE["people"] | {"private_phrases": phrases})
+
+
+@pytest.mark.parametrize("children", [["alex"], "robin", ["pat"]])
+def test_children_are_newcomers(children):
+    with pytest.raises(ConfigError, match="children"):
+        config(people=PEOPLE["people"] | {"newcomers": {"robin": "kitchen-robin"}, "children": children})

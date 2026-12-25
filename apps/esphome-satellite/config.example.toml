@@ -28,6 +28,14 @@ account = "kitchen-voice"             # the account in this device's own entry i
 # # What each account may do is its ceiling in the core's config, and nothing here: give a child's account a low
 # # one. `unknown` may be a guest or a child; what is right for it is up to the household ("unknown": the least, up to "adult").
 # accounts = { alex = "kitchen-alex", sam = "kitchen-sam" }
+# # Who may be introduced aloud ("Meet Robin", said by an adult whose voice is known): first name = an account kept ready for them in
+# # the core. The new person is asked first, then answers a few questions, and the voice is saved. "Forget Robin" removes it.
+# newcomers = { robin = "kitchen-robin" }
+# children = ["robin"]                  # which of them are children: the introducing adult agrees for them
+# # While the voices are not well known at this microphone yet: "Hi, it's Alex" is believed when the voice is nearer to Alex's than to
+# # anybody else's, and everyone's voice goes on being learned from what they say. Easier to fool: turn it off once all are recognized.
+# still_learning = true
+# private_phrases = ["between us"]     # what your core takes for private besides "private" and "off the record": not learned from
 # threshold = 0.4                       # how alike a voice must be. A model has its own scale: look with `esphome-satellite who`
 # margin = 0.05                         # how far ahead of the next voice it must be
 # keep_s = 60                           # a short reply ("yes") may stay this long with whoever was recognized last (0: never),

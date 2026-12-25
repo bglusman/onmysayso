@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,8 @@ CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
 DEFAULT_PATH = "~/.config/librarian/esphome-satellite.toml"
 _KEYS = {
     "device": {"host", "port", "key_env", "wake_word", "audio_port"},
-    "people": {"profiles", "model", "unknown", "threshold", "margin", "keep_s", "short_s", "short_threshold", "accounts"},
+    "people": {"profiles", "model", "unknown", "threshold", "margin", "keep_s", "short_s", "short_threshold", "accounts", "newcomers", "children", "still_learning",
+               "private_phrases"},
     "wake_words": None,  # wake word id -> account, checked below
     "room": {"name", "kind", "account"},
     "core": None,  # checked by ``core_section``
@@ -43,6 +44,10 @@ class People:
     keep_s: float  # a reply too short to tell stays this long with the person recognized last; 0: never
     short_s: float = 1.5
     short_threshold: float = 0.3  # how alike that person such a reply must still be
+    newcomers: dict[str, str] = field(default_factory=dict[str, str])  # who may be introduced by voice -> the account kept ready
+    children: tuple[str, ...] = ()  # which newcomers are children: an adult agrees for them
+    still_learning: bool = False  # believe a name when the voice is nearest to it, and go on learning from what people say
+    private_phrases: tuple[str, ...] = ()  # what the core is set to take for private besides its own words: not learned from
 
 
 @dataclass(frozen=True)
@@ -75,7 +80,7 @@ class Config:
     def speakers(self) -> list[Speaker]:
         """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
         limit; this side only lowers."""
-        others = (*self.people.accounts.values(), self.people.unknown) if self.people is not None else ()
+        others = (*self.people.accounts.values(), *self.people.newcomers.values(), self.people.unknown) if self.people is not None else ()
         tier = Tier.ADULT if self.private else Tier.RESTRICTED
         return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values(), *others))]
 
@@ -99,7 +104,22 @@ def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
         errors.append(f"{where} needs [room] kind = \"private\"")
     if not accounts:
         errors.append(f"{where} accounts is required: a table of enrolled voice = account")
-    for a in (*accounts.values(), unknown):
+    newcomers = section.get("newcomers", {})
+    if not isinstance(newcomers, dict) or any(not str(n).isalpha() or n != n.lower() or n in accounts for n in newcomers):
+        errors.append(f"{where} newcomers must be a table of lowercase first name = account, for people not in accounts")
+        newcomers = {}
+    newcomers = {str(k): str(v).strip() for k, v in newcomers.items()}
+    children = section.get("children", [])
+    if not isinstance(children, list) or any(c not in newcomers for c in children):
+        errors.append(f"{where} children must be a list of names from newcomers")
+        children = []
+    phrases = section.get("private_phrases", [])
+    if not isinstance(phrases, list) or any(not isinstance(p, str) or not p.strip() for p in phrases):
+        errors.append(f"{where} private_phrases must be a list of phrases")
+        phrases = []
+    if len({*accounts.values(), *newcomers.values(), unknown}) < len({*accounts.values(), unknown}) + len(newcomers):
+        errors.append(f"{where} each of newcomers needs an account of its own")
+    for a in (*accounts.values(), *newcomers.values(), unknown):
         if not a or a != a.lower() or len(a) > 128:
             errors.append(f"{where} unknown and each of its accounts must be a lowercase account name from this device's entry in the core")
             break
@@ -116,7 +136,8 @@ def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
                   number(section, "margin", f"{where} margin", 0.05, float, errors, minimum=0),
                   number(section, "keep_s", f"{where} keep_s", 60.0, float, errors, minimum=0),
                   number(section, "short_s", f"{where} short_s", 1.5, float, errors, minimum=0),
-                  number(section, "short_threshold", f"{where} short_threshold", 0.3, float, errors, positive=True))
+                  number(section, "short_threshold", f"{where} short_threshold", 0.3, float, errors, positive=True), newcomers, tuple(children),
+                  flag(section, "still_learning", f"{where} still_learning", False, errors), tuple(phrases))
 
 
 def parse_config(raw: dict[str, Any]) -> Config:

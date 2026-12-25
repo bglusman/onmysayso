@@ -492,3 +492,40 @@ async def test_where_the_voice_tells_who_speaks_two_utterances_are_never_joined(
         await dev.say(SPEECH)
         await until(lambda: brain.asked, 3)
     assert brain.asked == ["turn off all the"]
+
+
+async def test_a_noise_does_not_close_the_microphone_on_somebody_who_is_about_to_speak():
+    dev, brain = FakeDevice(speed=20), Brain()
+    async with running(dev, Stt("", "What time is it?"), brain=brain, listening={"listen_s": 8.0}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2 and dev.state == "STREAMING_MICROPHONE")  # without a wake word
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked == ["What time is it?"])
+
+
+async def test_after_a_failed_turn_the_microphone_stays_closed():
+    dev = FakeDevice(speed=20)
+
+    class Broken(Stt):
+        async def transcribe(self, pcm):
+            raise RuntimeError("no server")
+
+    async with running(dev, Broken(), brain=Brain(), listening={"listen_s": 8.0}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "IDLE")
+        await asyncio.sleep(0.3)
+        assert dev.runs == 1 and dev.state == "IDLE"
+
+
+async def test_noises_do_not_keep_the_microphone_open_for_ever():
+    dev, brain = FakeDevice(speed=20), Brain()
+    async with running(dev, Stt(), brain=brain, listening={"listen_s": 3.0}):
+        await dev.wake()
+        began = time.monotonic()
+        while dev.state != "IDLE" or time.monotonic() - began < 3.5:
+            assert time.monotonic() - began < 9
+            await dev.say(SPEECH)
+            await asyncio.sleep(0.02)
+        assert brain.asked == [] and dev.runs > 1

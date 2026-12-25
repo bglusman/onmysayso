@@ -350,7 +350,8 @@ class VoiceId(Protocol):
 
 class PersonPicker(Protocol):
     async def pick(self, pcm: bytes) -> str:
-        """The account of whoever is speaking, one of the transport's own speakers."""
+        """The account of whoever is speaking, one of the transport's own speakers. A picker with ``accepts_text`` also takes
+        ``text``, what was said: a name counts for something there."""
         ...
 
 
@@ -558,6 +559,11 @@ class VoiceCore:
         player who is due to speak; noise from the player themselves (who ``engaged`` it) returns the countdown to them."""
         if engaged or self._game_timer_identity in (None, identity):
             self._arm_game_timer(transport, self._game_due or identity)
+
+    @property
+    def floor(self) -> asyncio.Lock:
+        """Held by whatever is speaking."""
+        return self._floor
 
     def has_more_to_hear(self, identity: str) -> bool:
         """``identity`` is talking, or has said something this call has not answered yet, after the turn being handled."""
@@ -1094,10 +1100,11 @@ class VoiceCore:
                 await e.abort(cancelled=False)
             raise
 
-    async def _person(self, who: Speaker, utt: bytes) -> Speaker:
+    async def _person(self, who: Speaker, utt: bytes, text: str) -> Speaker:
         """Whose turn this is, for a microphone that several people share. From here on the conversation is theirs."""
         assert self._person_picker is not None
-        account = await self._person_picker.pick(utt)
+        picker: Any = self._person_picker
+        account = await (picker.pick(utt, text=text) if getattr(picker, "accepts_text", False) else picker.pick(utt))
         person = self._speakers.get(account.lower())
         if person is None:
             raise RuntimeError("the voice belongs to an account that is not in this room")
@@ -1143,6 +1150,8 @@ class VoiceCore:
         if verdict.action in ("ack", "closed"):
             if verdict.action == "closed":
                 self._rest.pop(who.identity, None)  # "stop" dismisses the held rest of a long reply
+                if callable(closed := getattr(self._brain, "window_closed", None)):
+                    closed(who.identity)
             if verdict.action == "ack" and self.has_more_to_hear(who.identity):  # "Librarian ... turn on": no "Yes?" over it
                 self._ack_owed[who.identity] = verdict.text
             else:
@@ -1153,7 +1162,7 @@ class VoiceCore:
             return "wake" if verdict.action == "ack" else "window_closed"
         text = verdict.text
         if self._person_picker is not None:
-            who = await self._person(who, utt)
+            who = await self._person(who, utt, text)
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.

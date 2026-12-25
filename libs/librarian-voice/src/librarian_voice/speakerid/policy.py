@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import enum
-from collections.abc import Mapping
+import fcntl
+import os
+import tempfile
+import zipfile
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
@@ -142,38 +147,79 @@ def assert_outside_git(path: Path) -> Path:
     return p
 
 
+MAX_PRINTS, MAX_PRACTICE_PRINTS = 8, 3  # per voice: learned on purpose, and from what somebody happened to say
+
+
 @dataclass
 class ProfileStore:
-    """Mean-embedding profiles. ``roles`` maps profile name -> Role."""
+    """A few mean embeddings per voice: one for each time it was learned. ``roles`` maps profile name -> Role."""
 
     roles: dict[str, Role] = field(default_factory=dict[str, Role])
-    _centroids: dict[str, np.ndarray] = field(default_factory=dict[str, np.ndarray])
+    _prints: dict[str, list[tuple[np.ndarray, bool]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool]]])  # (mean, from practice), the newest last
 
-    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray]) -> None:
+    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False) -> None:
+        """``add``: beside what is known of this voice (another microphone makes it sound different), not in its place.
+        ``practice``: learned from what they happened to say. Such a print never pushes out one that was learned on purpose."""
         if not embeddings:
             raise ValueError("enrolment needs at least one embedding")
         self.roles[name] = role
-        self._centroids[name] = _unit(np.mean([_unit(e) for e in embeddings], axis=0))
+        prints = [*(self._prints.get(name, []) if add else []), (_unit(np.mean([_unit(e) for e in embeddings], axis=0)), practice)]
+        self._prints[name] = [*[p for p in prints if not p[1]][-MAX_PRINTS:], *[p for p in prints if p[1]][-MAX_PRACTICE_PRINTS:]]
+
+    def forget(self, name: str) -> None:
+        del self.roles[name], self._prints[name]
+
+    def replace(self, name: str, other: ProfileStore) -> None:
+        """What ``other`` knows of this voice, in place of what is known here."""
+        self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
 
     def scores(self, emb: np.ndarray) -> dict[str, float]:
-        return {n: cosine(c, emb) for n, c in self._centroids.items()}
+        return {n: max(cosine(c, emb) for c, _ in prints) for n, prints in self._prints.items()}
 
     def save(self, path: Path) -> None:
+        """In one step: whoever reads it meanwhile gets the old file or the new one. Readable by this user only."""
         p = assert_outside_git(path)
         if p.suffix != ".npz":  # np.savez would append it silently and load() would then miss the file
             p = p.with_name(p.name + ".npz")
         p.parent.mkdir(parents=True, exist_ok=True)
-        names = sorted(self._centroids)
-        np.savez(p, names=np.array(names), roles=np.array([self.roles[n].value for n in names]),
-                 vecs=np.stack([self._centroids[n] for n in names]) if names else np.zeros((0, 1)))
+        rows = [(n, c, practice) for n in sorted(self._prints) for c, practice in self._prints[n]]
+        fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
+        try:
+            with os.fdopen(fd, "wb") as f:
+                np.savez(f, names=np.array([n for n, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _ in rows]),
+                         vecs=np.stack([c for _, c, _ in rows]) if rows else np.zeros((0, 1)), practice=np.array([x for _, _, x in rows], dtype=bool))
+            os.replace(name, p)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: Path) -> "ProfileStore":
-        z = np.load(Path(path).expanduser(), allow_pickle=False)
+        """ValueError or KeyError: not a voice file, or a damaged one."""
         s = cls()
-        for n, r, v in zip(z["names"], z["roles"], z["vecs"], strict=True):
-            s.roles[str(n)], s._centroids[str(n)] = Role(str(r)), v
+        try:
+            with np.load(Path(path).expanduser(), allow_pickle=False) as z:
+                practice = z["practice"] if "practice" in z.files else np.zeros(len(z["names"]), dtype=bool)
+                for n, r, v, x in zip(z["names"], z["roles"], z["vecs"], practice, strict=True):
+                    s.roles[str(n)] = Role(str(r))
+                    s._prints.setdefault(str(n), []).append((v, bool(x)))
+        except (zipfile.BadZipFile, EOFError) as e:
+            raise ValueError("the voice file is damaged") from e
         return s
+
+
+@contextmanager
+def changing(path: Path) -> Generator[ProfileStore]:
+    """The voices as they are saved now, saved again at the end: no other program, device or thread changes them meanwhile. Compute the
+    embeddings before. A missing file is an empty one."""
+    p = assert_outside_git(path)
+    if p.suffix != ".npz":  # as ``save`` names it
+        p = p.with_name(p.name + ".npz")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.with_name(p.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = ProfileStore.load(p) if p.exists() else ProfileStore()
+        yield store
+        store.save(p)
 
 
 def decide(scores: dict[str, float], roles: dict[str, Role], seconds: float, policy: Policy) -> Decision:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping
+from typing import Any
 
 from esphome_satellite.config import People
 from librarian_client.recording import check_recording_env
@@ -84,10 +85,12 @@ class RecordingPicker:
     """A ``PersonPicker`` that hands each request to the recorder together with whose it is, so that the two cannot be mixed up."""
 
     def __init__(self, picker: PersonPicker, recorder: Recorder) -> None:
-        self._picker, self._recorder = picker, recorder
+        self._picker: Any = picker
+        self._recorder = recorder
+        self.accepts_text = getattr(picker, "accepts_text", False)
 
-    async def pick(self, pcm: bytes) -> str:
-        account = await self._picker.pick(pcm)
+    async def pick(self, pcm: bytes, **words: str) -> str:
+        account = await self._picker.pick(pcm, **words)
         self._recorder.recognized(account, pcm)
         return account
 

@@ -7,9 +7,11 @@ person a wake word or a button stands for. Pure numpy; the embedder is injected.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 import numpy as np
 
@@ -44,9 +46,16 @@ class VoicePicker:
         self._policy, self._keep_s, self._clock = policy or Policy(), keep_s, clock
         self._short_s, self._short_threshold = short_s, short_threshold
         self._last: tuple[str, float] | None = None  # (voice, when) of the last one recognized for certain
+        self.certain = False  # the last turn was recognized by itself, not as a short reply that stays with who spoke before
+
+    def goes_on_from(self, before: VoicePicker) -> None:
+        """Takes the place of ``before``, whose voices changed: a short reply still belongs to who spoke last."""
+        if before._last is not None and before._last[0] in self._accounts:
+            self._last = before._last
 
     async def pick(self, pcm: bytes) -> str:
         """The account this utterance belongs to."""
+        self.certain = False
         try:
             return await asyncio.to_thread(self._pick, samples_of(pcm))
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
@@ -60,7 +69,7 @@ class VoicePicker:
         d = decide(scores, self._store.roles, seconds, self._policy)
         voice, why = d.label, d.reason
         if voice is not None:
-            self._last = (voice, now)
+            self._last, self.certain = (voice, now), True
         elif d.reason in ("too_short", "below_threshold") and seconds < self._short_s and self._sounds_like_last(scores, now):
             voice, why = max(scores, key=lambda n: scores[n]), "short_same_voice"
         else:
@@ -75,6 +84,51 @@ class VoicePicker:
         last = scores.get(self._last[0], -1.0)
         others = max((s for n, s in scores.items() if n != self._last[0]), default=-1.0)
         return last >= self._short_threshold and last > others and last - others >= self._policy.margin
+
+
+class SavedVoices:
+    """The picker for the voices in a file that other programs and devices change, too: a change counts from the next turn on.
+
+    ``make``: a picker for the voices known now. Whose voice is not in the file is not recognized; without a file that is everybody. While
+    the file is damaged, what was read last stays."""
+
+    def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker]) -> None:
+        self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
+        self._picker: VoicePicker | None = None
+        self.read()
+
+    def read(self) -> None:
+        """All or nothing."""
+        stamp = self._stamp_now()
+        store = ProfileStore() if stamp is None else ProfileStore.load(self._path)
+        known = {n: a for n, a in self._accounts.items() if n in store.roles}
+        picker = self._make(store, known) if known else None
+        if picker is not None and self._picker is not None:
+            picker.goes_on_from(self._picker)
+        self.store, self._picker, self._stamp, self.voice_of = store, picker, stamp, {a: n for n, a in known.items()}
+        log.info("%d of the %d people of this device have a saved voice", len(known), len(self._accounts))
+
+    def _stamp_now(self) -> bytes | None:
+        """What the file holds, not when it was written: two changes within one tick of the file system's clock have the same time."""
+        try:
+            return hashlib.sha256(self._path.read_bytes()).digest()
+        except FileNotFoundError:
+            return None
+
+    def refresh(self) -> None:
+        try:
+            if self._stamp_now() != self._stamp:
+                self.read()
+        except (OSError, ValueError, KeyError) as e:
+            log.error("the changed voice profiles cannot be read, the old ones stay: %s", type(e).__name__)
+
+    @property
+    def certain(self) -> bool:
+        return self._picker is not None and self._picker.certain
+
+    async def pick(self, pcm: bytes) -> str:
+        await asyncio.to_thread(self.refresh)
+        return self._unknown if self._picker is None else await self._picker.pick(pcm)
 
 
 def learn(store: ProfileStore, name: str, role: Role, clips: list[np.ndarray], embed: Embed) -> float:

@@ -23,7 +23,7 @@ from esphome_satellite.config import Config
 from esphome_satellite.device import Device
 from esphome_satellite.hearing import RecordingPicker, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
-from esphome_satellite.people import load_picker
+from esphome_satellite.people import introductions, load_picker
 from esphome_satellite.transport import EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
@@ -74,7 +74,11 @@ class Session:
         self._recordings = env.get(DIR_ENV)
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private,
                                                            people=cfg.people)
-        picker = picker or (load_picker(cfg.people) if cfg.people is not None else None)
+        if picker is None and cfg.people is not None:
+            if cfg.people.newcomers or cfg.people.still_learning:
+                picker = self._brain = introductions(cfg.people, self._brain)
+            else:
+                picker = load_picker(cfg.people)
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
         policy = ResetPolicy()
@@ -86,7 +90,7 @@ class Session:
             person_picker=picker,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
-        self.transport.on_cut = self.core.interrupt
+        self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
@@ -96,6 +100,7 @@ class Session:
             if detail == "start":
                 self.transport.turn_started()
             else:
+                self.transport.outcome = detail
                 self.transport.turn_ended()
         elif event == "person":
             self.transport.talking_with(detail)
