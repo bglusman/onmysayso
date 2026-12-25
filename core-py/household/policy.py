@@ -8,7 +8,7 @@ patterns 1 and 3); consumers take it as a required keyword-only argument.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import assert_never
 
 from librarian_memory.memory import MODES
@@ -27,6 +27,7 @@ class TurnDecision:
     person: str | None
     memory_zone: str | None = None
     context_private: bool = False
+    own_memory: bool = False  # a child whose household gave them a memory: what they said, and nobody else's
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -49,7 +50,21 @@ class TurnDecision:
     @property
     def own_private_reader(self) -> bool:
         """A teen reads their own private memory; an adult account lowered to teen for one turn does not."""
+        if self.own_memory:
+            return True
         return self.profile == ProfileName.TEEN and not self.lowered_adult
+
+    @property
+    def keeps_to_self(self) -> bool:
+        """What is said in this turn is stored for this person alone."""
+        return self.profile == ProfileName.TEEN or self.own_memory
+
+    def with_own_memory(self) -> TurnDecision:
+        """For a child's own account, in its own voice; anybody else stays as they are."""
+        if self.profile != ProfileName.CHILD or self.lowered or self.person is None:
+            return self
+        caps = self.access.caps | Cap.MEMORY_READ | Cap.MEMORY_WRITE
+        return replace(self, access=replace(self.access, caps=caps), own_memory=True)
 
     @property
     def private_turn(self) -> bool:

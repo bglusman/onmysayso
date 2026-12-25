@@ -165,7 +165,9 @@ class TurnMemoryView:
         open_items_fn: Callable[[], list[str]] | None = None,
         private_reader: str | None = None,
         private: bool = False,
+        own_only: bool = False,
     ) -> None:
+        self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
         self._private_reader = private_reader
         self._policy = policy
@@ -210,7 +212,7 @@ class TurnMemoryView:
             return []
         if (self._private or self._no_store) and _is_remote(self._policy):
             return []  # the query is what was just said: on a private turn it does not leave the house
-        return self._policy.search(query, self._viewer(viewer), scope=scope, limit=limit)
+        return self._policy.search(query, self._viewer(viewer), scope="person" if self._own_only else scope, limit=limit)
 
     def can_store(self, event: Event) -> bool:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
@@ -248,6 +250,7 @@ def memory_for_turn(
     open_items_fn: Callable[[], list[str]] | None = None,
     private_reader: str | None = None,
     private: bool = False,
+    own_only: bool = False,
 ) -> NoMemoryView | TurnMemoryView:
     """Build the memory view for one turn.
 
@@ -266,4 +269,5 @@ def memory_for_turn(
         open_items_fn=open_items_fn,
         private_reader=private_reader,
         private=private,
+        own_only=own_only,
     )

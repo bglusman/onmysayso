@@ -375,7 +375,7 @@ class HouseholdAgent(Agent):
             turn_id=turn_id,
             guest=guest,
             child=child,
-            person_visibility=decision.profile == ProfileName.TEEN,
+            person_visibility=decision.keeps_to_self,
         )
         home: HomeTool | None = getattr(self.assistant, "home", None)
         media: MediaTool | None = getattr(self.assistant, "media", None)
@@ -1417,6 +1417,11 @@ class HouseholdBrain:
                         if decision.person is not None and not decision.guest and not decision.lowered else None)
         if socratic_session is not None:
             socratic_session.ask_first = person_style is not None and person_style.ask_first
+        if person_style is not None and person_style.memory and _speaker_limit(privacy_hint) is None:
+            if mem_person is None or attested_acct or (self._roster is not None and mem_person == self._roster.by_name(decision.person)):
+                decision = decision.with_own_memory()
+            else:
+                log.warning("device %s is somebody else's in the people file than in the core's settings: no memory for the child", device.device_id)
 
         if rec is not None and rec.gateway:
             if acct is not None and decision.person is not None and not decision.guest:
@@ -1453,6 +1458,7 @@ class HouseholdBrain:
             no_store=no_store,
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
+            own_only=decision.own_memory,
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
@@ -1630,7 +1636,7 @@ class HouseholdBrain:
             return tool_since if sleeping else tool_since + self._cfg.wait_line_after_s - tool_spent
 
         def turn_visibility() -> str:
-            return "person" if decision.private_turn or decision.profile == ProfileName.TEEN or turn_log.private_context else "household"
+            return "person" if decision.private_turn or decision.keeps_to_self or turn_log.private_context else "household"
 
         def may_log() -> bool:
             """Whether memory would keep this turn. Asked at the end: a zone's answer depends on what the turn turned out to hold."""

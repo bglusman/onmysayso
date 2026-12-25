@@ -469,10 +469,11 @@ def _parse_recipes(raw: Any) -> RecipesConfig | None:
 
 @dataclass(frozen=True)
 class PersonStyle:
-    """How one person is talked to. A preference: it never grants or takes away a permission."""
+    """How one person is talked to. ``style`` and ``ask_first`` are preferences; only ``memory`` grants something."""
 
     style: str = ""  # added to the model's instructions, in the household's own words
     ask_first: bool = False  # ask what they think before telling them, until they turn it off for a while
+    memory: bool = False  # for a child, whose profile has none: remember what they say, for them alone
 
 
 @dataclass(frozen=True)
@@ -692,14 +693,16 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
             raise ValueError(f"people: {name!r} is not the person of any device or attested account")
         if not isinstance(spec, dict):
             raise ValueError(f"people.{name} must be an object")
-        if extra := set(spec) - {"style", "ask_first"}:
+        if extra := set(spec) - {"style", "ask_first", "memory"}:
             raise ValueError(f"people.{name}: unknown key(s): {sorted(extra)}")
         style, ask_first = spec.get("style", ""), spec.get("ask_first", False)
         if not isinstance(style, str) or len(style) > 1000:
             raise ValueError(f"people.{name}.style must be text of at most 1000 characters")
         if not isinstance(ask_first, bool):
             raise ValueError(f"people.{name}.ask_first must be boolean")
-        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first)
+        if not isinstance(memory := spec.get("memory", False), bool):
+            raise ValueError(f"people.{name}.memory must be boolean")
+        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first, memory=memory)
     return out
 
 
