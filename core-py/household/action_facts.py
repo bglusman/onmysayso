@@ -44,6 +44,7 @@ NO_ACTION_SCHEMA: dict[str, Any] = {"type": "function", "function": {
 CHOOSE = ("The user has not heard that yet, and nothing in the home was changed in this turn. If the user asked for something to be done, "
           "call the tool that does it now. If you are only talking or answering, call no_action: your words are then said as they are. "
           "Write no other text: it would not be heard. If you cannot call a tool, write just no_action.")
+_WITH_THE_TURN = frozenset({"set_timer", "cancel_timer"})  # done only when the turn completes (``timers.rollback``)
 CHOICE_TEXT_CHARS = 120  # a model that writes more than this instead of choosing is repeating itself
 ASKS = ('Classify the last thing a user said to a home assistant. Return only JSON: {"asks": "change"} if the user wants something in the home '
         'done, played or set, or a timer set or cancelled, {"asks": "state"} if the user asks or says what a device in the home is doing or was made to do, or what is left on a timer, or {"asks": "talk"} '
@@ -100,6 +101,7 @@ class TurnFacts:
     asked: bool = False  # the model was already made to choose
     changed: list[Changed] = field(default_factory=list)
     failed: list[_Failure] = field(default_factory=list)
+    _staged: list[Changed] = field(default_factory=list)  # of ``changed``: what is taken back when the turn breaks
 
     @classmethod
     def of(cls, command: str, phrases: Iterable[str]) -> TurnFacts:
@@ -126,9 +128,15 @@ class TurnFacts:
         self.called = self.called or isinstance(out, Changed) or (may_change(name, args) and not isinstance(out, Looked))
         if isinstance(out, Changed):
             self.changed.append(out)
+            if name in _WITH_THE_TURN:
+                self._staged.append(out)
         if not went_wrong(out):
             self.looked = True
             self.failed = [f for f in self.failed if not f.cleared_by(name, args, out, self.step)]
+
+    def rolled_back(self) -> None:
+        """The turn broke: its timers were not set or cancelled after all."""
+        self.changed = [c for c in self.changed if not any(c is s for s in self._staged)]
 
     def unproven(self, asks: str | None) -> str:
         """Instead of a reply that nothing stands behind. ``asks``: see ``ASKS``."""

@@ -52,7 +52,7 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, offered_tools,
+    ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, mcp_refusal, offered_tools,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
 from household.forget import Asked, ForgetRequest, only_assumed
@@ -65,6 +65,7 @@ from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
+from household.mcp_tools import AskedChange, McpHub, TurnMcp
 from household.listening import ListeningRequest, listening_directive, spoken_result
 from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
@@ -125,7 +126,9 @@ class _AssistantAdapter:
         last_devices: Callable[[Viewer], tuple[tuple[str, ...], bool]] = lambda viewer: ((), False),
         forgetting: ForgetRequest | None = None,
         speaker_voice: m.SpeakerVoice | None = None,
+        mcp: TurnMcp | None = None,
     ) -> None:
+        self.mcp = mcp
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
@@ -224,6 +227,7 @@ class _ConnState:
     delivery_owner: str | None = None
     delivery_account: str | None = None
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
+    asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -386,10 +390,11 @@ class HouseholdAgent(Agent):
         home: HomeTool | None = getattr(self.assistant, "home", None)
         media: MediaTool | None = getattr(self.assistant, "media", None)
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
+        mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
         if still_valid() and not cancel.is_set():
-            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes)
+            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp)
             names = {tool.name for tool in available}
             listing = None if socratic_starting or (game is not None and "questions_game" in names and game.active()) \
                 else skill_listing(command, names, socratic_available=socratic is not None)
@@ -405,6 +410,19 @@ class HouseholdAgent(Agent):
             turn_log.route["tools"], turn_log.must_hear = ["forget"], True
             yield reply
             return
+        if mcp is not None and mcp.awaits:
+            # The person heard every word of that call, so private content that this turn's prompt would hold is not in it.
+            asked_in = replace(decision, context_private=False)
+            on_tool(True)
+            try:
+                reply = mcp.answer(command, person=decision.person,
+                                   may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
+            finally:
+                on_tool(False)
+            if reply is not None:
+                turn_log.route["tools"], turn_log.must_hear = ["mcp"], True
+                yield reply
+                return
         # Neither is a plain "turn off the office lights": it answered "Turning off the office lights." and called nothing.
         def find(text: str, last: tuple[str, ...] = ()) -> list[HomeDevice]:
             """The devices ``text`` is about, with the rights ``dispatch_tool`` gives the home tool."""
@@ -423,7 +441,7 @@ class HouseholdAgent(Agent):
                 turn_log.acted_on = tuple(dict.fromkeys([*(turn_log.acted_on or ()), *acted]))
             elif name == "office_light" and not isinstance(out, Failed):
                 turn_log.acted_on = (OFFICE_LIGHT,)
-            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args):
+            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args) and not (mcp is not None and mcp.reads_only(name)):
                 turn_log.acted_on = ()
 
         switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
@@ -658,7 +676,7 @@ class HouseholdAgent(Agent):
                 and not (game is not None and game.active()) else "")
              + (" When describing games, use this description. " + GAME_DESCRIPTION
                 if game is not None and "questions_game" in {
-                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes)
+                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp)
                 } else "")
              + (f" {note}" if game is not None and "questions_game" in names and (note := game.paused_note()) else "")
              + (" " + extra if (extra := capability_prompt(names)) else "")
@@ -727,8 +745,12 @@ class HouseholdAgent(Agent):
             return asks, request if understood else ""
 
         def to_ask() -> bool:
-            """The core has something of its own to say about forgetting: what the model says of it is not to be relied on."""
-            return forgetting is not None and forgetting.has_line
+            """The core has a question of its own to put: what the model says of that is not to be relied on."""
+            return forgetting is not None and forgetting.has_line or mcp is not None and mcp.has_line
+
+        def only_asks(name: str) -> bool:
+            """This tool did nothing in this turn but lead to that question."""
+            return name == "forget" or mcp is not None and mcp.asked is not None and name == mcp.asked.name
 
         filler_done = told_started = False
         llm = order.pop(0)
@@ -741,13 +763,15 @@ class HouseholdAgent(Agent):
             if cancel.is_set() or not still_valid():
                 raise TurnCancelled("turn cancelled or identity withdrawn")
             last = step == self.max_steps - 1
+            if mcp is not None:
+                mcp.next_step()
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
             if last and step:
@@ -799,7 +823,7 @@ class HouseholdAgent(Agent):
                     if not facts.failed and not to_ask():
                         raise
                 calls, held, broke = [], "", True  # the core knows what failed and says so without the model
-                if to_ask() and not facts.failed and any(n != "forget" for n, _, _ in turn_log.tool_results):
+                if to_ask() and not facts.failed and not all(only_asks(n) for n, _, _ in turn_log.tool_results):
                     held = " ".join([*(f"{o.said[0].upper()}{o.said[1:]}." for o in facts.changed), "I couldn't finish the rest."])
 
             finally:
@@ -810,8 +834,8 @@ class HouseholdAgent(Agent):
             step += 1
             chose = any(c["name"] == NO_ACTION for c in calls) or draft is not None and not calls and declines(held)
             calls = [c for c in calls if c["name"] != NO_ACTION]
-            if to_ask() and (calls or all(n == "forget" for n, _, _ in turn_log.tool_results)):
-                held, facts.asked = "", facts.asked or not calls  # it can only be about forgetting, and the core says that itself
+            if to_ask() and (calls or all(only_asks(n) for n, _, _ in turn_log.tool_results)):
+                held, facts.asked = "", facts.asked or not calls  # it can only be about that, and the core says it itself
             if not calls and facts.must_choose and held.strip() and not facts.failed and not classified:
                 classified, (asks, request) = True, what_is_asked(llm)
                 if request and step < self.max_steps - 1:
@@ -907,7 +931,10 @@ class HouseholdAgent(Agent):
                 if all(isinstance(o, Outcome) for o in others):
                     break  # nothing else to answer
 
-        if forgetting is not None and to_ask():
+        if mcp is not None and mcp.has_line:
+            turn_log.must_hear = mcp.put = True
+            yield from out_loud(mcp.line(after_words=bool(facts.spoken.strip())), first=True)
+        if forgetting is not None and forgetting.has_line:
             turn_log.must_hear = forgetting.put = True
             yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
         turn_log.route["steps"] = step
@@ -1008,6 +1035,7 @@ class HouseholdBrain:
             if media_cfg is not None else None)
         self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key, file=cfg.recipes.file) if cfg.recipes is not None else None
         self._recipe_cursors = RecipeCursors()
+        self._mcp: McpHub | None = McpHub(cfg.mcp, cfg.state_dir) if cfg.mcp is not None else None
         self._home_stop: threading.Event | None = None
         self._home_thread: threading.Thread | None = None
         self._program_limits: ProgramLimits | None = cfg.programs.to_limits() if cfg.programs is not None else None
@@ -1110,6 +1138,8 @@ class HouseholdBrain:
     async def startup(self) -> None:
         self.timers.start(asyncio.get_running_loop())
         self._expiry.start()
+        if self._mcp is not None:
+            self._mcp.start()
         if self._home is not None and self._home_stop is None:
             self._home_stop = threading.Event()
             self._home_thread = self._home.start_refresh(self._cfg.ha.home_refresh_s, stop=self._home_stop)
@@ -1118,7 +1148,7 @@ class HouseholdBrain:
 
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have (read-only calls)."""
-        problems = []
+        problems = [] if self._mcp is None else self._mcp.check()
         if self._media is not None:
             if self._media.config.music_backend != "none" and (p := self._media.check_music() or self._media.unchecked):
                 problems.append(f"media.music: {p}")
@@ -1133,6 +1163,8 @@ class HouseholdBrain:
         if self._background is not None:
             await asyncio.to_thread(self._background.shutdown)
         self.program_registry.cancel_all()
+        if self._mcp is not None:
+            await asyncio.to_thread(self._mcp.stop)
         self._expiry.stop()
         if self._home_stop is not None:
             self._home_stop.set()
@@ -1526,6 +1558,11 @@ class HouseholdBrain:
         # Whatever is said now, and by whom, that question is over. It is answered from where it was asked: the same person, zone and rights.
         asked_before, state.asked_to_forget = state.asked_to_forget, None
         forgetting = ForgetRequest(asked_before[1] if asked_before is not None and asked_before[0] == history_key else None)
+        change_before, state.asked_to_change = state.asked_to_change, None
+        turn_ends = time.monotonic() + self._cfg.turn_deadline_s
+        turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
+                           seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
+                           busy=lambda: forgetting.has_line) if self._mcp is not None else None
         # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
@@ -1556,6 +1593,7 @@ class HouseholdBrain:
             books_offered=history.just_offered_books(),
             last_devices=history.last_devices,
             forgetting=forgetting,
+            mcp=turn_mcp,
             speaker_voice=voice,
         )
         if turn_programs is not None and self._background is not None:
@@ -1565,7 +1603,7 @@ class HouseholdBrain:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
                 out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
-                out.programs = out.questions = out.listening = out.forgetting = None
+                out.programs = out.questions = out.listening = out.forgetting = out.mcp = None
                 return out
 
             def decide_now() -> TurnDecision | None:
@@ -1670,6 +1708,19 @@ class HouseholdBrain:
         def turn_visibility() -> str:
             return "person" if decision.private_turn or decision.keeps_to_self or turn_log.private_context else "household"
 
+        def changes_made() -> str:
+            changed = turn_log.facts.changed if turn_log.facts is not None else []
+            return " ".join(f"{o.said[0].upper()}{o.said[1:].rstrip('.')}." for o in changed if o.said)
+
+        def kept(reply: str, note: str = "") -> str:
+            """What later prompts repeat of this turn's reply: not what an MCP server said, which is untrusted. ``note``: what became of a
+            turn that was cut short."""
+            whole = reply if note in reply else f"{reply} {note}".lstrip()
+            if turn_mcp is None:
+                return whole
+            note = note or (turn_log.facts.report() if turn_log.facts is not None else "") or changes_made()  # a report holds both
+            return turn_mcp.kept(whole, [note] if note else [])
+
         def may_log() -> bool:
             """Whether memory would keep this turn. Asked at the end: a zone's answer depends on what the turn turned out to hold."""
             return storable and memory_view.can_store(
@@ -1747,6 +1798,8 @@ class HouseholdBrain:
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
             if outcome != "complete" or not still_valid():
                 device_timers.rollback()
+                if turn_log.facts is not None:
+                    turn_log.facts.rolled_back()
             else:
                 device_timers.commit()
             if not finished:
@@ -1765,11 +1818,18 @@ class HouseholdBrain:
             state.active_program_keys.discard(prog_key)
             self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
-            if outcome != "complete" and turn_log.facts is not None and chunks and still_valid():
-                note = turn_log.facts.report(turn_log.running)
-                if note and note not in "".join(chunks):
+            # So must it after a change that was sent to an MCP server, also when nothing was said yet.
+            changing = turn_mcp is not None and turn_mcp.changing
+            if outcome != "complete" and still_valid() and (chunks or changing):
+                said = "".join(chunks).strip()
+                sent = turn_mcp.sent if turn_mcp is not None else ""
+                running = turn_log.running
+                if running is not None and turn_mcp is not None and turn_mcp.reads_only(running[0]):
+                    running = None  # it changes nothing
+                note = sent or (turn_log.facts.report(running) if turn_log.facts is not None else "") or (changes_made() if changing else "")
+                if note and (changing or note not in said):
                     history.add(HistoryTurn(
-                        user_text=text, reply_text=f"{''.join(chunks).strip()} {note}", said_by=agent_user,
+                        user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices, storable=loggable))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
@@ -1800,9 +1860,11 @@ class HouseholdBrain:
             return
         if forgetting.put and forgetting.asked is not None and history_key is not None:
             state.asked_to_forget = history_key, forgetting.asked
+        if turn_mcp is not None and turn_mcp.put and turn_mcp.asked is not None and history_key is not None:
+            state.asked_to_change = history_key, turn_mcp.asked
         history.add(HistoryTurn(
             user_text=text,
-            reply_text=reply_text,
+            reply_text=kept(reply_text),
             said_by=said_by,
             visibility=vis,
             no_store=no_store,
@@ -1811,7 +1873,7 @@ class HouseholdBrain:
             devices=turn_log.devices,
             storable=loggable,
         ))
-        if storable and still_valid() and not forgetting.quiet:
+        if storable and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
             memory_view.append(Event(
                 session_id=state.session_id,
                 said_by=said_by,

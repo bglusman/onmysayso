@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from librarian_memory.memory import MODES
 from librarian_programs.types import DEFAULT_LIMITS, ProgramLimits
@@ -25,6 +26,7 @@ from librarian_tools.media import MediaConfig
 from librarian_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
 
+from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
 from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
@@ -501,6 +503,7 @@ class HouseholdConfig:
     debug: DebugConfig = field(default_factory=DebugConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
+    mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
 
     def web_devices(self) -> dict[str, Device]:
@@ -690,6 +693,114 @@ def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAcco
     return out
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SECRET_WORDS = frozenset({"PASSWORD", "PASSWD", "PASS", "TOKEN", "SECRET", "KEY", "APIKEY"})
+
+
+def _keys(raw: Any, allowed: set[str], *, name: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} must be an object")
+    if extra := set(raw) - allowed:
+        raise ValueError(f"{name}: unknown key(s): {sorted(extra)}")
+    return raw
+
+
+def _bool(raw: dict[str, Any], key: str, default: bool, *, name: str) -> bool:  # noqa: FBT001 - the default of a config key
+    if not isinstance(value := raw.get(key, default), bool):
+        raise ValueError(f"{name}.{key} must be boolean")
+    return value
+
+
+def _parse_mcp_users(raw: Any, *, name: str, known: set[str]) -> Users:
+    if raw in (Who.ADULTS.value, Who.FAMILY.value):
+        return Users(Who(raw))
+    if not isinstance(raw, list) or not raw or not all(isinstance(p, str) for p in raw):
+        raise ValueError(f'{name}.who must be "adults", "family", or a list of people')
+    if unknown := set(raw) - known:
+        raise ValueError(f"{name}.who: not the person of any device or attested account: {sorted(unknown)}")
+    return Users(Who.NAMED, frozenset(raw))
+
+
+def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpServerConfig:
+    raw = _keys(raw, {"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools"}, name="mcp server")
+    server = raw.get("name")
+    if not isinstance(server, str) or not re.fullmatch(r"[a-z][a-z0-9]*(_[a-z0-9]+)*", server) or len(server) > 24:
+        raise ValueError("an mcp server's name must be lowercase words joined by single underscores, at most 24 characters")
+    name = f"mcp server {server}"
+    outside = _bool(raw, "outside", True, name=name)
+    command, url, env = raw.get("command"), raw.get("url"), dict[str, str]()
+    if (command is None) == (url is None):
+        raise ValueError(f"{name} needs either command (a list) or url")
+    token = None
+    if url is not None:
+        if raw.get("env") is not None or raw.get("env_from") is not None:
+            raise ValueError(f"{name}: env and env_from are for a command")
+        try:
+            parts = urlsplit(url) if isinstance(url, str) else None
+            ok = parts is not None and parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0 and url.isascii() and url.isprintable() and " " not in url
+        except ValueError:
+            parts, ok = None, False
+        if not ok or parts is None:
+            raise ValueError(f"{name}.url must be an http(s) URL")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError(f"{name}.url must not hold a password: use token_env")
+        if outside and parts.scheme != "https":
+            raise ValueError(f"{name}.url must be https for a server outside the house (outside: false says that it is inside)")
+        token = _secret({"token_env": raw.get("token_env")}, "token", "token_env", name=name, environ=environ)
+    else:
+        if raw.get("token_env") is not None:
+            raise ValueError(f"{name}: token_env is for a url; use env_from for a command")
+        if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
+            raise ValueError(f"{name}.command must be a list: the program and its arguments")
+        plain, secret = raw.get("env") or {}, raw.get("env_from") or {}
+        for part in (plain, secret):
+            if not isinstance(part, dict) or not all(_ENV_NAME.fullmatch(k) and isinstance(v, str) for k, v in part.items()):
+                raise ValueError(f"{name}: env maps variable names to values, and env_from to the names of the core's own variables")
+        if named := sorted(k for k in plain if _SECRET_WORDS & set(k.upper().split("_"))):
+            raise ValueError(f"{name}.env: {named} looks like a secret: name the variable that holds it in env_from")
+        env = {**plain, **{k: _secret({"v_env": v}, "v", "v_env", name=f"{name}.env_from {k}", environ=environ) or "" for k, v in secret.items()}}
+    tools_raw = raw.get("tools")
+    if not isinstance(tools_raw, dict):
+        raise ValueError(f"{name}.tools must map the name of each allowed tool to its settings ({{}} for the defaults)")
+    tools = []
+    for tool, settings in tools_raw.items():
+        where = f"{name}.tools.{tool}"
+        settings = _keys(settings, {"changes", "ask_first", "who", "description"}, name=where)
+        offered_as = f"{server}__{tool.replace('.', '_')}"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", tool) or len(offered_as) > 64:
+            raise ValueError(f"{where}: a tool's name may have letters, digits, '_', '-' and '.', and 64 characters with the server's name")
+        changes = _bool(settings, "changes", True, name=where)
+        if not changes and "ask_first" in settings:
+            raise ValueError(f"{where}.ask_first is for a tool that changes something")
+        description = settings.get("description", "")
+        if not isinstance(description, str) or len(description) > 1000:
+            raise ValueError(f"{where}.description must be text of at most 1000 characters")
+        tools.append(McpToolConfig(name=tool, offered_as=offered_as, changes=changes, ask_first=_bool(settings, "ask_first", True, name=where),
+                                   users=_parse_mcp_users(settings.get("who", raw.get("who", Who.ADULTS.value)), name=where, known=known),
+                                   description=description.strip()))
+    return McpServerConfig(name=server, tools=tuple(tools), command=tuple(command or ()), env=env, url=url or "", token=token, outside=outside,
+                           timeout_s=_positive_float(raw.get("timeout_s", DEFAULT_TIMEOUT_S), f"{name}.timeout_s"))
+
+
+def _parse_mcp(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpConfig | None:
+    if raw is None:
+        return None
+    raw = _keys(raw, {"servers", "max_tools"}, name="mcp")
+    if not isinstance(raw.get("servers"), list):
+        raise ValueError("mcp.servers must be a list")
+    servers = tuple(_parse_mcp_server(s, known=known, environ=environ) for s in raw["servers"])
+    if len({s.name for s in servers}) != len(servers):
+        raise ValueError("mcp.servers: two servers have the same name")
+    names = [t.offered_as for s in servers for t in s.tools]
+    if len(set(names)) != len(names):
+        raise ValueError("mcp.servers: two tools would have the same name")
+    most = _positive_int(raw.get("max_tools", DEFAULT_MAX_TOOLS), "mcp.max_tools")
+    if len(names) > most:
+        raise ValueError(f"mcp.servers allow {len(names)} tools and mcp.max_tools is {most}: a small model gets worse with every tool it is "
+                         "offered. Allow fewer, or raise max_tools and try it out")
+    return McpConfig(servers) if servers else None
+
+
 def _parse_language(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -784,8 +895,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
             attested_accounts=attested,
         ))
 
-    people = _parse_people(raw.get("people"), known={d.user for d in devices if d.user}
-                           | {a.person for d in devices for a in d.attested_accounts.values()})
+    everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
+    people = _parse_people(raw.get("people"), known=everybody)
+    mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
     hosted_raw = raw.get("hosted")
@@ -842,6 +954,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         programs=programs,
         media=media,
         recipes=recipes,
+        mcp=mcp,
         wait_line_after_s=wait_line_after_s,
         language=language,
         people=people,

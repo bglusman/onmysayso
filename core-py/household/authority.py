@@ -28,9 +28,12 @@ from librarian_tools.recipes import RECIPE_TOOL, RecipeTool
 from librarian_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
+from household.mcp_config import McpServerConfig, McpToolConfig, Who
+
 if TYPE_CHECKING:
     from household.forget import ForgetRequest
     from household.listening import ListeningRequest
+    from household.mcp_tools import McpOffer, TurnMcp
     from household.policy import TurnDecision
     from household.questions import RoomQuestions
 
@@ -225,6 +228,41 @@ def may_set_listening(decision: TurnDecision) -> bool:
             and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
 
 
+def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision) -> str | None:
+    """Why this turn may not use this tool of an MCP server; None: it may. Asked when offering AND when dispatching.
+
+    The core cannot see what a server keeps, so a private turn uses none. The config says who may use a tool, and the turn's own
+    limits still hold: nothing of a child leaves the house, a teen has no egress, and only who may control devices changes things."""
+    if decision.private_turn:
+        return "refused: tools of other programs are not available on a private or off-the-record turn"
+    if decision.guest or decision.person is None or decision.lowered:
+        return "refused: this tool is only for people who are recognized"
+    match tool.users.who:
+        case Who.ADULTS:
+            may = decision.profile is ProfileName.ADULT
+        case Who.FAMILY:
+            may = decision.profile in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.CHILD)
+        case Who.NAMED:
+            may = decision.person in tool.users.people
+        case _:
+            assert_never(tool.users.who)
+    if not may or (server.outside and decision.child):
+        return "refused: this person may not use this tool"
+    if not decision.allows((Cap.WEB_EGRESS if server.outside else Cap.LOCAL_ANSWER) | (Cap.DEVICE_CONTROL if tool.changes else Cap.NONE)):
+        return "refused: this tool is not permitted for this turn"
+    if server.outside and decision.holds_private:
+        return REFUSED_PRIVATE_NETWORK
+    return None
+
+
+_ONLY_TELLS = frozenset({"get_time", "weather"})  # by name: a new tool is closed until somebody has thought about it
+
+
+def _closed_by_data(name: str, mcp: TurnMcp | None) -> bool:
+    """An MCP server's text is before the model: what it asks for now may be that text's idea, so it only gets what is harmless."""
+    return mcp is not None and bool(mcp.closed_by) and name not in _ONLY_TELLS
+
+
 @dataclass(frozen=True)
 class ProgramTerms(ProgramLimits):
     """The limits of a turn's programs, and what else the model is told about them: see ``program_schema``."""
@@ -257,9 +295,10 @@ def offered_tools(
     listening: ListeningRequest | None = None,
     media: MediaTool | None = None,
     recipes: RecipeTool | None = None,
-) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer]:
+    mcp: TurnMcp | None = None,
+) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer]:
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
-    out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer] = [
+    out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer] = [
         t for t in offered(decision.holds_private, decision.child)
         if decision.allows(cap_for_tool(t.name)) and not (decision.private_turn and t.name in TIMER_TOOLS)
     ]
@@ -277,6 +316,9 @@ def offered_tools(
         out.append(_MediaOffer(media))
     if recipes is not None and not decision.holds_private and not decision.child and decision.allows(cap_for_tool(RECIPE_TOOL)):
         out.append(_RecipeOffer(recipes))
+    if mcp is not None:
+        out = [t for t in out if not _closed_by_data(t.name, mcp)]
+        out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision) is None]
     return out
 
 
@@ -310,6 +352,15 @@ def _checked_dispatch(
     name: str, args: dict[str, Any], ctx: ToolContext, *, decision: TurnDecision, still_valid: Callable[[], bool],
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
+    mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
+    if mcp is not None and (spec := mcp.spec(name)) is not None:
+        if (refusal := mcp_refusal(*spec, decision=decision)) is not None:
+            return refusal
+        if not still_valid():
+            return "refused: speaker identity was withdrawn"
+        return mcp.run(name, args, person=decision.person or "")
+    if mcp is not None and _closed_by_data(name, mcp):
+        return mcp.closed()
     if name == "questions_game":
         if not decision.allows(cap_for_tool(name)):
             return f"refused: {name} is not permitted for this turn"
@@ -403,6 +454,8 @@ def _checked_dispatch(
         forgetting: ForgetRequest | None = getattr(ctx.assistant, "forgetting", None)
         if forgetting is None:  # a program that goes on after its turn: nobody is there to say yes
             return Failed("refused: forgetting needs the person's yes, so it is only possible in a conversation", "I have to ask you before I forget anything")
+        if mcp is not None and mcp.has_line:
+            return Failed("refused: the person can only be asked about one change at a time", "I can only ask you about one change at a time")
         return forgetting.run(args, ctx)
     if name == "set_timer" and decision.holds_private and args.get("label"):
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.

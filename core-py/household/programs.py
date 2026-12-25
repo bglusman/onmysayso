@@ -254,6 +254,9 @@ class CoreHostTools:
         """Execute a nested tool call through ``dispatch_tool`` using the turn's own ``ToolContext``."""
         if name == PROGRAM_TOOL:
             return "refused: run_program cannot call itself"
+        mcp = getattr(self._ctx.assistant, "mcp", None)
+        if mcp is not None and mcp.spec(name) is not None:  # their answers are data that no program may act on
+            return Failed("refused: a program cannot use this tool")
         if name == HOME_TOOL:
             self.requests.add(str(args.get("request")))
         later = self._job.later if self._job is not None else None

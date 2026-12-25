@@ -32,6 +32,7 @@ def skill_listing(text: str, available: Iterable[str], *, socratic_available: bo
                            "show your skills", "what are you able to do"):
         return None
     descriptions = [label for group, label in _GROUPS if names & group]
+    descriptions += sorted({f"use {name.partition('__')[0].replace('_', ' ')}" for name in names if "__" in name})  # MCP servers
     parts = ["I can " + ", ".join(descriptions) + "."] if descriptions else []
     if "questions_game" in names:
         parts.append(GAME_DESCRIPTION)
