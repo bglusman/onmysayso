@@ -430,7 +430,7 @@ def test_seed_applied_once_and_filtered_by_roster_guest_and_zone_readers(tmp_pat
         # Roster person in readers (alice) finds the seeded fact through memory_search.
         alice_dec = decide_turn(ceiling="adult", user="alice", mode="normal", guest_hint=False)
         alice_view = memory_for_turn(
-            home_policy, ConnectionHistory(), session_id="s-a", access=alice_dec.access, no_store=False, guest=False
+            home_policy, ConnectionHistory(), unsure_whose=False, session_id="s-a", access=alice_dec.access, no_store=False, guest=False
         )
         alice_ctx = ToolContext(None, alice_view, "alice", "s-a")  # type: ignore[arg-type]
         out_alice = dispatch_tool("memory_search", {"query": "heirloom tomatoes"}, alice_ctx, decision=alice_dec)
@@ -439,7 +439,7 @@ def test_seed_applied_once_and_filtered_by_roster_guest_and_zone_readers(tmp_pat
         # Guest gets refused at tool dispatch AND returns nothing from policy search.
         guest_dec = decide_turn(ceiling="adult", user="alice", mode="normal", guest_hint=True)
         guest_view = memory_for_turn(
-            home_policy, ConnectionHistory(), session_id="s-g", access=guest_dec.access, no_store=False, guest=True
+            home_policy, ConnectionHistory(), unsure_whose=False, session_id="s-g", access=guest_dec.access, no_store=False, guest=True
         )
         guest_ctx = ToolContext(None, guest_view, "guest", "s-g", guest=True)  # type: ignore[arg-type]
         out_guest = dispatch_tool("memory_search", {"query": "heirloom tomatoes"}, guest_ctx, decision=guest_dec)
@@ -449,7 +449,7 @@ def test_seed_applied_once_and_filtered_by_roster_guest_and_zone_readers(tmp_pat
         # Another roster person NOT in home.readers (bob) gets nothing even with scope="household".
         bob_dec = decide_turn(ceiling="adult", user="bob", mode="normal", guest_hint=False)
         bob_view = memory_for_turn(
-            home_policy, ConnectionHistory(), session_id="s-b", access=bob_dec.access, no_store=False, guest=False
+            home_policy, ConnectionHistory(), unsure_whose=False, session_id="s-b", access=bob_dec.access, no_store=False, guest=False
         )
         bob_ctx = ToolContext(None, bob_view, "bob", "s-b")  # type: ignore[arg-type]
         out_bob = dispatch_tool(

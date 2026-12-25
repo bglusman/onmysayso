@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
+import numpy as np
 import pytest
+from esphome_satellite import people
 from esphome_satellite.hearing import Recorder
 from esphome_satellite.replay import Run, load_requests, load_runs, replay
 from espfakes import FakeDevice, Stt, Tts, config, noise, until
 from librarian_client.settings import ConfigError
+from librarian_voice.speakerid.policy import ProfileStore, Role
 from librarian_voice.transport import EnergyVad
 from test_session import SPEECH, TWO, running
 
@@ -37,6 +41,21 @@ async def test_a_recording_is_heard_again_by_the_same_people_and_compared(tmp_pa
     assert differ == 0
     then[0]["heard"] = "lamp off"
     assert await replay(config(wake_words=TWO), runs[:1], before=then, stt=Stt("lamp on"), say=lines.append, **PARTS) == 1
+
+
+@pytest.mark.parametrize("later_s, whose", [(5, "k-alex"), (3600, "k-someone")])  # the pause between them counts as it did live
+async def test_a_replay_gives_a_weak_turn_to_the_person_before_as_the_live_run_does(tmp_path, monkeypatch, later_s, whose):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    marks = [np.array([1.0, 0.0]), np.array([0.35, 0.94])]  # Alex, and then hardly
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: marks.pop(0) if len(marks) > 1 else marks[0])
+    runs = [replace(r, identity="k-someone", pcm=noise(2.0) + bytes(32000 * 2)) for r in load_runs(await recorded(tmp_path / "raw", "one", "", "two")) if len(r.pcm) >= len(SPEECH)]
+    runs[1] = replace(runs[1], at=runs[0].at + later_s)
+    cfg = config(people={"profiles": str(tmp_path / "v.npz"), "unknown": "k-someone", "accounts": {"alex": "k-alex"}})
+    lines: list[str] = []
+    await replay(cfg, runs, stt=Stt("one", "two"), say=lines.append, **PARTS)
+    assert [line.split()[-1] for line in lines if " s  " in line] == ["k-alex", whose]
 
 
 async def test_a_replay_is_not_recorded_again(tmp_path, monkeypatch):

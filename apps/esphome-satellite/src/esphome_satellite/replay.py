@@ -106,6 +106,8 @@ class _Recorded:
 class _Listener:
     """In place of the assistant and around the speech server: notes what reaches them."""
 
+    knows_voice_sessions = True  # as the core does, so that a turn gets the account it gets there
+
     def __init__(self, stt: Transcriber) -> None:
         self._stt, self.heard, self.asked, self.failed = stt, list[str](), list[str](), ""
 
@@ -138,14 +140,16 @@ async def replay(cfg: Config, runs: list[Run], *, before: list[dict[str, Any]] |
         raise ConfigError(f"the recording has {len(strangers)} account(s) that this configuration does not know")
     ear = _Listener(stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language))
     device = _Recorded(dict(cfg.wake_words))
+    then, began = 0.0, time.monotonic()  # when it was said, and since when it is said again: pauses are not waited for, but they count
     env = {k: v for k, v in os.environ.items() if k != DIR_ENV}  # a replay is not recorded again
-    session = Session(cfg, environ=env, stt=ear, brain=ear, stand_in=device, **parts)
+    session = Session(cfg, environ=env, stt=ear, brain=ear, stand_in=device, clock=lambda: then + time.monotonic() - began, **parts)
     task, bad = asyncio.create_task(session.run()), 0
     try:
         for run, following in zip(runs, [*runs[1:], None], strict=True):
             ear.heard.clear()
             ear.asked.clear()
             ear.failed = ""
+            then, began = run.at, time.monotonic()
             ended = await device.hear(run)
             say(f"{datetime.fromtimestamp(run.at):%H:%M:%S}  {len(run.pcm) / 2 / SAMPLE_RATE:4.1f} s  {session.transport.speaker.identity}")
             if ear.failed:

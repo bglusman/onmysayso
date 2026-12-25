@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -50,8 +51,9 @@ class SileroFrames:
 class Session:
     def __init__(self, cfg: Config, *, environ: Mapping[str, str] | None = None, stt: Transcriber | None = None,
                  tts: Synthesizer | None = None, picker: PersonPicker | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
-                 loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, stand_in: Any = None, **device: Any) -> None:
-        """``stand_in``: used in place of the device (a replay)."""
+                 loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, stand_in: Any = None,
+                 clock: Callable[[], float] = time.monotonic, **device: Any) -> None:
+        """``stand_in``: used in place of the device (a replay). ``clock``: what a recognized voice is remembered by."""
         env = os.environ if environ is None else environ
         token = secret(cfg.core.token_env, env)
         if brain is None and token is None:
@@ -76,9 +78,9 @@ class Session:
                                                            people=cfg.people)
         if picker is None and cfg.people is not None:
             if cfg.people.newcomers or cfg.people.still_learning:
-                picker = self._brain = introductions(cfg.people, self._brain)
+                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
             else:
-                picker = load_picker(cfg.people)
+                picker = load_picker(cfg.people, self._brain, clock=clock)
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
         policy = ResetPolicy()

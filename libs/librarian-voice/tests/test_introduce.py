@@ -410,8 +410,15 @@ async def test_a_new_child_is_agreed_for_by_the_adult_and_saved_as_a_child(house
     house.more = {"children": ["sam"]}
     house.device = house.another()
     assert "Alex, if I may learn" in await house.say(ALEX, "Meet Sam. She's my daughter.")
+    await house.say(SAM, "What is on my calendar?", 1.2)
+    assert house.brain.people == ["k-someone"]  # right after the adult, and it is not the adult who speaks
     assert "Alex, if I may learn" in await house.say(SAM, "Yes.")
     assert "play" in await house.say(ALEX, "Yes, that's okay.")
+    await house.say(SAM, "This is private.", 1.2)
+    assert house.brain.people == ["k-someone"] * 2
+    for n in range(1, 4):
+        await house.say(SAM, "A story.", 1.2)
+        assert len(house.device._meeting.clips) == n and len(house.brain.people) == 2
     for _ in range(4):
         last = await house.say(SAM, "A story.")
     assert "I know your voice now" in last
@@ -452,7 +459,7 @@ async def test_a_forgotten_voice_is_not_taken_for_the_one_just_heard(learning):
     assert await learning.device.pick(sound(SAM - 0.4, 2)) == "k-sam"
     await learning.say(ALEX, "Forget Sam.")
     await learning.say(ALEX, "Yes.")
-    assert await learning.device.pick(sound(SAM - 0.4, 2)) == "k-someone"
+    assert await learning.device.pick(sound(SAM - 0.4)) == "k-someone"
 
 
 # -- whose voice, and whose yes ------------------------------------------------------------------------------------------------------
@@ -618,7 +625,7 @@ async def test_a_voice_gone_from_the_file_is_not_recognized_any_more(house):
 
 
 @sync
-async def test_a_short_reply_stays_with_its_speaker_when_the_voices_change(learning):
+async def test_a_session_goes_on_when_the_voices_change(learning):
     learning.device._still_learning = False
     learning.device._voices._make = lambda store, accounts: VoicePicker(embed, store, accounts, "k-someone", policy=Policy(threshold=0.9))
     learning.device._voices.read()
@@ -845,3 +852,134 @@ async def test_voices_saved_during_a_turn_do_not_change_how_it_was_known(learnin
     monkeypatch.setattr(learning.device, "_practise", saved_meanwhile)
     await learning.say(ALEX, "What time is it?")
     assert learning.device.known_by.how == "voice" and voices.certain
+
+
+def how(device, value, *, certain=False):
+    """The next turns are Alex's, known in this way."""
+    voices = device._voices
+
+    async def pick(pcm):
+        voices.certain, voices.known_by = certain, KnownBy(value, saved=("alex", "kid"))
+        return "k-alex"
+
+    voices.pick = pick
+
+
+@sync
+async def test_only_what_is_recognized_for_certain_is_learned_from(learning):
+    how(learning.device, "voice")
+    await learning.say(ALEX, "What time is it?")
+    assert not learning.device._practice
+    how(learning.device, "voice", certain=True)
+    await learning.say(ALEX, "What time is it?")
+    assert learning.device._practice["alex"].marks
+
+
+def session(device, nearest=""):
+    voices = device._voices
+
+    async def pick(pcm):
+        voices.certain, voices.known_by = False, KnownBy("session", nearest=nearest, saved=("alex", "kid"))
+        return "k-alex"
+
+    voices.pick = pick
+
+
+@sync
+async def test_a_session_turn_goes_on_is_not_learned_from_and_a_name_that_is_said_comes_first(learning):
+    session(learning.device)
+    assert await learning.say(NOBODY, "What time is it?") == "from the core" and learning.brain.people == ["k-alex"]
+    assert learning.device.known_by.how == "session" and not learning.device._practice
+    heard, real = [], learning.device._heard
+    learning.device._heard = lambda name, *args: (heard.append(name), real(name, *args))
+    for text in ("It's Alex.", "And another thing."):  # by the name, then by the voice that said it
+        await learning.say(ODD_ALEX, text)
+        assert learning.brain.people[-1] == "k-alex" and learning.device.known_by.how == "session"
+    assert learning.device._practice["alex"].until and not heard
+    await learning.say(KID, "It's Kid.", 1.2)
+    assert learning.brain.people[-1] == "k-kid" and learning.device.known_by.how == "name" and heard == ["kid"]
+
+
+@pytest.mark.parametrize("known", ["session", "session alex", "voice"])
+@pytest.mark.parametrize("children", [(), ("sam",)])
+@pytest.mark.parametrize("text, wanted", [("Meet Sam.", "Sam"), ("Meet Kid again.", "Kid"), ("Meet Sam again.", "Sam"), ("Meet Kid.", "Kid"), ("Meet Sam and Pat.", "Sam and Pat")])
+@sync
+async def test_an_introduction_needs_an_adult_recognized_by_that_very_turn(house, known, children, text, wanted):
+    house.more = {"children": children}
+    house.device, before = house.another(), saved(house)
+    if known == "voice":
+        how(house.device, "voice")  # together with what was said before
+    else:
+        session(house.device, known.partition(" ")[2])
+    line = await house.say(ALEX, text, 1.2)
+    assert house.device._meeting is None and saved(house) == before
+    ask = f"I would like you to meet {wanted}."
+    assert line.startswith("I need to hear a little more") and line.endswith(ask)
+    how(house.device, "voice", certain=True)
+    for said in (ask, text):
+        house.device._meeting = None
+        assert "Hi " in await house.say(ALEX, said, 3) and house.device._meeting is not None
+
+
+@sync
+async def test_an_unsure_session_turn_goes_on_as_that_person_and_cannot_ask_to_delete_a_voice(house):
+    await meet(house, "Meet Sam.", SAM)
+    session(house.device)
+    assert await house.say(NOBODY, "It's Alex.", 1.2) == "from the core"  # who it is taken for anyway
+    line = await house.say(NOBODY, "Forget Sam.", 1.2)
+    assert "a little more" in line and house.device._forgetting is None
+    session(house.device, "alex")  # sure enough to be asked back
+    assert "I can't undo it" in await house.say(ALEX, "Forget Sam.", 1.2) and house.device._forgetting == ("sam", "alex")
+    how(house.device, "voice", certain=True)
+    house.device._forgetting = None
+    assert "I can't undo it" in await house.say(ALEX, line.split("Please say: ")[1])
+
+
+@sync
+async def test_a_picker_that_introduces_says_whether_it_is_certain(learning):
+    await learning.say(ALEX, "What time is it?")
+    assert learning.device.certain
+    await learning.say(ODD_ALEX, "Hm.", 1.2)
+    assert learning.device.known_by.how == "session" and not learning.device.certain
+    how(learning.device, "voice", certain=True)
+    learning.device._only_said = True
+    assert not learning.device.certain
+
+
+@sync
+async def test_a_voice_is_learned_again_only_when_it_is_recognized_by_itself(house):
+    before = saved(house)
+    for nearest in ("alex", ""):
+        session(house.device, nearest)
+        assert "a little more" in await house.say(ALEX, "Learn my voice.", 2) and house.device._meeting is None
+    how(house.device, "voice")  # together with what was said before
+    assert "a little more" in await house.say(ALEX, "Learn my voice.", 2) and house.device._meeting is None and saved(house) == before
+    how(house.device, "voice", certain=True)
+    assert "Gladly" in await house.say(ALEX, "Could you please learn my voice better now.", 3)
+
+
+@sync
+async def test_an_unsure_yes_to_deleting_a_voice_is_asked_for_again(house):
+    await meet(house, "Meet Sam.", SAM)
+    await house.say(ALEX, "Forget Sam.")
+    assert "a little more" in await house.say(NOBODY, "Yes.", 1.2) and "sam" in ProfileStore.load(house.path).roles
+    assert "no longer know" in await house.say(ALEX, "Yes, delete Sam's voice.")
+
+
+@sync
+async def test_somebody_elses_name_ends_the_session(learning):
+    await learning.say(ALEX, "What time is it?")
+    picker = learning.device._voices._picker
+    assert picker._last[0] == "alex"
+    picker._policy = Policy(threshold=0.99)
+    picker._embed = lambda x: np.eye(8)[ALEX] * 0.5 + np.eye(8)[KID] * 0.8
+    learning.device._embed = picker._embed
+    await learning.say(KID, "It's Kid.", 1.2)
+    assert learning.brain.people[-1] == "k-kid" and picker._last is None
+
+
+@sync
+async def test_a_new_person_is_not_taken_for_the_one_who_introduces_them(house):
+    await house.say(ALEX, "Meet Sam.")
+    assert await house.device.pick(sound(SAM, 0.6)) == "k-someone"
+    assert "few questions" in await house.say(SAM, "Yes, you can learn my voice.", 1.2)

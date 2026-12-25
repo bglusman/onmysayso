@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
-from librarian_tools.agent import Agent
+from librarian_tools.agent import Agent, speaker_note
 
 
 def _prompt(viewer: Viewer) -> str:
@@ -28,6 +28,7 @@ def SpeakerVoice(how, why=None, nearest=None, saved=()):
     (SpeakerVoice("short_reply", saved=("alice", "bob")), "recognized just before"),
     (SpeakerVoice("name", saved=("alice", "bob")), "still learning how they sound"),
     (SpeakerVoice("none", "too_short", "bob", ("alice", "bob")), "too little was said to tell. It sounds most like Bob"),
+    (SpeakerVoice("session", nearest="alice", saved=("alice", "bob")), "you recognized them by their voice a moment ago"),
 ])
 def test_the_model_is_told_how_the_speaker_is_known_and_a_hosted_one_or_a_guest_gets_no_names(voice, says):
     def prompt(hosted, guest):
@@ -39,6 +40,17 @@ def test_the_model_is_told_how_the_speaker_is_known_and_a_hosted_one_or_a_guest_
     for other in (prompt(True, False), prompt(False, True)):
         assert says.partition(". It sounds")[0] in other
         assert "Alice" not in other and "Bob" not in other
+
+
+@pytest.mark.parametrize("voice, says, never", [
+    (SpeakerVoice("none", "too_short", None, ("alice",)), ["heard too little", "a full sentence", "never say that you have no voice saved"], []),
+    (SpeakerVoice("none", "too_short", "bob", ("alice", "bob")), ["you think it is Bob but are not sure. Then ask them to say a full sentence"], ["heard too little"]),
+    (SpeakerVoice("none", "not_alike", "bob", ("alice", "bob")), ["you think it is Bob but are not sure", "never say that you have no voice saved"], ["full sentence"]),
+    (SpeakerVoice("none", "nobody_saved"), ["no voice is saved on this device yet"], ["never say that you have no voice saved"]),
+])
+def test_an_unclear_voice_is_told_as_it_is(voice, says, never):
+    note = speaker_note(voice, names=True)
+    assert all(s in note for s in says) and not any(s in note for s in never)
 
 
 def test_a_prompt_that_may_go_to_a_hosted_model_leaves_the_name_out():

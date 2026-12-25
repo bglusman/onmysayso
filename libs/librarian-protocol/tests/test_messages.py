@@ -211,7 +211,7 @@ def test_reply_done_can_say_to_speak_it_verbatim():
         m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","verbatim":"yes"}')
 
 
-@pytest.mark.parametrize("voice", [m.SpeakerVoice("voice", saved=("alex", "sam")), m.SpeakerVoice("none", "not_alike", "alex"), m.SpeakerVoice("name")])
+@pytest.mark.parametrize("voice", [m.SpeakerVoice("voice", saved=("alex", "sam")), m.SpeakerVoice("none", "not_alike", "alex"), m.SpeakerVoice("name"), m.SpeakerVoice("session", nearest="alex")])
 def test_a_turn_says_how_the_speaker_is_known(voice):
     turn = m.TurnStart("t1", "text", text="hi", speaker=m.TurnSpeaker("@a:x", voice=voice))
     assert m.parse_client(m.encode(turn)) == turn

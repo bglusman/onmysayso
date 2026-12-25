@@ -200,19 +200,19 @@ def test_memory_view_enforces_read_write_authority_and_off_the_record(tmp_path: 
         adult_access = access_for_turn(ceiling="adult", user="Alice", guest_hint=False)
         child_access = access_for_turn(ceiling="child", user="Sam", guest_hint=False)
 
-        adult_view = memory_for_turn(policy, ConnectionHistory(), session_id="s1", access=adult_access, no_store=False, guest=False)
+        adult_view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s1", access=adult_access, no_store=False, guest=False)
         adult_view.append(Event(session_id="s1", said_by="Alice", kind="remember", text="garage code 4417", visibility="household"))
         adult_view.flush()
 
-        adult_view2 = memory_for_turn(policy, ConnectionHistory(), session_id="s2", access=adult_access, no_store=False, guest=False)
+        adult_view2 = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s2", access=adult_access, no_store=False, guest=False)
         assert "4417" in adult_view2.profile(Viewer("Alice", local=False, guest=False))
 
-        child_view = memory_for_turn(policy, ConnectionHistory(), session_id="s3", access=child_access, no_store=False, guest=False)
+        child_view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s3", access=child_access, no_store=False, guest=False)
         assert isinstance(child_view, NoMemoryView)
         assert child_view.profile(Viewer("Alice", local=True, guest=False)) == ""
         assert child_view.search("garage", Viewer("Alice", local=True, guest=False)) == []
 
-        otr_view = memory_for_turn(policy, ConnectionHistory(), session_id="s4", access=adult_access, no_store=True, guest=False)
+        otr_view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s4", access=adult_access, no_store=True, guest=False)
         otr_view.append(Event(session_id="s4", said_by="Alice", kind="remember", text="parrot zorblax", visibility="household"))
         otr_view.flush()
 
@@ -241,7 +241,7 @@ def test_child_and_guest_views_keep_connection_history_without_persistent_memory
             no_store=False,
             guest=False,
         ))
-        adult_view = memory_for_turn(policy, adult_history, session_id="s-adult", access=adult_access, no_store=False, guest=False)
+        adult_view = memory_for_turn(policy, adult_history, unsure_whose=False, session_id="s-adult", access=adult_access, no_store=False, guest=False)
         adult_view.append(Event(session_id="s-adult", said_by="Alice", kind="remember", text="garage code 4417", visibility="household"))
         adult_view.append(Event(session_id="s-adult", said_by="Alice", kind="utterance", text="I am planning a trip to Lisbon", visibility="household"))
         adult_view.flush()
@@ -256,7 +256,7 @@ def test_child_and_guest_views_keep_connection_history_without_persistent_memory
             guest=False,
         ))
         kid_viewer = Viewer("Sam", local=True, guest=False)
-        child_view = memory_for_turn(policy, kid_history, session_id="s-kid-1", access=child_access, no_store=False, guest=False)
+        child_view = memory_for_turn(policy, kid_history, unsure_whose=False, session_id="s-kid-1", access=child_access, no_store=False, guest=False)
         assert isinstance(child_view, NoMemoryView)
         assert child_view.profile(kid_viewer) == ""
         assert child_view.profile(Viewer("Alice", local=True, guest=False)) == ""
@@ -273,13 +273,13 @@ def test_child_and_guest_views_keep_connection_history_without_persistent_memory
 
         # A second connection has its own empty history and cannot see the first connection's turns.
         child_view_other_conn = memory_for_turn(
-            policy, ConnectionHistory(), session_id="s-kid-2", access=child_access, no_store=False, guest=False
+            policy, ConnectionHistory(), unsure_whose=False, session_id="s-kid-2", access=child_access, no_store=False, guest=False
         )
         assert child_view_other_conn.recent(kid_viewer) == []
 
         # Direct TurnMemoryView with child access also exposes only connection history, never persistent memory.
         direct_child_view = TurnMemoryView(
-            policy, kid_history, session_id="s-kid-1", access=child_access, no_store=False, guest=False
+            policy, kid_history, unsure_whose=False, session_id="s-kid-1", access=child_access, no_store=False, guest=False
         )
         assert direct_child_view.profile(kid_viewer) == ""
         assert direct_child_view.search("garage", kid_viewer, scope="household") == []
@@ -296,13 +296,13 @@ def test_child_and_guest_views_keep_connection_history_without_persistent_memory
             guest=True,
         ))
         guest_viewer = Viewer("household", local=True, guest=True)
-        guest_view = memory_for_turn(policy, guest_history, session_id="s-guest-1", access=guest_access, no_store=False, guest=True)
+        guest_view = memory_for_turn(policy, guest_history, unsure_whose=False, session_id="s-guest-1", access=guest_access, no_store=False, guest=True)
         assert isinstance(guest_view, NoMemoryView)
         assert guest_view.profile(guest_viewer) == ""
         assert guest_view.search("garage", guest_viewer, scope="household") == []
         assert [e.text for e in guest_view.recent(guest_viewer)] == ["what time is it in Rome", "It is afternoon in Rome."]
         guest_view_other_conn = memory_for_turn(
-            policy, ConnectionHistory(), session_id="s-guest-2", access=guest_access, no_store=False, guest=True
+            policy, ConnectionHistory(), unsure_whose=False, session_id="s-guest-2", access=guest_access, no_store=False, guest=True
         )
         assert guest_view_other_conn.recent(guest_viewer) == []
 

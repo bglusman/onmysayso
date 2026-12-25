@@ -119,6 +119,9 @@ def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
 
 def _cancel_timer(c: ToolContext, a: dict[str, Any]) -> str:
     label = str(a.get("label") or "")
+    if not label and getattr(c.memory, "unsure_whose", False):  # all of them
+        return Failed("It is not certain enough whose voice this is, so no timer was cancelled. Ask them to say it again in a full sentence.",
+                      "I need to hear a little more to be sure it's you, so no timer was cancelled. Please say it again in a full sentence")
     n = c.assistant.timers.cancel_label(label) if label else c.assistant.timers.cancel_all()
     if n:
         return Changed(f"Cancelled {n} timer{'s' if n != 1 else ''}.", "the timer is cancelled")
@@ -369,6 +372,9 @@ def _remember(c: ToolContext, a: dict[str, Any]) -> str:
         return Failed("This turn is off the record, so nothing was stored.", "this turn is off the record, so nothing was stored")
     if c.memory.name == "none":
         return Failed("Memory is turned off (--memory none); nothing was stored.", "memory is turned off, so nothing was stored")
+    if getattr(c.memory, "unsure_whose", False):
+        return Failed("It is not certain enough whose voice this is, so nothing was stored. Ask them to say it again in a full sentence.",
+                      "I need to hear a little more to be sure it's you, so nothing was stored. Please say it again in a full sentence")
     vis = "person" if c.private or c.person_visibility else "household"
     event = Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id, visibility=vis)
     can_store = getattr(c.memory, "can_store", None)

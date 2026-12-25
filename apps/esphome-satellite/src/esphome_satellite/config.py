@@ -6,12 +6,13 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from librarian_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
 from librarian_voice.speakerid.embedders import MODELS
+from librarian_voice.speakerid.picker import SENSITIVITY
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport import Speaker
 
@@ -19,7 +20,7 @@ CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
 DEFAULT_PATH = "~/.config/librarian/esphome-satellite.toml"
 _KEYS = {
     "device": {"host", "port", "key_env", "wake_word", "audio_port"},
-    "people": {"profiles", "model", "unknown", "threshold", "margin", "keep_s", "short_s", "short_threshold", "accounts", "newcomers", "children", "still_learning",
+    "people": {"profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold", "joined_threshold", "joined_margin", "stay_threshold", "judge_s", "close_call_ends", "accounts", "newcomers", "children", "still_learning",
                "private_phrases"},
     "wake_words": None,  # wake word id -> account, checked below
     "room": {"name", "kind", "account"},
@@ -41,13 +42,25 @@ class People:
     unknown: str  # the account of a voice that is not clearly one of them
     threshold: float
     margin: float
-    keep_s: float  # a reply too short to tell stays this long with the person recognized last; 0: never
-    short_s: float = 1.5
-    short_threshold: float = 0.3  # how alike that person such a reply must still be
+    keep_s: float  # after this long without a word from the person recognized last, a voice is judged anew; 0: every turn is
+    stay_threshold: float = 0.15  # until then a longer turn that is less alike that person than this is not theirs
+    judge_s: float = 2.5  # how long is longer, with about half a second of lead-in; 0: every turn
+    short_threshold: float = 0.3  # how alike an unclear turn must be to be added to the ones before it
+    joined_threshold: float = 0.5  # how alike a voice must be when an unclear turn is added to the ones before it
+    joined_margin: float = 0.05
+    sensitivity: str = "balanced"  # the level that the limits not set by themselves come from
     newcomers: dict[str, str] = field(default_factory=dict[str, str])  # who may be introduced by voice -> the account kept ready
     children: tuple[str, ...] = ()  # which newcomers are children: an adult agrees for them
     still_learning: bool = False  # believe a name when the voice is nearest to it, and go on learning from what people say
     private_phrases: tuple[str, ...] = ()  # what the core is set to take for private besides its own words: not learned from
+    close_call_ends: bool = False  # a turn about as much like a voice with fewer rights (a child's) is not theirs either
+
+    @property
+    def own_limits(self) -> str:
+        """The limits that are not those of the level."""
+        level = SENSITIVITY[self.sensitivity]
+        own = [f"{f.name} = {str(v).lower() if isinstance(v := getattr(self, f.name), bool) else format(v, 'g')}" for f in fields(level) if getattr(self, f.name) != getattr(level, f.name)]
+        return f", with {', '.join(own)}" if own else ""
 
 
 @dataclass(frozen=True)
@@ -87,7 +100,7 @@ class Config:
     def who_line(self) -> str:
         if self.people is not None:
             return (f"PEOPLE BY VOICE: {', '.join(sorted(self.people.accounts))}. Any other or unclear voice is "
-                    f"{self.people.unknown!r}{', ONE OF THEM' if self.people.unknown in self.people.accounts.values() else ''}. A voice can be imitated or mistaken: it is not a lock.")
+                    f"{self.people.unknown!r}{', ONE OF THEM' if self.people.unknown in self.people.accounts.values() else ''}. How easily a voice is accepted: {self.people.sensitivity}{self.people.own_limits}. A voice can be imitated or mistaken: it is not a lock.")
         if self.private:
             words = "".join(f", after {w!r} as {a!r}" for w, a in self.wake_words.items() if a != self.account)
             return (f"PRIVATE ROOM: whoever speaks is treated as {self.account!r}{words}, with that person's memory and "
@@ -128,16 +141,27 @@ def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
         errors.append(f"{where} profiles is required: the file `learn` writes")
     if model not in MODELS:
         errors.append(f"{where} model must be one of {', '.join(MODELS)}")
+    # "short_s" is still allowed, for older files, and does nothing
     file = Path(profiles).expanduser()
     if file.name and file.suffix != ".npz":  # the name numpy gives it when it is written
         file = file.with_name(file.name + ".npz")
+    sensitivity = section.get("sensitivity", "balanced")
+    if not isinstance(sensitivity, str) or sensitivity not in SENSITIVITY:
+        errors.append(f"{where} sensitivity must be one of {', '.join(SENSITIVITY)}")
+        sensitivity = "balanced"
+    level = SENSITIVITY[sensitivity]
     return People(file, model, accounts, unknown,
-                  number(section, "threshold", f"{where} threshold", 0.4, float, errors, positive=True),
-                  number(section, "margin", f"{where} margin", 0.05, float, errors, minimum=0),
-                  number(section, "keep_s", f"{where} keep_s", 60.0, float, errors, minimum=0),
-                  number(section, "short_s", f"{where} short_s", 1.5, float, errors, minimum=0),
-                  number(section, "short_threshold", f"{where} short_threshold", 0.3, float, errors, positive=True), newcomers, tuple(children),
-                  flag(section, "still_learning", f"{where} still_learning", False, errors), tuple(phrases))
+                  number(section, "threshold", f"{where} threshold", level.threshold, float, errors, positive=True),
+                  number(section, "margin", f"{where} margin", level.margin, float, errors, minimum=0),
+                  number(section, "keep_s", f"{where} keep_s", level.keep_s, float, errors, minimum=0),
+                  number(section, "stay_threshold", f"{where} stay_threshold", level.stay_threshold, float, errors, minimum=0),
+                  number(section, "judge_s", f"{where} judge_s", level.judge_s, float, errors, minimum=0),
+                  number(section, "short_threshold", f"{where} short_threshold", level.short_threshold, float, errors, positive=True),
+                  number(section, "joined_threshold", f"{where} joined_threshold", level.joined_threshold, float, errors, positive=True),
+                  number(section, "joined_margin", f"{where} joined_margin", level.joined_margin, float, errors, minimum=0),
+                  newcomers=newcomers, children=tuple(children),
+                  still_learning=flag(section, "still_learning", f"{where} still_learning", False, errors), private_phrases=tuple(phrases),
+                  close_call_ends=flag(section, "close_call_ends", f"{where} close_call_ends", level.close_call_ends, errors), sensitivity=sensitivity)
 
 
 def parse_config(raw: dict[str, Any]) -> Config:

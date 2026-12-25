@@ -59,7 +59,7 @@ def test_a_private_forget_does_not_send_its_words_and_an_unstorable_fact_is_not_
     policy = MemoryPolicy(backend)
     try:
         access = access_for_turn(ceiling="adult", user="person", guest_hint=False)
-        view = memory_for_turn(policy, ConnectionHistory(), session_id="s", access=access, no_store=False,
+        view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s", access=access, no_store=False,
                                guest=False, private=True)
         viewer = Viewer("person", local=True, guest=False)
         assert view.forget({"query": "something said aloud"}, viewer) == 0 and backend.forgotten == []

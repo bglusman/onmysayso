@@ -23,7 +23,7 @@ ASK = "Forget what I said about the pasta recipe."
 
 
 def talk(tmp_path: Path, *said: Any, reply: str | None = "I'll look.", what: str | list[str] = "the pasta recipe", hints: dict[str, str] | None = None, who: str = "Alice",
-         also: tuple[str, dict[str, Any]] | None = None, prompts: list[str] | None = None, may_fail: bool = False, more: list[str] | None = None, frames: list[Any] | None = None, **extra: Any) -> tuple[list[str], set[str]]:
+         also: tuple[str, dict[str, Any]] | None = None, prompts: list[str] | None = None, may_fail: bool = False, more: list[str] | None = None, frames: list[Any] | None = None, how: dict[str, str] | None = None, **extra: Any) -> tuple[list[str], set[str]]:
     """What the assistant answers, and which of the facts are still found afterwards."""
     answers: list[str] = []
     left: set[str] = set()
@@ -51,7 +51,7 @@ def talk(tmp_path: Path, *said: Any, reply: str | None = "I'll look.", what: str
         async with rig.voice_call(tmp_path, model, before=seed, **extra) as (call, _, _):
             for text in said:
                 try:
-                    answers.append(await call.say(text, (hints or {}).get(text), voice=True))
+                    answers.append(await call.say(text, (hints or {}).get(text), voice=True, **dict(zip(("how", "nearest"), (how or {}).get(text, "").split(), strict=False))))
                 except Exception:
                     if not may_fail:
                         raise
@@ -105,9 +105,9 @@ def test_a_yes_and_something_more_is_asked_again_without_the_model(tmp_path: Pat
 
 def test_it_is_asked_again_only_once(ctx: ToolContext) -> None:
     first = ForgetRequest(asked(ctx), lambda: 1.0)
-    first.answer("Yes, the pasta one.", ctx)
+    first.answer("Yes, the pasta one.", ctx, assumed=False)
     second = ForgetRequest(first.asked, lambda: 2.0)
-    assert second.answer("Yes, the lemon one.", ctx) == "I didn't get a plain yes, so I kept it." and second.asked is None and SOUP in left(ctx)
+    assert second.answer("Yes, the lemon one.", ctx, assumed=False) == "I didn't get a plain yes, so I kept it." and second.asked is None and SOUP in left(ctx)
 
 
 @pytest.mark.parametrize("hint", ["teen", "restricted", "guest"])
@@ -145,8 +145,8 @@ def test_a_yes_that_is_cut_short_leaves_nothing_in_the_window(tmp_path: Path, mo
     prompts: list[str] = []
     plain = ForgetRequest.answer
 
-    def slow(self: ForgetRequest, said: str, ctx: ToolContext) -> str | None:
-        out = plain(self, said, ctx)
+    def slow(self: ForgetRequest, said: str, ctx: ToolContext, **how: bool) -> str | None:
+        out = plain(self, said, ctx, **how)
         if out is not None:
             raise RuntimeError("the turn fails after the store did it")
         return out
@@ -200,14 +200,14 @@ def test_the_closest_are_meant_not_everything_with_one_of_the_words(ctx: ToolCon
 
 
 def test_what_somebody_else_said_is_not_offered(ctx: ToolContext) -> None:
-    ForgetRequest(asked(ctx, "recipe"), lambda: 1.0).answer("Yes.", ctx)
+    ForgetRequest(asked(ctx, "recipe"), lambda: 1.0).answer("Yes.", ctx, assumed=False)
     assert left(ctx) == {CAR} and left(ctx, "Bo") == {"Bo has a pasta recipe too."}
 
 
 @pytest.mark.parametrize("said", ["Yes.", "Yeah, forget it.", "Yes please.", "Sure, go ahead.", "Yes, delete them.", "Forget it.", "Yes, I'm sure.", "Yes, forget all of them.", "Okay, yes.", "Yes, please do.", "Yes, that one.", "Yes, forget that one.", "Yes, do that.", "Please do.", "Do that.", "Okay, do that."])
 def test_ways_to_say_yes(ctx: ToolContext, said: str) -> None:
     request = ForgetRequest(asked(ctx), lambda: 1.0)
-    assert request.answer(said, ctx) == "Okay, I've forgotten that." and SOUP not in left(ctx) and request.gone[0] == SOUP
+    assert request.answer(said, ctx, assumed=False) == "Okay, I've forgotten that." and SOUP not in left(ctx) and request.gone[0] == SOUP
 
 
 @pytest.mark.parametrize("said, told", [
@@ -215,20 +215,20 @@ def test_ways_to_say_yes(ctx: ToolContext, said: str) -> None:
     ("Don't forget it.", "I kept it"), ("Okay.", None), ("Please.", None), ("Sure is cold.", None), ("Yes, but not today.", "haven't done anything"),
     ("Yes?", "haven't done anything"), ("Forget it, what's the weather?", None), ("Yesterday.", None), ("Forget the car.", None), ("", None)])
 def test_what_is_no_yes(ctx: ToolContext, said: str, told: str | None) -> None:
-    out = ForgetRequest(asked(ctx), lambda: 1.0).answer(said, ctx)
+    out = ForgetRequest(asked(ctx), lambda: 1.0).answer(said, ctx, assumed=False)
     assert (out is None if told is None else out is not None and told in out) and SOUP in left(ctx)
 
 
 def test_the_question_is_for_one_person_and_a_short_time(ctx: ToolContext) -> None:
     before = asked(ctx)
-    assert "a while ago, so I kept it" in (ForgetRequest(before, lambda: ANSWER_S + 1).answer("Yes.", ctx) or "")
-    assert ForgetRequest(before, lambda: ANSWER_S + 1).answer("Yes, turn on the light.", ctx) is None
+    assert "a while ago, so I kept it" in (ForgetRequest(before, lambda: ANSWER_S + 1).answer("Yes.", ctx, assumed=False) or "")
+    assert ForgetRequest(before, lambda: ANSWER_S + 1).answer("Yes, turn on the light.", ctx, assumed=False) is None
     several = ForgetRequest(asked(ctx, "recipe"), lambda: 1.0)
-    assert "haven't done anything" in (several.answer("Yes, that one.", ctx) or "")
+    assert "haven't done anything" in (several.answer("Yes, that one.", ctx, assumed=False) or "")
     ctx.user = "Bo"
-    assert ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx) is None
+    assert ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx, assumed=False) is None
     ctx.user, ctx.guest = "Alice", True
-    assert ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx) is None
+    assert ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx, assumed=False) is None
     ctx.guest = False
     assert SOUP in left(ctx)
 
@@ -275,10 +275,96 @@ def test_a_search_that_fails_is_not_said_to_have_found_nothing(ctx: ToolContext,
 def test_a_store_that_fails_is_said_to_have_failed(ctx: ToolContext, monkeypatch: pytest.MonkeyPatch) -> None:
     before = asked(ctx)
     monkeypatch.setattr(ctx.memory, "forget", lambda *a: 1 / 0)
-    assert "couldn't forget all" in (ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx) or "")
+    assert "couldn't forget all" in (ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx, assumed=False) or "")
 
 
 def test_a_store_that_forgets_nothing_is_not_said_to_have(ctx: ToolContext) -> None:
     before = asked(ctx)
     ctx.memory.forget({"texts": [SOUP]}, Viewer("Alice", local=True))
-    assert "couldn't" in (ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx) or "")
+    assert "couldn't" in (ForgetRequest(before, lambda: 1.0).answer("Yes.", ctx, assumed=False) or "")
+
+
+def test_an_assumed_voice_forgets_nothing_and_is_asked_once_for_more_words(ctx: ToolContext) -> None:
+    first = ForgetRequest(asked(ctx), lambda: 1.0)
+    line = first.answer("Yes.", ctx, assumed=True)
+    assert line is not None and line.startswith("I need to hear a little more") and first.asked is not None and SOUP in left(ctx)
+    wanted = line.split("Please say: ")[1]
+    again = ForgetRequest(first.asked, lambda: 2.0)
+    assert "so I kept it" in str(again.answer(wanted, ctx, assumed=True)) and again.asked is None and SOUP in left(ctx)
+    assert ForgetRequest(first.asked, lambda: 2.0).answer(wanted, ctx, assumed=False) == "Okay, I've forgotten that." and SOUP not in left(ctx)
+
+
+def test_a_question_put_again_for_a_plain_yes_can_still_be_put_again_for_more_words(ctx: ToolContext) -> None:
+    first = ForgetRequest(asked(ctx), lambda: 1.0)
+    assert "just yes or no" in str(first.answer("Yes, the lemon one.", ctx, assumed=False))
+    then = ForgetRequest(first.asked, lambda: 2.0)
+    assert "a little more" in str(then.answer("Yes.", ctx, assumed=True)) and then.asked is not None
+    last = ForgetRequest(then.asked, lambda: 3.0)
+    assert "couldn't tell whose voice" in str(last.answer("Yes.", ctx, assumed=True)) and last.asked is None and SOUP in left(ctx)
+
+
+def test_the_words_for_several_things_are_a_yes_too_and_an_assumed_no_keeps(ctx: ToolContext) -> None:
+    before = asked(ctx, "recipe")
+    assert ForgetRequest(before, lambda: 1.0).answer("No.", ctx, assumed=True) == "Okay, I kept them."
+    first = ForgetRequest(before, lambda: 1.0)
+    wanted = str(first.answer("Yes.", ctx, assumed=True)).split("Please say: ")[1]
+    assert ForgetRequest(first.asked, lambda: 2.0).answer(wanted, ctx, assumed=False) == "Okay, I've forgotten those 2 things."
+
+
+def test_a_yes_in_an_assumed_voice_needs_more_words_that_are_recognized(tmp_path: Path) -> None:
+    more = "Yes, please go ahead and forget it."
+    answers, left = talk(tmp_path, ASK, "Yes.", how={ASK: "voice", "Yes.": "session"})
+    assert answers[1].lower().endswith(more.lower()) and SOUP in left
+    answers, left = talk(tmp_path / "2", ASK, "Yes.", more, how={"Yes.": "session", more: "voice"})
+    assert answers[2] == "Okay, I've forgotten that." and SOUP not in left
+
+
+def test_what_may_be_somebody_elses_words_is_not_written_to_the_persons_memory(tmp_path: Path) -> None:
+    fact = "The spare key hangs in the garage."
+
+    def model(body: Any) -> rig.Step:
+        if "Remember" in body["messages"][-1]["content"] and not rig.tool_results(body):
+            return [("call", "remember", {"fact": fact})]
+        return [("text", "All right.")]
+
+    async def go() -> None:
+        kept: list[Any] = []
+        async with rig.voice_call(tmp_path, model, before=kept.append) as (call, _, _):
+            def found() -> list[str]:
+                kept[0]._memory_policy.flush()
+                return [e.text for e in kept[0]._memory_policy.search("spare key garage tulips", Viewer("Alice", local=True), limit=50)]
+
+            line = await call.say(f"Remember this: {fact}", voice=True, how="session")
+            assert "a little more" in line and "full sentence" in line
+            await call.say("I like tulips.", voice=True, how="session")
+            assert found() == []
+            await call.say("I like tulips.", voice=True, how="session", nearest="alice")
+            assert "I like tulips." in found()
+            await call.say(f"Remember this: {fact}", voice=True, how="voice")
+            assert fact in found()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("site", [{}, {"accounts": {rig.ALICE: {"person": "Kid", "ceiling": "child"}}, "people": {"Kid": {}}}])
+def test_all_timers_are_cancelled_only_when_it_is_sure_whose_words_these_are(tmp_path: Path, site: dict[str, Any]) -> None:
+    def model(body: Any) -> rig.Step:
+        said = body["messages"][-1]["content"]
+        if rig.tool_results(body):
+            return [("text", "All right.")]
+        return [("call", "cancel_timer", {})] if "Cancel" in said else [("call", "set_timer", {"seconds": 3600, "label": "roast"})]
+
+    async def go() -> None:
+        async with rig.voice_call(tmp_path, model, **site) as (call, _, _):
+            await call.say("Set a timer for one hour for the roast.", voice=True, how="voice")
+            line = await call.say("Cancel my timers.", voice=True, how="session")
+            assert "no timer was cancelled" in line and "full sentence" in line
+            assert "Please say it again" not in await call.say("Cancel my timers.", voice=True, how="session", nearest="alice")
+            assert "no such timer" in await call.say("Cancel my timers.", voice=True, how="voice")
+
+    asyncio.run(go())
+
+
+def test_a_yes_that_sounds_most_like_the_person_recognized_a_moment_ago_is_enough(tmp_path: Path) -> None:
+    answers, left = talk(tmp_path, ASK, "Yes.", how={ASK: "voice", "Yes.": "session alice"})
+    assert answers[1] == "Okay, I've forgotten that." and SOUP not in left

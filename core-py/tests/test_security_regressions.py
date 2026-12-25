@@ -85,7 +85,7 @@ def test_teen_can_read_only_own_personal_history(tmp_path: Path):
         policy.append(Event(session_id="s", said_by="Tess", kind="remember", text="tess secret", visibility="person"))
         policy.append(Event(session_id="s", said_by="Other", kind="remember", text="other secret", visibility="person"))
         policy.flush()
-        view = memory_for_turn(policy, ConnectionHistory(), session_id="s", access=_teen_access(),
+        view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s", access=_teen_access(),
                                no_store=False, guest=False, private_reader="Tess")
         assert any(e.text == "tess secret" for e in view.search("secret", Viewer("Tess", local=True)))
         assert not view.search("secret", Viewer("Other", local=True))
@@ -106,7 +106,7 @@ def test_teen_remember_is_person_visible(tmp_path: Path):
     store = LogMemory(tmp_path / "memory.sqlite")
     policy = MemoryPolicy(store)
     try:
-        view = memory_for_turn(policy, ConnectionHistory(), session_id="s", access=_teen_access(),
+        view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s", access=_teen_access(),
                                no_store=False, guest=False, private_reader="Tess")
         result = _remember(ToolContext(None, view, "Tess", "s", person_visibility=True), {"fact": "private fact"})
         policy.flush()

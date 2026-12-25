@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from librarian_memory.memory import Event, Viewer, fts_query, words
+from librarian_protocol.messages import SpeakerVoice
 from librarian_tools.outcome import Failed, Looked, Malformed, Untried
 from librarian_tools.tools import ToolContext
 
@@ -23,7 +24,7 @@ SHOWN_CHARS = 120
 _ORDER = ("First", "Second", "Third", "Fourth", "Fifth")
 
 _YES = re.compile(r"\W*(?:(?:yes|yeah|yep|yup|sure|please|ok|okay)\b\W*)*(?:(?:do it|do that|please do|go ahead|i'm sure|i’m sure|i am sure"
-                  r"|(?:please )?(?:forget|delete|remove) (?:it|that|them|those|these|both|all|(?:all|both) of (?:it|them|those|these)))\W*(?:please\W*)?)?", re.I)
+                  r"|(?:please )?(?:go ahead and )?(?:forget|delete|remove) (?:it|that|them|those|these|both|all|(?:all|both) of (?:it|them|those|these)))\W*(?:please\W*)?)?", re.I)
 _THAT_ONE = re.compile(r"\W*(?:yes|yeah|yep|yup)\W+(?:please\W+)?(?:(?:forget|delete|remove)\W+)?(?:that|this) one\W*(?:please\W*)?", re.I)
 _STARTS_YES = re.compile(r"\W*(?:yes|yeah|yep|yup)\b", re.I)
 _SAID_YES = re.compile(r"\b(?:yes|yeah|yep|yup|sure|do it|do that|please do|go ahead|forget|delete|remove)\b", re.I)
@@ -40,11 +41,18 @@ class Asked:
     local: bool  # they may see person-private events: the question came from such a turn
     until: float
     read_out: tuple[str, ...] = ()  # as they were said, long ones shortened
-    again: bool = False  # the question was put a second time
+    again: bool = False  # the question was put a second time, for a plain yes or no
+    more: bool = False  # and for more words, to know the voice
 
     @property
     def it(self) -> str:
         return "it" if len(self.read_out) == 1 else "them"
+
+
+def only_assumed(voice: SpeakerVoice | None) -> bool:
+    """The turn counts as the person's who was recognized a moment ago, but does not sound clearly most like them. Nothing lasting is done on that:
+    it may be somebody else."""
+    return voice is not None and voice.how == "session" and not voice.nearest
 
 
 def _plain(text: str) -> str:
@@ -133,8 +141,9 @@ class ForgetRequest:
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
 
-    def answer(self, said: str, ctx: ToolContext) -> str | None:
-        """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over."""
+    def answer(self, said: str, ctx: ToolContext, *, assumed: bool) -> str | None:
+        """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over.
+        ``assumed``: it is taken for the person recognized a moment ago, and does not sound clearly most like them. That is not enough to forget anything."""
         before, self._before = self._before, None
         if before is None or before.user != ctx.user or ctx.guest:
             return None
@@ -152,6 +161,11 @@ class ForgetRequest:
             # A yes and something more. The model would take it for a yes, and say that it is done.
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, again=True), True
             return f"I haven't done anything yet. Shall I forget {before.it}? Please say just yes or no."
+        if assumed:
+            if before.more:
+                return f"I still couldn't tell whose voice that was, so I kept {before.it}."
+            self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
+            return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
         try:
             gone = ctx.memory.forget({"texts": list(before.texts)}, Viewer(ctx.user, local=before.local, guest=ctx.guest))

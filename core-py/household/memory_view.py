@@ -111,7 +111,9 @@ class NoMemoryView:
         *,
         session_id: str = "",
         open_items_fn: Callable[[], list[str]] | None = None,
+        unsure_whose: bool = False,
     ) -> None:
+        self.unsure_whose = unsure_whose  # as in ``TurnMemoryView``: a child without a memory has timers, too
         self._history = history
         self._session = session_id
         self._open_items_fn = open_items_fn
@@ -171,7 +173,9 @@ class TurnMemoryView:
         private_reader: str | None = None,
         private: bool = False,
         own_only: bool = False,
+        unsure_whose: bool,
     ) -> None:
+        self.unsure_whose = unsure_whose  # the words may be somebody else's: they are not written down as this person's
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
         self._private_reader = private_reader
@@ -230,7 +234,7 @@ class TurnMemoryView:
     def append(self, event: Event) -> None:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
             return
-        if event.no_store or event.guest:
+        if event.no_store or event.guest or self.unsure_whose:
             return
         self._policy.append(event)
 
@@ -259,6 +263,7 @@ def memory_for_turn(
     private_reader: str | None = None,
     private: bool = False,
     own_only: bool = False,
+    unsure_whose: bool,
 ) -> NoMemoryView | TurnMemoryView:
     """Build the memory view for one turn.
 
@@ -266,7 +271,7 @@ def memory_for_turn(
     ``ConnectionHistory`` via ``recent()`` and never touches ``MemoryPolicy``.
     """
     if not access.allows(Cap.MEMORY_READ):
-        return NoMemoryView(history, session_id=session_id, open_items_fn=open_items_fn)
+        return NoMemoryView(history, session_id=session_id, open_items_fn=open_items_fn, unsure_whose=unsure_whose)
     return TurnMemoryView(
         policy,
         history,
@@ -278,4 +283,5 @@ def memory_for_turn(
         private_reader=private_reader,
         private=private,
         own_only=own_only,
+        unsure_whose=unsure_whose,
     )

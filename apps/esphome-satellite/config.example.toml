@@ -36,11 +36,21 @@ account = "kitchen-voice"             # the account in this device's own entry i
 # # anybody else's, and everyone's voice goes on being learned from what they say. Easier to fool: turn it off once all are recognized.
 # still_learning = true
 # private_phrases = ["between us"]     # what your core takes for private besides "private" and "off the record": not learned from
+# sensitivity = "balanced"              # how easily a voice is accepted at this device: "relaxed", "balanced" or "strict". See the table in
+#                                       # README.md. It sets all the limits below; one that is set here itself counts instead
 # threshold = 0.4                       # how alike a voice must be. A model has its own scale: look with `esphome-satellite who`
 # margin = 0.05                         # how far ahead of the next voice it must be
-# keep_s = 60                           # a short reply ("yes") may stay this long with whoever was recognized last (0: never),
-# short_s = 1.5                         # when it is shorter than this, with about half a second of lead-in,
-# short_threshold = 0.3                 # and at least this much like that person
+# keep_s = 180                          # who was recognized stays recognized until nothing sounded clearly most like them for this long, a turn reaches
+#                                       # threshold for another saved voice and is as much like it, or a turn is clearly not theirs. A short remark of
+#                                       # somebody else right after them counts as theirs. 0: every turn is judged by itself, and unclear ones are not
+#                                       # judged together
+# stay_threshold = 0.15                 # clearly not theirs: less alike than this,
+# judge_s = 2.5                         # in a turn of at least this length, with about half a second of lead-in (0: any turn)
+# close_call_ends = false               # true: a turn that sounds about as much like a saved voice with fewer rights (a child after an adult) is
+#                                       # nobody's. false: it stays with the person if it fits them best, but nothing is remembered or deleted on it
+# joined_threshold = 0.5                # a turn that is unclear by itself is judged together with the one or two before it, for a minute: how
+# joined_margin = 0.05                  # alike they must be together, and how far ahead of the next voice (never less than for one turn)
+# short_threshold = 0.3                 # and how alike that last turn must be by itself
 
 [core]
 url = "ws://127.0.0.1:18765/ws"

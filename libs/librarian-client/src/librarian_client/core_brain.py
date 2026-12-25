@@ -123,6 +123,8 @@ class _CoreClient:
         self.notify_sink: NotifySink | None = None  # where a ``notify`` frame goes (the voice core speaks it into the call)
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
+        self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
+        self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
 
@@ -201,6 +203,9 @@ class _CoreClient:
                 log.warning("the core saves what is said for debugging, but this device does not save how everyone sounded: "
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
+            self.knows_voice_sessions = "voice_session" in features
+            if self.on_connected is not None:
+                self.on_connected()
 
             limits = data.get("limits")
             if isinstance(limits, dict):
@@ -416,6 +421,11 @@ class _CoreClient:
             if ws is None or ws.closed:
                 raise _CoreConnectionError("connection closed before turn.start")
 
+            if known_by is not None and known_by.how == "session" and not self.knows_voice_sessions:
+                # The core was replaced by an older one since the voice was judged. It would take this turn for certain.
+                log.warning("a turn was not sent: this core does not know what a voice session is (upgrade core-py)")
+                return SPOKEN_ERRORS["core_error"]
+
             self._turn_seq += 1
             turn_id = f"t-{self._turn_seq}"
             self._last_turn_id = turn_id
@@ -573,6 +583,7 @@ class CoreBrain:
         self._owns_session = session is None
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
+        self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self._notify_sink: NotifySink | None = None
 
     @property
@@ -603,6 +614,11 @@ class CoreBrain:
         if client is None:
             client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session, self._records_all)
             self._clients[account_key] = client
+
+            def connected(client: _CoreClient = client) -> None:
+                self.knows_voice_sessions = client.knows_voice_sessions
+
+            client.on_connected = connected
         client.notify_sink = self._notify_sink
         return client
 

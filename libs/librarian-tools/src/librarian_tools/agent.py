@@ -230,6 +230,8 @@ _KNOWN_HOW = {
     "short_reply": "This was too short to recognize by itself. It sounds like the person whose voice you recognized just before, so it is taken as theirs.",
     "name": "They told you who they are, and their voice fits that better than anybody else's, but not well enough yet to recognize them by "
             "voice alone: you are still learning how they sound on this device.",
+    "session": "You know this person: you recognized them by their voice a moment ago, and nothing since says that it is somebody else. Asked how you know, "
+               "say simply that you recognized them a moment ago.",
     "none": "You did not recognize whose voice this is",
 }
 _UNKNOWN_WHY = {
@@ -251,7 +253,14 @@ def speaker_note(voice: Any | None, *, names: bool) -> str:
         note += f": {_UNKNOWN_WHY.get(voice.why, _UNKNOWN_WHY['failed'])}."
         if names and voice.nearest:
             note += f" It sounds most like {voice.nearest.title()}, but that is not certain."
-        note += " So you do not know who this is, whatever was said before."
+        note += " So you do not know for certain who this is, whatever was said before."
+        if names and voice.nearest:
+            note += f" Asked who they are, say that you think it is {voice.nearest.title()} but are not sure."
+        if voice.why == "too_short":
+            note += (" Then ask them to say a full sentence." if names and voice.nearest else
+                     " Asked who they are, say that you heard too little to tell, and ask them to say a full sentence.")
+        if voice.saved:
+            note += " Voices are saved on this device, perhaps theirs too: never say that you have no voice saved for them."
     if names and voice.saved:
         note += f" Voices saved on this device: {', '.join(n.title() for n in voice.saved)}."
     return note + (" This is about what was said just now and counts more than earlier replies. Asked who they are, whether you know their "

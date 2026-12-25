@@ -11,19 +11,40 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from librarian_voice.speakerid.policy import Policy, ProfileStore, Role, decide
+from librarian_voice.speakerid.policy import ROLE_TIER, Decision, Policy, ProfileStore, Role, decide
 from librarian_voice.speakerid.windows import MODEL_RATE
 
 log = logging.getLogger("librarian_voice.speakerid.picker")
 PIECE_S = 3.0  # what is learned from a longer recording is cut into pieces of about this length
 MIN_RMS = 0.005  # quieter than this is not speech
+MOST_UNCLEAR = 2  # turns before this one that it is added to
+JOIN_S = 60.0  # and how long they are kept
 
 Embed = Callable[[np.ndarray], np.ndarray]
+
+
+@dataclass(frozen=True)
+class Limits:
+    """How easily a voice is taken for a saved one. Cosine scores of the default model ("campplus")."""
+
+    threshold: float = 0.4
+    margin: float = 0.05
+    short_threshold: float = 0.3
+    joined_threshold: float = 0.5
+    joined_margin: float = 0.05
+    keep_s: float = 180.0
+    stay_threshold: float = 0.15
+    judge_s: float = 2.5  # about two seconds of voice and the half second before it
+    close_call_ends: bool = False
+
+
+SENSITIVITY = {"relaxed": Limits(0.3, 0.05, 0.2, 0.4, 0.05, 300.0, 0.1, 2.5, False), "balanced": Limits(),
+               "strict": Limits(0.5, 0.1, 0.4, 0.55, 0.1, 60.0, 0.25, 0.0, True)}
 
 
 @dataclass(frozen=True)
@@ -31,9 +52,9 @@ class KnownBy:
     """How a picker knows whose turn this is, or why it does not: the assistant is told, so that it does not make something up when
     it is asked. It says nothing about what the turn may do."""
 
-    how: str  # voice | short_reply (stays with who spoke just before) | name (said, and the voice fits it) | none
+    how: str  # voice | session (recognized a moment ago, and nothing since says that it is somebody else) | name (said, and the voice fits it) | none
     why: str = ""  # of none: too_short | not_alike | between_two | nobody_saved | failed
-    nearest: str = ""  # of none: the one it sounds most like, when that is more than chance
+    nearest: str = ""  # of none: the one it sounds most like, when that is more than chance. Of session: that person, when it sounds clearly most like them
     saved: tuple[str, ...] = ()  # the people of this device who have a saved voice
 
 
@@ -48,29 +69,48 @@ def samples_of(pcm: bytes) -> np.ndarray:
 
 class VoicePicker:
     """``accounts``: enrolled voice -> account. ``unknown``: the account of a voice that is not clearly one of them.
-    A short reply such as "yes" is hard to tell: one of under ``short_s`` (with the half second of lead-in that an utterance has)
-    stays for ``keep_s`` with the person last recognized for certain, if it is at least ``short_threshold`` like them and ahead
-    of everybody else by the margin."""
+
+    Who was recognized stays recognized: after a match the next turns are that person's, however short or weak, until a turn is at least as much
+    like another saved voice, and enough for ``policy``, or a turn of at least ``judge_s`` is less than ``stay_threshold`` like them, or for ``keep_s`` (0: every
+    turn is judged alone, and unclear ones are not added up either) no turn sounded clearly most like them. So a short remark of somebody else right after theirs counts as theirs.
+    A close call, with another saved voice within the margin of ``policy``, is still theirs, but not sure enough for ``nearest``, however high or low the scores.
+    ``close_call_ends``: when the other one has fewer rights (a child after an adult) it ends the session.
+    ``sessions``: whether anything but the turn itself may count now; the core must know what that means.
+
+    A turn that is unclear by itself is added to the one or two unclear turns before it, for ``JOIN_S``. Together they must pass ``joined``, which is
+    never looser than ``policy``, and the turn alone must be at least ``short_threshold`` like that same person and ahead of everybody else by the margin of ``policy``: or a stranger would
+    pass on what somebody else said just before. The sound is kept in memory only."""
 
     def __init__(self, embed: Embed, store: ProfileStore, accounts: Mapping[str, str], unknown: str, *,
-                 policy: Policy | None = None, keep_s: float = 60.0, short_s: float = 1.5,
-                 short_threshold: float = 0.3, clock: Callable[[], float] = time.monotonic) -> None:
+                 policy: Policy | None = None, keep_s: float = 180.0, stay_threshold: float = 0.15, judge_s: float = 2.5, close_call_ends: bool = False,
+                 short_threshold: float = 0.3, joined: Policy | None = None, sessions: Callable[[], bool] = lambda: True,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         if not accounts:
             raise ValueError("nobody to tell apart")
         if missing := sorted(set(accounts) - set(store.roles)):
             raise ValueError(f"no enrolled voice for: {', '.join(missing)}")
         self._embed, self._store, self._accounts, self._unknown = embed, store, dict(accounts), unknown
         self._policy, self._keep_s, self._clock = policy or Policy(), keep_s, clock
-        self._short_s, self._short_threshold = short_s, short_threshold
-        self._last: tuple[str, float] | None = None  # (voice, when) of the last one recognized for certain
-        self.certain = False  # the last turn was recognized by itself, not as a short reply that stays with who spoke before
+        self._sessions, self._close_call_ends = sessions, close_call_ends
+        self._stay_threshold, self._judge_s, self._short_threshold = stay_threshold, judge_s, short_threshold
+        joined = joined or replace(self._policy, threshold=0.5, margin=0.05)
+        # never easier than a turn by itself: two turns together let strangers in more often
+        self._joined = replace(joined, threshold=max(joined.threshold, self._policy.threshold), margin=max(joined.margin, self._policy.margin))
+        self._unclear: list[tuple[np.ndarray, float]] = []  # (sound, when), oldest first
+        self._last: tuple[str, float] | None = None  # whose session this is, and when they were last heard
+        self.certain = False  # the last turn was recognized by itself, not with the help of what was said before
         self._saved = tuple(sorted(accounts))
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
 
     def goes_on_from(self, before: VoicePicker) -> None:
-        """Takes the place of ``before``, whose voices changed: a short reply still belongs to who spoke last."""
+        """Takes the place of ``before``, whose voices changed: the session of who spoke last goes on. What was unclear to the
+        voices of before is not added to what is said from now on."""
         if before._last is not None and before._last[0] in self._accounts:
             self._last = before._last
+
+    def end_session(self) -> None:
+        """The next turn is judged by itself."""
+        self._last, self._unclear = None, []
 
     async def pick(self, pcm: bytes) -> str:
         """The account this utterance belongs to."""
@@ -79,36 +119,67 @@ class VoicePicker:
             return await asyncio.to_thread(self._pick, samples_of(pcm))
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
             log.error("voice check failed: %s", type(e).__name__)
-            self._last = None
+            self._last, self._unclear = None, []
             return self._unknown
 
     def _pick(self, x: np.ndarray) -> str:
         seconds, now = len(x) / MODEL_RATE, self._clock()
         scores = self._store.scores(self._embed(x)) if len(x) else {}
         d = decide(scores, self._store.roles, seconds, self._policy)
-        voice, why = d.label, d.reason
+        best = max(scores, key=lambda n: scores[n], default="")
+        voice, why, how = d.label, d.reason, "voice"
+        unclear = d.reason in ("too_short", "below_threshold") and self._keep_s > 0 and self._sessions()
+        self._unclear = [(c, t) for c, t in self._unclear if now - t < JOIN_S] if unclear else []
         if voice is not None:
-            self._last, self.certain = (voice, now), True
-        elif d.reason in ("too_short", "below_threshold") and seconds < self._short_s and self._sounds_like_last(scores, now):
-            voice, why = max(scores, key=lambda n: scores[n]), "short_same_voice"
-        else:
-            self._last = None
+            self.certain = True
+        elif (last := self._stays_with(scores, d, seconds, now)) is not None:
+            voice, why, how = last, "session", "session"
+        elif unclear and (name := self._with_what_was_said_before(x, scores, d)) is not None:
+            voice, why = name, "joined"
+        sounds_like = how == "session" and voice is not None and d.confidence >= self._stay_threshold and not self._could_be(voice, scores)
+        since = self._last[1] if self._last is not None and how == "session" and not sounds_like else now  # others do not make it last longer
+        self._last = (voice, since) if voice in self._accounts else None
+        if voice is not None:
+            self._unclear = []
+        elif unclear:
+            self._unclear = [*self._unclear, (x, now)][-MOST_UNCLEAR:]
         if voice in self._accounts:
-            self.known_by = KnownBy("voice" if self.certain else "short_reply", saved=self._saved)
+            self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved)
         else:
-            best = max(scores, key=lambda n: scores[n], default="")
             near = best in self._accounts and d.confidence >= self._short_threshold and d.margin_to_next >= self._policy.margin
             self.known_by = KnownBy("none", _WHY.get(d.reason, "failed"), best if near else "", self._saved)
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown
         log.info("voice of %s (%s): best %.2f, ahead by %.2f, %.1f s", account, why, d.confidence, d.margin_to_next, seconds)
         return account
 
-    def _sounds_like_last(self, scores: Mapping[str, float], now: float) -> bool:
-        if self._last is None or now - self._last[1] >= self._keep_s:
-            return False
-        last = scores.get(self._last[0], -1.0)
-        others = max((s for n, s in scores.items() if n != self._last[0]), default=-1.0)
-        return last >= self._short_threshold and last > others and last - others >= self._policy.margin
+    def _with_what_was_said_before(self, x: np.ndarray, scores: Mapping[str, float], d: Decision) -> str | None:
+        best = max(scores, key=lambda n: scores[n], default="")
+        if not self._unclear or not len(x) or d.confidence < self._short_threshold or d.margin_to_next < self._policy.margin:
+            return None
+        both = np.concatenate([*(c for c, _ in self._unclear), x])
+        d = decide(self._store.scores(self._embed(both)), self._store.roles, len(both) / MODEL_RATE, self._joined)
+        log.info("with %d unclear turns before (%s): best %.2f, ahead by %.2f, %.1f s", len(self._unclear), d.reason, d.confidence, d.margin_to_next,
+                 len(both) / MODEL_RATE)
+        return best if d.label == best else None
+
+    def _stays_with(self, scores: Mapping[str, float], d: Decision, seconds: float, now: float) -> str | None:
+        """The person whose session goes on with this turn. Less like them than before is no reason to end it, only clearly not them
+        is, or like somebody else at least as much."""
+        if self._last is None or not scores or d.reason == "bad_scores" or now - self._last[1] >= self._keep_s or not self._sessions():
+            return None
+        last, own = self._last[0], scores.get(self._last[0], -1.0)
+        other = max((s for n, s in scores.items() if n != last), default=-1.0)
+        if other >= self._policy.threshold and other >= own:
+            return None  # another voice, but too short to be recognized or too close to a third: this turn is nobody's
+        tiers = {n: ROLE_TIER[role] for n, role in self._store.roles.items()}
+        if self._close_call_ends and any(tiers[n] < tiers[last] for n in self._could_be(last, scores)):
+            return None
+        return None if seconds >= self._judge_s and own < self._stay_threshold else last
+
+    def _could_be(self, voice: str, scores: Mapping[str, float]) -> list[str]:
+        """Who else than ``voice`` a turn could be by, however weak it is: whoever fits better, or worse by no more than the margin."""
+        own = scores.get(voice, -1.0)
+        return [n for n, s in scores.items() if n != voice and own - s <= self._policy.margin]
 
 
 class SavedVoices:
@@ -147,6 +218,10 @@ class SavedVoices:
                 self.read()
         except (OSError, ValueError, KeyError) as e:
             log.error("the changed voice profiles cannot be read, the old ones stay: %s", type(e).__name__)
+
+    def end_session(self) -> None:
+        if self._picker is not None:
+            self._picker.end_session()
 
     async def pick(self, pcm: bytes) -> str:
         await asyncio.to_thread(self.refresh)

@@ -55,7 +55,7 @@ from household.authority import (
     ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, offered_tools,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
-from household.forget import Asked, ForgetRequest
+from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
@@ -400,7 +400,8 @@ class HouseholdAgent(Agent):
         if cancel.is_set():
             raise TurnCancelled("turn cancelled")
         forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
-        if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx)) is not None:
+        voice: m.SpeakerVoice | None = getattr(self.assistant, "speaker_voice", None)
+        if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
             turn_log.route["tools"], turn_log.must_hear = ["forget"], True
             yield reply
             return
@@ -1474,6 +1475,7 @@ class HouseholdBrain:
         if rec is not None and rec.gateway:
             state.delivery_owner = timer_owner
             state.delivery_account = attested_acct if not guest else None
+        voice = speaker.voice if speaker is not None and rec is not None and rec.gateway else None
         memory_view = memory_for_turn(
             active_policy,
             history,
@@ -1483,6 +1485,7 @@ class HouseholdBrain:
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
+            unsure_whose=only_assumed(voice),
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
@@ -1553,7 +1556,7 @@ class HouseholdBrain:
             books_offered=history.just_offered_books(),
             last_devices=history.last_devices,
             forgetting=forgetting,
-            speaker_voice=speaker.voice if speaker is not None and rec is not None and rec.gateway else None,
+            speaker_voice=voice,
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)

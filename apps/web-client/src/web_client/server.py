@@ -231,7 +231,7 @@ class Connection:
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
-            features=["speaker_attestation", *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else [])]
+            features=["speaker_attestation", "voice_session", *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else [])]
             if dev.gateway else None))
         if self.cfg.brain is not None:
             self._brain_connected = True

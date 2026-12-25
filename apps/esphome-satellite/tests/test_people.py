@@ -3,6 +3,7 @@
 import asyncio
 import json
 import wave
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -14,9 +15,10 @@ from test_session import running
 from esphome_satellite import people
 from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
+from esphome_satellite.hearing import Recorder, RecordingPicker
 from esphome_satellite.session import Session
 from librarian_client.settings import ConfigError
-from librarian_voice.speakerid.picker import KnownBy
+from librarian_voice.speakerid.picker import KnownBy, VoicePicker
 from librarian_voice.speakerid.policy import ProfileStore, Role, changing
 from librarian_voice.transport import EnergyVad
 
@@ -27,6 +29,8 @@ TOKEN = "CANARY_ESPHOME_TOKEN_1234"
 
 
 class Picker:
+    certain = True
+
     def __init__(self, *accounts: str) -> None:
         self.accounts = list(accounts)
 
@@ -136,9 +140,11 @@ def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
         store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
     store.save(tmp_path / "v.npz")
     picker = people.load_picker(config(people=PEOPLE["people"] | {
-        "profiles": str(tmp_path / "v.npz"), "threshold": 0.7, "margin": 0.2, "keep_s": 9, "short_s": 2, "short_threshold": 0.35}).people)
+        "profiles": str(tmp_path / "v.npz"), "threshold": 0.7, "margin": 0.2, "keep_s": 9, "stay_threshold": 0.12, "judge_s": 3, "close_call_ends": True, "short_s": 2, "short_threshold": 0.35,
+        "joined_threshold": 0.8, "joined_margin": 0.3}).people)
     picker = picker._picker
-    assert (picker._policy.threshold, picker._policy.margin, picker._keep_s, picker._short_s, picker._short_threshold) == (0.7, 0.2, 9, 2, 0.35)
+    assert (picker._policy.threshold, picker._policy.margin, picker._keep_s, picker._stay_threshold, picker._judge_s, picker._close_call_ends, picker._short_threshold) == (0.7, 0.2, 9, 0.12, 3, True, 0.35)
+    assert (picker._joined.threshold, picker._joined.margin) == (0.8, 0.3)
 
 
 async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
@@ -191,6 +197,80 @@ async def test_only_what_the_consenting_persons_voice_said_is_recorded(tmp_path)
     each = [mic[a:b] for a, b in zip(starts, [*starts[1:], len(mic)], strict=True)]
     assert [round(float(m.max()), 1) for m in each] == [0.2, 0.4, 0.3]  # each of that person's requests, whole, and no other
     assert all((m > 0).sum() > 0.55 * 16000 for m in each)
+
+
+@pytest.mark.parametrize("account, kept", [(ALEX, 1), ("*", 3)])
+def test_only_turns_recognized_by_themselves_are_kept_for_one_person_and_all_for_everyone(tmp_path, account, kept):
+    store = ProfileStore()
+    for k, name in enumerate(("alex", "kid")):
+        store.enroll(name, Role.ADULT, [np.eye(4)[k]])
+    picker = VoicePicker(lambda x: x[:4], store, {"alex": ALEX, "kid": KID}, SOMEONE)
+    recorder = Recorder(str(tmp_path), account, by_voice=True)
+    recording = RecordingPicker(picker, recorder)
+    how = []
+    for v in ((1, 0, 0, 0), (0.2, 0, 1, 0), (0.0, 0, 1, 0)):  # Alex, then somebody in Alex's session, then clearly nobody known
+        x = np.zeros(48000, "<i2")
+        x[:4] = np.array(v) * 8000
+        asyncio.run(recording.pick(x.tobytes()))
+        how.append(recording.known_by.how)
+    recorder.close()
+    assert how == ["voice", "session", "none"]
+    (log,) = tmp_path.glob("*/events.jsonl")
+    events = [json.loads(line)["event"] for line in log.read_text().splitlines()]
+    assert events.count("recognized" if account == "*" else "run_start") == kept
+
+
+def test_a_core_that_does_not_know_sessions_gets_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    for name in ("alex", "kid"):
+        store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    core = Brain()
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")}).people
+    for made in (people.load_picker(cfg, core), people.introductions(replace(cfg, still_learning=True), core)._voices):
+        core.__dict__.pop("knows_voice_sessions", None)
+        assert not made._picker._sessions()  # it does not say
+        core.knows_voice_sessions = False
+        assert not made._picker._sessions()
+        core.knows_voice_sessions = True
+        assert made._picker._sessions()
+
+
+@pytest.mark.parametrize("more", [{}, {"still_learning": True}])
+def test_a_running_device_asks_its_own_core_whether_it_knows_sessions(tmp_path, monkeypatch, more):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    for name in ("alex", "kid"):
+        store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    core = Brain()
+    core.knows_voice_sessions = False
+    s = Session(config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")} | more), environ={"ESP_TOKEN": "x"}, brain=core, vad_factory=EnergyVad)
+    voices = getattr(s.core._person_picker, "_voices", s.core._person_picker)
+    assert not voices._picker._sessions()
+    core.knows_voice_sessions = True
+    assert voices._picker._sessions()
+
+
+@pytest.mark.parametrize("certain, kept", [(True, 1), (False, 0)])
+def test_a_device_that_introduces_people_keeps_certain_turns_too(tmp_path, monkeypatch, certain, kept):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+    brain = Brain()
+    brain.knows_voice_sessions = True
+    picker = people.introductions(config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz"), "still_learning": True}).people, brain)
+    recorder = Recorder(str(tmp_path / "raw"), ALEX, by_voice=True)
+    recording = RecordingPicker(picker, recorder)
+    if not certain:
+        picker._voices._picker._last = "alex", picker._voices._picker._clock()
+    assert asyncio.run(recording.pick(bytes(2 * 16000 * 2 if certain else 16000))) == ALEX
+    recorder.close()
+    (log,) = (tmp_path / "raw").glob("*/events.jsonl")
+    assert log.read_text().count("run_start") == kept
 
 
 async def test_the_rest_of_a_long_reply_is_not_read_to_somebody_else():
@@ -464,3 +544,27 @@ async def test_the_assistant_and_the_recording_are_told_how_a_voice_was_known(tm
     (log,) = tmp_path.glob("*/events.jsonl")
     seen = [e for e in map(json.loads, log.read_text().splitlines()) if e["event"] == "recognized"]
     assert [(e["how"], e["why"], e["nearest"]) for e in seen] == [("voice", "", ""), ("none", "not_alike", "alex")]
+
+
+def limits(cfg):
+    p = cfg.people
+    return p.threshold, p.margin, p.short_threshold, p.joined_threshold, p.joined_margin, p.keep_s, p.stay_threshold, p.judge_s, p.close_call_ends
+
+
+def test_one_setting_says_how_easily_a_voice_is_accepted():
+    def at(**more):
+        return config(people=PEOPLE["people"] | more)
+
+    assert limits(at()) == limits(at(sensitivity="balanced")) == (0.4, 0.05, 0.3, 0.5, 0.05, 180, 0.15, 2.5, False)
+    assert limits(at(sensitivity="relaxed")) == (0.3, 0.05, 0.2, 0.4, 0.05, 300, 0.1, 2.5, False)
+    assert limits(at(sensitivity="strict")) == (0.5, 0.1, 0.4, 0.55, 0.1, 60, 0.25, 0, True)
+    assert limits(at(sensitivity="relaxed", threshold=0.45)) == (0.45, 0.05, 0.2, 0.4, 0.05, 300, 0.1, 2.5, False)  # what is set by itself counts
+    assert "accepted: relaxed. A voice" in at(sensitivity="relaxed").who_line()
+    assert "accepted: strict, with close_call_ends = false. A" in at(sensitivity="strict", close_call_ends=False).who_line()
+    assert "accepted: relaxed, with threshold = 0.45. A voice" in at(sensitivity="relaxed", threshold=0.45).who_line()
+
+
+@pytest.mark.parametrize("level", ["loose", "", 1, True, ["strict"]])
+def test_an_unknown_level_is_an_error(level):
+    with pytest.raises(ConfigError, match="sensitivity must be one of relaxed, balanced, strict"):
+        config(people=PEOPLE["people"] | {"sensitivity": level})

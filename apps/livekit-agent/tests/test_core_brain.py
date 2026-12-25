@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from librarian_protocol import messages as m
+from librarian_voice.speakerid.picker import KnownBy
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport import Speaker, TurnCheck, VoiceCore, access_for
 from librarian_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
@@ -146,6 +147,54 @@ async def test_1b_wire_sequence_sends_speaker_identify_at_connect() -> None:
         "method": "account",
     }
     assert seen[2]["speaker"] == {"account": "@alice:example.org"}
+
+
+async def test_a_turn_of_a_voice_session_goes_only_to_a_core_that_knows_what_it_is() -> None:
+    features = ["speaker_attestation"]
+    seen: list[dict[str, Any]] = []
+
+    async def handler(ws: web.WebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            seen.append(data)
+            mtype = data.get("type")
+            if mtype == "hello":
+                await ws.send_json({
+                    "type": "hello.ok",
+                    "protocol": 1,
+                    "session": "s-1",
+                    "mode": "normal",
+                    "guest": True,
+                    "child": False,
+                    "features": list(features),
+                })
+            elif mtype == "speaker.identify":
+                await ws.send_json({
+                    "type": "speaker.state",
+                    "account": data["account"],
+                    "state": "identified",
+                    "reason": "identified",
+                })
+            elif mtype == "turn.start":
+                tid = data["turn_id"]
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "Light is on."})
+                await ws.send_json({"type": "reply.done", "turn_id": tid, "reason": "complete"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        try:
+            access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+            assert not brain.knows_voice_sessions
+            assert await brain.reply("Hello.", [], access, known_by=KnownBy("voice")) == "Light is on." and not brain.knows_voice_sessions
+            assert await brain.reply("Yes.", [], access, known_by=KnownBy("session")) == SPOKEN_ERRORS["core_error"]
+            features.append("voice_session")
+            await brain._clients[ALICE.identity.lower()].close()
+            assert await brain.reply("Yes.", [], access, known_by=KnownBy("session")) == "Light is on." and brain.knows_voice_sessions
+        finally:
+            await brain.close()
+    assert [t["speaker"]["voice"]["how"] for t in seen if t["type"] == "turn.start"] == ["voice", "session"]
 
 
 @pytest.mark.parametrize(("features", "records_all", "missing"), [

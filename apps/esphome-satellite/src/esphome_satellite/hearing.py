@@ -67,12 +67,13 @@ class Recorder:
         if self._all or (not self._by_voice and account == self.account):
             self._mic.write(pcm)
 
-    def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None) -> None:
+    def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None, *, certain: bool = False) -> None:
+        """``certain``: by this turn alone. What is only taken for theirs may be somebody else's voice."""
         if not self._open:
             return
         if self._all:
             self._log.event("recognized", identity=account, **({} if known is None else {"how": known.how, "why": known.why, "nearest": known.nearest}))
-        elif self._by_voice and account.lower() == self.account:
+        elif self._by_voice and certain and account.lower() == self.account:
             self._begin(self.account)
             self._mic.write(pcm)
 
@@ -92,7 +93,7 @@ class RecordingPicker:
 
     async def pick(self, pcm: bytes, **words: str) -> str:
         account = await self._picker.pick(pcm, **words)
-        self._recorder.recognized(account, pcm, self.known_by)
+        self._recorder.recognized(account, pcm, self.known_by, certain=getattr(self._picker, "certain", False))
         return account
 
     @property

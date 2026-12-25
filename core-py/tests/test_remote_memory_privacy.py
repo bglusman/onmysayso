@@ -28,7 +28,7 @@ def test_child_guest_and_private_turns_never_upload(tmp_path):
     try:
         def attempt(ceiling, *, guest=False, no_store=False, visibility="household"):
             access = access_for_turn(ceiling=ceiling, user="person", guest_hint=guest)
-            view = memory_for_turn(policy, ConnectionHistory(), session_id="s", access=access,
+            view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s", access=access,
                                    no_store=no_store, guest=guest)
             view.append(Event(session_id="s", said_by="person", kind="utterance", text="sample",
                               visibility=visibility))
@@ -71,7 +71,7 @@ def test_private_turns_never_send_the_words_to_a_remote_search():
         backend = Backend(remote)
         policy = MemoryPolicy(backend)
         try:
-            view = memory_for_turn(policy, ConnectionHistory(), session_id="s", access=access,
+            view = memory_for_turn(policy, ConnectionHistory(), unsure_whose=False, session_id="s", access=access,
                                    no_store=no_store, guest=False, private=private)
             view.search("something said aloud", Viewer("person", local=True, guest=False))
             assert len(backend.queries) == asked, (remote, private, no_store)

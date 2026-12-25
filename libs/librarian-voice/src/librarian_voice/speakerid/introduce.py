@@ -100,7 +100,7 @@ def introduced(text: str, names: list[str]) -> list[str]:
     if not names:
         return []
     one = rf"(?:{'|'.join(map(re.escape, names))})\b"
-    if re.fullmatch(rf"{_BEFORE}{_MEET}\s+{_WHO}{one}(?:(?:\s*,\s*|\s+)(?:and\s+)?{_WHO}{one})*(?:['’]s voice)?{_AFTER}", text, re.I) is None:
+    if re.fullmatch(rf"{_BEFORE}{_MEET}\s+{_WHO}{one}(?:(?:\s*,\s*|\s+)(?:and\s+)?{_WHO}{one})*(?:['’]s voice)?(?:\s+again)?{_AFTER}", text, re.I) is None:
         return []
     return list(dict.fromkeys(m.lower() for m in re.findall(rf"\b{one}", text, re.I)))
 
@@ -187,6 +187,10 @@ class Introductions:
     accepts_text = True  # pick() takes what was said
 
     @property
+    def certain(self) -> bool:
+        return self._voices.certain and not self._only_said
+
+    @property
     def known_by(self) -> KnownBy:
         known = self._voices.known_by
         return KnownBy("name", saved=known.saved) if self._only_said else known
@@ -194,19 +198,25 @@ class Introductions:
     # -- the picker ------------------------------------------------------------------------------------------------------
     async def pick(self, pcm: bytes, text: str = "") -> str:
         self._pcm, self._only_said = pcm, False
+        if self._meeting is not None:  # the next to speak is most likely somebody else
+            self._voices.end_session()
         account = await self._voices.pick(pcm)
         if not self._still_learning or self._meeting is not None:
             return account
         keep = self._private.search(text) is None  # what is private is not learned from, and is still theirs
         voice, x = self._voices.voice_of.get(account), samples_of(pcm)
+        session = self._voices.known_by.how == "session"  # not judged by this turn: a name that is said comes first, and nothing is learned
         try:
-            name = await self._practise(x, voice, keep=keep)
-            if name is None and (said := self._claimed(text)) is not None and self._believed(said, x, await asyncio.to_thread(self._embed, x), keep=keep):
+            name = await self._practise(x, None if session else voice, keep=keep and not session)
+            if name is None and (said := self._claimed(text)) is not None and self._believed(
+                    said, x, await asyncio.to_thread(self._embed, x), keep=keep and not (session and said == voice)):
                 name = said
         except Exception as e:
             log.exception("practice failed: %s", type(e).__name__)
             return account
         self._only_said = name is not None and name != voice
+        if self._only_said:
+            self._voices.end_session()
         return account if name is None else self._account_of(name)
 
     def _account_of(self, name: str) -> str:
@@ -232,7 +242,7 @@ class Introductions:
             if keep:
                 self._heard(name, x, mark, scores)
             return name
-        if keep and scores[voice] - max((s for n, s in scores.items() if n != voice), default=-1.0) >= 2 * APART_MIN:
+        if keep and self._voices.certain and scores[voice] - max((s for n, s in scores.items() if n != voice), default=-1.0) >= 2 * APART_MIN:
             self._heard(voice, x, mark, scores)
         return voice
 
@@ -298,8 +308,9 @@ class Introductions:
     async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
         self._own_line = False
         try:
-            voice = None if self._only_said else self._voices.voice_of.get(access.person or "")
-            line = await self._answer(text, voice, samples_of(self._pcm))
+            unsure = self.known_by.how == "session" and not self.known_by.nearest
+            taken = None if self._only_said else self._voices.voice_of.get(access.person or "")
+            line = await self._answer(text, None if unsure else taken, taken, samples_of(self._pcm))
         except Exception as e:  # said aloud and logged, and the conversation goes on
             log.exception("introduction failed: %s", type(e).__name__)
             line = ("Something went wrong while I was changing the voices I know. Please try again." if self._forgetting is not None else
@@ -310,14 +321,14 @@ class Introductions:
         self._touched, self._own_line = self._clock(), True
         return line
 
-    async def _answer(self, text: str, voice: str | None, x: np.ndarray) -> str | None:
-        """``voice``: whose the picker says it is. None: this turn is not about an introduction."""
+    async def _answer(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
+        """``voice``: whose the picker says it is. ``taken``: also when it is only their session. None: this turn is not about an introduction."""
         if self._meeting is not None and self._clock() - self._touched > EXPIRES_S:
             log.info("introduction dropped: nobody went on with it")
             self._meeting = None
         if self._forgetting is not None:
             (name, asker), self._forgetting = self._forgetting, None  # what is no confirmation ends the question, and is answered as usual
-            if voice == asker and self._clock() - self._touched <= CONFIRM_S:
+            if taken == asker and self._clock() - self._touched <= CONFIRM_S:
                 if not text.rstrip().endswith("?") and re.fullmatch(_OPEN + rf"(?:{_DELETE.format(name=re.escape(name))})" + _END, text, re.I):
                     if self._voices.certain:
                         return self._forget(name)
@@ -326,7 +337,7 @@ class Introductions:
                 if _KEEP.fullmatch(text) or answered(text) is False:
                     return f"Okay, I kept {name.title()}'s voice."
         if self._meeting is None:
-            return self._begin(text, voice, x)
+            return self._begin(text, voice, taken, x)
         m = self._meeting
         m.silences = 0
         if _CANCEL.fullmatch(text) or _WITHDRAWN.search(text):
@@ -338,29 +349,35 @@ class Introductions:
         known = self._voices.store.scores(mark)
         return self._consent(m, text, voice, x, mark, known) if not m.agreed else await self._gather(m, text, voice, x, mark, known)
 
-    def _begin(self, text: str, voice: str | None, x: np.ndarray) -> str | None:
+    def _begin(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
         for name in self._newcomers:
             if name in self._voices.store.roles and re.fullmatch(rf"\W*(please\s+)?forget\s+(about\s+)?{name}(['’]s voice)?\W*", text, re.I):
+                if voice is None and self._adult(taken):
+                    return f"I need to hear a little more to be sure it's you. Please say: please forget about {name.title()}'s voice."
                 if voice is None or not self._adult(voice):
                     return "Only an adult whose voice I know can ask me that."
                 self._forgetting = name, voice
                 return f"That deletes what I learned of {name.title()}'s voice, and I can't undo it. If you want that, please say: yes, delete {name.title()}'s voice."
-        if voice is not None and not self._is_child(voice) and _MY_VOICE.fullmatch(text):
-            self._meeting = m = _Meeting(voice, voice, [], agreed=True)
+        if taken is not None and not self._is_child(taken) and _MY_VOICE.fullmatch(text):
+            if not self._voices.certain:  # it would be learned as theirs
+                return "I need to hear a little more to be sure it's you. Please say: could you please learn my voice better now."
+            self._meeting = m = _Meeting(taken, taken, [], agreed=True)
             self._keep(m, x, self._embed(x))  # the answers must be in the voice that asked
             m.ask = self._question(m)
-            return f"Gladly, {voice.title()}. I'll ask a few questions so I can hear you talk. {m.ask}"
+            return f"Gladly, {taken.title()}. I'll ask a few questions so I can hear you talk. {m.ask}"
         if self._only_said and _MY_VOICE.fullmatch(text):
             return "I'm not sure enough of your voice for that yet. An adult I do recognize can introduce you, then I'll learn it."
-        if voice is None and not self._only_said and (name := self._claimed(text)) is not None:
+        if voice is None and self.known_by.how == "none" and (name := self._claimed(text)) is not None:
             return (f"Hi! I don't recognize your voice as {name.title()}'s at this microphone. An adult I do recognize can say: "
                     f"meet {name.title()}. Then I'll learn it.")
         everybody = [*self._newcomers, *(n for n in self._accounts if n.isalpha())]
-        names = [n for n in introduced(text, everybody) if n != voice and (n not in self._voices.store.roles or _AGAIN.match(text))]
+        names = [n for n in introduced(text, everybody) if n != taken and (n not in self._voices.store.roles or _AGAIN.match(text))]
         if not names:
             if self._adult(voice) and (other := _STRANGER.fullmatch(text)) and other[1].lower() not in self._voices.store.roles:
                 return f"Hello, {other[1]}! I can't learn your voice yet. Somebody has to add your name to my settings first."
             return None
+        if self._adult(taken) and not self._voices.certain:  # it ends with a voice being saved
+            return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {' and '.join(n.title() for n in names)}."
         if not self._adult(voice):
             return (f"I'd love to meet {names[0].title()}, but I didn't recognize your voice, and an adult I know has to introduce people. "
                     "Tell me who you are first, or say that again.")
@@ -397,7 +414,7 @@ class Introductions:
         answer = answered(text)
         others = max((s for n, s in known.items() if n != m.name), default=-1.0)
         theirs = voice in (None, m.name) and others < OTHER_MAX  # it can be the person who is asked
-        if child and answer and voice == m.introducer and not self._voices.certain:
+        if child and answer and voice in (None, m.introducer) and not self._voices.certain:
             return self._again(m, f"I need to hear a little more to be sure it's you. {m.ask}")
         if (voice == m.introducer or (answer is False and self._adult(voice)) if child else theirs) and answer is not None:
             if not answer:

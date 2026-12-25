@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -33,10 +34,14 @@ def _store(path: Path) -> ProfileStore:
         raise ConfigError(f"[people] cannot read the voice profiles at {path} ({type(e).__name__})") from e
 
 
-def _maker(people: People, embed: Embed) -> Callable[[ProfileStore, dict[str, str]], VoicePicker]:
+def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[], float]) -> Callable[[ProfileStore, dict[str, str]], VoicePicker]:
+    def sessions() -> bool:
+        return getattr(brain, "knows_voice_sessions", False)
+
     def picker(store: ProfileStore, accounts: dict[str, str]) -> VoicePicker:
         return VoicePicker(embed, store, accounts, people.unknown, policy=Policy(threshold=people.threshold, margin=people.margin),
-                           keep_s=people.keep_s, short_s=people.short_s, short_threshold=people.short_threshold)
+                           keep_s=people.keep_s, stay_threshold=people.stay_threshold, judge_s=people.judge_s, close_call_ends=people.close_call_ends, short_threshold=people.short_threshold,
+                           joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions, clock=clock)
     return picker
 
 
@@ -47,18 +52,18 @@ def _all_enrolled(people: People) -> None:
         raise ConfigError(f"[people] no enrolled voice for: {', '.join(missing)}")
 
 
-def load_picker(people: People) -> SavedVoices:
+def load_picker(people: People, brain: Brain | None = None, *, clock: Callable[[], float] = time.monotonic) -> SavedVoices:
     _all_enrolled(people)
     embed = _embedder(people.model)
-    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed))
+    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed, brain, clock))
 
 
-def introductions(people: People, brain: Brain | None) -> Introductions:
+def introductions(people: People, brain: Brain | None, *, clock: Callable[[], float] = time.monotonic) -> Introductions:
     """The picker and the brain of a device where somebody new can be introduced."""
     _all_enrolled(people)
     embed = _embedder(people.model)
     try:
-        return Introductions(brain, embed, people.profiles, people.accounts, people.newcomers, people.unknown, _maker(people, embed),
+        return Introductions(brain, embed, people.profiles, people.accounts, people.newcomers, people.unknown, _maker(people, embed, brain, clock), clock=clock,
                              children=people.children, still_learning=people.still_learning, private_phrases=people.private_phrases)
     except (OSError, ValueError, KeyError) as e:
         raise ConfigError(f"[people] {e}") from e

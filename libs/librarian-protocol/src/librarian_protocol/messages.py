@@ -249,7 +249,7 @@ class InlineSpeakerCheck:
 
 
 MOST_NAMES = 64
-VOICE_HOW = ("voice", "short_reply", "name", "none")
+VOICE_HOW = ("voice", "session", "short_reply", "name", "none")  # short_reply: from older devices
 VOICE_WHY = ("too_short", "not_alike", "between_two", "nobody_saved", "failed")
 
 
