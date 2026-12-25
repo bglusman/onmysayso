@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Environment=HF_HOME=${data_dir}
-ExecStart=${bin_dir}/bin/python -m wyoming_faster_whisper --model ${model} --uri tcp://0.0.0.0:${port} --data-dir ${data_dir} --download-dir ${data_dir} --device cpu --compute-type int8
+ExecStart=${bin_dir}/bin/python -m wyoming_faster_whisper --model ${model} --uri tcp://${bind}:${port} --data-dir ${data_dir} --download-dir ${data_dir} --device cpu --compute-type int8
 # Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
 DynamicUser=yes
 NoNewPrivileges=yes

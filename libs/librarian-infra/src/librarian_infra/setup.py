@@ -64,6 +64,8 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
             raise SetupError(f"{cid}: setting {k.key!r} may use letters, digits and . _ : / @ + = , - only (spaces, quotes, % and $ would change how it is read in a unit or config file)")
         if isinstance(v, str) and re.search(r"CHANGE-?ME", v, re.I):
             raise SetupError(f"{cid}: setting {k.key!r} still holds a placeholder; edit the site file")
+        if k.key == "bind" and ":" in str(v):
+            raise SetupError(f"{cid}: setting 'bind' must be an IPv4 address")
         if k.key == "llm_url" and not _local_endpoint(str(v)) and not variables.get("llm_remote_ok"):
             raise SetupError(f"{cid}: llm_url points outside this machine and the private network, and the core sends EVERY turn there, including private, off-the-record and guest turns. "
                              "If that is really what you want, set llm_remote_ok = true in the site file.")
@@ -71,6 +73,23 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
             u = urlsplit(str(v))
             if u.username or u.password or u.query or u.fragment:
                 raise SetupError(f"{cid}: setting {k.key!r} may not carry credentials, a query string or a fragment (they would be written to files other users can read)")
+
+
+def listens(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[str]:
+    """One line for each component on `host` with a `bind` setting: who can reach it."""
+    out = []
+    for cid, placed in site.components.items():
+        if placed.host != host or (only and cid not in only) or cid not in manifests or not any(k.key == "bind" for k in manifests[cid].config):
+            continue
+        v = component_variables(site, manifests, cid)
+        address = ipaddress.ip_address(v["bind"])
+        # Matrix clients speak TLS. The speech clients do not.
+        way_in = "a TLS proxy on this machine" if cid == "matrix-homeserver" else "an ssh tunnel"
+        out.append(f"{cid} listens on {v['bind']} port {v['port']}: " + (
+            f"this machine only. Other machines reach it through {way_in}, or need another `bind`." if address.is_loopback else
+            "every machine that can reach that address can connect, unencrypted. Limit it with a firewall, or set `bind` to 127.0.0.1 and "
+            f"let the others in through {way_in}." + ("" if address.is_unspecified else " Programs on this machine must use that address too.")))
+    return out
 
 
 def steps_for_host(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[Step]:

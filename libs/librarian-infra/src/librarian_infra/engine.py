@@ -171,7 +171,7 @@ def unit_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     for argv in steps:
         if t.run(argv).code != 0:
             unit_undo(t, p, receipt)   # a failed step leaves no half-installed unit behind: the retry starts from the real prior state
-            raise StepError(f"{' '.join(argv[:2])} failed; the unit was put back as it was")
+            raise StepError(f"{' '.join(argv[:2])} failed; the unit was put back as it was. Undo the whole run to put back the files it reads")
     return receipt
 
 
@@ -188,11 +188,11 @@ def unit_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
     if t.stat(backup) is None:
         raise StepError("the saved copy of the previous unit is gone; restore it by hand")
     t.copy_file(backup, _unit_path(p), 0o644)
-    t.remove_file(backup)
     t.run(["systemctl", "daemon-reload"])   # before any start: systemd must read the restored file first
     t.run(["systemctl", "enable" if r.get("was_enabled") else "disable", "--", name])
     if r.get("was_active"):
         t.run(["systemctl", "start", "--", name])
+    t.remove_file(backup)   # last: an undo that is cut off before this can be run again
 
 
 def mode_check(t: Target, p: Mapping[str, Any]) -> bool:
@@ -383,6 +383,14 @@ class Journal:
                 seen.append(e["step"])
         return seen
 
+    def to_restart(self, run: str, *, undoing: bool = False) -> list[str]:
+        """The unit steps of services that ran before this run and have to read their restored files again. A step stays listed until the
+        restart worked, so an undo that was cut off can be run again. `undoing`: as it will be once something of the run is undone."""
+        if not undoing and not any(e.get("run") == run and e["state"] == "undone" for e in self.events):
+            return []
+        ran = [e["step"] for e in self.events if e.get("run") == run and e["state"] == "started" and e.get("running")]
+        return [s for s in dict.fromkeys(ran) if self.state(run, f"{s} restart") != "restarted"]
+
     def receipt(self, run: str, step: str) -> dict[str, Any]:
         for e in reversed(self.events):
             if e.get("run") == run and e.get("step") == step and e["state"] == "done":
@@ -396,6 +404,7 @@ class ApplyResult:
     done: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: str = ""
+    why: str = ""   # what a person should know about the failure, when the step says
 
 
 def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run: str, *,
@@ -413,6 +422,7 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
         check, do, _ = KINDS[s.kind]
         try:
             already = check(target, s.params)
+            running = s.kind == "unit" and not already and active_check(target, s.params)
         except (StepError, TransportError, tarfile.TarError, OSError, ValueError, KeyError) as e:   # a dropped link while asking the host
             journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=False, receipt={})
             out.failed = s.id
@@ -420,7 +430,7 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
         if already:
             out.skipped.append(s.id)
             continue
-        journal.add(run=run, step=s.id, state="started", kind=s.kind, params=dict(s.params), host=host)
+        journal.add(run=run, step=s.id, state="started", kind=s.kind, params=dict(s.params), host=host, running=running)
         receipt: dict[str, Any] | None = None
         try:
             receipt = do(target, {**s.params, "_run": run})   # `_run` names this run's backups; it is never part of the plan hash
@@ -435,7 +445,7 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
                 except (StepError, TransportError, OSError, ValueError, KeyError):
                     undone = False
             journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=undone, receipt=receipt or {})
-            out.failed = s.id
+            out.failed, out.why = s.id, str(e) if isinstance(e, StepError) else ""
             return out
         journal.add(run=run, step=s.id, state="done", receipt=receipt)
         out.done.append(s.id)
@@ -471,4 +481,14 @@ def rollback(plan: Plan, target: Target, journal: Journal, run: str, *, host: st
         undo(target, params, journal.receipt(run, sid))
         journal.add(run=run, step=sid, state="undone")
         undone.append(sid)
+    for sid in journal.to_restart(run):   # a unit is undone before the files it reads: it has to read those again
+        params = journal.recorded(run, sid)["params"]
+        if journal.state(run, sid) != "undone" and file_check(target, {**params, "path": _unit_path(params), "mode": "0644"}):
+            continue   # a step that was cut off left the new unit there: it is listed for a person, not started
+        name = str(params["name"])
+        reload, stop, start = ["systemctl", "daemon-reload"], ["systemctl", "stop", "--", name], ["systemctl", "start", "--", name]
+        if any(target.run(argv).code != 0 for argv in (reload, stop, start)):   # reload: or systemd may still know the unit as it was changed
+            attention.append(f"{name} does not start again")
+        else:
+            journal.add(run=run, step=f"{sid} restart", state="restarted")
     return undone, attention

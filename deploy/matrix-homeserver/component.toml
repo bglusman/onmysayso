@@ -11,6 +11,11 @@ type = "port"
 default = 6167
 doc = "[global.http.listen] port"
 [[config]]
+key = "bind"
+type = "ip"
+default = "0.0.0.0"
+doc = "IPv4 address to listen on. The default reaches every network of this machine, unencrypted; use 127.0.0.1 behind a TLS proxy on this machine"
+[[config]]
 key = "server_name"
 type = "string"
 required = true
@@ -38,7 +43,8 @@ default = "/var/lib/tuwunel"
 name = "client-api"
 title = "Homeserver answers its client versions list"
 kind = "http"
-url = "http://${host}:${port}/_matrix/client/versions"
+url = "http://${bind}:${port}/_matrix/client/versions"
+on_host = true   # it may listen for this machine only
 expect_status = 200
 hint = "Start the homeserver unit on its host and read its log; check the database path is writable."
 
@@ -46,10 +52,10 @@ hint = "Start the homeserver unit on its host and read its log; check the databa
 [[install]]
 id = "apt"
 kind = "run"
-argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates", "zstd"]]
-check = ["dpkg", "-s", "curl", "ca-certificates", "zstd"]
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates", "zstd", "python3"]]
+check = ["dpkg", "-s", "curl", "ca-certificates", "zstd", "python3"]   # python3: the health check connects from this host
 undo = "none"
-leaves_behind = "the apt packages curl, ca-certificates, zstd"
+leaves_behind = "the apt packages curl, ca-certificates, zstd, python3"
 timeout = 600
 [[install]]
 id = "bin-dir"

@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Settings baked into tuwunel.toml; a change here changes this unit so the service is restarted: version=${version} server_name=${server_name} port=${port}
+# Settings baked into tuwunel.toml; a change here changes this unit so the service is restarted: version=${version} server_name=${server_name} bind=${bind} port=${port}
 Environment=TUWUNEL_CONFIG=/etc/tuwunel/tuwunel.toml
 ExecStart=${bin_dir}/tuwunel
 # Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.

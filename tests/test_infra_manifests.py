@@ -1,6 +1,7 @@
 """Every committed component manifest loads, and none carries an installation value (REVIEW.md: a private address,
 .local or .ts.net name in a committed manifest is a finding; infra_literals is report-only, so this test enforces it)."""
 
+import argparse
 import re
 import tomllib
 from pathlib import Path
@@ -434,3 +435,187 @@ def test_the_core_venv_syncs_every_workspace_library_the_core_imports():
             synced.add(dep)
             todo.append(dep)
     assert imported and (imported & libraries) - synced == set()
+
+
+@pytest.mark.parametrize("bind, reach", [(None, "this machine only"), ("0.0.0.0", "every machine"), ("192.0.2.7", "every machine")])
+def test_the_speech_servers_listen_on_this_machine_unless_told_otherwise_and_the_plan_says_so(tmp_path, bind, reach):
+    from librarian_infra.setup import listens, steps_for_host
+    from librarian_infra.site import load_site
+
+    ids = ["wyoming-piper", "wyoming-faster-whisper"]
+    text = 'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'
+    for cid in ids:
+        text += f'[components.{cid}]\nhost = "h"\n' + (f'[components.{cid}.config]\nbind = "{bind}"\n' if bind else "")
+    (tmp_path / "site.toml").write_text(text)
+    site, manifests = load_site(tmp_path / "site.toml"), load_manifests(PATHS)
+    units = [s.params["content"] for s in steps_for_host(site, manifests, "h") if s.kind == "unit"]
+    assert len(units) == 2 and all(f"--uri tcp://{bind or '127.0.0.1'}:" in u for u in units)
+    lines = listens(site, manifests, "h")
+    assert len(lines) == 2 and all(reach in line and "ssh tunnel" in line and "TLS" not in line for line in lines)
+    assert len(listens(site, manifests, "h", ["wyoming-piper"])) == 1
+    assert all(("must use that address too" in line) == (bind == "192.0.2.7") for line in lines)
+
+
+@pytest.mark.parametrize("cid", ["matrix-homeserver", "wyoming-piper", "wyoming-faster-whisper"])
+def test_a_new_bind_address_changes_the_unit_so_that_the_service_is_restarted_and_ipv6_is_refused(tmp_path, cid):
+    from librarian_infra.setup import SetupError, steps_for_host
+    from librarian_infra.site import load_site
+
+    def unit(bind: str) -> str:
+        name = 'server_name = "example.org"\n' if cid == "matrix-homeserver" else ""
+        (tmp_path / "site.toml").write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'
+                                            f'[components.{cid}]\nhost = "h"\n[components.{cid}.config]\n{name}bind = "{bind}"\n')
+        steps = steps_for_host(load_site(tmp_path / "site.toml"), load_manifests(PATHS), "h")
+        return next(str(s.params["content"]) for s in steps if s.kind == "unit")
+
+    assert unit("127.0.0.1") != unit("192.0.2.7")
+    with pytest.raises(SetupError, match="IPv4"):
+        unit("::1")
+
+
+class Homeserver:
+    """A machine with the homeserver on it. A start reads the configuration only when the service is stopped."""
+
+    def __init__(self, tmp_path):
+        from librarian_infra.engine import Journal
+        from librarian_infra.targets import LocalTarget
+        (tmp_path / "stage/etc/systemd/system").mkdir(parents=True)
+        self.path, self.config, self.running = tmp_path, tmp_path / "stage/etc/tuwunel/tuwunel.toml", ""
+        self.no_reload = False
+        self.refused, self.cut = "", ""   # an address it does not start on; a systemctl verb during which the link drops
+        self.target, self.journal = LocalTarget(tmp_path / "stage", self.run, allow_commands=True), Journal(tmp_path / "journal.jsonl")
+
+    def run(self, argv, timeout):
+        from librarian_infra.ssh_transport import RunResult, TransportError
+        if argv[0] != "systemctl":
+            return RunResult(0, "")
+        if argv[1] == self.cut:
+            self.cut = ""
+            raise TransportError("the link dropped")
+        if argv[1] == "daemon-reload" and self.no_reload:
+            return RunResult(255, "")
+        if argv[1] == "stop":
+            self.running = ""
+        if argv[1] == "start" and not self.running:
+            self.running = re.search(r'address = "?\[?"?([0-9.]+)', self.config.read_text())[1]
+            if self.running == self.refused:
+                self.running = ""
+                return RunResult(1, "")
+        return RunResult(3 if argv[1] == "is-active" and not self.running else 0, "")
+
+    def change(self, bind, run):
+        from librarian_infra.engine import apply, make_plan
+        from librarian_infra.setup import steps_for_host
+        from librarian_infra.site import load_site
+        (self.path / "site.toml").write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.matrix-homeserver]\nhost = "h"\n'
+                                             f'[components.matrix-homeserver.config]\nserver_name = "example.org"\nbind = "{bind}"\n')
+        self.plan = make_plan(steps_for_host(load_site(self.path / "site.toml"), load_manifests(PATHS), "h"), self.target)
+        return apply(self.plan, self.plan.hash, self.target, self.journal, run)
+
+    def undo(self, run):
+        from librarian_infra.engine import rollback
+        return rollback(self.plan, self.target, self.journal, run)
+
+
+@pytest.mark.parametrize("refused", ["", "192.0.2.7"])
+@pytest.mark.parametrize("ran", [True, False])
+def test_undoing_a_new_address_leaves_the_homeserver_as_it_was(tmp_path, refused, ran):
+    m = Homeserver(tmp_path)
+    assert not m.change("127.0.0.1", "one").failed and m.running == "127.0.0.1"
+    m.running, m.refused = m.running if ran else "", refused
+    result = m.change("192.0.2.7", "two")
+    assert bool(result.failed) == bool(refused) and ("Undo the whole run" in result.why) == bool(refused)
+    attention = m.undo("two")[1]
+    assert m.running == ("127.0.0.1" if ran else "") and '"127.0.0.1"' in m.config.read_text()
+    assert attention == ([result.failed] if refused else []) and m.journal.to_restart("two") == []
+
+
+@pytest.mark.parametrize("cut", ["file", "start"])
+def test_an_undo_that_was_cut_off_is_finished_by_running_it_again(tmp_path, monkeypatch, cut):
+    from librarian_infra.ssh_transport import TransportError
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.change("192.0.2.7", "two")
+    copy = m.target.copy_file
+
+    def drop(src, dst, mode):
+        if dst.endswith("tuwunel.toml"):
+            monkeypatch.setattr(m.target, "copy_file", copy)
+            if cut == "file":
+                raise TransportError("the link dropped")
+            m.cut = "start"   # the file is restored, and the restart after it is cut off
+        copy(src, dst, mode)
+
+    monkeypatch.setattr(m.target, "copy_file", drop)
+    with pytest.raises(TransportError):
+        m.undo("two")
+    assert m.running != "127.0.0.1" and m.journal.to_restart("two")
+    assert m.undo("two")[1] == [] and m.running == "127.0.0.1" and m.journal.to_restart("two") == []
+
+
+@pytest.mark.parametrize("verb", ["daemon-reload", "enable", "start"])
+def test_an_undo_cut_off_while_it_puts_the_unit_back_is_finished_by_running_it_again(tmp_path, verb):
+    from librarian_infra.ssh_transport import TransportError
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.change("192.0.2.7", "two")
+    m.cut = verb
+    with pytest.raises(TransportError):
+        m.undo("two")
+    assert m.undo("two")[1] == [] and m.running == "127.0.0.1"
+
+
+def test_undo_does_not_start_a_service_systemd_may_know_by_its_changed_unit(tmp_path):
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.change("192.0.2.7", "two")
+    m.no_reload = True
+    assert m.undo("two")[1] == ["tuwunel.service does not start again"] and m.journal.to_restart("two")
+    m.no_reload = False
+    assert m.undo("two")[1] == [] and m.running == "127.0.0.1"
+
+
+def test_the_command_line_shows_and_finishes_a_restart(tmp_path, monkeypatch, capsys):
+    from librarian_infra import setup_cli
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.change("192.0.2.7", "two")
+    monkeypatch.setattr(setup_cli, "_context", lambda a, runner, need_plan: (m.plan, m.target, "", tmp_path, []))
+    args = argparse.Namespace(setup_command="rollback", run_id="two", yes=True)
+    m.no_reload = True
+    assert setup_cli.run(args) == 1
+    shown = capsys.readouterr().out
+    assert shown.index("start it again") < shown.index("Undid") and "does not start again" in shown
+    m.no_reload = False
+    assert setup_cli.run(args) == 0 and m.running == "127.0.0.1"
+    m.cut = "start"
+    m.change("192.0.2.8", "three")
+    m.undo("three")
+    assert setup_cli.run(argparse.Namespace(**{**vars(args), "run_id": "three"})) == 1
+    assert "Needs a person" in capsys.readouterr().out
+    m.journal.add(run="four", step="matrix-homeserver/unit", state="started", kind="unit", params={"name": "tuwunel.service"}, host="")  # nothing else was done
+    assert setup_cli.run(argparse.Namespace(**{**vars(args), "run_id": "four"})) == 1
+    assert "did not finish: matrix-homeserver/unit" in capsys.readouterr().out
+
+
+def test_undo_says_when_a_service_does_not_start_again(tmp_path):
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.change("192.0.2.7", "two")
+    m.refused = "127.0.0.1"
+    assert m.undo("two")[1] == ["tuwunel.service does not start again"]
+
+
+def test_a_new_unit_left_by_a_dropped_link_is_not_started_by_undo(tmp_path):
+    m = Homeserver(tmp_path)
+    m.change("127.0.0.1", "one")
+    m.cut = "start"
+    failed = m.change("192.0.2.7", "two").failed
+    assert m.undo("two")[1] == [failed] and m.running == ""
+
+
+def test_the_health_checks_ask_where_the_service_listens():
+    manifests = load_manifests(PATHS)
+    for cid in ("wyoming-faster-whisper", "wyoming-piper", "matrix-homeserver"):
+        check = next(c for c in manifests[cid].checks if c.kind in ("tcp", "http"))
+        assert check.params["on_host"] is True and "${bind}" in str(check.params.get("host") or check.params["url"])

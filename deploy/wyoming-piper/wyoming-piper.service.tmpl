@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${bin_dir}/bin/python -m wyoming_piper --voice ${voice} --uri tcp://0.0.0.0:${port} --data-dir ${data_dir} --download-dir ${data_dir}
+ExecStart=${bin_dir}/bin/python -m wyoming_piper --voice ${voice} --uri tcp://${bind}:${port} --data-dir ${data_dir} --download-dir ${data_dir}
 # Hardening: a throwaway user per start, read-only system, private /tmp, no new privileges.
 DynamicUser=yes
 NoNewPrivileges=yes

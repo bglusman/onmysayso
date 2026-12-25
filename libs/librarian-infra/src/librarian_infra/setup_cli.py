@@ -16,7 +16,7 @@ from librarian_infra import ssh_transport as ssh
 from librarian_infra.engine import Journal, Plan, Step, StepError, apply, make_plan, rollback, set_source_provider
 from librarian_infra.manifest import Manifest, ManifestError, find_manifests, load_manifests
 from librarian_infra.repairs import REPAIRS, RepairError, repair_steps
-from librarian_infra.setup import SetupError, component_variables, steps_for_host
+from librarian_infra.setup import SetupError, component_variables, listens, steps_for_host
 from librarian_infra.site import Site, SiteError, find_site_file, load_site
 from librarian_infra.targets import LocalTarget, SshTarget
 
@@ -119,7 +119,7 @@ def _steps(a: argparse.Namespace, site: Site, manifests: Mapping[str, Manifest],
     return steps_for_host(site, manifests, host, a.component or None)
 
 
-def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = True) -> tuple[Plan, LocalTarget | SshTarget, str, Path]:
+def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = True) -> tuple[Plan, LocalTarget | SshTarget, str, Path, list[str]]:
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     site_path = find_site_file(a.site, os.environ, Path.cwd(), xdg)
     if site_path is None:
@@ -145,12 +145,13 @@ def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = Tru
         target = LocalTarget(Path(a.destdir) if a.destdir else None, runner)
     host_id = f"{host}@{site.hosts[host].address}"
     plan = make_plan(_steps(a, site, manifests, host), target, host_id) if need_plan else Plan((), "")   # a rollback reads the journal, not the current site
-    return plan, target, host_id, state
+    only = [a.component] if isinstance(a.component, str) else a.component or None
+    return plan, target, host_id, state, listens(site, manifests, host, only) if a.setup_command == "plan" else []
 
 
 def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> int:
     try:
-        plan, target, host, state = _context(a, runner, need_plan=a.setup_command != "rollback")
+        plan, target, host, state, reachable = _context(a, runner, need_plan=a.setup_command != "rollback")
     except (SiteError, ManifestError, SetupError, RepairError, StepError, ssh.TransportError, ValueError, OSError) as e:
         print(f"librarian setup: error: {e}", file=sys.stderr)
         return 2
@@ -161,6 +162,8 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
             print(f"  {'ok  ' if ps.satisfied else 'TODO'}  {ps.step.id}  ({ps.step.kind})")
             if not ps.satisfied:
                 print(f"        {describe(ps.step)}")
+        for line in reachable:
+            print(line)
         print(f"{len(todo)} of {len(plan.steps)} step(s) to do on {host}. Plan hash: {plan.hash}")
         print("Dry run: nothing was changed. Apply with: librarian setup apply --plan-hash <hash>")
         return 0
@@ -169,20 +172,26 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     journal = Journal(state / "journal.jsonl")
     if a.setup_command == "rollback":
         done = [sid for sid in reversed(journal.steps_done(a.run_id)) if journal.state(a.run_id, sid) == "done"]
-        if not done:
+        restart = journal.to_restart(a.run_id, undoing=bool(done))
+        unfinished = [sid for sid in journal.steps_done(a.run_id) if journal.state(a.run_id, sid) in ("started", "failed")]
+        if not done and not restart:
             print(f"Run {a.run_id} has nothing to undo (unknown run, or nothing finished).")
-            return 0
+            if unfinished:
+                print(f"Look at what did not finish: {', '.join(unfinished)}")
+            return 1 if unfinished else 0
         print(f"Rolling back run {a.run_id} on {host} undoes, newest first:")
         for sid in done:
             rec = journal.recorded(a.run_id, sid)
             print(f"  {sid}  ({rec.get('kind')})  " + describe_undo(str(rec.get("kind")), rec.get("params") or {}))
+        for sid in restart:
+            print(f"  {sid}  start it again, so that it reads its restored files")
         if not getattr(a, "yes", False) and input("Undo these? Type 'yes': ").strip() != "yes":
             print("Nothing was changed.")
             return 1
         try:
             undone, attention = rollback(plan, target, journal, a.run_id, host=host)
-        except (StepError, OSError) as e:
-            print(f"librarian setup: error: {e}", file=sys.stderr)
+        except (StepError, OSError, ssh.TransportError) as e:
+            print(f"librarian setup: error: {e}. The undo is not finished: run the same command again", file=sys.stderr)
             return 2
         print(f"Undid {len(undone)} step(s): {', '.join(undone) or 'none'}.")
         if attention:
@@ -201,6 +210,8 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     res = apply(plan, a.plan_hash, target, journal, run_id, host=host)
     print(f"Run {run_id}: done {len(res.done)}, already fine {len(res.skipped)}" + (f", FAILED at {res.failed}" if res.failed else ""))
     if res.failed:
+        if res.why:
+            print(f"  {res.why}")
         print(f"Roll back with: librarian setup rollback {run_id}")
         return 1
     return 0

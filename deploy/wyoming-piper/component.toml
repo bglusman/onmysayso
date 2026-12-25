@@ -10,6 +10,11 @@ key = "port"
 type = "port"
 default = 10200
 [[config]]
+key = "bind"
+type = "ip"
+default = "127.0.0.1"
+doc = "IPv4 address to listen on. The default reaches this machine only. The protocol has no login or encryption: anyone who can reach another address can use the server, so limit it with a firewall"
+[[config]]
 key = "voice"
 type = "string"
 default = "en_US-lessac-low"
@@ -38,6 +43,8 @@ doc = "voice cache; must equal the unit's StateDirectory, which is /var/lib/wyom
 name = "port"
 title = "Text-to-speech server accepts connections"
 kind = "tcp"
+host = "${bind}"
+on_host = true   # by default only the host itself can connect
 port = "${port}"
 timeout_s = 5
 hint = "Start wyoming-piper.service; the first start downloads the voice."
