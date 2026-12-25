@@ -13,7 +13,7 @@ import logging
 import mimetypes
 import secrets
 import time
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Container, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,11 +65,14 @@ class Bucket:
         self.rate, self.capacity, self.clock = rate, capacity, clock
         self.level, self.at = capacity, clock()
 
-    def take(self, n: float = 1) -> bool:
+    def has(self, n: float = 1) -> bool:
         now = self.clock()
         self.level = min(self.capacity, self.level + (now - self.at) * self.rate)
         self.at = now
-        if self.level < n:
+        return self.level >= n
+
+    def take(self, n: float = 1) -> bool:
+        if not self.has(n):
             return False
         self.level -= n
         return True
@@ -92,6 +95,41 @@ def _is_loopback_peer(client: Any) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+class RefusedLogins:
+    """Slows down guessing: after ten wrong tokens for a device, an address gets one try for it in six seconds. The others behind that
+    address are not held up. Names that are no device count as one, or made-up names would push out the real entries.
+    This machine is exempt, or a proxy on it that names no client would lock everybody out."""
+
+    def __init__(self, clock: Callable[[], float], devices: Container[str]) -> None:
+        self._clock, self._devices, self._left = clock, devices, dict[tuple[str, str | None], Bucket]()
+
+    def _key(self, address: str, device_id: str) -> tuple[str, str | None]:
+        return address, device_id if device_id in self._devices else None
+
+    @staticmethod
+    def _address(peer: Any) -> str | None:
+        if _is_loopback_peer(peer) or not isinstance(peer, (tuple, list)) or not peer:
+            return None
+        try:
+            ip = ipaddress.ip_address(str(peer[0]).split("%")[0])
+        except ValueError:
+            return str(peer[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip  # a proxy may write ::ffff:203.0.113.7
+        return str(ipaddress.ip_network((ip, 64), strict=False)) if ip.version == 6 else str(ip)  # one IPv6 customer has a whole /64
+
+    def blocked(self, peer: Any, device_id: str) -> bool:
+        left = self._left.get(self._key(self._address(peer) or "", device_id))
+        return left is not None and not left.has()
+
+    def add(self, peer: Any, device_id: str) -> None:
+        if (address := self._address(peer)) is None:
+            return
+        key = self._key(address, device_id)
+        if key not in self._left and len(self._left) >= 1000:
+            self._left.pop(next((k for k, b in self._left.items() if b.has()), next(iter(self._left))))  # one that holds nobody up first
+        self._left.setdefault(key, Bucket(1 / 6, 10, self._clock)).take()
 
 
 class Fatal(Exception):
@@ -118,10 +156,13 @@ class Connection:
         *,
         has_origin: bool = False,
         peer: Any = None,
+        encrypted: bool = False,
+        refused: RefusedLogins | None = None,
     ) -> None:
         self.cfg, self._receive, self._send = cfg, receive, send
         self.has_origin = has_origin
-        self.peer = peer
+        self.peer, self.encrypted = peer, encrypted
+        self.refused = refused or RefusedLogins(cfg.clock, cfg.devices)
         self.lock = asyncio.Lock()
         self.device: Device | None = None
         self.caps: dict[str, list[str]] = {}
@@ -176,8 +217,12 @@ class Connection:
             raise Fatal("bad_message", "the first message must be hello")
         if hello.protocol not in m.SUPPORTED_VERSIONS:
             raise Fatal("unsupported_protocol", f"supported versions: {list(m.SUPPORTED_VERSIONS)}")
+        if self.refused.blocked(self.peer, hello.device_id):
+            raise Fatal("rate_limited", "too many refused logins")
         dev = authenticate(self.cfg.devices, hello.device_id, hello.token)
-        if dev is None or (dev.gateway and (self.has_origin or not _is_loopback_peer(self.peer))):
+        # A gateway speaks for several people, so its token and their words never cross a network in the clear.
+        if dev is None or (dev.gateway and (self.has_origin or not (self.encrypted or _is_loopback_peer(self.peer)))):
+            self.refused.add(self.peer, hello.device_id)
             log.info("auth refused")  # no device id, no token: a log line must not help guess either
             raise Fatal("unauthorized", "unknown device or wrong token")
         self.device, self.caps = dev, hello.capabilities
@@ -509,6 +554,7 @@ class Connection:
 
 def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     cfg = cfg or Config()
+    refused = RefusedLogins(cfg.clock, cfg.devices)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
@@ -535,7 +581,8 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
             return
         await receive()  # websocket.connect
         await send({"type": "websocket.accept"})
-        conn = Connection(cfg, receive, send, has_origin=b"origin" in headers, peer=scope.get("client"))
+        conn = Connection(cfg, receive, send, has_origin=b"origin" in headers, peer=scope.get("client"),
+                          encrypted=scope.get("scheme") == "wss", refused=refused)
         try:
             await conn.run()
         except Fatal as f:

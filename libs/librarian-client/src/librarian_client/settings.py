@@ -1,5 +1,5 @@
 """Settings every voice client of the core reads the same way: the ``[core]`` section, typed values with every problem listed at
-once, secrets named by environment variable (never in a file), and the rule that keeps the core connection on the house network."""
+once, secrets named by environment variable (never in a file), and the rule that a core connection without encryption stays on the house network."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class CoreConfig:
-    url: str                         # ws:// or wss:// URL of core-py on the house network (no query string)
+    url: str                         # wss:// URL of core-py, or ws:// on the house network (no query string)
     device_id: str                   # gateway device id configured in core-py
     token_env: str                   # environment variable holding the gateway device token (never the token)
     connect_timeout_s: float = 5.0
@@ -90,7 +90,8 @@ _CORE_KEYS = frozenset({
 
 
 def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
-    """Validate optional ``[core]`` section (gateway WebSocket client settings; house-network URL only, no opt-out)."""
+    """Validate optional ``[core]`` section (gateway WebSocket client settings). ``wss`` may go to any host: its certificate is checked, and
+    where the core runs is the user's choice. Plain ``ws`` stays on the house network."""
     if "core" not in raw or raw["core"] is None:
         return None
     sec = raw["core"]
@@ -112,9 +113,9 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
             errors.append("[core] url must not contain user information")
         if u.query or u.fragment:
             errors.append("[core] url must not contain a query string or fragment")
-        if u.scheme in ("ws", "wss") and u.hostname and not on_house_network(url):
+        if u.scheme == "ws" and u.hostname and not on_house_network(url):
             errors.append(
-                "[core] url is not on the house network (loopback, private address, .local or "
+                "[core] url must be wss unless it is on the house network (loopback, private address, .local or "
                 "a single-label name; 100.64.0.0/10 CGNAT counts as private)"
             )
     device_id = str(sec.get("device_id") or "").strip()

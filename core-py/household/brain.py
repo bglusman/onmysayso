@@ -20,7 +20,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -1826,11 +1826,12 @@ class HouseholdBrain:
             await asyncio.to_thread(memory_view.flush)
 
 
-def build_household_config(hh_cfg: HouseholdConfig, *, host: str = "127.0.0.1", port: int = 8765) -> Config:
+def build_household_config(hh_cfg: HouseholdConfig, *, host: str = "127.0.0.1", port: int = 8765, tls: bool = False,
+                           allow_origin: Sequence[str] = ()) -> Config:
     """Build a ``web_client.server.Config`` wired with ``HouseholdBrain`` and devices from ``hh_cfg``."""
-    origins = frozenset({f"http://localhost:{port}", f"http://127.0.0.1:{port}"})
-    if host not in ("127.0.0.1", "localhost"):
-        origins = origins | frozenset({f"http://{host}:{port}"})
+    scheme = "https" if tls else "http"
+    at = "" if port == (443 if tls else 80) else f":{port}"  # a browser leaves the usual port out
+    origins = frozenset(f"{scheme}://{h}{at}" for h in ("localhost", "127.0.0.1", f"[{host}]" if ":" in host else host)) | frozenset(allow_origin)
     return Config(
         devices=hh_cfg.web_devices(),
         allowed_origins=origins,

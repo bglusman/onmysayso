@@ -1269,6 +1269,8 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and platform_system == 'Darwin'" },
+    { name = "cryptography", version = "51.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or platform_system != 'Darwin'" },
     { name = "pyjwt" },
     { name = "pytest" },
     { name = "pyyaml" },
@@ -1287,6 +1289,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "pyjwt", specifier = ">=2" },
     { name = "pytest", specifier = ">=8" },
     { name = "pyyaml", specifier = ">=6" },

@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -229,6 +230,7 @@ class _WSSession:
         *,
         headers: list[tuple[bytes, bytes]] | None = None,
         client: tuple[str, int] | None = ("127.0.0.1", 55000),
+        scheme: str = "ws",
     ) -> None:
         self.app = app
         self.to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -238,7 +240,7 @@ class _WSSession:
             "path": "/ws",
             "query_string": b"",
             "headers": headers or [],
-            "scheme": "ws",
+            "scheme": scheme,
             "subprotocols": [],
             "client": client,
         }
@@ -591,6 +593,121 @@ def test_7_non_gateway_device_rejects_speaker_msgs_and_ignores_turn_speaker(tmp_
 
 
 # ---------------------------------------------------------------------------- 8. gateway fail-closed & Origin/loopback
+
+
+def test_a_gateway_elsewhere_is_let_in_over_an_encrypted_connection_only(tmp_path: Path) -> None:
+    app, _ = _make_endpoint(tmp_path, _StubLLM("LOCAL"), _StubHA())
+    away = ("203.0.113.7", 55000)
+
+    async def hello(token: str, scheme: str, client: tuple[str, int] = away, headers: list[tuple[bytes, bytes]] | None = None) -> str:
+        async with _WSSession(app, client=client, scheme=scheme, headers=headers) as s:
+            answer = await s.hello("matrix-gw", token)
+            assert isinstance(answer, dict)
+            return answer.get("code") or answer["type"]
+
+    async def case() -> None:
+        assert await hello("gw-secret-token", "wss") == "hello.ok"
+        assert await hello("gw-secret-token", "ws") == "unauthorized"
+        assert await hello("gw-secret-token", "wss", headers=[(b"origin", b"http://127.0.0.1:8765")]) == "unauthorized"
+        assert {await hello("gw-secret-token", "wss", ("203.0.113.9", 1)) for _ in range(12)} == {"hello.ok"}  # the right token never counts
+        answers = [await hello("a guess", "wss") for _ in range(9)]
+        assert answers[0] == "unauthorized" and answers[-1] == "rate_limited"
+        assert await hello("gw-secret-token", "wss") == "rate_limited"  # the right one too: a guesser learns nothing
+        assert await hello("gw-secret-token", "wss", ("203.0.113.8", 1)) == "hello.ok"  # another address is not held up
+        async with _WSSession(app, client=away, scheme="wss") as s:  # nor is another device behind the same address
+            assert (await s.hello("another", "a guess"))["code"] == "unauthorized"
+        for _ in range(12):
+            assert await hello("a guess", "ws", ("127.0.0.1", 1)) == "unauthorized"
+        assert await hello("gw-secret-token", "ws", ("127.0.0.1", 1)) == "hello.ok"  # nor is this machine
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("args, complaint", [
+    (["--host", "0.0.0.0", "--config", "x.json"], "needs --tls-cert"),
+    (["--host", "0.0.0.0", "--tls-cert", "c", "--tls-key", "k"], "needs --config"),
+    (["--tls-cert", "c"], "go together"),
+    (["--tls-key", "k"], "go together"),
+    (["--tls-cert", "c", "--tls-key", "k"], "need --config"),
+    (["--allow-origin", "https://core.example.org"], "need --config"),
+])
+def test_the_core_does_not_listen_beyond_this_machine_in_the_clear(args: list[str], complaint: str, capsys: pytest.CaptureFixture[str]) -> None:
+    import endpoint
+    with pytest.raises(SystemExit):
+        endpoint.main(args)
+    assert complaint in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tls", [[], ["--host", "0.0.0.0", "--tls-cert", "c.pem", "--tls-key", "k.pem"]])
+def test_only_a_proxy_on_this_machine_is_believed_and_the_certificate_is_used(tls: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    import endpoint
+    ran: dict[str, Any] = {}
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    monkeypatch.setattr(endpoint, "_config_from_args", lambda args: None)
+    monkeypatch.setattr(endpoint, "create_app", lambda cfg: None)
+    monkeypatch.setattr(endpoint.uvicorn, "run", lambda app, **kw: ran.update(kw))
+    assert endpoint.main(["--config", "x.json", *tls]) == 0
+    assert (ran["proxy_headers"], ran["forwarded_allow_ips"]) == (True, "127.0.0.1,::1")
+    files = ran["ssl_certfile"], ran["ssl_keyfile"]
+    assert (ran["host"], *files) == (("0.0.0.0", Path("c.pem"), Path("k.pem")) if tls else ("127.0.0.1", None, None))
+
+
+def test_guessing_is_slowed_after_ten_tries_and_again_one_at_a_time() -> None:
+    from web_client.server import RefusedLogins
+    now = [0.0]
+    refused, peer = RefusedLogins(lambda: now[0], {"kitchen", "hall"}), ("2001:db8::1", 1)
+    for _ in range(10):
+        assert not refused.blocked(peer, "kitchen")
+        refused.add(peer, "kitchen")
+    assert refused.blocked(peer, "kitchen") and refused.blocked(("2001:db8::2", 9), "kitchen")  # one /64 is one address
+    assert not refused.blocked(peer, "hall") and not refused.blocked(("2001:db8:0:1::1", 1), "kitchen")
+    now[0] += 6.1
+    assert not refused.blocked(peer, "kitchen")
+    refused.add(peer, "kitchen")
+    assert refused.blocked(peer, "kitchen")
+    for i in range(1500):
+        refused.add(peer, f"d{i}")
+    assert refused.blocked(peer, "kitchen") and refused.blocked(peer, "another name")  # made-up names free nothing, and count as one
+    assert not refused.blocked(peer, "hall")
+    for i in range(1500):
+        refused.add((f"10.0.{i // 250}.{i % 250}", 1), "kitchen")
+    assert len(refused._left) == 1000 and refused.blocked(peer, "kitchen")
+
+
+def test_an_ipv4_address_written_as_ipv6_is_still_one_address() -> None:
+    from web_client.server import RefusedLogins
+    refused = RefusedLogins(lambda: 0.0, {"kitchen"})
+    for _ in range(10):
+        refused.add(("::ffff:203.0.113.7", 1), "kitchen")
+    assert refused.blocked(("203.0.113.7", 1), "kitchen") and not refused.blocked(("::ffff:198.51.100.9", 1), "kitchen")
+
+
+@pytest.mark.parametrize("given, origin", [("https://Core.Example.org:443/", "https://core.example.org"), ("http://core.example.org:80", "http://core.example.org"),
+                                           ("https://core.example.org:8765", "https://core.example.org:8765"), ("https://[2001:DB8::1]:8765", "https://[2001:db8::1]:8765")])
+def test_the_command_line_reaches_the_household_and_an_origin_is_written_as_a_browser_does(given: str, origin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import endpoint
+    got: list[Any] = []
+    monkeypatch.setattr("household.config.load_config", lambda path: SimpleNamespace(web_devices=list, time_scale=1.0))
+    monkeypatch.setattr("household.brain.HouseholdBrain", lambda cfg: None)
+    monkeypatch.setattr(endpoint, "create_app", got.append)
+    monkeypatch.setattr(endpoint.uvicorn, "run", lambda app, **kw: None)
+    endpoint.main(["--config", "x.json", "--port", "443", "--tls-cert", "c", "--tls-key", "k", "--allow-origin", given])
+    assert got[0].allowed_origins == {"https://localhost", "https://127.0.0.1", origin}
+
+
+@pytest.mark.parametrize("bad", ["*", "null", "core.example.org", "https://core.example.org/page", "ftp://core.example.org"])
+def test_an_origin_that_no_browser_sends_is_refused(bad: str, capsys: pytest.CaptureFixture[str]) -> None:
+    import endpoint
+    with pytest.raises(SystemExit):
+        endpoint.main(["--config", "x.json", "--allow-origin", bad])
+    assert "an origin is" in capsys.readouterr().err
+
+
+def test_the_web_page_is_let_in_over_https_and_by_its_other_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("household.brain.HouseholdBrain", lambda cfg: None)
+    household: Any = SimpleNamespace(web_devices=list, time_scale=1.0)
+    origins = build_household_config(household, host="::1", port=1, tls=True, allow_origin=["https://core.example.org"]).allowed_origins
+    assert origins == {"https://localhost:1", "https://127.0.0.1:1", "https://[::1]:1", "https://core.example.org"}
 
 
 def test_8_gateway_unlisted_uppercase_missing_and_origin_nonloopback_refused(tmp_path: Path) -> None:

@@ -86,7 +86,7 @@ name = "port"
 title = "Core accepts connections"
 kind = "tcp"
 host = "127.0.0.1"
-on_host = true   # the core binds loopback only (by design), so the host itself must connect
+on_host = true   # the core listens on this machine only unless told otherwise, so the host itself must connect
 port = "${port}"
 hint = "Start the core unit on its host (stop then start, never restart) and read its service log."
 

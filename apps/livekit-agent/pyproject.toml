@@ -25,7 +25,7 @@ livekit-agent-probe = "livekit_agent.room_probe:main"
 livekit-agent-matrix = "livekit_agent.matrix_main:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pyyaml>=6", "pyjwt>=2"]
+dev = ["pytest>=8", "pyyaml>=6", "pyjwt>=2", "cryptography>=42"]
 
 [build-system]
 requires = ["hatchling"]

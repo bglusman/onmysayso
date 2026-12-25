@@ -14,6 +14,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import ssl
 from collections.abc import Callable
 from typing import Any
 
@@ -156,8 +157,9 @@ class _CoreClient:
 
         session: aiohttp.ClientSession = self._get_session()
         timeout_s = self._cfg.connect_timeout_s
+        # A context of our own: a session handed to us may have its certificate checks off.
         ws = await asyncio.wait_for(
-            session.ws_connect(self._cfg.url, max_msg_size=_WS_MAX_MSG_BYTES, autoping=True,
+            session.ws_connect(self._cfg.url, ssl=ssl.create_default_context(), max_msg_size=_WS_MAX_MSG_BYTES, autoping=True,
                                heartbeat=self._cfg.heartbeat_s),
             timeout=timeout_s,
         )
@@ -168,7 +170,8 @@ class _CoreClient:
             response = getattr(ws, "_response", None)
             if response is None or getattr(response, "history", None) is None or response.history:
                 raise _CoreConnectionError("redirected or unverifiable WebSocket handshake")
-            _require_local_peer(response)
+            if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
+                _require_local_peer(response)
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", room=self._room or None)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)

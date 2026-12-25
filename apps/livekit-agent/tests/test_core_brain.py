@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import datetime
 import json
 import logging
 import sqlite3
+import ssl
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from aiohttp import WSMsgType, web
 from core_fixture import (
@@ -22,6 +26,10 @@ from core_fixture import (
     utterance_pcm,
     wait_until,
 )
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from librarian_protocol import messages as m
 from librarian_voice.speakerid.policy import Tier
 from librarian_voice.transport import Speaker, TurnCheck, VoiceCore, access_for
@@ -30,7 +38,7 @@ from lkhelpers import ENV
 
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import ConfigError, CoreConfig, parse_config
-from librarian_client.core_brain import SPOKEN_ERRORS, CoreBrain, account_tag
+from librarian_client.core_brain import SPOKEN_ERRORS, CoreBrain, _CoreClient, account_tag
 from livekit_agent.room_agent import build_core
 
 ALICE = Speaker("@alice:example.org", Tier.ADULT)
@@ -660,8 +668,8 @@ def test_8b_core_config_rejects_invalid_combinations_urls_and_literal_token(raw:
     with pytest.raises(ConfigError, match="engine"):
         parse_config(bad2, ENV)
 
-    # Off-house-network URL is refused (no hosted opt-out).
-    for bad_url in ("wss://core.example.com/ws", "ws://8.8.8.8:8765/ws", "ws://127.0.0.1:8765/ws?token=leak"):
+    # In the clear it stays on the house network; encrypted it may go anywhere.
+    for bad_url in ("ws://core.example.com/ws", "ws://8.8.8.8:8765/ws", "ws://127.0.0.1:8765/ws?token=leak"):
         bad3 = json.loads(json.dumps(raw))
         bad3["agent"] = {"engine": "core", "brain": "core"}
         bad3["core"] = {"url": bad_url, "device_id": "gw", "token_env": "TOK"}
@@ -1356,6 +1364,66 @@ async def test_what_the_participants_list_withholds_travels_with_the_turn(tier, 
             assert hints == [hint]
         finally:
             await brain.close()
+
+
+def _own_certificate(folder: Path) -> Path:
+    """A certificate for this machine that nobody vouches for, and its key, in one file."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(1)
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False).sign(key, hashes.SHA256()))
+    path = folder / "own.pem"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    return path
+
+
+@pytest.mark.parametrize("trusted, name", [(False, "localhost"), (True, "localhost"), (True, "127.0.0.1")])  # the last is not in the certificate
+async def test_the_token_goes_only_to_a_core_whose_certificate_is_trusted_and_has_its_name(tmp_path, monkeypatch, trusted, name):
+    ours = trusted and name == "localhost"
+    pem, heard = _own_certificate(tmp_path), []
+
+    async def core(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        heard.append(await ws.receive_json())
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/ws", core)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    serving = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    serving.load_cert_chain(pem)
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=serving)
+    await site.start()
+    if trusted:
+        monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    url = f"wss://{name}:{runner.addresses[0][1]}/ws"
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as careless:  # its checks are off: ours are not
+            client = _CoreClient(_core_cfg(url), GW_TOKEN, "", "@a:example.org", lambda: careless)
+            with pytest.raises(Exception, match="expected text" if ours else "certificate"):
+                await client._connect_and_identify()
+    finally:
+        await runner.cleanup()
+    assert [h["token"] for h in heard] == ([GW_TOKEN] if ours else [])
+
+
+@pytest.mark.parametrize("url, sent", [("wss://core.example.org/ws", True), ("ws://core.local/ws", False)])
+async def test_a_core_outside_the_house_gets_the_token_over_tls_only(url, sent):
+    """``core.local`` is a name of the house network that here answers from a public address."""
+    ws = AsyncMock(closed=True)
+    ws._response = MagicMock(history=())
+    ws._response.connection.transport.get_extra_info.return_value = ("8.8.8.8", 443)
+    ws.receive.return_value = MagicMock(type=aiohttp.WSMsgType.CLOSED)
+    client = _CoreClient(_core_cfg(url), GW_TOKEN, "", "@a:example.org", lambda: MagicMock(ws_connect=AsyncMock(return_value=ws)))
+    with pytest.raises(Exception, match="expected text" if sent else "outside the house network"):
+        await client._connect_and_identify()
+    assert ws.send_str.called == sent
 
 
 async def test_how_a_shared_microphone_knows_the_speaker_goes_to_the_core() -> None:

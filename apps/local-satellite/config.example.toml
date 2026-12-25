@@ -13,7 +13,7 @@ kind = "private"
 account = "office-owner"              # the account in this device's own entry in the core's config (attested_accounts)
 
 [core]
-url = "ws://127.0.0.1:18765/ws"       # the core listens on loopback only: reach it through an ssh tunnel (see the README)
+url = "ws://127.0.0.1:18765/ws"       # by default the core listens on loopback only: use an ssh tunnel (see the README), or its wss:// address
 device_id = "office-satellite"        # this device's own id, never another gateway's
 token_env = "LIBRARIAN_SATELLITE_TOKEN"  # the NAME of the environment variable that holds this device's own token
 

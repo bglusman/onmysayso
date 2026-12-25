@@ -22,10 +22,12 @@ def test_recording_refuses_a_directory_without_an_account_and_is_off_when_it_cou
         check_recording_env({}, log=LOG, require=True)
 
 
-def test_the_core_section_keeps_the_token_out_of_the_file_and_the_connection_in_the_house():
+def test_the_core_section_keeps_the_token_out_of_the_file_and_a_plain_connection_in_the_house():
     errors: list[str] = []
     core_section({"core": {"url": "ws://core.example.com/ws", "device_id": "d", "token_env": "T", "token": "x"}}, errors)
     assert any("must not appear" in e for e in errors) and any("house network" in e for e in errors)
+    errors.clear()
+    assert core_section({"core": {"url": "wss://core.example.com/ws", "device_id": "d", "token_env": "T"}}, errors) and not errors
     assert on_house_network("ws://127.0.0.1:1/ws") and not on_house_network("ws://8.8.8.8/ws")
 
 
