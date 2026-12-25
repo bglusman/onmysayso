@@ -265,16 +265,24 @@ def test_policy_recent_hides_guest_turns_from_household():
     assert [e.text for e in m.recent(Viewer("robin"))] == ["my own turn"]
 
 
-@pytest.mark.parametrize("selector", ["ids", "session_id"])
+@pytest.mark.parametrize("selector", ["ids", "session_id", "texts"])
 def test_forget_by_ids_or_session_also_prunes_the_window(log, selector):
     m = MemoryPolicy(log)
     sid = m.session_id()
     e = ev("my dentist appointment", session=sid)
     m.append(e)
     m.flush()
-    sel = {"ids": [e.id]} if selector == "ids" else {"session_id": sid}
+    sel = {"ids": {"ids": [e.id]}, "session_id": {"session_id": sid}, "texts": {"texts": [e.text]}}[selector]
     assert m.forget(sel, Viewer("robin", local=True)) == 1
     assert m.recent(Viewer("robin", local=True)) == []
+
+
+def test_forget_texts_takes_exactly_these_and_only_the_viewers_own(log):
+    for user, text in (("robin", "the pasta recipe"), ("robin", "the pasta recipe with lemon"), ("ann", "the pasta recipe")):
+        log.append(ev(text, user=user))
+    assert log.forget({"texts": ["the pasta recipe", "nothing like it"]}, Viewer("robin", local=True)) == 1
+    assert [e.text for e in log.search("pasta", Viewer("robin", local=True))] == ["the pasta recipe with lemon"]
+    assert [e.text for e in log.search("pasta", Viewer("ann", local=True))] == ["the pasta recipe"]
 
 
 def test_forget_query_matches_window_like_fts5_apostrophes(log):

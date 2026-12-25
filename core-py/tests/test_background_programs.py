@@ -231,6 +231,18 @@ def test_a_wait_that_may_not_leave_the_turn_but_fits_in_it_stays(tmp_path: Path)
     run(tmp_path, {"open for a moment": prog(f"{ON}sleep(3)\n{DOOR}")}, case, programs={"foreground_s": 1}, then="All done.")
 
 
+def test_a_program_that_goes_on_cannot_ask_to_forget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[Any] = []
+    monkeypatch.setattr("household.forget.ForgetRequest.run", lambda self, args, ctx: ran.append(args) or "x")
+
+    async def case(h: House) -> None:
+        assert await h.call.say("tidy up") == STARTED
+        await h.tick(300)
+        await until(lambda: not h.jobs)
+    run(tmp_path, {"tidy up": prog('sleep(300)\ncall("forget", {what = "pasta"})')}, case)
+    assert ran == []
+
+
 def test_a_lock_moved_within_the_turn_does_not_keep_the_rest_from_going_on(tmp_path: Path) -> None:
     async def case(h: House) -> None:
         assert await h.call.say("let me in") == STARTED and h.ha.asked == ["turn on the front door"]

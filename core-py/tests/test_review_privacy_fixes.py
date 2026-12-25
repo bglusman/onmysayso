@@ -4,9 +4,12 @@ from pathlib import Path
 
 from librarian_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
 from librarian_tools.home import HomeTool
+from librarian_tools.outcome import Failed
+from librarian_tools.tools import ToolContext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.authority import access_for_turn
+from household.forget import ForgetRequest
 from household.memory_view import ConnectionHistory, memory_for_turn
 
 
@@ -60,6 +63,11 @@ def test_a_private_forget_does_not_send_its_words_and_an_unstorable_fact_is_not_
                                guest=False, private=True)
         viewer = Viewer("person", local=True, guest=False)
         assert view.forget({"query": "something said aloud"}, viewer) == 0 and backend.forgotten == []
+        assert view.forget({"texts": ["something said aloud"]}, viewer) == 0 and backend.forgotten == []
+        assert view.search("something", viewer) == []
+        request = ForgetRequest()
+        out = request.run({"what": "something"}, ToolContext(None, view, "person", "s", private=True))  # not searched is not "nothing found"
+        assert isinstance(out, Failed) and "can't look through all" in out.said and request.asked is None
         assert view.forget({"ids": [1]}, viewer) == 1
         event = Event(session_id="s", said_by="person", kind="remember", text="x", visibility="person")
         assert not view.can_store(event)

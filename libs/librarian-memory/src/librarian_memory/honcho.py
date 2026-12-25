@@ -23,7 +23,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from librarian_memory.people import PersonId
@@ -189,10 +189,16 @@ class HonchoPeopleMemory:
     def forget(self, person: PersonId, query: str) -> int:
         """Delete the person's conclusions that contain every word of ``query``, and mark their matching messages
         forgotten (Honcho cannot delete a message; ``search`` skips marked ones). Returns how many were removed."""
-        peer, words = self.peer(person), _words(query)
-        if not words:
-            return 0
-        n = 0
+        words = _words(query)
+        return self._forget(person, [query], lambda content: words <= _words(content)) if words else 0
+
+    def forget_texts(self, person: PersonId, texts: Collection[str]) -> int:
+        """The same for what says exactly one of these."""
+        exact = {t.strip() for t in texts} - {""}
+        return self._forget(person, sorted(exact), lambda content: content.strip() in exact) if exact else 0
+
+    def _forget(self, person: PersonId, queries: list[str], match: Callable[[str], bool]) -> int:
+        peer, n = self.peer(person), 0
         listed: list[dict[str, Any]] = []  # every page is read before deleting: a delete shifts the later pages
         number = 1
         while True:
@@ -206,11 +212,12 @@ class HonchoPeopleMemory:
                 break
             number += 1
         for c in listed:
-            if c.get("id") and words <= _words(str(c.get("content") or "")):
+            if c.get("id") and match(str(c.get("content") or "")):
                 self.client.call("DELETE", "/conclusions/" + urllib.parse.quote(str(c["id"]), safe=""))
                 n += 1
-        for m in self.client.call("POST", _peer_path(peer) + "/search", {"query": query, "limit": 50}) or []:
-            if m.get("peer_id") == peer and words <= _words(str(m.get("content") or "")):
+        found = [m for q in queries for m in self.client.call("POST", _peer_path(peer) + "/search", {"query": q, "limit": 50}) or []]
+        for m in {(m.get("session_id"), m.get("id")): m for m in found}.values():
+            if m.get("peer_id") == peer and match(str(m.get("content") or "")):
                 self.client.call("PUT", f"/sessions/{m['session_id']}/messages/{m['id']}",
                                  {"metadata": {**(m.get("metadata") or {}), "forgotten": True}})
                 n += 1

@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from household.forget import repeats
 from librarian_memory.memory import Event, MemoryPolicy, Viewer
 from librarian_voice.speakerid.access import Cap, TurnAccess
 
@@ -54,6 +55,10 @@ class ConnectionHistory:
 
     def __len__(self) -> int:
         return len(self._turns)
+
+    def drop(self, texts: Collection[str]) -> None:
+        """No later prompt repeats a turn that says one of these."""
+        self._turns = deque((t for t in self._turns if not any(repeats(t.user_text, x) or repeats(t.reply_text, x) for x in texts)), maxlen=self._turns.maxlen)
 
     def add(self, turn: HistoryTurn) -> None:
         self._turns.append(turn)
@@ -207,12 +212,15 @@ class TurnMemoryView:
             return events
         return events[-n:] if n > 0 else []
 
-    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:
+    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5, *, strict: bool = False) -> list[Event]:
+        """``strict``: raises when something that should be searched is not."""
         if self._guest or viewer.guest or not self._access.allows(Cap.MEMORY_READ):
             return []
         if (self._private or self._no_store) and _is_remote(self._policy):
+            if strict:
+                raise LookupError("a private turn does not search a remote memory")
             return []  # the query is what was just said: on a private turn it does not leave the house
-        return self._policy.search(query, self._viewer(viewer), scope="person" if self._own_only else scope, limit=limit)
+        return self._policy.search(query, self._viewer(viewer), scope="person" if self._own_only else scope, limit=limit, strict=strict)
 
     def can_store(self, event: Event) -> bool:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
@@ -229,7 +237,7 @@ class TurnMemoryView:
     def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
         if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
             return 0
-        if self._private and selector.get("query") and _is_remote(self._policy):
+        if self._private and (selector.get("query") or selector.get("texts")) and _is_remote(self._policy):
             return 0  # matching remotely would send or store the words; forgetting by id still works
         return self._policy.forget(selector, self._viewer(viewer))
 

@@ -108,7 +108,7 @@ def gateway_decision(i: dict[str, Any]) -> TurnDecision:
 
 def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Every field the model's ``DecisionJson`` has, with every optional tool configured."""
-    home, programs, game, listening, media, recipes = (_Body() for _ in range(6))
+    home, programs, game, listening, media, recipes, forgetting = (_Body() for _ in range(7))
     offers = offered_tools(decision=d, home=home, programs=ProgramLimits(), questions=game,  # type: ignore[arg-type]
                            listening=listening, media=media, recipes=recipes)  # type: ignore[arg-type]
     for t in offers:
@@ -123,7 +123,7 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
 
     for tool in BY_NAME.values():
         monkeypatch.setattr(tool, "fn", body)
-    assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes)
+    assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes, forgetting=forgetting)
     ctx = ToolContext(assistant, None, "Alice", "s1", private=d.holds_private, no_store=d.no_store,  # type: ignore[arg-type]
                       guest=d.guest, child=d.child)
     names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe", "no_such_tool"]

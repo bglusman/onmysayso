@@ -65,6 +65,17 @@ def test_forget_removes_a_remembered_fact_for_that_person(people):
     assert any("spare key" in t for t in people.search(ALEX, "spare key blue pot"))  # only that person's
 
 
+def test_forget_texts_takes_exactly_these_and_not_what_is_nearly_the_same(people):
+    for text in ("The gate code is 42.", "The gate code is 77.", "The old gate code is 42."):
+        people.remember(ROBIN, text, "conv1")
+    people.remember(ALEX, "The gate code is 42.", "conv1")
+    people.write_turn("conv1", ROBIN, "The gate code is 42.", "Okay.")
+    assert people.forget_texts(ROBIN, ["The gate code is 42."]) == 2
+    assert set(people.search(ROBIN, "gate code", 10)) - {"Okay."} == {"The gate code is 77.", "The old gate code is 42."}
+    assert people.search(ALEX, "gate code") == ["The gate code is 42."]
+    assert people.forget_texts(ROBIN, []) == 0 == people.forget_texts(ROBIN, ["the gate"])
+
+
 def test_capabilities_name_the_same_flags(people):
     assert {"semantic_search", "dialectic", "remote"} <= set(people.capabilities())
 
@@ -273,6 +284,32 @@ def test_forget_removes_the_fact_from_the_backend_search_and_context(store, fake
     assert fake.messages[session_id("conv")][0]["metadata"]["forgotten"] is True
 
 
+def test_forget_texts_reaches_the_backend_and_leaves_the_rest(store, fake):
+    pol = MemoryPolicy(store)
+    remember(pol, "robin", "the safe code is behind the painting")
+    remember(pol, "robin", "the safe is blue")
+    assert pol.forget({"texts": ["the safe code is behind the painting"]}, Viewer("robin")) >= 1
+    assert [c["content"] for c in fake.conclusions] == ["the safe is blue"]
+    assert [e.text for e in pol.search("safe", Viewer("robin"))] == ["the safe is blue"]
+
+
+def test_the_backend_is_not_told_of_what_was_never_copied_to_it(store, fake, monkeypatch):
+    pol = MemoryPolicy(store)
+    remember(pol, "robin", "the key is under the pot")
+    pol.append(Event(session_id="s", said_by="robin", kind="utterance", text="the key is under the pot, and I see my doctor on Tuesday"))
+    pol.append(Event(session_id="s", said_by="robin", kind="remember", text="the key to my diary is hidden", visibility="person"))
+    pol.append(Event(session_id="s", said_by="robin", kind="utterance", text="the key is under the pot"))  # said again, and still copied once
+    pol.append(Event(session_id="s", said_by="kid", kind="utterance", text="only the backend has this"))  # what others said is not looked at
+    pol.flush()
+    sent = []
+    plain = store.people.forget_texts
+    monkeypatch.setattr(store.people, "forget_texts", lambda person, texts: sent.extend(texts) or plain(person, texts))
+    gone = [e.text for e in pol.search("key", Viewer("robin", local=True))]
+    texts = list(dict.fromkeys(gone))
+    assert len(texts) == 3 and pol.forget({"texts": [*texts, "only the backend has this"]}, Viewer("robin", local=True)) == 4
+    assert sent == ["the key is under the pot", "only the backend has this"] and pol.search("key", Viewer("robin", local=True)) == []
+
+
 def test_forget_failing_in_the_backend_is_raised_so_nobody_says_forgot(store, fake):
     pol = MemoryPolicy(store)
     remember(pol, "robin", "the safe code is behind the painting")
@@ -288,6 +325,10 @@ def test_people_store_search_survives_a_down_backend(tmp_path, fake):
     roster = Roster.from_toml({"people": {"robin": {}}})
     store = PeopleStore(HonchoPeopleMemory(HonchoClient(fake.url, "ws-test")), local, allowed=roster_allowed(roster))
     assert [e.text for e in store.search("bees", Viewer("robin"))] == ["bees in the garden"]
+    pol = MemoryPolicy(store)
+    assert [e.text for e in pol.search("bees", Viewer("robin"))] == ["bees in the garden"]
+    with pytest.raises(Exception, match="HTTP 500"):  # who must know whether that is all there is
+        pol.search("bees", Viewer("robin"), strict=True)
 
 
 def test_people_store_search_never_reads_another_persons_remote_facts(store, fake):

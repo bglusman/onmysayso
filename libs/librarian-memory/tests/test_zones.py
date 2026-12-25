@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from librarian_memory.memory import Event, Viewer
+from librarian_memory.memory import Event, MemoryPolicy, Viewer
 from librarian_memory.people import GUEST_PERSON, PersonId, Roster
 from librarian_memory.testing import FakeHoncho
 from librarian_memory.zones import (
@@ -384,6 +384,25 @@ def test_unauthorized_and_unknown_speaker_get_nomemory_behaviour(tmp_path: Path)
         reg.close()
 
 
+def test_forget_texts_in_a_zone_takes_exactly_these_from_that_person(tmp_path: Path) -> None:
+    roster = Roster.from_toml(ROSTER_CFG)
+    reg = ZoneRegistry.from_config(parse_zones_config(base_zones_cfg(tmp_path)), roster)
+    try:
+        home = reg.zone("home")
+        for who in (ALEX, SAM):
+            for text in ("The gate code is 42.", "The gate code is 77."):
+                home.memory.remember(who, text, "s1")
+        store = home.tool_store(roster)
+        assert store.forget({"texts": ["The gate code is 42."]}, Viewer("alex", local=True)) == 1
+        assert home.memory.forget_texts(SAM, ["The gate code is 77."]) == 1 and home.memory.forget_texts(SAM, []) == 0
+
+        def left(who: str) -> list[str]:
+            return [e.text for e in store.search("gate code", Viewer(who, local=True))]
+        assert left("alex") == ["The gate code is 77."] and left("sam") == ["The gate code is 42."]
+    finally:
+        reg.close()
+
+
 def test_honcho_engine_zone_works_with_fake_honcho(tmp_path: Path) -> None:
     roster = Roster.from_toml(ROSTER_CFG)
     with FakeHoncho() as fake:
@@ -404,6 +423,11 @@ def test_honcho_engine_zone_works_with_fake_honcho(tmp_path: Path) -> None:
         try:
             rt.memory.remember(ALEX, "Legacy honcho fact", "s1")
             assert "Legacy honcho fact" in rt.memory.context(ALEX, "legacy")
+            fake.fail_with = 500
+            store, alex = rt.tool_store(roster), Viewer("alex", local=True)
+            assert store.search("legacy", alex) == []
+            with pytest.raises(Exception, match="HTTP 500"):
+                MemoryPolicy(store).search("legacy", alex, strict=True)
         finally:
             rt.close()
 

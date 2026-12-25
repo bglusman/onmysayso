@@ -210,11 +210,11 @@ def test_after_a_success_the_models_words_are_not_touched(tmp_path: Path, comman
 def test_a_forgotten_note_is_a_success_too(tmp_path: Path) -> None:  # F3
     def model(body: Any) -> list[tuple[Any, ...]]:
         if tool_results(body):
-            return [("text", "I've dealt with the note about the porch light.")]
+            return [("text", "There is a note about the porch light. Should I forget it?")]
         what = body["messages"][-1]["content"]
         return [("call", "forget", {"what": "porch light"}) if "forget" in what else ("call", "remember", {"fact": "the porch light is broken"})]
-    said = talk(tmp_path, model, "remember that the porch light is broken", "forget what I said about the porch light")
-    assert said[:2] == ("I've dealt with the note about the porch light.", 2)
+    said = talk(tmp_path, model, "remember that the porch light is broken", "forget what I said about the porch light", "yes")
+    assert said[:2] == ("Okay, I've forgotten that.", 0)  # the core's own words, without the model
 
 
 @pytest.mark.parametrize("call,told", [

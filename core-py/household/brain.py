@@ -55,6 +55,7 @@ from household.authority import (
     ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, offered_tools,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
+from household.forget import Asked, ForgetRequest
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
@@ -122,7 +123,9 @@ class _AssistantAdapter:
         about_books: bool = False,
         books_offered: bool = False,
         last_devices: Callable[[Viewer], tuple[tuple[str, ...], bool]] = lambda viewer: ((), False),
+        forgetting: ForgetRequest | None = None,
     ) -> None:
+        self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
         self.books_offered = books_offered  # the turn just before listed audiobooks: "pick one" means one of them
         self.offered_books = False  # ... and this turn does
@@ -218,6 +221,7 @@ class _ConnState:
     gateway: GatewayRegistry | None = None
     delivery_owner: str | None = None
     delivery_account: str | None = None
+    asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -393,6 +397,11 @@ class HouseholdAgent(Agent):
                 return
         if cancel.is_set():
             raise TurnCancelled("turn cancelled")
+        forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
+        if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx)) is not None:
+            turn_log.route["tools"], turn_log.must_hear = ["forget"], True
+            yield reply
+            return
         # Neither is a plain "turn off the office lights": it answered "Turning off the office lights." and called nothing.
         def find(text: str, last: tuple[str, ...] = ()) -> list[HomeDevice]:
             """The devices ``text`` is about, with the rights ``dispatch_tool`` gives the home tool."""
@@ -714,6 +723,10 @@ class HouseholdAgent(Agent):
                           and not home.negated(command) and home.only_about(command, about) and home.only_about(request, meant, one_thing=True))
             return asks, request if understood else ""
 
+        def to_ask() -> bool:
+            """The core has something of its own to say about forgetting: what the model says of it is not to be relied on."""
+            return forgetting is not None and forgetting.has_line
+
         filler_done = told_started = False
         llm = order.pop(0)
         step = 0
@@ -762,7 +775,7 @@ class HouseholdAgent(Agent):
                         text.append(val)
                         if "first_sentence" not in turn_log.timestamps and re.search(r"[.!?](?:\s|$)", "".join(text)):
                             turn_log.mark("first_sentence")
-                        if draft is not None or facts.holds:
+                        if draft is not None or facts.holds or to_ask():
                             held += val
                             if draft is not None and len(held) > CHOICE_TEXT_CHARS:
                                 break
@@ -780,9 +793,11 @@ class HouseholdAgent(Agent):
                     if order and not text:
                         llm = order.pop(0)
                         continue
-                    if not facts.failed:
+                    if not facts.failed and not to_ask():
                         raise
                 calls, held, broke = [], "", True  # the core knows what failed and says so without the model
+                if to_ask() and not facts.failed and any(n != "forget" for n, _, _ in turn_log.tool_results):
+                    held = " ".join([*(f"{o.said[0].upper()}{o.said[1:]}." for o in facts.changed), "I couldn't finish the rest."])
 
             finally:
                 turn_log.mark(f"llm_end_{attempt}")
@@ -792,6 +807,8 @@ class HouseholdAgent(Agent):
             step += 1
             chose = any(c["name"] == NO_ACTION for c in calls) or draft is not None and not calls and declines(held)
             calls = [c for c in calls if c["name"] != NO_ACTION]
+            if to_ask() and (calls or all(n == "forget" for n, _, _ in turn_log.tool_results)):
+                held, facts.asked = "", facts.asked or not calls  # it can only be about forgetting, and the core says that itself
             if not calls and facts.must_choose and held.strip() and not facts.failed and not classified:
                 classified, (asks, request) = True, what_is_asked(llm)
                 if request and step < self.max_steps - 1:
@@ -887,6 +904,9 @@ class HouseholdAgent(Agent):
                 if all(isinstance(o, Outcome) for o in others):
                     break  # nothing else to answer
 
+        if forgetting is not None and to_ask():
+            turn_log.must_hear = forgetting.put = True
+            yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
         turn_log.route["steps"] = step
         if not facts.spoken:
             yield "Sorry, I don't have an answer for that."
@@ -1425,12 +1445,12 @@ class HouseholdBrain:
 
         if rec is not None and rec.gateway:
             if acct is not None and decision.person is not None and not decision.guest:
-                history = state.histories.setdefault(_HistoryKey(slot=acct, zone=zone_name,
-                                                               level=decision.access.profile), ConnectionHistory())
+                history_key = _HistoryKey(slot=acct, zone=zone_name, level=decision.access.profile)
             else:
-                history = ConnectionHistory()
+                history_key = None
         else:
-            history = state.histories.setdefault(_HistoryKey(slot=None, zone=zone_name), ConnectionHistory())
+            history_key = _HistoryKey(slot=None, zone=zone_name)
+        history = ConnectionHistory() if history_key is None else state.histories.setdefault(history_key, ConnectionHistory())
 
         access = decision.access
         guest, child = decision.guest, decision.child  # one derivation; the server's flags only seed the hint
@@ -1496,6 +1516,9 @@ class HouseholdBrain:
             cancel.trace = TurnTrace()
         if room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
+        # Whatever is said now, and by whom, that question is over. It is answered from where it was asked: the same person, zone and rights.
+        asked_before, state.asked_to_forget = state.asked_to_forget, None
+        forgetting = ForgetRequest(asked_before[1] if asked_before is not None and asked_before[0] == history_key else None)
         # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
@@ -1525,6 +1548,7 @@ class HouseholdBrain:
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
             last_devices=history.last_devices,
+            forgetting=forgetting,
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
@@ -1533,7 +1557,7 @@ class HouseholdBrain:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
                 out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
-                out.programs = out.questions = out.listening = None
+                out.programs = out.questions = out.listening = out.forgetting = None
                 return out
 
             def decide_now() -> TurnDecision | None:
@@ -1720,6 +1744,10 @@ class HouseholdBrain:
             if not finished:
                 cancel.abort()
                 self.program_registry.cancel(prog_key)
+            if forgetting.gone:  # also after a turn that was cut short: the store may have done it
+                for key, past in state.histories.items():
+                    if history_key is not None and key.slot == history_key.slot:
+                        past.drop(forgetting.gone)
             loggable = may_log()
             # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
             if self._request_log is not None and cancel.trace is not None and loggable and history.all_storable() and still_valid():
@@ -1762,6 +1790,8 @@ class HouseholdBrain:
         said_by = agent_user
         if not still_valid() or cancel.is_set():
             return
+        if forgetting.put and forgetting.asked is not None and history_key is not None:
+            state.asked_to_forget = history_key, forgetting.asked
         history.add(HistoryTurn(
             user_text=text,
             reply_text=reply_text,
@@ -1773,7 +1803,7 @@ class HouseholdBrain:
             devices=turn_log.devices,
             storable=loggable,
         ))
-        if storable and still_valid():
+        if storable and still_valid() and not forgetting.quiet:
             memory_view.append(Event(
                 session_id=state.session_id,
                 said_by=said_by,

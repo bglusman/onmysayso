@@ -29,6 +29,7 @@ from librarian_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, 
 from librarian_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
 if TYPE_CHECKING:
+    from household.forget import ForgetRequest
     from household.listening import ListeningRequest
     from household.policy import TurnDecision
     from household.questions import RoomQuestions
@@ -398,6 +399,11 @@ def _checked_dispatch(
         return REFUSED_PRIVATE_NETWORK
     if name in TIMER_TOOLS and decision.private_turn:
         return REFUSED_PRIVATE_TIMER
+    if name == "forget":
+        forgetting: ForgetRequest | None = getattr(ctx.assistant, "forgetting", None)
+        if forgetting is None:  # a program that goes on after its turn: nobody is there to say yes
+            return Failed("refused: forgetting needs the person's yes, so it is only possible in a conversation", "I have to ask you before I forget anything")
+        return forgetting.run(args, ctx)
     if name == "set_timer" and decision.holds_private and args.get("label"):
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
         out = dispatch(name, {**args, "label": ""}, ctx)

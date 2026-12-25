@@ -31,7 +31,7 @@ import re
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, NewType, Protocol
 from librarian_memory.memory import Event, LogMemory, MemoryStore, Viewer
 
 if TYPE_CHECKING:
-    from librarian_memory.storage import EventStorage
+    from librarian_memory.storage import EventStorage, ScanEntries
 
 log = logging.getLogger("librarian_memory")
 
@@ -61,6 +61,8 @@ class PeopleMemory(Protocol):
     def search(self, person: PersonId, query: str, limit: int = 5) -> list[str]: ...
 
     def forget(self, person: PersonId, query: str) -> int: ...
+
+    def forget_texts(self, person: PersonId, texts: Collection[str]) -> int: ...  # exactly these
 
     def capabilities(self) -> dict[str, bool]: ...
 
@@ -176,6 +178,9 @@ class LocalPeopleMemory:
     def forget(self, person: PersonId, query: str) -> int:
         return self.store.forget({"query": query}, Viewer(person, local=True))
 
+    def forget_texts(self, person: PersonId, texts: Collection[str]) -> int:
+        return self.store.forget({"texts": list(texts)}, Viewer(person, local=True)) if texts else 0
+
     def capabilities(self) -> dict[str, bool]:
         return self.store.capabilities()
 
@@ -235,11 +240,13 @@ class PeopleStore:
             self.sync_pending()
         return n
 
+    strict_search = True
+
     def recent(self, session_id: str, n: int, viewer: Viewer) -> list[Event]:
         return self.local.recent(session_id, n, viewer)
 
     def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5,
-               session_id: str | None = None) -> list[Event]:
+               session_id: str | None = None, *, strict: bool = False) -> list[Event]:
         hits = self.local.search(query, viewer, scope, limit, session_id)
         person = self.allowed(viewer.profile)
         if scope == "session" or viewer.guest or person is None:
@@ -247,8 +254,10 @@ class PeopleStore:
         seen = {e.text for e in hits}
         try:
             remote = self.people.search(person, query, limit)
-        except Exception as e:  # noqa: BLE001 - the local hits still answer; error logged
+        except Exception as e:
             log.warning("people search failed: %s", type(e).__name__)
+            if strict:
+                raise
             remote = []
         hits += [Event(session_id="", said_by=viewer.profile, kind="remember", text=t, meta={"source": self.people.name})
                  for t in remote if t not in seen]
@@ -258,12 +267,25 @@ class PeopleStore:
         return self.local.profile(viewer, max_chars)
 
     def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
-        n = self.local.forget(selector, viewer)
         person = self.allowed(viewer.profile)
+        stays = self._only_local(viewer.profile, selector.get("texts") or ()) if person is not None else set()
+        n = self.local.forget(selector, viewer)
         if person is not None and selector.get("query"):
             n = max(n, self.people.forget(person, str(selector["query"])))  # raises: the caller must not say "forgot"
             self.changed(person)
+        elif person is not None and selector.get("texts"):
+            if there := [str(text) for text in selector["texts"] if text not in stays]:
+                n = max(n, self.people.forget_texts(person, there))
+            self.changed(person)
         return n
+
+    def _only_local(self, said_by: str, texts: Collection[str]) -> set[str]:
+        """Those that are in the log and were never copied: the backend is not told of them, not even to forget them."""
+        with self.local._lock:
+            rows = self.local.db.execute(
+                "SELECT text, MAX(json_extract(meta, '$.remote_person') IS NOT NULL) FROM events WHERE said_by = ?"
+                f" AND text IN ({','.join('?' * len(texts))}) GROUP BY text", (said_by, *texts)).fetchall()
+        return {text for text, copied in rows if not copied}
 
     def health(self) -> str:
         return self.local.health()
@@ -421,6 +443,10 @@ class NullPeopleMemory:
         del person, query
         return 0
 
+    def forget_texts(self, person: PersonId, texts: Collection[str]) -> int:
+        del person, texts
+        return 0
+
     def capabilities(self) -> dict[str, bool]:
         return {"semantic_search": False, "dialectic": False, "remote": False}
 
@@ -511,6 +537,11 @@ class StoragePeopleMemory:
 
     def forget(self, person: PersonId, query: str) -> int:
         return self.storage.tombstone(person=person, query=query, reason="forget")
+
+    def forget_texts(self, person: PersonId, texts: Collection[str]) -> int:
+        scan_entries: ScanEntries | None = getattr(self.storage, "scan_entries", None)
+        ids = [i for i, e in scan_entries(person=person, limit=100_000) if e.text in texts] if callable(scan_entries) else []
+        return self.storage.tombstone(event_ids=ids, person=person, reason="forget") if ids else 0
 
     def capabilities(self) -> dict[str, bool]:
         return {"semantic_search": False, "dialectic": False, "remote": self.storage.is_remote}

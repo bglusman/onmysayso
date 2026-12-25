@@ -322,7 +322,7 @@ class LogMemory:
 
     def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
         """Mark the viewer's matching events forgotten. selector: {"ids": [...]} | {"query": "..."} |
-        {"session_id": "..."}. Never touches another profile's events, nor (for a hosted viewer) person-visibility
+        {"session_id": "..."} | {"texts": [...]}, exactly these. Never touches another profile's events, nor (for a hosted viewer) person-visibility
         ones: a hosted turn can neither delete nor learn of private memories."""
         vis, va = self._vis(viewer)
         where, args = ["said_by = ?", "forgotten_at IS NULL" + vis], [viewer.profile, *va]
@@ -339,8 +339,11 @@ class LogMemory:
         elif selector.get("session_id"):
             where.append("session_id = ?")
             args.append(selector["session_id"])
+        elif selector.get("texts"):
+            where.append(f"text IN ({','.join('?' * len(selector['texts']))})")
+            args.extend(selector["texts"])
         else:
-            raise ValueError("forget needs ids, query or session_id")
+            raise ValueError("forget needs ids, query, session_id or texts")
         with self._lock:
             n = self.db.execute(f"UPDATE events SET forgotten_at = ? WHERE {' AND '.join(where)}",
                                 (time.time(), *args)).rowcount
@@ -431,14 +434,19 @@ class MemoryPolicy:
         return [e for e in self._window if e.session_id == self._session and e.kind != "remember"
                 and viewer.can_see(e) and q & words(e.text)]
 
-    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:
+    def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5, *, strict: bool = False) -> list[Event]:
+        """``strict``: raises when a backend could not be searched, for who must not take that for "nothing there"."""
         if viewer.guest:
             return self._window_matches(query, viewer)[:limit]
         self.flush()
         try:
-            hits = self.backend.search(query, viewer, scope, limit * 2, self._session)
-        except Exception as ex:  # noqa: BLE001 - memory degrades, the turn goes on; error recorded
+            # A store in front of others may answer with what it has: it says so by ``strict_search``.
+            more = {"strict": True} if strict and getattr(self.backend, "strict_search", False) else {}
+            hits = self.backend.search(query, viewer, scope, limit * 2, self._session, **more)
+        except Exception as ex:
             self.errors.append(f"search: {type(ex).__name__}: {ex}")
+            if strict:
+                raise
             return []
         return [h for h in hits if viewer.can_see(h)][:limit]
 
@@ -466,6 +474,8 @@ class MemoryPolicy:
             match = lambda e: bool(q & words(e.text))
         elif selector.get("session_id"):
             match = lambda e: e.session_id == selector["session_id"]
+        elif selector.get("texts"):
+            match = lambda e: e.text in selector["texts"]
         else:
             return n
         before = len(self._window)

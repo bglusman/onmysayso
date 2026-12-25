@@ -517,6 +517,8 @@ class ZoneToolStore:
         self.zone.fetcher.invalidate(person)
         return event.id or 1
 
+    strict_search = True
+
     def recent(self, session_id: str, n: int, viewer: Viewer) -> list[Event]:
         if viewer.guest or self._authorized(viewer.profile) is None or self.zone.config.engine == "none":
             return []
@@ -540,11 +542,13 @@ class ZoneToolStore:
         scope: str = "person",
         limit: int = 5,
         session_id: str | None = None,
+        *,
+        strict: bool = False,
     ) -> list[Event]:
         if viewer.guest or self._authorized(viewer.profile) is None or self.zone.config.engine == "none":
             return []
         if self._honcho_store is not None:
-            return self._honcho_store.search(query, viewer, scope, limit, session_id)
+            return self._honcho_store.search(query, viewer, scope, limit, session_id, strict=strict)
         storage = self.zone.storage
         if storage is None:
             return []
@@ -626,8 +630,13 @@ class ZoneToolStore:
                 count = storage.tombstone(event_ids=ids, person=viewer.profile) if ids else 0
             else:
                 count = 0
+        elif selector.get("texts"):
+            scan_entries: ScanEntries | None = getattr(storage, "scan_entries", None)
+            entries = scan_entries(person=viewer.profile, limit=100_000) if callable(scan_entries) else []
+            ids = [eid for eid, e in entries if viewer.can_see(e) and e.text in selector["texts"]]
+            count = storage.tombstone(event_ids=ids, person=viewer.profile) if ids else 0
         else:
-            raise ValueError("forget needs ids, query or session_id")
+            raise ValueError("forget needs ids, query, session_id or texts")
         if count:
             self.zone.fetcher.invalidate(person)
         return count
