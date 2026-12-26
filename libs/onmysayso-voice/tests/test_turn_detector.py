@@ -4,15 +4,18 @@ import asyncio
 import functools
 import inspect
 import logging
+import threading
+import time
 
 import numpy as np
 import pytest
 
+import onmysayso_voice.transport.segment as segment_mod
 import onmysayso_voice.turn_detector as td
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport.core import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
-from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, EnergyVad, Segmenter
+from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, SLOW_MAX_HOLD_MS, EnergyVad, Segmenter
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker
 from onmysayso_voice.turn_detector import (
     SilenceHangDetector,
@@ -830,3 +833,859 @@ def test_muted_playback_frames_do_not_reset_detector_per_frame() -> None:
     assert len(created) == 1
     assert created[0].pushes == 0
     assert created[0].resets == 1
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def test_default_and_non_slow_detector_spawn_no_worker_thread() -> None:
+    caller_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    class _SyncDet:
+        name = "sync_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = False
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            seen_threads.append(threading.get_ident())
+            return TurnSignal(end_of_turn=0.0)
+
+    seg_default = Segmenter(_StubVad([True, False]))
+    assert seg_default._slow is None
+    seg_sync = Segmenter(_StubVad([True, False]), turn_detector_factory=_SyncDet)
+    assert seg_sync._slow is None
+    seg_sync.push(_pcm_frame(1) + _pcm_frame(0))
+    assert seen_threads == [caller_thread, caller_thread]
+    seg_default.close()
+    seg_sync.close()
+
+
+def test_slow_detector_runs_off_loop_contiguously_and_ends_early() -> None:
+    caller_thread = threading.get_ident()
+    release_first_sil = threading.Event()
+    entered_first_sil = threading.Event()
+    calls: list[tuple[int, bool, int, bytes, bytes, int]] = []
+
+    class _SlowRecorder:
+        name = "slow_recorder"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = True
+        is_slow = True
+
+        def __init__(self) -> None:
+            self.resets = 0
+
+        def reset(self) -> None:
+            self.resets += 1
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            calls.append((self.resets, is_speech, silence_ms, frame, utterance, threading.get_ident()))
+            if not is_speech and silence_ms == 30:
+                entered_first_sil.set()
+                release_first_sil.wait(timeout=2.0)
+                return TurnSignal(end_of_turn=0.95)
+            return TurnSignal(end_of_turn=0.0)
+
+    idle = [_pcm_frame(1), _pcm_frame(2)]
+    speech = [_pcm_frame(10 + i) for i in range(4)]
+    sil = [_pcm_frame(20 + i) for i in range(4)]
+    det = _SlowRecorder()
+    seg = Segmenter(
+        _StubVad([False] * 2 + [True] * 4 + [False] * 4),
+        hang_ms=600,
+        min_ms=90,
+        lead_ms=60,
+        turn_detector_factory=lambda: det,
+    )
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        for f in idle + speech:
+            assert seg.push(f) == []
+        # First silence frame blocks the worker; caller must return immediately.
+        assert seg.push(sil[0]) == []
+        assert entered_first_sil.wait(timeout=2.0)
+        assert seg.push(sil[1]) == []
+        assert seg.push(sil[2]) == []
+        release_first_sil.set()
+        assert _wait_until(lambda: bool(seg._slow is not None and seg._slow._results))
+        # Next silence frame picks up the completed early-end result.
+        out = seg.push(sil[3])
+        assert out == [b"".join(idle + speech)]
+        assert seg.end_silence_ms == [120]
+        assert _wait_until(lambda: det.resets >= 2)
+    finally:
+        release_first_sil.set()
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    # All frames processed before the reset arrived contiguously, in order, on a non-caller thread.
+    epoch1_calls = [c for c in calls if c[0] == 1]
+    assert epoch1_calls
+    assert all(tid != caller_thread for *_, tid in epoch1_calls)
+    assert all(len(frame) > 0 and len(frame) % FRAME_BYTES == 0 for _, _, _, frame, _, _ in epoch1_calls)
+    stream = b"".join(idle + speech + sil)
+    prefix = b"".join(idle + speech + sil[:1])
+    delivered = b"".join(frame for _, _, _, frame, _, _ in epoch1_calls)
+    assert delivered.startswith(prefix)
+    assert stream.startswith(delivered)
+    offset = 0
+    for _, is_speech, silence_ms, frame, utterance, _ in epoch1_calls:
+        offset += len(frame)
+        end_idx = offset // FRAME_BYTES
+        if end_idx <= len(idle):
+            assert utterance == b""
+            assert is_speech is False and silence_ms == 0
+        elif end_idx <= len(idle) + len(speech):
+            assert utterance == stream[:offset]
+            assert is_speech is True and silence_ms == 0
+        else:
+            assert utterance == stream[:offset]
+            assert is_speech is False and silence_ms == (end_idx - len(idle) - len(speech)) * FRAME_MS
+
+
+def test_slow_detector_sleeping_does_not_block_and_ignores_late_utterance_answer() -> None:
+    sil_started = threading.Event()
+    sil_release = threading.Event()
+    sil_done = threading.Event()
+    reset_after_utt1 = threading.Event()
+
+    class _SleepingDet:
+        name = "sleeping_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def __init__(self) -> None:
+            self.answered_utt1 = False
+            self.resets = 0
+
+        def reset(self) -> None:
+            self.resets += 1
+            if self.resets >= 2:
+                reset_after_utt1.set()
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if not self.answered_utt1 and not is_speech and silence_ms == 30:
+                self.answered_utt1 = True
+                sil_started.set()
+                sil_release.wait(timeout=2.0)
+                sil_done.set()
+                return TurnSignal(end_of_turn=1.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    # Utterance 1: 4 speech + 4 silence (hang_ms=120). Utterance 2: 4 speech + 2 silence (must NOT end early).
+    flags = [True] * 4 + [False] * 4 + [True] * 4 + [False] * 2
+    seg = Segmenter(_StubVad(flags), hang_ms=120, min_ms=90, lead_ms=0, turn_detector_factory=_SleepingDet)
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        started = time.monotonic()
+        assert seg.push(speech * 4 + silence) == []
+        assert sil_started.wait(timeout=2.0)
+        # No answer arrived before hang_ms: silence rule ends utterance 1 immediately without blocking.
+        out = seg.push(silence * 3)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5
+        assert out == [speech * 4]
+        assert seg.end_silence_ms == [120]
+        # Enter utterance 2's trailing silence BEFORE releasing utterance 1's late 1.0 answer.
+        assert seg.push(speech * 4 + silence) == []
+        sil_release.set()
+        assert sil_done.wait(timeout=2.0)
+        assert reset_after_utt1.wait(timeout=2.0)
+        # Utterance 1's late end_of_turn=1.0 must NOT end utterance 2.
+        assert seg.push(silence) == []
+    finally:
+        sil_release.set()
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+
+
+def test_slow_detector_stale_pause_answer_ignored_after_speech_resumes() -> None:
+    pause1_started = threading.Event()
+    pause1_release = threading.Event()
+    pause1_done = threading.Event()
+
+    class _PauseStaleDet:
+        name = "pause_stale_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def __init__(self) -> None:
+            self.blocked_once = False
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if not self.blocked_once and not is_speech and silence_ms == 30:
+                self.blocked_once = True
+                pause1_started.set()
+                pause1_release.wait(timeout=2.0)
+                pause1_done.set()
+                return TurnSignal(end_of_turn=1.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    # 4 speech -> 1 silence (pause 1) -> 2 speech (resume) -> 2 silence (pause 2).
+    flags = [True] * 4 + [False] * 1 + [True] * 2 + [False] * 2
+    seg = Segmenter(_StubVad(flags), hang_ms=600, min_ms=90, lead_ms=0, turn_detector_factory=_PauseStaleDet)
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        assert seg.push(speech * 4 + silence) == []
+        assert pause1_started.wait(timeout=2.0)
+        assert seg.push(speech * 2 + silence) == []
+        pause1_release.set()
+        assert pause1_done.wait(timeout=2.0)
+        # Pause 1's late end_of_turn=1.0 must NOT end pause 2.
+        assert seg.push(silence) == []
+    finally:
+        pause1_release.set()
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+
+
+def test_slow_detector_hold_bounded_by_max_hold_and_never_shortens_hang() -> None:
+    hold_answered = threading.Event()
+
+    class _AlwaysHoldDet:
+        name = "always_hold_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if not is_speech and silence_ms == 30:
+                hold_answered.set()
+            return TurnSignal(end_of_turn=0.0)
+
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    # hang_ms=600 -> hold extends past 600 ms, capped at SLOW_MAX_HOLD_MS (1500 ms).
+    max_hold_frames = SLOW_MAX_HOLD_MS // FRAME_MS
+    flags = [True] * 4 + [False] * (max_hold_frames + 1)
+    seg = Segmenter(_StubVad(flags), hang_ms=600, min_ms=90, lead_ms=0, turn_detector_factory=_AlwaysHoldDet)
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        assert seg.push(speech * 4 + silence) == []
+        assert hold_answered.wait(timeout=2.0)
+        assert _wait_until(
+            lambda: seg._slow is not None
+            and any(ep == seg._epoch and sid == seg._silence_id and sid != 0 for ep, sid, _ in seg._slow._results)
+        )
+        # Past hang_ms (600 ms), still held.
+        assert seg.push(silence * (max_hold_frames - 2)) == []
+        # At SLOW_MAX_HOLD_MS, bounded hold expires and ends the turn.
+        out = seg.push(silence)
+        assert out == [speech * 4]
+        assert seg.end_silence_ms == [SLOW_MAX_HOLD_MS]
+    finally:
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+
+    # If hang_ms exceeds SLOW_MAX_HOLD_MS, hang_ms remains the floor.
+    hold_answered.clear()
+    hang_ms = SLOW_MAX_HOLD_MS + 300
+    hang_frames = hang_ms // FRAME_MS
+    seg2 = Segmenter(
+        _StubVad([True] * 4 + [False] * hang_frames),
+        hang_ms=hang_ms,
+        min_ms=90,
+        lead_ms=0,
+        turn_detector_factory=_AlwaysHoldDet,
+    )
+    assert seg2._slow is not None
+    worker2 = seg2._slow._thread
+    try:
+        assert seg2.push(speech * 4 + silence) == []
+        assert hold_answered.wait(timeout=2.0)
+        assert _wait_until(
+            lambda: seg2._slow is not None
+            and any(ep == seg2._epoch and sid == seg2._silence_id and sid != 0 for ep, sid, _ in seg2._slow._results)
+        )
+        assert seg2.push(silence * (hang_frames - 2)) == []
+        out2 = seg2.push(silence)
+        assert out2 == [speech * 4]
+        assert seg2.end_silence_ms == [hang_ms]
+    finally:
+        seg2.close()
+    assert _wait_until(lambda: not worker2.is_alive())
+
+
+def test_slow_detector_queue_overflow_falls_back_and_logs_type_only(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(segment_mod, "SLOW_QUEUE_FRAMES", 3)
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockedDet:
+        name = "blocked_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            started.set()
+            release.wait(timeout=2.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg = Segmenter(_StubVad([True] * 10 + [False] * 5), hang_ms=120, min_ms=90, lead_ms=0,
+                        turn_detector_factory=_BlockedDet)
+        assert seg._slow is not None
+        worker = seg._slow._thread
+        try:
+            assert seg.push(speech) == []
+            assert started.wait(timeout=2.0)
+            out = seg.push(speech * 9 + silence * 5)
+            assert out == [speech * 10]
+            assert seg.end_silence_ms == [120]
+        finally:
+            release.set()
+            seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "blocked_det" in warnings[0] and "push_frame" in warnings[0] and "Full" in warnings[0]
+
+
+def test_slow_detector_hung_push_and_reset_fall_back_without_blocking(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(segment_mod, "SLOW_CALL_TIMEOUT_S", 0.05)
+    push_entered = threading.Event()
+    push_release = threading.Event()
+
+    class _HungPushDet:
+        name = "hung_push_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            push_entered.set()
+            push_release.wait(timeout=5.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg = Segmenter(_StubVad([True] * 4 + [False] * 4), hang_ms=120, min_ms=90, lead_ms=0,
+                        turn_detector_factory=_HungPushDet)
+        assert seg._slow is not None
+        worker = seg._slow._thread
+        try:
+            assert seg.push(speech) == []
+            assert push_entered.wait(timeout=2.0)
+            time.sleep(0.08)
+            started = time.monotonic()
+            out = seg.push(speech * 3 + silence * 4)
+            assert time.monotonic() - started < 0.2
+            assert out == [speech * 4]
+            assert seg.end_silence_ms == [120]
+        finally:
+            push_release.set()
+            seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "hung_push_det" in warnings[0] and "push_frame" in warnings[0] and "TimeoutError" in warnings[0]
+
+    caplog.clear()
+    reset_entered = threading.Event()
+    reset_release = threading.Event()
+
+    class _HungResetDet:
+        name = "hung_reset_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            reset_entered.set()
+            reset_release.wait(timeout=5.0)
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            return TurnSignal(end_of_turn=0.0)
+
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg_r = Segmenter(_StubVad([True] * 4 + [False] * 4), hang_ms=120, min_ms=90, lead_ms=0,
+                          turn_detector_factory=_HungResetDet)
+        assert seg_r._slow is not None
+        worker_r = seg_r._slow._thread
+        try:
+            assert reset_entered.wait(timeout=2.0)
+            time.sleep(0.08)
+            out_r = seg_r.push(speech * 4 + silence * 4)
+            assert out_r == [speech * 4]
+        finally:
+            reset_release.set()
+            seg_r.close()
+    assert _wait_until(lambda: not worker_r.is_alive())
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "hung_reset_det" in warnings[0] and "reset" in warnings[0] and "TimeoutError" in warnings[0]
+
+
+def test_slow_detector_errors_log_exception_type_only_and_fall_back(caplog) -> None:
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+
+    class _BoomSlow:
+        name = "boom_slow"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            raise RuntimeError("SECRET_VALUE_999")
+
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg = Segmenter(_StubVad([True] * 4 + [False] * 4), hang_ms=120, min_ms=90, lead_ms=0,
+                        turn_detector_factory=_BoomSlow)
+        assert seg._slow is not None
+        worker = seg._slow._thread
+        seg.push(speech)
+        assert _wait_until(lambda: not worker.is_alive())
+        assert seg.push(speech * 3 + silence * 4) == [speech * 4]
+        seg.close()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "boom_slow" in warnings[0] and "push_frame" in warnings[0] and "RuntimeError" in warnings[0]
+    assert "SECRET_VALUE_999" not in warnings[0]
+
+    caplog.clear()
+
+    class _BadSlowReturn:
+        name = "bad_slow_return"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            return "bad-sentinel"  # type: ignore[return-value]
+
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg2 = Segmenter(_StubVad([True] * 4 + [False] * 4), hang_ms=120, min_ms=90, lead_ms=0,
+                         turn_detector_factory=_BadSlowReturn)
+        assert seg2._slow is not None
+        worker2 = seg2._slow._thread
+        seg2.push(speech)
+        assert _wait_until(lambda: not worker2.is_alive())
+        assert seg2.push(speech * 3 + silence * 4) == [speech * 4]
+        seg2.close()
+    warnings2 = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings2) == 1
+    assert "bad_slow_return" in warnings2[0] and "TypeError" in warnings2[0]
+    assert "bad-sentinel" not in warnings2[0]
+
+    caplog.clear()
+
+    class _BoomSlowReset:
+        name = "boom_slow_reset"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            raise RuntimeError("RESET_SECRET_123")
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            return TurnSignal(end_of_turn=0.0)
+
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg3 = Segmenter(_StubVad([True] * 4 + [False] * 4), hang_ms=120, min_ms=90, lead_ms=0,
+                         turn_detector_factory=_BoomSlowReset)
+        assert seg3._slow is not None
+        worker3 = seg3._slow._thread
+        assert _wait_until(lambda: not worker3.is_alive())
+        assert seg3.push(speech * 4 + silence * 4) == [speech * 4]
+        seg3.close()
+    warnings3 = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings3) == 1
+    assert "boom_slow_reset" in warnings3[0] and "reset" in warnings3[0] and "RuntimeError" in warnings3[0]
+    assert "RESET_SECRET_123" not in warnings3[0]
+
+
+def test_voice_core_isolates_slow_detectors_and_stops_threads_on_speaker_leave() -> None:
+    class _SlowCoreDet:
+        name = "slow_core_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if not is_speech and silence_ms >= 90:
+                return TurnSignal(end_of_turn=1.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    def _slow_threads() -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.name == "turn-detector-slow_core_det"]
+
+    async def _async_wait_until(predicate, within_s: float = 2.0) -> bool:
+        deadline = time.monotonic() + within_s
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(0.005)
+        return predicate()
+
+    async def _run() -> None:
+        t = FakeTransport()
+        stt = StubTranscriber("hello", "world")
+        core = VoiceCore(
+            transcriber=stt,
+            synthesizer=StubSynthesizer(),
+            brain=StubBrain("ok"),
+            guard_s=0,
+            segmenter_factory=functools.partial(Segmenter, turn_detector_factory=_SlowCoreDet),
+        )
+        alice = Speaker("acct-alice", Tier.ADULT)
+        bob = Speaker("acct-bob", Tier.ADULT)
+        task = asyncio.create_task(core.run(t))
+        try:
+            t.add_speaker(alice)
+            t.add_speaker(bob)
+            assert await _async_wait_until(lambda: len(_slow_threads()) == 2)
+            t.feed(alice.identity, _loud_bytes(360))
+            t.feed(bob.identity, _loud_bytes(360))
+            for _ in range(30):
+                if len(stt.heard) == 2:
+                    break
+                t.feed(alice.identity, _silence_bytes(FRAME_MS))
+                t.feed(bob.identity, _silence_bytes(FRAME_MS))
+                await asyncio.sleep(0.01)
+            assert len(stt.heard) == 2
+            t.end_speaker(alice.identity)
+            assert await _async_wait_until(lambda: len(_slow_threads()) == 1)
+            t.end_speaker(bob.identity)
+            assert await _async_wait_until(lambda: len(_slow_threads()) == 0)
+        finally:
+            t.end_speaker(alice.identity)
+            t.end_speaker(bob.identity)
+            t.close()
+            await task
+
+    asyncio.run(asyncio.wait_for(_run(), 5))
+    assert _wait_until(lambda: len(_slow_threads()) == 0)
+
+
+def test_slow_detector_slower_than_frame_coalesces_backlog_and_stays_active(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(segment_mod, "SLOW_QUEUE_FRAMES", 6)
+
+    # 1. Deterministic coalescing: frames queued behind one blocked call arrive as one contiguous step.
+    first_entered = threading.Event()
+    first_release = threading.Event()
+    second_done = threading.Event()
+    steps: list[tuple[bytes, bool, int]] = []
+
+    class _GateDet:
+        name = "gate_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            steps.append((frame, is_speech, silence_ms))
+            if len(steps) == 1:
+                first_entered.set()
+                first_release.wait(timeout=2.0)
+            else:
+                second_done.set()
+            return TurnSignal(end_of_turn=0.0)
+
+    frames = [_pcm_frame(10 + i) for i in range(6)]
+    seg_gate = Segmenter(_StubVad([True] * 5 + [False]), hang_ms=600, min_ms=90, lead_ms=0,
+                         turn_detector_factory=_GateDet)
+    assert seg_gate._slow is not None
+    gate_worker = seg_gate._slow._thread
+    try:
+        assert seg_gate.push(frames[0]) == []
+        assert first_entered.wait(timeout=2.0)
+        for f in frames[1:]:
+            assert seg_gate.push(f) == []
+        first_release.set()
+        assert second_done.wait(timeout=2.0)
+        assert seg_gate._slow is not None and not seg_gate._detector_failed
+    finally:
+        first_release.set()
+        seg_gate.close()
+    assert _wait_until(lambda: not gate_worker.is_alive())
+    assert steps == [
+        (frames[0], True, 0),
+        (b"".join(frames[1:]), False, 30),
+    ]
+
+    # 2. Sustained 45 ms/call detector fed one 30 ms frame every 30 ms stays active with bounded backlog.
+    received: list[bytes] = []
+
+    class _SteadySlowDet:
+        name = "steady_slow_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            received.append(frame)
+            time.sleep(0.045)
+            return TurnSignal(end_of_turn=0.0)
+
+    stream_frames = [_pcm_frame(100 + i) for i in range(30)]
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg = Segmenter(_StubVad([False] * len(stream_frames)), hang_ms=600, min_ms=90, lead_ms=0,
+                        turn_detector_factory=_SteadySlowDet)
+        assert seg._slow is not None
+        worker = seg._slow._thread
+        try:
+            for f in stream_frames:
+                assert seg.push(f) == []
+                time.sleep(FRAME_MS / 1000.0)
+            assert _wait_until(
+                lambda: seg._slow is not None
+                and seg._slow._pending_count == 0
+                and seg._slow._in_flight_since is None
+            )
+            assert seg._slow is not None and not seg._detector_failed
+        finally:
+            seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert b"".join(received) == b"".join(stream_frames)
+    assert len(received) < len(stream_frames)
+    assert any(len(chunk) > FRAME_BYTES for chunk in received)
+
+
+@pytest.mark.parametrize("burst_frames", [66, 100, 333])
+def test_slow_detector_burst_over_64_frames_stays_active_and_contiguous(caplog, burst_frames: int) -> None:
+    received: list[bytes] = []
+
+    class _InstantSlowDet:
+        name = "instant_slow_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            received.append(frame)
+            return TurnSignal(end_of_turn=0.0)
+
+    burst = [_pcm_frame(1 + (i % 500)) for i in range(burst_frames)]
+    pcm = b"".join(burst)
+    with caplog.at_level(logging.WARNING, logger="onmysayso_voice.transport.segment"):
+        seg = Segmenter(_StubVad([False] * burst_frames), hang_ms=600, min_ms=90, lead_ms=0,
+                        turn_detector_factory=_InstantSlowDet)
+        assert seg._slow is not None
+        worker = seg._slow._thread
+        try:
+            assert seg.push(pcm) == []
+            assert _wait_until(
+                lambda: seg._slow is not None
+                and seg._slow._pending_count == 0
+                and seg._slow._in_flight_since is None
+            )
+            assert seg._slow is not None and not seg._detector_failed
+        finally:
+            seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert b"".join(received) == pcm
+    assert all(len(chunk) > 0 and len(chunk) % FRAME_BYTES == 0 for chunk in received)
+
+
+def test_slow_detector_hold_cleared_for_next_pause_and_next_utterance() -> None:
+    speech = _pcm_frame(1)
+    silence = _pcm_frame(0)
+    hang_ms = 120
+    hang_frames = hang_ms // FRAME_MS
+
+    # 1. Hold in pause 1 is cleared when speech resumes, so pause 2 (with detector blocked) ends at hang_ms.
+    block_pause2 = threading.Event()
+    pause2_entered = threading.Event()
+    pause2_release = threading.Event()
+
+    class _HoldThenBlockDet:
+        name = "hold_then_block"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if block_pause2.is_set() and not is_speech and silence_ms > 0:
+                pause2_entered.set()
+                pause2_release.wait(timeout=2.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    # 4 speech -> 2 sil (pause 1, hold seen) -> 2 speech (resume) -> hang_frames sil (pause 2, blocked).
+    flags = [True] * 4 + [False] * 2 + [True] * 2 + [False] * hang_frames
+    seg = Segmenter(_StubVad(flags), hang_ms=hang_ms, min_ms=90, lead_ms=0,
+                    turn_detector_factory=_HoldThenBlockDet)
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        assert seg.push(speech * 4 + silence) == []
+        assert _wait_until(
+            lambda: seg._slow is not None
+            and any(ep == seg._epoch and sid == seg._silence_id and sid != 0 for ep, sid, _ in seg._slow._results)
+        )
+        # Poll the hold answer on pause 1's second silence frame.
+        assert seg.push(silence) == []
+        assert seg._slow_saw_hold is True
+        # Resume speech: hold must clear immediately.
+        assert seg.push(speech * 2) == []
+        assert seg._slow_saw_hold is False
+        # Block the worker during pause 2; turn must end at exactly hang_ms, not SLOW_MAX_HOLD_MS.
+        block_pause2.set()
+        assert seg.push(silence) == []
+        assert pause2_entered.wait(timeout=2.0)
+        out = seg.push(silence * (hang_frames - 1))
+        assert out == [speech * 4 + silence * 2 + speech * 2]
+        assert seg.end_silence_ms == [hang_ms]
+    finally:
+        pause2_release.set()
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+
+    # 2. Hold in utterance 1 (ending at SLOW_MAX_HOLD_MS) is cleared for utterance 2.
+    max_hold_frames = SLOW_MAX_HOLD_MS // FRAME_MS
+    block_utt2 = threading.Event()
+    utt2_entered = threading.Event()
+    utt2_release = threading.Event()
+
+    class _HoldUtt1BlockUtt2:
+        name = "hold_utt1_block_utt2"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            return None
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            if block_utt2.is_set():
+                utt2_entered.set()
+                utt2_release.wait(timeout=2.0)
+            return TurnSignal(end_of_turn=0.0)
+
+    flags2 = [True] * 4 + [False] * max_hold_frames + [True] * 4 + [False] * hang_frames
+    seg2 = Segmenter(_StubVad(flags2), hang_ms=hang_ms, min_ms=90, lead_ms=0,
+                     turn_detector_factory=_HoldUtt1BlockUtt2)
+    assert seg2._slow is not None
+    worker2 = seg2._slow._thread
+    try:
+        assert seg2.push(speech * 4 + silence) == []
+        assert _wait_until(
+            lambda: seg2._slow is not None
+            and any(ep == seg2._epoch and sid == seg2._silence_id and sid != 0 for ep, sid, _ in seg2._slow._results)
+        )
+        out1 = seg2.push(silence * (max_hold_frames - 1))
+        assert out1 == [speech * 4]
+        assert seg2.end_silence_ms == [SLOW_MAX_HOLD_MS]
+        assert seg2._slow_saw_hold is False
+        block_utt2.set()
+        assert seg2.push(speech * 4) == []
+        assert utt2_entered.wait(timeout=2.0)
+        out2 = seg2.push(silence * hang_frames)
+        assert out2 == [speech * 4]
+        assert seg2.end_silence_ms == [hang_ms]
+    finally:
+        utt2_release.set()
+        seg2.close()
+    assert _wait_until(lambda: not worker2.is_alive())
+
+
+def test_slow_detector_reset_drops_queued_frames_before_next_epoch_frame() -> None:
+    events: list[tuple[str, bytes]] = []
+    first_entered = threading.Event()
+    release = threading.Event()
+    utt2_seen = threading.Event()
+    f_utt1_0 = _pcm_frame(11)
+    f_utt1_1 = _pcm_frame(12)
+    f_utt1_2 = _pcm_frame(13)
+    f_utt2_0 = _pcm_frame(21)
+
+    class _SeqDet:
+        name = "seq_det"
+        capabilities = frozenset({"end_of_turn"})
+        needs_utterance = False
+        is_slow = True
+
+        def reset(self) -> None:
+            events.append(("reset", b""))
+
+        def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+            events.append(("push", frame))
+            if frame == f_utt1_0:
+                first_entered.set()
+                release.wait(timeout=2.0)
+            if frame == f_utt2_0:
+                utt2_seen.set()
+            return TurnSignal(end_of_turn=0.0)
+
+    seg = Segmenter(_StubVad([True] * 4), hang_ms=600, min_ms=90, lead_ms=0, turn_detector_factory=_SeqDet)
+    assert seg._slow is not None
+    worker = seg._slow._thread
+    try:
+        assert seg.push(f_utt1_0) == []
+        assert first_entered.wait(timeout=2.0)
+        # Queue stale utterance 1 frames, reset, then push utterance 2 frame before releasing the worker.
+        assert seg.push(f_utt1_1 + f_utt1_2) == []
+        seg.reset()
+        assert seg.push(f_utt2_0) == []
+        release.set()
+        assert utt2_seen.wait(timeout=2.0)
+    finally:
+        release.set()
+        seg.close()
+    assert _wait_until(lambda: not worker.is_alive())
+    assert events == [
+        ("reset", b""),
+        ("push", f_utt1_0),
+        ("reset", b""),
+        ("push", f_utt2_0),
+    ]

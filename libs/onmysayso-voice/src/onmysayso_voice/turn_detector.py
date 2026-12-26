@@ -71,7 +71,7 @@ class StreamingTurnDetector(Protocol):
     """Single per-session streaming interface used by both live ``Segmenter`` and offline eval.
 
     ``Segmenter`` constructs one detector instance per stream via a factory and calls
-    ``push_frame`` synchronously in arrival order for every frame handed to ``Segmenter.push``
+    ``push_frame`` in arrival order for every frame handed to ``Segmenter.push``
     (idle, speech, and trailing silence), so stateful models receive contiguous audio including
     lead-in frames. Audio dropped upstream by the playback policy (for example, muted mic frames
     while a reply plays under ``MuteWhilePlaying``) never reaches the detector.
@@ -85,8 +85,14 @@ class StreamingTurnDetector(Protocol):
       returned on idle or speech frames are ignored.
     - ``reset()`` is called at construction, and when an utterance ends, on ``Segmenter.reset()``,
       or on ``Segmenter.flush()`` if any frame was pushed since the previous reset.
-    - Note: ``push_frame`` currently runs synchronously on the caller's thread/event loop; move
-      heavy model inference off-loop before relying on it in production.
+    - Detectors may optionally set ``is_slow = True`` (defaults to ``False`` when omitted) so
+      ``Segmenter`` scores ``push_frame`` and ``reset`` on a per-speaker daemon worker thread
+      instead of blocking the caller's audio loop. When an ``is_slow`` detector falls behind,
+      ``Segmenter`` coalesces queued contiguous frames into one ``push_frame`` call
+      (``len(frame)`` is a positive multiple of ``FRAME_BYTES``, with ``is_speech``,
+      ``silence_ms``, and ``utterance`` taken from the last frame in the step), skipping
+      intermediate decisions rather than audio. ``evaluate_detector`` still runs synchronously
+      with one ``FRAME_BYTES`` frame per call.
     """
 
     name: str

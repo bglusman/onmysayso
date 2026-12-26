@@ -831,6 +831,8 @@ class VoiceCore:
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         finally:
+            if callable(close_seg := getattr(seg, "close", None)):
+                close_seg()
             for c in (waiting := [*checks, *([pause] if pause is not None else [])]):
                 c.cancel()
             await asyncio.gather(*waiting, return_exceptions=True)
