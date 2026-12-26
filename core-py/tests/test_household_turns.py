@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import http.server
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -246,7 +247,11 @@ def test_guest_device_reply_carries_the_guest_marker_and_stores_nothing(env: Env
         return await env.turn("kitchen", "hello kitchen xyzzy")
 
     out = run(go())
-    assert out.endswith("all done") and out != "all done"
+    assert out.endswith("all done")
+    prefix = out.removesuffix("all done").lower()
+    assert re.search(r"(won't|will not|don't|do not|cannot|can't)\s+remember", prefix), (
+        f"guest prefix does not say the turn will not be remembered: {prefix!r}"
+    )
     assert env.hosted.requests == [] and len(env.local.requests) == 1
     assert b"xyzzy" not in env.db_bytes()
 
