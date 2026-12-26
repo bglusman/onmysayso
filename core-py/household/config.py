@@ -341,6 +341,32 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days"})
+_DECISIONS_KEYS = frozenset({"router"})
+_DECISION_ROUTERS = ("off", "gemini-decision-2")
+
+
+@dataclass(frozen=True)
+class DecisionsConfig:
+    """Validated core ``decisions`` section: where fixed-choice decision points run (separate from LLM endpoints)."""
+
+    router: str = "off"
+
+    def __post_init__(self) -> None:
+        if self.router not in _DECISION_ROUTERS:
+            raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
+
+
+def _parse_decisions(raw: Any) -> DecisionsConfig:
+    if raw is None:
+        return DecisionsConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("decisions must be an object")
+    if extra := set(raw) - _DECISIONS_KEYS:
+        raise ValueError(f"unknown decisions config key(s): {sorted(extra)}")
+    router = raw.get("router", "off")
+    if not isinstance(router, str) or router not in _DECISION_ROUTERS:
+        raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
+    return DecisionsConfig(router=router)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:
@@ -500,6 +526,7 @@ class HouseholdConfig:
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
+    decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
@@ -849,6 +876,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
     media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
+    decisions = _parse_decisions(raw.get("decisions"))
     debug = _parse_debug(raw.get("debug"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
@@ -960,6 +988,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         people=people,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
+        decisions=decisions,
         debug=debug,
     )
 

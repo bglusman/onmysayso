@@ -53,6 +53,7 @@ from web_client.server import Config, InterimText
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
     TOOL_CAP, ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, mcp_refusal, offered_tools,
+    validate_skills,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
 from household.forget import Asked, ForgetRequest, only_assumed
@@ -70,6 +71,8 @@ from household.listening import ListeningRequest, listening_directive, spoken_re
 from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
+from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, run_routed_skill
+from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
 from household.socratic import ASK_FIRST_PROMPT, CHILD_PROMPT, PROMPT, SocraticSession, directive
 from household.reviews import review_sink
@@ -127,8 +130,12 @@ class _AssistantAdapter:
         forgetting: ForgetRequest | None = None,
         speaker_voice: m.SpeakerVoice | None = None,
         mcp: TurnMcp | None = None,
+        skills: SkillRegistry | None = None,
+        skill_router: SkillRouter | None = None,
     ) -> None:
         self.mcp = mcp
+        self.skills = skills
+        self.skill_router = skill_router
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
@@ -220,7 +227,13 @@ class _TurnLog:
     def how_answered(self) -> dict[str, Any]:
         """For the turn log: whether a model was asked at all, and which tools ran. Names only, no content."""
         tools = [self.safe_tool_name(name) for name in (self.route.get("tools") or [])]
-        return {"via": "model" if self.model_asked else "direct", "tools": tools}
+        out: dict[str, Any] = {
+            "via": "model" if self.model_asked else (self.route.get("via") or "direct"),
+            "tools": tools,
+        }
+        if not self.model_asked and "skill" in self.route:
+            out["skill"] = self.route["skill"]
+        return out
 
 
 @dataclass(frozen=True)
@@ -345,9 +358,9 @@ class HouseholdAgent(Agent):
             game.heard(command)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
         # paused game has stopped already. "Stop the ..." is for the model: it is told what runs, and can stop it.
+        busy = (game is not None and game.active()) or (socratic is not None and socratic.active)
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         if prog is not None and prog.running():
-            busy = (game is not None and game.active()) or (socratic is not None and socratic.active)
             halted = None if busy else prog.stop_asked(command, timers=bool(self.assistant.timers.remaining()))
             if halted is not None:
                 turn_log.route["tools"] = [PROGRAM_TOOL]
@@ -372,6 +385,7 @@ class HouseholdAgent(Agent):
                    else "A recognized account is needed to keep learning mode on across turns.")
             return
         socratic_starting = False
+        route_blocked = False
         if mode_directive is not None:
             assert socratic is not None
             if mode_directive.action == "stop":
@@ -391,7 +405,7 @@ class HouseholdAgent(Agent):
                 turn_log.route["tools"] = []
                 yield "Socratic dialogue is on. What would you like to explore?"
                 return
-            socratic_starting = True
+            socratic_starting = route_blocked = True
         order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
         if not order:
             raise BrainError("no LLM endpoint configured")
@@ -412,10 +426,11 @@ class HouseholdAgent(Agent):
         media: MediaTool | None = getattr(self.assistant, "media", None)
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
         mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
+        skills_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
         if still_valid() and not cancel.is_set():
-            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp)
+            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
             names = {tool.name for tool in available}
             turn_log.offered_tools = frozenset(names)
             listing = None if socratic_starting or (game is not None and "questions_game" in names and game.active()) \
@@ -463,7 +478,7 @@ class HouseholdAgent(Agent):
                 turn_log.acted_on = tuple(dict.fromkeys([*(turn_log.acted_on or ()), *acted]))
             elif name == "office_light" and not isinstance(out, Failed):
                 turn_log.acted_on = (OFFICE_LIGHT,)
-            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args) and not (mcp is not None and mcp.reads_only(name)):
+            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args, skills=skills_reg) and not (mcp is not None and mcp.reads_only(name)):
                 turn_log.acted_on = ()
 
         switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
@@ -528,7 +543,27 @@ class HouseholdAgent(Agent):
                 return
         if cursors is not None:
             cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
-        explicit_game = bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE)) or is_invitation(command)
+        if (explicit_game := bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE)) or is_invitation(command)):
+            route_blocked = True
+        if not busy and not route_blocked and not (review_notice and asked_review):
+            routed = run_routed_skill(
+                command,
+                router=getattr(self.assistant, "skill_router", None),
+                registry=getattr(self.assistant, "skills", None),
+                ctx=ctx,
+                decision=decision,
+                mcp=mcp,
+                still_valid=still_valid,
+                cancel=cancel,
+                on_tool=on_tool,
+                turn_log=turn_log,
+                remaining_s=t0 + deadline_s - time.perf_counter(),
+            )
+            if cancel.is_set() or not still_valid():
+                raise TurnCancelled("turn cancelled")
+            if routed is not None:
+                yield routed
+                return
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
             invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
@@ -710,7 +745,7 @@ class HouseholdAgent(Agent):
                 and not (game is not None and game.active()) else "")
              + (" When describing games, use this description. " + GAME_DESCRIPTION
                 if game is not None and "questions_game" in {
-                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp)
+                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
                 } else "")
              + (f" {note}" if game is not None and "questions_game" in names and (note := game.paused_note()) else "")
              + (" " + extra if (extra := capability_prompt(names)) else "")
@@ -730,7 +765,8 @@ class HouseholdAgent(Agent):
         turn_log.facts = facts = TurnFacts.of(command, [
             *(home.phrases() if home is not None and HOME_TOOL in names else ()),
             *(media.phrases() if media is not None and MEDIA_TOOL in names else ()),
-            *(TIMER_WORDS if "set_timer" in names else ())])
+            *(TIMER_WORDS if "set_timer" in names else ())],
+            skills=skills_reg)
         facts.concerns, facts.now = facts.concerns or bool(about), now
         # What the core says itself when the model checks nothing. An alarm can be the house's, and "remind me" is said of anything.
         if "set_timer" in names and says_any(command, ("timer", "countdown")):
@@ -803,10 +839,10 @@ class HouseholdAgent(Agent):
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
             if last and step:
@@ -993,7 +1029,13 @@ def _close_zone_resources(registry: ZoneRegistry, policies: dict[str, MemoryPoli
 class HouseholdBrain:
     """Real in-process brain hook plugged into ``web_client.server.Config.brain``."""
 
-    def __init__(self, cfg: HouseholdConfig) -> None:
+    def __init__(
+        self,
+        cfg: HouseholdConfig,
+        *,
+        skills: SkillRegistry | None = None,
+        decision_client: Any = None,
+    ) -> None:
         if cfg.programs is not None:
             require_programs_runtime()
         self._cfg = cfg
@@ -1089,6 +1131,15 @@ class HouseholdBrain:
         if cfg.questions_judge == "gemini-decision-2":
             from onmysayso_providers.opencode_go import OpenCodeGo
             self._questions_judge = DecisionQuestionsJudge(OpenCodeGo(timeout=3, retries=0))
+        self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
+        validate_skills(self._skills)
+        self._skill_router: SkillRouter | None = None
+        if cfg.decisions.router == "gemini-decision-2":
+            client = decision_client
+            if client is None:
+                from onmysayso_providers.opencode_go import OpenCodeGo
+                client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
+            self._skill_router = SkillRouter(client)
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}
@@ -1217,6 +1268,15 @@ class HouseholdBrain:
             self._memory_policy.flush()
             self._memory_policy.close()
             self._log_memory.db.close()
+
+    def _skill_changed(self, turn_log: _TurnLog) -> bool:
+        """Whether a skill that changes something ran, or was running, on this turn."""
+        def changes(name: str) -> bool:
+            skill = self._skills.get(name)
+            return skill is not None and skill.changes
+
+        ran = turn_log.facts is not None and any(changes(name) for name in (turn_log.route.get("tools") or ()))
+        return ran or (turn_log.running is not None and changes(turn_log.running[0]))
 
     def _new_conn_state(self, device: Device) -> _ConnState:
         rec = self._records.get(device.device_id)
@@ -1631,6 +1691,8 @@ class HouseholdBrain:
             forgetting=forgetting,
             mcp=turn_mcp,
             speaker_voice=voice,
+            skills=self._skills,
+            skill_router=self._skill_router,
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
@@ -1819,7 +1881,7 @@ class HouseholdBrain:
         finally:
             # Keep this record free of utterances, identities, tool arguments and memory content.
             timings = {key: round(value, 3) for key, value in turn_log.ms.items()
-                       if key in ("first_token", "home_read", "classify") or (key.startswith(("llm_step", "tool_step"))
+                       if key in ("first_token", "home_read", "classify", "router") or (key.startswith(("llm_step", "tool_step"))
                                                    and key.partition("step")[2].isdigit())}
             timings["policy_setup"] = round((turn_started - request_started) * 1000, 3)
             timings["core_total"] = round((time.perf_counter() - turn_started) * 1000, 3)
@@ -1856,7 +1918,8 @@ class HouseholdBrain:
             self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
             # So must it after a change that was sent to an MCP server, also when nothing was said yet.
-            changing = turn_mcp is not None and turn_mcp.changing
+            # A skill that changes something is told of too. Built-in tools keep their own reports (``TurnFacts``).
+            changing = (turn_mcp is not None and turn_mcp.changing) or self._skill_changed(turn_log)
             if outcome != "complete" and still_valid() and (chunks or changing):
                 said = "".join(chunks).strip()
                 sent = turn_mcp.sent if turn_mcp is not None else ""
@@ -1930,16 +1993,29 @@ class HouseholdBrain:
             await asyncio.to_thread(memory_view.flush)
 
 
-def build_household_config(hh_cfg: HouseholdConfig, *, host: str = "127.0.0.1", port: int = 8765, tls: bool = False,
-                           allow_origin: Sequence[str] = ()) -> Config:
+def build_household_config(
+    hh_cfg: HouseholdConfig,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    tls: bool = False,
+    allow_origin: Sequence[str] = (),
+    skills: SkillRegistry | None = None,
+    decision_client: Any = None,
+) -> Config:
     """Build a ``web_client.server.Config`` wired with ``HouseholdBrain`` and devices from ``hh_cfg``."""
     scheme = "https" if tls else "http"
     at = "" if port == (443 if tls else 80) else f":{port}"  # a browser leaves the usual port out
     origins = frozenset(f"{scheme}://{h}{at}" for h in ("localhost", "127.0.0.1", f"[{host}]" if ":" in host else host)) | frozenset(allow_origin)
+    brain_kwargs: dict[str, Any] = {}
+    if skills is not None:
+        brain_kwargs["skills"] = skills
+    if decision_client is not None:
+        brain_kwargs["decision_client"] = decision_client
     return Config(
         devices=hh_cfg.web_devices(),
         allowed_origins=origins,
         time_scale=hh_cfg.time_scale,
         delay_s=0.0,
-        brain=HouseholdBrain(hh_cfg),
+        brain=HouseholdBrain(hh_cfg, **brain_kwargs),
     )

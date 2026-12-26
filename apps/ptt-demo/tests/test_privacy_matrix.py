@@ -142,3 +142,99 @@ def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
         decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
         assert decision.hosted_allowed == (ceiling == "adult" and mode == "normal" and not guest_hint)
         assert not replace(decision, context_private=True).hosted_allowed, "earlier private content is in the prompt"
+
+
+def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from onmysayso_voice.speakerid.access import Cap
+
+    from household.llm import CancelHandle
+    from household.policy import decide_turn
+    from household.skill_router import SkillRouter, run_routed_skill
+    from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
+
+    class SpyDecision:
+        def __init__(self):
+            self.calls = []
+
+        def choose(self, model, state, instructions, options):
+            self.calls.append((model, state, instructions, dict(options)))
+            return {k: (0.01 if k != "none" else 0.99) for k in options}, None, 1.0
+
+    class DummyLog:
+        def __init__(self):
+            self.ms = {}
+            self.route = {}
+            self.offered_tools = frozenset()
+
+        def mark(self, _name):
+            pass
+
+    skill = Skill(
+        name="sample_skill",
+        description="Sample skill for privacy matrix.",
+        examples=("run sample",),
+        read_args=lambda _t: {},
+        run=lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
+        speak=lambda _r: "Ok.",
+        cap=Cap.LOCAL_ANSWER,
+        allow_private=True,
+        allow_guest=True,
+        allow_child=True,
+    )
+    registry = SkillRegistry([skill])
+    ctx = tools.ToolContext(SimpleNamespace(skills=registry), MemoryPolicy(LogMemory(":memory:")), "Player", "s")
+
+    for ceiling, mode, guest_hint in itertools.product(
+        ("adult", "child", "guest", "household", "teen"), MODES, (False, True)
+    ):
+        decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
+        expected = ceiling == "adult" and mode == "normal" and not guest_hint
+        assert decision.hosted_allowed == expected
+
+        # Direct SkillRouter.choose gate
+        spy = SpyDecision()
+        router = SkillRouter(spy)
+        router.choose("run sample", (skill,), decision=decision)
+        assert bool(spy.calls) is expected, (ceiling, mode, guest_hint)
+
+        # run_routed_skill gate
+        spy_routed = SpyDecision()
+        routed_router = SkillRouter(spy_routed)
+        run_routed_skill(
+            "run sample",
+            router=routed_router,
+            registry=registry,
+            ctx=ctx,
+            decision=decision,
+            mcp=None,
+            still_valid=lambda: True,
+            cancel=CancelHandle(),
+            on_tool=lambda _r: None,
+            turn_log=DummyLog(),
+        )
+        assert bool(spy_routed.calls) is expected, (ceiling, mode, guest_hint)
+
+        # Earlier private content in context must also block both paths.
+        priv_ctx = replace(decision, context_private=True)
+        spy_ctx = SpyDecision()
+        SkillRouter(spy_ctx).choose("run sample", (skill,), decision=priv_ctx)
+        run_routed_skill(
+            "run sample",
+            router=SkillRouter(spy_ctx),
+            registry=registry,
+            ctx=ctx,
+            decision=priv_ctx,
+            mcp=None,
+            still_valid=lambda: True,
+            cancel=CancelHandle(),
+            on_tool=lambda _r: None,
+            turn_log=DummyLog(),
+        )
+        assert spy_ctx.calls == [], (ceiling, mode, guest_hint, "context_private")

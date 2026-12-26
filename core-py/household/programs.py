@@ -230,10 +230,12 @@ class CoreHostTools:
         """Tool names allowed for this turn (excluding ``run_program``); empty if programs are not permitted."""
         if self._decision.private_turn or not self._decision.allows(cap_for_tool(PROGRAM_TOOL)):
             return frozenset()
+        skills = getattr(self._ctx.assistant, "skills", None)
+        mcp = getattr(self._ctx.assistant, "mcp", None)
         return frozenset(
             t.name
-            for t in offered_tools(decision=self._decision, home=self._home)
-            if t.name != PROGRAM_TOOL
+            for t in offered_tools(decision=self._decision, home=self._home, mcp=mcp, skills=skills)
+            if t.name != PROGRAM_TOOL and (mcp is None or mcp.spec(t.name) is None)
         )
 
     def locks_to_come(self, code: str) -> bool:

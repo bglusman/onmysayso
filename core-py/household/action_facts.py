@@ -29,12 +29,15 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from onmysayso_tools.home import HOME_TOOL, UNANSWERED
 from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried, went_wrong
 
 from household.authority import may_change
+
+if TYPE_CHECKING:
+    from household.skill_spec import SkillRegistry
 
 _NUMBERS = {1: "one", 2: "two", 3: "three"}
 NO_ACTION = "no_action"
@@ -102,10 +105,11 @@ class TurnFacts:
     changed: list[Changed] = field(default_factory=list)
     failed: list[_Failure] = field(default_factory=list)
     _staged: list[Changed] = field(default_factory=list)  # of ``changed``: what is taken back when the turn breaks
+    skills: SkillRegistry | None = None
 
     @classmethod
-    def of(cls, command: str, phrases: Iterable[str]) -> TurnFacts:
-        return cls(command, says_any(command, phrases))
+    def of(cls, command: str, phrases: Iterable[str], *, skills: SkillRegistry | None = None) -> TurnFacts:
+        return cls(command, says_any(command, phrases), skills=skills)
 
     @property
     def must_choose(self) -> bool:
@@ -125,7 +129,7 @@ class TurnFacts:
             self.failed.append(_Failure(name, args, out, self.step, bool(self.spoken.strip())))
             self.called = self.called or not isinstance(out, Untried)
             return
-        self.called = self.called or isinstance(out, Changed) or (may_change(name, args) and not isinstance(out, Looked))
+        self.called = self.called or isinstance(out, Changed) or (may_change(name, args, skills=self.skills) and not isinstance(out, Looked))
         if isinstance(out, Changed):
             self.changed.append(out)
             if name in _WITH_THE_TURN:
@@ -149,7 +153,7 @@ class TurnFacts:
         """What did not happen and then what did, "" when nothing failed. ``running``: a call that has not answered."""
         failed: list[tuple[tuple[Any, ...], Failed]] = [(_same(f.name, f.args), f.out) for f in self.failed]
         after_words = any(f.after_words for f in self.failed)
-        if running is not None and may_change(*running):
+        if running is not None and may_change(*running, skills=self.skills):
             failed.append((_same(*running), Unsure("", UNANSWERED if running[0] == HOME_TOOL else "")))
             after_words = after_words or bool(self.spoken.strip())
         if not failed:
