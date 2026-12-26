@@ -25,7 +25,7 @@ from household.authority import dispatch_skill, dispatch_tool, skill_refusal
 from household.brain import build_household_config
 from household.config import parse_config
 from household.policy import decide_turn
-from household.skill_router import ROUTER_MODEL
+from household.skill_router import ROUTER_MODEL, SkillRouter
 from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
 from test_gateway_ws import _sha, _text_of, _WSSession
 
@@ -277,6 +277,7 @@ def test_low_confidence_or_tie_falls_through_to_llm(tmp_path: Path) -> None:
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value="heads"),
         speak=lambda _r: "Heads.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -463,6 +464,7 @@ def test_skill_caller_may_not_use_is_not_offered_and_dispatch_refuses(tmp_path: 
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value="opened"),
         speak=lambda r: "Refused." if r.status is SkillStatus.REFUSED else "Opened.",
         cap=Cap.LOCKS,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -636,6 +638,7 @@ def test_permitted_skill_is_offered_to_llm_and_runs_through_dispatch_skill(
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value="opened"),
         speak=lambda r: "Refused." if r.status is SkillStatus.REFUSED else "Opened.",
         cap=Cap.LOCKS,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -698,6 +701,7 @@ def test_skill_crashes_in_read_args_run_and_speak_are_logged_without_user_words(
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
         speak=lambda _r: "ok",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -747,6 +751,7 @@ def test_skill_crashes_in_read_args_run_and_speak_are_logged_without_user_words(
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
         speak=bad_speak,
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -813,6 +818,7 @@ def test_skill_cannot_shadow_builtin_tool_at_registration_or_startup(
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value="shadowed"),
         speak=lambda _r: "Shadowed.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -951,6 +957,7 @@ def test_cancel_stops_router_wait_promptly() -> None:
         run=_run,
         speak=lambda _r: "Done.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1023,6 +1030,7 @@ def test_cancel_during_skill_run_yields_nothing_and_records_action() -> None:
         speak=_speak,
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1069,6 +1077,7 @@ def test_cancel_during_skill_run_yields_nothing_and_records_action() -> None:
         speak=_speak,
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1111,7 +1120,7 @@ def test_cancel_during_skill_run_yields_nothing_and_records_action() -> None:
     assert log2.how_answered() == {"via": "decision", "skill": "act_then_cancel_agent", "tools": ["act_then_cancel_agent"]}
 
 
-@pytest.mark.parametrize("missing_flag", ["allow_private", "allow_guest", "allow_child"])
+@pytest.mark.parametrize("missing_flag", ["egress", "allow_private", "allow_guest", "allow_child"])
 def test_skill_requires_explicit_allow_flags(missing_flag: str) -> None:
     kwargs: dict[str, Any] = {
         "name": "flag_check",
@@ -1121,6 +1130,7 @@ def test_skill_requires_explicit_allow_flags(missing_flag: str) -> None:
         "run": lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
         "speak": lambda _r: "ok",
         "cap": Cap.LOCAL_ANSWER,
+        "egress": False,
         "allow_private": True,
         "allow_guest": True,
         "allow_child": True,
@@ -1237,6 +1247,7 @@ def test_audience_flags_deny_matching_turns(
         run=_run,
         speak=lambda _r: "Ran.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         **flags,
     )
     registry = SkillRegistry([skill])
@@ -1325,6 +1336,7 @@ def test_withdrawn_speaker_identity_refuses_skill_dispatch() -> None:
         run=_run,
         speak=lambda _r: "Done.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1371,6 +1383,7 @@ def test_untrusted_mcp_output_closes_skills() -> None:
         speak=lambda _r: "Changed.",
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1438,6 +1451,7 @@ def test_readonly_skill_does_not_suppress_unproven_claim_check() -> None:
         speak=lambda _r: "The alarm is armed.",
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1569,6 +1583,7 @@ def test_changing_skill_ok_recorded_as_changed_for_failure_report() -> None:
         speak=lambda _r: "The valve is open.",
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1582,6 +1597,7 @@ def test_changing_skill_ok_recorded_as_changed_for_failure_report() -> None:
         speak=lambda _r: "the bell didn't ring",
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1703,7 +1719,7 @@ def test_slow_router_bounded_by_turn_deadline_fraction_and_backs_off(tmp_path: P
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     chosen = router.choose("roll a die", (make_dice_skill(),), decision=dec, remaining_s=2.0)
     assert chosen is not None and chosen.name == "dice"
-    assert router._consecutive_timeouts == 0
+    assert router._consecutive_failures == 0
 
 
 def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
@@ -1726,6 +1742,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         speak=lambda _r: "The sprinkler is on.",
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1797,6 +1814,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         speak=lambda _r: "Status is fine.",
         cap=Cap.LOCAL_ANSWER,
         changes=False,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1857,6 +1875,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         speak=lambda _r: (time.sleep(0.5), "The porch sensor is armed.")[1],
         cap=Cap.LOCAL_ANSWER,
         changes=True,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1927,6 +1946,7 @@ def test_registered_skills_available_to_lua_programs() -> None:
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value="nope"),
         speak=lambda _r: "Nope.",
         cap=Cap.LOCKS,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,
@@ -1966,3 +1986,11 @@ def test_registered_skills_available_to_lua_programs() -> None:
     )
     out = runner.run('return call("dice", {count = 1, sides = 6})', ctx=ctx, decision=gw_adult)
     assert "5" in out
+
+
+def test_backoff_survives_an_endpoint_that_stays_down() -> None:
+    router = SkillRouter(object(), clock=lambda: 0.0)
+    for _ in range(1100):
+        router._note_failure()
+    assert router._in_backoff()
+

@@ -16,8 +16,13 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from test_gateway_ws import _identified, _make_endpoint, _say_as, _StubHA, _StubLLM, _WSSession
+from web_client.server import create_app
+
+from household.brain import build_household_config
+from household.config import parse_config
+from test_gateway_ws import _identified, _make_endpoint, _say_as, _sha, _StubHA, _StubLLM, _WSSession
 from test_home_tool_ws import _make_endpoint as _make_home_endpoint
 from test_home_tool_ws import _StubHomeHA, _StubHomeLLM
 
@@ -71,19 +76,80 @@ def _timers(tmp_path: Path) -> list[int]:
     return found
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="no decision router in the core")
+class _FakeDecisionClient:
+    def __init__(self, chosen: str) -> None:
+        self.chosen = chosen
+        self.calls: list[tuple[str, str, str, dict[str, str]]] = []
+
+    def choose(
+        self, model: str, state: str, instructions: str, options: dict[str, str]
+    ) -> tuple[dict[str, float], None, float]:
+        self.calls.append((model, state, instructions, dict(options)))
+        return {k: (0.98 if k == self.chosen else 0.01) for k in options}, None, 10.0
+
+
+def _routed_turns(
+    tmp_path: Path, *texts: str, chosen: str, model_down: bool = False
+) -> tuple[list[list[Any]], list[dict[str, Any]]]:
+    """Say each text on an adult's own device with the decision router and timer routes configured."""
+    local, ha = _StubLLM(), _StubHA()
+    hh_cfg = parse_config({
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "turn_deadline_s": 5.0,
+        "time_scale": 1.0,
+        "decisions": {"router": "gemini-decision-2", "routes": ["timers"]},
+        "devices": [
+            {
+                "device_id": "hh-alice",
+                "token_sha256": _sha("alice-secret-token"),
+                "user": "Alice",
+                "ceiling": "adult",
+            },
+        ],
+        "llm": {"url": local.url, "model": "stub-local"},
+        "ha": {"url": ha.url, "token": "fake-ha-tok", "dry_run": False},
+    })
+    cfg = build_household_config(hh_cfg, host="127.0.0.1", port=8765, decision_client=_FakeDecisionClient(chosen))
+    app = create_app(cfg)
+    if model_down:
+        local.stop()
+    replies: list[list[Any]] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                hello = await s.hello("hh-alice", "alice-secret-token")
+                if not isinstance(hello, dict) or hello["type"] != "hello.ok":
+                    raise RuntimeError(f"setup: the device was refused: {hello}")
+                for n, text in enumerate(texts):
+                    await s.send({"type": "turn.start", "turn_id": f"p{n}", "input": "text", "text": text})
+                    replies.append(await s.until("reply.done"))
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        if not model_down:
+            local.stop()
+        ha.stop()
+    return replies, local.requests
+
+
 def test_a_request_for_one_skill_does_not_ask_the_model(tmp_path: Path) -> None:
-    replies, asked = _turns(tmp_path, "set a timer for 5 minutes")
+    replies, asked = _routed_turns(tmp_path, "set a timer for 5 minutes", chosen="timer_set")
     assert _completed(replies[0])
     assert _timers(tmp_path) == [300]
     assert asked == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="timers are only reachable through the model")
 def test_a_timer_can_be_set_while_the_model_is_down(tmp_path: Path) -> None:
-    replies, _ = _turns(tmp_path, "set a timer for 5 minutes", model_down=True)
+    replies, asked = _routed_turns(tmp_path, "set a timer for 5 minutes", chosen="timer_set", model_down=True)
     assert _completed(replies[0])
     assert _timers(tmp_path) == [300]
+    assert asked == []
 
 
 def test_every_turn_records_whether_a_model_was_asked(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -157,6 +157,10 @@ REFUSED_PRIVATE_NETWORK = "refused: this conversation holds private content, so 
 UNNAMED_TIMER = " It has no name, so refer to it by its length."
 
 
+def _private_blocked(name: str, decision: TurnDecision) -> bool:
+    return decision.private_turn and name in TIMER_TOOLS
+
+
 def may_change(name: str, args: dict[str, Any], *, skills: SkillRegistry | None = None) -> bool:
     """Whether this call is there to change something, as the tool itself declares. The home tool counts as one: only
     its answer tells. So does an unknown tool: a model that called it wanted something done."""
@@ -167,7 +171,7 @@ def may_change(name: str, args: dict[str, Any], *, skills: SkillRegistry | None 
         return game_changes(args)
     if name == MEDIA_TOOL:
         return media_changes(args)
-    if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None:
+    if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
         return skill.changes
     return name != RECIPE_TOOL
 
@@ -304,13 +308,18 @@ class _SkillOffer:
 
 
 def validate_skills(registry: SkillRegistry) -> None:
-    """Refuse any registered skill whose name conflicts with a built-in tool."""
+    """Refuse any registered skill whose name conflicts with a built-in tool or whose target tool is invalid."""
     from household.action_facts import NO_ACTION
 
     reserved = frozenset(TOOL_CAP) | frozenset(BY_NAME) | {NO_ACTION}
     for skill in registry.all():
         if skill.name in reserved:
             raise ValueError(f"skill name {skill.name!r} conflicts with a built-in tool")
+        if skill.tool is not None:
+            if skill.tool not in TOOL_CAP:
+                raise ValueError(f"skill {skill.name!r}: unknown target tool {skill.tool!r}")
+            if skill.tool in BY_NAME and skill.changes != BY_NAME[skill.tool].changes:
+                raise ValueError(f"skill {skill.name!r}: changes={skill.changes} does not match tool {skill.tool!r}")
 
 
 def offered_tools(
@@ -328,7 +337,7 @@ def offered_tools(
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
     out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer | _SkillOffer] = [
         t for t in offered(decision.holds_private, decision.child)
-        if decision.allows(cap_for_tool(t.name)) and not (decision.private_turn and t.name in TIMER_TOOLS)
+        if decision.allows(cap_for_tool(t.name)) and not _private_blocked(t.name, decision)
     ]
     if home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
         out.append(_HomeToolOffer(home, allow_locks=decision.allows(Cap.LOCKS),
@@ -348,7 +357,7 @@ def offered_tools(
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
         out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision) is None]
     if skills is not None:
-        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp)]
+        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp) if s.tool is None]
     return out
 
 
@@ -356,6 +365,11 @@ def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None =
     """Why this turn may not use ``skill``; None: it may. Checked when offering to the router AND when dispatching."""
     if _closed_by_data(skill.name, mcp):
         return "refused: this skill is closed while untrusted server output is in context"
+    if skill.tool is not None:
+        if _closed_by_data(skill.tool, mcp):
+            return "refused: this skill is closed while untrusted server output is in context"
+        if _private_blocked(skill.tool, decision):
+            return "refused: this skill is not available on a private or off-the-record turn"
     if not skill.allow_private and decision.private_turn:
         return "refused: this skill is not available on a private or off-the-record turn"
     if not skill.allow_guest and decision.guest:
@@ -363,9 +377,13 @@ def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None =
     if not skill.allow_child and decision.child:
         return "refused: this skill is not available on a child turn"
     required = skill.cap | TOOL_CAP.get(skill.name, Cap.NONE)
+    if skill.tool is not None:
+        required |= TOOL_CAP.get(skill.tool, Cap.LOCKS)
     if skill.egress:
         required |= Cap.WEB_EGRESS
     has_egress = skill.egress or bool(required & Cap.WEB_EGRESS)
+    if skill.tool is not None and skill.tool in BY_NAME and BY_NAME[skill.tool].network:
+        has_egress = True
     if has_egress and decision.child:
         return "refused: this skill is not available on a child turn"
     if has_egress and decision.holds_private:
@@ -403,6 +421,15 @@ def dispatch_skill(
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
+    if skill.tool is not None:
+        if skill.tool not in TOOL_CAP:
+            return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
+        out = dispatch_tool(skill.tool, dict(args), ctx, decision=decision, still_valid=still_valid)
+        if went_wrong(out):
+            status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
+            return SkillResult(status, value=out, reason=str(out))
+        return SkillResult(SkillStatus.OK, value=out)
+    assert skill.run is not None
     try:
         out = skill.run(args, ctx)
     except Exception as exc:  # noqa: BLE001 - skill failures become FAILED results for skill.speak
@@ -422,9 +449,13 @@ def skill_result_outcome(skill: Skill, result: SkillResult, spoken: str) -> str:
                 return Changed(spoken, "" if spoken == FALLBACK_SPOKEN[SkillStatus.OK] else spoken)
             return Looked(spoken)
         case SkillStatus.REFUSED:
-            return Failed(result.reason or f"refused: {skill.name} is not permitted for this turn", spoken)
+            raw = result.reason.strip()
+            text = raw if raw.startswith("refused") else (f"refused: {raw}" if raw else f"refused: {skill.name} is not permitted for this turn")
+            return Failed(text, spoken)
         case SkillStatus.FAILED:
-            return Failed(result.reason or f"failed: {skill.name}", spoken)
+            raw = result.reason.strip()
+            text = raw if raw.startswith(("failed", "error")) else (f"failed: {raw}" if raw else f"failed: {skill.name}")
+            return Failed(text, spoken)
         case _:
             assert_never(result.status)
 
@@ -545,7 +576,7 @@ def _checked_dispatch(
         return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
-        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None:
+        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             spoken = safe_speak(skill, result)
             return skill_result_outcome(skill, result, spoken)
@@ -557,7 +588,7 @@ def _checked_dispatch(
         return "refused: speaker identity was withdrawn"
     if cap == Cap.WEB_EGRESS and decision.holds_private:
         return REFUSED_PRIVATE_NETWORK
-    if name in TIMER_TOOLS and decision.private_turn:
+    if _private_blocked(name, decision):
         return REFUSED_PRIVATE_TIMER
     if name == "forget":
         forgetting: ForgetRequest | None = getattr(ctx.assistant, "forgetting", None)

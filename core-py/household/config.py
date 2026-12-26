@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 from onmysayso_tools.media import MediaConfig
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
@@ -341,7 +342,7 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days"})
-_DECISIONS_KEYS = frozenset({"router"})
+_DECISIONS_KEYS = frozenset({"router", "routes"})
 _DECISION_ROUTERS = ("off", "gemini-decision-2")
 
 
@@ -350,10 +351,13 @@ class DecisionsConfig:
     """Validated core ``decisions`` section: where fixed-choice decision points run (separate from LLM endpoints)."""
 
     router: str = "off"
+    routes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
             raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
+        if not isinstance(self.routes, tuple) or not all(isinstance(r, str) and r in BUILTIN_ROUTE_NAMES for r in self.routes):
+            raise ValueError(f"decisions.routes entries must be in {BUILTIN_ROUTE_NAMES}")
 
 
 def _parse_decisions(raw: Any) -> DecisionsConfig:
@@ -366,7 +370,13 @@ def _parse_decisions(raw: Any) -> DecisionsConfig:
     router = raw.get("router", "off")
     if not isinstance(router, str) or router not in _DECISION_ROUTERS:
         raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
-    return DecisionsConfig(router=router)
+    raw_routes = raw.get("routes", ())
+    if not isinstance(raw_routes, (list, tuple)) or not all(isinstance(r, str) for r in raw_routes):
+        raise ValueError("decisions.routes must be a list of route group names")
+    routes = tuple(dict.fromkeys(raw_routes))
+    if unknown := [r for r in routes if r not in BUILTIN_ROUTE_NAMES]:
+        raise ValueError(f"decisions.routes contains unknown group(s): {unknown}; expected one of {BUILTIN_ROUTE_NAMES}")
+    return DecisionsConfig(router=router, routes=routes)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:

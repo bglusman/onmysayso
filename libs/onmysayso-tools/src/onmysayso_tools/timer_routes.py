@@ -1,0 +1,460 @@
+"""Timer route declarations backed by the existing built-in timer tools.
+
+Each route is a ``Skill`` with ``tool`` pointing at an existing built-in tool (``set_timer``, ``query_timer``,
+``list_timers``, ``cancel_timer``). Routes are offered to the decision router and never offered to the LLM as
+duplicate tools. Every argument reader parses the whole utterance deterministically without a model and returns
+``None`` if anything is left over, compound, ambiguous, or negated.
+"""
+
+from __future__ import annotations
+
+import re
+
+from onmysayso_router.route import _FRACTIONS, _UNIT, _count, timer_intent
+from onmysayso_tools.logic import describe_duration
+from onmysayso_tools.skill_spec import Skill, speak_tool_result
+from onmysayso_voice.speakerid.access import Cap
+
+_LEAD = r"(?:(?:please|hey|hi|ok|okay|can\s+you|could\s+you|would\s+you|will\s+you|just)[ ,]+)*"
+_TAIL = r"(?:[ ,]+(?:please|for\s+me|now|right\s+now|thanks|thank\s+you))*[.!?]?\s*$"
+
+_NEGATION = re.compile(r"\b(?:don't|do\s+not|didn't|never|not|no)\b", re.IGNORECASE)
+_DURATION_CHUNK = re.compile(
+    r"(?:(?P<tens>twenty|thirty|forty|fifty|sixty)[- ])?(?P<num>\d+(?:\.\d+)?|[a-z]+(?:-[a-z]+)?)[\s-]+"
+    r"(?P<unit>second|sec|minute|min|hour|hr)s?(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_UNIT_CANON = {"second": "second", "sec": "second", "minute": "minute", "min": "minute", "hour": "hour", "hr": "hour"}
+_BAD_LABEL_WORDS = frozenset({
+    "and", "then", "also", "plus", "or", "but", "yet", "so", "because",
+    "turn", "switch", "toggle", "dim", "brighten", "lock", "unlock", "open", "close",
+    "play", "pause", "stop", "skip", "set", "start", "cancel", "delete", "clear", "remove",
+    "check", "list", "query", "tell", "say", "ask", "send", "text", "call", "remind",
+    "remember", "forget", "search", "fetch", "find", "show", "run", "make", "change",
+    "when", "if", "unless", "until", "before", "after", "every", "daily", "weekly", "monthly",
+    "instead", "again", "at", "tomorrow", "today", "tonight", "later", "now", "still", "soon",
+    "already", "just", "moment", "while", "bit", "good", "here", "there", "ever",
+    # Prepositions (F2, F4)
+    "in", "on", "onto", "into", "to", "toward", "towards", "from", "with", "without", "by",
+    "for", "of", "off", "near", "over", "under", "above", "below", "behind", "beside",
+    "around", "about", "across", "through", "throughout", "between", "among", "during",
+    "within", "via", "against", "along", "inside", "outside",
+    # Repetition, quantity, alert and visibility modifiers (F1)
+    "repeat", "repeating", "repeated", "repeats", "recurring", "recur", "interval",
+    "loop", "looping", "cycle", "cycling", "periodic", "hourly", "nightly", "weekday",
+    "weekend", "always", "forever", "continuous", "endless",
+    "more", "extra", "additional", "spare", "backup",
+    "quiet", "quietly", "silent", "silently", "mute", "muted", "loud", "louder", "soft",
+    "gentle", "hidden", "invisible", "persistent", "snooze", "snoozing", "snoozed",
+    "paused", "quick", "short", "long", "fast", "slow", "big", "small", "tiny", "huge",
+    "little", "urgent", "normal", "regular", "standard", "default", "custom",
+    "temp", "temporary", "permanent", "sticky", "unnamed", "unlabeled", "unlabelled",
+    # Correction and hesitation words (F4)
+    "actually", "sorry", "wait", "oops", "whoops", "nope", "nah", "nevermind", "mind",
+    "correction", "mean", "meant", "scratch", "hold", "rather", "maybe", "perhaps",
+    "probably", "really", "um", "uh", "er", "hmm",
+    # Pronouns, determiners and quantifiers (F3)
+    "it", "that", "this", "them", "these", "those", "one", "me", "us", "you",
+    "my", "our", "your", "their", "theirs", "his", "her", "hers", "its",
+    "mine", "yours", "ours", "whose", "which", "what", "who", "whom", "where",
+    "all", "both", "each", "another", "any", "some", "many", "few", "several",
+    "multiple", "either", "neither", "none", "no", "such",
+    # Places and devices (F4)
+    "phone", "tablet", "speaker", "watch", "tv", "screen", "display", "device",
+    "ipad", "iphone", "laptop", "computer", "kitchen", "bedroom", "bathroom", "office",
+    "hallway", "basement", "garage", "porch", "living", "dining", "room",
+    "upstairs", "downstairs",
+    "light", "lights", "lamp", "weather", "music", "alarm", "timer", "timers", "countdown",
+    "minute", "minutes", "second", "seconds", "hour", "hours", "min", "mins", "sec", "secs", "hr", "hrs",
+    # Ordinals, superlatives, comparatives and state words (F3)
+    "running", "active", "current", "only", "last", "first", "other", "previous", "next",
+    "new", "old", "same",
+    "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+    "eleventh", "twelfth",
+    "newest", "oldest", "latest", "earliest", "shortest", "longest", "fastest", "slowest",
+    "biggest", "smallest", "largest", "nearest", "closest", "furthest", "farthest",
+    "newer", "older", "earlier", "shorter", "longer", "faster", "slower", "bigger",
+    "smaller", "larger", "recent", "final", "remaining", "most", "least", "best", "worst",
+    "beeping", "beep", "ringing", "ring", "buzzing", "buzz", "chiming", "chime",
+    "sounding", "sound", "flashing", "blinking", "vibrating", "vibrate", "going",
+    "expired", "finished", "done", "overdue", "pending", "stopped", "silenced",
+    # Courtesy and filler words after a name
+    "too", "as", "well", "please", "thanks", "thank", "cheers",
+    "mate", "yeah", "yes", "yep", "ok", "okay", "asap",
+    "a", "an", "the",
+})
+_ORDINAL_TOKEN = re.compile(r"^\d+(?:st|nd|rd|th)$")
+_LABEL_PUNCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9' -]*$")
+
+_SET_VERB = r"(?:set|start|put\s+on|create|make)"
+
+_SET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "set a timer called/named/labeled pasta for 10 minutes"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?:countdown\s+)?timer\s+"
+        + r"(?:called|named|labeled|labelled)\s+(?P<label>.+?)\s+for\s+(?P<dur>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a timer for 5 minutes called/named/labeled/for pasta"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?:countdown\s+)?timer\s+"
+        + r"(?:for\s+)?(?P<dur>.+?)\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a 5 minute timer called/named/labeled/for pasta"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?P<dur>.+?)\s+"
+        + r"(?:countdown\s+)?timer\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a timer for 5 minutes" / "timer for 5 minutes"
+    re.compile(
+        _LEAD
+        + r"(?:" + _SET_VERB + r"\s+)?(?:(?:a|an|one)\s+)?(?:countdown\s+)?timer\s+"
+        + r"for\s+(?P<dur>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a pasta timer for 5 minutes"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?P<label>.+?)\s+"
+        + r"(?:countdown\s+)?timer\s+for\s+(?P<dur>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a 5 minute timer"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?P<dur>.+?)\s+"
+        + r"(?:countdown\s+)?timer"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "set a 5 minute pasta timer"
+    re.compile(
+        _LEAD
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?"
+        + r"(?P<dur>.+?\b(?:second|sec|minute|min|hour|hr)s?)\s+"
+        + r"(?P<label>[A-Za-z][A-Za-z' -]*?)\s+timer"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+)
+
+_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        _LEAD
+        + r"how\s+(?:long|much\s+time)(?:\s+is)?(?:\s+(?:left|remaining))?\s+on\s+(?:the|my|our)\s+"
+        + r"(?:(?P<label>.+?)\s+)?timers?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:what(?:'s|\s+is)\s+)?(?:the\s+)?(?:time\s+)?(?:left|remaining)\s+on\s+(?:the|my|our)\s+"
+        + r"(?:(?P<label>.+?)\s+)?timers?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD + r"check\s+(?:the|my|our)\s+(?:(?P<label>.+?)\s+)?timers?" + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"when\s+(?:does|will|is)\s+(?:the|my|our)\s+(?:(?P<label>.+?)\s+)?timer\s+"
+        + r"(?:go(?:ing)?\s+off|done|finish|end|up|ring)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:is|are)\s+(?:the|my|our)\s+(?:(?P<label>.+?)\s+)?timers?\s+(?:still\s+)?(?:running|going|on|set)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+)
+
+_LIST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        _LEAD
+        + r"(?:list|show|tell\s+me)\s+(?:all\s+(?:of\s+)?)?(?:the\s+|my\s+|our\s+)?"
+        + r"(?:running\s+|active\s+|current\s+)?timers"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:what|which)\s+(?:running\s+|active\s+)?timers"
+        + r"(?:\s+(?:do\s+(?:i|we)\s+have|are\s+(?:running|set|going|active|on)))?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:do\s+(?:i|we)\s+have|are\s+there)\s+any\s+(?:running\s+|active\s+)?timers"
+        + r"(?:\s+(?:running|set|going|on))?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"how\s+many\s+timers(?:\s+(?:do\s+(?:i|we)\s+have|are\s+(?:running|set|going|active|on)))?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+)
+
+_CANCEL_ALL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        _LEAD
+        + r"(?:cancel|stop|clear|delete|remove|end|kill|turn\s+off)\s+"
+        + r"(?:all\s+(?:of\s+)?(?:the\s+|my\s+|our\s+)?|the\s+|my\s+|our\s+)?timers"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+)
+# "cancel the timer" is deliberately not here: with no name the tool cancels every timer, and there may be several.
+
+_CANCEL_LABELED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        _LEAD
+        + r"(?:cancel|stop|clear|delete|remove|end|kill|turn\s+off)\s+"
+        + r"(?:the|my|our)\s+timer\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?)"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:cancel|stop|clear|delete|remove|end|kill|turn\s+off)\s+"
+        + r"(?:the|my|our)\s+(?P<label>.+?)\s+timer"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LEAD
+        + r"(?:cancel|stop|clear|delete|remove|end|kill|turn\s+off)\s+"
+        + r"(?:a\s+)?(?P<label>.+?)\s+timer"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+)
+
+
+def _parse_strict_duration(raw: str) -> int | None:
+    """Parse a full duration phrase into positive whole seconds, or return ``None``."""
+    text = raw.strip().lower()
+    if not text:
+        return None
+    for pat, rep in _FRACTIONS:
+        text = re.sub(pat, rep, text)
+    text = re.sub(r"\b(?:a\s+)?couple(?:\s+of)?\b", "couple", text)
+    segments = re.split(r"\s*(?:,\s*and\s+|,\s*|\s+and\s+)\s*", text)
+    total = 0.0
+    seen_units: set[str] = set()
+    for seg in segments:
+        if not seg:
+            return None
+        pos = 0
+        while pos < len(seg):
+            while pos < len(seg) and seg[pos].isspace():
+                pos += 1
+            if pos >= len(seg):
+                break
+            match = _DURATION_CHUNK.match(seg, pos)
+            if match is None:
+                return None
+            unit_key = match.group("unit").lower()
+            canon = _UNIT_CANON[unit_key]
+            if canon in seen_units:
+                return None
+            seen_units.add(canon)
+            tens = match.group("tens")
+            num_tok = match.group("num").lower()
+            tokens = [tens.lower(), num_tok] if tens else [num_tok]
+            value = _count(tokens)
+            if value is None:
+                return None
+            if tens and value == _count([num_tok]):
+                return None
+            total += value * _UNIT[unit_key]
+            pos = match.end()
+    if not seen_units:
+        return None
+    seconds = round(total)
+    return seconds if seconds > 0 else None
+
+
+def _clean_label(raw: str) -> str | None:
+    """Validate and normalize a short timer label; return ``None`` if unsafe or multi-word junk."""
+    label = " ".join(raw.strip().split())
+    if not label or len(label) > 40 or not _LABEL_PUNCT.fullmatch(label):
+        return None
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9'-]+", label)]
+    if not words or len(words) > 4:
+        return None
+    # A hyphenated word is read part by part too: "5-minute pasta" is a duration, not a name.
+    parts = [part for w in words for part in (w, *w.split("-"))]
+    if any(part in _BAD_LABEL_WORDS or _ORDINAL_TOKEN.match(part) for part in parts):
+        return None
+    return label
+
+
+def _clean_optional_query_label(raw: str | None) -> bool:
+    """Accept an optional timer label in query phrases (allowing durations like '5 minute' too)."""
+    if raw is None:
+        return True
+    cleaned = raw.strip()
+    if not cleaned:
+        return True
+    return _parse_strict_duration(cleaned) is not None or _clean_label(cleaned) is not None
+
+
+def _clean_cancel_label(raw: str) -> str | None:
+    """Normalize a cancel target: either a duration ('5 minutes') or a validated timer label ('pasta')."""
+    dur = _parse_strict_duration(raw)
+    if dur is not None:
+        return describe_duration(dur)
+    return _clean_label(raw)
+
+
+def parse_set_timer_args(text: str) -> dict[str, int | str] | None:
+    """Parse a single whole-utterance timer-setting request without a model."""
+    stripped = text.strip()
+    if not stripped or _NEGATION.search(stripped) or timer_intent(stripped.replace("-", " ")) != "set":
+        return None
+    for pattern in _SET_PATTERNS:
+        match = pattern.fullmatch(stripped)
+        if match is None:
+            continue
+        seconds = _parse_strict_duration(match.group("dur"))
+        if seconds is None:
+            continue
+        raw_label = match.groupdict().get("label")
+        if raw_label is None:
+            return {"seconds": seconds}
+        label = _clean_label(raw_label)
+        if label is None:
+            continue
+        return {"seconds": seconds, "label": label}
+    return None
+
+
+def parse_query_timer_args(text: str) -> dict[str, object] | None:
+    """Parse a single whole-utterance timer-status query without a model."""
+    stripped = text.strip()
+    if not stripped or _NEGATION.search(stripped):
+        return None
+    for pattern in _QUERY_PATTERNS:
+        match = pattern.fullmatch(stripped)
+        if match is not None and _clean_optional_query_label(match.groupdict().get("label")):
+            return {}
+    return None
+
+
+def parse_list_timers_args(text: str) -> dict[str, object] | None:
+    """Parse a single whole-utterance list-timers request without a model."""
+    stripped = text.strip()
+    if not stripped or _NEGATION.search(stripped):
+        return None
+    for pattern in _LIST_PATTERNS:
+        if pattern.fullmatch(stripped) is not None:
+            return {}
+    return None
+
+
+def parse_cancel_timer_args(text: str) -> dict[str, str] | None:
+    """Parse a single whole-utterance cancel-timer request without a model."""
+    stripped = text.strip()
+    if not stripped or _NEGATION.search(stripped):
+        return None
+    for pattern in _CANCEL_ALL_PATTERNS:
+        if pattern.fullmatch(stripped) is not None:
+            return {}
+    for pattern in _CANCEL_LABELED_PATTERNS:
+        match = pattern.fullmatch(stripped)
+        if match is None:
+            continue
+        label = _clean_cancel_label(match.group("label"))
+        if label is not None:
+            return {"label": label}
+    return None
+
+
+SET_TIMER_ROUTE = Skill(
+    name="timer_set",
+    tool="set_timer",
+    description="Set a single countdown timer for a duration, optionally with a short name.",
+    examples=("set a timer for 5 minutes", "set a 10 minute pasta timer", "start a timer for half an hour"),
+    read_args=parse_set_timer_args,
+    run=None,
+    speak=speak_tool_result,
+    cap=Cap.TIMERS,
+    changes=True,
+    egress=False,
+    allow_private=False,
+    allow_guest=True,
+    allow_child=True,
+)
+
+QUERY_TIMER_ROUTE = Skill(
+    name="timer_query",
+    tool="query_timer",
+    description="Check how much time is left on the running timers.",
+    examples=("how long is left on the timer?", "check my timer", "is my pasta timer still running?"),
+    read_args=parse_query_timer_args,
+    run=None,
+    speak=speak_tool_result,
+    cap=Cap.TIMERS,
+    changes=False,
+    egress=False,
+    allow_private=False,
+    allow_guest=True,
+    allow_child=True,
+)
+
+LIST_TIMERS_ROUTE = Skill(
+    name="timer_list",
+    tool="list_timers",
+    description="List all currently running timers.",
+    examples=("list my timers", "what timers are running?", "are there any timers set?"),
+    read_args=parse_list_timers_args,
+    run=None,
+    speak=speak_tool_result,
+    cap=Cap.TIMERS,
+    changes=False,
+    egress=False,
+    allow_private=False,
+    allow_guest=True,
+    allow_child=True,
+)
+
+CANCEL_TIMER_ROUTE = Skill(
+    name="timer_cancel",
+    tool="cancel_timer",
+    description="Cancel all running timers or a single timer by name or length.",
+    examples=("cancel the pasta timer", "cancel all timers", "stop the 5 minute timer"),
+    read_args=parse_cancel_timer_args,
+    run=None,
+    speak=speak_tool_result,
+    cap=Cap.TIMERS,
+    changes=True,
+    egress=False,
+    allow_private=False,
+    allow_guest=True,
+    allow_child=True,
+)
+
+TIMER_ROUTES: tuple[Skill, ...] = (
+    SET_TIMER_ROUTE,
+    QUERY_TIMER_ROUTE,
+    LIST_TIMERS_ROUTE,
+    CANCEL_TIMER_ROUTE,
+)

@@ -184,6 +184,7 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         run=lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
         speak=lambda _r: "Ok.",
         cap=Cap.LOCAL_ANSWER,
+        egress=False,
         allow_private=True,
         allow_guest=True,
         allow_child=True,

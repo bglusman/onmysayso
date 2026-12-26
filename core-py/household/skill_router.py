@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from onmysayso_providers.opencode_go import BillingSourceError, OpenCodeGoError
-from onmysayso_tools.outcome import Changed, Failed
+from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 
 from household.action_facts import TurnFacts
 from household.authority import dispatch_skill, permitted_skills, skill_result_outcome
@@ -91,7 +91,7 @@ class SkillRouter:
         self.max_backoff_s = max_backoff_s
         self._clock = clock
         self._lock = threading.Lock()
-        self._consecutive_timeouts = 0
+        self._consecutive_failures = 0
         self._backoff_until = 0.0
         self.disabled = False
 
@@ -99,18 +99,19 @@ class SkillRouter:
         with self._lock:
             return self._clock() < self._backoff_until
 
-    def _note_timeout(self) -> None:
+    def _note_failure(self) -> None:
         with self._lock:
-            self._consecutive_timeouts += 1
-            if self._consecutive_timeouts >= self.backoff_after:
-                exponent = self._consecutive_timeouts - self.backoff_after
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.backoff_after:
+                # Capped: an endpoint that stays down would otherwise overflow the float.
+                exponent = min(self._consecutive_failures - self.backoff_after, 32)
                 delay = min(self.max_backoff_s, self.backoff_s * (2**exponent))
                 self._backoff_until = self._clock() + delay
-                log.warning("skill router backing off for %.1fs after %d consecutive timeouts", delay, self._consecutive_timeouts)
+                log.warning("skill router backing off for %.1fs after %d consecutive failures", delay, self._consecutive_failures)
 
     def _note_response(self) -> None:
         with self._lock:
-            self._consecutive_timeouts = 0
+            self._consecutive_failures = 0
             self._backoff_until = 0.0
 
     def _call_with_timeout(
@@ -152,7 +153,7 @@ class SkillRouter:
             worker.start()
             if not done.wait(effective_timeout):
                 if cancel is None or not cancel.is_set():
-                    self._note_timeout()
+                    self._note_failure()
                 log.warning("skill router timed out after %.2fs", effective_timeout)
                 return None, False
         finally:
@@ -164,13 +165,10 @@ class SkillRouter:
             exc = holder["error"]
             if isinstance(exc, BillingSourceError):
                 log.warning("skill router disabled after %s", type(exc).__name__)
-            elif isinstance(exc, TimeoutError):
-                self._note_timeout()
-                log.warning("skill router unavailable: %s", type(exc).__name__)
             else:
+                self._note_failure()
                 log.warning("skill router unavailable: %s", type(exc).__name__)
             return None, False
-        self._note_response()
         return holder.get("scores"), True
 
     def choose(
@@ -196,15 +194,18 @@ class SkillRouter:
         options[NONE_OPTION] = NONE_DESCRIPTION
         state = json.dumps({"utterance": text[:500]}, ensure_ascii=False)
         scores, ok = self._call_with_timeout(state, options, cancel=cancel, remaining_s=remaining_s)
-        if not ok or not isinstance(scores, Mapping):
+        if not ok:
             return None
-        if set(scores) != set(options):
+        if not isinstance(scores, Mapping) or set(scores) != set(options):
+            self._note_failure()
             return None
         numeric: dict[str, float] = {}
         for key, raw_score in scores.items():
             if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
+                self._note_failure()
                 return None
             numeric[key] = float(raw_score)
+        self._note_response()
         ranked = sorted(numeric.items(), key=lambda kv: kv[1], reverse=True)
         if not ranked:
             return None
@@ -257,30 +258,35 @@ def run_routed_skill(
     call_args = dict(args)
     if turn_log.facts is None:
         turn_log.facts = TurnFacts.of(command, (), skills=registry)
+    target_name = chosen.tool if chosen.tool is not None else chosen.name
     on_tool(True)
-    turn_log.running = (chosen.name, call_args)
+    turn_log.running = (target_name, call_args)
     try:
         result = dispatch_skill(chosen, args, ctx, decision=decision, still_valid=still_valid)
     finally:
         on_tool(False)
-    turn_log.offered_tools = turn_log.offered_tools | {chosen.name}  # a registered skill's name is safe to log
+    turn_log.offered_tools = turn_log.offered_tools | {target_name}  # a registered skill's or built-in tool's name is safe to log
     turn_log.route["via"] = "decision"
     turn_log.route["skill"] = chosen.name
-    turn_log.route["tools"] = [chosen.name]
+    turn_log.route["tools"] = [target_name]
     if chosen.changes and result.status is SkillStatus.OK:
         turn_log.acted_on = ()
     if result.status is SkillStatus.FAILED:
         turn_log.must_hear = True
     if cancel.is_set() or not still_valid():
-        if chosen.changes and result.status is SkillStatus.OK:
-            turn_log.facts.add(chosen.name, call_args, Changed(f"{chosen.name} ran"))
+        if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
+            turn_log.facts.add(target_name, call_args, result.value)
+        elif chosen.changes and result.status is SkillStatus.OK:
+            turn_log.facts.add(target_name, call_args, Changed(f"{target_name} ran"))
         elif chosen.changes and result.status is SkillStatus.FAILED:
-            turn_log.facts.add(chosen.name, call_args, Failed(result.reason or f"failed: {chosen.name}"))
+            turn_log.facts.add(target_name, call_args, Failed(result.reason or f"failed: {target_name}"))
         turn_log.running = None
         return None
     spoken = safe_speak(chosen, result)
-    if chosen.changes and result.status in (SkillStatus.OK, SkillStatus.FAILED):
-        turn_log.facts.add(chosen.name, call_args, skill_result_outcome(chosen, result, spoken))
+    if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
+        turn_log.facts.add(target_name, call_args, result.value)
+    elif chosen.changes and result.status in (SkillStatus.OK, SkillStatus.FAILED):
+        turn_log.facts.add(target_name, call_args, skill_result_outcome(chosen, result, spoken))
     turn_log.running = None
     if cancel.is_set() or not still_valid():
         return None

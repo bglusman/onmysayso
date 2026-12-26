@@ -38,6 +38,7 @@ from onmysayso_tools.announce import Announcer
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
+from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, MediaTool
 from onmysayso_tools.outcome import Changed, Failed, Outcome
@@ -1132,6 +1133,12 @@ class HouseholdBrain:
             from onmysayso_providers.opencode_go import OpenCodeGo
             self._questions_judge = DecisionQuestionsJudge(OpenCodeGo(timeout=3, retries=0))
         self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
+        if cfg.decisions.router == "gemini-decision-2" and cfg.decisions.routes:
+            merged = SkillRegistry(self._skills.all())
+            for route in load_builtin_routes(cfg.decisions.routes):
+                if route.name not in merged:
+                    merged.register(route)
+            self._skills = merged
         validate_skills(self._skills)
         self._skill_router: SkillRouter | None = None
         if cfg.decisions.router == "gemini-decision-2":
