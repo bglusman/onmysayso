@@ -49,6 +49,7 @@ def test_invented_tool_name_is_logged_as_unknown(mode: str, guest_hint: bool) ->
         user="Alice",
         assistant=SimpleNamespace(timers=SimpleNamespace(remaining=lambda: [])),
         guest=guest_hint,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode=mode, guest_hint=guest_hint)
     turn_log = _TurnLog()
@@ -81,6 +82,7 @@ def test_game_move_calling_local_model_records_via_model() -> None:
         user="Alice",
         assistant=SimpleNamespace(questions=room, timers=SimpleNamespace(remaining=lambda: [])),
         guest=False,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
@@ -129,6 +131,7 @@ def test_game_move_calling_hosted_judge_records_via_model() -> None:
         user="Alice",
         assistant=SimpleNamespace(questions=room_wrap, questions_judge=judge, timers=SimpleNamespace(remaining=lambda: [])),
         guest=False,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
@@ -164,6 +167,7 @@ def test_disabled_hosted_judge_does_not_mark_model_asked() -> None:
         user="Alice",
         assistant=SimpleNamespace(questions=room_wrap, questions_judge=_DisabledJudge(), timers=SimpleNamespace(remaining=lambda: [])),
         guest=False,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
@@ -189,6 +193,7 @@ def test_tool_cut_short_before_returning_is_still_recorded(monkeypatch: pytest.M
         user="Alice",
         assistant=SimpleNamespace(timers=SimpleNamespace(remaining=lambda: [])),
         guest=False,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
@@ -223,6 +228,7 @@ def test_failed_plain_route_dispatch_is_kept_when_falling_through(monkeypatch: p
         user="Alice",
         assistant=SimpleNamespace(home=_FakeHome(), timers=SimpleNamespace(remaining=lambda: [])),
         guest=False,
+        local_is_private=True,
     )
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()

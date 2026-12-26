@@ -21,7 +21,9 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -53,15 +55,15 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    TOOL_CAP, ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, may_use_hosted, mcp_refusal, offered_tools,
-    validate_skills,
+    TOOL_CAP, ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, mcp_refusal, offered_tools,
+    select_turn_models, validate_skills,
 )
-from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig
+from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
-from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_turn
+from household.memory_view import ConnectionHistory, HistoryTurn, TurnMemoryView, memory_for_turn
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
@@ -296,6 +298,13 @@ def _holds_private(memory: Any, viewer: Viewer, command: str) -> bool:
 class HouseholdAgent(Agent):
     """``Agent`` subclass that enforces ``TurnAccess`` on routing/tools and propagates LLM failures."""
 
+    def __init__(self, hosted: Any | None, local: Any | None, memory: Any, assistant: Any,
+                 user: str = "household", max_steps: int = 4,
+                 *, guest: bool = False, local_is_private: bool) -> None:
+        super().__init__(hosted=hosted, local=local, memory=memory, assistant=assistant,
+                         user=user, max_steps=max_steps, guest=guest)
+        self.local_is_private = local_is_private
+
     def run_turn(
         self,
         command: str,
@@ -336,14 +345,40 @@ class HouseholdAgent(Agent):
             yield spoken_result(asked, listening.run({"mode": asked}))
             return
         review_notice, asked_review = "", False
-        use_hosted = may_use_hosted(decision=decision, prefer_hosted=self.hosted is not None)
-        # Hosted turns never see person-private events; local turns see own private memories if allowed.
-        viewer = Viewer(
+        zone_can_store = True
+        can_store_fn = getattr(self.memory, "can_store", None)
+        if can_store_fn is not None:
+            zone_can_store = bool(can_store_fn(
+                Event(session_id=getattr(self.memory, "_session", "") or "", said_by=self.user, kind="utterance",
+                      text=command, turn_id=turn_id, visibility="person")
+            ))
+        models = select_turn_models(
+            decision=decision,
+            prefer_hosted=self.hosted is not None,
+            has_local=self.local is not None,
+            local_is_private=self.local_is_private,
+            unsure_whose=bool(getattr(self.memory, "unsure_whose", False)),
+            zone_can_store=zone_can_store,
+        )
+        use_hosted = models.use_hosted
+        private_warning = models.private_warning
+        if isinstance(self.memory, TurnMemoryView):
+            self.memory.allow_core_private_lookup = not use_hosted  # hosted turns never search private records
+        # Hosted turns (or a non-private fallback model) never see person-private events, including via memory tools.
+        if not models.viewer_local:
+            disallow = getattr(self.memory, "disallow_private_reads", None)
+            if disallow is not None:
+                disallow()
+        viewer = Viewer(self.user, local=models.viewer_local, guest=guest)
+        # Classify private context core-side with the policy-permitted viewer, never exposing it to a non-private model.
+        policy_viewer = Viewer(
             self.user,
             local=not use_hosted and (decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader),
             guest=guest,
         )
-        if _holds_private(self.memory, viewer, command):
+        with getattr(self.memory, "allow_core_private", nullcontext)():
+            holds_private = _holds_private(self.memory, policy_viewer, command)
+        if holds_private:
             # A local prompt may include private history. Network tools go; timers, programs and the game stay.
             decision = replace(decision, context_private=True)
             turn_log.private_context = True
@@ -444,7 +479,14 @@ class HouseholdAgent(Agent):
             raise TurnCancelled("turn cancelled")
         forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
         voice: m.SpeakerVoice | None = getattr(self.assistant, "speaker_voice", None)
+        was_private_before = bool(
+            forgetting is not None
+            and forgetting._before is not None
+            and (forgetting._before.private or forgetting._before.local)
+        )
         if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
+            if was_private_before:
+                turn_log.private_context = True
             turn_log.route["tools"], turn_log.must_hear = ["forget"], True
             yield reply
             return
@@ -740,7 +782,7 @@ class HouseholdAgent(Agent):
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=use_hosted)
+            {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
              + (("\n\n" + PROMPT + (" " + CHILD_PROMPT if child else ""))
                 if socratic is not None and (socratic.active or socratic_starting)
                 and not (game is not None and game.active()) else "")
@@ -762,6 +804,8 @@ class HouseholdAgent(Agent):
         ]
         turn_log.route.setdefault("tools", [])
         turn_log.tool_results = []
+        if private_warning:
+            yield private_warning
         tail = ""  # the last character spoken so far, so the next step's text does not run into it
         turn_log.facts = facts = TurnFacts.of(command, [
             *(home.phrases() if home is not None and HOME_TOOL in names else ()),
@@ -1008,6 +1052,8 @@ class HouseholdAgent(Agent):
             turn_log.must_hear = mcp.put = True
             yield from out_loud(mcp.line(after_words=bool(facts.spoken.strip())), first=True)
         if forgetting is not None and forgetting.has_line:
+            if (forgetting.asked is not None and (forgetting.asked.private or forgetting.asked.local)) or forgetting.touched_private:
+                turn_log.private_context = True
             turn_log.must_hear = forgetting.put = True
             yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
         turn_log.route["steps"] = step
@@ -1089,6 +1135,17 @@ class HouseholdBrain:
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
+        self._llm_private_capable = endpoint_is_private_capable(cfg.llm)
+        if not self._llm_private_capable:
+            try:
+                safe_host = urlsplit(cfg.llm.base_url).hostname or "(unknown host)"
+            except ValueError:
+                safe_host = "(invalid url)"
+            log.warning(
+                "llm endpoint %s (%s) is not private-capable; private turns will warn and withhold private memories "
+                "(set private_capable = true if this endpoint is private)",
+                cfg.llm.model, safe_host,
+            )
         self._local_llm = AbortableOpenAIToolChat(
             cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local",
             headers=cfg.llm.headers, body=cfg.llm.body,
@@ -1727,6 +1784,7 @@ class HouseholdBrain:
             assistant=assistant,
             user=agent_user,
             guest=guest,
+            local_is_private=self._llm_private_capable,
         )
 
         loop = asyncio.get_running_loop()

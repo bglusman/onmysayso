@@ -84,7 +84,8 @@ def test_explicit_learning_controls_take_precedence_over_games():
     game = Game()
     session = SocraticSession()
     agent = HouseholdAgent(hosted=None, local=None, memory=NoMemoryView(), user="Alice",
-                           assistant=SimpleNamespace(questions=game, socratic=session), guest=False)
+                           assistant=SimpleNamespace(questions=game, socratic=session), guest=False,
+                           local_is_private=False)
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn = _TurnLog()
     result = list(agent.run_turn("Start learning mode", decision=decision, turn_id="1",
@@ -111,7 +112,8 @@ def test_bare_stop_is_for_the_game_or_for_learning(bare_stop, said):
     game = RoomQuestions(Questions(bare_stop=bare_stop), "g", "r", "p")
     game.command("Start solo game of questions now")
     agent = HouseholdAgent(hosted=None, local=None, memory=NoMemoryView(), user="Alice",
-                           assistant=SimpleNamespace(questions=game, socratic=SocraticSession()), guest=False)
+                           assistant=SimpleNamespace(questions=game, socratic=SocraticSession()), guest=False,
+                           local_is_private=False)
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     assert list(agent.run_turn("Stop", decision=decision, turn_id="1", turn_log=_TurnLog(),
                                cancel=CancelHandle())) == [said]

@@ -322,8 +322,8 @@ class LogMemory:
 
     def forget(self, selector: dict[str, Any], viewer: Viewer) -> int:
         """Mark the viewer's matching events forgotten. selector: {"ids": [...]} | {"query": "..."} |
-        {"session_id": "..."} | {"texts": [...]}, exactly these. Never touches another profile's events, nor (for a hosted viewer) person-visibility
-        ones: a hosted turn can neither delete nor learn of private memories."""
+        {"session_id": "..."} | {"texts": [...]}, exactly these. Never touches another profile's events, nor (for a non-local viewer) person-visibility
+        ones: a non-local viewer can neither delete nor learn of private memories."""
         vis, va = self._vis(viewer)
         where, args = ["said_by = ?", "forgotten_at IS NULL" + vis], [viewer.profile, *va]
         if selector.get("ids"):

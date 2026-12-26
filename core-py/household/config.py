@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
@@ -252,10 +253,30 @@ class LLMEndpoint:
     api_key: str | None = field(default=None, repr=False)
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)  # what this server wants besides the usual
     body: Mapping[str, Any] = field(default_factory=dict, repr=False)  # added to every request; null leaves a usual field out
+    private_capable: bool | None = field(default=None, repr=False)  # None: infer via on_house_network
 
     @property
     def base_url(self) -> str:
         return normalize_llm_base(self.url)
+
+
+def endpoint_is_private_capable(endpoint: LLMEndpoint) -> bool:
+    """Whether ``endpoint`` may receive private turns and private memories.
+
+    An explicit ``private_capable`` flag always wins. When omitted, reuse
+    ``onmysayso_client.settings.on_house_network`` on ``endpoint.base_url``
+    (rejecting trailing-dot single-label TLDs such as ``http://ai./v1``).
+    """
+    if endpoint.private_capable is not None:
+        return endpoint.private_capable
+    base = endpoint.base_url
+    try:
+        host = (urlsplit(base).hostname or "").strip()
+    except ValueError:
+        return False
+    if not host or host.endswith("."):
+        return False
+    return on_house_network(base)
 
 
 @dataclass(frozen=True)
@@ -582,6 +603,9 @@ def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEn
     prefer = raw.get("prefer", False)
     if not isinstance(prefer, bool):
         raise ValueError(f"{name}.prefer must be boolean")
+    private_capable = raw.get("private_capable")
+    if private_capable is not None and not isinstance(private_capable, bool):
+        raise ValueError(f"{name}.private_capable must be boolean")
     api_key = _secret(raw, "api_key", "api_key_env", name=name, environ=environ)
     headers, body = raw.get("headers", {}), raw.get("body", {})
     if not isinstance(headers, dict) or not all(re.fullmatch(r"[A-Za-z0-9-]+", k) and isinstance(v, str) and v.isascii() and v.isprintable()
@@ -593,7 +617,8 @@ def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEn
         raise ValueError(f"{name}.body must be an object")
     if taken := sorted(_FIXED_BODY & set(body)):
         raise ValueError(f"{name}.body: {', '.join(taken)} cannot be set here")
-    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=api_key, headers=dict(headers), body=dict(body))
+    return LLMEndpoint(url=url, model=model, prefer=prefer, api_key=api_key, headers=dict(headers), body=dict(body),
+                       private_capable=private_capable)
 
 
 def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:

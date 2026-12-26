@@ -613,3 +613,58 @@ def _checked_dispatch(
 def may_use_hosted(*, decision: TurnDecision, prefer_hosted: bool) -> bool:
     """True only when hosted is preferred and the decision allows a hosted model (nothing private, not guest, cap)."""
     return bool(prefer_hosted and decision.hosted_allowed)
+
+
+@dataclass(frozen=True)
+class TurnModels:
+    """Pure seam decision for which model slot may run and whether private memories may load."""
+
+    use_hosted: bool
+    private_model_available: bool
+    viewer_local: bool
+    prompt_is_hosted: bool
+    private_warning: str
+
+
+def select_turn_models(
+    *,
+    decision: TurnDecision,
+    prefer_hosted: bool,
+    has_local: bool,
+    local_is_private: bool,
+    unsure_whose: bool = False,
+    zone_can_store: bool = True,
+) -> TurnModels:
+    """Single source of truth for local-vs-hosted routing and private memory visibility."""
+    use_hosted = may_use_hosted(decision=decision, prefer_hosted=prefer_hosted)
+    private_model_available = has_local and local_is_private
+    viewer_local = not use_hosted and private_model_available and (
+        decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader
+    )
+    if decision.private_turn and not private_model_available:
+        storable = (
+            not decision.no_store
+            and not decision.guest
+            and decision.allows(Cap.MEMORY_WRITE)
+            and not unsure_whose
+            and zone_can_store
+        )
+        if storable:
+            private_warning = (
+                "Note: this private turn is kept for you locally, but it is not truly private "
+                "because it goes to a model that is not marked private, and private memories were withheld. "
+            )
+        else:
+            private_warning = (
+                "Note: nothing is kept locally for this turn, but it is not truly private "
+                "because it goes to a model that is not marked private, and private memories were withheld. "
+            )
+    else:
+        private_warning = ""
+    return TurnModels(
+        use_hosted=use_hosted,
+        private_model_available=private_model_available,
+        viewer_local=viewer_local,
+        prompt_is_hosted=use_hosted or not private_model_available,
+        private_warning=private_warning,
+    )

@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -178,6 +179,8 @@ class TurnMemoryView:
         self.unsure_whose = unsure_whose  # the words may be somebody else's: they are not written down as this person's
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
+        self._allow_private_reads = True
+        self.allow_core_private_lookup = False
         self._private_reader = private_reader
         self._policy = policy
         self._history = history
@@ -188,10 +191,24 @@ class TurnMemoryView:
         self._open_items_fn = open_items_fn
 
     def _viewer(self, viewer: Viewer) -> Viewer:
-        # Tool implementations may request a local view on private turns. The capability remains authoritative.
-        return replace(viewer, local=viewer.local and (
+        # Tool implementations may request a local view on private turns. Both the capability and the model gate apply.
+        return replace(viewer, local=viewer.local and self._allow_private_reads and (
             self._access.allows(Cap.READ_PRIVATE_MEMORY) or viewer.profile == self._private_reader
         ))
+
+    def disallow_private_reads(self) -> None:
+        """One-way cap: this turn's model may not receive private records."""
+        self._allow_private_reads = False
+
+    @contextmanager
+    def allow_core_private(self) -> Iterator[None]:
+        """Temporarily lift the model read cap for core-internal actions."""
+        prev = self._allow_private_reads
+        self._allow_private_reads = True
+        try:
+            yield
+        finally:
+            self._allow_private_reads = prev
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""

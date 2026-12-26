@@ -1108,7 +1108,7 @@ def test_cancel_during_skill_run_yields_nothing_and_records_action() -> None:
         timers=SimpleNamespace(remaining=lambda: []),
     )
     fake_llm = FakeLLM()
-    agent = HouseholdAgent(hosted=None, local=fake_llm, memory=memory, assistant=assistant, user="Alice", guest=False)  # type: ignore[arg-type]
+    agent = HouseholdAgent(hosted=None, local=fake_llm, memory=memory, assistant=assistant, user="Alice", guest=False, local_is_private=True)  # type: ignore[arg-type]
     log2 = _TurnLog()
     yielded: list[str] = []
     with pytest.raises(TurnCancelled):
@@ -1515,7 +1515,7 @@ def test_readonly_skill_does_not_suppress_unproven_claim_check() -> None:
         timers=SimpleNamespace(remaining=lambda: []),
     )
     llm = ClaimingLLM()
-    agent = HouseholdAgent(hosted=None, local=llm, memory=memory, assistant=assistant, user="Alice", guest=False)  # type: ignore[arg-type]
+    agent = HouseholdAgent(hosted=None, local=llm, memory=memory, assistant=assistant, user="Alice", guest=False, local_is_private=True)  # type: ignore[arg-type]
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
     reply = "".join(agent.run_turn("roll a die and set a timer for five minutes", decision=dec, turn_id="f2", turn_log=turn_log, cancel=CancelHandle()))
@@ -1559,7 +1559,7 @@ def test_readonly_skill_does_not_suppress_unproven_claim_check() -> None:
         timers=SimpleNamespace(remaining=lambda: []),
     )
     llm2 = ClaimingLLM()
-    agent2 = HouseholdAgent(hosted=None, local=llm2, memory=memory, assistant=assistant_home, user="Alice", guest=False)  # type: ignore[arg-type]
+    agent2 = HouseholdAgent(hosted=None, local=llm2, memory=memory, assistant=assistant_home, user="Alice", guest=False, local_is_private=True)  # type: ignore[arg-type]
     log2 = _TurnLog()
     reply2 = "".join(agent2.run_turn("roll a die and check the office light", decision=dec, turn_id="f2b", turn_log=log2, cancel=CancelHandle()))
     assert any(NO_ACTION in names for names in llm2.tool_lists)
@@ -1644,7 +1644,7 @@ def test_changing_skill_ok_recorded_as_changed_for_failure_report() -> None:
         speaker_voice=None,
         timers=SimpleNamespace(remaining=lambda: []),
     )
-    agent = HouseholdAgent(hosted=None, local=TwoCallLLM(), memory=memory, assistant=assistant, user="Alice", guest=False)  # type: ignore[arg-type]
+    agent = HouseholdAgent(hosted=None, local=TwoCallLLM(), memory=memory, assistant=assistant, user="Alice", guest=False, local_is_private=True)  # type: ignore[arg-type]
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
     reply = "".join(agent.run_turn("open the valve and ring the bell", decision=dec, turn_id="f8", turn_log=turn_log, cancel=CancelHandle()))

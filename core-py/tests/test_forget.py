@@ -368,3 +368,46 @@ def test_all_timers_are_cancelled_only_when_it_is_sure_whose_words_these_are(tmp
 def test_a_yes_that_sounds_most_like_the_person_recognized_a_moment_ago_is_enough(tmp_path: Path) -> None:
     answers, left = talk(tmp_path, ASK, "Yes.", how={ASK: "voice", "Yes.": "session alice"})
     assert answers[1] == "Okay, I've forgotten that." and SOUP not in left
+
+
+def test_forget_marks_private_only_when_found_records_are_not_household_visible(ctx: ToolContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Even when private lookup is allowed, a household-only match leaves touched_private, asked.private and asked.local False.
+    ctx.person_visibility = True
+    hh_req = ForgetRequest()
+    hh_req.run({"what": "the pasta recipe"}, ctx)
+    assert hh_req.asked is not None and not hh_req.touched_private and not hh_req.asked.private and not hh_req.asked.local
+
+    # Household match plus a person-private event sharing a word marks private.
+    ctx.memory.append(Event("old", "Alice", "remember", "My private pasta note.", visibility="person"))
+    ctx.memory.flush()
+    priv_req = ForgetRequest()
+    priv_req.run({"what": "pasta"}, ctx)
+    assert priv_req.asked is not None and priv_req.touched_private and priv_req.asked.private and priv_req.asked.local
+
+    # Too-many branch: household-only stays False; including a private event sets touched_private True.
+    for i in range(MOST + 1):
+        ctx.memory.append(Event("old", "Alice", "remember", f"Shed item {i}.", visibility="household"))
+    ctx.memory.flush()
+    many_hh = ForgetRequest()
+    many_hh.run({"what": "shed item"}, ctx)
+    assert many_hh.has_line and many_hh.asked is None and not many_hh.touched_private
+    ctx.memory.append(Event("old", "Alice", "remember", "Shed item secret.", visibility="person"))
+    ctx.memory.flush()
+    many_priv = ForgetRequest()
+    many_priv.run({"what": "shed item"}, ctx)
+    assert many_priv.has_line and many_priv.asked is None and many_priv.touched_private
+
+    # Privacy first: unknown event visibility counts as private.
+    class _Weird:
+        said_by = "Alice"
+        kind = "remember"
+        text = "mystery fact"
+        raw_transcript = ""
+        visibility = "custom"
+        no_store = False
+        guest = False
+
+    monkeypatch.setattr(ctx.memory, "search", lambda *a, **k: [_Weird()])
+    weird_req = ForgetRequest()
+    weird_req.run({"what": "mystery"}, ctx)
+    assert weird_req.asked is not None and weird_req.touched_private and weird_req.asked.private

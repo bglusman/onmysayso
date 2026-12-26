@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -43,6 +44,7 @@ class Asked:
     read_out: tuple[str, ...] = ()  # as they were said, long ones shortened
     again: bool = False  # the question was put a second time, for a plain yes or no
     more: bool = False  # and for more words, to know the voice
+    private: bool = True  # whether what was found, read out or deleted includes anything a household viewer could not see
 
     @property
     def it(self) -> str:
@@ -69,6 +71,21 @@ def _short(text: str) -> str:
     return (text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS].rsplit(" ", 1)[0]).rstrip(".")
 
 
+def _hidden_from_household(event: Any, public: Viewer) -> bool:
+    """True when ``event`` is not visibly household-safe to ``public`` (privacy first: unknown shape counts as private)."""
+    vis = getattr(event, "visibility", None)
+    no_store = getattr(event, "no_store", None)
+    guest = getattr(event, "guest", None)
+    if vis not in ("household", "person") or not isinstance(no_store, bool) or not isinstance(guest, bool):
+        return True
+    if not isinstance(getattr(event, "said_by", None), str):
+        return True
+    try:
+        return not public.can_see(event)
+    except Exception:  # noqa: BLE001 - privacy first: if we cannot tell, keep it private
+        return True
+
+
 def closest(what: str, found: list[Event]) -> list[str]:
     """The texts that hold the most of the words of ``what``: a search returns whatever holds any of them. Remembered facts come
     before talk about them, or each time somebody asked for one would count as one more."""
@@ -85,6 +102,7 @@ class ForgetRequest:
     def __init__(self, before: Asked | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._before, self._clock = before, clock
         self.asked: Asked | None = None
+        self.touched_private = False
         self._named: tuple[str, ...] = ()  # what is read out
         self._too_many = 0
         self.put = False  # the question was part of the reply
@@ -117,13 +135,21 @@ class ForgetRequest:
             return Malformed("error: missing argument(s) ['what']")
         if ctx.guest or ctx.no_store:
             return Failed("refused: nothing can be forgotten for a guest or off the record", "I can't forget things on this turn")
-        local = ctx.private or ctx.person_visibility
+        # Core-internal lookup uses the person's own read capability (enforced by TurnMemoryView._viewer),
+        # only when the turn is NOT hosted (brain.py sets allow_core_private_lookup = not use_hosted).
+        local = ctx.private or ctx.person_visibility or bool(getattr(ctx.memory, "allow_core_private_lookup", False))
+        core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
         try:
-            found = ctx.memory.search(what, Viewer(ctx.user, local=local, guest=ctx.guest), scope="person", limit=50, strict=True)
+            with core_ctx():
+                found = ctx.memory.search(what, Viewer(ctx.user, local=local, guest=ctx.guest), scope="person", limit=50, strict=True)
         except Exception as e:  # noqa: BLE001 - said aloud and logged: "nothing found" would be wrong
             log.error("the search for what to forget failed: %s", type(e).__name__)
             return Failed("error: not all of the memory could be searched, so nothing is forgotten",
                           "I can't look through all of my memory right now, so I haven't forgotten anything")
+        public = Viewer(ctx.user, local=False, guest=ctx.guest)
+        found_private = any(_hidden_from_household(e, public) for e in found)
+        if found_private:
+            self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
         if not texts:
@@ -136,8 +162,10 @@ class ForgetRequest:
         self._named = named
         talk = [e.text for e in own if any(repeats(e.text, t) for t in named)]  # it goes too: it says the same
         before = self.asked.texts if self.asked is not None else ()
-        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk])), local, self._clock() + ANSWER_S,
-                           tuple(map(_short, named)))
+        is_private = found_private or (self.asked is not None and self.asked.private)
+        ask_local = (self.asked.local if self.asked is not None else False) or (local and is_private)
+        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk])), ask_local, self._clock() + ANSWER_S,
+                           tuple(map(_short, named)), private=is_private)
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
 
@@ -167,8 +195,10 @@ class ForgetRequest:
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
             return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
+        core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
         try:
-            gone = ctx.memory.forget({"texts": list(before.texts)}, Viewer(ctx.user, local=before.local, guest=ctx.guest))
+            with core_ctx():
+                gone = ctx.memory.forget({"texts": list(before.texts)}, Viewer(ctx.user, local=before.local, guest=ctx.guest))
         except Exception as e:  # noqa: BLE001 - said aloud and logged: a remote store may be down, with the local part done
             log.error("forgetting failed: %s", type(e).__name__)
             return "I couldn't forget all of that just now. Please ask me again later."
