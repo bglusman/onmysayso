@@ -3,7 +3,6 @@
 
 import argparse
 import re
-import subprocess
 import tomllib
 from pathlib import Path
 
@@ -49,7 +48,7 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     assert next(s for s in steps if s.kind == "tree").params["commit"] == "a" * 40
     assert all("${" not in str(s.params) for s in steps)
     uv = next(s for s in steps if s.id == "core/uv")
-    assert uv.params["argv"][-1] == "uv==0.13.8"
+    assert uv.params["argv"][-1] == "uv==0.14.0"
 
 
 def test_matrix_components_are_an_optional_channel_and_the_core_is_not():
@@ -298,15 +297,11 @@ def test_the_core_uv_and_venv_checks_are_done_only_for_the_pinned_version_and_co
     assert subprocess.run(check).returncode == 0                                                 # this commit: done
 
 
-def test_the_wizard_uv_is_tied_to_the_gate_pin_by_an_explicit_exception():
-    """scripts/uv-pin.env pins the uv that wrote uv.lock for the repository gate; the wizard installs a NEWER uv on target hosts (it runs
-    `uv sync --frozen --no-default-groups`, which does not rewrite the lock and was exercised on a fresh host). If the two ever match or the
-    gate pin changes, someone must look at this relationship, so it is stated and tested rather than left implicit."""
+def test_the_wizard_installs_the_uv_that_wrote_the_lock():
     import re
     gate = re.search(r"UV_PIN=(\S+)", (ROOT / "scripts" / "uv-pin.env").read_text()).group(1)
     wizard = load_manifests(PATHS)["core"].config
-    default = next(k.default for k in wizard if k.key == "uv_version")
-    assert (gate, default) == ("0.5.9", "0.13.8"), "uv pin relationship changed: re-check `uv sync --frozen` of the lock with the wizard's uv"
+    assert next(k.default for k in wizard if k.key == "uv_version") == gate
 
 
 def test_livekit_needs_a_lan_address_and_refuses_loopback(tmp_path):
@@ -439,14 +434,13 @@ def test_the_core_venv_syncs_every_workspace_library_the_core_imports():
 
 
 def test_the_core_install_leaves_the_developer_packages_out_of_the_lock():
-    """The wizard's uv installs what the gate's older uv wrote as plain requirements. Without them the lock is otherwise the same."""
+    """The lock records developer packages as dependency groups, which ``--no-default-groups`` leaves out. A lock written
+    by a uv that lists them as plain requirements would install them on every host (6 GB, with CUDA)."""
     venv = next(s for s in load_manifests(PATHS)["core"].install if s.id == "venv")
-    sed = next(c for c in venv.params["argv"] if c[0] == "sed")
-    assert sed[1] == "-i" and sed[3] == "${app_dir}/uv.lock"
-    assert not any("sync" in c for c in venv.params["argv"][:venv.params["argv"].index(sed)])  # it comes first
-    lock = ROOT / "uv.lock"
-    before, after = (tomllib.loads(t) for t in (lock.read_text(), subprocess.run(["sed", sed[2], lock], capture_output=True, text=True, check=True).stdout))
-    assert before["manifest"].pop("requirements") and after == before
+    sync = next(c for c in venv.params["argv"] if "sync" in c)
+    assert "--frozen" in sync and "--no-default-groups" in sync
+    manifest = tomllib.loads((ROOT / "uv.lock").read_text())["manifest"]
+    assert "requirements" not in manifest and "dev" in manifest["dependency-groups"]
 
 
 @pytest.mark.parametrize("bind, reach", [(None, "this machine only"), ("0.0.0.0", "every machine"), ("192.0.2.7", "every machine")])

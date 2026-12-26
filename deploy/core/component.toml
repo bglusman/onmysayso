@@ -33,7 +33,7 @@ doc = "full 40-character git sha of the repository commit to install (a branch n
 [[config]]
 key = "uv_version"
 type = "string"
-default = "0.13.8"
+default = "0.14.0"
 doc = "uv version installed into tools_dir; must read the repository's uv.lock"
 [[config]]
 key = "llm_url"
@@ -156,9 +156,7 @@ id = "venv"
 kind = "run"
 # uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
 # (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
-# The repository's older uv lists the developer groups in uv.lock as plain requirements, which this uv installs whatever it is told
-# (6 GB, with CUDA): that list is taken out of the installed copy first. Not needed once both are the same version.
-argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["sed", "-i", "/^requirements = \\[$/,/^\\]$/d", "${app_dir}/uv.lock"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
 undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
 creates = ["${app_dir}/.venv"]
