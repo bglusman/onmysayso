@@ -15,6 +15,7 @@ from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_se
 from onmysayso_voice.speakerid.embedders import MODELS, vendor_dir
 from onmysayso_voice.speakerid.picker import SENSITIVITY
 from onmysayso_voice.speakerid.policy import ROLE_TIER, Role, Tier
+from onmysayso_client.playback import PlaybackSettings, playback_settings
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
 
@@ -33,6 +34,7 @@ _KEYS = {
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
                   "barge_in", "barge_in_ms", "barge_in_min_words",
                   "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
+    "while_playing": {"sources", "behavior", "linger_s", "ignore_unknown"},
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -99,6 +101,7 @@ class Config:
     speaker: str | None  # an output of this computer that speaks in place of the device
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
     recording: RecordingSettings = field(default_factory=RecordingSettings)
+    playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
 
     def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
@@ -264,6 +267,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
     barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
     turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
+    playback = playback_settings(t["while_playing"], errors)
+    if playback.ignore_unknown and "people" not in raw:
+        errors.append("[while_playing] ignore_unknown needs [people]: without it no voice is recognized")
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
         words[key] = number(reply, key, f"[reply] {key}", default, int, errors, positive=True)
@@ -282,7 +288,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         turn_detector=turn_detector,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
-        unknown_ceiling=Tier[ceiling.upper()])
+        unknown_ceiling=Tier[ceiling.upper()], playback=playback)
 
 
 def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:

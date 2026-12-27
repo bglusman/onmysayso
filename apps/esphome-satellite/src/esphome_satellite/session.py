@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.playback import PlaybackMode
 from onmysayso_client.recording import records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
@@ -67,8 +68,10 @@ class Session:
         if cfg.key_env is not None and key is None:
             raise ConfigError(f"set {cfg.key_env} in the environment (the device's encryption key)")
         self.cfg, self._on_change = cfg, on_change
+        self.playback = PlaybackMode(cfg.playback, clock=clock)
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
-                                          records_all=records_everyone(env, [s.identity for s in cfg.speakers()]))
+                                          records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
+                                          watch=cfg.playback.sources, on_playback=self._playback_heard)
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
         gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
@@ -78,6 +81,7 @@ class Session:
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
+        self.transport.playback_mode = lambda: self.playback.mode
         self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
@@ -90,7 +94,7 @@ class Session:
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
         if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg)
+            picker = CeilingPicker(picker, cfg, playback_mode=lambda: self.playback.mode)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         try:
@@ -140,7 +144,8 @@ class Session:
                      Phase.THINKING: "THINKING", Phase.SPEAKING: "SPEAKING"}[t.phase]
         return state + (f"   [{self.core_problem}]" if self.core_problem else "") + (
             "" if t.recorder is None else "   [NOT RECORDING: it failed, see the log]" if t.recorder.failed else "   [RECORDING]") + (
-            "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "")
+            "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "") + (
+            "" if self.playback.mode == "off" else f"   [PLAYBACK MODE: {self.playback.mode}]")
 
     def quit(self) -> None:
         self.transport.hang_up()
@@ -155,6 +160,14 @@ class Session:
                 self.core_problem = shown
                 self._on_change()
             await asyncio.sleep(RECONNECT_S)
+
+    def _playback_heard(self, on: bool) -> None:
+        before = self.playback.mode
+        self.playback.heard(on)
+        self.transport.playback_began()
+        log.info("playback %s: mode %s", "playing" if on else "stopped", self.playback.mode)
+        if self.playback.mode != before:
+            self._on_change()
 
     async def _expire_recordings(self) -> None:
         while True:

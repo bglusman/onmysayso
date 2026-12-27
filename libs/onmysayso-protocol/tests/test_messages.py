@@ -229,3 +229,19 @@ def test_a_turn_says_how_the_speaker_is_known(voice):
 def test_an_odd_account_of_how_the_speaker_is_known_is_left_out(voice):
     frame = {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi", "speaker": {"account": "@a:x", "voice": voice}}
     assert m.parse_client(json.dumps(frame)).speaker == m.TurnSpeaker("@a:x")
+
+
+def test_a_device_names_only_media_players_to_watch_and_is_told_only_on_or_off():
+    hello = {"type": "hello", "protocol": 1, "device_id": "sat", "token": "t0k3n-value", "client_kind": "satellite"}
+    assert m.parse_client(json.dumps(hello | {"watch": ["media_player.living_room_tv"]})).watch == ["media_player.living_room_tv"]
+    for bad in ([], ["light.den"], ["media_player.../x"], ["media_player.a"] * 9, "media_player.a", ["binary_sensor.front_door"]):
+        with pytest.raises(m.ProtocolError):
+            m.parse_client(json.dumps(hello | {"watch": bad}))
+    assert m.parse_server(json.dumps({"type": "playback.state", "on": True})) == m.PlaybackState(True)
+
+
+def test_only_those_three_kinds_of_entity_may_be_watched():
+    for good in ("media_player.den", "sensor.bar_audio_input_format", "binary_sensor.plug_playing"):
+        assert m.WATCHABLE.fullmatch(good)
+    for bad in ("sensor.front_door_battery", "media_player.den/x", "media_player.den\n", "binary_sensor.x_playing_extra"):
+        assert not m.WATCHABLE.fullmatch(bad)

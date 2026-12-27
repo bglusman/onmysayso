@@ -59,6 +59,7 @@ class EspTransport(Transport):
         self.on_abandon: Callable[[], None] = lambda: None
         self.on_mic_closed: Callable[[], None] = lambda: None
         self.recorder: Recorder | None = None
+        self.playback_mode: Callable[[], str] = lambda: "off"  # "careful" or "button" while something this device hears plays
         self.phase, self.problem = Phase.IDLE, "connecting"
         self._live = False  # this run's microphone stays open through the replies
         self._beside = False  # the reply in progress is played by the media player
@@ -78,6 +79,7 @@ class EspTransport(Transport):
         self._turns = 0
         self._cancelled = False  # the person ended this turn before its answer came
         self._going_on = False  # the next run is a follow-up, not a new conversation
+        self._asked = False  # this listening was asked for by the wake word or the button
         self._began = float("-inf")
         self._deadline: asyncio.TimerHandle | None = None
         self._carry, self._speech, self._spoke = b"", 0, False
@@ -167,6 +169,8 @@ class EspTransport(Transport):
 
     def _go_on(self, *, after: bool = False) -> bool:
         """Listen again after this reply? Not after a goodbye, and not for ever: a television must not keep a conversation going."""
+        if self.playback_mode() != "off":
+            return False  # while one plays, every request is asked for by the wake word or the button
         if not self._turns and not after:
             return True  # the assistant spoke first: "stop" or "snooze" may follow
         return ((self._gate.mode == "always" or self._gate.window_open(self.speaker.identity))
@@ -228,7 +232,7 @@ class EspTransport(Transport):
             return
         if self._turns:
             self._set(Phase.THINKING)
-        elif self.device.muted:
+        elif self.device.muted or self.playback_mode() != "off":
             self._end_run()
         elif self.announced is None and not self._go_on(after=True):  # cut before all of it was made, and its turn is over already
             if self._talking() and not self._grace:
@@ -256,6 +260,7 @@ class EspTransport(Transport):
 
     def _listen(self, seconds: float) -> None:
         """The run goes on: wait this long for somebody to speak. Whoever is speaking already is not interrupted."""
+        self._asked = False
         if self._ear != self.speaker.identity and not self.more_to_hear(self._ear):
             self._frames[self._ear].put_nowait(_RESET)
             self._ear = self.speaker.identity
@@ -265,6 +270,12 @@ class EspTransport(Transport):
         self._set(Phase.LISTENING)
         self._until(seconds)
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
+
+    def playback_began(self) -> None:
+        """Something started playing: whatever is listening without having been asked to stops now."""
+        if self.playback_mode() != "off" and self.phase is Phase.LISTENING and not self._asked:
+            log.info("playback mode: closing the microphone that nobody asked to open")
+            self._end_run()
 
     # -- what the voice loop tells us ----------------------------------------------------------------------------------------
     def turn_started(self) -> None:
@@ -302,8 +313,8 @@ class EspTransport(Transport):
             if self._live:
                 if self.device.muted or self.outcome == "window_closed":
                     self._end_run()
-                elif not (self._go_on(after=True) if self._said else noise and left > 0):
-                    if self._talking() and not self._grace:
+                elif not (self._go_on(after=True) if self._said else noise and left > 0 and self.playback_mode() == "off"):
+                    if self._talking() and not self._grace and self.playback_mode() == "off":
                         self._hear_out()
                     else:
                         self._end_run()
@@ -311,7 +322,7 @@ class EspTransport(Transport):
                     self._grace = self._grace and not self._said
                     self._listen(self._listen_s if self._said else left)
             else:  # nothing was said: not for us, or not understood
-                if self.floor is not None and noise and left > AGAIN_MIN_S:
+                if self.floor is not None and noise and left > AGAIN_MIN_S and self.playback_mode() == "off":
                     self._reopening = asyncio.create_task(self._listen_on(self.floor))
                 else:
                     self._end_run()
@@ -332,15 +343,25 @@ class EspTransport(Transport):
                     self._end_run()
 
     # -- what the device tells us (``device.Handler``) -------------------------------------------------------------------------
-    async def on_start(self, wake_word: str | None) -> None:
+    async def on_start(self, wake_word: str | None) -> bool | None:
+        if wake_word is not None and self.playback_mode() == "button":
+            log.info("Playback mode: only the button starts a request, the wake word is ignored")
+            return False
+        if wake_word is None and self._going_on and self.playback_mode() != "off":
+            log.info("playback mode: the follow-up listen granted before something played is refused")
+            self._going_on = False
+            return False
         if wake_word is not None or not self._going_on:
             self._began = time.monotonic()
             self.speaker = self._by_word.get(wake_word or "", self.speakers[0])
         again, self._again = self._again and self._going_on and wake_word is None, False
         if not again:
             self._heard_until = time.monotonic() + self._listen_s
+        self._asked = wake_word is not None or not self._going_on
         self._going_on, self._ear = False, self.speaker.identity
-        self._live, self._said = self._barge_in and self.device.can_listen_while_playing, False
+        # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
+        self._live = self._barge_in and self.device.can_listen_while_playing and self.playback_mode() == "off"
+        self._said = False
         self._grace = False
         self._forget()
         self._gate.open_window(self.speaker.identity, self._listen_s + UTTERANCE_S)  # it woke by its own means: no phrase needed
@@ -352,7 +373,8 @@ class EspTransport(Transport):
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
 
     async def on_audio(self, pcm: bytes) -> None:
-        if not (self.phase is Phase.LISTENING or self._live) or self._over.is_set():
+        # Asked each time: something may have started playing since the run did.
+        if not (self.phase is Phase.LISTENING or (self._live and self.playback_mode() == "off")) or self._over.is_set():
             return
         if self.recorder is not None:
             if not self._beside or self.recorder.keeps(*self._whose()):  # what is said for somebody else can be heard in it

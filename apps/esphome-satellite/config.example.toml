@@ -93,3 +93,11 @@ stream_first_sentence = true
 # consent = true                       # the people who can be heard here have agreed; needed in any kind of room
 # dir = "~/onmysayso-recordings"       # kept 7 days
 # account = "*"                        # "*": everyone who speaks
+
+# [while_playing]                       # what changes while something this device can hear is playing. Off unless sources is set.
+# sources = ["media_player.living_room_tv", "sensor.soundbar_audio_input_format"]  # any of them playing turns it on
+#                                       # several devices may list the same ones
+# behavior = "careful"                  # "careful": no listening again after an answer, and only a voice judged from that very
+#                                       # request counts. "button": the wake words are ignored. "off": nothing changes.
+# linger_s = 120                        # stays on this long after playing stops (players report short stops between scenes)
+# ignore_unknown = false                # while on, a voice that is not recognized gets no answer (needs [people])

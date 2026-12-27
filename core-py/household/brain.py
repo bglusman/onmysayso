@@ -1416,6 +1416,12 @@ class HouseholdBrain:
             smoke=smoke,
         )
 
+    async def any_playing(self, players: list[str]) -> bool | None:
+        """For a voice device that behaves differently while something plays near it. None: not known."""
+        if not self._ha.token:
+            return None
+        return await asyncio.to_thread(self._ha.any_playing, players)
+
     def on_disconnect(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.pop(id(conn), None)
         room = getattr(conn, "room", None)

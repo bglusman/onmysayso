@@ -271,6 +271,26 @@ class HaClient:
         """Read-only GET of one entity's state."""
         return self._req("GET", f"/api/states/{entity_id}")
 
+    def any_playing(self, players: list[str]) -> bool | None:
+        """Is any of these playing: a media player, a soundbar input carrying sound, a ``..._playing`` binary sensor? None: none of them could be read. Read only, and nothing but the answer."""
+        seen = False
+        for entity in players:
+            player = entity.startswith("media_player.")
+            sound = entity.startswith("sensor.") and entity.endswith("_audio_input_format")
+            flag = entity.startswith("binary_sensor.") and entity.endswith("_playing")
+            if not (player or sound or flag):
+                continue
+            try:
+                state = str(self.state(entity).get("state"))
+            except HaError:
+                continue
+            if state in ("unavailable", "unknown"):
+                continue
+            seen = True
+            if (state in ("playing", "buffering") if player else state == "on" if flag else not state.lower().startswith("no ")):
+                return True
+        return False if seen else None
+
     def converse(self, text: str) -> dict[str, Any]:
         """Hand one request to Home Assistant's own built-in conversation agent (never an agent that calls back into the
         shim). Returns ``{"ok": bool, "speech": str, "code": Any, "targets": list[str]}``, and in

@@ -100,7 +100,10 @@ class _CoreClient:
         get_session: Any,
         records_all: bool = True,
         smoke: bool = False,
+        watch: tuple[str, ...] = (),
+        on_playback: Callable[[bool], None] | None = None,
     ) -> None:
+        self._watch, self._on_playback = watch, on_playback
         self._cfg = cfg
         self._records_all = records_all
         self._smoke = smoke
@@ -179,7 +182,7 @@ class _CoreClient:
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
-                            client_kind="satellite", room=self._room or None,
+                            client_kind="satellite", room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
@@ -322,6 +325,10 @@ class _CoreClient:
 
     def _dispatch_server_msg(self, data: dict[str, Any]) -> bool:
         mtype = data["type"]
+        if mtype == "playback.state":
+            if self._on_playback is not None and isinstance(data.get("on"), bool):
+                self._on_playback(data["on"])
+            return True
         if mtype == "speaker.state":
             acct = data.get("account")
             state = data.get("state")
@@ -583,12 +590,16 @@ class CoreBrain:
         session: aiohttp.ClientSession | None = None,
         records_all: bool = False,
         smoke: bool = False,
+        watch: tuple[str, ...] = (),
+        on_playback: Callable[[bool], None] | None = None,
     ) -> None:
-        """``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
+        """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
+        ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
         self._records_all = records_all
         self._smoke = smoke
+        self._watch, self._on_playback = watch, on_playback
         self._token = token
         self._room = room
         self._session = session
@@ -635,6 +646,8 @@ class CoreBrain:
                 self._get_session,
                 self._records_all,
                 smoke=self._smoke,
+                watch=self._watch,
+                on_playback=self._on_playback,
             )
             self._clients[account_key] = client
 

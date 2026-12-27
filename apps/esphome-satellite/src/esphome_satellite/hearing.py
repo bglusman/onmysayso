@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from esphome_satellite.config import Config, People
@@ -120,13 +120,19 @@ class RecordingPicker:
     def known_by(self) -> KnownBy | None:
         return getattr(self._picker, "known_by", None)
 
+    @property
+    def certain(self) -> bool:
+        return bool(getattr(self._picker, "certain", False))
+
 
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
 
-    def __init__(self, picker: PersonPicker, cfg: Config) -> None:
+    def __init__(self, picker: PersonPicker, cfg: Config, *, playback_mode: Callable[[], str] = lambda: "off") -> None:
         assert cfg.people is not None
+        self._playback_mode = playback_mode
+        self.drop = False  # this turn gets no answer
         self._inner: Any = picker
         self._cfg, self._profiles, self._unknown = cfg, cfg.people.profiles, cfg.people.unknown
         self._roles: dict[str, Role] = {}
@@ -149,7 +155,15 @@ class CeilingPicker:
         account = await self._inner.pick(pcm, **words)
         known = getattr(self._inner, "known_by", None)
         recognized = known.how != "none" if known is not None else account != self._unknown
-        self.ceiling = self._cfg.ceiling(account, await asyncio.to_thread(self.roles), recognized=recognized)
+        roles = await asyncio.to_thread(self.roles)
+        self.ceiling = self._cfg.ceiling(account, roles, recognized=recognized)
+        self.drop = False
+        if self._playback_mode() != "off":
+            # Only a voice judged from this very request counts: not a session's, not several short ones joined, not a name.
+            judged = known is None or (known.how == "voice" and bool(getattr(self._inner, "certain", False)))
+            if not (recognized and judged):  # never more than before: somebody known to be a child stays one
+                self.ceiling = min(self.ceiling, self._cfg.ceiling(account, roles, recognized=False))
+                self.drop = self._cfg.playback.ignore_unknown
         return account
 
 

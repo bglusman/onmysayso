@@ -1196,6 +1196,8 @@ class VoiceCore:
         known: KnownBy | None = None
         if self._person_picker is not None:
             who, known = await self._person(who, utt, text)
+            if getattr(self._person_picker, "drop", False):
+                return "no_wake"  # not answered, not stored: as talk that was not for the assistant
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.

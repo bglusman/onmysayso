@@ -9,6 +9,7 @@ import wave
 
 import numpy as np
 import pytest
+from aioesphomeapi import VoiceAssistantEventType as Ev
 from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, fetch, from_flac, noise, until
 from aioesphomeapi import MediaPlayerFormatPurpose, MediaPlayerInfo, MediaPlayerSupportedFormat, SwitchState
 
@@ -611,3 +612,100 @@ async def test_debug_audio_turned_off_still_expires_what_it_recorded(tmp_path):
     keeper = asyncio.create_task(s._expire_recordings())
     await until(lambda: not call.exists())
     keeper.cancel()
+
+
+PLAYING = {"while_playing": {"sources": ["media_player.den"]}}
+
+
+async def test_while_something_plays_it_does_not_listen_again_after_an_answer():
+    dev, brain, tts = FakeDevice(), Brain(), Tts()
+    async with running(dev, Stt("what time is it"), tts, brain, **PLAYING) as s:
+        s._playback_heard(True)
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard == [tts.pcm] and dev.state == "IDLE")
+        await asyncio.sleep(0.2)
+        assert dev.runs == 1 and "PLAYBACK MODE: careful" in s.state_line()
+
+
+async def test_button_mode_ignores_the_wake_word_and_answers_the_button():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("what time is it"), brain=brain, while_playing={"sources": ["media_player.den"], "behavior": "button"}) as s:
+        s._playback_heard(True)
+        await dev.wake()
+        assert dev.state == "IDLE" and s.transport.phase is Phase.IDLE and Ev.VOICE_ASSISTANT_RUN_START not in dev.events
+        await dev.wake(None)
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked == ["what time is it"])
+
+
+async def test_while_something_plays_a_noise_does_not_reopen_the_microphone():
+    dev = FakeDevice()
+    # A listen window long enough that a noise would reopen the microphone if nothing played.
+    async with running(dev, Stt(""), listening={"listen_s": 4.0}, **PLAYING) as s:
+        s._playback_heard(True)
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+        await asyncio.sleep(0.3)
+        assert dev.runs == 1 and dev.urls == []
+
+
+async def test_while_something_plays_barge_in_does_not_leave_the_microphone_open_over_the_reply():
+    dev, brain, tts = FakeDevice(), Brain(), Tts()
+    async with running(dev, Stt("what time is it"), tts, brain, listening={"barge_in": True}, **PLAYING) as s:
+        s._playback_heard(True)
+        await dev.wake()
+        assert s.transport._live is False
+        await dev.say(SPEECH)
+        await until(lambda: dev.heard == [tts.pcm] and dev.state == "IDLE")
+        await asyncio.sleep(0.2)
+        assert dev.runs == 1
+
+
+async def test_something_starting_to_play_during_a_run_closes_the_barge_in_microphone():
+    dev, brain, stt = FakeDevice(), Brain(wait_s=0.4), Stt("play the film", "and what the film says")
+    async with running(dev, stt, brain=brain, listening={"barge_in": True}, **PLAYING) as s:
+        await dev.wake()
+        assert s.transport._live is True
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked == ["play the film"])
+        s._playback_heard(True)
+        await dev.hear(SPEECH + bytes(48000))
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+        await asyncio.sleep(0.5)
+        assert brain.asked == ["play the film"] and dev.runs == 1
+
+
+async def test_a_follow_up_listen_granted_before_something_played_is_refused():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("turn on the film"), brain=brain, **PLAYING) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.go_on)
+        s._playback_heard(True)
+        await until(lambda: dev.runs == 2)
+        await asyncio.sleep(0.2)
+        assert dev.state == "IDLE" and s.transport.phase is Phase.IDLE and brain.asked == ["turn on the film"]
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_a_follow_up_listen_already_open_closes_when_something_starts_playing(barge_in):
+    dev, brain = FakeDevice(), Brain()
+    listening = {"barge_in": barge_in, "listen_s": 4.0}
+    async with running(dev, Stt("turn on the film"), brain=brain, listening=listening, **PLAYING) as s:
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked and s.transport.phase is Phase.LISTENING)  # listening again, unasked
+        s._playback_heard(True)
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE, 2)
+
+
+async def test_a_listen_that_was_asked_for_goes_on_when_something_starts_playing():
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("pause it"), brain=brain, **PLAYING) as s:
+        await dev.wake()
+        s._playback_heard(True)
+        assert s.transport.phase is Phase.LISTENING
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked == ["pause it"])

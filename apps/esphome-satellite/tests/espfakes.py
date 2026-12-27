@@ -114,8 +114,9 @@ class FakeDevice:
         assert self.state == "IDLE", self.state
         self.state = "STARTING_PIPELINE"
         self.runs += 1
-        assert await self._start("", 0, None, phrase) == 0
-        self.state = "STREAMING_MICROPHONE"
+        port = await self._start("", 0, None, phrase)
+        assert port in (0, None)
+        self.state = "IDLE" if port is None else "STREAMING_MICROPHONE"  # None: the server refused the run
 
     async def say(self, pcm: bytes) -> None:
         """Speech, then silence for as long as the microphone stays open (1.5 s at most), 32 ms at a time."""

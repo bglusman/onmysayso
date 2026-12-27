@@ -239,6 +239,7 @@ class Hello:
     client_kind: str
     capabilities: dict[str, list[str]] = field(default_factory=dict)
     room: str | None = None
+    watch: list[str] | None = None  # home players whose state this device asks to be told (``playback.state``)
     smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
     type: str = "hello"
 
@@ -404,6 +405,13 @@ class ListeningMode:
 
 
 @dataclass(frozen=True)
+class PlaybackState:
+    """Whether any player this device asked about in ``hello.watch`` is playing. Nothing else about the home is sent."""
+    on: bool
+    type: str = "playback.state"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -414,13 +422,26 @@ class Error:
 
 ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | ListeningMode | Error)
+                 | Notify | SpeakerState | ListeningMode | PlaybackState | Error)
+
+MAX_WATCHED = 8
+# A media player, a soundbar's sensor of what is coming in (it says "no audio" when nothing is), or a binary sensor somebody named
+# ``..._playing`` for any other signal. Not any entity: a device must not be able to ask about doors or who is home.
+WATCHABLE = re.compile(r"media_player\.[a-z0-9_]{1,80}|sensor\.[a-z0-9_]{1,80}_audio_input_format|binary_sensor\.[a-z0-9_]{1,80}_playing")
+
+
+def _watch(value: Any) -> list[str]:
+    if (not isinstance(value, list) or not 0 < len(value) <= MAX_WATCHED
+            or not all(isinstance(v, str) and WATCHABLE.fullmatch(v) for v in value)):
+        raise ProtocolError("bad_message", "watch must list media players, audio input sensors or ..._playing binary sensors")
+    return value
+
 
 # type -> (class, {field: check}) ; fields not listed are absent from the wire. Required = no dataclass default.
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
-                      "room": _opt(_room), "smoke": _opt(_bool("smoke"))}),
+                      "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke"))}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
@@ -435,6 +456,7 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                      "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
+    "playback.state": (PlaybackState, {"on": _bool("on")}),
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,

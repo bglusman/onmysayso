@@ -17,6 +17,7 @@ from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
 from esphome_satellite.hearing import CeilingPicker, Recorder, RecordingPicker
 from esphome_satellite.session import Session
+from esphome_satellite.transport import Phase
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
@@ -645,3 +646,82 @@ async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_p
         await dev.say(noise(2.5))
         await until(lambda: brain.access)
     assert brain.access[0].person == KID and brain.access[0].profile != "adult"
+
+
+@pytest.mark.parametrize(("how", "plays", "ignore", "ceiling", "drop"), [
+    ("session", False, False, Tier.ADULT, False),
+    ("session", True, False, Tier.RESTRICTED, False),
+    ("voice", True, True, Tier.ADULT, False),
+    ("session", True, True, Tier.RESTRICTED, True),
+    ("none", True, True, Tier.RESTRICTED, True),
+    ("none", False, True, Tier.RESTRICTED, False),
+])
+async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path, how, plays, ignore, ceiling, drop):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
+                 while_playing={"sources": ["media_player.den"], "ignore_unknown": ignore})
+
+    class Says:
+        known_by, certain = KnownBy(how), how == "voice"
+
+        async def pick(self, pcm):
+            return ALEX
+
+    picker = CeilingPicker(Says(), cfg, playback_mode=lambda: "careful" if plays else "off")
+    await picker.pick(b"")
+    assert (picker.ceiling, picker.drop) == (ceiling, drop)
+
+
+def test_ignoring_unknown_voices_needs_people():
+    with pytest.raises(ConfigError, match="ignore_unknown needs"):
+        config(while_playing={"sources": ["media_player.den"], "ignore_unknown": True})
+
+
+async def test_a_dropped_turn_is_not_answered(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+    dev, brain = FakeDevice(), Brain()
+    sections = {"people": PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")},
+                "while_playing": {"sources": ["media_player.den"], "ignore_unknown": True}}
+    async with running(dev, Stt("open it"), brain=brain, **sections) as s:
+        s._playback_heard(True)
+        await dev.wake()
+        await dev.say(noise(2.5))
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+        await asyncio.sleep(0.2)
+        assert brain.asked == [] and dev.urls == []
+
+
+async def test_while_something_plays_a_childs_rights_are_never_widened(tmp_path):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "children": ["kid"], "unknown_ceiling": "adult"},
+                 while_playing={"sources": ["media_player.den"]})
+
+    class Says:
+        known_by, certain = KnownBy("session"), False
+
+        async def pick(self, pcm):
+            return KID
+
+    picker = CeilingPicker(Says(), cfg, playback_mode=lambda: "careful")
+    await picker.pick(b"")
+    assert picker.ceiling == Tier.RESTRICTED
+
+
+async def test_while_something_plays_a_voice_joined_from_several_does_not_count(tmp_path):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")}, while_playing={"sources": ["media_player.den"]})
+
+    class Joined:
+        known_by, certain = KnownBy("voice"), False
+
+        async def pick(self, pcm):
+            return ALEX
+
+    picker = CeilingPicker(Joined(), cfg, playback_mode=lambda: "careful")
+    await picker.pick(b"")
+    assert picker.ceiling == Tier.RESTRICTED
+
+
+def test_the_recording_picker_passes_on_whether_the_voice_was_certain():
+    assert RecordingPicker(Picker(ALEX), Recorder.__new__(Recorder)).certain is True

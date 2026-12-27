@@ -147,6 +147,9 @@ class AudioTurn:
     speaker: m.TurnSpeaker | None = None
 
 
+WATCH_EVERY_S = 5.0
+
+
 class Connection:
     def __init__(
         self,
@@ -168,6 +171,7 @@ class Connection:
         self.caps: dict[str, list[str]] = {}
         self.room: str | None = None
         self.smoke = False
+        self.watch: list[str] = []
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -229,6 +233,7 @@ class Connection:
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
         self.smoke = bool(hello.smoke)
+        self.watch = list(hello.watch or []) if dev.gateway else []
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
@@ -263,6 +268,8 @@ class Connection:
             await self.handshake()
         except ConnectionError:
             return
+        watcher = (asyncio.create_task(self.watch_players())
+                   if self.watch and hasattr(self.cfg.brain, "any_playing") else None)
         try:
             while True:
                 ev = await self._receive()
@@ -273,7 +280,26 @@ class Connection:
                 elif ev.get("bytes") is not None:
                     await self.on_audio(ev["bytes"])
         finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             await self.shutdown()
+
+    async def watch_players(self) -> None:
+        """Tells a voice device when a player it named starts or stops playing. Three failed reads count as not playing."""
+        sent, failed = None, 0
+        while True:
+            try:
+                playing = await self.cfg.brain.any_playing(self.watch)
+            except Exception as e:  # noqa: BLE001 - one bad read must not leave the device believing the last state for good
+                log.warning("reading what is playing failed: %s", type(e).__name__)
+                playing = None
+            failed = failed + 1 if playing is None else 0
+            on = playing if playing is not None else (False if failed >= 3 else sent)
+            if on is not None and on != sent:
+                await self.send_msg(m.PlaybackState(on))
+                sent = on
+            await asyncio.sleep(WATCH_EVERY_S)
 
     async def shutdown(self) -> None:
         for t in [*self.timers, *([self.reply_task] if self.reply_task else [])]:

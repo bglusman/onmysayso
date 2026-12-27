@@ -36,7 +36,7 @@ Ev = VoiceAssistantEventType
 class Handler(Protocol):
     """What the device reports."""
 
-    async def on_start(self, wake_word: str | None) -> None: ...
+    async def on_start(self, wake_word: str | None) -> bool | None: ...
     async def on_audio(self, pcm: bytes) -> None: ...
     async def on_stop(self, abort: bool) -> None: ...
     async def on_played(self) -> None: ...
@@ -124,8 +124,9 @@ class Device:
         client.subscribe_states(state)
         client.subscribe_logs(line, log_level=LogLevel.LOG_LEVEL_ERROR)
 
-        async def start(_conversation: str, _flags: int, _settings: Any, wake_word: str | None) -> int:
-            await handler.on_start(None if wake_word is None else self._ids.get(wake_word, wake_word))
+        async def start(_conversation: str, _flags: int, _settings: Any, wake_word: str | None) -> int | None:
+            if await handler.on_start(None if wake_word is None else self._ids.get(wake_word, wake_word)) is False:
+                return None  # refused: the device is told so, and goes back to waiting
             return 0  # audio comes over this connection, not UDP
 
         async def audio(data: bytes, _second_channel: bytes | None = None) -> None:
