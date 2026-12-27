@@ -76,6 +76,8 @@ def recording_settings(section: Mapping[str, Any], errors: list[str]) -> Recordi
     if enabled and not consent:
         errors.append("[recording] consent = true is required when enabled is true: set it once the people who can be heard there have agreed")
     directory = os.path.expanduser(directory.strip())  # "~name" nobody has stays as written
+    if enabled and directory.startswith("~"):
+        errors.append(f"[recording] dir {directory!r} names a home directory nobody has")
     return RecordingSettings(enabled, consent, directory, account.strip())
 
 

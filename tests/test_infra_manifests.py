@@ -886,7 +886,8 @@ def test_secrets_env_has_an_optional_owner_only_health_check_and_tighten_repair(
     from onmysayso_infra.engine import Journal, Step, apply, make_plan
 
     plan = make_plan([Step("core/mode-key-file", "mode", repairs["core/mode-key-file"])], Absent())
-    apply(plan, plan.hash, Absent(), Journal(tmp_path / "journal"), "r1")   # raises if the repair does not hold
+    result = apply(plan, plan.hash, Absent(), Journal(tmp_path / "journal"), "r1")
+    assert result.failed == "", result.why   # the repair holds with nothing there to tighten
     mode_undo(Absent(), repairs["core/mode-key-file"], mode_apply(Absent(), repairs["core/mode-key-file"]))
 
 

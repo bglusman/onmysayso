@@ -99,9 +99,11 @@ class _CoreClient:
         account: str,
         get_session: Any,
         records_all: bool = True,
+        smoke: bool = False,
     ) -> None:
         self._cfg = cfg
         self._records_all = records_all
+        self._smoke = smoke
         self._token = token
         self._room = room
         self._account = account
@@ -124,6 +126,8 @@ class _CoreClient:
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
+        self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
+        self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
@@ -175,7 +179,8 @@ class _CoreClient:
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
-                            client_kind="satellite", room=self._room or None)
+                            client_kind="satellite", room=self._room or None,
+                            smoke=True if self._smoke else None)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -198,12 +203,16 @@ class _CoreClient:
             features = data.get("features")
             if not isinstance(features, list) or "speaker_attestation" not in features:
                 raise CoreProtocolError("core does not support speaker attestation (upgrade core-py)")
+            if self._smoke and "smoke_check" not in features:
+                raise CoreProtocolError("core does not advertise smoke_check (upgrade and restart core-py)")
             saves = "debug_log" in features
             if saves and not self.core_saves_requests and not self._records_all:
                 log.warning("the core saves what is said for debugging, but this device does not save how everyone sounded: "
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
             self.knows_voice_sessions = "voice_session" in features
+            self.knows_smoke_check = "smoke_check" in features
+            self.announce_ha_only = "announce_ha_only" in features
             if self.on_connected is not None:
                 self.on_connected()
 
@@ -573,10 +582,13 @@ class CoreBrain:
         *,
         session: aiohttp.ClientSession | None = None,
         records_all: bool = False,
+        smoke: bool = False,
     ) -> None:
-        """``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs."""
+        """``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
+        ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
         self._records_all = records_all
+        self._smoke = smoke
         self._token = token
         self._room = room
         self._session = session
@@ -584,6 +596,9 @@ class CoreBrain:
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
+        self.knows_smoke_check = False  # by what the core said when a connection was last made
+        self.announce_ha_only = False  # by what the core said when a connection was last made
+        self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
 
     @property
@@ -612,11 +627,21 @@ class CoreBrain:
     def _client_for(self, account_key: str) -> _CoreClient:
         client = self._clients.get(account_key)
         if client is None:
-            client = _CoreClient(self._cfg, self._token, self._room, account_key, self._get_session, self._records_all)
+            client = _CoreClient(
+                self._cfg,
+                self._token,
+                self._room,
+                account_key,
+                self._get_session,
+                self._records_all,
+                smoke=self._smoke,
+            )
             self._clients[account_key] = client
 
             def connected(client: _CoreClient = client) -> None:
                 self.knows_voice_sessions = client.knows_voice_sessions
+                self.knows_smoke_check = client.knows_smoke_check
+                self.announce_ha_only = client.announce_ha_only
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink
@@ -667,6 +692,7 @@ class CoreBrain:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     known_by=known_by, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
+            self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)
             return SPOKEN_ERRORS["core_old"]
         except _CoreNotIdentifiedError:
@@ -684,11 +710,13 @@ class CoreBrain:
         """Open ``identity``'s connection before anyone speaks, so the core can announce a due timer to a device that has been
         quiet, and reopen it after a loss. None when it is up, else why not: ``not_identified``, ``core_old`` or ``core_down``."""
         client = self._client_for(identity.strip().lower())
+        self.last_protocol_error = None
         try:
             await client.ensure_connected()
         except _CoreNotIdentifiedError:
             return "not_identified"
-        except CoreProtocolError:
+        except CoreProtocolError as exc:
+            self.last_protocol_error = str(exc)
             return "core_old"
         except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.info("core not reachable acct=%s: %s", account_tag(identity.strip().lower()), type(exc).__name__)

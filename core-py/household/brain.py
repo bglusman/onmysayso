@@ -269,6 +269,7 @@ class _ConnState:
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
     socratic_sessions: dict[_DialogKey, SocraticSession] = field(default_factory=dict)
+    smoke: bool = False
 
 
 def _speaker_limit(hint: str | None) -> str | None:
@@ -1134,6 +1135,7 @@ class HouseholdBrain:
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
+        self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
         self._llm_private_capable = endpoint_is_private_capable(cfg.llm)
         if not self._llm_private_capable:
@@ -1392,19 +1394,27 @@ class HouseholdBrain:
         state = self._new_conn_state(device)
         self._sessions[id(conn)] = state
         rec = self._records.get(device.device_id)
-        state.delivery_owner = f"~unknown:{state.session_id}"
-        if rec is not None and not rec.gateway:
-            d = decide_turn(ceiling=rec.ceiling, user=rec.user, mode="normal", guest_hint=device.shared)
-            person = memory_person(self._roster, device.device_id, d.person) if self._roster and not d.guest else None
-            owner = timer_scope(decision=d, roster_person=person)[0]
-            if not d.guest:
-                state.delivery_owner = owner
-        if rec is not None and not rec.gateway and rec.user is None:
-            state.delivery_owner = DEVICE_OWNER
-        # A connection also hears the timers its own unattested turns set, whoever else it delivers for (F10).
+        smoke = bool(getattr(conn, "smoke", False))
         session_owner = f"~unknown:{state.session_id}"
+        state.smoke = smoke
+        state.delivery_owner = session_owner
+        if not smoke:
+            if rec is not None and not rec.gateway:
+                d = decide_turn(ceiling=rec.ceiling, user=rec.user, mode="normal", guest_hint=device.shared)
+                person = memory_person(self._roster, device.device_id, d.person) if self._roster and not d.guest else None
+                owner = timer_scope(decision=d, roster_person=person)[0]
+                if not d.guest:
+                    state.delivery_owner = owner
+            if rec is not None and not rec.gateway and rec.user is None:
+                state.delivery_owner = DEVICE_OWNER
+        # A connection also hears the timers its own unattested turns set, whoever else it delivers for (F10).
+        # A smoke-check connection only ever hears what its own session asked for.
         await self.timers.register_connection(
-            device.device_id, conn, owner=lambda: (self._delivery_owner(device, state), session_owner))
+            device.device_id,
+            conn,
+            owner=(lambda: session_owner) if smoke else (lambda: (self._delivery_owner(device, state), session_owner)),
+            smoke=smoke,
+        )
 
     def on_disconnect(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.pop(id(conn), None)
@@ -1434,8 +1444,10 @@ class HouseholdBrain:
         """True once if this account's turn reply is a game ruling or score that a voice client must speak whole."""
         return self._verbatim.pop((account or "", turn_id), 0) is None
 
-    async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:  # noqa: ARG002 - the server's hook signature
-        self.timers.schedule_deliver_due(device.device_id)
+    async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
+        state = self._sessions.get(id(conn))
+        own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
+        self.timers.schedule_deliver_due(device.device_id, owner=own)
 
     def _conn_state(self, device: Device, conn: Any) -> _ConnState:
         st = self._sessions.get(id(conn))
@@ -1466,9 +1478,10 @@ class HouseholdBrain:
             if event is None or event.reason != "identify_refused":
                 state.identities[msg.account] = generation
                 self._clear_zone_override(state, msg.account)
-                state.delivery_owner = self._gateway_timer_owner(device, state, msg.account) or f"~unknown:{state.session_id}"
-                state.delivery_account = msg.account
-                self.timers.schedule_deliver_due(device.device_id)
+                if not state.smoke:
+                    state.delivery_owner = self._gateway_timer_owner(device, state, msg.account) or f"~unknown:{state.session_id}"
+                    state.delivery_account = msg.account
+                    self.timers.schedule_deliver_due(device.device_id)
             if event is not None:
                 await conn.send_msg(event)
             return
@@ -1481,8 +1494,9 @@ class HouseholdBrain:
                 self._demotions.demote(device.device_id, res.state_event.account)
                 state.identities.pop(res.state_event.account, None)
                 self._clear_zone_override(state, res.state_event.account)
-                state.delivery_owner = f"~unknown:{state.session_id}"
-                state.delivery_account = None
+                if not state.smoke:
+                    state.delivery_owner = f"~unknown:{state.session_id}"
+                    state.delivery_account = None
             await conn.send_msg(res.state_event)
 
     async def on_turn_start(
@@ -1501,8 +1515,9 @@ class HouseholdBrain:
             if event.reason == "demoted":
                 self._demotions.demote(device.device_id, event.account)
                 state.identities.pop(event.account, None)
-                state.delivery_owner = f"~unknown:{state.session_id}"
-                state.delivery_account = None
+                if not state.smoke:
+                    state.delivery_owner = f"~unknown:{state.session_id}"
+                    state.delivery_account = None
                 self._clear_zone_override(state, event.account)
             await conn.send_msg(event)
 
@@ -1517,7 +1532,7 @@ class HouseholdBrain:
         if rec is None or not rec.gateway or not isinstance(room, str) or not room:
             return ""
         state = self._conn_state(device, conn)
-        if state.gateway is None or not state.gateway.has_turn(turn_id):
+        if state.smoke or state.gateway is None or not state.gateway.has_turn(turn_id):
             return ""
         slot, still_valid = state.gateway.snapshot_for_turn(speaker.account)
         if state.identities.get(speaker.account) != self._demotions.generation(device.device_id, speaker.account):
@@ -1562,8 +1577,9 @@ class HouseholdBrain:
                     if ev.reason == "demoted":
                         self._demotions.demote(device.device_id, ev.account)
                         state.identities.pop(ev.account, None)
-                        state.delivery_owner = None
-                        state.delivery_account = None
+                        if not state.smoke:
+                            state.delivery_owner = None
+                            state.delivery_account = None
                         self._clear_zone_override(state, ev.account)
                     await conn.send_msg(ev)
             acct = speaker.account if speaker is not None else None
@@ -1659,12 +1675,12 @@ class HouseholdBrain:
         no_store = mode == "off_the_record"
         roster_person = mem_person if self._roster is not None else None
         timer_owner, timer_quiet = timer_scope(decision=decision, roster_person=roster_person)
-        if rec is not None and not rec.gateway and rec.user is None and (
+        if not state.smoke and rec is not None and not rec.gateway and rec.user is None and (
                 privacy_hint != "guest" and _speaker_limit(privacy_hint) is None):
             timer_owner = DEVICE_OWNER  # the household's own device, not one visitor's session
-        elif guest or timer_owner == "~unknown":
+        elif state.smoke or guest or timer_owner == "~unknown":  # a smoke check owns only what its own session asks for
             timer_owner = f"~unknown:{state.session_id}"
-        if rec is not None and rec.gateway:
+        if rec is not None and rec.gateway and not state.smoke:
             state.delivery_owner = timer_owner
             state.delivery_account = attested_acct if not guest else None
         voice = speaker.voice if speaker is not None and rec is not None and rec.gateway else None
@@ -1684,7 +1700,8 @@ class HouseholdBrain:
             ),
         )
         cancel = CancelHandle()
-        storable = not no_store and not guest and access.allows(Cap.MEMORY_WRITE)  # the rule for writing the turn to memory
+        # Smoke checks never write to memory.
+        storable = not state.smoke and not no_store and not guest and access.allows(Cap.MEMORY_WRITE)
         prog_key = program_key(state.session_id, turn_id)
         turn_programs = (
             TurnPrograms(
@@ -1701,19 +1718,19 @@ class HouseholdBrain:
             else None
         )
         conn_room = getattr(conn, "room", None)
-        if attested_acct and isinstance(conn_room, str) and conn_room:
+        if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
                           hosted=self._hosted_llm is not None)
-            if rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
+            if not state.smoke and rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest else None
         )
         # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
         if self._request_log is not None and storable and history.all_storable():
             cancel.trace = TurnTrace()
-        if room_questions is None and isinstance(conn_room, str):
+        if not state.smoke and room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
         # Whatever is said now, and by whom, that question is over. It is answered from where it was asked: the same person, zone and rights.
         asked_before, state.asked_to_forget = state.asked_to_forget, None

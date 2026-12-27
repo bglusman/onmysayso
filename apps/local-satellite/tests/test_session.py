@@ -503,3 +503,8 @@ def test_a_recording_directory_under_home_is_expanded_also_while_recording_is_of
 
 def test_a_directory_under_an_unknown_user_is_not_a_crash():
     assert config(recording={"dir": "~no-such-user/x"}).recording.dir == "~no-such-user/x"
+
+
+def test_recording_into_an_unknown_users_directory_is_refused_at_start():
+    with pytest.raises(ConfigError, match="nobody has"):
+        config(recording={"enabled": True, "consent": True, "dir": "~no-such-user/x"})

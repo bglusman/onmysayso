@@ -164,6 +164,8 @@ class PersistentTimerScheduler:
         self._next_try: dict[int, float] = {}
         self._notices: list[_Notice] = []  # not heard yet; event loop only
         self._waiting_on_tool: set[int] = set()  # id() of voice connections whose turn is only waiting for a tool
+        self._smoke: set[int] = set()  # id() of smoke-check connections: nothing of the household goes to them
+        self._smoke_owners: set[str] = set()  # smoke session owners: never spoken via HA fallback
 
     def _migrate(self) -> None:
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(timers)").fetchall()}
@@ -208,18 +210,40 @@ class PersistentTimerScheduler:
     # --------------------------------------------------------------------------------- connection tracking
 
     async def register_connection(
-        self, device_id: str, conn: NotifyTarget, *, owner: Callable[[], str | tuple[str | None, ...] | None] = lambda: ""
+        self, device_id: str, conn: NotifyTarget, *,
+        owner: Callable[[], str | tuple[str | None, ...] | None] = lambda: "",
+        smoke: bool = False,
     ) -> None:
-        """Register a connected device after ``hello.ok`` and schedule overdue delivery without blocking."""
+        """Register a connected device after ``hello.ok`` and schedule overdue delivery without blocking.
+
+        When ``smoke`` is True, the connection is excluded from household delivery targets and overdue delivery is not
+        scheduled on connect; only notifications created for its own session owner may reach it.
+        """
         self._connection_owner[id(conn)] = owner
+        if smoke:
+            self._smoke.add(id(conn))
+            for o in self._owners_of(conn):
+                if o:
+                    self._smoke_owners.add(o)
+        else:
+            self._smoke.discard(id(conn))
         conns = self._conns.setdefault(device_id, [])
         if conn not in conns:
             conns.append(conn)
-        self.schedule_deliver_due(device_id)
+        if not smoke:
+            self.schedule_deliver_due(device_id)
 
     def unregister_connection(self, device_id: str, conn: NotifyTarget) -> None:
+        if id(conn) in self._smoke:
+            owner_fn = self._connection_owner.get(id(conn))
+            if owner_fn is not None and not self._closed:
+                mine = owner_fn()
+                for o in (mine if isinstance(mine, tuple) else (mine,)):
+                    if o and not self.pending_ids(device_id, owner=o):
+                        self._smoke_owners.discard(o)
         self._connection_owner.pop(id(conn), None)
         self._waiting_on_tool.discard(id(conn))
+        self._smoke.discard(id(conn))
         conns = self._conns.get(device_id)
         if not conns:
             return
@@ -228,7 +252,7 @@ class PersistentTimerScheduler:
         if not conns:
             self._conns.pop(device_id, None)
 
-    def schedule_deliver_due(self, device_id: str) -> None:
+    def schedule_deliver_due(self, device_id: str, *, owner: str | None = None) -> None:
         """Run ``deliver_due(device_id)`` in a tracked background task so handshake/turn completion never blocks."""
         if self._closed:
             return
@@ -240,14 +264,16 @@ class PersistentTimerScheduler:
                 return
         if loop.is_closed():
             return
-        task = loop.create_task(self.deliver_due(device_id))
+        task = loop.create_task(self.deliver_due(device_id, owner=owner))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
     def _idle_targets(self, device_id: str, owner: str | None = None) -> list[NotifyTarget]:
         return [
             c for c in list(self._conns.get(device_id, ()))
-            if (not c.busy or id(c) in self._waiting_on_tool) and (owner is None or owner in self._owners_of(c))
+            if (not c.busy or id(c) in self._waiting_on_tool)
+            and (owner is not None or id(c) not in self._smoke)
+            and (owner is None or owner in self._owners_of(c))
         ]
 
     def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, *, waiting: bool) -> None:
@@ -257,7 +283,8 @@ class PersistentTimerScheduler:
             self._waiting_on_tool.discard(id(conn))
         elif conn in self._conns.get(device_id, ()):
             self._waiting_on_tool.add(id(conn))
-            self.schedule_deliver_due(device_id)
+            if id(conn) not in self._smoke:
+                self.schedule_deliver_due(device_id)
 
     def _owners_of(self, conn: NotifyTarget) -> tuple[str | None, ...]:
         mine = self._connection_owner.get(id(conn), lambda: None)()
@@ -280,8 +307,8 @@ class PersistentTimerScheduler:
         except RuntimeError:
             return
 
-    async def _deliver_notices(self, device_id: str) -> None:
-        for notice in [n for n in self._notices if n.device_id == device_id]:
+    async def _deliver_notices(self, device_id: str, *, owner: str | None = None) -> None:
+        for notice in [n for n in self._notices if n.device_id == device_id and (owner is None or n.owner == owner)]:
             if notice not in self._notices:
                 continue  # another delivery has it
             self._notices.remove(notice)
@@ -476,23 +503,27 @@ class PersistentTimerScheduler:
             if self._tasks.get(tid) is me:
                 self._tasks.pop(tid, None)
 
-    async def deliver_due(self, device_id: str) -> None:
-        """Deliver due, unfired timers belonging to ``device_id`` according to ``self.mode``."""
+    async def deliver_due(self, device_id: str, *, owner: str | None = None) -> None:
+        """Deliver due, unfired timers belonging to ``device_id`` (optionally restricted to ``owner``)."""
         if self._closed:
             return
-        await self._deliver_notices(device_id)
-        if self.mode == AnnounceMode.WS_ONLY and not self._idle_targets(device_id):
+        await self._deliver_notices(device_id, owner=owner)
+        if owner is not None and owner in self._smoke_owners:
+            if self.mode == AnnounceMode.HA_ONLY or not self._idle_targets(device_id, owner):
+                return
+        if self.mode == AnnounceMode.WS_ONLY and not self._idle_targets(device_id, owner):
             return
         now = self._clock()
         with self._db_lock:
             if self._closed:
                 return
             rows = self._db.execute(
-                "SELECT id FROM timers WHERE device_id = ? AND fired = ? AND due_epoch <= ? ORDER BY due_epoch ASC",
-                (device_id, TIMER_PENDING, now),
+                "SELECT id FROM timers WHERE device_id = ? AND (? IS NULL OR owner = ?) AND fired = ? AND due_epoch <= ? "
+                "ORDER BY due_epoch ASC",
+                (device_id, owner, owner, TIMER_PENDING, now),
             ).fetchall()
             due_ids = [int(r[0]) for r in rows]
-        ignore_backoff = self.mode == AnnounceMode.WS_THEN_HA and bool(self._idle_targets(device_id))
+        ignore_backoff = self.mode == AnnounceMode.WS_THEN_HA and bool(self._idle_targets(device_id, owner))
         for tid in due_ids:
             await self._try_fire(tid, ignore_backoff=ignore_backoff)
 
@@ -512,7 +543,10 @@ class PersistentTimerScheduler:
             if due_epoch > self._clock():
                 self._schedule_task(tid, due_epoch)
                 return
-            if self.mode == AnnounceMode.WS_ONLY and not self._idle_targets(device_id, owner):
+            smoke_owned = owner in self._smoke_owners
+            if smoke_owned and self.mode == AnnounceMode.HA_ONLY:
+                return
+            if (self.mode == AnnounceMode.WS_ONLY or smoke_owned) and not self._idle_targets(device_id, owner):
                 return  # keep unfired until the device next connects or finishes its active turn
             claimed = self._claim(tid)
             if claimed is None:
@@ -526,10 +560,12 @@ class PersistentTimerScheduler:
                         delivered = await self._deliver_ws(tid, c_device_id, label, duration_s, owner=owner, quiet=quiet, late=late)
                     case AnnounceMode.WS_THEN_HA:
                         delivered = await self._deliver_ws(tid, c_device_id, label, duration_s, owner=owner, quiet=quiet, late=late)
-                        if not delivered:
+                        if not delivered and not smoke_owned:
                             delivered = await self._deliver_ha(tid, c_device_id, label, quiet=quiet, late=late)
                     case AnnounceMode.HA_ONLY:
-                        delivered = await self._deliver_ha(tid, c_device_id, label, quiet=quiet, late=late)
+                        delivered = (
+                            False if smoke_owned else await self._deliver_ha(tid, c_device_id, label, quiet=quiet, late=late)
+                        )
                     case _:
                         assert_never(self.mode)
             except asyncio.CancelledError:
@@ -547,6 +583,8 @@ class PersistentTimerScheduler:
 
             new_attempts = self._unclaim_or_give_up(tid, c_device_id, attempts)
             if new_attempts is not None:
+                if smoke_owned:
+                    self._smoke_owners.add(owner)
                 wake_at = self._clock() + self._backoff_fn(new_attempts)
                 self._next_try[tid] = wake_at
                 self._schedule_task(tid, wake_at)

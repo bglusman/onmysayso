@@ -13,7 +13,7 @@ from onmysayso_infra.manifest import ManifestError, find_manifests, load_manifes
 from onmysayso_infra.probes import LocalProbes
 from onmysayso_infra.doctor_report import render_human, render_json
 from onmysayso_infra.site import SiteError, find_site_file, load_site
-from onmysayso_infra import setup_cli, site_init
+from onmysayso_infra import setup_cli, site_init, verify_cli
 from onmysayso_infra import ssh_transport as ssh
 
 
@@ -38,6 +38,7 @@ def _positive(text: str) -> float:
 
 
 RUNNER = ssh.subprocess_runner   # a seam: tests replace it, so no test opens a connection
+LOCAL_RUNNER = ssh.local_verify_runner   # a seam for local `onmysayso verify` runs
 
 
 def _doctor(a: argparse.Namespace) -> int:
@@ -137,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--strict", action="store_true", help="warnings also exit non-zero")
     d.add_argument("--timeout", type=_positive, help="cap in seconds for each check (greater than 0)")
     setup_cli.add_parsers(sub)
+    verify_cli.add_parser(sub)
     s = sub.add_parser("site", help="site file helpers")
     ss = s.add_subparsers(dest="site_command", required=True)
     ini = ss.add_parser("init", help="write a starter site file from a few plain questions")
@@ -152,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("setup", "repair"):
             return setup_cli.run(args, RUNNER)
+        if args.command == "verify":
+            return verify_cli.run(args, RUNNER, LOCAL_RUNNER)
         if args.command == "site" and args.site_command == "init":
             return _init(args)
         return _trust(args) if args.command == "site" else _doctor(args)

@@ -38,6 +38,8 @@ class TransportError(Exception):
 class RunResult:
     code: int
     stdout: str
+    stderr: str = ""
+    timed_out: bool = False
 
 
 Runner = Callable[..., RunResult]   # (argv, timeout) or (argv, timeout, input=bytes) for stdin
@@ -126,10 +128,32 @@ def subprocess_runner(argv: Sequence[str], timeout: float, input: bytes | None =
         done = subprocess.run(list(argv), input=input, stdin=None if input is not None else subprocess.DEVNULL,
                               capture_output=True, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
-        return RunResult(255, "")
+        return RunResult(255, "", "", timed_out=True)
     except OSError:
         return RunResult(255, "")
-    return RunResult(done.returncode, done.stdout.decode(errors="replace"))
+    return RunResult(done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace"))
+
+
+def local_verify_runner(
+    argv: Sequence[str],
+    timeout: float,
+    env: dict[str, str] | None = None,
+) -> RunResult:
+    """Run verify locally inheriting the caller's environment (or ``env`` when provided)."""
+    try:
+        done = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return RunResult(1, "", "", timed_out=True)
+    except OSError as exc:
+        return RunResult(2, "", f"onmysayso verify: error: failed to run command: {type(exc).__name__}\n")
+    return RunResult(done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace"))
 
 
 _ON_HOST_GET = (

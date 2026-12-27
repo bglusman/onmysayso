@@ -16,6 +16,12 @@ def test_hello_roundtrip_and_defaults():
     msg = m.parse_client(hello(capabilities={"audio_out": ["pcm16le"]}))
     assert msg == m.Hello(1, "web-alice", "t0k3n-value", "web", {"audio_out": ["pcm16le"]})
     assert m.parse_client(hello()).capabilities == {}
+    assert m.parse_client(hello()).smoke is None
+    assert "smoke" not in m.to_dict(m.parse_client(hello()))
+    smoke_msg = m.parse_client(hello(smoke=True))
+    assert smoke_msg.smoke is True
+    assert m.to_dict(smoke_msg)["smoke"] is True
+    assert m.parse_client(m.encode(smoke_msg)) == smoke_msg
 
 
 def test_every_message_survives_encode_then_parse():
@@ -65,6 +71,7 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     hello(protocol="1"), hello(protocol=True), hello(device_id="a b"), hello(device_id="x" * 65),
     hello(token=""), hello(token="x" * 257), hello(client_kind="toaster"), hello(capabilities=[]),
     hello(capabilities={"audio_in": "pcm"}),
+    hello(smoke="yes"), hello(smoke=1),
     '{"type":"turn.start","turn_id":"t1","input":"video"}',
     '{"type":"turn.start","turn_id":"t1","input":"text"}',
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"   "}',

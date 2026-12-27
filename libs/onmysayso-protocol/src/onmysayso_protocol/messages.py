@@ -239,6 +239,7 @@ class Hello:
     client_kind: str
     capabilities: dict[str, list[str]] = field(default_factory=dict)
     room: str | None = None
+    smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
     type: str = "hello"
 
 
@@ -419,7 +420,7 @@ ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyTex
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
-                      "room": _opt(_room)}),
+                      "room": _opt(_room), "smoke": _opt(_bool("smoke"))}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),

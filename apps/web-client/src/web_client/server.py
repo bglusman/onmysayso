@@ -167,6 +167,7 @@ class Connection:
         self.device: Device | None = None
         self.caps: dict[str, list[str]] = {}
         self.room: str | None = None
+        self.smoke = False
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -227,11 +228,14 @@ class Connection:
             raise Fatal("unauthorized", "unknown device or wrong token")
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
+        self.smoke = bool(hello.smoke)
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
-            features=["speaker_attestation", "voice_session", *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else [])]
+            features=["speaker_attestation", "voice_session", "smoke_check",
+                      *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
+                      *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else [])]
             if dev.gateway else None))
         if self.cfg.brain is not None:
             self._brain_connected = True
