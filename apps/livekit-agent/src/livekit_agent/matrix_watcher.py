@@ -21,6 +21,7 @@ from livekit_agent import matrix_rtc as rtc_rules
 from livekit_agent.config import Config
 from livekit_agent.matrix_call import CallSession, KeyProvider, MatrixIdentities
 from livekit_agent.matrix_client import MatrixClient, MatrixError
+from livekit_agent.matrix_text import TextChats
 from livekit_agent.matrix_config import ROOM_ID, MatrixConfig, doctor_findings
 
 log = logging.getLogger("livekit_agent.matrix")
@@ -59,9 +60,11 @@ class Watcher:
     def __init__(self, cfg: Config, mcfg: MatrixConfig, client: MatrixClient, build_core: Callable[..., VoiceCore],
                  keys: KeyProvider | None = None, session_factory: Callable[..., CallSession] = CallSession,
                  clock: Callable[[], float] = time.time, cooldown_s: float = COOLDOWN_S,
-                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep, state_path: Path | None = None) -> None:
+                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep, state_path: Path | None = None,
+                 text: TextChats | None = None) -> None:
         self._cfg, self._m, self._c, self._build_core, self._keys = cfg, mcfg, client, build_core, keys
         self._factory, self._clock = session_factory, clock
+        self._text = text
         self._cooldown_s, self._closing, self._sleep = cooldown_s, False, sleep
         self._max_backoff_s = MAX_BACKOFF_S
         self._read_fails: dict[str, int] = {}  # consecutive unreadable passes per room (the retry delay doubles with each)
@@ -123,7 +126,7 @@ class Watcher:
             while True:
                 try:
                     body = await self._c.sync(self._since, 0 if first else self._m.sync_timeout_ms,
-                                              None if self._m.accept_dm_from else self.rooms)
+                                              None if self._m.accept_dm_from else self.rooms, messages=self._text is not None)
                 except MatrixError as e:
                     log.error("sync failed: %s", e)
                     await asyncio.sleep(BACKOFF_S)
@@ -140,6 +143,9 @@ class Watcher:
                     if room_id not in self.rooms and self._m.accept_dm_from:
                         self._load_learned()  # a direct room made by `livekit-agent-matrix dm` is learned from the state file
                     if room_id in self.rooms:
+                        if self._text is not None:  # never the first pass: what was written while we were away stays unanswered
+                            self._text.heard(room_id, ((rooms["join"][room_id] or {}).get("timeline") or {}).get("events") or [],
+                                             None if room_id in self._m.rooms else self._listed)
                         await self.evaluate(room_id)
         finally:
             await self.shutdown()
@@ -297,6 +303,8 @@ class Watcher:
         await self.evaluate(room_id)
 
     async def shutdown(self) -> None:
+        if self._text is not None:
+            await self._text.close()
         self._closing = True
         for session, _ in self._calls.values():
             session.stop.set()

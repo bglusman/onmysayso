@@ -215,10 +215,10 @@ class MatrixClient:
     async def set_display_name(self, user_id: str, name: str) -> None:
         await self._call("set display name", "PUT", self._cs(f"v3/profile/{_q(user_id)}/displayname"), json={"displayname": name})
 
-    async def send_notice(self, room_id: str, text: str) -> None:
+    async def send_notice(self, room_id: str, text: str, *, notify: bool = False) -> None:
         """A plain-text ``m.notice`` (a bot message: clients do not notify on it). Never encrypted: this client has no E2EE."""
         await self._call("send notice", "PUT", self._cs(f"v3/rooms/{_q(room_id)}/send/m.room.message/{secrets.token_hex(8)}"),
-                         json={"msgtype": "m.notice", "body": text})
+                         json={"msgtype": "m.text" if notify else "m.notice", "body": text})
 
     async def create_direct_room(self, invitee: str) -> str:
         """A new direct chat with ``invitee``, created WITHOUT encryption (this client cannot join an encrypted call yet)."""
@@ -229,13 +229,16 @@ class MatrixClient:
             raise MatrixError("create room: no room_id in the reply", 200)
         return room
 
-    async def sync(self, since: str | None, timeout_ms: int, room_ids: tuple[str, ...] | None) -> dict[str, Any]:
+    async def sync(self, since: str | None, timeout_ms: int, room_ids: tuple[str, ...] | None, *,
+                   messages: bool = False) -> dict[str, Any]:
         """One /sync limited to the allowlisted rooms and no timeline: only WHICH rooms changed is used (state is re-read).
         ``room_ids`` None: every room (needed to see an invite to a direct chat that is not on the allowlist yet; the
         timeline and state filters still keep only call and encryption events)."""
         flt = {"presence": {"types": []}, "account_data": {"types": []},
                "room": {"ephemeral": {"types": []}, "account_data": {"types": []},
-                        "timeline": {"limit": 1, "types": ["org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption"]},
+                        "timeline": {"limit": 20 if messages else 1, "types": [
+                            "org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption",
+                            *(("m.room.message", "m.room.encrypted") if messages else ())]},
                         "state": {"types": ["org.matrix.msc3401.call.member", "m.room.encryption"]}}}
         if room_ids is not None:
             flt["room"]["rooms"] = list(room_ids)

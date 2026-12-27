@@ -22,6 +22,8 @@ from livekit_agent.config import CONFIG_ENV
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig, doctor_findings, load_matrix
+from onmysayso_client.core_brain import CoreBrain
+from livekit_agent.matrix_text import TextChats
 from livekit_agent.matrix_watcher import DM_STATE_FILE, Watcher, load_dm_state, save_dm_state
 from livekit_agent.room_agent import build_core, check_recording, export_worker_env
 
@@ -100,8 +102,16 @@ def recording_line(require: bool = False, cfg: Any = None) -> str:
         return f"FAIL {e}"
 
 
+def text_chats(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> TextChats | None:
+    """Typed messages are turns too, when the core is the brain (the other brain has no account to attest)."""
+    if cfg.brain != "core":
+        return None
+    token = secret(cfg.core.token_env) or ""  # build_core has already refused to start without it
+    return TextChats(client, mcfg.user_id, cfg.participants, lambda room: CoreBrain(cfg.core, token, room=room))
+
+
 async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient, path: str | None) -> int:
-    await Watcher(cfg, mcfg, client, build_core, state_path=state_path_for(path)).run()
+    await Watcher(cfg, mcfg, client, build_core, state_path=state_path_for(path), text=text_chats(cfg, mcfg, client)).run()
     return 0
 
 
