@@ -314,7 +314,8 @@ def check_recording(
         )
     if status.enabled:
         return CheckResult("recording", True, f"RAW AUDIO RECORDING: ON ({source}, {scope}, consent = true)")
-    return CheckResult("recording", True, f"RAW AUDIO RECORDING: OFF ({source}; core does not report debug_log)")
+    return CheckResult("recording", True, f"RAW AUDIO RECORDING: OFF ({source}; core does not report debug_log). A service's own "
+                       "debug_audio setting is not seen from here: its journal says ON or OFF")
 
 
 def check_turn_detector(cfg: VerifyConfig) -> CheckResult:

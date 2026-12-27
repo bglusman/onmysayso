@@ -1,0 +1,30 @@
+[Unit]
+Description=On My Say-So ESPHome satellite
+After=network-online.target onmysayso-core.service
+Wants=network-online.target
+
+[Service]
+# Source commit installed: ${commit}
+WorkingDirectory=${app_dir}
+Environment=HA_VENDOR_DIR=${state_dir}/vendor
+# The site file's debug_audio setting. "everyone" records raw audio, with [recording] consent = true in the config.
+Environment=ONMYSAYSO_DEBUG_AUDIO=${debug_audio}
+Environment=ONMYSAYSO_DEBUG_AUDIO_DIR=${state_dir}/raw-audio
+# This device's core token, named by [core] token_env in the config. Mode 0600, written by you.
+EnvironmentFile=-/etc/onmysayso/satellite.env
+ExecStart=${app_dir}/.venv/bin/esphome-satellite --config %d/satellite.toml run
+DynamicUser=yes
+LoadCredential=satellite.toml:${config_path}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+StateDirectory=onmysayso-satellite
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -42,7 +42,7 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     steps = steps_for_host(load_site(site_file), manifests, "h", ["core"])
     ids = [s.id for s in steps]
     assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/source", "core/venv", "core/etc-dir", "core/device-token",
-                   "core/household-inputs", "core/household", "core/unit"]
+                   "core/household-inputs", "core/household", "core/timezone", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
     assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/onmysayso/household.json" in unit.params["content"] and "${" not in unit.params["content"]
     assert next(s for s in steps if s.kind == "tree").params["commit"] == "a" * 40
@@ -326,6 +326,9 @@ def test_every_committed_manifest_builds_an_install_plan_with_every_placeholder_
     from onmysayso_infra.site import load_site
     manifests = load_manifests(PATHS)
     given = {"core": 'commit = "' + "a" * 40 + '"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n',
+             "atom-echo-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.31"\n',
+             "voice-pe-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.30"\n',
+             "esphome-satellite": 'commit = "' + "a" * 40 + '"\n',
              "livekit-sfu": 'node_ip = "192.0.2.10"\n', "matrix-homeserver": 'server_name = "example.org"\n'}
     site_file = tmp_path / "site.toml"
     body = 'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'

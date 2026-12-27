@@ -21,3 +21,8 @@ def test_the_example_is_valid():
 def test_problems_are_named(sections, problem):
     with pytest.raises(ConfigError, match=problem.replace("[", r"\[")):
         config(**sections)
+
+
+def test_the_voice_activity_model_is_looked_for_where_the_service_keeps_models(monkeypatch, tmp_path):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path))
+    assert config().vad_model == tmp_path / "silero-vad" / "silero_vad.onnx"

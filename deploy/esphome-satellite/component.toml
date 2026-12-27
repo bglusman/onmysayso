@@ -1,0 +1,96 @@
+# Manifest (schema 2) for the ESPHome voice satellite adapter (apps/esphome-satellite): Home Assistant Voice PE and similar devices.
+schema = 2
+id = "esphome-satellite"
+version = "1.0.0"
+summary = "Connects one ESPHome voice device to the core"
+
+[[config]]
+key = "commit"
+type = "git-sha"
+required = true
+doc = "full 40-character git sha of the repository commit to install"
+[[config]]
+key = "app_dir"
+type = "path"
+default = "/opt/onmysayso-satellite"
+doc = "where the pinned source tree is unpacked and its virtualenv is built"
+[[config]]
+key = "tools_dir"
+type = "path"
+default = "/opt/onmysayso-tools"
+doc = "a small virtualenv that holds the pinned uv (shared with the core)"
+[[config]]
+key = "uv_version"
+type = "string"
+default = "0.14.0"
+doc = "uv version installed into tools_dir"
+[[config]]
+key = "config_path"
+type = "path"
+default = "/etc/onmysayso/satellite.toml"
+doc = "the satellite's own config file (see apps/esphome-satellite/config.example.toml); you write it, the installer only reads it"
+[[config]]
+key = "state_dir"
+type = "path"
+default = "/var/lib/onmysayso-satellite"
+doc = "voice detector and voice matching models (under vendor/) and voice profiles; must equal the unit's StateDirectory"
+
+[[config]]
+key = "debug_audio"
+type = "enum"
+values = ["off", "everyone"]
+default = "off"
+doc = "DEBUG RAW AUDIO: \"everyone\" saves the sound of everyone who speaks to this device, children and guests too, for 7 days under state_dir/raw-audio. The config file must also say [recording] consent = true, or the satellite will not start. Every start says RAW AUDIO RECORDING: ON or OFF."
+[[health]]
+name = "config-file"
+title = "Satellite config exists"
+kind = "file"
+path = "${config_path}"
+non_empty = true
+hint = "Write the satellite config on the host."
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "python3-pip", "ca-certificates", "tar", "libportaudio2", "libsndfile1"]]
+check = ["dpkg", "-s", "python3-venv", "python3-pip", "ca-certificates", "libportaudio2", "libsndfile1"]
+undo = "none"
+leaves_behind = "the apt packages it installed"
+timeout = 600
+[[install]]
+id = "tools-venv"
+kind = "run"
+argv = ["python3", "-m", "venv", "${tools_dir}"]
+check = ["test", "-x", "${tools_dir}/bin/pip"]
+undo = "none"
+leaves_behind = "tools_dir, which the core also uses"
+after = ["apt"]
+[[install]]
+id = "uv"
+kind = "run"
+argv = ["${tools_dir}/bin/pip", "install", "--quiet", "uv==${uv_version}"]
+check = ["sh", "-c", "[ \"$(\"$1\" --version | cut -d' ' -f2)\" = \"$2\" ]", "sh", "${tools_dir}/bin/uv", "${uv_version}"]
+undo = "none"
+leaves_behind = "uv inside tools_dir"
+timeout = 600
+after = ["tools-venv"]
+[[install]]
+id = "source"
+kind = "tree"
+dest = "${app_dir}"
+commit = "${commit}"
+[[install]]
+id = "venv"
+kind = "run"
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "esphome-satellite"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+check = ["sh", "-c", "[ \"$(cat \"$1\" 2>/dev/null)\" = \"$2\" ]", "sh", "${app_dir}/.venv/.synced-commit", "${commit}"]
+undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
+creates = ["${app_dir}/.venv"]
+timeout = 1800
+after = ["uv", "source"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "onmysayso-esphome-satellite.service"
+content_file = "onmysayso-esphome-satellite.service.tmpl"
+after = ["venv"]

@@ -13,6 +13,7 @@ import os
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,7 @@ class Config:
     reply_target_max_words: int = 40   # core engine: a spoken reply aims to stay under this (a ceiling, never padded to reach it)
     reply_absolute_max_words: int | None = None  # the hard cap on a spoken reply; None = target + 8
     reply_detail_max_words: int = 75   # the target when the user asks for detail, everything, or a story
+    turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
     extras: dict[str, Any] = field(default_factory=dict)
 
     def wake_mode_for(self, room: str) -> str:
@@ -198,6 +200,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if not phrases:
         errors.append("[agent] wake_phrases must list at least one phrase")
     wake_idle = number(agent, "wake_idle_s", "[agent] wake_idle_s", 20.0, float, errors, positive=True)
+    turn_detector = parse_turn_detector_settings(agent, "[agent]", errors)
     target_words = number(agent, "reply_target_max_words", "[agent] reply_target_max_words", 40, int, errors, positive=True)
     detail_words = number(agent, "reply_detail_max_words", "[agent] reply_detail_max_words", 75, int, errors, positive=True)
     for key, value in (("reply_target_max_words", target_words), ("reply_detail_max_words", detail_words)):
@@ -254,7 +257,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
-        reply_detail_max_words=detail_words, stream_first_sentence=stream_first)
+        reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
+        turn_detector=turn_detector)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

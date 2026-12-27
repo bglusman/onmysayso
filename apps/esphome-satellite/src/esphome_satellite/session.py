@@ -17,8 +17,9 @@ from onmysayso_client.recording import records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport.core import PersonPicker
-from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup, recording_banner, recording_env
+from onmysayso_voice.transport.raw_audio import expire_at_startup, recording_banner, recording_dirs, recording_env
 from onmysayso_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
 from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
@@ -77,7 +78,7 @@ class Session:
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
-        self._recordings = env.get(DIR_ENV) or cfg.recording.dir or None  # turned off, what was recorded still expires
+        self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
         log.warning("%s", recording_banner(recorder is not None, env))
@@ -92,10 +93,14 @@ class Session:
             picker = CeilingPicker(picker, cfg)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
+        try:
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+        except TurnDetectorError as exc:
+            raise ConfigError(str(exc)) from exc
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
-            brain=self._brain, policy=policy, vad_factory=vad_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
+            brain=self._brain, policy=policy, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
             person_picker=picker, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
@@ -153,7 +158,8 @@ class Session:
 
     async def _expire_recordings(self) -> None:
         while True:
-            await asyncio.to_thread(expire_at_startup, self._recordings)
+            for directory in self._recordings:
+                await asyncio.to_thread(expire_at_startup, directory)
             await asyncio.sleep(PRUNE_S)
 
     async def run(self) -> None:

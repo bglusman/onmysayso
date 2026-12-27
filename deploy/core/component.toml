@@ -61,6 +61,11 @@ type = "env-name"
 default = "none"
 doc = "name of the variable holding a Home Assistant access token (or none), in /etc/onmysayso/secrets.env (mode 0600). Setting or changing it turns dry_run off so the core really controls the home; a hand-set dry_run = true afterwards is kept. Returning it to none removes the name the installer added and restores dry_run = true. An existing ha.url is kept unless ha_url differs from the default"
 [[config]]
+key = "timezone"
+type = "string"
+default = "none"
+doc = "the household's time zone, such as America/New_York; the core tells and schedules time in it. The word none leaves the host's own setting (often UTC on a new container)"
+[[config]]
 key = "device_id"
 type = "string"
 default = "owner-device"
@@ -215,11 +220,19 @@ creates = ["${config_path}", "/etc/onmysayso/household.applied"]
 restore = ["${config_path}", "/etc/onmysayso/household.applied"]
 after = ["device-token", "household-inputs"]
 [[install]]
+id = "timezone"
+kind = "run"
+argv = [["sh", "-c", "[ \"$1\" = none ] || { test -f \"/usr/share/zoneinfo/$1\" && ln -sfn \"/usr/share/zoneinfo/$1\" /etc/localtime && printf '%s\\n' \"$1\" > /etc/timezone; }", "sh", "${timezone}"]]
+check = ["sh", "-c", "[ \"$1\" = none ] || [ \"$(readlink /etc/localtime)\" = \"/usr/share/zoneinfo/$1\" ]", "sh", "${timezone}"]
+undo = "none"
+leaves_behind = "the host's time zone"
+after = ["apt"]
+[[install]]
 id = "unit"
 kind = "unit"
 name = "onmysayso-core.service"
 content_file = "onmysayso-core.service.tmpl"
 env_file = "/etc/onmysayso/secrets.env"
 env_names = ["${llm_api_key_env}", "${ha_token_env}"]
-after = ["venv", "household"]
+after = ["venv", "household", "timezone"]
 

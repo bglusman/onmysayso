@@ -804,7 +804,11 @@ class VoiceCore:
                     ov.later.append(self._spoken)
                 silence = getattr(seg, "end_silence_ms", [])
                 for index, utt in enumerate(done):
-                    offer(utt, silence[index] if index < len(silence) else 0, cutting)
+                    quiet = silence[index] if index < len(silence) else 0
+                    # Numbers only, so two turn detectors can be compared in real use.
+                    log.info("utterance ended: %.1fs long, after %d ms of quiet, detector %s", len(utt) / 2 / SAMPLE_RATE, quiet,
+                             getattr(getattr(seg, "_turn_detector", None), "name", "?"))
+                    offer(utt, quiet, cutting)
                 if done or not seg.speaking:  # too short to be an utterance, or handed on: the next one starts afresh
                     ov, voice.ms = _Overlap(self._spoken if seg.speaking and played_ms is not None else None), 0
                 talk = self._spoken.talk

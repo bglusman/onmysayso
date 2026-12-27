@@ -508,3 +508,10 @@ def test_a_directory_under_an_unknown_user_is_not_a_crash():
 def test_recording_into_an_unknown_users_directory_is_refused_at_start():
     with pytest.raises(ConfigError, match="nobody has"):
         config(recording={"enabled": True, "consent": True, "dir": "~no-such-user/x"})
+
+
+def test_the_installers_debug_audio_setting_records_everyone_but_consent_stays_in_the_file():
+    cfg = config()
+    env = recording_env(cfg.recording, {"ONMYSAYSO_DEBUG_AUDIO": "everyone", "ONMYSAYSO_DEBUG_AUDIO_DIR": "/var/x"})
+    assert (env["ONMYSAYSO_RAW_AUDIO_DIR"], env["ONMYSAYSO_RAW_AUDIO_ACCOUNT"]) == ("/var/x", "*")
+    assert "ONMYSAYSO_RAW_AUDIO_DIR" not in recording_env(cfg.recording, {"ONMYSAYSO_DEBUG_AUDIO": "off"})

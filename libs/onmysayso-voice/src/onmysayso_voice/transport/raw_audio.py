@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 RECORDING_KEYS = frozenset({"enabled", "consent", "dir", "account"})
 RETENTION_S = 7 * 86400
 DIR_ENV, ACCOUNT_ENV = "ONMYSAYSO_RAW_AUDIO_DIR", "ONMYSAYSO_RAW_AUDIO_ACCOUNT"
+DEBUG_ENV, DEBUG_DIR_ENV = "ONMYSAYSO_DEBUG_AUDIO", "ONMYSAYSO_DEBUG_AUDIO_DIR"
 EVERYONE = "*"  # as the account: whoever speaks here, children and guests included. For a household that debugs together
 
 
@@ -82,10 +83,18 @@ def recording_settings(section: Mapping[str, Any], errors: list[str]) -> Recordi
 
 
 def recording_env(settings: RecordingSettings, environ: Mapping[str, str]) -> Mapping[str, str]:
-    """``environ`` with the file's recording settings in it. What the environment already says wins, so one run can be changed."""
+    """``environ`` with the file's recording settings in it. What the environment already says wins, so one run can be changed.
+    The installer's ``debug_audio = "everyone"`` arrives as DEBUG_ENV and DEBUG_DIR_ENV; consent still comes from the file."""
+    if environ.get(DEBUG_ENV) == "everyone" and not environ.get(DIR_ENV) and not environ.get(ACCOUNT_ENV):
+        return {**environ, DIR_ENV: environ.get(DEBUG_DIR_ENV) or settings.dir, ACCOUNT_ENV: EVERYONE}
     if not settings.enabled or environ.get(DIR_ENV) or environ.get(ACCOUNT_ENV):
         return environ
     return {**environ, DIR_ENV: settings.dir, ACCOUNT_ENV: settings.account}
+
+
+def recording_dirs(settings: RecordingSettings, environ: Mapping[str, str]) -> list[str]:
+    """Everywhere this setup may have recorded, whether or not it records now: what is there still expires."""
+    return list(dict.fromkeys(d for d in (environ.get(DIR_ENV), settings.dir, environ.get(DEBUG_DIR_ENV)) if d))
 
 
 def recording_banner(on: bool, environ: Mapping[str, str]) -> str:

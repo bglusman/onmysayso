@@ -46,6 +46,7 @@ yield_to_calls = true                 # close this microphone and stop talking w
 # turn_detector = "silence"           # "silence" (default) or "voxturn" (opt-in; weights & code CC BY-NC 4.0, non-commercial use only)
 # voxturn_model_dir = "~/.local/share/onmysayso/models/voxturn"  # required when turn_detector = "voxturn"; never downloaded
 # turn_detector_eot_threshold = 0.8   # EOT probability threshold (0..1) when turn_detector = "voxturn"
+# turn_detector_min_silence_ms = 200  # the model is first asked after this much quiet (at most 450)
 
 [echo]
 # "mute":     does not listen while it speaks (always safe; you cannot interrupt by voice, but the s key works).

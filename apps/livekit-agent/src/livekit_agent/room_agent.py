@@ -13,6 +13,7 @@ from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
 from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
 from onmysayso_voice.transport.raw_audio import RecordingStatus
 
 from onmysayso_client.core_brain import CoreBrain
@@ -78,6 +79,10 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     voice_gate = voice_gate_for(cfg)
     # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
     gate = WakeGate(TranscriptWakeDetector(cfg.wake_phrases), mode=cfg.wake_mode_for(room), idle_s=cfg.wake_idle_s)
+    try:
+        segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+    except TurnDetectorError as exc:
+        raise ConfigError(str(exc)) from exc
     if cfg.brain == "core":
         if cfg.core is None:
             raise ConfigError("[agent] brain = 'core' requires the [core] section")
@@ -118,7 +123,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive")
         return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, guard_s=cfg.echo_guard_s,
-                         drain_timeout_s=cfg.playout_timeout_s, keep_history=False,
+                         drain_timeout_s=cfg.playout_timeout_s, keep_history=False, segmenter_factory=segmenter_factory,
                          raw_audio_dir=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_DIR"),
                          raw_audio_account=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_ACCOUNT"),
                          game_timeout_s=timeout_s, policy=policy, wake_gate=gate,
@@ -130,7 +135,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
-                     drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, barge_words=cfg.barge_in_min_words,
+                     drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, segmenter_factory=segmenter_factory, barge_words=cfg.barge_in_min_words,
                      barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
                      barge_pause=cfg.barge_in_pause)
 

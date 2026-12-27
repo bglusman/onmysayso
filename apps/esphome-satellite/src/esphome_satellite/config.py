@@ -12,10 +12,11 @@ from typing import Any
 
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
 from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
-from onmysayso_voice.speakerid.embedders import MODELS
+from onmysayso_voice.speakerid.embedders import MODELS, vendor_dir
 from onmysayso_voice.speakerid.picker import SENSITIVITY
 from onmysayso_voice.speakerid.policy import ROLE_TIER, Role, Tier
 from onmysayso_voice.transport import Speaker
+from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
 
 CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
 DEFAULT_PATH = "~/.config/onmysayso/esphome-satellite.toml"
@@ -30,7 +31,8 @@ _KEYS = {
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
-                  "barge_in", "barge_in_ms", "barge_in_min_words"},
+                  "barge_in", "barge_in_ms", "barge_in_min_words",
+                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -95,6 +97,7 @@ class Config:
     stream_first_sentence: bool
     people: People | None
     speaker: str | None  # an output of this computer that speaks in place of the device
+    turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
     recording: RecordingSettings = field(default_factory=RecordingSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
 
@@ -260,6 +263,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
                       "so the reply would interrupt itself")
     barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
+    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
         words[key] = number(reply, key, f"[reply] {key}", default, int, errors, positive=True)
@@ -273,8 +277,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
         audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=stt,
         stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
         tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, vad_gain_db=gain,
-        vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
+        vad_model=Path(str(listening.get("models_dir") or vendor_dir())).expanduser() / "silero-vad" / "silero_vad.onnx",
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
+        turn_detector=turn_detector,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
         unknown_ceiling=Tier[ceiling.upper()])

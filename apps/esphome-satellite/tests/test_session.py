@@ -600,3 +600,14 @@ async def test_a_reply_that_was_stopped_ends_only_when_the_device_says_so_and_no
         await t.play(pcm, 24000)
         await t.drain()
         assert dev.heard == [pcm]  # the late report of the first did not end the second
+
+
+async def test_debug_audio_turned_off_still_expires_what_it_recorded(tmp_path):
+    Recorder(str(tmp_path / "debug"), "*").close()
+    (call,) = (tmp_path / "debug").iterdir()
+    os.utime(call, (time.time() - RETENTION_S - 60,) * 2)
+    env = {"ONMYSAYSO_DEBUG_AUDIO": "off", "ONMYSAYSO_DEBUG_AUDIO_DIR": str(tmp_path / "debug"), "ESP_TOKEN": "x"}
+    s = Session(config(), environ=env, brain=Brain(), vad_factory=EnergyVad)
+    keeper = asyncio.create_task(s._expire_recordings())
+    await until(lambda: not call.exists())
+    keeper.cancel()

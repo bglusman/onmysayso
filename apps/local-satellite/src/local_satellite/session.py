@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import os
 import time
@@ -18,11 +17,10 @@ from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
-    BargeIn, Brain, MuteWhilePlaying, Segmenter, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
+    BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
 )
-from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_env
-from onmysayso_voice.turn_detector import StreamingTurnDetector
-from onmysayso_voice.voxturn import VOXTURN_LICENSE, make_voxturn_factory
+from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_dirs, recording_env
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
 from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -69,18 +67,6 @@ def silero_model(cfg: Config) -> Path:
     if not path.exists():
         raise ConfigError(f"the voice activity model is not at {path} (see the README, Models)")
     return path
-
-
-def build_turn_detector_factory(cfg: Config) -> Callable[[], StreamingTurnDetector] | None:
-    if cfg.turn_detector == "silence":
-        return None
-    model_dir = cfg.voxturn_model_dir
-    if model_dir is None or not model_dir.is_dir():
-        raise ConfigError(
-            f"the VoxTurn model directory is not at {model_dir} "
-            f"({VOXTURN_LICENSE}; weights are never downloaded automatically)"
-        )
-    return make_voxturn_factory(model_dir)
 
 
 def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bool:
@@ -142,18 +128,10 @@ class Session:
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
         checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
-        turn_factory = build_turn_detector_factory(cfg)
-        if turn_factory is not None:
-            # Preload and warm up before entering the live audio loop so the first speaker does not stall it.
-            try:
-                turn_factory()
-            except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
-                raise ConfigError(str(exc)) from exc
-        segmenter_factory = (
-            functools.partial(Segmenter, turn_detector_factory=turn_factory, eot_threshold=cfg.turn_detector_eot_threshold)
-            if turn_factory is not None
-            else Segmenter
-        )
+        try:  # loaded and warmed up now, so that the first speaker does not wait for it
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+        except TurnDetectorError as exc:
+            raise ConfigError(str(exc)) from exc
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
@@ -164,7 +142,7 @@ class Session:
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
-        self._recordings = env.get(DIR_ENV) or cfg.recording.dir or None  # turned off, what was recorded still expires
+        self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
         self._ready = asyncio.Event()  # announcements can be spoken
         self.muted = False
         self.in_call = False
@@ -329,7 +307,8 @@ class Session:
     async def _expire_recordings(self) -> None:
         while True:
             await asyncio.sleep(PRUNE_S)
-            await asyncio.to_thread(expire_at_startup, self._recordings)
+            for directory in self._recordings:
+                await asyncio.to_thread(expire_at_startup, directory)
 
     async def run(self) -> None:
         keepers = [asyncio.create_task(self._stay_connected()), asyncio.create_task(self._expire_recordings())]

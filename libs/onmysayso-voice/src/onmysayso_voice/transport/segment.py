@@ -22,7 +22,7 @@ FRAME_BYTES = SAMPLE_RATE * FRAME_MS // 1000 * 2
 LEAD_MS = 450
 # Bounds for detectors opted into off-loop scoring (``is_slow = True``).
 SLOW_QUEUE_FRAMES = 1024  # bounded pending-audio buffer per speaker (~30.7 s / ~960 KiB at 30 ms/frame); overflow falls back to silence
-SLOW_MAX_HOLD_MS = 1500  # max trailing-silence ms a slow detector's hold may delay turn end (floor: hang_ms)
+SLOW_MAX_HOLD_MS = 3990  # max trailing-silence ms a slow detector's hold may delay turn end (floor: hang_ms)
 SLOW_CALL_TIMEOUT_S = 1.0  # max wall time for one slow push_frame/reset call before treating it as hung
 
 
@@ -267,7 +267,7 @@ class Segmenter:
     speaker leaves to stop the worker thread.
     """
 
-    def __init__(self, vad: VoiceActivity, *, hang_ms: int = 600, min_ms: int = 240, max_s: float = 15.0,
+    def __init__(self, vad: VoiceActivity, *, hang_ms: int = 600, min_ms: int = 240, max_s: float = 30.0,
                  lead_ms: int = LEAD_MS,
                  turn_detector_factory: Callable[[], StreamingTurnDetector] | None = None,
                  eot_threshold: float = 0.5) -> None:
