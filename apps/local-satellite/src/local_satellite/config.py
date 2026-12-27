@@ -18,11 +18,13 @@ from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSetting
 from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import Speaker
+from onmysayso_voice.voxturn import VOXTURN_DEFAULT_EOT_THRESHOLD, VOXTURN_LICENSE
 from local_satellite.echo import ECHO_MODES
 
 CONFIG_ENV = "LOCAL_SATELLITE_CONFIG"
 DEFAULT_PATH = "~/.config/onmysayso/satellite.toml"
 WAKE_MODES = ("acoustic", "transcript", "off")
+TURN_DETECTORS = ("silence", "voxturn")
 DEFAULT_MODELS = "~/.local/share/onmysayso/models"
 _KEYS = {
     "device": {"input", "output"},
@@ -32,7 +34,7 @@ _KEYS = {
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
-                  "yield_to_calls", "ignore_apps"},
+                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
 }
@@ -80,6 +82,9 @@ class Config:
     stream_first_sentence: bool
     yield_to_calls: bool  # close the microphone while another app uses one
     ignore_apps: tuple[str, ...]  # apps that may use one without that, by name
+    turn_detector: str = "silence"  # "silence" (default) or "voxturn" (opt-in; CC BY-NC 4.0, non-commercial use only)
+    voxturn_model_dir: Path | None = None
+    turn_detector_eot_threshold: float = VOXTURN_DEFAULT_EOT_THRESHOLD
     recording: RecordingSettings = field(default_factory=RecordingSettings)
 
     def speaker(self) -> Speaker:
@@ -152,6 +157,30 @@ def parse_config(raw: dict[str, Any]) -> Config:
     score = number(listening, "score", "[listening] score", 2.0, float, errors, positive=True)
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
+    turn_detector = _choice(listening, "turn_detector", "[listening] turn_detector", TURN_DETECTORS, "silence", errors)
+    eot_threshold = number(
+        listening,
+        "turn_detector_eot_threshold",
+        "[listening] turn_detector_eot_threshold",
+        VOXTURN_DEFAULT_EOT_THRESHOLD,
+        float,
+        errors,
+        positive=True,
+    )
+    if eot_threshold > 1.0:
+        errors.append("[listening] turn_detector_eot_threshold must be between 0 and 1")
+    raw_voxturn_dir = listening.get("voxturn_model_dir")
+    voxturn_model_dir: Path | None = None
+    if raw_voxturn_dir is not None:
+        if isinstance(raw_voxturn_dir, str) and raw_voxturn_dir.strip():
+            voxturn_model_dir = Path(raw_voxturn_dir.strip()).expanduser()
+        else:
+            errors.append("[listening] voxturn_model_dir must be a non-empty local directory path")
+    if turn_detector == "voxturn" and voxturn_model_dir is None:
+        errors.append(
+            f"[listening] turn_detector = \"voxturn\" ({VOXTURN_LICENSE}) requires [listening] voxturn_model_dir "
+            "pointing to a local directory with the model weights and voxturn code (never downloaded)"
+        )
     calls = flag(listening, "yield_to_calls", "[listening] yield_to_calls", True, errors)
     raw_ignored = listening.get("ignore_apps", [])
     if not isinstance(raw_ignored, list) or not all(isinstance(name, str) and name.strip() for name in raw_ignored):
@@ -184,7 +213,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
-        ignore_apps=ignored, recording=recording)
+        ignore_apps=ignored, turn_detector=turn_detector, voxturn_model_dir=voxturn_model_dir,
+        turn_detector_eot_threshold=eot_threshold, recording=recording)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

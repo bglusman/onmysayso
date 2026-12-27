@@ -6,17 +6,37 @@ from satfakes import config
 
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.voxturn import VOXTURN_LICENSE
 from local_satellite import __main__ as cli
 from local_satellite.config import load_config, parse_config
+from local_satellite.session import build_turn_detector_factory
 
 EXAMPLE = Path(__file__).parents[1] / "config.example.toml"
 
 
 def test_the_example_is_valid_and_has_the_safe_defaults():
     cfg = load_config(EXAMPLE)
-    assert (cfg.wake, cfg.echo) == ("acoustic", "mute")
+    assert (cfg.wake, cfg.echo, cfg.turn_detector, cfg.voxturn_model_dir) == ("acoustic", "mute", "silence", None)
     minimal = config()
-    assert (minimal.wake, minimal.echo, minimal.tone) == ("acoustic", "mute", True)
+    assert (minimal.wake, minimal.echo, minimal.tone, minimal.turn_detector) == ("acoustic", "mute", True, "silence")
+    assert build_turn_detector_factory(minimal) is None
+
+
+def test_voxturn_is_opt_in_states_license_and_needs_local_dir(tmp_path: Path):
+    with pytest.raises(ConfigError, match=r"CC BY-NC 4\.0"):
+        config(listening={"turn_detector": "voxturn"})
+    with pytest.raises(ConfigError, match="turn_detector_eot_threshold"):
+        config(listening={"turn_detector_eot_threshold": 1.5})
+    missing_cfg = config(listening={"turn_detector": "voxturn", "voxturn_model_dir": str(tmp_path / "missing")})
+    with pytest.raises(ConfigError, match=r"CC BY-NC 4\.0"):
+        build_turn_detector_factory(missing_cfg)
+    model_dir = tmp_path / "voxturn"
+    model_dir.mkdir()
+    ok_cfg = config(listening={"turn_detector": "voxturn", "voxturn_model_dir": str(model_dir), "turn_detector_eot_threshold": 0.75})
+    assert ok_cfg.turn_detector == "voxturn"
+    assert ok_cfg.turn_detector_eot_threshold == 0.75
+    assert build_turn_detector_factory(ok_cfg) is not None
+    assert "CC BY-NC 4.0" in VOXTURN_LICENSE
 
 
 def test_who_the_room_belongs_to_must_be_said_and_is_shown():
@@ -42,6 +62,61 @@ def test_every_problem_is_listed_at_once_and_a_typo_is_one():
         assert part in str(e.value)
 
 
+def test_session_wires_voxturn_factory_and_preloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from satfakes import Brain, FakeRoom, LoudWake, Stt, Tts
+
+    from onmysayso_voice.transport import EnergyVad, Segmenter
+    from onmysayso_voice.turn_detector import SilenceHangDetector
+    from local_satellite import session as sess_mod
+
+    # Default silence mode leaves VoiceCore on plain Segmenter.
+    plain = sess_mod.Session(
+        config(), FakeRoom(), environ={}, spotter=LoudWake(), stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
+    )
+    assert plain.core._segmenter_factory is Segmenter
+
+    model_dir = tmp_path / "voxturn"
+    model_dir.mkdir()
+    calls = 0
+
+    def fake_factory():
+        nonlocal calls
+        calls += 1
+        return SilenceHangDetector()
+
+    monkeypatch.setattr(sess_mod, "build_turn_detector_factory", lambda cfg: fake_factory)
+    vox_cfg = config(listening={"turn_detector": "voxturn", "voxturn_model_dir": str(model_dir), "turn_detector_eot_threshold": 0.72})
+    vox = sess_mod.Session(
+        vox_cfg, FakeRoom(), environ={}, spotter=LoudWake(), stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
+    )
+    assert calls == 1  # preloaded at startup before entering the live audio loop
+    seg_factory = vox.core._segmenter_factory
+    assert seg_factory.func is Segmenter  # type: ignore[attr-defined]
+    assert seg_factory.keywords["turn_detector_factory"] is fake_factory  # type: ignore[attr-defined]
+    assert seg_factory.keywords["eot_threshold"] == 0.72  # type: ignore[attr-defined]
+
+
 def test_the_command_line_reports_a_bad_config_without_a_traceback(tmp_path, capsys):
     assert cli.main(["--config", str(tmp_path / "none.toml"), "run"]) == 2
     assert "config.example.toml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("exc_cls", [AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError])
+def test_session_wraps_voxturn_preload_errors_in_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc_cls):
+    from satfakes import Brain, FakeRoom, LoudWake, Stt, Tts
+
+    from onmysayso_voice.transport import EnergyVad
+    from local_satellite import session as sess_mod
+
+    model_dir = tmp_path / "voxturn"
+    model_dir.mkdir()
+
+    def boom_factory():
+        raise exc_cls("preload boom")
+
+    monkeypatch.setattr(sess_mod, "build_turn_detector_factory", lambda cfg: boom_factory)
+    vox_cfg = config(listening={"turn_detector": "voxturn", "voxturn_model_dir": str(model_dir)})
+    with pytest.raises(ConfigError, match="preload boom"):
+        sess_mod.Session(
+            vox_cfg, FakeRoom(), environ={}, spotter=LoudWake(), stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
+        )

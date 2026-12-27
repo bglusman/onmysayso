@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -17,9 +18,11 @@ from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
-    BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
+    BargeIn, Brain, MuteWhilePlaying, Segmenter, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
 )
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_env
+from onmysayso_voice.turn_detector import StreamingTurnDetector
+from onmysayso_voice.voxturn import VOXTURN_LICENSE, make_voxturn_factory
 from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -66,6 +69,18 @@ def silero_model(cfg: Config) -> Path:
     if not path.exists():
         raise ConfigError(f"the voice activity model is not at {path} (see the README, Models)")
     return path
+
+
+def build_turn_detector_factory(cfg: Config) -> Callable[[], StreamingTurnDetector] | None:
+    if cfg.turn_detector == "silence":
+        return None
+    model_dir = cfg.voxturn_model_dir
+    if model_dir is None or not model_dir.is_dir():
+        raise ConfigError(
+            f"the VoxTurn model directory is not at {model_dir} "
+            f"({VOXTURN_LICENSE}; weights are never downloaded automatically)"
+        )
+    return make_voxturn_factory(model_dir)
 
 
 def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bool:
@@ -127,10 +142,22 @@ class Session:
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
         checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
+        turn_factory = build_turn_detector_factory(cfg)
+        if turn_factory is not None:
+            # Preload and warm up before entering the live audio loop so the first speaker does not stall it.
+            try:
+                turn_factory()
+            except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
+                raise ConfigError(str(exc)) from exc
+        segmenter_factory = (
+            functools.partial(Segmenter, turn_detector_factory=turn_factory, eot_threshold=cfg.turn_detector_eot_threshold)
+            if turn_factory is not None
+            else Segmenter
+        )
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
-            synthesizer=voice, brain=brain, policy=gated, vad_factory=vad_factory, keep_history=False, guard_s=cfg.guard_s,
+            synthesizer=voice, brain=brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
             raw_audio_dir=env.get(DIR_ENV) if self.recording else None,
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording else None, wake_gate=self.wake_gate,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,

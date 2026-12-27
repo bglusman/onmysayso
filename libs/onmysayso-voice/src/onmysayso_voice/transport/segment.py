@@ -239,7 +239,7 @@ class _SlowDetectorWorker:
                 self._in_flight_since = None
                 if self._stop or self._failed is not None:
                     return
-                if batch_epoch == self._epoch and batch_silence_id != 0:
+                if batch_epoch == self._epoch and batch_silence_id != 0 and not sig.undecided:
                     self._results.append((batch_epoch, batch_silence_id, sig))
 
 
@@ -395,6 +395,8 @@ class Segmenter:
             sig = det.push_frame(frame, is_speech=is_speech, silence_ms=silence_ms, utterance=utterance)
             if not isinstance(sig, TurnSignal):
                 raise TypeError(f"expected TurnSignal, got {type(sig).__name__}")
+            if sig.undecided:
+                return self._fallback.push_frame(frame, is_speech=is_speech, silence_ms=silence_ms)
             return sig
         except Exception as exc:  # noqa: BLE001 - an opt-in detector must never kill the speaker's audio loop
             self._fallback_to_silence(_detector_name(det), "push_frame", exc)

@@ -57,6 +57,7 @@ class TurnSignal:
     interrupt: float | None = None
     is_speech: float | None = None
     elapsed_ms: float = 0.0
+    undecided: bool = False  # no opinion yet: never counts as "wait", so the silence rule still ends the turn
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "end_of_turn", _check_prob("end_of_turn", self.end_of_turn))

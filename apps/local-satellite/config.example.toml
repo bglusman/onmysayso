@@ -43,6 +43,9 @@ yield_to_calls = true                 # close this microphone and stop talking w
 # ignore_apps = ["Audio Hijack"]     # apps that may use a microphone without that; the name is the one shown after ON A CALL
 # threshold = 0.15                    # wake sensitivity: lower wakes more easily (and more often by mistake)
 # models_dir = "~/.local/share/onmysayso/models"  # holds kws/ and silero-vad/ (see the README, Models)
+# turn_detector = "silence"           # "silence" (default) or "voxturn" (opt-in; weights & code CC BY-NC 4.0, non-commercial use only)
+# voxturn_model_dir = "~/.local/share/onmysayso/models/voxturn"  # required when turn_detector = "voxturn"; never downloaded
+# turn_detector_eot_threshold = 0.8   # EOT probability threshold (0..1) when turn_detector = "voxturn"
 
 [echo]
 # "mute":     does not listen while it speaks (always safe; you cannot interrupt by voice, but the s key works).

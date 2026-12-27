@@ -20,10 +20,11 @@ from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
 from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
+from onmysayso_voice.voxturn import VOXTURN_LICENSE
 from local_satellite.audio_io import DeviceNotFound, Resampler, SoundDeviceBackend, find_device
 from local_satellite.config import Config, load_config
 from local_satellite.other_apps import microphone_user
-from local_satellite.session import CORE_PROBLEMS, Session, build_spotter, recording_check, silero_model
+from local_satellite.session import CORE_PROBLEMS, Session, build_spotter, build_turn_detector_factory, recording_check, silero_model
 
 log = logging.getLogger("local_satellite")
 
@@ -127,6 +128,8 @@ async def check(cfg: Config) -> int:
             report(False, str(e))
     for what in (lambda: f"wake word: {cfg.wake}" if build_spotter(cfg) or cfg.wake != "acoustic" else "",
                  lambda: silero_model(cfg) and "voice activity model",
+                 lambda: (f"turn detector: voxturn ({VOXTURN_LICENSE}) at {cfg.voxturn_model_dir} (directory checked; model not loaded)"
+                          if build_turn_detector_factory(cfg) is not None else "turn detector: silence"),
                  lambda: "recording is ON" if recording_check(cfg) else "recording is off"):
         try:
             report(True, str(what()))
@@ -183,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.wake != "acoustic":
             print({"off": "WAKE WORD OFF: it answers everything it hears.",
                    "transcript": "TRANSCRIPT WAKE: everything said here is sent to the speech-to-text server."}[cfg.wake])
+        if cfg.turn_detector == "voxturn":
+            print(f"TURN DETECTOR: voxturn ({VOXTURN_LICENSE}) from {cfg.voxturn_model_dir}")
         print("Keys: m mute, s stop talking, q quit.")
         asyncio.run(run(cfg))
         return 0
