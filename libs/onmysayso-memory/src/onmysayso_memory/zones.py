@@ -492,7 +492,11 @@ class ZoneToolStore:
 
     def can_store(self, event: Event) -> bool:
         """Whether ``append`` would keep this event, so nothing is confirmed that is then dropped."""
-        if self._allowed_writer(event.said_by) is None or self.zone.config.engine == "none":
+        return self._allowed_writer(event.said_by) is not None and self.place_keeps(event)
+
+    def place_keeps(self, event: Event) -> bool:
+        """Whether this zone keeps such a turn at all, whoever said it."""
+        if self.zone.config.engine == "none":
             return False
         if self._honcho_store is not None:
             return True  # written to the zone's local log first
@@ -652,6 +656,13 @@ class ZoneToolStore:
         return self.zone.memory.capabilities()
 
 
+class _KeepsNothing(NoMemory):
+    """The store of a zone whose engine is "none": not even a debugging log keeps what was said there."""
+
+    def place_keeps(self, event: Event) -> bool:
+        return False
+
+
 @dataclass
 class ZoneRuntime:
     """Isolated runtime resources for a single memory zone."""
@@ -665,7 +676,7 @@ class ZoneRuntime:
 
     def tool_store(self, roster: Roster) -> MemoryStore:
         if self.config.engine == "none":
-            return NoMemory()
+            return _KeepsNothing()
         return ZoneToolStore(self, roster)
 
     def close(self) -> None:

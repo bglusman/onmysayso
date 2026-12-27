@@ -1,7 +1,8 @@
 """Opt-in debug log of the exact requests sent to the language model and what came back, so that an odd turn can be replayed.
 
 It holds what people said, so it follows the memory rules: ``HouseholdBrain`` gives a turn a ``TurnTrace`` only when that
-turn and all of the recent conversation in its prompt may be stored, and drops it if the speaker's identity was withdrawn
+turn and all of the recent conversation in its prompt may be stored (or, with ``save_everyone``, none of it is off the record or
+refused by a zone), and drops it if the speaker's identity was withdrawn
 before the end. Files stay in ``state_dir``, are
 readable by this user only, and are deleted after ``keep_days``. "Forget that" does not reach them.
 """

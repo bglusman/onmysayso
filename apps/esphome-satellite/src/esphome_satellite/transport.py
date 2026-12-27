@@ -31,6 +31,7 @@ FETCH_S = 5.0
 STOP_S = 2.0
 CUT_S = 1.0  # a reply that ends this much early was stopped by the person
 AGAIN_MIN_S, AGAIN_RATE = 1.5, 24000  # a noise ended the run: listen on when this much is left of the time to speak
+REFUSED_CLEAR_S = 0.3  # after the refusal has reached the device
 SETTLE_S = 0.2
 HEAR_OUT_S = 0.2  # how often it looks whether somebody has finished
 ECHO_SETTLE_MS = 500  # an echo canceller needs the start of a reply to adapt: speech in it does not cut
@@ -79,6 +80,7 @@ class EspTransport(Transport):
         self._turns = 0
         self._cancelled = False  # the person ended this turn before its answer came
         self._going_on = False  # the next run is a follow-up, not a new conversation
+        self._refusal: asyncio.TimerHandle | None = None
         self._asked = False  # this listening was asked for by the wake word or the button
         self._began = float("-inf")
         self._deadline: asyncio.TimerHandle | None = None
@@ -94,6 +96,7 @@ class EspTransport(Transport):
         self._runner = asyncio.create_task(self.device.run(self))
 
     async def leave(self) -> None:
+        await self.device.wake_words_on(True)  # not left without them for whoever talks to it next
         self.hang_up()
         self._live = False
         if self.phase is not Phase.IDLE:
@@ -271,6 +274,10 @@ class EspTransport(Transport):
         self._until(seconds)
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
 
+    async def follow_playback(self) -> None:
+        """Button only while something plays: the wake words are switched off on the device itself, and back on after."""
+        await self.device.wake_words_on(self.playback_mode() != "button")
+
     def playback_began(self) -> None:
         """Something started playing: whatever is listening without having been asked to stops now."""
         if self.playback_mode() != "off" and self.phase is Phase.LISTENING and not self._asked:
@@ -343,13 +350,22 @@ class EspTransport(Transport):
                     self._end_run()
 
     # -- what the device tells us (``device.Handler``) -------------------------------------------------------------------------
+    def _clear_refusal(self) -> None:
+        """The device takes a refusal for an error and shows it until told that the run is over."""
+        self._refusal = asyncio.get_running_loop().call_later(REFUSED_CLEAR_S, self.device.event, Ev.VOICE_ASSISTANT_RUN_END)
+
     async def on_start(self, wake_word: str | None) -> bool | None:
+        if self._refusal is not None:
+            self._refusal.cancel()  # a run that begins now must not be ended by the last one's refusal
+            self._refusal = None
         if wake_word is not None and self.playback_mode() == "button":
-            log.info("Playback mode: only the button starts a request, the wake word is ignored")
+            log.info("playback mode: only the button starts a request, the wake word is ignored")
+            self._clear_refusal()
             return False
         if wake_word is None and self._going_on and self.playback_mode() != "off":
             log.info("playback mode: the follow-up listen granted before something played is refused")
             self._going_on = False
+            self._clear_refusal()
             return False
         if wake_word is not None or not self._going_on:
             self._began = time.monotonic()

@@ -404,6 +404,11 @@ class MemoryPolicy:
         check = getattr(self.backend, "can_store", None)
         return check is None or check(event)
 
+    def place_keeps(self, event: Event) -> bool:
+        """Whether where this was said keeps such a turn at all, whoever said it. Only a memory zone has places."""
+        check = getattr(self.backend, "place_keeps", None)
+        return check is None or check(event)
+
     def append(self, event: Event) -> None:
         self._window.append(event)
         if not (event.no_store or event.guest):

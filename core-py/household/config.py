@@ -356,13 +356,16 @@ class ProgramsConfig:
 
 @dataclass(frozen=True)
 class DebugConfig:
-    """Validated core ``debug`` section. ``save_requests`` writes what people say to disk, so it is off unless asked for."""
+    """Validated core ``debug`` section. ``save_requests`` writes what people say to disk, so it is off unless asked for.
+    ``save_everyone``: also the turns of guests, of voices that are not recognized and of speakers whose turns memory does not
+    keep. Never off-the-record ones. A household that turns it on tells the people who can be heard."""
 
     save_requests: bool = False
     keep_days: int = 7
+    save_everyone: bool = False
 
 
-_DEBUG_KEYS = frozenset({"save_requests", "keep_days"})
+_DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
 _DECISIONS_KEYS = frozenset({"router", "routes"})
 _DECISION_ROUTERS = ("off", "gemini-decision-2")
 
@@ -413,7 +416,10 @@ def _parse_debug(raw: Any) -> DebugConfig:
     keep_days = _positive_int(raw.get("keep_days", 7), "debug.keep_days")
     if keep_days > 365:
         raise ValueError("debug.keep_days must be at most 365")
-    return DebugConfig(save_requests=save, keep_days=keep_days)
+    everyone = raw.get("save_everyone", False)
+    if not isinstance(everyone, bool):
+        raise ValueError("debug.save_everyone must be boolean")
+    return DebugConfig(save_requests=save, keep_days=keep_days, save_everyone=everyone)
 
 
 @dataclass(frozen=True)

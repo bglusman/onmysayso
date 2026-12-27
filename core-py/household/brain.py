@@ -1734,7 +1734,13 @@ class HouseholdBrain:
             and attested_acct and not decision.private_turn and not decision.guest else None
         )
         # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
-        if self._request_log is not None and storable and history.all_storable():
+        # For debugging, a household may also keep what memory would not: a guest, an unrecognized voice. Never off the record.
+        keeps_all = self._cfg.debug.save_everyone and not state.smoke and not no_store
+
+        def may_trace() -> bool:
+            return history.may_be_traced_for_everyone() if keeps_all else history.all_storable()
+
+        if self._request_log is not None and (keeps_all or storable) and may_trace():
             cancel.trace = TurnTrace()
         if not state.smoke and room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
@@ -1907,11 +1913,19 @@ class HouseholdBrain:
             note = note or (turn_log.facts.report() if turn_log.facts is not None else "") or changes_made()  # a report holds both
             return turn_mcp.kept(whole, [note] if note else [])
 
+        def spoken_event() -> Event:
+            return Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
+                         visibility=turn_visibility())
+
         def may_log() -> bool:
             """Whether memory would keep this turn. Asked at the end: a zone's answer depends on what the turn turned out to hold."""
-            return storable and memory_view.can_store(
-                Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
-                      visibility=turn_visibility()))
+            return storable and memory_view.can_store(spoken_event())
+
+        def zone_refuses(*, loggable: bool) -> bool:
+            """Where this was said is not written down, whoever said it: that also holds for a household that keeps everyone."""
+            if loggable:
+                return False
+            return not active_policy.place_keeps(spoken_event()) if keeps_all else storable
 
         try:
             while True:
@@ -1998,7 +2012,8 @@ class HouseholdBrain:
                         past.drop(forgetting.gone)
             loggable = may_log()
             # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
-            if self._request_log is not None and cancel.trace is not None and loggable and history.all_storable() and still_valid():
+            keep = loggable or (keeps_all and not zone_refuses(loggable=loggable))
+            if self._request_log is not None and cancel.trace is not None and keep and may_trace() and still_valid():
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
                                         tools=route["tools"], via=route["via"])
@@ -2018,7 +2033,8 @@ class HouseholdBrain:
                 if note and (changing or note not in said):
                     history.add(HistoryTurn(
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
-                        visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices, storable=loggable))
+                        visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices, storable=loggable,
+                        refused=zone_refuses(loggable=loggable)))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -2060,6 +2076,7 @@ class HouseholdBrain:
             offered_books=assistant.offered_books,
             devices=turn_log.devices,
             storable=loggable,
+            refused=zone_refuses(loggable=loggable),
         ))
         if storable and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
             memory_view.append(Event(

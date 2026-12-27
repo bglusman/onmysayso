@@ -42,6 +42,7 @@ class HistoryTurn:
     devices: tuple[str, ...] | None = None  # the home devices it read or acted on; (): it did something else; None: neither
     storable: bool = False  # these words may be written to disk
     at: float = field(default_factory=time.monotonic)
+    refused: bool = False  # a memory zone would not keep it, though who spoke might have
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -71,6 +72,10 @@ class ConnectionHistory:
     def all_storable(self) -> bool:
         """False while a turn that must not be written to disk (off the record, a guest) is in the window: the next prompts repeat it."""
         return all(turn.storable for turn in self._turns)
+
+    def may_be_traced_for_everyone(self) -> bool:
+        """False while a turn said off the record, or one a memory zone refused, is in the window: the next prompts repeat it."""
+        return not any(turn.no_store or turn.refused for turn in self._turns)
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books

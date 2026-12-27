@@ -267,7 +267,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
     turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
-    playback = playback_settings(t["while_playing"], errors)
+    playback = playback_settings(t["while_playing"], errors, people="people" in raw)
     if playback.ignore_unknown and "people" not in raw:
         errors.append("[while_playing] ignore_unknown needs [people]: without it no voice is recognized")
     words = {}

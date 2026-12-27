@@ -37,3 +37,10 @@ def test_a_name_the_core_would_refuse_is_refused_here_and_named():
     for bad in ("media_player.Living_Room", "media_player.", "media_player.tv-1", "sensor.front_door", "binary_sensor.door"):
         errors: list[str] = []
         assert playback_settings({"sources": [bad]}, errors).sources == () and bad in errors[0]
+
+
+def test_unrecognized_voices_are_ignored_by_default_only_where_voices_are_told_apart():
+    errors: list[str] = []
+    assert playback_settings({}, errors, people=True).ignore_unknown is True
+    assert playback_settings({}, errors).ignore_unknown is False
+    assert playback_settings({"ignore_unknown": False}, errors, people=True).ignore_unknown is False and not errors

@@ -69,6 +69,9 @@ class Session:
             raise ConfigError(f"set {cfg.key_env} in the environment (the device's encryption key)")
         self.cfg, self._on_change = cfg, on_change
         self.playback = PlaybackMode(cfg.playback, clock=clock)
+        self._playback_over: asyncio.TimerHandle | None = None
+        self._playing = False
+        self._following: set[asyncio.Task[None]] = set()
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard)
@@ -162,12 +165,23 @@ class Session:
             await asyncio.sleep(RECONNECT_S)
 
     def _playback_heard(self, on: bool) -> None:
-        before = self.playback.mode
+        before, was = self.playback.mode, self._playing
+        self._playing = on
         self.playback.heard(on)
         self.transport.playback_began()
+        self._follow_playback()
+        if on and self._playback_over is not None:
+            self._playback_over.cancel()
+        if was and not on:  # the mode ends by itself when its time is over: look again then (each connection says the same)
+            self._playback_over = asyncio.get_running_loop().call_later(self.cfg.playback.linger_s + 0.1, self._follow_playback)
         log.info("playback %s: mode %s", "playing" if on else "stopped", self.playback.mode)
         if self.playback.mode != before:
             self._on_change()
+
+    def _follow_playback(self) -> None:
+        task = asyncio.create_task(self.transport.follow_playback())
+        self._following.add(task)
+        task.add_done_callback(self._following.discard)
 
     async def _expire_recordings(self) -> None:
         while True:

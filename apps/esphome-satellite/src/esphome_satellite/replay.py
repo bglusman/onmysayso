@@ -136,6 +136,9 @@ class _Recorded:
         await asyncio.sleep(after_s)
         await self._handler.on_player_quiet()
 
+    async def wake_words_on(self, on: bool) -> None:
+        pass  # it has none to switch: a replay is woken by what was recorded
+
     def stop_playing(self) -> None:
         if self._playing is not None:
             self._playing.cancel()

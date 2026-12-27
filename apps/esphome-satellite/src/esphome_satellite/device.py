@@ -60,6 +60,10 @@ class Device:
         self._announcing = False
         self.can_listen_while_playing = False
         self.muted = False
+        self._wake_off = False  # its wake words are switched off (playback mode, button only)
+        self._usual_words: list[str] = []  # what is switched on otherwise
+        self._switched_off = False  # by this program: only then is anything switched back on
+        self._switching = asyncio.Lock()  # "back on" that arrives while "off" is being sent waits for it
         self.wants_flac = False  # what it says its announcements must be; one that says nothing takes a WAV
         self.name = host
         self._ids: dict[str, str] = {}  # what the device calls a wake word when it reports one -> its id
@@ -139,17 +143,48 @@ class Device:
         handler.on_state(None)
         client.subscribe_voice_assistant(handle_start=start, handle_stop=handler.on_stop, handle_audio=audio,
                                          handle_announcement_finished=finished)
+        known = await client.get_voice_assistant_configuration(CONNECT_S)
+        self._ids = {w.wake_word: w.id for w in known.available_wake_words}
+        if not self._ids:
+            return  # another client holds the voice channel: the device's log says so next
         if self._wake_words:
-            known = await client.get_voice_assistant_configuration(CONNECT_S)
-            self._ids = {w.wake_word: w.id for w in known.available_wake_words}
-            if not self._ids:
-                return  # another client holds the voice channel: the device's log says so next
             if missing := [w for w in self._wake_words if w not in self._ids.values()]:
                 log.error("the device has no wake word %s, only: %s", ", ".join(missing), ", ".join(self._ids.values()))
-            wanted = [w for w in self._wake_words if w not in missing]
+            self._usual_words = [w for w in self._wake_words if w not in missing]
+        if self._wake_off:
+            await self._switch_off(known.active_wake_words)
+        elif self._wake_words or self._switched_off:
+            wanted = self._usual_words
             if wanted and sorted(known.active_wake_words) != sorted(wanted):
                 # More than one works although firmware 25.6 announces a limit of one: it turns on each word it is sent.
-                await client.set_voice_assistant_configuration(wanted)
+                await self._client.set_voice_assistant_configuration(wanted)
+            self._switched_off = False
+
+    async def _switch_off(self, active: Sequence[str]) -> None:
+        """Every wake word off. What the file does not name is put back as it was found; with nothing on, nothing is touched."""
+        if not self._wake_words and active:
+            self._usual_words = list(active)
+        if active and self._usual_words:
+            await self._client.set_voice_assistant_configuration([])
+            self._switched_off = True
+
+    async def wake_words_on(self, on: bool) -> None:
+        """Switches the device's wake words off, or back on: switched off, a television cannot even wake it. Its button stays."""
+        async with self._switching:
+            if self._wake_off is (not on):
+                return
+            self._wake_off = not on
+            if self._client is None:
+                return  # said when it is next connected
+            try:
+                if not on:
+                    known = await self._client.get_voice_assistant_configuration(CONNECT_S)
+                    await self._switch_off(known.active_wake_words)
+                elif self._switched_off and self._usual_words:
+                    await self._client.set_voice_assistant_configuration(self._usual_words)
+                    self._switched_off = False
+            except (APIConnectionError, TimeoutError) as e:
+                log.warning("could not switch the wake words: %s", type(e).__name__)
 
     # -- to the device; all of them do nothing while it is away -----------------------------------------------------------
     @property

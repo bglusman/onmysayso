@@ -100,4 +100,5 @@ stream_first_sentence = true
 # behavior = "careful"                  # "careful": no listening again after an answer, and only a voice judged from that very
 #                                       # request counts. "button": the wake words are ignored. "off": nothing changes.
 # linger_s = 120                        # stays on this long after playing stops (players report short stops between scenes)
-# ignore_unknown = false                # while on, a voice that is not recognized gets no answer (needs [people])
+# ignore_unknown = true                 # while on, a voice that is not recognized gets no answer. On by default with [people];
+#                                       # false lets a guest be answered too

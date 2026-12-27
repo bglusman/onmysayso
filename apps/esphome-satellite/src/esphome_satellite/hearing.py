@@ -163,7 +163,10 @@ class CeilingPicker:
             judged = known is None or (known.how == "voice" and bool(getattr(self._inner, "certain", False)))
             if not (recognized and judged):  # never more than before: somebody known to be a child stays one
                 self.ceiling = min(self.ceiling, self._cfg.ceiling(account, roles, recognized=False))
-                self.drop = self._cfg.playback.ignore_unknown
+                # Only a voice nobody is: somebody recognized a moment ago who says "pause" is still answered, with less.
+                self.drop = self._cfg.playback.ignore_unknown and not recognized
+                if self.drop:
+                    log.info("playback mode: a voice that was not recognized is not answered")
         return account
 
 

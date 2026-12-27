@@ -652,7 +652,7 @@ async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_p
     ("session", False, False, Tier.ADULT, False),
     ("session", True, False, Tier.RESTRICTED, False),
     ("voice", True, True, Tier.ADULT, False),
-    ("session", True, True, Tier.RESTRICTED, True),
+    ("session", True, True, Tier.RESTRICTED, False),
     ("none", True, True, Tier.RESTRICTED, True),
     ("none", False, True, Tier.RESTRICTED, False),
 ])
@@ -725,3 +725,9 @@ async def test_while_something_plays_a_voice_joined_from_several_does_not_count(
 
 def test_the_recording_picker_passes_on_whether_the_voice_was_certain():
     assert RecordingPicker(Picker(ALEX), Recorder.__new__(Recorder)).certain is True
+
+
+def test_with_people_an_unrecognized_voice_is_ignored_while_something_plays_unless_the_file_says_not():
+    assert config(**PEOPLE, while_playing={"sources": ["media_player.den"]}).playback.ignore_unknown is True
+    off = config(**PEOPLE, while_playing={"sources": ["media_player.den"], "ignore_unknown": False})
+    assert off.playback.ignore_unknown is False

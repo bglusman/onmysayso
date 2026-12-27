@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
 from household.authority import Cap
-from household.config import parse_config
+from household.config import _parse_debug, parse_config
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle
 from household.memory_view import MAX_HISTORY_TURNS
 from household.request_log import Expiry, RequestLog, TurnTrace, prune
@@ -254,3 +254,45 @@ def test_a_wrong_debug_section_is_refused(tmp_path: Path, debug: Any) -> None:
     with pytest.raises(ValueError, match="debug"):
         parse_config({"version": 1, "state_dir": str(tmp_path), "devices": [], "llm": {"url": "http://x", "model": "m"},
                       "ha": {"url": "http://x"}, "debug": debug}, environ={})
+
+
+def test_a_household_may_keep_guests_and_unrecognized_voices_for_debugging(tmp_path: Path) -> None:
+    talk(tmp_path, ("Is the lamp glowing?", "guest"), ("Is the other lamp glowing?", None), debug=ON | {"save_everyone": True})
+    assert [t["heard"] for t in saved(tmp_path)] == ["Is the lamp glowing?", "Is the other lamp glowing?"]
+    assert all(t["reply"] for t in saved(tmp_path))
+
+
+def test_keeping_everyone_still_keeps_nothing_said_off_the_record(tmp_path: Path) -> None:
+    talk(tmp_path, ("Is the secret lamp glowing?", "off_the_record"), ("Is the lamp glowing?", "guest"),
+         debug=ON | {"save_everyone": True})
+    assert "secret lamp" not in json.dumps(saved(tmp_path))
+
+
+def test_save_everyone_must_be_true_or_false() -> None:
+    with pytest.raises(ValueError, match="save_everyone"):
+        _parse_debug({"save_requests": True, "save_everyone": "yes"})
+
+
+def test_keeping_everyone_does_not_let_off_the_record_words_through_a_later_prompt(tmp_path: Path) -> None:
+    received = talk(tmp_path, ("Is the secret lamp glowing?", "off_the_record"), ("Is the lamp glowing?", None),
+                    debug=ON | {"save_everyone": True})
+    assert "secret lamp" in json.dumps(received[-1]) and "secret lamp" not in json.dumps(saved(tmp_path))
+
+
+def test_keeping_everyone_still_leaves_out_what_a_memory_zone_refuses(tmp_path: Path) -> None:
+    (tmp_path / "people.toml").write_text(f'[people.alice]\nprofile = "adult"\nmatrix = ["{rig.ALICE}"]\n')
+    (tmp_path / "zones.toml").write_text('default_zone = "home"\n[zones.home]\nreaders = ["alice"]\nengine = "none"\n')
+    zones = {"zones_path": str(tmp_path / "zones.toml"), "people_path": str(tmp_path / "people.toml")}
+    talk(tmp_path, ("Is the secret lamp glowing?", None), debug=ON | {"save_everyone": True}, memory=zones)
+    assert saved(tmp_path) == []
+
+
+@pytest.mark.parametrize(("engine", "kept"), [("log", True), ("none", False)])
+def test_a_guest_is_kept_for_debugging_only_where_the_zone_keeps_anything(tmp_path: Path, engine: str, kept: bool) -> None:
+    (tmp_path / "people.toml").write_text(f'[people.alice]\nprofile = "adult"\nmatrix = ["{rig.ALICE}"]\n')
+    location = "" if engine == "none" else f'[zones.home.location]\nkind = "local"\npath = "{tmp_path / "zone"}"\n'
+    (tmp_path / "zones.toml").write_text(
+        f'default_zone = "home"\n[zones.home]\nreaders = ["alice"]\nengine = "{engine}"\n{location}')
+    zones = {"zones_path": str(tmp_path / "zones.toml"), "people_path": str(tmp_path / "people.toml")}
+    talk(tmp_path, ("Is the lamp glowing?", "guest"), debug=ON | {"save_everyone": True}, memory=zones)
+    assert bool(saved(tmp_path)) is kept

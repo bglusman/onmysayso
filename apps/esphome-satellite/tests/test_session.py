@@ -634,6 +634,7 @@ async def test_button_mode_ignores_the_wake_word_and_answers_the_button():
         s._playback_heard(True)
         await dev.wake()
         assert dev.state == "IDLE" and s.transport.phase is Phase.IDLE and Ev.VOICE_ASSISTANT_RUN_START not in dev.events
+        await until(lambda: Ev.VOICE_ASSISTANT_RUN_END in dev.events)  # or it goes on showing an error
         await dev.wake(None)
         await dev.say(SPEECH)
         await until(lambda: brain.asked == ["what time is it"])
@@ -709,3 +710,57 @@ async def test_a_listen_that_was_asked_for_goes_on_when_something_starts_playing
         assert s.transport.phase is Phase.LISTENING
         await dev.say(SPEECH)
         await until(lambda: brain.asked == ["pause it"])
+
+
+async def test_button_mode_switches_the_wake_words_off_while_something_plays_and_on_again_after():
+    dev = FakeDevice()
+    async with running(dev, Stt(), wake_words={"okay_nabu": ACCOUNT},
+                       while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.2}) as s:
+        await until(lambda: dev.words == ["okay_nabu"])
+        s._playback_heard(True)
+        await until(lambda: dev.words == [])
+        s._playback_heard(False)
+        await asyncio.sleep(0.05)
+        assert dev.words == []  # a short stop between scenes
+        await until(lambda: dev.words == ["okay_nabu"], 2)
+
+
+async def test_careful_mode_leaves_the_wake_words_on_and_leaving_puts_them_back():
+    dev = FakeDevice()
+    async with running(dev, Stt(), wake_words={"okay_nabu": ACCOUNT}, **PLAYING) as s:
+        await until(lambda: dev.words == ["okay_nabu"])
+        s._playback_heard(True)
+        await asyncio.sleep(0.05)
+        assert dev.words == ["okay_nabu"]
+    async with running(dev, Stt(), wake_words={"okay_nabu": ACCOUNT},
+                       while_playing={"sources": ["media_player.den"], "behavior": "button"}) as s:
+        s._playback_heard(True)
+        await until(lambda: dev.words == [])
+    assert dev.words == ["okay_nabu"]
+
+
+@pytest.mark.parametrize("words, behavior", [({}, "careful"), ({}, "button"), ({"okay_nab": ACCOUNT}, "button")])
+async def test_wake_words_somebody_switched_off_are_not_switched_on_and_a_wrong_name_switches_nothing_off(words, behavior):
+    dev = FakeDevice()
+    dev.words = [] if not words else ["hey_jarvis"]
+    before = list(dev.words)
+    async with running(dev, Stt(), wake_words=words, while_playing={"sources": ["media_player.den"], "behavior": behavior}) as s:
+        await asyncio.sleep(0.2)
+        s._playback_heard(True)
+        await asyncio.sleep(0.1)
+        assert dev.words == before
+
+
+async def test_wake_words_switched_off_by_somebody_while_it_runs_stay_off():
+    dev = FakeDevice()
+    dev.words = ["okay_nabu"]
+    async with running(dev, Stt(), wake_words={}, while_playing={"sources": ["media_player.den"], "behavior": "button",
+                                                             "linger_s": 0.1}) as s:
+        await asyncio.sleep(0.2)
+        dev.words = []  # in Home Assistant
+        s._playback_heard(True)
+        await asyncio.sleep(0.1)
+        s._playback_heard(False)
+        await asyncio.sleep(0.4)
+        assert dev.words == []
+    assert dev.words == []
