@@ -95,6 +95,9 @@ def _prompt_room_line(raw_room: object) -> str:
     """Return a safe room-context line for the system prompt, the same for every model; omit unsafe strings and Matrix IDs."""
     if not isinstance(raw_room, str):
         return ""
+    if raw_room.startswith(("!", "#")):  # a chat's id, never shown: it says where the words came from, not where somebody is
+        return ("\n\nThis turn is from a chat, not from a room of the home: the person may be anywhere. "
+                "If where they are matters, ask.")
     if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
         return ""
     room_name = " ".join(raw_room.replace("_", " ").split())
