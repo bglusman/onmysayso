@@ -88,6 +88,20 @@ from household.timers import (
 )
 from household.wait_line import LINES
 
+_PROMPT_ROOM_RE = re.compile(r"^\w[\w '’\-]{0,39}$")  # letters of any language; no punctuation that could end the sentence
+
+
+def _prompt_room_line(raw_room: object) -> str:
+    """Return a safe room-context line for the system prompt, the same for every model; omit unsafe strings and Matrix IDs."""
+    if not isinstance(raw_room, str):
+        return ""
+    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
+        return ""
+    room_name = " ".join(raw_room.replace("_", " ").split())
+    if not room_name or len(room_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(room_name):  # a name, not a sentence
+        return ""
+    return f"\n\nThis turn is from the {room_name}."
+
 log = logging.getLogger("core_py.brain")
 
 
@@ -784,6 +798,7 @@ class HouseholdAgent(Agent):
             turn_log.about = tuple(d.entity_id for d in about)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
+             + _prompt_room_line(getattr(self.assistant, "room", None))
              + (("\n\n" + PROMPT + (" " + CHILD_PROMPT if child else ""))
                 if socratic is not None and (socratic.active or socratic_starting)
                 and not (game is not None and game.active()) else "")

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call_rig import ALICE, Call, HouseThatKnows, tool_results, voice_call
 
 from household.config import parse_config
-from household.programs import STARTED, lowered
+from household.programs import STARTED, lowered, _plain_calls
 from household.policy import decide_turn
 from onmysayso_programs.schema import program_schema
 from onmysayso_voice.speakerid.access import Cap
@@ -624,8 +624,13 @@ def test_no_lock_or_cover_later_than_the_turn_also_for_who_may_use_them(tmp_path
     async def case(h: House) -> None:
         assert await h.call.say("later") == "Sorry, I only move locks and covers right when you ask, not later."
         assert not h.jobs and h.ha.asked == []
-        assert await h.call.say("hidden") == STARTED  # not to be seen in the program: refused when it comes to it
-        h.clock.now += 60
+        # Dynamically constructed tool name ("home_" .. "assistant") is also refused upfront.
+        assert await h.call.say("dyn_tool") == "Sorry, I only move locks and covers right when you ask, not later."
+        assert not h.jobs and h.ha.asked == []
+        assert await h.call.say("in_a_variable") == "Sorry, I only move locks and covers right when you ask, not later."
+        assert not h.jobs and h.ha.asked == []
+        assert await h.call.say("hidden") == STARTED  # split request: refused at runtime by _call_later
+        await h.tick(60)
         assert (await h.heard())["text"].endswith(": I only move locks and covers right when you ask, not later.")
         assert h.ha.asked == []
         await h.call.say("now")
@@ -633,8 +638,57 @@ def test_no_lock_or_cover_later_than_the_turn_also_for_who_may_use_them(tmp_path
     first, rest = request_.split(" ", 1)
     call = f'call("home_assistant", {{request = "{request_}"}})'
     words = " .. ' ' .. ".join(f'"{w}"' for w in [first, *rest.split()])
-    run(tmp_path, {"later": prog(f"sleep(60)\n{call}"), "now": prog(call),
-                   "hidden": prog(f'sleep(60)\ncall("home_assistant", {{request = {words}}})')}, case)
+    run(
+        tmp_path,
+        {
+            "later": prog(f"sleep(60)\n{call}"),
+            "dyn_tool": prog(f'sleep(60)\ncall("home_" .. "assistant", {{request = "{request_}"}})'),
+            "now": prog(call),
+            "in_a_variable": prog(f'local r = "{request_}"\nsleep(60)\ncall("home_assistant", {{request = r}})'),
+            "hidden": prog(f'sleep(60)\ncall("home_assistant", {{request = {words}}})'),
+        },
+        case,
+    )
+
+
+def test_lock_guard_does_not_fire_on_harmless_text_without_home_tool(tmp_path: Path) -> None:
+    # Include a cover entity naming "Window" so "window" triggers HomeTool.about_locks(),
+    # AND test LOCK_WORDS ("open", "door", "close", "curtains") in print() text both alone and alongside a light call.
+    ha = HouseThatKnows()
+    ha.devices["cover.window_shade"] = ["Living Room Window Shade", "open", {}]
+
+    async def case(h: House) -> None:
+        assert await h.call.say("haiku_window") == STARTED
+        await h.tick(15)
+        assert "Snow on the window" in (await h.heard())["text"]
+        assert h.ha.asked == []
+
+        assert await h.call.say("haiku_door") == STARTED
+        await h.tick(15)
+        assert "Open the door" in (await h.heard())["text"]
+        assert h.ha.asked == []
+
+        # Mixing a harmless home_assistant light call with lock-word print() text must also not false-trigger.
+        # Programs that changed something end in silence, so verify it started, finished cleanly, and ran the light call.
+        assert await h.call.say("light_and_print") == STARTED
+        await h.tick(15)
+        await h.nothing_heard()
+        assert not h.jobs
+        assert h.ha.asked == ["turn off the office lights"]
+
+    run(
+        tmp_path,
+        {
+            "haiku_window": prog('sleep(15)\nprint("Snow on the window, winter keeps its watch")'),
+            "haiku_door": prog('sleep(15)\nprint("Open the door and shut the curtains softly")'),
+            "light_and_print": prog(
+                'call("home_assistant", {request = "turn off the office lights"})\n'
+                'sleep(15)\nprint("Close your eyes and rest")'
+            ),
+        },
+        case,
+        ha=ha,
+    )
 
 
 def test_only_a_few_at_once(tmp_path: Path) -> None:
@@ -806,3 +860,17 @@ def test_the_tools_say_which_one_acts_later() -> None:
     assert "it only announces" in later and "it only announces" not in plain and "600s each" in later
     from onmysayso_tools.tools import BY_NAME
     assert "cannot switch or change anything" in BY_NAME["set_timer"].description
+
+
+@pytest.mark.parametrize("code", [
+    'local r = "lock the front door"\ncall("home_assistant", {request = r})',
+    'local a = {request = "lock the front door"}\ncall("home_assistant", a)',
+    'local c = call\nc("home_assistant", {request = "lock the front door"})',
+    'for _, r in ipairs({"lock the front door"}) do call("home_assistant", {request = r}) end',
+])
+def test_a_call_that_cannot_be_read_is_judged_by_every_text_in_the_program(code: str) -> None:
+    assert not _plain_calls(code)
+
+
+def test_written_out_calls_are_read_as_they_stand() -> None:
+    assert _plain_calls('-- call the kids\ncall("home_assistant", {request = "lights off (all)"})\nsleep(5)\nprint("call me")')

@@ -89,8 +89,104 @@ def _words(text: str) -> set[str]:
 
 
 def _texts(code: str) -> list[str]:
-    """The string literals of a program: tool names and (parts of) requests."""
+    """Every string literal in the source."""
     return [t for pair in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', code) for t in pair if t]
+
+
+def _read_lua_string(code: str, start: int) -> tuple[str, int]:
+    """Read a single- or double-quoted Lua string literal starting at ``start``; return ``(value, next_index)``."""
+    quote = code[start]
+    i = start + 1
+    n = len(code)
+    chars: list[str] = []
+    while i < n:
+        ch = code[i]
+        if ch == "\n":
+            break
+        if ch == "\\" and i + 1 < n:
+            chars.append(code[i + 1])
+            i += 2
+            continue
+        if ch == quote:
+            return "".join(chars), i + 1
+        chars.append(ch)
+        i += 1
+    return "".join(chars), i
+
+
+def _plain_calls(code: str) -> bool:
+    """Whether every ``call`` in ``code`` is written out: called directly, with the request in place as a literal.
+
+    A request held in a variable or a table, or ``call`` under another name, cannot be read from the source.
+    """
+    bare = re.sub(r"--[^\n]*", "", re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', "S", code))
+    value = r"(?:S|\d+|true|false)"
+    table = rf"\{{\s*(?:\w+\s*=\s*{value}\s*,?\s*)*\}}"
+    written_out = rf"\bcall\s*\(\s*S\s*(?:,\s*{table}\s*)?\)"
+    return not re.search(r"\bcall\b", re.sub(written_out, "", bare))
+
+
+def _call_texts(code: str) -> list[str]:
+    """String literals inside ``call(...)`` invocations that may target the home tool.
+
+    Skips ``print(...)`` / comment text and calls whose first argument is a static string literal naming
+    another tool, while conservatively scanning calls of the home tool and calls
+    whose tool name is computed dynamically (concatenation, variable, ``tools()``).
+    """
+    out: list[str] = []
+    i, n = 0, len(code)
+    while i < n:
+        if code[i:i + 2] == "--":
+            nl = code.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if code[i] in ('"', "'"):
+            _, i = _read_lua_string(code, i)
+            continue
+        if (
+            code[i:i + 4] == "call"
+            and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_"))
+        ):
+            j = i + 4
+            while j < n and code[j] in " \t":
+                j += 1
+            if j < n and code[j] == "(":
+                j += 1
+                depth = 1
+                literals: list[str] = []
+                # Inspect the first argument to see if it is strictly a static non-HOME_TOOL string literal.
+                k = j
+                while k < n and code[k] in " \t\r\n":
+                    k += 1
+                static_non_home = False
+                if k < n and code[k] in ('"', "'"):
+                    first_lit, after_first = _read_lua_string(code, k)
+                    m = after_first
+                    while m < n and code[m] in " \t\r\n":
+                        m += 1
+                    if first_lit != HOME_TOOL and m < n and code[m] in (",", ")"):
+                        static_non_home = True
+                while j < n and depth > 0:
+                    if code[j:j + 2] == "--":
+                        nl = code.find("\n", j + 2)
+                        j = n if nl == -1 else nl + 1
+                        continue
+                    if code[j] in ('"', "'"):
+                        lit, j = _read_lua_string(code, j)
+                        if lit:
+                            literals.append(lit)
+                        continue
+                    if code[j] == "(":
+                        depth += 1
+                    elif code[j] == ")":
+                        depth -= 1
+                    j += 1
+                if not static_non_home:
+                    out.extend(literals)
+                i = j
+                continue
+        i += 1
+    return out
 
 
 def why_ended(result: ProgramResult, limits: ProgramLimits) -> str:
@@ -239,8 +335,12 @@ class CoreHostTools:
         )
 
     def locks_to_come(self, code: str) -> bool:
-        """Whether a request to a lock or a cover is written in ``code`` that was not made yet."""
-        return self._home is not None and any(self._home.about_locks(t) for t in _texts(code) if " " in t.strip() and t not in self.requests)
+        """Whether a request to a lock or a cover is written in a ``call(...)`` in ``code`` that was not made yet."""
+        if self._home is None:
+            return False
+        # Where a call cannot be read, any text in the source may be what it sends.
+        texts = _call_texts(code) if _plain_calls(code) else _texts(code)
+        return any(self._home.about_locks(t) for t in texts if " " in t.strip() and t not in self.requests)
 
     def may_tell(self, printed: str) -> str:
         """What may be said, unasked and maybe much later, of what a program printed."""
