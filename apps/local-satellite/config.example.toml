@@ -62,3 +62,9 @@ guard_ms = 400                        # this long after a reply only talk that g
 target_max_words = 40
 detail_max_words = 75
 stream_first_sentence = true          # start speaking before the whole answer is written
+
+# [recording]                          # whole-call debug recording. Off unless set.
+# enabled = true
+# consent = true                       # the people who can be heard here have agreed; needed in any kind of room
+# dir = "~/onmysayso-recordings"       # kept 7 days
+# account = "*"                        # "*": everyone who speaks

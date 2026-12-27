@@ -10,10 +10,11 @@ import enum
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
 from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import Speaker
@@ -26,6 +27,7 @@ DEFAULT_MODELS = "~/.local/share/onmysayso/models"
 _KEYS = {
     "device": {"input", "output"},
     "room": {"name", "kind", "account"},
+    "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
@@ -78,6 +80,7 @@ class Config:
     stream_first_sentence: bool
     yield_to_calls: bool  # close the microphone while another app uses one
     ignore_apps: tuple[str, ...]  # apps that may use one without that, by name
+    recording: RecordingSettings = field(default_factory=RecordingSettings)
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -168,6 +171,10 @@ def parse_config(raw: dict[str, Any]) -> Config:
         if not 5 <= value <= 2000:  # the core refuses a turn that says anything else
             errors.append(f"[reply] {key} must be between 5 and 2000")
     stream = flag(reply, "stream_first_sentence", "[reply] stream_first_sentence", True, errors)
+    recording_table = _table(raw, "recording", errors)
+    if unknown_keys := sorted(set(recording_table) - RECORDING_KEYS):
+        errors.append(f"[recording] unknown setting(s): {', '.join(unknown_keys)}")
+    recording = recording_settings(recording_table, errors)
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -177,7 +184,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
-        ignore_apps=ignored)
+        ignore_apps=ignored, recording=recording)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

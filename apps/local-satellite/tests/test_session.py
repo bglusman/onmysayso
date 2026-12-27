@@ -1,6 +1,7 @@
 """The whole satellite on a fake room, with the real ``VoiceCore``, wake gate, echo policy and echo canceller."""
 
 import asyncio
+import os
 import glob
 import time
 
@@ -11,6 +12,7 @@ from satfakes import (
 )
 
 from onmysayso_client.settings import ConfigError
+from onmysayso_voice.transport.raw_audio import recording_env
 from onmysayso_voice.speakerid.access import PROFILES
 from local_satellite.session import Session
 
@@ -19,7 +21,10 @@ class Running:
     def __init__(self, room, cfg=None, **kw):
         self.room = room
         self.stt, self.tts, self.brain = kw.pop("stt"), kw.pop("tts", None) or Tts(), kw.pop("brain", None) or Brain()
-        self.s = Session(cfg or config(), room, stt=self.stt, tts=self.tts, brain=self.brain, **parts(**kw))
+        if cfg is None:  # a setup that records has the household's consent
+            recording = "ONMYSAYSO_RAW_AUDIO_DIR" in (kw.get("environ") or {})
+            cfg = config(recording={"consent": True}) if recording else config()
+        self.s = Session(cfg, room, stt=self.stt, tts=self.tts, brain=self.brain, **parts(**kw))
 
     async def __aenter__(self):
         self.task = asyncio.create_task(self.s.run())
@@ -325,7 +330,7 @@ async def test_a_recorder_that_could_not_start_is_not_shown_as_recording(tmp_pat
 
 
 async def test_a_recording_covers_a_day_at_most_so_that_old_ones_can_expire(tmp_path):
-    async with Running(FakeRoom(), config(listening={"idle_s": 1.0}), stt=Stt("Librarian, one", "Librarian, two"),
+    async with Running(FakeRoom(), config(listening={"idle_s": 1.0}, recording={"consent": True}), stt=Stt("Librarian, one", "Librarian, two"),
                        environ=recorder_env(tmp_path)) as r:
         r.room.speak(wake_and())
         await until(lambda: r.brain.asked == ["one"] and not r.s.busy and r.s.state_line().startswith("ASLEEP"))
@@ -355,17 +360,19 @@ def _seconds(path):
 def test_a_recorder_never_runs_where_everything_said_would_reach_it(tmp_path):
     for wake in ({"wake": "off"}, {"wake": "transcript", "allow_pre_wake_transcription": True}):
         with pytest.raises(ConfigError, match="all day"):
-            Session(config(listening=wake), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=recorder_env(tmp_path)))
+            Session(config(listening=wake, recording={"consent": True}), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=recorder_env(tmp_path)))
 
 
 @pytest.mark.parametrize(("env", "kind", "why"), [
     ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x"}, "private", "ONMYSAYSO_RAW_AUDIO_ACCOUNT"),
     ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "someone-else"}, "private", "another account"),
-    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}, "shared", "shared"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}, "shared", "shared room"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}, "shared", "consent"),
+    ({"ONMYSAYSO_RAW_AUDIO_DIR": "/x", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}, "private", "consent"),
 ])
 def test_a_recorder_that_is_set_up_wrong_stops_the_start(env, kind, why):
     with pytest.raises(ConfigError, match=why):
-        Session(config(room={"kind": kind}), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=env))
+        Session(config(room={"kind": kind}, recording={"consent": why != "consent"}), FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **parts(environ=env))
 
 
 def test_a_missing_token_stops_the_start():
@@ -469,3 +476,30 @@ async def test_when_calls_cannot_be_noticed_it_says_so_and_still_works():
         await until(lambda: "cannot tell when a call is on" in r.s.state_line())
         r.room.speak(wake_and())
         await until(lambda: r.brain.asked == ["one"])
+
+
+@pytest.mark.parametrize(("table", "why"), [
+    ({"enabled": "true", "consent": True, "dir": "/x"}, "true or false"),
+    ({"enabled": True, "consent": "false", "dir": "/x"}, "true or false"),
+    ({"enabled": True, "dir": "/x"}, "consent = true"),
+    ({"enabled": True, "consent": True}, "dir is required"),
+    ({"enable": True}, "unknown setting"),
+])
+def test_a_wrong_recording_table_stops_the_start_and_says_why(table, why):
+    with pytest.raises(ConfigError, match=why):
+        config(recording=table)
+
+
+def test_the_file_turns_recording_on_and_the_environment_wins(tmp_path):
+    cfg = config(recording={"enabled": True, "consent": True, "dir": str(tmp_path / "file")})
+    assert recording_env(cfg.recording, {})["ONMYSAYSO_RAW_AUDIO_DIR"] == str(tmp_path / "file")
+    assert recording_env(cfg.recording, {"ONMYSAYSO_RAW_AUDIO_DIR": "/env"})["ONMYSAYSO_RAW_AUDIO_DIR"] == "/env"
+
+
+def test_a_recording_directory_under_home_is_expanded_also_while_recording_is_off():
+    cfg = config(recording={"dir": "~/recordings"})
+    assert cfg.recording.dir == os.path.expanduser("~/recordings")
+
+
+def test_a_directory_under_an_unknown_user_is_not_a_crash():
+    assert config(recording={"dir": "~no-such-user/x"}).recording.dir == "~no-such-user/x"

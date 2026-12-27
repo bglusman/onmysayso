@@ -10,10 +10,11 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
 from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
 from onmysayso_voice.speakerid.embedders import MODELS
 from onmysayso_voice.speakerid.picker import SENSITIVITY
-from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Role, Tier
 from onmysayso_voice.transport import Speaker
 
 CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
@@ -21,9 +22,10 @@ DEFAULT_PATH = "~/.config/onmysayso/esphome-satellite.toml"
 _KEYS = {
     "device": {"host", "port", "key_env", "wake_word", "audio_port"},
     "people": {"profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold", "joined_threshold", "joined_margin", "stay_threshold", "judge_s", "close_call_ends", "accounts", "newcomers", "children", "still_learning",
-               "private_phrases"},
+               "private_phrases", "unknown_ceiling"},
     "wake_words": None,  # wake word id -> account, checked below
     "room": {"name", "kind", "account"},
+    "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
@@ -93,18 +95,42 @@ class Config:
     stream_first_sentence: bool
     people: People | None
     speaker: str | None  # an output of this computer that speaks in place of the device
+    recording: RecordingSettings = field(default_factory=RecordingSettings)
+    unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
 
-    def speakers(self) -> list[Speaker]:
+    def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
         """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
         limit; this side only lowers."""
-        others = (*self.people.accounts.values(), *self.people.newcomers.values(), self.people.unknown) if self.people is not None else ()
-        tier = Tier.ADULT if self.private else Tier.RESTRICTED
-        return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values(), *others))]
+        if self.people is None:
+            tier = Tier.ADULT if self.private else Tier.RESTRICTED
+            return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values()))]
+        people = self.people
+        others = (*people.accounts.values(), *people.newcomers.values(), people.unknown)
+        return [Speaker(a, self.ceiling(a, roles, recognized=a != people.unknown)) for a in dict.fromkeys((self.account, *self.wake_words.values(), *others))]
+
+    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool) -> Tier:
+        """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
+        somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's."""
+        assert self.people is not None
+        people = self.people
+        names = [n for n, a in (*people.accounts.items(), *people.newcomers.items()) if a == account]
+        if not recognized or not names:
+            return self.unknown_ceiling
+
+        def of(name: str) -> Tier:
+            if name in people.children:
+                return Tier.RESTRICTED
+            if (role := (roles or {}).get(name)) is not None:
+                return ROLE_TIER[role]
+            # an enrolled voice the profiles do not say otherwise about is an adult's; a newcomer not yet learnt is nobody's
+            return Tier.ADULT if name in people.accounts else Tier.RESTRICTED
+
+        return min(of(n) for n in names)  # voices that share an account are told no more than the least of them
 
     def who_line(self) -> str:
         if self.people is not None:
             return (f"PEOPLE BY VOICE: {', '.join(sorted(self.people.accounts))}. Any other or unclear voice is "
-                    f"{self.people.unknown!r}{', ONE OF THEM' if self.people.unknown in self.people.accounts.values() else ''}. How easily a voice is accepted: {self.people.sensitivity}{self.people.own_limits}. A voice can be imitated or mistaken: it is not a lock.")
+                    f"{self.people.unknown!r}{', ONE OF THEM' if self.people.unknown in self.people.accounts.values() else ''}. How easily a voice is accepted: {self.people.sensitivity}{self.people.own_limits}. A voice can be imitated or mistaken: it is not a lock. An unclear or unknown voice is {self.unknown_ceiling.name.lower()}.")
         if self.private:
             words = "".join(f", after {w!r} as {a!r}" for w, a in self.wake_words.items() if a != self.account)
             return (f"PRIVATE ROOM: whoever speaks is treated as {self.account!r}{words}, with that person's memory and "
@@ -112,13 +138,11 @@ class Config:
         return "SHARED ROOM: nobody is identified here, so every speaker gets guest permissions only."
 
 
-def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
+def _people(section: dict[str, Any], errors: list[str]) -> People:
     where = "[people]"
     accounts = section.get("accounts")
     accounts = {str(k): str(v).strip() for k, v in accounts.items()} if isinstance(accounts, dict) else {}
     unknown = str(section.get("unknown") or "").strip()
-    if kind != "private":
-        errors.append(f"{where} needs [room] kind = \"private\"")
     if not accounts:
         errors.append(f"{where} accounts is required: a table of enrolled voice = account")
     newcomers = section.get("newcomers", {})
@@ -127,9 +151,12 @@ def _people(section: dict[str, Any], kind: str, errors: list[str]) -> People:
         newcomers = {}
     newcomers = {str(k): str(v).strip() for k, v in newcomers.items()}
     children = section.get("children", [])
-    if not isinstance(children, list) or any(c not in newcomers for c in children):
-        errors.append(f"{where} children must be a list of names from newcomers")
+    if not isinstance(children, list) or any(c not in newcomers and c not in accounts for c in children):
+        errors.append(f"{where} children must be a list of names from accounts or newcomers")
         children = []
+    everyone_else = [a for n, a in (*accounts.items(), *newcomers.items()) if n not in children] + [str(section.get("unknown", ""))]
+    if any({**accounts, **newcomers}[c] in everyone_else for c in children):
+        errors.append(f"{where} a child needs an account of their own: not another person's, and not the unknown one")
     phrases = section.get("private_phrases", [])
     if not isinstance(phrases, list) or any(not isinstance(p, str) or not p.strip() for p in phrases):
         errors.append(f"{where} private_phrases must be a list of phrases")
@@ -190,7 +217,12 @@ def parse_config(raw: dict[str, Any]) -> Config:
     kind = str(room.get("kind") or "").strip().lower()
     if kind not in ("private", "shared"):  # no default: whether every speaker is treated as one person must be a decision
         errors.append("[room] kind must be \"private\" (whoever speaks is treated as [room] account) or \"shared\" (guests only)")
-    people = _people(t["people"], kind, errors) if "people" in raw else None
+    people = _people(t["people"], errors) if "people" in raw else None
+    ceiling = str(t["people"].get("unknown_ceiling") or "restricted").strip().lower()
+    if ceiling not in {x.name.lower() for x in Tier}:
+        errors.append("[people] unknown_ceiling must be restricted, teen or adult")
+        ceiling = "restricted"
+    recording = recording_settings(t["recording"], errors)
     # With [people] only a voice says who somebody is: the button and the wake words stand for nobody.
     account = people.unknown if people is not None else str(room.get("account") or "").strip()
     if not account or account != account.lower() or len(account) > 128:
@@ -244,7 +276,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         vad_model=Path(str(listening.get("models_dir") or "~/onmysayso-data/vendor")).expanduser() / "silero-vad" / "silero_vad.onnx",
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
-        speaker=str(reply.get("speaker") or "").strip() or None)
+        speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
+        unknown_ceiling=Tier[ceiling.upper()])
 
 
 def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:

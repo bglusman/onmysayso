@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from collections.abc import Callable, Mapping
@@ -16,18 +17,21 @@ from onmysayso_client.recording import records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport.core import PersonPicker
-from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
+from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup, recording_banner, recording_env
 from onmysayso_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from esphome_satellite.hearing import RecordingPicker, make_recorder
+from esphome_satellite.hearing import CeilingPicker, RecordingPicker, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from esphome_satellite.people import introductions, load_picker
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
+log = logging.getLogger(__name__)
+
+
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
 
 
@@ -54,7 +58,7 @@ class Session:
                  loudspeaker: Loudspeaker | None = None, on_change: Callable[[], None] = lambda: None, stand_in: Any = None,
                  clock: Callable[[], float] = time.monotonic, **device: Any) -> None:
         """``stand_in``: used in place of the device (a replay). ``clock``: what a recognized voice is remembered by."""
-        env = os.environ if environ is None else environ
+        env = recording_env(cfg.recording, os.environ if environ is None else environ)
         token = secret(cfg.core.token_env, env)
         if brain is None and token is None:
             raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
@@ -73,9 +77,10 @@ class Session:
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
-        self._recordings = env.get(DIR_ENV)
-        recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], private=cfg.private,
+        self._recordings = env.get(DIR_ENV) or cfg.recording.dir or None  # turned off, what was recorded still expires
+        recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
+        log.warning("%s", recording_banner(recorder is not None, env))
         if picker is None and cfg.people is not None:
             if cfg.people.newcomers or cfg.people.still_learning:
                 picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
@@ -83,6 +88,8 @@ class Session:
                 picker = load_picker(cfg.people, self._brain, clock=clock)
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
+        if picker is not None and cfg.people is not None:
+            picker = CeilingPicker(picker, cfg)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         self.core = VoiceCore(

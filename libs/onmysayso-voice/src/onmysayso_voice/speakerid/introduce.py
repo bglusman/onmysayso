@@ -392,14 +392,14 @@ class Introductions:
         return next((n for n in self._voices.voice_of.values() if word.lower() == n), None)
 
     def _is_child(self, name: str) -> bool:
-        return self._voices.store.roles.get(name, Role.CHILD if name in self._children else None) is Role.CHILD
+        return name in self._children or self._voices.store.roles.get(name) is Role.CHILD
 
     def _question(self, m: _Meeting) -> str:
         questions = CHILD_QUESTIONS if self._is_child(m.name) else QUESTIONS
         return questions[m.turns % len(questions)]
 
     def _adult(self, voice: str | None) -> bool:
-        return voice is not None and self._voices.store.roles.get(voice) is Role.ADULT
+        return voice is not None and voice not in self._children and self._voices.store.roles.get(voice) is Role.ADULT
 
     def _meet(self, names: list[str], introducer: str) -> str:
         self._meeting = m = _Meeting(names[0], introducer, names[1:])

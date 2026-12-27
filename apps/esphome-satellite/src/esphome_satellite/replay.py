@@ -30,7 +30,7 @@ from onmysayso_client.settings import ConfigError
 from onmysayso_client.wyoming_client import WyomingTranscriber
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.transport import SAMPLE_RATE, Transcriber
-from onmysayso_voice.transport.raw_audio import DIR_ENV
+from onmysayso_voice.transport.raw_audio import DIR_ENV, RecordingSettings
 
 CHUNK = 1024  # bytes, 32 ms: what a device sends
 FINISH_S = 30.0  # a request that takes longer to understand is given up
@@ -237,7 +237,7 @@ async def replay(cfg: Config, runs: list[Run], *, before: list[dict[str, Any]] |
     cfg = replace(cfg, speaker=None, target_words=2000, detail_words=2000)  # heard by nobody, and as long as it was
     then, began = 0.0, time.monotonic()  # when it was said, and since when it is said again: pauses are not waited for, but they count
     env = {k: v for k, v in os.environ.items() if k != DIR_ENV}  # a replay is not recorded again
-    session = Session(cfg, environ=env, **{"stt": ear, "brain": ear, "tts": ear, "stand_in": device, **parts}, clock=lambda: then + time.monotonic() - began)
+    session = Session(replace(cfg, recording=RecordingSettings()), environ=env, **{"stt": ear, "brain": ear, "tts": ear, "stand_in": device, **parts}, clock=lambda: then + time.monotonic() - began)
     judged = list[str]()
     session.transport.on_judged = judged.append
     session.transport.server = _Handed()

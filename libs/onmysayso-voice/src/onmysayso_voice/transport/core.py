@@ -1133,6 +1133,9 @@ class VoiceCore:
         person = self._speakers.get(account.lower())
         if person is None:
             raise RuntimeError("the voice belongs to an account that is not in this room")
+        ceiling: Tier | None = getattr(picker, "ceiling", None)  # a picker that knows whose turn may do what, turn by turn
+        if ceiling is not None:
+            person = replace(person, ceiling=ceiling)
         self._gate.hand_over(who.identity, person.identity)
         self._tell("person", person.identity)
         return person, known

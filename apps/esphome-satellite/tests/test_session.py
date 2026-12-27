@@ -29,6 +29,8 @@ SPEECH = noise(0.6)
 
 @contextlib.asynccontextmanager
 async def running(dev: FakeDevice, stt: Stt, tts: Tts | None = None, brain: Brain | None = None, environ=None, loudspeaker=None, picker=None, **sections):
+    if environ and "ONMYSAYSO_RAW_AUDIO_DIR" in environ:  # these setups have the household's consent
+        sections.setdefault("recording", {"consent": True})
     s = Session(config(**sections), environ=environ or {}, stt=stt, tts=tts or Tts(), brain=brain or Brain(), vad_factory=EnergyVad,
                 make_client=dev.client, retry_s=0.02, loudspeaker=loudspeaker, picker=picker)
     task = asyncio.create_task(s.run())
@@ -360,11 +362,24 @@ async def test_the_state_line_says_when_the_core_debugs_and_not_everyone_is_reco
         assert "NOT EVERYONE" in s.state_line()
 
 
-async def test_recording_is_refused_in_a_shared_room(tmp_path):
+@pytest.mark.parametrize("kind", ["private", "shared"])
+async def test_recording_needs_consent_in_any_kind_of_room(tmp_path, kind):
     env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT}
-    with pytest.raises(ConfigError, match="shared"):
-        async with running(FakeDevice(), Stt(), environ=env, room={"kind": "shared"}):
+    with pytest.raises(ConfigError, match="consent"):
+        async with running(FakeDevice(), Stt(), environ=env, room={"kind": kind}, recording={"consent": False}):
             pass
+
+
+async def test_a_shared_room_with_consent_records(tmp_path):
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
+    async with running(FakeDevice(), Stt(), environ=env, room={"kind": "shared"}) as s:
+        assert s.transport.recorder is not None
+
+
+async def test_the_file_turns_recording_on(tmp_path):
+    table = {"enabled": True, "consent": True, "dir": str(tmp_path / "raw")}
+    async with running(FakeDevice(), Stt(), recording=table) as s:
+        assert s.transport.recorder is not None
 
 
 class OtherSpeaker:

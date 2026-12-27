@@ -102,3 +102,10 @@ def test_a_recording_in_which_nobody_spoke_is_refused(tmp_path):
 async def test_an_account_the_configuration_does_not_know_is_refused():
     with pytest.raises(ConfigError, match="does not know"):
         await replay(config(), [Run("someone", 0.0, noise(0.1))], stt=Stt(), **PARTS)
+
+
+async def test_a_replay_is_not_recorded_again_when_the_file_turns_recording_on(tmp_path):
+    runs = load_runs(await recorded(tmp_path / "call", "lamp on", "", "and off"))
+    table = {"enabled": True, "consent": True, "dir": str(tmp_path / "again")}
+    await replay(config(wake_words=TWO, recording=table), runs[:1], stt=Stt("lamp on"), say=lambda _: None, **PARTS)
+    assert not (tmp_path / "again").exists()

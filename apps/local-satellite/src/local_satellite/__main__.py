@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(a.config)
         if a.command == "check":
             return asyncio.run(check(cfg))
-        expire_at_startup(os.environ.get(DIR_ENV))
+        expire_at_startup(os.environ.get(DIR_ENV) or cfg.recording.dir or None)
         print(cfg.who_line())
         if cfg.wake != "acoustic":
             print({"off": "WAKE WORD OFF: it answers everything it hears.",

@@ -15,11 +15,11 @@ from test_session import running
 from esphome_satellite import people
 from esphome_satellite.__main__ import check, main
 from esphome_satellite.config import People
-from esphome_satellite.hearing import Recorder, RecordingPicker
+from esphome_satellite.hearing import CeilingPicker, Recorder, RecordingPicker
 from esphome_satellite.session import Session
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, changing
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
 from onmysayso_voice.transport import EnergyVad
 
 ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
@@ -95,9 +95,60 @@ def test_problems_with_the_people_are_named(change, problem):
         config(people=PEOPLE["people"] | change)
 
 
-def test_a_shared_room_has_no_people_and_a_private_one_lists_all_its_accounts():
-    with pytest.raises(ConfigError, match="private"):
-        config(room={"kind": "shared"}, **PEOPLE)
+@pytest.mark.parametrize("kind", ["private", "shared"])
+def test_an_unknown_voice_and_a_child_are_never_given_an_adults_ceiling(kind):
+    cfg = config(room={"kind": kind}, people=PEOPLE["people"] | {"children": ["kid"]})
+    ceilings = {s.identity: s.ceiling for s in cfg.speakers()}
+    assert ceilings == {SOMEONE: Tier.RESTRICTED, ALEX: Tier.ADULT, KID: Tier.RESTRICTED}
+
+
+def test_what_a_turn_may_do_follows_the_voice_and_the_role_it_has_now():
+    cfg = config(people=PEOPLE["people"] | {"newcomers": {"robin": "kitchen-robin"}})
+    assert cfg.ceiling("kitchen-robin", {}, recognized=True) == Tier.RESTRICTED
+    assert cfg.ceiling("kitchen-robin", {"robin": Role.ADULT}, recognized=True) == Tier.ADULT
+    assert cfg.ceiling(ALEX, {"alex": Role.CHILD}, recognized=True) == Tier.RESTRICTED
+    assert cfg.ceiling(ALEX, {"alex": Role.ADULT}, recognized=False) == Tier.RESTRICTED
+
+
+def test_an_unclear_voice_on_an_adults_own_account_is_not_the_adult():
+    cfg = config(people=PEOPLE["people"] | {"unknown": ALEX})
+    assert {s.identity: s.ceiling for s in cfg.speakers()}[ALEX] == Tier.RESTRICTED
+    assert cfg.ceiling(ALEX, {}, recognized=False) == Tier.RESTRICTED and cfg.ceiling(ALEX, {}, recognized=True) == Tier.ADULT
+
+
+def test_a_child_has_an_account_of_their_own():
+    with pytest.raises(ConfigError, match="of their own"):
+        config(people={"accounts": {"kid": ALEX, "alex": ALEX}, "unknown": SOMEONE, "children": ["kid"]})
+
+
+async def test_each_turn_is_given_what_its_voice_and_its_role_allow(tmp_path):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")})
+
+    class Says:
+        known_by, account = None, ALEX
+
+        async def pick(self, pcm):
+            return self.account
+
+    says = Says()
+    picker = CeilingPicker(says, cfg)
+    store = ProfileStore()
+    for role, ceiling in ((Role.ADULT, Tier.ADULT), (Role.CHILD, Tier.RESTRICTED)):  # learnt again while it runs
+        store.enroll("alex", role, [np.eye(8)[0]])
+        store.save(tmp_path / "voices.npz")
+        says.known_by = KnownBy("voice")
+        assert await picker.pick(b"") == ALEX and picker.ceiling == ceiling
+    says.known_by = KnownBy("none", "failed")
+    await picker.pick(b"")
+    assert picker.ceiling == Tier.RESTRICTED
+
+
+def test_a_household_may_let_an_unclear_voice_do_more_and_says_so():
+    cfg = config(people=PEOPLE["people"] | {"unknown_ceiling": "adult"})
+    assert {s.identity: s.ceiling for s in cfg.speakers()}[SOMEONE] == Tier.ADULT and "is adult" in cfg.who_line()
+
+
+def test_a_private_room_lists_all_its_accounts():
     cfg = config(**PEOPLE)
     assert [s.identity for s in cfg.speakers()] == [SOMEONE, ALEX, KID]  # and [room] account is nobody here
     assert SOMEONE in cfg.who_line() and "not a lock" in cfg.who_line() and "ONE OF THEM" not in cfg.who_line()
@@ -361,13 +412,13 @@ async def test_an_older_request_does_not_decide_about_a_newer_one(tmp_path):
 def test_only_the_account_of_an_enrolled_voice_can_be_recorded(tmp_path, account):
     env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": account, "ESP_TOKEN": "x"}
     with pytest.raises(ConfigError, match="one of the voices|not an account of this device"):
-        Session(config(**PEOPLE), environ=env, picker=Picker(), vad_factory=EnergyVad)
+        Session(config(recording={"consent": True}, **PEOPLE), environ=env, picker=Picker(), vad_factory=EnergyVad)
 
 
 def test_the_unknown_account_is_not_recorded_even_when_it_is_somebodys(tmp_path):
     env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX, "ESP_TOKEN": "x"}
     with pytest.raises(ConfigError, match="one of the voices"):
-        Session(config(people=PEOPLE["people"] | {"unknown": ALEX}), environ=env, picker=Picker(), vad_factory=EnergyVad)
+        Session(config(recording={"consent": True}, people=PEOPLE["people"] | {"unknown": ALEX}), environ=env, picker=Picker(), vad_factory=EnergyVad)
 
 
 def test_learn_and_who_from_the_command_line(tmp_path, monkeypatch, capsys):
@@ -513,8 +564,13 @@ def test_private_phrases_are_a_list_of_words(phrases):
         config(people=PEOPLE["people"] | {"private_phrases": phrases})
 
 
-@pytest.mark.parametrize("children", [["alex"], "robin", ["pat"]])
-def test_children_are_newcomers(children):
+def test_an_enrolled_person_may_be_a_child():
+    cfg = config(people=PEOPLE["people"] | {"children": ["alex"]})
+    assert {s.identity: s.ceiling for s in cfg.speakers()}[ALEX] == Tier.RESTRICTED
+
+
+@pytest.mark.parametrize("children", ["robin", ["pat"]])
+def test_children_are_people_of_this_device(children):
     with pytest.raises(ConfigError, match="children"):
         config(people=PEOPLE["people"] | {"newcomers": {"robin": "kitchen-robin"}, "children": children})
 
@@ -568,3 +624,24 @@ def test_one_setting_says_how_easily_a_voice_is_accepted():
 def test_an_unknown_level_is_an_error(level):
     with pytest.raises(ConfigError, match="sensitivity must be one of relaxed, balanced, strict"):
         config(people=PEOPLE["people"] | {"sensitivity": level})
+
+
+@pytest.mark.parametrize("roles", [("child", "adult"), ("adult", "child")])
+def test_voices_that_share_an_account_get_no_more_than_the_least_of_them(roles):
+    cfg = config(people=PEOPLE["people"] | {"accounts": {"one": ALEX, "two": ALEX}})
+    assert cfg.ceiling(ALEX, {"one": Role(roles[0]), "two": Role(roles[1])}, recognized=True) == Tier.RESTRICTED
+
+
+async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.enroll("kid", Role.CHILD, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "v.npz")
+    dev, brain = FakeDevice(), Brain()
+    sections = {"people": PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")}}
+    async with running(dev, Stt("open it"), brain=brain, **sections):
+        await dev.wake()
+        await dev.say(noise(2.5))
+        await until(lambda: brain.access)
+    assert brain.access[0].person == KID and brain.access[0].profile != "adult"

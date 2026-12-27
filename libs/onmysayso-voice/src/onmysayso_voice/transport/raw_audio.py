@@ -8,8 +8,10 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 import stat as stat_module
 import time
 import uuid
@@ -19,6 +21,7 @@ from onmysayso_voice.transport.types import SAMPLE_RATE
 
 log = logging.getLogger(__name__)
 
+RECORDING_KEYS = frozenset({"enabled", "consent", "dir", "account"})
 RETENTION_S = 7 * 86400
 DIR_ENV, ACCOUNT_ENV = "ONMYSAYSO_RAW_AUDIO_DIR", "ONMYSAYSO_RAW_AUDIO_ACCOUNT"
 EVERYONE = "*"  # as the account: whoever speaks here, children and guests included. For a household that debugs together
@@ -48,6 +51,48 @@ def recording_status(directory: str | None, account: str | None) -> RecordingSta
         return RecordingStatus(True, "call recording ON for EVERYONE who speaks here")
     tag = hashlib.sha256(a.encode("utf-8")).hexdigest()[:12]
     return RecordingStatus(True, f"call recording ON for 1 account (acct={tag})")
+@dataclass(frozen=True)
+class RecordingSettings:
+    """The ``[recording]`` table of a satellite's file. ``consent``: the people who can be heard there have agreed. It is its own
+    decision: what kind of room it is says nothing about it."""
+
+    enabled: bool = False
+    consent: bool = False
+    dir: str = ""
+    account: str = EVERYONE
+
+
+def recording_settings(section: Mapping[str, Any], errors: list[str]) -> RecordingSettings:
+    enabled, consent = section.get("enabled", False), section.get("consent", False)
+    directory, account = section.get("dir", ""), section.get("account", EVERYONE)
+    if not isinstance(enabled, bool) or not isinstance(consent, bool):
+        errors.append("[recording] enabled and consent must be true or false")
+        return RecordingSettings()
+    if not isinstance(directory, str) or not isinstance(account, str) or not account.strip():
+        errors.append("[recording] dir and account must be strings")
+        return RecordingSettings()
+    if enabled and not directory.strip():
+        errors.append("[recording] dir is required when enabled is true")
+    if enabled and not consent:
+        errors.append("[recording] consent = true is required when enabled is true: set it once the people who can be heard there have agreed")
+    directory = os.path.expanduser(directory.strip())  # "~name" nobody has stays as written
+    return RecordingSettings(enabled, consent, directory, account.strip())
+
+
+def recording_env(settings: RecordingSettings, environ: Mapping[str, str]) -> Mapping[str, str]:
+    """``environ`` with the file's recording settings in it. What the environment already says wins, so one run can be changed."""
+    if not settings.enabled or environ.get(DIR_ENV) or environ.get(ACCOUNT_ENV):
+        return environ
+    return {**environ, DIR_ENV: settings.dir, ACCOUNT_ENV: settings.account}
+
+
+def recording_banner(on: bool, environ: Mapping[str, str]) -> str:
+    """One line that cannot be missed, at every start."""
+    if on:
+        return f"=== RAW AUDIO RECORDING: ON === saved in {environ.get(DIR_ENV, '')} for {RETENTION_S // 86400} days"
+    return "=== RAW AUDIO RECORDING: OFF === to debug what was heard, set [recording] enabled = true and consent = true"
+
+
 KEEP_MARKER = "keep"  # a file of this name in a call directory holds it until removed (e.g. training not finished)
 # The names this module creates. Retention deletes nothing else, whatever the configured directory also holds.
 _RECORDED = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}"

@@ -983,3 +983,11 @@ async def test_a_new_person_is_not_taken_for_the_one_who_introduces_them(house):
     await house.say(ALEX, "Meet Sam.")
     assert await house.device.pick(sound(SAM, 0.6)) == "k-someone"
     assert "few questions" in await house.say(SAM, "Yes, you can learn my voice.", 1.2)
+
+
+@sync
+async def test_somebody_listed_as_a_child_cannot_introduce_even_when_learnt_as_an_adult(house):
+    house.more = {"children": ("alex",)}
+    house.device = house.another()
+    await house.say(ALEX, "Meet Sam.", 3)
+    assert house.device._meeting is None

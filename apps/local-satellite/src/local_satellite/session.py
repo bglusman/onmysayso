@@ -19,7 +19,7 @@ from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscrib
 from onmysayso_voice.transport import (
     BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
 )
-from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup
+from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_env
 from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -70,15 +70,18 @@ def silero_model(cfg: Config) -> Path:
 
 def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bool:
     """The recorder's start-up rules: refuse a setup that is on but could not record what the owner expects."""
-    env = os.environ if environ is None else environ
+    env = recording_env(cfg.recording, os.environ if environ is None else environ)
     status = check_recording_env(env, log=log)
     if status.enabled:
         if cfg.wake != "acoustic":
             raise ConfigError("recording is on but [listening] wake is not \"acoustic\": everything said in the room would be "
                               f"recorded, all day. Unset {DIR_ENV}")
-        if cfg.kind is not RoomKind.PRIVATE:
-            raise ConfigError("recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset "
-                              f"{DIR_ENV}")
+        if cfg.kind is RoomKind.SHARED and env.get(ACCOUNT_ENV, "").strip() != EVERYONE:
+            raise ConfigError(f"recording is on for one account in a shared room, where nobody is identified: nothing would be recorded. "
+                              f"Set {ACCOUNT_ENV} (or [recording] account) to {EVERYONE}")
+        if not cfg.recording.consent:
+            raise ConfigError("recording is on but [recording] consent is not true: set it once the people who can be heard have "
+                              f"agreed, or unset {DIR_ENV}")
         if (env.get(ACCOUNT_ENV) or "").strip() not in (cfg.account, EVERYONE):
             raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
                               "to this device's account")
@@ -94,8 +97,9 @@ class Session:
                  on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0,
                  mic_in_use: Callable[[], str | None] | None = None, call_poll_s: float = 1.0, call_tail_s: float = 5.0) -> None:
         """``mic_in_use``: the name of another app that is using a microphone (a call); then this one is closed. None: do not look."""
-        env = os.environ if environ is None else environ
+        env = recording_env(cfg.recording, os.environ if environ is None else environ)
         self.recording = recording_check(cfg, env)
+        log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
         speaker = cfg.speaker()
         if brain is None:
@@ -133,7 +137,7 @@ class Session:
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
-        self._recordings = env.get(DIR_ENV)
+        self._recordings = env.get(DIR_ENV) or cfg.recording.dir or None  # turned off, what was recorded still expires
         self._ready = asyncio.Event()  # announcements can be spoken
         self.muted = False
         self.in_call = False

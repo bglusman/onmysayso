@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Mapping
 from typing import Any
 
-from esphome_satellite.config import People
+from esphome_satellite.config import Config, People
 from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier
 from onmysayso_voice.transport import SAMPLE_RATE
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -119,12 +121,45 @@ class RecordingPicker:
         return getattr(self._picker, "known_by", None)
 
 
-def make_recorder(environ: Mapping[str, str], accounts: list[str], *, private: bool, people: People | None = None, reply_rate: int = SAMPLE_RATE) -> Recorder | None:
+class CeilingPicker:
+    """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
+    profiles give that person now (they change while this runs)."""
+
+    def __init__(self, picker: PersonPicker, cfg: Config) -> None:
+        assert cfg.people is not None
+        self._inner: Any = picker
+        self._cfg, self._profiles, self._unknown = cfg, cfg.people.profiles, cfg.people.unknown
+        self._roles: dict[str, Role] = {}
+        self.ceiling: Tier | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def roles(self) -> dict[str, Role]:
+        try:
+            self._roles = ProfileStore.load(self._profiles).roles
+        except FileNotFoundError:
+            self._roles = {}
+        except (OSError, ValueError, KeyError) as e:
+            log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
+        return self._roles
+
+    async def pick(self, pcm: bytes, **words: str) -> str:
+        self.ceiling = Tier.RESTRICTED  # while this turn is not judged
+        account = await self._inner.pick(pcm, **words)
+        known = getattr(self._inner, "known_by", None)
+        recognized = known.how != "none" if known is not None else account != self._unknown
+        self.ceiling = self._cfg.ceiling(account, await asyncio.to_thread(self.roles), recognized=recognized)
+        return account
+
+
+def make_recorder(environ: Mapping[str, str], accounts: list[str], *, consent: bool, people: People | None = None, reply_rate: int = SAMPLE_RATE) -> Recorder | None:
     if not check_recording_env(environ, log=log).enabled:
         return None
     account = environ[ACCOUNT_ENV].strip()
-    if not private:
-        raise ConfigError(f"recording is on but [room] kind is \"shared\": nobody there has agreed to it. Unset {DIR_ENV}")
+    if not consent:
+        raise ConfigError("recording is on but [recording] consent is not true: set it once the people who can be heard have "
+                          f"agreed, or unset {DIR_ENV}")
     if account == EVERYONE:
         return Recorder(environ[DIR_ENV].strip(), account, reply_rate=reply_rate)
     if account not in accounts:

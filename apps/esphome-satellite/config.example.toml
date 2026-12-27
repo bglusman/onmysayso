@@ -19,7 +19,7 @@ name = "kitchen"
 kind = "shared"
 account = "kitchen-voice"             # the account in this device's own entry in the core's config (attested_accounts)
 
-# Several people at one microphone, told apart by voice. Needs kind = "private". Only the voice decides: the button and the wake words
+# Several people at one microphone, told apart by voice, in a private or a shared room. Only the voice decides: the button and the wake words
 # stand for nobody, and [room] account is not used. Learn
 # each voice first (`esphome-satellite learn alex --role adult alex.wav`), from half a minute or more spoken at this device.
 # [people]
@@ -83,3 +83,9 @@ vad_gain_db = 15                      # these microphones are quiet, and the spe
 target_max_words = 40
 detail_max_words = 75
 stream_first_sentence = true
+
+# [recording]                          # whole-call debug recording. Off unless set.
+# enabled = true
+# consent = true                       # the people who can be heard here have agreed; needed in any kind of room
+# dir = "~/onmysayso-recordings"       # kept 7 days
+# account = "*"                        # "*": everyone who speaks
