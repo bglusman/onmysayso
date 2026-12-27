@@ -21,7 +21,7 @@ BASE_CHECK = {"name", "title", "kind", "severity", "requires", "timeout_s", "hin
 KINDS: dict[str, tuple[set[str], set[str]]] = {
     "tcp": ({"port"}, {"host", "on_host"}),
     "http": ({"url"}, {"expect_status", "on_host"}),
-    "file": ({"path"}, {"mode_max", "non_empty"}),
+    "file": ({"path"}, {"mode_max", "non_empty", "optional"}),
     "process": ({"name_contains"}, set()),
     "log": ({"container", "expect"}, set()),
     "port-free": ({"port"}, {"proto"}),
@@ -59,9 +59,9 @@ INSTALL_PARAMS: dict[str, tuple[set[str], set[str]]] = {
     "dir": ({"path", "mode"}, set()),
     "file": ({"path", "mode"}, {"content", "content_file"}),
     "secret-file": ({"path", "mode", "names"}, set()),
-    "unit": ({"name"}, {"content", "content_file"}),
+    "unit": ({"name"}, {"content", "content_file", "env_file", "env_names"}),
     "tree": ({"dest", "commit"}, set()),
-    "run": ({"argv", "check", "undo"}, {"leaves_behind", "timeout", "creates"}),
+    "run": ({"argv", "check", "undo"}, {"leaves_behind", "timeout", "creates", "restore"}),
 }
 STEP_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -138,6 +138,8 @@ def _check(raw: dict[str, Any], where: str) -> Check:
         raise ManifestError(f"{where}: requires must be a list of check names")
     if "mode_max" in raw and not (isinstance(raw["mode_max"], str) and re.fullmatch(r"[0-7]{3,4}", raw["mode_max"])):
         raise ManifestError(f"{where}: mode_max must be an octal string such as \"0600\"")
+    if "optional" in raw and not isinstance(raw["optional"], bool):
+        raise ManifestError(f"{where}: optional must be a boolean")
     params = {k: raw[k] for k in (req | opt) if k in raw}
     return Check(name=name, kind=kind, title=str(raw.get("title", name)), severity=severity,
                  requires=tuple(requires), timeout_s=timeout, hint=str(raw.get("hint", "")),
@@ -167,6 +169,13 @@ def _install(raw: list[dict[str, Any]], where: str, base: Path) -> tuple[Install
             cf = r["content_file"]
             if not isinstance(cf, str) or cf.startswith("/") or ".." in Path(cf).parts or not (base / cf).is_file():
                 raise ManifestError(f"{w}: content_file must be a relative file next to the manifest")
+        if kind == "unit":
+            if "env_names" in r and not (isinstance(r["env_names"], list) and all(isinstance(n, str) for n in r["env_names"])):
+                raise ManifestError(f"{w}: env_names must be a list of strings")
+            if "env_names" in r and "env_file" not in r:
+                raise ManifestError(f"{w}: env_names needs env_file")
+            if "env_file" in r and (not isinstance(r["env_file"], str) or not r["env_file"].startswith("/")):
+                raise ManifestError(f"{w}: env_file must be an absolute path")
         if kind == "run":
             def _is_argv(v: Any) -> bool:
                 return isinstance(v, list) and bool(v) and all(isinstance(a, str) for a in v)
@@ -176,6 +185,8 @@ def _install(raw: list[dict[str, Any]], where: str, base: Path) -> tuple[Install
                 raise ManifestError(f"{w}: check must be a non-empty list of strings (an argv, never a shell string)")
             if "creates" in r and not (isinstance(r["creates"], list) and all(isinstance(c, str) for c in r["creates"])):
                 raise ManifestError(f"{w}: creates must be a list of paths")
+            if "restore" in r and not (isinstance(r["restore"], list) and all(isinstance(c, str) for c in r["restore"])):
+                raise ManifestError(f"{w}: restore must be a list of paths")
             u = r["undo"]
             if u != "none" and not (isinstance(u, list) and u and all(isinstance(a, str) for a in u)):
                 raise ManifestError(f"{w}: undo must be an argv list or \"none\"")

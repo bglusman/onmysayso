@@ -57,6 +57,12 @@ def test_interpolate():
     ("lan-ip", "169.254.1.1", False), ("lan-ip", "224.0.0.1", False), ("lan-ip", "::1", False), ("lan-ip", "not-an-ip", False), ("lan-ip", 5, False),
     ("git-sha", "a" * 40, True), ("git-sha", "A" * 40, False), ("git-sha", "a" * 39, False), ("git-sha", "a" * 41, False),
     ("git-sha", "main", False), ("git-sha", 7, False),
+    ("env-name", "none", True), ("env-name", "MODEL_KEY", True), ("env-name", "_A_1", True), ("env-name", "A" * 64, True),
+    ("env-name", "", False), ("env-name", "1ABC", False), ("env-name", "lower_key", False), ("env-name", "a1b2c3d4" * 4, False),
+    ("env-name", "A" * 65, False), ("env-name", "A-B", False), ("env-name", "A B", False), ("env-name", "K=val", False),
+    ("env-name", "sk-1234567890abcdef", False), ("env-name", "NONE_?bad", False), ("env-name", 7, False),
 ])
 def test_lan_ip_and_git_sha_boundaries(typ, value, ok):
     assert (type_problem(typ, (), value) is None) is ok
+    if not ok and isinstance(value, str) and value:
+        assert value not in (type_problem(typ, (), value) or "")

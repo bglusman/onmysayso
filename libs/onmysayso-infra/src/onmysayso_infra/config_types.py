@@ -8,9 +8,10 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-TYPES = ("string", "int", "bool", "ip", "port", "url", "path", "enum", "duration", "image-digest", "list", "git-sha", "lan-ip")
+TYPES = ("string", "int", "bool", "ip", "port", "url", "path", "enum", "duration", "image-digest", "list", "git-sha", "lan-ip", "env-name")
 _VAR = re.compile(r"\$\{([^}]+)\}")
 _DIGEST = re.compile(r"[^\s@]+@sha256:([0-9a-f]{64})")
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 
 
 class UnresolvedError(KeyError):
@@ -57,6 +58,8 @@ def type_problem(typ: str, values: tuple[Any, ...], value: Any) -> str | None:
         ok = a is not None and not (a.is_loopback or a.is_unspecified or a.is_link_local or a.is_multicast)   # an address other devices can reach
     elif typ == "git-sha":
         ok = isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None   # a full commit id; a branch or short sha is not pinned
+    elif typ == "env-name":
+        ok = isinstance(value, str) and (value == "none" or _ENV_NAME.fullmatch(value) is not None)   # "none" or a variable name, never a key value
     elif typ == "path":
         ok = isinstance(value, str) and value != ""
     elif typ == "duration":

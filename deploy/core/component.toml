@@ -39,7 +39,7 @@ doc = "uv version installed into tools_dir; must read the repository's uv.lock"
 key = "llm_url"
 type = "url"
 required = true
-doc = "OpenAI-compatible chat endpoint for the core's LOCAL model slot, which carries EVERY turn (private, off-the-record and guest turns too). It must be this machine or a private-network IP address unless llm_remote_ok is set. The core reads no key for this slot from the wizard's file: a keyed endpoint needs a local proxy in front of it."
+doc = "OpenAI-compatible chat endpoint for the core's LOCAL model slot, which carries EVERY turn (private, off-the-record and guest turns too). It must be this machine or a private-network IP address unless llm_remote_ok is set. If the endpoint needs a key, set llm_api_key_env to the variable name and put NAME=value in /etc/onmysayso/secrets.env (mode 0600) on the host."
 [[config]]
 key = "llm_remote_ok"
 type = "bool"
@@ -50,6 +50,16 @@ key = "llm_model"
 type = "string"
 required = true
 doc = "model name sent to the endpoint"
+[[config]]
+key = "llm_api_key_env"
+type = "env-name"
+default = "none"
+doc = "name of the variable holding the model's API key (or none); put NAME=value in /etc/onmysayso/secrets.env (mode 0600) on the host before applying (changing it needs stop then start). Returning it to none, or changing llm_url while it is none, removes the name the installer added (never one added by hand)"
+[[config]]
+key = "ha_token_env"
+type = "env-name"
+default = "none"
+doc = "name of the variable holding a Home Assistant access token (or none), in /etc/onmysayso/secrets.env (mode 0600). Setting or changing it turns dry_run off so the core really controls the home; a hand-set dry_run = true afterwards is kept. Returning it to none removes the name the installer added and restores dry_run = true. An existing ha.url is kept unless ha_url differs from the default"
 [[config]]
 key = "device_id"
 type = "string"
@@ -69,7 +79,7 @@ doc = "the core's state directory; must equal the unit's StateDirectory"
 key = "ha_url"
 type = "url"
 default = "http://127.0.0.1:8123"
-doc = "Home Assistant address. The core currently REQUIRES one; the wizard sets dry_run = true (no calls made) until a site wires a real Home Assistant"
+doc = "Home Assistant address. The core currently REQUIRES one; dry_run stays true (no calls made) unless ha_token_env names a token variable (or the household file already enables real control)"
 [[config]]
 key = "turn_deadline_s"
 type = "int"
@@ -120,14 +130,25 @@ severity = "fail"
 fix = "tighten-mode"
 hint = "This file holds the device token in the clear: tighten its mode, and consider the token exposed if others could log in."
 
+[[health]]
+name = "key-file"
+title = "Secrets file is readable by its owner only (when present)"
+kind = "file"
+path = "/etc/onmysayso/secrets.env"
+mode_max = "0600"
+optional = true
+severity = "fail"
+fix = "tighten-mode"
+hint = "This file holds API keys and Home Assistant tokens in the clear: tighten its mode, and consider them exposed if others could log in."
+
 # ---- install (Debian/Ubuntu host, run as root; the service user and hardening are NOT done yet) ----
 [[install]]
 id = "apt"
 kind = "run"
-argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "python3-pip", "ca-certificates", "tar"]]
-check = ["dpkg", "-s", "python3-venv", "python3-pip", "ca-certificates"]
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "python3-pip", "ca-certificates", "tar", "curl"]]
+check = ["dpkg", "-s", "python3-venv", "python3-pip", "ca-certificates", "curl"]
 undo = "none"
-leaves_behind = "the apt packages python3-venv, python3-pip, ca-certificates"
+leaves_behind = "the apt packages python3-venv, python3-pip, ca-certificates, curl"
 timeout = 600
 [[install]]
 id = "tools-venv"
@@ -180,21 +201,25 @@ id = "household-inputs"
 kind = "file"
 path = "/etc/onmysayso/household.inputs"
 mode = "0644"
-content = "state_dir=${state_dir}\ndevice_id=${device_id}\ndevice_user=${device_user}\nllm_url=${llm_url}\nllm_model=${llm_model}\nha_url=${ha_url}\nturn_deadline_s=${turn_deadline_s}\n"
+content = "state_dir=${state_dir}\ndevice_id=${device_id}\ndevice_user=${device_user}\nllm_url=${llm_url}\nllm_model=${llm_model}\nha_url=${ha_url}\nturn_deadline_s=${turn_deadline_s}\nllm_api_key_env=${llm_api_key_env}\nha_token_env=${ha_token_env}\n"
 after = ["etc-dir"]
 [[install]]
 id = "household"
 kind = "run"
-# One fixed python3 script (a constant reviewed in this file; the values arrive as arguments and are JSON-escaped by json.dumps, never spliced into text). It MERGES into an existing household file: it owns only version, state_dir, turn_deadline_s, the device token digest of its own device (an existing device entry keeps its ceiling, user and any hand-set fields; a new one starts at the adult ceiling), llm.url/llm.model, and ha.url while dry_run is still true or the url is unset; every other key and device is kept. An empty file counts as {}; a file of the wrong shape stops the step with the previous copy kept; the write is a temp file renamed into place. The previous file is also copied aside with a timestamp.
-argv = [["sh", "-c", "[ ! -e \"$1\" ] || cp -p -- \"$1\" \"$1.onmysayso-prev-$(date +%Y%m%d%H%M%S)\"", "sh", "${config_path}"], ["python3", "-c", "import sys, json, hashlib, os, re, tempfile\nenv, out, state, did, user, url, model, ha, dl = sys.argv[1:10]\ntok = re.search(r'^CORE_DEVICE_TOKEN=(\\S+)$', open(env).read(), re.M).group(1)\nraw = open(out).read() if os.path.exists(out) else ''\nd = json.loads(raw) if raw.strip() else {}\nif not isinstance(d, dict) or not isinstance(d.get('devices', []), list) or not all(isinstance(x, dict) for x in d.get('devices', [])):\n    sys.exit('household file is not the expected shape (a JSON object whose devices are objects); fix or move it, the previous copy is kept')\nd.update({'version': 1, 'state_dir': state, 'turn_deadline_s': int(dl)})\ndevices = d.get('devices', [])\nmine = next((x for x in devices if x.get('device_id') == did), None)\nme = dict(mine) if mine else {'device_id': did, 'user': user, 'ceiling': 'adult'}\nme['token_sha256'] = hashlib.sha256(tok.encode()).hexdigest()\nd['devices'] = [me if x is mine else x for x in devices] if mine else [me] + devices\nllm = dict(d.get('llm') or {})\nllm.update({'url': url, 'model': model})\nd['llm'] = llm\nh = dict(d.get('ha') or {})\nif not h.get('url'):\n    h['url'] = ha\n    h.setdefault('dry_run', True)\nelif h.get('dry_run') is True:\n    h['url'] = ha\nd['ha'] = h\nfd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or '.', prefix='.household-')\nwith os.fdopen(fd, 'w') as f:\n    f.write(json.dumps(d) + '\\n')\n    f.flush()\n    os.fsync(f.fileno())\nos.chmod(tmp, 0o600)\nos.replace(tmp, out)", "/etc/onmysayso/core.env", "${config_path}", "${state_dir}", "${device_id}", "${device_user}", "${llm_url}", "${llm_model}", "${ha_url}", "${turn_deadline_s}"], ["cp", "/etc/onmysayso/household.inputs", "/etc/onmysayso/household.applied"]]
+# One fixed python3 script (a constant reviewed in this file; the values arrive as arguments and are JSON-escaped by json.dumps, never spliced into text). It MERGES into an existing household file: it owns version, state_dir, turn_deadline_s, the device token digest of its own device (an existing device entry keeps its ceiling, user and any hand-set fields; a new one starts at the adult ceiling), llm.url/llm.model, llm.api_key_env when llm_api_key_env is set (and removes the name it previously wrote, recorded in household.applied, when llm_api_key_env returns to none or llm_url changes while it is none; never removes a hand-added key), ha.token_env and ha.dry_run when ha_token_env is set or changed (keeping a hand-set dry_run = true afterwards; returning ha_token_env to none removes the name it wrote and restores dry_run = true), and ha.url when unset, while dry_run is true without ha_token_env, or when ha_url differs from the default. It refuses to add *_env alongside an existing literal llm.api_key or ha.token. Every other key and device is kept. An empty file counts as {}; a file of the wrong shape stops the step with the previous copy kept; the write is a temp file renamed into place. The previous file is also copied aside with a timestamp, and restore tells rollback to put the prior household.json and household.applied back.
+argv = [["sh", "-c", "[ ! -e \"$1\" ] || cp -p -- \"$1\" \"$1.onmysayso-prev-$(date +%Y%m%d%H%M%S)\"", "sh", "${config_path}"], ["python3", "-c", "import sys, json, hashlib, os, re, tempfile\nenv, out, state, did, user, url, model, ha, dl, key_env, ha_env = sys.argv[1:12]\napplied = sys.argv[12] if len(sys.argv) > 12 else ''\nfor label, val in (('llm_api_key_env', key_env), ('ha_token_env', ha_env)):\n    if val != 'none' and not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,63}', val):\n        sys.exit(f'{label} must be none or an environment variable name')\nprev = {}\nif applied and os.path.exists(applied):\n    for line in open(applied).read().splitlines():\n        if '=' in line:\n            k, v = line.split('=', 1)\n            prev[k] = v\nprev_key_env = prev.get('llm_api_key_env', 'none')\nprev_ha_env = prev.get('ha_token_env', 'none')\nha_default = 'http://127.0.0.1:8123'\ntok = re.search(r'^CORE_DEVICE_TOKEN=(\\S+)$', open(env).read(), re.M).group(1)\nraw = open(out).read() if os.path.exists(out) else ''\nd = json.loads(raw) if raw.strip() else {}\nif not isinstance(d, dict) or not isinstance(d.get('devices', []), list) or not all(isinstance(x, dict) for x in d.get('devices', [])):\n    sys.exit('household file is not the expected shape (a JSON object whose devices are objects); fix or move it, the previous copy is kept')\nd.update({'version': 1, 'state_dir': state, 'turn_deadline_s': int(dl)})\ndevices = d.get('devices', [])\nmine = next((x for x in devices if x.get('device_id') == did), None)\nme = dict(mine) if mine else {'device_id': did, 'user': user, 'ceiling': 'adult'}\nme['token_sha256'] = hashlib.sha256(tok.encode()).hexdigest()\nd['devices'] = [me if x is mine else x for x in devices] if mine else [me] + devices\nllm = dict(d.get('llm') or {})\nllm.update({'url': url, 'model': model})\nif key_env != 'none':\n    if llm.get('api_key'):\n        sys.exit('household file already sets llm.api_key; remove it before setting llm_api_key_env')\n    llm['api_key_env'] = key_env\nelif prev_key_env != 'none' and llm.get('api_key_env') == prev_key_env:\n    llm.pop('api_key_env', None)\nd['llm'] = llm\nh = dict(d.get('ha') or {})\nif ha_env != 'none':\n    if h.get('token'):\n        sys.exit('household file already sets ha.token; remove it before setting ha_token_env')\n    if not h.get('url') or ha != ha_default:\n        h['url'] = ha\n    if ha_env != prev_ha_env and h.get('token_env') != ha_env:\n        h['dry_run'] = False\n    h['token_env'] = ha_env\nelse:\n    if prev_ha_env != 'none' and h.get('token_env') == prev_ha_env:\n        h.pop('token_env', None)\n        h['dry_run'] = True\n    if not h.get('url'):\n        h['url'] = ha\n        h.setdefault('dry_run', True)\n    elif h.get('dry_run') is True and (ha != ha_default or 'ha_url' not in prev or h.get('url') == prev['ha_url']):\n        h['url'] = ha\nd['ha'] = h\nfd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or '.', prefix='.household-')\nwith os.fdopen(fd, 'w') as f:\n    f.write(json.dumps(d) + '\\n')\n    f.flush()\n    os.fsync(f.fileno())\nos.chmod(tmp, 0o600)\nos.replace(tmp, out)", "/etc/onmysayso/core.env", "${config_path}", "${state_dir}", "${device_id}", "${device_user}", "${llm_url}", "${llm_model}", "${ha_url}", "${turn_deadline_s}", "${llm_api_key_env}", "${ha_token_env}", "/etc/onmysayso/household.applied"], ["cp", "/etc/onmysayso/household.inputs", "/etc/onmysayso/household.applied"]]
 # done when the file exists, was built from the current inputs (a changed setting makes the inputs file differ) AND holds the digest of the token now in core.env for this device (a regenerated token is merged again)
 check = ["sh", "-c", "test -s \"$1\" && cmp -s \"$2\" \"$3\" && python3 -c \"$4\" \"$5\" \"$1\" \"$6\"", "sh", "${config_path}", "/etc/onmysayso/household.inputs", "/etc/onmysayso/household.applied", "import sys, json, hashlib, re\nenv, out, did = sys.argv[1:4]\ntok = re.search(r'^CORE_DEVICE_TOKEN=(\\S+)$', open(env).read(), re.M).group(1)\ndev = [x for x in json.load(open(out)).get('devices', []) if x.get('device_id') == did]\nsys.exit(0 if dev and dev[0].get('token_sha256') == hashlib.sha256(tok.encode()).hexdigest() else 1)", "/etc/onmysayso/core.env", "${device_id}"]
 undo = ["rm", "-f", "--", "${config_path}", "/etc/onmysayso/household.applied"]
 creates = ["${config_path}", "/etc/onmysayso/household.applied"]
+restore = ["${config_path}", "/etc/onmysayso/household.applied"]
 after = ["device-token", "household-inputs"]
 [[install]]
 id = "unit"
 kind = "unit"
 name = "onmysayso-core.service"
 content_file = "onmysayso-core.service.tmpl"
+env_file = "/etc/onmysayso/secrets.env"
+env_names = ["${llm_api_key_env}", "${ha_token_env}"]
 after = ["venv", "household"]
+

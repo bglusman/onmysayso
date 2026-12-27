@@ -20,7 +20,7 @@ from onmysayso_infra.ssh_transport import (Runner, RunResult, SshProbes, check_r
                                            subprocess_runner)
 
 _NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
-_ENV_LINE = re.compile(r"^([A-Z][A-Z0-9_]*)=")
+_ENV_LINE = re.compile(r"^([A-Z_][A-Z0-9_]*)=")
 
 
 _TREE_ROOTS = ('/opt/', '/srv/', '/var/lib/')
@@ -181,7 +181,7 @@ _SH_CHMOD = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; chmod -- "$2" "$1"'
 _SH_SHA = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; [ -f "$1" ] || exit 3; sha256sum -- "$1" | cut -d" " -f1'
 _SH_COPY = '[ -L "$1" ] && exit 3; [ -f "$1" ] || exit 4; umask 077; t="$2.tmp.$$"; cp -- "$1" "$t" && chmod "$3" "$t" && mv -f -- "$t" "$2" || { rm -f -- "$t"; exit 1; }'
 _SH_RM = '[ -d "$1" ] && [ ! -L "$1" ] && exit 3; rm -f -- "$1"'
-_SH_NAMES = 'sed -n "s/^\\([A-Z][A-Z0-9_]*\\)=.*/\\1/p" "$1"'
+_SH_NAMES = 'sed -n "s/^\\([A-Z_][A-Z0-9_]*\\)=.*/\\1/p" "$1"'
 _SH_SECRET = ('umask 077; f="$1"; m="$2"; shift 2; touch "$f" && chmod "$m" "$f" || exit 1; '
               'if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; '
               'for n in "$@"; do grep -q "^$n=" "$f" || '

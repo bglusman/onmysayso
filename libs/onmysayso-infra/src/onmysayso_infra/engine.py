@@ -155,7 +155,20 @@ def _unit_path(p: Mapping[str, Any]) -> str:
     return f"/etc/systemd/system/{p['name']}"
 
 
+def _check_unit_env(t: Target, p: Mapping[str, Any]) -> None:
+    """Refuse to start a unit whose named environment variables are missing from its env file (names only, never values)."""
+    names = [n for n in p.get("env_names", ()) if n and n != "none"]
+    if not names:
+        return
+    env_file = check_remote_path(str(p["env_file"]))
+    have = t.secret_names(env_file)
+    missing = [n for n in names if n not in have]
+    if missing:
+        raise StepError(f"missing {', '.join(missing)} in {env_file}; add NAME=value (mode 0600) before applying")
+
+
 def unit_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
+    _check_unit_env(t, p)
     existed = t.stat(_unit_path(p)) is not None
     active = t.run(["systemctl", "is-active", "--", str(p["name"])]).code == 0
     enabled = t.run(["systemctl", "is-enabled", "--", str(p["name"])]).code == 0
@@ -197,19 +210,24 @@ def unit_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
 
 def mode_check(t: Target, p: Mapping[str, Any]) -> bool:
     st = t.stat(_path(p))
-    return st is not None and (st.mode & 0o777 & ~_mode(p)) == 0     # no bit beyond the allowed ones
+    if st is None:
+        return bool(p.get("optional"))   # an absent optional file holds nothing to tighten
+    return (st.mode & 0o777 & ~_mode(p)) == 0     # no bit beyond the allowed ones
 
 
 def mode_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     st = t.stat(_path(p))
     if st is None:
+        if p.get("optional"):
+            return {"prior_mode": None}
         raise StepError("the file does not exist")
     t.set_mode(_path(p), st.mode & 0o777 & _mode(p))   # only ever removes bits: tightening, never widening
     return {"prior_mode": st.mode & 0o777}
 
 
 def mode_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
-    t.set_mode(_path(p), int(r["prior_mode"]))
+    if r["prior_mode"] is not None:
+        t.set_mode(_path(p), int(r["prior_mode"]))
 
 
 def active_check(t: Target, p: Mapping[str, Any]) -> bool:
@@ -285,13 +303,29 @@ def _argvs(v: Any) -> list[list[str]]:
 
 def run_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     pre = [c for c in p.get("creates", []) if t.stat(check_remote_path(str(c))) is not None]   # what already existed is not ours to undo
+    saved: dict[str, dict[str, Any]] = {}
+    for raw in p.get("restore", ()):
+        path = check_remote_path(str(raw))
+        st = t.stat(path)
+        if st is not None:
+            if not st.is_file:
+                raise StepError(f"cannot back up {path}: not a regular file")
+            backup = _backup_path(path, p)
+            t.copy_file(path, backup, 0o600)
+            saved[path] = {"existed": True, "prior_mode": st.mode & 0o777, "backup": backup}
+        else:
+            saved[path] = {"existed": False}
     for argv in _argvs(p["argv"]):
         if t.run(argv, float(p.get("timeout", 900))).code != 0:
             raise StepError("command failed")
-    return {"preexisting": pre}
+    return {"preexisting": pre, **({"restore": saved} if saved else {})}
 
 
 def run_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
+    if r.get("restore"):
+        for path, info in r["restore"].items():
+            file_undo(t, {"path": path}, info)
+        return
     if p["undo"] == "none":
         return
     if r.get("preexisting"):
@@ -475,7 +509,7 @@ def rollback(plan: Plan, target: Target, journal: Journal, run: str, *, host: st
             attention.append(sid)
             continue
         _, _, undo = KINDS[kind]
-        if kind == "run" and journal.receipt(run, sid).get("preexisting"):
+        if kind == "run" and journal.receipt(run, sid).get("preexisting") and not journal.receipt(run, sid).get("restore"):
             attention.append(sid)   # not undone: some of what it declared existed before this run, so it is left for a person
             continue
         undo(target, params, journal.receipt(run, sid))

@@ -215,6 +215,8 @@ def _run(check: Check, v: dict[str, Any], transport: str, probes: Probes, cap: f
         path = interpolate(p["path"], v)
         st = probes.stat(path)
         if st is None:
+            if p.get("optional"):
+                return Severity.OK, f"{path} is absent (optional)."
             return Severity.FAIL, f"{path} does not exist."
         if "mode_max" in p and st.mode & 0o777 & ~int(p["mode_max"], 8):
             return Severity.FAIL, f"{path} has mode {st.mode & 0o777:04o}, expected at most {p['mode_max']}."

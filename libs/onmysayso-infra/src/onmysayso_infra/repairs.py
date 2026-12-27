@@ -33,7 +33,8 @@ def repair_steps(name: str, site: Site, manifests: Mapping[str, Manifest], compo
         for c in m.checks:
             if c.kind == "file" and c.fix == "tighten-mode" and "mode_max" in c.params:
                 path = interpolate(c.params["path"], variables)
-                steps.append(Step(f"{component}/mode-{c.name}", "mode", {"path": path, "mode": c.params["mode_max"]}))
+                optional = {"optional": True} if c.params.get("optional") else {}  # an absent optional file is nothing to tighten
+                steps.append(Step(f"{component}/mode-{c.name}", "mode", {"path": path, "mode": c.params["mode_max"], **optional}))
     else:
         for s in m.install:
             if s.kind == "unit":

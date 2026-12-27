@@ -81,6 +81,16 @@ def test_file_missing_mode_empty_and_ok(write):
     assert only(doctor(write, {"a": body}, SITE, FakeProbes(files={path: file_stat(size=0)})))["f"].severity == "warn"
 
 
+def test_optional_file_check_allows_absence_but_still_checks_mode(write):
+    body = m('[[health]]\nname = "k"\nkind = "file"\npath = "${secrets_dir}/secrets.env"\nmode_max = "0600"\n'
+             'optional = true\nseverity = "fail"\n')
+    path = "/srv/a/secrets.env"
+    assert only(doctor(write, {"a": body}, SITE, FakeProbes()))["k"].severity == "ok"
+    wide = only(doctor(write, {"a": body}, SITE, FakeProbes(files={path: file_stat(mode=0o644)})))["k"]
+    assert wide.severity == "fail" and "0644" in wide.message
+    assert only(doctor(write, {"a": body}, SITE, FakeProbes(files={path: file_stat(mode=0o600)})))["k"].severity == "ok"
+
+
 def test_process_present_and_absent(write):
     body = m('[[health]]\nname = "p"\nkind = "process"\nname_contains = "shim"\n')
     assert only(doctor(write, {"a": body}, SITE, FakeProbes(procs=["ha-voice-shim"])))["p"].severity == "ok"

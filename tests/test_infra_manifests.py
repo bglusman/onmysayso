@@ -129,9 +129,10 @@ def _core_steps(tmp_path, **extra):
     from onmysayso_infra.setup import steps_for_host
     from onmysayso_infra.site import load_site
     site_file = tmp_path / "site.toml"
-    body = "".join(f'{k} = "{v}"\n' for k, v in extra.items())
+    cfg = {"commit": "a" * 40, "llm_url": "http://192.0.2.20:8080", "llm_model": "m", **extra}
+    body = "".join(f'{k} = "{v}"\n' for k, v in cfg.items())
     site_file.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.core]\nhost = "h"\n'
-                         f'[components.core.config]\ncommit = "{"a" * 40}"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n{body}')
+                         f'[components.core.config]\n{body}')
     return {s.id: s for s in steps_for_host(load_site(site_file), load_manifests(PATHS), "h", ["core"])}
 
 
@@ -625,3 +626,380 @@ def test_the_health_checks_ask_where_the_service_listens():
     for cid in ("wyoming-faster-whisper", "wyoming-piper", "matrix-homeserver"):
         check = next(c for c in manifests[cid].checks if c.kind in ("tcp", "http"))
         assert check.params["on_host"] is True and "${bind}" in str(check.params.get("host") or check.params["url"])
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_key_names_reach_the_household_file_only_when_set(tmp_path, named: bool) -> None:
+    """The unit loads keys from a secrets file the installer never touches; the household file only names them."""
+    import json
+    import subprocess
+
+    cfg = tmp_path / "household.json"
+    extra = {"llm_api_key_env": "MODEL_KEY", "ha_token_env": "HOME_TOKEN"} if named else {}
+    steps = _core_steps(tmp_path, config_path=str(cfg), ha_url="http://192.0.2.9:8123", **extra)
+    step = steps["core/household"]
+    envf = tmp_path / "core.env"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    py = list(next(a for a in step.params["argv"] if a[0] == "python3"))
+    py[3] = str(envf)
+    assert subprocess.run(py, capture_output=True, text=True).returncode == 0
+    d = json.loads(cfg.read_text())
+    assert d["llm"].get("api_key_env") == ("MODEL_KEY" if named else None)
+    assert d["ha"].get("token_env") == ("HOME_TOKEN" if named else None)
+    assert d["ha"]["dry_run"] is (not named)
+    assert "EnvironmentFile=-/etc/onmysayso/secrets.env" in (ROOT / "deploy" / "core" / "onmysayso-core.service.tmpl").read_text()
+    # H16: pin key names in household.inputs and the unit comment.
+    inputs = steps["core/household-inputs"].params["content"]
+    unit = steps["core/unit"].params["content"]
+    want_llm = "MODEL_KEY" if named else "none"
+    want_ha = "HOME_TOKEN" if named else "none"
+    assert f"llm_api_key_env={want_llm}\n" in inputs and f"ha_token_env={want_ha}\n" in inputs
+    assert f"keys={want_llm}/{want_ha} " in unit
+
+
+def _run_merge(tmp_path, cfg, envf, applied, **extra):
+    import subprocess
+
+    steps = _core_steps(tmp_path, config_path=str(cfg), **extra)
+    py = list(next(a for a in steps["core/household"].params["argv"] if a[0] == "python3"))
+    py[3] = str(envf)
+    py[py.index("/etc/onmysayso/household.applied")] = str(applied)
+    res = subprocess.run(py, capture_output=True, text=True)
+    return res, steps["core/household-inputs"].params["content"]
+
+
+def test_returning_key_settings_to_none_or_changing_llm_url_drops_only_installer_owned_keys(tmp_path):
+    """F1 and F3: household.applied records what the installer wrote; hand-added keys are never dropped."""
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+
+    # Run 1: installer writes both key names and enables real HA control.
+    res, inputs1 = _run_merge(tmp_path, cfg, envf, applied, llm_api_key_env="MODEL_KEY", ha_token_env="HOME_TOKEN", ha_url="http://192.0.2.9:8123")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs1)
+    d1 = json.loads(cfg.read_text())
+    assert d1["llm"] == {"url": "http://192.0.2.20:8080", "model": "m", "api_key_env": "MODEL_KEY"}
+    assert d1["ha"] == {"url": "http://192.0.2.9:8123", "token_env": "HOME_TOKEN", "dry_run": False}
+
+    # Run 2 (F1 + F3): llm_url changes, both settings removed (default "none") -> drops installer keys and restores dry_run.
+    res, inputs2 = _run_merge(tmp_path, cfg, envf, applied, llm_url="http://192.0.2.30:8080")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs2)
+    d2 = json.loads(cfg.read_text())
+    assert d2["llm"] == {"url": "http://192.0.2.30:8080", "model": "m"}
+    assert d2["ha"] == {"url": "http://127.0.0.1:8123", "dry_run": True}
+
+    # Run 3: explicit "none" with same llm_url also drops installer-written MODEL_KEY and HOME_TOKEN.
+    res, inputs3 = _run_merge(tmp_path, cfg, envf, applied, llm_api_key_env="MODEL_KEY", ha_token_env="HOME_TOKEN", ha_url="http://192.0.2.9:8123")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs3)
+    res, inputs4 = _run_merge(tmp_path, cfg, envf, applied, llm_api_key_env="none", ha_token_env="none", ha_url="http://192.0.2.9:8123")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs4)
+    d4 = json.loads(cfg.read_text())
+    assert d4["llm"] == {"url": "http://192.0.2.20:8080", "model": "m"}
+    assert d4["ha"] == {"url": "http://192.0.2.9:8123", "dry_run": True}
+
+    # Hand-added keys (not in household.applied) survive llm_url change and "none".
+    d4["llm"]["api_key_env"] = "HAND_LLM"
+    d4["ha"]["token_env"] = "HAND_HA"
+    d4["ha"]["dry_run"] = False
+    cfg.write_text(json.dumps(d4))
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, llm_url="http://192.0.2.40:8080", llm_api_key_env="none", ha_token_env="none")
+    assert res.returncode == 0, res.stderr
+    d5 = json.loads(cfg.read_text())
+    assert d5["llm"] == {"url": "http://192.0.2.40:8080", "model": "m", "api_key_env": "HAND_LLM"}
+    assert d5["ha"] == {"url": "http://192.0.2.9:8123", "token_env": "HAND_HA", "dry_run": False}
+
+    # Hand-replaced keys (different from household.applied) also survive returning settings to "none".
+    res, inputs6 = _run_merge(tmp_path, cfg, envf, applied, llm_api_key_env="MODEL_KEY", ha_token_env="HOME_TOKEN", ha_url="http://192.0.2.9:8123")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs6)
+    d6 = json.loads(cfg.read_text())
+    d6["llm"]["api_key_env"] = "OWNER_LLM"
+    d6["ha"]["token_env"] = "OWNER_HA"
+    cfg.write_text(json.dumps(d6))
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, llm_api_key_env="none", ha_token_env="none")
+    assert res.returncode == 0, res.stderr
+    d7 = json.loads(cfg.read_text())
+    assert d7["llm"]["api_key_env"] == "OWNER_LLM"
+    assert d7["ha"] == {"url": "http://192.0.2.9:8123", "token_env": "OWNER_HA", "dry_run": False}
+
+
+@pytest.mark.parametrize("key", ["llm_api_key_env", "ha_token_env"])
+@pytest.mark.parametrize("bad", [
+    "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",   # 32-char lowercase hex
+    "MyUnprefixedSecretToken123456",       # mixed-case key
+    "A" * 65,                              # too long
+    "1STARTS_WITH_DIGIT",
+    "NAME=value",
+    "sk-1234567890abcdef",
+    "HAS-DASH",
+    "HAS SPACE",
+])
+def test_key_settings_refuse_pasted_keys_at_plan_and_in_merge_without_echoing_them(tmp_path, key: str, bad: str) -> None:
+    """F2: only 'none' or [A-Z_][A-Z0-9_]{0,63} is accepted; refused values are never echoed."""
+    import subprocess
+
+    from onmysayso_infra.setup import SetupError
+    from onmysayso_infra.site import SiteError
+
+    with pytest.raises((SetupError, SiteError)) as exc:
+        _core_steps(tmp_path, **{key: bad})
+    assert bad not in str(exc.value)
+
+    # Second line of defence: merge script itself refuses bad values without echoing them.
+    cfg = tmp_path / "household.json"
+    envf = tmp_path / "core.env"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    step = _core_steps(tmp_path, config_path=str(cfg))["core/household"]
+    py = list(next(a for a in step.params["argv"] if a[0] == "python3"))
+    py[3] = str(envf)
+    py[12 if key == "llm_api_key_env" else 13] = bad
+    res = subprocess.run(py, capture_output=True, text=True)
+    assert res.returncode != 0 and bad not in (res.stdout + res.stderr) and not cfg.exists()
+
+
+@pytest.mark.parametrize(("existing_ha", "ha_url", "expected_ha"), [
+    # F8: ordinary upgrade from wizard dry-run file writes token_env, url and dry_run=False.
+    ({"url": "http://127.0.0.1:8123", "dry_run": True}, "http://192.0.2.9:8123",
+     {"url": "http://192.0.2.9:8123", "token_env": "HOME_TOKEN", "dry_run": False}),
+    # F8: live url with another token_env and explicit ha_url updates both.
+    ({"url": "http://old-ha:8123", "token_env": "OLD_TOKEN", "dry_run": False}, "http://192.0.2.9:8123",
+     {"url": "http://192.0.2.9:8123", "token_env": "HOME_TOKEN", "dry_run": False}),
+    # F5: existing live url is kept when ha_url stays at the loopback default.
+    ({"url": "http://real-ha:8123", "token_env": "OLD_TOKEN", "dry_run": False}, "http://127.0.0.1:8123",
+     {"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": False}),
+    ({"url": "http://real-ha:8123"}, "http://127.0.0.1:8123",
+     {"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": False}),
+    # Fresh file with default ha_url.
+    ({}, "http://127.0.0.1:8123",
+     {"url": "http://127.0.0.1:8123", "token_env": "HOME_TOKEN", "dry_run": False}),
+    # F5: hand-set dry_run=True alongside matching token_env stays True.
+    ({"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": True}, "http://127.0.0.1:8123",
+     {"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": True}),
+])
+def test_ha_token_env_upgrades_existing_files_and_preserves_hand_wired_url(tmp_path, existing_ha, ha_url, expected_ha):
+    """F5 and F8: parametrized over existing household files, asserting the full ha and llm dicts."""
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    cfg.write_text(json.dumps({"ha": existing_ha, "llm": {"url": "http://old:8080", "model": "old"}}))
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, ha_url=ha_url, ha_token_env="HOME_TOKEN", llm_api_key_env="MODEL_KEY")
+    assert res.returncode == 0, res.stderr
+    d = json.loads(cfg.read_text())
+    assert d["ha"] == expected_ha
+    assert d["llm"] == {"url": "http://192.0.2.20:8080", "model": "m", "api_key_env": "MODEL_KEY"}
+
+
+def test_hand_set_dry_run_true_survives_later_merge_with_same_ha_token_env(tmp_path):
+    """F5: after ha_token_env enables real control, setting dry_run=True by hand is kept on later merges."""
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    res, inputs = _run_merge(tmp_path, cfg, envf, applied, ha_token_env="HOME_TOKEN", ha_url="http://127.0.0.1:8123")
+    assert res.returncode == 0, res.stderr
+    applied.write_text(inputs)
+    d = json.loads(cfg.read_text())
+    d["ha"] = {"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": True}
+    cfg.write_text(json.dumps(d))
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, ha_token_env="HOME_TOKEN", ha_url="http://127.0.0.1:8123", llm_model="m2")
+    assert res.returncode == 0, res.stderr
+    assert json.loads(cfg.read_text())["ha"] == {"url": "http://real-ha:8123", "token_env": "HOME_TOKEN", "dry_run": True}
+
+
+@pytest.mark.parametrize(("section", "literal_key", "setting", "env_var"), [
+    ("llm", "api_key", "llm_api_key_env", "MODEL_KEY"),
+    ("ha", "token", "ha_token_env", "HOME_TOKEN"),
+])
+def test_literal_secret_plus_env_setting_is_refused_without_echoing_the_secret(tmp_path, section, literal_key, setting, env_var):
+    """F9: adding *_env next to a literal secret would produce a config the core refuses."""
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    sentinel = "literal-secret-never-echo"
+    before = json.dumps({section: {literal_key: sentinel}})
+    cfg.write_text(before)
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, **{setting: env_var})
+    assert res.returncode != 0
+    out = res.stdout + res.stderr
+    assert literal_key in out and setting in out and sentinel not in out
+    assert cfg.read_text() == before
+
+
+def test_secrets_env_has_an_optional_owner_only_health_check_and_tighten_repair(tmp_path):
+    """F6: absent secrets.env passes doctor; 0644 fails and tighten-mode repairs it; 0600 passes."""
+    from onmysayso_infra.doctor import run_doctor
+    from onmysayso_infra.repairs import repair_steps
+    from onmysayso_infra.site import load_site
+    from onmysayso_infra.probes import FileStat, HttpOutcome, TcpOutcome
+
+    class Probes:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def tcp_connect_on_host(self, host, port, timeout):
+            return TcpOutcome(True)
+
+        def http_get_on_host(self, url, timeout):
+            return HttpOutcome(200)
+
+        def stat(self, path):
+            if path == "/etc/onmysayso/secrets.env":
+                return None if self.mode is None else FileStat(self.mode, 10, True)
+            return FileStat(0o600, 10, True)
+
+        def process_names(self):
+            return ["python"]
+
+    site_file = tmp_path / "site.toml"
+    site_file.write_text('schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.core]\nhost = "h"\n'
+                         f'[components.core.config]\ncommit = "{"a" * 40}"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n')
+    site = load_site(site_file)
+    manifests = load_manifests(PATHS)
+
+    def check_sev(mode):
+        r = run_doctor(site, manifests, Probes(mode), clock=lambda: 0.0)
+        return next(c for c in r.components[0].checks if c.name == "key-file").severity
+
+    assert check_sev(None) == "ok"
+    assert check_sev(0o644) == "fail"
+    assert check_sev(0o600) == "ok"
+    from onmysayso_infra.setup import component_variables
+    repairs = {s.id: s.params for s in repair_steps("tighten-mode", site, manifests, "core", component_variables(site, manifests, "core"))}
+    assert repairs["core/mode-key-file"] == {"path": "/etc/onmysayso/secrets.env", "mode": "0600", "optional": True}
+
+    from onmysayso_infra.engine import mode_apply, mode_undo
+
+    class Absent:
+        def stat(self, path):
+            return None
+
+        def set_mode(self, path, mode):
+            raise AssertionError("an absent file has no mode to set")
+
+    from onmysayso_infra.engine import Journal, Step, apply, make_plan
+
+    plan = make_plan([Step("core/mode-key-file", "mode", repairs["core/mode-key-file"])], Absent())
+    apply(plan, plan.hash, Absent(), Journal(tmp_path / "journal"), "r1")   # raises if the repair does not hold
+    mode_undo(Absent(), repairs["core/mode-key-file"], mode_apply(Absent(), repairs["core/mode-key-file"]))
+
+
+def test_rollback_restores_preexisting_household_json_and_removes_new_applied(tmp_path):
+    """F4: rolling back an upgrade that added key names restores the prior household.json instead of leaving the core broken."""
+    import json
+    import shutil
+    import subprocess
+
+    from onmysayso_infra.engine import Journal, Step, apply, make_plan, rollback
+    from onmysayso_infra.ssh_transport import RunResult
+    from onmysayso_infra.targets import LocalTarget
+
+    stage = tmp_path / "stage"
+    etc = stage / "etc/onmysayso"
+    etc.mkdir(parents=True)
+    cfg = etc / "household.json"
+    prior = json.dumps({"version": 1, "state_dir": "/var/lib/onmysayso", "turn_deadline_s": 20,
+                        "devices": [], "llm": {"url": "http://192.0.2.20:8080", "model": "m"},
+                        "ha": {"url": "http://127.0.0.1:8123", "dry_run": True}})
+    cfg.write_text(prior)
+    cfg.chmod(0o600)
+    (etc / "core.env").write_text("CORE_DEVICE_TOKEN=tok\n")
+    raw_step = _core_steps(tmp_path, llm_api_key_env="MODEL_KEY", ha_token_env="HOME_TOKEN")["core/household"]
+    inputs = _core_steps(tmp_path, llm_api_key_env="MODEL_KEY", ha_token_env="HOME_TOKEN")["core/household-inputs"].params["content"]
+    (etc / "household.inputs").write_text(inputs)
+
+    def stage_run(argv, timeout=30):
+        mapped = [str(stage) + a if a.startswith("/etc/onmysayso/") else a for a in argv]
+        if mapped[0] == "cp":
+            shutil.copy2(mapped[1], mapped[2])
+            return RunResult(0, "")
+        if mapped[0] == "sh" and "onmysayso-prev-" in mapped[2]:
+            return RunResult(0, "")
+        r = subprocess.run(mapped, capture_output=True, text=True)
+        return RunResult(r.returncode, r.stdout)
+
+    target = LocalTarget(stage, stage_run, allow_commands=True)
+    journal = Journal(tmp_path / "journal.jsonl")
+    plan = make_plan([Step(raw_step.id, raw_step.kind, raw_step.params)], target)
+    res = apply(plan, plan.hash, target, journal, "upg1")
+    assert not res.failed
+    upgraded = json.loads(cfg.read_text())
+    assert upgraded["llm"]["api_key_env"] == "MODEL_KEY" and upgraded["ha"]["token_env"] == "HOME_TOKEN" and upgraded["ha"]["dry_run"] is False
+    assert (etc / "household.applied").exists()
+
+    undone, attention = rollback(plan, target, journal, "upg1")
+    assert undone == ["core/household"] and attention == []
+    assert cfg.read_text() == prior and (cfg.stat().st_mode & 0o777) == 0o600
+    assert not (etc / "household.applied").exists()
+
+
+def test_core_unit_refuses_to_start_when_named_secret_is_missing_and_succeeds_when_present(tmp_path):
+    """F7: unit_apply checks variable names (never values) in secrets.env before touching systemd."""
+    from onmysayso_infra.engine import Journal, Step, apply, make_plan
+    from onmysayso_infra.ssh_transport import RunResult
+    from onmysayso_infra.targets import LocalTarget
+
+    stage = tmp_path / "stage"
+    etc = stage / "etc/onmysayso"
+    (stage / "etc/systemd/system").mkdir(parents=True)
+    etc.mkdir(parents=True)
+    ran = []
+
+    def fake_run(argv, timeout=30):
+        ran.append(argv)
+        return RunResult(0, "")
+
+    target = LocalTarget(stage, fake_run, allow_commands=True)
+
+    # Absent secrets.env with a named variable fails without calling any mutating systemctl command.
+    unit = _core_steps(tmp_path, llm_api_key_env="_MODEL_KEY", ha_token_env="HOME_TOKEN")["core/unit"]
+    plan = make_plan([Step(unit.id, unit.kind, unit.params)], target)
+    res = apply(plan, plan.hash, target, Journal(), "r1")
+    mutating = [a for a in ran if a[0] == "systemctl" and a[1] != "is-active"]
+    assert res.failed == "core/unit" and "_MODEL_KEY" in res.why and "HOME_TOKEN" in res.why and mutating == []
+
+    # Wrong variable name fails without echoing the secret value or calling any mutating systemctl command.
+    ran.clear()
+    (etc / "secrets.env").write_text("WRONG_NAME=super-secret-value\n")
+    res = apply(plan, plan.hash, target, Journal(), "r2")
+    mutating = [a for a in ran if a[0] == "systemctl" and a[1] != "is-active"]
+    assert res.failed == "core/unit" and "super-secret-value" not in res.why and mutating == []
+
+    # Present names (including leading underscore) succeed.
+    (etc / "secrets.env").write_text("_MODEL_KEY=super-secret-value\nHOME_TOKEN=ha-secret\n")
+    res = apply(plan, plan.hash, target, Journal(), "r3")
+    assert not res.failed and any(a[0] == "systemctl" and a[1] == "start" for a in ran)
+
+    # Both settings "none" succeeds even when secrets.env does not exist.
+    (etc / "secrets.env").unlink()
+    ran.clear()
+    unit_none = _core_steps(tmp_path)["core/unit"]
+    plan_none = make_plan([Step(unit_none.id, unit_none.kind, unit_none.params)], target)
+    assert not apply(plan_none, plan_none.hash, target, Journal(), "r4").failed
+
+
+def test_core_docs_describe_key_settings_accurately():
+    """F11: llm_url and ha_url docs match the new key-variable behaviour."""
+    data = tomllib.loads((ROOT / "deploy/core/component.toml").read_text())
+    docs = {c["key"]: c["doc"] for c in data["config"]}
+    assert "reads no key for this slot" not in docs["llm_url"] and "llm_api_key_env" in docs["llm_url"]
+    assert "ha_token_env" in docs["ha_url"] and "dry_run" in docs["ha_url"]
+
+
+def test_a_hand_set_home_assistant_url_survives_naming_a_token_then_none_then_the_token_again(tmp_path):
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    cfg.write_text(json.dumps({"ha": {"url": "http://real-ha:8123"}}))
+    for name in ("HOME_TOKEN", "none", "HOME_TOKEN"):
+        res, inputs = _run_merge(tmp_path, cfg, envf, applied, ha_token_env=name)
+        assert res.returncode == 0, res.stderr
+        applied.write_text(inputs)
+        assert json.loads(cfg.read_text())["ha"]["url"] == "http://real-ha:8123", name

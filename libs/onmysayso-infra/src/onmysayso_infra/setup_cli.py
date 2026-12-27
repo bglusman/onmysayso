@@ -83,6 +83,8 @@ def describe(step: Step) -> str:
 def describe_undo(kind: str, p: Mapping[str, Any]) -> str:
     """What undoing the step does (the preview before a rollback)."""
     if kind == "run":
+        if p.get("restore"):
+            return f"restore the previous {', '.join(p['restore'])} from saved copies, or remove any this run created"
         return "run: " + ("nothing (leaves behind: " + str(p.get("leaves_behind", "")) + ")" if p["undo"] == "none" else _argvs(p["undo"]))
     if kind == "file":
         return f"restore the previous {p['path']} from its saved copy, or remove it if the run created it"
