@@ -157,7 +157,12 @@ class AbsClient:
                       < float(t.get("startOffset") or 0) + float(t.get("duration") or 0)), tracks[0])
         start = float(track.get("startOffset") or 0)
         base = self.url.rstrip("/") + "/"
-        stream = urllib.parse.urljoin(base, track["contentUrl"])
+        content = track["contentUrl"]
+        if content.startswith("/api/"):
+            # Newer servers give an address that needs a login. A speaker has none, takes the refusal for the file and
+            # reports an illegal type. The open session has an address of its own for players.
+            content = f"public/session/{_safe_id(str(sess.get('id') or ''), 'session')}/track/{int(track.get('index') or 1)}"
+        stream = urllib.parse.urljoin(base, content)
         if urllib.parse.urlsplit(stream)[:2] != urllib.parse.urlsplit(base)[:2]:  # an absolute contentUrl must not redirect us
             raise AbsError("play: the track is not on the Audiobookshelf server")
         return AbsPlayback(

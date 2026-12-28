@@ -551,3 +551,11 @@ def test_a_radio_station_is_turned_down_where_there_is_none(backend: str) -> Non
     t.spotify = object()  # type: ignore[assignment]
     out = t.run({"action": "play", "kind": "music", "query": "jazz", "media_type": "radio"}, may_send_out=True)
     assert type(out) is Untried and "radio" in out and ha.posts == []
+
+
+def test_a_stream_that_needs_a_login_is_replaced_by_the_sessions_own_address_for_players():
+    client = AbsClient("http://abs.invalid:13378", "t", "lib1")
+    client._call = lambda *a, **k: {"id": "0f8fad5b-d9cb-469f-a165-70867728950e", "currentTime": 4000, "audioTracks": [
+        {"index": 1, "startOffset": 0, "duration": 3600, "contentUrl": "/api/items/i1/file/1"},
+        {"index": 2, "startOffset": 3600, "duration": 3600, "contentUrl": "/api/items/i1/file/2"}]}
+    assert client.start("i1").url == "http://abs.invalid:13378/public/session/0f8fad5b-d9cb-469f-a165-70867728950e/track/2"
