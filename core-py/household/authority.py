@@ -612,7 +612,9 @@ def _checked_dispatch(
 
 def may_use_hosted(*, decision: TurnDecision, prefer_hosted: bool) -> bool:
     """True only when hosted is preferred and the decision allows a hosted model (nothing private, not guest, cap)."""
-    return bool(prefer_hosted and decision.hosted_allowed)
+    from household.decisions import takes_hosted
+
+    return takes_hosted(prefer_hosted=prefer_hosted, allowed=decision.hosted_allowed)
 
 
 @dataclass(frozen=True)
@@ -636,35 +638,46 @@ def select_turn_models(
     zone_can_store: bool = True,
 ) -> TurnModels:
     """Single source of truth for local-vs-hosted routing and private memory visibility."""
-    use_hosted = may_use_hosted(decision=decision, prefer_hosted=prefer_hosted)
-    private_model_available = has_local and local_is_private
-    viewer_local = not use_hosted and private_model_available and (
-        decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader
-    )
-    if decision.private_turn and not private_model_available:
-        storable = (
-            not decision.no_store
-            and not decision.guest
-            and decision.allows(Cap.MEMORY_WRITE)
-            and not unsure_whose
-            and zone_can_store
+    from household.decisions import ModelRouteFacts, PrivateWarningKind, decide, unwrap_decision
+
+    outcome = unwrap_decision(
+        decide(
+            "model_route",
+            ModelRouteFacts(
+                caps=decision.access.caps.value,
+                guest=decision.guest,
+                private_turn=decision.private_turn,
+                holds_private=decision.holds_private,
+                no_store=decision.no_store,
+                own_private_reader=decision.own_private_reader,
+                prefer_hosted=prefer_hosted,
+                has_local=has_local,
+                local_is_private=local_is_private,
+                unsure_whose=unsure_whose,
+                zone_can_store=zone_can_store,
+            ),
         )
-        if storable:
+    )
+    warning_kind = PrivateWarningKind(outcome.private_warning_kind)
+    match warning_kind:
+        case PrivateWarningKind.NONE:
+            private_warning = ""
+        case PrivateWarningKind.KEPT:
             private_warning = (
                 "Note: this private turn is kept for you locally, but it is not truly private "
                 "because it goes to a model that is not marked private, and private memories were withheld. "
             )
-        else:
+        case PrivateWarningKind.NOT_KEPT:
             private_warning = (
                 "Note: nothing is kept locally for this turn, but it is not truly private "
                 "because it goes to a model that is not marked private, and private memories were withheld. "
             )
-    else:
-        private_warning = ""
+        case _:
+            assert_never(warning_kind)
     return TurnModels(
-        use_hosted=use_hosted,
-        private_model_available=private_model_available,
-        viewer_local=viewer_local,
-        prompt_is_hosted=use_hosted or not private_model_available,
+        use_hosted=outcome.use_hosted,
+        private_model_available=outcome.private_model_available,
+        viewer_local=outcome.viewer_local,
+        prompt_is_hosted=outcome.prompt_is_hosted,
         private_warning=private_warning,
     )

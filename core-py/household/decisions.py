@@ -1,13 +1,14 @@
 """Named policy-decision boundary over plain data.
 
-Step 1 owns only ``turn_access``; later steps move the remaining decisions behind ``decide`` one at a time.
+Owns ``turn_access``, ``hosted_allowed`` and ``model_route``; later steps move the remaining decisions behind ``decide``
+one at a time.
 """
 
 from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar, assert_never
+from typing import Generic, Literal, TypeVar, assert_never, overload
 
 from onmysayso_memory.memory import MODES
 from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
@@ -21,7 +22,7 @@ LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 T = TypeVar("T")
-DecisionName = Literal["turn_access"]
+DecisionName = Literal["turn_access", "hosted_allowed", "model_route"]
 
 
 class DecisionStatus(enum.StrEnum):
@@ -65,6 +66,14 @@ class TurnAccessFacts:
     speaker_caps: int
 
 
+class PrivateWarningKind(enum.StrEnum):
+    """Closed vocabulary for the warning shown when a private turn lacks a private local model."""
+
+    NONE = "none"
+    KEPT = "kept"
+    NOT_KEPT = "not_kept"
+
+
 @dataclass(frozen=True)
 class TurnAccessOutcome:
     """Plain output of the ``turn_access`` decision."""
@@ -75,6 +84,50 @@ class TurnAccessOutcome:
     basis: str
     reason: str
     person: str | None
+
+
+@dataclass(frozen=True)
+class HostedAllowedFacts:
+    """Plain input facts for the ``hosted_allowed`` decision."""
+
+    caps: int
+    guest: bool
+    holds_private: bool
+
+
+@dataclass(frozen=True)
+class HostedAllowedOutcome:
+    """Plain output of the ``hosted_allowed`` decision."""
+
+    allowed: bool
+
+
+@dataclass(frozen=True)
+class ModelRouteFacts:
+    """Plain input facts for the ``model_route`` decision."""
+
+    caps: int
+    guest: bool
+    private_turn: bool
+    holds_private: bool
+    no_store: bool
+    own_private_reader: bool
+    prefer_hosted: bool
+    has_local: bool
+    local_is_private: bool
+    unsure_whose: bool
+    zone_can_store: bool
+
+
+@dataclass(frozen=True)
+class ModelRouteOutcome:
+    """Plain output of the ``model_route`` decision."""
+
+    use_hosted: bool
+    private_model_available: bool
+    viewer_local: bool
+    prompt_is_hosted: bool
+    private_warning_kind: str
 
 
 
@@ -311,10 +364,90 @@ def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutc
     return DecisionResult(status=DecisionStatus.DECIDED, value=outcome)
 
 
-def decide(name: DecisionName, facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutcome]:
+def _decide_hosted_allowed(facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]:
+    allowed = not facts.holds_private and not facts.guest and Cap.HOSTED_MODELS in Cap(facts.caps)
+    return DecisionResult(status=DecisionStatus.DECIDED, value=HostedAllowedOutcome(allowed=allowed))
+
+
+def takes_hosted(*, prefer_hosted: bool, allowed: bool) -> bool:
+    """The hosted model is used when it is preferred and the turn may go to one. The one place that says so."""
+    return bool(prefer_hosted and allowed)
+
+
+def _decide_model_route(facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutcome]:
+    hosted = unwrap_decision(
+        decide(
+            "hosted_allowed",
+            HostedAllowedFacts(
+                caps=facts.caps,
+                guest=facts.guest,
+                holds_private=facts.holds_private,
+            ),
+        )
+    )
+    use_hosted = takes_hosted(prefer_hosted=facts.prefer_hosted, allowed=hosted.allowed)
+    private_model_available = facts.has_local and facts.local_is_private
+    cap_set = Cap(facts.caps)
+    viewer_local = (
+        not use_hosted
+        and private_model_available
+        and (Cap.READ_PRIVATE_MEMORY in cap_set or facts.own_private_reader)
+    )
+    if facts.private_turn and not private_model_available:
+        storable = (
+            not facts.no_store
+            and not facts.guest
+            and Cap.MEMORY_WRITE in cap_set
+            and not facts.unsure_whose
+            and facts.zone_can_store
+        )
+        warning_kind = PrivateWarningKind.KEPT if storable else PrivateWarningKind.NOT_KEPT
+    else:
+        warning_kind = PrivateWarningKind.NONE
+    return DecisionResult(
+        status=DecisionStatus.DECIDED,
+        value=ModelRouteOutcome(
+            use_hosted=use_hosted,
+            private_model_available=private_model_available,
+            viewer_local=viewer_local,
+            prompt_is_hosted=use_hosted or not private_model_available,
+            private_warning_kind=warning_kind.value,
+        ),
+    )
+
+
+DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts
+DecisionResults = (
+    DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome] | DecisionResult[ModelRouteOutcome]
+)
+
+
+@overload
+def decide(name: Literal["turn_access"], facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutcome]: ...
+
+
+@overload
+def decide(name: Literal["hosted_allowed"], facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]: ...
+
+
+@overload
+def decide(name: Literal["model_route"], facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutcome]: ...
+
+
+def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
     """Dispatch one named policy decision over plain data."""
     match name:
         case "turn_access":
+            if not isinstance(facts, TurnAccessFacts):
+                raise TypeError(f"turn_access requires TurnAccessFacts, got {type(facts).__name__}")
             return _decide_turn_access(facts)
+        case "hosted_allowed":
+            if not isinstance(facts, HostedAllowedFacts):
+                raise TypeError(f"hosted_allowed requires HostedAllowedFacts, got {type(facts).__name__}")
+            return _decide_hosted_allowed(facts)
+        case "model_route":
+            if not isinstance(facts, ModelRouteFacts):
+                raise TypeError(f"model_route requires ModelRouteFacts, got {type(facts).__name__}")
+            return _decide_model_route(facts)
         case _:
             assert_never(name)

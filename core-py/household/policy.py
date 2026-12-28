@@ -15,6 +15,7 @@ from onmysayso_voice.speakerid.access import Cap, TurnAccess
 
 from household.authority import ProfileName
 from household.decisions import (
+    HostedAllowedFacts,
     TurnAccessFacts,
     apply_own_memory,
     decide,
@@ -113,7 +114,16 @@ class TurnDecision:
     @property
     def hosted_allowed(self) -> bool:
         """A hosted model may see this turn: nothing private in it, not a guest, and the caps include hosted models."""
-        return not self.holds_private and not self.guest and self.access.allows(Cap.HOSTED_MODELS)
+        return unwrap_decision(
+            decide(
+                "hosted_allowed",
+                HostedAllowedFacts(
+                    caps=self.access.caps.value,
+                    guest=self.guest,
+                    holds_private=self.holds_private,
+                ),
+            )
+        ).allowed
 
     @property
     def logs_text(self) -> bool:
