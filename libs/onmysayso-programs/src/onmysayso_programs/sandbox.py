@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from onmysayso_programs.types import ProgramErrorCode, ProgramLimits
@@ -25,8 +26,35 @@ class ProgramAbort(Exception):
         self.message = message
 
 
+def _short_error(exc: BaseException) -> str:
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    return text[:300]
+
+
 def _deny_all_attributes(obj: Any, attr_name: str, is_setting: bool) -> Any:
     raise AttributeError("attribute access disabled")
+
+
+def _live_memory(lua: Any, total_limit: int) -> int:
+    """Bytes in use, collecting first when that looks like too many: Lua keeps garbage until it needs the room, and only
+    what is still alive counts against a program. (A program cannot set a finalizer: it has no ``setmetatable``.)"""
+    used = lua.get_memory_used(total=True)
+    if used >= total_limit:
+        lua.gccollect()
+        used = lua.get_memory_used(total=True)
+    return used
+
+
+@contextmanager
+def _lifted_memory(lua: Any, total_limit: int) -> Iterator[None]:
+    """Temporarily lift Lua's memory cap around bounded host->Lua setup, then enforce it."""
+    lua.set_max_memory(0)
+    try:
+        yield
+    finally:
+        lua.set_max_memory(total_limit, total=True)
+    if _live_memory(lua, total_limit) >= total_limit:
+        raise ProgramAbort("memory_limit", "memory limit exceeded")
 
 
 # Host-owned Lua 5.4 bootstrap:
@@ -82,9 +110,25 @@ return function(host_funcs, max_instructions, hook_interval)
         sort = table.sort,
     }
 
-    local check_abort = host_funcs.check_abort
-    local on_instruction_limit = host_funcs.on_instruction_limit
-    local host_print = host_funcs.print
+    local enter_host = host_funcs.enter_host
+    local leave_host = host_funcs.leave_host
+    local get_source = host_funcs.get_source
+
+    local function wrap_host(raw_fn)
+        return function(...)
+            enter_host()
+            local res = raw_fn(...)
+            if leave_host() then
+                _error("__ONMYSAYSO_ABORT__", 0)
+            end
+            return res
+        end
+    end
+
+    local check_abort = wrap_host(host_funcs.check_abort)
+    local on_instruction_limit = wrap_host(host_funcs.on_instruction_limit)
+    local host_print = wrap_host(host_funcs.print)
+    local wrapped_get_source = wrap_host(get_source)
 
     local function safe_print(...)
         local n = _select("#", ...)
@@ -100,19 +144,19 @@ return function(host_funcs, max_instructions, hook_interval)
     end
 
     local sandbox_env = {
-        call = host_funcs.call,
-        tools = host_funcs.tools,
-        sleep = host_funcs.sleep,
+        call = wrap_host(host_funcs.call),
+        tools = wrap_host(host_funcs.tools),
+        sleep = wrap_host(host_funcs.sleep),
         print = safe_print,
-        contains = host_funcs.contains,
-        icontains = host_funcs.icontains,
-        startswith = host_funcs.startswith,
-        endswith = host_funcs.endswith,
-        lower = host_funcs.lower,
-        upper = host_funcs.upper,
-        trim = host_funcs.trim,
-        split = host_funcs.split,
-        replace = host_funcs.replace,
+        contains = wrap_host(host_funcs.contains),
+        icontains = wrap_host(host_funcs.icontains),
+        startswith = wrap_host(host_funcs.startswith),
+        endswith = wrap_host(host_funcs.endswith),
+        lower = wrap_host(host_funcs.lower),
+        upper = wrap_host(host_funcs.upper),
+        trim = wrap_host(host_funcs.trim),
+        split = wrap_host(host_funcs.split),
+        replace = wrap_host(host_funcs.replace),
         type = _type,
         tostring = _tostring,
         tonumber = tonumber,
@@ -147,7 +191,8 @@ return function(host_funcs, max_instructions, hook_interval)
     xpcall = nil
     python = nil
 
-    return function(source)
+    return function()
+        local source = wrapped_get_source()
         local fn, err = _load(source, "program", "t", sandbox_env)
         if fn == nil then
             return false, err
@@ -307,9 +352,89 @@ def create_sandbox(
         attribute_filter=_deny_all_attributes,
         max_memory=limits.max_memory_bytes,
     )
+    total_limit: int = lua.get_max_memory(total=True)
+    host_depth = [0]
+    used_before = [lua.get_memory_used(total=True)]
+    abort_box: list[ProgramAbort | None] = [None]
+    pending_source: list[str | None] = [None]
+
+    def enter_host() -> None:
+        if host_depth[0] == 0:
+            used_before[0] = lua.get_memory_used(total=True)
+            lua.set_max_memory(0)
+        host_depth[0] += 1
+
+    def leave_host() -> bool:
+        host_depth[0] -= 1
+        if host_depth[0] == 0:
+            lua.set_max_memory(total_limit, total=True)
+            if abort_box[0] is None and _live_memory(lua, total_limit) >= total_limit:
+                abort_box[0] = ProgramAbort("memory_limit", "memory limit exceeded")
+        return abort_box[0] is not None
+
+    def get_source() -> str:
+        src = pending_source[0]
+        if src is None:
+            raise ProgramAbort("runtime_error", "missing program source")
+        if len(src) > limits.max_source_chars:
+            raise ProgramAbort("source_too_large", f"program exceeds {limits.max_source_chars} character limit")
+        return src
+
+    def wrap_python_host(fn: Callable[..., Any]) -> Callable[..., Any]:
+        # Run with memory limit lifted (via enter_host/leave_host) and never raise Python exceptions into lupa,
+        # because lupa's store_raised_exception/py_to_lua allocates into Lua's heap while holding the GIL.
+        def wrapped(*args: Any) -> Any:
+            try:
+                res = fn(*args)
+            except ProgramAbort as exc:
+                if abort_box[0] is None:
+                    abort_box[0] = exc
+                return None
+            except Exception as exc:  # noqa: BLE001 - sandbox boundary; never raise into lupa
+                if abort_box[0] is None:
+                    abort_box[0] = ProgramAbort("runtime_error", _short_error(exc))
+                return None
+            if isinstance(res, (str, bytes)):
+                size = len(res.encode("utf-8")) if isinstance(res, str) else len(res)
+                if size >= total_limit - used_before[0]:
+                    lua.gccollect()  # garbage from before the call does not count against it
+                    used_before[0] = lua.get_memory_used(total=True)
+                if size >= total_limit - used_before[0]:
+                    if abort_box[0] is None:
+                        abort_box[0] = ProgramAbort("memory_limit", "memory limit exceeded")
+                    return None
+            return res
+
+        return wrapped
+
+    wrapped_host_funcs = {name: wrap_python_host(fn) for name, fn in host_funcs.items()}
+    wrapped_host_funcs["enter_host"] = enter_host
+    wrapped_host_funcs["leave_host"] = leave_host
+    wrapped_host_funcs["get_source"] = wrap_python_host(get_source)
+
     bootstrap = lua.execute(_BOOTSTRAP_LUA)
     effective_interval = min(limits.hook_interval, max(1, limits.max_instructions))
     # Pass host_funcs as a native Lua table so Lua table lookup does not trigger attribute_filter.
-    lua_host_table = lua.table_from(host_funcs)
-    run_chunk = bootstrap(lua_host_table, limits.max_instructions, effective_interval)
+    with _lifted_memory(lua, total_limit):
+        lua_host_table = lua.table_from(wrapped_host_funcs)
+    lua_run_chunk = bootstrap(lua_host_table, limits.max_instructions, effective_interval)
+
+    def run_chunk(source: str) -> Any:
+        pending_source[0] = source
+        abort_box[0] = None
+        host_depth[0] = 0
+        try:
+            out = lua_run_chunk()
+        except Exception:
+            if abort_box[0] is not None:
+                raise abort_box[0] from None
+            raise
+        finally:
+            pending_source[0] = None
+            host_depth[0] = 0
+            lua.set_max_memory(total_limit, total=True)
+        if abort_box[0] is not None:
+            raise abort_box[0]
+        return out
+
     return lua, run_chunk, lua_type_fn, mem_errs, syn_errs, lua_errs

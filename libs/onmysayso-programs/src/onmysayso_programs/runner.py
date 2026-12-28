@@ -11,6 +11,7 @@ from typing import Any
 from onmysayso_programs.sandbox import (
     INSTRUCTION_LIMIT_SENTINEL,
     ProgramAbort,
+    _short_error,
     create_sandbox,
     sanitize_args,
 )
@@ -80,11 +81,6 @@ class _RunState:
             head = out[: self.max_output_chars - len(_TRUNC_MARKER)].rstrip("\n")
             return head + _TRUNC_MARKER
         return out[: self.max_output_chars]
-
-
-def _short_error(exc: BaseException) -> str:
-    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-    return text[:300]
 
 
 def _log_result(result: ProgramResult, source_chars: int) -> None:
@@ -181,6 +177,11 @@ def run_program(
             raise state.latch("memory_limit", f"{what} exceeds {max_helper_bytes} byte string helper limit")
         return val
 
+    def bound_helper_str(val: str, what: str) -> str:
+        if len(val.encode("utf-8")) > max_helper_bytes:
+            raise state.latch("memory_limit", f"{what} exceeds {max_helper_bytes} byte string helper limit")
+        return val
+
     lua_ref: list[Any] = [None]
     lua_type_ref: list[Any] = [None]
 
@@ -231,11 +232,17 @@ def run_program(
             raise state.latch("host_error", f"tool '{log_name}' failed")
         out = box.get("out")
         check_abort()
-        return out if isinstance(out, str) else str(out)
+        out_str = out if isinstance(out, str) else str(out)
+        if len(out_str.encode("utf-8")) >= limits.max_memory_bytes:
+            raise state.latch("memory_limit", "tool result exceeds memory limit")
+        return out_str
 
     def host_tools() -> Any:
         check_abort()
-        return lua_ref[0].table_from(sorted(allowed_names))
+        names = sorted(allowed_names)
+        if sum(len(n.encode("utf-8")) for n in names) >= limits.max_memory_bytes:
+            raise state.latch("memory_limit", "tool list exceeds memory limit")
+        return lua_ref[0].table_from(names)
 
     def host_sleep(seconds: Any = None) -> None:
         check_abort()
@@ -275,13 +282,13 @@ def run_program(
         return require_str(s, "text").endswith(require_str(suffix, "suffix"))
 
     def helper_lower(s: Any = None) -> str:
-        return require_str(s, "text").lower()
+        return bound_helper_str(require_str(s, "text").lower(), "lower output")
 
     def helper_upper(s: Any = None) -> str:
-        return require_str(s, "text").upper()
+        return bound_helper_str(require_str(s, "text").upper(), "upper output")
 
     def helper_trim(s: Any = None) -> str:
-        return require_str(s, "text").strip()
+        return bound_helper_str(require_str(s, "text").strip(), "trim output")
 
     def helper_split(s: Any = None, sep: Any = None) -> Any:
         text = require_str(s, "text")
