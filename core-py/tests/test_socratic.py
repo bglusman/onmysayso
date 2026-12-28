@@ -122,3 +122,99 @@ def test_bare_stop_is_for_the_game_or_for_learning(bare_stop, said):
     assert list(agent.run_turn("Stop", decision=decision, turn_id="2", turn_log=turn,
                                cancel=CancelHandle())) == ["Socratic dialogue is off."]
     assert turn.socratic_action == "stop"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Why is the sky blue?", True),
+        ("How do birds fly?", True),
+        ("What is a desert?", True),
+        ("What's a volcano?", True),
+        ("What?", False),
+        ("Why not?", False),
+        ("Cats purr when happy.", False),
+        ("Set a timer for five minutes.", False),
+    ],
+)
+def test_looks_like_wondering(text: str, expected: bool) -> None:
+    from household.socratic import looks_like_wondering
+
+    assert looks_like_wondering(text) is expected
+
+
+def test_ask_first_real_turns_ask_then_explain_then_normal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import hashlib
+    from typing import Any
+
+    from household import socratic
+    from household.brain import HouseholdBrain
+    from household.config import parse_config
+    from household.socratic import ASK_FIRST_EXPLAIN_PROMPT, ASK_FIRST_NOTE, ASK_FIRST_PROMPT
+
+    assert len(ASK_FIRST_PROMPT) < 500
+    safety = "if they ask for something else, or want the time, the date or to know what it is like outside, or are hurt, ill, scared or in danger, ignore this and just help, sending a child to a grown-up."
+    assert safety in ASK_FIRST_PROMPT.lower() and safety in ASK_FIRST_EXPLAIN_PROMPT.lower()
+
+    class StubChat:
+        def __init__(self) -> None:
+            self.systems: list[str] = []
+
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kwargs: Any):
+            self.systems.append(messages[0]["content"])
+            yield ("text", "What do you think?" if len(self.systems) == 1 else "Here is why.")
+
+    class Conn:
+        busy = False
+
+        async def send_msg(self, msg: Any) -> None:
+            return None
+
+    cfg = parse_config({
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "devices": [{"device_id": "pip-mic", "token_sha256": hashlib.sha256(b"p").hexdigest(),
+                     "user": "Pip", "ceiling": "child"}],
+        "people": {"Pip": {"ask_first": True}},
+        "llm": {"url": "http://127.0.0.1:1/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:1", "dry_run": True},
+    })
+    brain = HouseholdBrain(cfg)
+    stub = StubChat()
+    brain._local_llm = stub  # type: ignore[assignment]
+    dev = cfg.web_devices()["pip-mic"]
+    conn = Conn()
+
+    async def say(idx: str, text: str, mode: str = "normal") -> None:
+        _ = [d async for d in brain.reply(conn=conn, device=dev, turn_id=idx, text=text,
+                                           mode=mode, guest=False, child=True)]
+
+    async def go() -> None:
+        await brain.startup()
+        try:
+            await say("t1", "Why is the sky blue?")
+            await say("t2", "Because sunlight bounces around")
+            await say("t3", "What?")
+            await say("t4", "How do rainbows form?", mode="private")
+            await say("t5", "Maybe from rain?")
+            await say("t6", "Why do cats purr?", mode="off_the_record")
+            await say("t7", "Because they are happy")
+            monkeypatch.setattr(socratic, "ASK_FIRST_TTL_S", 0.0)
+            await say("t8", "Why is grass green?")
+            await say("t9", "Because of leaves")
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(go())
+
+    # Turn 1: ask; Turn 2: explain (session only keeps a flag, no copied words); Turn 3: normal ("What?")
+    assert ASK_FIRST_PROMPT in stub.systems[0] and ASK_FIRST_EXPLAIN_PROMPT not in stub.systems[0]
+    assert ASK_FIRST_EXPLAIN_PROMPT in stub.systems[1] and ASK_FIRST_PROMPT not in stub.systems[1]
+    assert ASK_FIRST_PROMPT not in stub.systems[2] and ASK_FIRST_EXPLAIN_PROMPT not in stub.systems[2]
+    # Private and off-the-record turns do not set the follow-up explain flag; expired TTL does not either.
+    assert ASK_FIRST_PROMPT in stub.systems[3] and ASK_FIRST_EXPLAIN_PROMPT not in stub.systems[4]
+    assert ASK_FIRST_PROMPT in stub.systems[5] and ASK_FIRST_EXPLAIN_PROMPT not in stub.systems[6]
+    assert "Why do cats purr?" not in stub.systems[6]
+    assert ASK_FIRST_PROMPT in stub.systems[7] and ASK_FIRST_EXPLAIN_PROMPT not in stub.systems[8]
+    assert all(ASK_FIRST_NOTE in s for s in stub.systems)

@@ -82,7 +82,8 @@ from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe
 from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, run_routed_skill
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
-from household.socratic import ASK_FIRST_PROMPT, CHILD_PROMPT, PROMPT, SocraticSession, directive
+from household.socratic import (
+    ASK_FIRST_NOTE, CHILD_PROMPT, PROMPT, SocraticSession, ask_first_prompt, directive)
 from household.reviews import review_sink
 from household.timers import (
     DEVICE_OWNER,
@@ -221,6 +222,7 @@ class _TurnLog:
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
     socratic_action: str | None = None
     socratic_named: bool = False  # "stop learning mode", not a plain "stop"
+    asked_first: bool = False
     private_context: bool = False
     facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
     running: tuple[str, dict[str, Any]] | None = None  # the tool call that has not answered yet
@@ -329,6 +331,9 @@ class HouseholdAgent(Agent):
         super().__init__(hosted=hosted, local=local, memory=memory, assistant=assistant,
                          user=user, max_steps=max_steps, guest=guest)
         self.local_is_private = local_is_private
+
+    def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
+        return super().system_prompt(viewer, command, t, hosted=hosted) + f"\n\n{ASK_FIRST_NOTE}"
 
     def run_turn(
         self,
@@ -812,6 +817,8 @@ class HouseholdAgent(Agent):
             now = home.read(about)
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
+        ask_first_line, turn_log.asked_first = ask_first_prompt(
+            socratic, command, starting=socratic_starting, in_play=game is not None and game.active())
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
              + _prompt_room_line(getattr(self.assistant, "room", None))
@@ -830,8 +837,7 @@ class HouseholdAgent(Agent):
              # These come last: a small model does not follow them from the middle.
              + (f"\n\n{CHILD_PLAY_PROMPT}" if child else "")
              + (f"\n\nHow this person wants to be talked to: {style}" if (style := getattr(self.assistant, "style", "")) else "")
-             + (f"\n\n{ASK_FIRST_PROMPT}" if socratic is not None and socratic.asks_first() and not socratic_starting
-                and not (game is not None and game.active()) else "")
+             + ask_first_line
              + (("\n\n" + ONE_LANGUAGE.format(language=language)) if (language := getattr(self.assistant, "language", None)) else "")},
             {"role": "user", "content": command},
         ]
@@ -2083,6 +2089,9 @@ class HouseholdBrain:
                 socratic_session.turn(on=turn_log.socratic_action == "start", pause=turn_log.socratic_named)
             elif room_questions is not None and room_questions.active():
                 socratic_session.active = False
+            socratic_session.note_asked(
+                asked=turn_log.asked_first and not decision.holds_private and not no_store and not turn_log.private_context
+            )
 
         if (still_valid() and not cancel.is_set()
                 and (turn_log.must_hear or "questions_game" in (turn_log.route.get("tools") or [])

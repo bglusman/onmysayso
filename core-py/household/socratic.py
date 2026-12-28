@@ -10,6 +10,8 @@ import re
 import time
 from dataclasses import dataclass
 
+from household.decisions import AskFirstFacts, decide, unwrap_decision
+
 DESCRIPTION = (
     "Socratic dialogue is a learning mode for children or adults. I ask one useful question at a time, "
     "give feedback and hints, and explain directly when you want or need that. Say start learning mode to try it."
@@ -34,21 +36,41 @@ CHILD_PROMPT = (
 )
 
 
-# For a person whose household set ``ask_first``: not a lesson they asked for, but how they are always talked to.
-# The small local model needs the examples, and needs this near the end: a plain description in the middle did nothing.
-ASK_FIRST_PROMPT = """\
-IMPORTANT, before you answer: this person learns by thinking first. If they just asked what, why or how something is, \
-your whole reply is one short friendly question asking what they think or have noticed. Do not explain anything yet, \
-not even a hint.
-Example: "Why do cats purr?" -> "Ooh, good one! When have you heard a cat purr?"
-Example: "What is a desert?" -> "Hmm, what do you picture when you hear the word desert?"
-After they have had a try: say what is right in it, add one small new fact, and stop or ask one more question. If they \
-say they do not know, do not explain: give two choices to pick from.
-Example: "I don't know" -> "Is it more like an engine, or more like snoring?"
-If they ask you to just tell them, or do not know a second time, tell them simply.
-Never do this when they want something done (a timer, a light, a game, a story), when they are hurt, ill, upset or in \
-danger (comfort them, and send a child to a grown-up), or for the time, a date or the weather: then just help."""
+_ASK_FIRST_HELP = (
+    "If they ask for something else, or want the time, the date or to know what it is like outside, or are hurt, ill, scared or in "
+    "danger, ignore this and just help, "
+    "sending a child to a grown-up.")
+ASK_FIRST_PROMPT = (
+    "IMPORTANT: this person learns by thinking first. Your whole reply is one short friendly question asking what they "
+    "think or have noticed; do not explain anything yet, not even a hint.\n"
+    f'Example: "Why do cats purr?" -> "Ooh, good one! When have you heard a cat purr?"\n{_ASK_FIRST_HELP}')
+ASK_FIRST_EXPLAIN_PROMPT = (
+    "IMPORTANT: on the last turn you asked them to think first. If they are answering, say what was good in their "
+    f"answer and then explain simply, without repeating the question.\n{_ASK_FIRST_HELP}")
+ASK_FIRST_NOTE = "Ask-first is a per-person setting in the household configuration, not something you can change by voice."
 ASK_FIRST_PAUSE_S = 30 * 60.0  # "stop learning mode" turns asking first off for this long, not for good
+ASK_FIRST_TTL_S = 3 * 60.0
+_WONDERING = re.compile(r"^(?:why|how|what(?:'?s| is| are| was| were| does| do| makes| causes| happens))\b")
+
+
+def looks_like_wondering(text: str) -> bool:
+    """Short check for a why/how/what-is style question of at least three words."""
+    words = re.findall(r"[a-z0-9']+", text.lower().replace("’", "'"))
+    return len(words) >= 3 and _WONDERING.match(" ".join(words)) is not None
+
+
+def ask_first_prompt(
+    session: SocraticSession | None, command: str, *, starting: bool, in_play: bool
+) -> tuple[str, bool]:
+    """Return the system-prompt block and whether this turn asked the person to think first."""
+    mode = unwrap_decision(decide("ask_first", AskFirstFacts(
+        enabled=session is not None and session.asks_first(),
+        in_activity=starting or (session is not None and session.active) or in_play,
+        wondering=looks_like_wondering(command),
+        asked_previously=session is not None and session.just_asked(),
+    )))
+    return (f"\n\n{ASK_FIRST_PROMPT}" if mode == "ask"
+            else f"\n\n{ASK_FIRST_EXPLAIN_PROMPT}" if mode == "explain" else ""), mode == "ask"
 
 
 @dataclass
@@ -56,13 +78,21 @@ class SocraticSession:
     active: bool = False
     ask_first: bool = False  # how this person is talked to when no lesson is running
     paused_until: float = 0.0
+    asked_until: float = 0.0
 
     def asks_first(self) -> bool:
         return self.ask_first and not self.active and time.monotonic() >= self.paused_until
 
+    def just_asked(self) -> bool:
+        return time.monotonic() < self.asked_until
+
+    def note_asked(self, *, asked: bool) -> None:
+        self.asked_until = time.monotonic() + ASK_FIRST_TTL_S if asked else 0.0
+
     def turn(self, *, on: bool, pause: bool = False) -> None:
         """``pause``: they named the mode, so asking first stops for a while too. A plain "stop" only ends a lesson."""
         self.active = on
+        self.asked_until = 0.0
         if on:
             self.paused_until = 0.0
         elif pause:  # also from a voice that did not match: it was told that the mode is off, and it is only a preference

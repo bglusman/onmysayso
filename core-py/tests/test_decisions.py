@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from household.decisions import DecisionResult, DecisionStatus, TurnAccessFacts, unwrap_decision
+from household.decisions import AskFirstFacts, DecisionResult, DecisionStatus, TurnAccessFacts, decide, unwrap_decision
 
 
 def test_a_result_holds_a_value_exactly_when_it_is_decided():
@@ -26,5 +26,31 @@ def test_a_decision_that_asks_for_confirmation_is_not_taken_for_a_yes():
 
 
 def test_no_authority_input_has_a_default_that_could_stand_in_for_a_forgotten_one():
-    assert all(f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
-               for f in dataclasses.fields(TurnAccessFacts))
+    for cls in (TurnAccessFacts, AskFirstFacts):
+        assert all(f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+                   for f in dataclasses.fields(cls))
+
+
+@pytest.mark.parametrize(
+    ("enabled", "in_activity", "wondering", "asked_previously", "expected"),
+    [
+        (False, False, True, False, "none"),
+        (False, False, False, True, "none"),
+        (True, True, True, False, "none"),
+        (True, True, False, True, "none"),
+        (True, False, False, False, "none"),
+        (True, False, True, False, "ask"),
+        (True, False, False, True, "explain"),
+        (True, False, True, True, "explain"),
+    ],
+)
+def test_ask_first_decision_table(
+    enabled: bool, in_activity: bool, wondering: bool, asked_previously: bool, expected: str
+) -> None:
+    facts = AskFirstFacts(
+        enabled=enabled,
+        in_activity=in_activity,
+        wondering=wondering,
+        asked_previously=asked_previously,
+    )
+    assert unwrap_decision(decide("ask_first", facts)) == expected

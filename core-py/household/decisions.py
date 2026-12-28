@@ -22,7 +22,7 @@ LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 T = TypeVar("T")
-DecisionName = Literal["turn_access", "hosted_allowed", "model_route", "memory_access"]
+DecisionName = Literal["turn_access", "hosted_allowed", "model_route", "memory_access", "ask_first"]
 
 
 class DecisionStatus(enum.StrEnum):
@@ -192,6 +192,17 @@ class MemoryKeepOutcome:
 MemoryAccessFacts = MemoryReadsFacts | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts
 MemoryAccessResults = (DecisionResult[MemoryReadsOutcome] | DecisionResult[MemoryVisibilityOutcome]
                        | DecisionResult[MemoryStartOutcome] | DecisionResult[MemoryKeepOutcome])
+
+AskFirstResult = Literal["none", "ask", "explain"]
+
+
+@dataclass(frozen=True)
+class AskFirstFacts:
+    """Plain input facts for the ``ask_first`` decision."""
+    enabled: bool
+    in_activity: bool
+    wondering: bool
+    asked_previously: bool
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -510,9 +521,16 @@ def _decide_memory_access(facts: MemoryAccessFacts) -> MemoryAccessResults:
             assert_never(facts)
 
 
-DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryAccessFacts
+def _decide_ask_first(facts: AskFirstFacts) -> DecisionResult[AskFirstResult]:
+    res: AskFirstResult = ("none" if not facts.enabled or facts.in_activity
+                           else "explain" if facts.asked_previously
+                           else "ask" if facts.wondering else "none")
+    return DecisionResult(status=DecisionStatus.DECIDED, value=res)
+
+
+DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryAccessFacts | AskFirstFacts
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
-                   | DecisionResult[ModelRouteOutcome] | MemoryAccessResults)
+                   | DecisionResult[ModelRouteOutcome] | MemoryAccessResults | DecisionResult[AskFirstResult])
 
 
 @overload
@@ -535,6 +553,8 @@ def decide(name: Literal["memory_access"], facts: MemoryVisibilityFacts) -> Deci
 def decide(name: Literal["memory_access"], facts: MemoryStartFacts) -> DecisionResult[MemoryStartOutcome]: ...
 @overload
 def decide(name: Literal["memory_access"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
+@overload
+def decide(name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -556,5 +576,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, MemoryAccessFacts):
                 raise TypeError(f"memory_access requires memory access facts, got {type(facts).__name__}")
             return _decide_memory_access(facts)
+        case "ask_first":
+            if not isinstance(facts, AskFirstFacts):
+                raise TypeError(f"ask_first requires AskFirstFacts, got {type(facts).__name__}")
+            return _decide_ask_first(facts)
         case _:
             assert_never(name)
