@@ -69,6 +69,7 @@ from household.memory_view import ConnectionHistory, HistoryTurn, TurnMemoryView
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
+from household.policy_engine import PolicyDispatcher
 from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.mcp_tools import AskedChange, McpHub, TurnMcp
@@ -392,7 +393,12 @@ class HouseholdAgent(Agent):
         )
         use_hosted = models.use_hosted
         private_warning = models.private_warning
-        mem_reads = unwrap_decision(decide("memory_access", MemoryReadsFacts(use_hosted=use_hosted, viewer_local=models.viewer_local)))
+        mem_reads_facts = MemoryReadsFacts(use_hosted=use_hosted, viewer_local=models.viewer_local)
+        mem_reads = unwrap_decision(
+            decision.dispatcher.decide("memory_reads", mem_reads_facts)
+            if decision.dispatcher is not None
+            else decide("memory_reads", mem_reads_facts)
+        )
         if isinstance(self.memory, TurnMemoryView):
             self.memory.allow_core_private_lookup = mem_reads.allow_core_private_lookup  # hosted turns never search private records
         # Hosted turns (or a non-private fallback model) never see person-private events, including via memory tools.
@@ -818,7 +824,8 @@ class HouseholdAgent(Agent):
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
         ask_first_line, turn_log.asked_first = ask_first_prompt(
-            socratic, command, starting=socratic_starting, in_play=game is not None and game.active())
+            socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
+            dispatcher=decision.dispatcher)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
              + _prompt_room_line(getattr(self.assistant, "room", None))
@@ -1121,10 +1128,12 @@ class HouseholdBrain:
         *,
         skills: SkillRegistry | None = None,
         decision_client: Any = None,
+        policy: PolicyDispatcher | None = None,
     ) -> None:
         if cfg.programs is not None:
             require_programs_runtime()
         self._cfg = cfg
+        self._policy = policy if policy is not None else PolicyDispatcher()
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
@@ -1405,7 +1414,8 @@ class HouseholdBrain:
         slot = state.gateway.view_for(account)
         if slot.state != SlotState.IDENTIFIED:
             return None
-        d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot)
+        d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot,
+                        dispatcher=self._policy)
         if d.guest:
             return None
         person = PersonId(d.person) if self._roster and d.person is not None else None
@@ -1438,7 +1448,8 @@ class HouseholdBrain:
         state.delivery_owner = session_owner
         if not smoke:
             if rec is not None and not rec.gateway:
-                d = decide_turn(ceiling=rec.ceiling, user=rec.user, mode="normal", guest_hint=device.shared)
+                d = decide_turn(ceiling=rec.ceiling, user=rec.user, mode="normal", guest_hint=device.shared,
+                                dispatcher=self._policy)
                 person = memory_person(self._roster, device.device_id, d.person) if self._roster and not d.guest else None
                 owner = timer_scope(decision=d, roster_person=person)[0]
                 if not d.guest:
@@ -1582,7 +1593,8 @@ class HouseholdBrain:
         if state.identities.get(speaker.account) != self._demotions.generation(device.device_id, speaker.account):
             return ""
         decision = decide_turn(ceiling=rec.ceiling, user=None, mode=mode,
-                               guest_hint=privacy_hint == "guest", speaker=slot, limit=_speaker_limit(privacy_hint))
+                               guest_hint=privacy_hint == "guest", speaker=slot, limit=_speaker_limit(privacy_hint),
+                               dispatcher=self._policy)
         if (not still_valid() or decision.private_turn or decision.guest or slot.state != SlotState.IDENTIFIED
                 or slot.account is None or not decision.allows(Cap.LOCAL_ANSWER)):
             return ""
@@ -1636,7 +1648,7 @@ class HouseholdBrain:
             guest_hint = privacy_hint == "guest"
             decision = decide_turn(
                 ceiling=ceiling, user=None, mode=mode, guest_hint=guest_hint, speaker=slot_view,
-                limit=_speaker_limit(privacy_hint),
+                limit=_speaker_limit(privacy_hint), dispatcher=self._policy,
             )
             log.info(
                 "gateway turn=%s acct=%s basis=%s profile=%s",
@@ -1652,7 +1664,7 @@ class HouseholdBrain:
         else:
             guest_hint = guest or device.shared
             decision = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=guest_hint,
-                                   limit=_speaker_limit(privacy_hint))
+                                   limit=_speaker_limit(privacy_hint), dispatcher=self._policy)
             still_valid = _always_valid
             if self._roster is not None and not decision.guest:
                 mem_person = memory_person(self._roster, device.device_id, decision.person)
@@ -1773,7 +1785,7 @@ class HouseholdBrain:
         )
         # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
         # For debugging, a household may also keep what memory would not: a guest, an unrecognized voice. Never off the record.
-        mem_start = unwrap_decision(decide("memory_access", MemoryStartFacts(
+        mem_start = unwrap_decision(self._policy.decide("memory_start", MemoryStartFacts(
             smoke=state.smoke, no_store=no_store, guest=guest, may_write_memory=access.allows(Cap.MEMORY_WRITE),
             save_requests=self._request_log is not None, save_everyone=self._cfg.debug.save_everyone,
             history_all_storable=history.all_storable(),
@@ -1842,7 +1854,7 @@ class HouseholdBrain:
                     return None
                 slot = state.gateway.view_for(acct) if state.gateway is not None else None
                 return decide_turn(ceiling=ceiling, user=user if slot is None else None, mode="normal", guest_hint=guest_hint,
-                                   speaker=slot, limit=_speaker_limit(privacy_hint))
+                                   speaker=slot, limit=_speaker_limit(privacy_hint), dispatcher=self._policy)
 
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
                                            asked=text, assistant=assistant_later, decide=decide_now)
@@ -1938,7 +1950,7 @@ class HouseholdBrain:
             return tool_since if sleeping else tool_since + self._cfg.wait_line_after_s - tool_spent
 
         def turn_visibility() -> str:
-            return unwrap_decision(decide("memory_access", MemoryVisibilityFacts(
+            return unwrap_decision(self._policy.decide("memory_visibility", MemoryVisibilityFacts(
                 private_turn=decision.private_turn, keeps_to_self=decision.keeps_to_self,
                 private_context=turn_log.private_context,
             ))).visibility
@@ -1964,7 +1976,7 @@ class HouseholdBrain:
             """Evaluate turn-end storage, refusal and request-log gates with fresh visibility and zone answers."""
             place_keeps = (bool(active_policy.place_keeps(spoken_event()))
                            if not (mem_start.storable and zone_can_store) and mem_start.keeps_all else None)
-            return unwrap_decision(decide("memory_access", MemoryKeepFacts(
+            return unwrap_decision(self._policy.decide("memory_keep", MemoryKeepFacts(
                 storable=mem_start.storable, keeps_all=mem_start.keeps_all,
                 zone_can_store=zone_can_store, place_keeps=place_keeps,
                 save_requests=self._request_log is not None, has_trace=cancel.trace is not None,
@@ -2155,6 +2167,7 @@ def build_household_config(
     allow_origin: Sequence[str] = (),
     skills: SkillRegistry | None = None,
     decision_client: Any = None,
+    policy: PolicyDispatcher | None = None,
 ) -> Config:
     """Build a ``web_client.server.Config`` wired with ``HouseholdBrain`` and devices from ``hh_cfg``."""
     scheme = "https" if tls else "http"
@@ -2165,6 +2178,8 @@ def build_household_config(
         brain_kwargs["skills"] = skills
     if decision_client is not None:
         brain_kwargs["decision_client"] = decision_client
+    if policy is not None:
+        brain_kwargs["policy"] = policy
     return Config(
         devices=hh_cfg.web_devices(),
         allowed_origins=origins,

@@ -640,23 +640,21 @@ def select_turn_models(
     """Single source of truth for local-vs-hosted routing and private memory visibility."""
     from household.decisions import ModelRouteFacts, PrivateWarningKind, decide, unwrap_decision
 
+    facts = ModelRouteFacts(
+        caps=decision.access.caps.value,
+        guest=decision.guest,
+        private_turn=decision.private_turn,
+        holds_private=decision.holds_private,
+        no_store=decision.no_store,
+        own_private_reader=decision.own_private_reader,
+        prefer_hosted=prefer_hosted,
+        has_local=has_local,
+        local_is_private=local_is_private,
+        unsure_whose=unsure_whose,
+        zone_can_store=zone_can_store,
+    )
     outcome = unwrap_decision(
-        decide(
-            "model_route",
-            ModelRouteFacts(
-                caps=decision.access.caps.value,
-                guest=decision.guest,
-                private_turn=decision.private_turn,
-                holds_private=decision.holds_private,
-                no_store=decision.no_store,
-                own_private_reader=decision.own_private_reader,
-                prefer_hosted=prefer_hosted,
-                has_local=has_local,
-                local_is_private=local_is_private,
-                unsure_whose=unsure_whose,
-                zone_can_store=zone_can_store,
-            ),
-        )
+        decision.dispatcher.decide("model_route", facts) if decision.dispatcher is not None else decide("model_route", facts)
     )
     warning_kind = PrivateWarningKind(outcome.private_warning_kind)
     match warning_kind:

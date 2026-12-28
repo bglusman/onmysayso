@@ -62,12 +62,12 @@ def test_memory_access_fact_records_have_no_defaults() -> None:
 
 def test_memory_keep_rejects_unevaluated_required_zone_answers() -> None:
     with pytest.raises(ValueError, match="zone_can_store"):
-        decide("memory_access", MemoryKeepFacts(
+        decide("memory_keep", MemoryKeepFacts(
             storable=True, keeps_all=False, zone_can_store=None, place_keeps=None,
             save_requests=False, has_trace=False, history_all_storable=True, history_traceable_all=True,
         ))
     with pytest.raises(ValueError, match="place_keeps"):
-        decide("memory_access", MemoryKeepFacts(
+        decide("memory_keep", MemoryKeepFacts(
             storable=False, keeps_all=True, zone_can_store=None, place_keeps=None,
             save_requests=False, has_trace=False, history_all_storable=True, history_traceable_all=True,
         ))

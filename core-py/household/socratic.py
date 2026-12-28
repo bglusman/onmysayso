@@ -9,8 +9,12 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from household.decisions import AskFirstFacts, decide, unwrap_decision
+
+if TYPE_CHECKING:
+    from household.policy_engine import PolicyDispatcher
 
 DESCRIPTION = (
     "Socratic dialogue is a learning mode for children or adults. I ask one useful question at a time, "
@@ -60,15 +64,21 @@ def looks_like_wondering(text: str) -> bool:
 
 
 def ask_first_prompt(
-    session: SocraticSession | None, command: str, *, starting: bool, in_play: bool
+    session: SocraticSession | None,
+    command: str,
+    *,
+    starting: bool,
+    in_play: bool,
+    dispatcher: PolicyDispatcher | None = None,
 ) -> tuple[str, bool]:
     """Return the system-prompt block and whether this turn asked the person to think first."""
-    mode = unwrap_decision(decide("ask_first", AskFirstFacts(
+    facts = AskFirstFacts(
         enabled=session is not None and session.asks_first(),
         in_activity=starting or (session is not None and session.active) or in_play,
         wondering=looks_like_wondering(command),
         asked_previously=session is not None and session.just_asked(),
-    )))
+    )
+    mode = unwrap_decision(dispatcher.decide("ask_first", facts) if dispatcher is not None else decide("ask_first", facts))
     return (f"\n\n{ASK_FIRST_PROMPT}" if mode == "ask"
             else f"\n\n{ASK_FIRST_EXPLAIN_PROMPT}" if mode == "explain" else ""), mode == "ask"
 

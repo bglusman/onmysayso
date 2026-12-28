@@ -8,7 +8,8 @@ wrapper over it, and consumers take ``TurnDecision`` as a required keyword-only 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from onmysayso_memory.memory import MODES
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -30,6 +31,9 @@ from household.decisions import (
 )
 from household.gateway import SlotView
 
+if TYPE_CHECKING:
+    from household.policy_engine import PolicyDispatcher
+
 
 @dataclass(frozen=True)
 class TurnDecision:
@@ -41,6 +45,7 @@ class TurnDecision:
     memory_zone: str | None = None
     context_private: bool = False
     own_memory: bool = False  # a child whose household gave them a memory: what they said, and nobody else's
+    dispatcher: PolicyDispatcher | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -115,7 +120,7 @@ class TurnDecision:
     def hosted_allowed(self) -> bool:
         """A hosted model may see this turn: nothing private in it, not a guest, and the caps include hosted models."""
         return unwrap_decision(
-            decide(
+            (self.dispatcher.decide if self.dispatcher is not None else decide)(
                 "hosted_allowed",
                 HostedAllowedFacts(
                     caps=self.access.caps.value,
@@ -145,6 +150,7 @@ def decide_turn(
     memory_zone: str | None = None,
     speaker: SlotView | None = None,
     limit: str | None = None,
+    dispatcher: PolicyDispatcher | None = None,
 ) -> TurnDecision:
     """Asks the ``turn_access`` decision and gives callers its answer as a ``TurnDecision``."""
     if speaker is not None:
@@ -173,5 +179,13 @@ def decide_turn(
             speaker_ceiling="unknown",
             speaker_caps=0,
         )
-    outcome = unwrap_decision(decide("turn_access", facts))
-    return TurnDecision(access=to_turn_access(outcome), mode=mode, person=outcome.person, memory_zone=memory_zone)
+    outcome = unwrap_decision(
+        dispatcher.decide("turn_access", facts) if dispatcher is not None else decide("turn_access", facts)
+    )
+    return TurnDecision(
+        access=to_turn_access(outcome),
+        mode=mode,
+        person=outcome.person,
+        memory_zone=memory_zone,
+        dispatcher=dispatcher,
+    )

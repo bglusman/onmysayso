@@ -1,12 +1,13 @@
 """Named policy-decision boundary over plain data.
 
-Owns ``turn_access``, ``hosted_allowed``, ``model_route`` and ``memory_access``; later steps move the remaining
-decisions behind ``decide`` one at a time.
+Owns ``turn_access``, ``hosted_allowed``, ``model_route``, ``memory_reads``, ``memory_visibility``, ``memory_start``,
+``memory_keep``, and ``ask_first``; later steps move the remaining decisions behind ``decide`` one at a time.
 """
 
 from __future__ import annotations
 
 import enum
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar, assert_never, overload
 
@@ -22,7 +23,10 @@ LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 T = TypeVar("T")
-DecisionName = Literal["turn_access", "hosted_allowed", "model_route", "memory_access", "ask_first"]
+DecisionName = Literal[
+    "turn_access", "hosted_allowed", "model_route",
+    "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first",
+]
 
 
 class DecisionStatus(enum.StrEnum):
@@ -189,9 +193,6 @@ class MemoryKeepOutcome:
     write_request_log: bool
     append_memory: bool
 
-MemoryAccessFacts = MemoryReadsFacts | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts
-MemoryAccessResults = (DecisionResult[MemoryReadsOutcome] | DecisionResult[MemoryVisibilityOutcome]
-                       | DecisionResult[MemoryStartOutcome] | DecisionResult[MemoryKeepOutcome])
 
 AskFirstResult = Literal["none", "ask", "explain"]
 
@@ -447,15 +448,20 @@ def takes_hosted(*, prefer_hosted: bool, allowed: bool) -> bool:
     return bool(prefer_hosted and allowed)
 
 
-def _decide_model_route(facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutcome]:
+def decide_model_route(
+    facts: ModelRouteFacts,
+    *,
+    hosted_fn: Callable[[HostedAllowedFacts], DecisionResult[HostedAllowedOutcome]] | None = None,
+) -> DecisionResult[ModelRouteOutcome]:
+    """Evaluate ``model_route`` using ``hosted_fn`` (defaulting to the built-in ``hosted_allowed`` rule)."""
+    check_hosted = hosted_fn if hosted_fn is not None else _decide_hosted_allowed
     hosted = unwrap_decision(
-        decide(
-            "hosted_allowed",
+        check_hosted(
             HostedAllowedFacts(
                 caps=facts.caps,
                 guest=facts.guest,
                 holds_private=facts.holds_private,
-            ),
+            )
         )
     )
     use_hosted = takes_hosted(prefer_hosted=facts.prefer_hosted, allowed=hosted.allowed)
@@ -489,36 +495,38 @@ def _decide_model_route(facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutc
     )
 
 
-def _decide_memory_access(facts: MemoryAccessFacts) -> MemoryAccessResults:
-    match facts:
-        case MemoryReadsFacts():
-            return DecisionResult(DecisionStatus.DECIDED, MemoryReadsOutcome(
-                allow_core_private_lookup=not facts.use_hosted, disallow_private_reads=not facts.viewer_local))
-        case MemoryVisibilityFacts():
-            vis: Literal["person", "household"] = (
-                "person" if facts.private_turn or facts.keeps_to_self or facts.private_context else "household")
-            return DecisionResult(DecisionStatus.DECIDED, MemoryVisibilityOutcome(visibility=vis))
-        case MemoryStartFacts():
-            storable = not facts.smoke and not facts.no_store and not facts.guest and facts.may_write_memory
-            keeps_all = facts.save_everyone and not facts.smoke and not facts.no_store
-            may_trace = facts.history_traceable_all if keeps_all else facts.history_all_storable
-            return DecisionResult(DecisionStatus.DECIDED, MemoryStartOutcome(
-                storable=storable, keeps_all=keeps_all,
-                start_trace=facts.save_requests and (keeps_all or storable) and may_trace))
-        case MemoryKeepFacts():
-            if facts.storable and facts.zone_can_store is None:
-                raise ValueError("storable turn requires zone_can_store")
-            may_log = facts.storable and bool(facts.zone_can_store)
-            if not may_log and facts.keeps_all and facts.place_keeps is None:
-                raise ValueError("keeps_all turn that is not logged requires place_keeps")
-            zone_refuses = False if may_log else (not facts.place_keeps if facts.keeps_all else facts.storable)
-            may_trace = facts.history_traceable_all if facts.keeps_all else facts.history_all_storable
-            keep = may_log or (facts.keeps_all and not zone_refuses)
-            return DecisionResult(DecisionStatus.DECIDED, MemoryKeepOutcome(
-                may_log=may_log, zone_refuses=zone_refuses, append_memory=facts.storable,
-                write_request_log=facts.save_requests and facts.has_trace and keep and may_trace))
-        case _:
-            assert_never(facts)
+def _decide_memory_reads(facts: MemoryReadsFacts) -> DecisionResult[MemoryReadsOutcome]:
+    return DecisionResult(DecisionStatus.DECIDED, MemoryReadsOutcome(
+        allow_core_private_lookup=not facts.use_hosted, disallow_private_reads=not facts.viewer_local))
+
+
+def _decide_memory_visibility(facts: MemoryVisibilityFacts) -> DecisionResult[MemoryVisibilityOutcome]:
+    vis: Literal["person", "household"] = (
+        "person" if facts.private_turn or facts.keeps_to_self or facts.private_context else "household")
+    return DecisionResult(DecisionStatus.DECIDED, MemoryVisibilityOutcome(visibility=vis))
+
+
+def _decide_memory_start(facts: MemoryStartFacts) -> DecisionResult[MemoryStartOutcome]:
+    storable = not facts.smoke and not facts.no_store and not facts.guest and facts.may_write_memory
+    keeps_all = facts.save_everyone and not facts.smoke and not facts.no_store
+    may_trace = facts.history_traceable_all if keeps_all else facts.history_all_storable
+    return DecisionResult(DecisionStatus.DECIDED, MemoryStartOutcome(
+        storable=storable, keeps_all=keeps_all,
+        start_trace=facts.save_requests and (keeps_all or storable) and may_trace))
+
+
+def _decide_memory_keep(facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]:
+    if facts.storable and facts.zone_can_store is None:
+        raise ValueError("storable turn requires zone_can_store")
+    may_log = facts.storable and bool(facts.zone_can_store)
+    if not may_log and facts.keeps_all and facts.place_keeps is None:
+        raise ValueError("keeps_all turn that is not logged requires place_keeps")
+    zone_refuses = False if may_log else (not facts.place_keeps if facts.keeps_all else facts.storable)
+    may_trace = facts.history_traceable_all if facts.keeps_all else facts.history_all_storable
+    keep = may_log or (facts.keeps_all and not zone_refuses)
+    return DecisionResult(DecisionStatus.DECIDED, MemoryKeepOutcome(
+        may_log=may_log, zone_refuses=zone_refuses, append_memory=facts.storable,
+        write_request_log=facts.save_requests and facts.has_trace and keep and may_trace))
 
 
 def _decide_ask_first(facts: AskFirstFacts) -> DecisionResult[AskFirstResult]:
@@ -528,9 +536,12 @@ def _decide_ask_first(facts: AskFirstFacts) -> DecisionResult[AskFirstResult]:
     return DecisionResult(status=DecisionStatus.DECIDED, value=res)
 
 
-DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryAccessFacts | AskFirstFacts
+DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
+                 | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
-                   | DecisionResult[ModelRouteOutcome] | MemoryAccessResults | DecisionResult[AskFirstResult])
+                   | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
+                   | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
+                   | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult])
 
 
 @overload
@@ -546,13 +557,13 @@ def decide(name: Literal["model_route"], facts: ModelRouteFacts) -> DecisionResu
 
 
 @overload
-def decide(name: Literal["memory_access"], facts: MemoryReadsFacts) -> DecisionResult[MemoryReadsOutcome]: ...
+def decide(name: Literal["memory_reads"], facts: MemoryReadsFacts) -> DecisionResult[MemoryReadsOutcome]: ...
 @overload
-def decide(name: Literal["memory_access"], facts: MemoryVisibilityFacts) -> DecisionResult[MemoryVisibilityOutcome]: ...
+def decide(name: Literal["memory_visibility"], facts: MemoryVisibilityFacts) -> DecisionResult[MemoryVisibilityOutcome]: ...
 @overload
-def decide(name: Literal["memory_access"], facts: MemoryStartFacts) -> DecisionResult[MemoryStartOutcome]: ...
+def decide(name: Literal["memory_start"], facts: MemoryStartFacts) -> DecisionResult[MemoryStartOutcome]: ...
 @overload
-def decide(name: Literal["memory_access"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
+def decide(name: Literal["memory_keep"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
 @overload
 def decide(name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
 
@@ -571,11 +582,23 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
         case "model_route":
             if not isinstance(facts, ModelRouteFacts):
                 raise TypeError(f"model_route requires ModelRouteFacts, got {type(facts).__name__}")
-            return _decide_model_route(facts)
-        case "memory_access":
-            if not isinstance(facts, MemoryAccessFacts):
-                raise TypeError(f"memory_access requires memory access facts, got {type(facts).__name__}")
-            return _decide_memory_access(facts)
+            return decide_model_route(facts)
+        case "memory_reads":
+            if not isinstance(facts, MemoryReadsFacts):
+                raise TypeError(f"memory_reads requires MemoryReadsFacts, got {type(facts).__name__}")
+            return _decide_memory_reads(facts)
+        case "memory_visibility":
+            if not isinstance(facts, MemoryVisibilityFacts):
+                raise TypeError(f"memory_visibility requires MemoryVisibilityFacts, got {type(facts).__name__}")
+            return _decide_memory_visibility(facts)
+        case "memory_start":
+            if not isinstance(facts, MemoryStartFacts):
+                raise TypeError(f"memory_start requires MemoryStartFacts, got {type(facts).__name__}")
+            return _decide_memory_start(facts)
+        case "memory_keep":
+            if not isinstance(facts, MemoryKeepFacts):
+                raise TypeError(f"memory_keep requires MemoryKeepFacts, got {type(facts).__name__}")
+            return _decide_memory_keep(facts)
         case "ask_first":
             if not isinstance(facts, AskFirstFacts):
                 raise TypeError(f"ask_first requires AskFirstFacts, got {type(facts).__name__}")

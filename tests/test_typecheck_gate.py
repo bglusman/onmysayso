@@ -15,7 +15,8 @@ WRONG = "def f(x: int) -> str:\n    return x\n"
 UNANNOTATED = "def f(x):\n    return x\n"  # an error only under strict
 # The files that decide permissions and voice access. Named here too, so that none can leave the config unnoticed.
 STRICT = {"core-py/household/decisions.py", "core-py/household/authority.py", "core-py/household/gateway.py", "core-py/household/people.py",
-          "core-py/household/policy.py", "libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py",
+          "core-py/household/policy.py", "core-py/household/policy_engine.py",
+          "libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py",
           "libs/onmysayso-voice/src/onmysayso_voice/speakerid/policy.py"}
 
 
