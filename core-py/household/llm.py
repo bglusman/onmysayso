@@ -10,6 +10,7 @@ from __future__ import annotations
 from household.speech import SpeechFilter
 
 import contextlib
+from enum import StrEnum
 import http.client
 import json
 import socket
@@ -26,8 +27,51 @@ from household.config import normalize_llm_base
 from household.request_log import ModelCall, TurnTrace
 
 
+class ErrorCategory(StrEnum):
+    """Why an LLM request failed, independent of the endpoint."""
+
+    AUTH = "auth"
+    BAD_REQUEST = "bad_request"
+    RATE_LIMITED = "rate_limited"
+    SERVER = "server"
+    TIMEOUT = "timeout"
+    NETWORK = "network"
+    UNKNOWN = "unknown"
+
+
+_STATUS_CATEGORIES = {
+    400: ErrorCategory.BAD_REQUEST,
+    401: ErrorCategory.AUTH,
+    403: ErrorCategory.AUTH,
+    404: ErrorCategory.BAD_REQUEST,
+    408: ErrorCategory.TIMEOUT,
+    422: ErrorCategory.BAD_REQUEST,
+    429: ErrorCategory.RATE_LIMITED,
+}
+
+
+def _category_for_status(status: int) -> ErrorCategory:
+    if (cat := _STATUS_CATEGORIES.get(status)) is not None:
+        return cat
+    if 500 <= status < 600:
+        return ErrorCategory.SERVER
+    return ErrorCategory.UNKNOWN
+
+
+def _category_for_exception(exc: BaseException) -> ErrorCategory:
+    if isinstance(exc, TimeoutError):
+        return ErrorCategory.TIMEOUT
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        return ErrorCategory.NETWORK
+    return ErrorCategory.UNKNOWN
+
+
 class BrainError(RuntimeError):
     """Raised when an LLM endpoint fails (HTTP error, connection error, invalid stream) so a turn ends with error."""
+
+    def __init__(self, message: str, *, category: ErrorCategory = ErrorCategory.UNKNOWN) -> None:
+        super().__init__(message)
+        self.category = category
 
 
 class TurnCancelled(Exception):
@@ -225,7 +269,7 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 problem = resp.read(1024)
                 if saved is not None:
                     saved.other.append(problem.decode("utf-8", "replace"))
-                raise BrainError(f"{self.name}: HTTP {resp.status}")
+                raise BrainError(f"{self.name}: HTTP {resp.status}", category=_category_for_status(resp.status))
 
             ctype = (resp.getheader("Content-Type") or "").lower()
             if "text/event-stream" not in ctype and "application/json" in ctype:
@@ -247,7 +291,7 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 if cancel is not None and cancel.is_set():
                     raise TurnCancelled("turn cancelled")
                 if until is not None and time.monotonic() > until:
-                    raise BrainError(f"{self.name}: too slow to choose")
+                    raise BrainError(f"{self.name}: too slow to choose", category=ErrorCategory.TIMEOUT)
                 line = resp.readline()
                 if not line:
                     break
@@ -302,7 +346,7 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 raise TurnCancelled("turn cancelled") from None
             if saved is not None:
                 saved.end(type(e).__name__)  # its text can quote the key: "Invalid header value b'Bearer ..."
-            raise BrainError(f"{self.name}: {type(e).__name__}") from e
+            raise BrainError(f"{self.name}: {type(e).__name__}", category=_category_for_exception(e)) from e
         finally:
             if saved is not None and saved.total_ms is None:
                 saved.end()

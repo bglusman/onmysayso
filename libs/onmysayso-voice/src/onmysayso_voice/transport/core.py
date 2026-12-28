@@ -68,15 +68,100 @@ _ONES = ("twelve one two three four five six seven eight nine ten eleven twelve 
 _TENS = ("", "", "twenty", "thirty", "forty", "fifty")
 _CLOCK = re.compile(r"(?<![\d:.])(0\d|1?\d|2[0-3]):([0-5]\d)(?![\d:]|\.\d)(?=(\s*[ap]\.?m\b)?)", re.I)
 _RANGE = re.compile(r"(:[0-5]\d(?:\s*[ap]\.?m\b\.?)?)\s*[-\u2013]\s*(?=\d{1,2}:[0-5]\d)", re.I)
+_CURRENCY = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "£": ("pound", "pounds", "penny", "pence"),
+    "€": ("euro", "euros", "cent", "cents"),
+}
+_SCALE = r"(?:thousand|million|billion|trillion)"
+_MONEY = re.compile(
+    rf"(?<![A-Za-z0-9_])([$£€])(\d{{1,3}}(?:,\d{{3}})*|\d+)"
+    rf"(?:(\.\d+)\s+({_SCALE})\b|\s+({_SCALE})\b|\.(\d{{2}}))?"
+    rf"(?![A-Za-z0-9_]|[.,]\d)"
+    # Left as written when more of the amount follows (a range, "bn", "Million", "hundred"): half read is another amount.
+    rf"(?!\s?(?:[-\u2013\u2014+]|to\s|(?i:hundred|thousand|million|billion|trillion|grand|bn|mn|tn|[kmb]\b|dollars?|pounds?|euros?)))"
+)
+_UNITS: dict[str, tuple[str, str]] = {
+    "°F": ("degree Fahrenheit", "degrees Fahrenheit"),
+    "°C": ("degree Celsius", "degrees Celsius"),
+    "° F": ("degree Fahrenheit", "degrees Fahrenheit"),
+    "° C": ("degree Celsius", "degrees Celsius"),
+    "%": ("percent", "percent"),
+    "km/h": ("kilometer per hour", "kilometers per hour"),
+    "kph": ("kilometer per hour", "kilometers per hour"),
+    "mph": ("mile per hour", "miles per hour"),
+    "m/s": ("meter per second", "meters per second"),
+    "kWh": ("kilowatt-hour", "kilowatt-hours"),
+    "kW": ("kilowatt", "kilowatts"),
+    "tbsp": ("tablespoon", "tablespoons"),
+    "tsp": ("teaspoon", "teaspoons"),
+    "mins": ("minute", "minutes"),
+    "min": ("minute", "minutes"),
+    "secs": ("second", "seconds"),
+    "sec": ("second", "seconds"),
+    "hrs": ("hour", "hours"),
+    "hr": ("hour", "hours"),
+    "lbs": ("pound", "pounds"),
+    "lb": ("pound", "pounds"),
+    "yds": ("yard", "yards"),
+    "yd": ("yard", "yards"),
+    "km": ("kilometer", "kilometers"),
+    "cm": ("centimeter", "centimeters"),
+    "mm": ("millimeter", "millimeters"),
+    "mi": ("mile", "miles"),
+    "ft": ("foot", "feet"),
+    "kg": ("kilogram", "kilograms"),
+    "mg": ("milligram", "milligrams"),
+    "oz": ("ounce", "ounces"),
+    "ml": ("milliliter", "milliliters"),
+    "mL": ("milliliter", "milliliters"),
+    "ms": ("millisecond", "milliseconds"),
+    "g": ("gram", "grams"),
+}
+_UNIT = re.compile(
+    r"(?<![A-Za-z0-9_./:])(?<!\w-)(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s?("
+    + "|".join(re.escape(k) for k in sorted(_UNITS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_/-])"
+)
 
 
 def _in_words(n: int) -> str:
     return _ONES[n] if n < 20 else _TENS[n // 10] + (f"-{_ONES[n % 10]}" if n % 10 else "")
 
 
+_RANGE_BEFORE = re.compile(r"[$£€]\d[\d.,]*\s?(?:to|[-\u2013\u2014])\s*$")
+
+
+def _say_money(m: re.Match[str]) -> str:
+    if _RANGE_BEFORE.search(m.string, 0, m.start()):
+        return m[0]  # the second end of a range: read only with the first, which was left as written
+    sing, plur, csing, cplur = _CURRENCY[m[1]]
+    whole, dec_scale, scale, cents = m[2], m[3], m[4] or m[5], m[6]
+    if scale:
+        return f"{whole}{dec_scale or ''} {scale} {plur}"
+    n = int(whole.replace(",", ""))
+    if cents is None:
+        return f"{whole} {sing if n == 1 else plur}"
+    c = int(cents)
+    if n == 0 and c > 0:
+        return f"{c} {csing if c == 1 else cplur}"
+    major = f"{whole} {sing if n == 1 else plur}"
+    return major if c == 0 else f"{major} and {c} {csing if c == 1 else cplur}"
+
+
+def _say_unit(m: re.Match[str]) -> str:
+    whole, frac, unit = m[1], m[2], m[3]
+    if unit == "g" and frac is None and whole in ("2", "3", "4", "5", "6"):
+        return m[0]  # "5g" is a mobile network far more often than five grams
+    sing, plur = _UNITS[unit]
+    num = f"{whole}.{frac}" if frac is not None else whole
+    label = sing if frac is None and int(whole.replace(",", "")) == 1 else plur
+    return f"{num} {label}"
+
+
 def spoken_times(text: str) -> str:
-    """"11:47" as "eleven forty-seven". A speech model reads the digits as "eleven thousand forty-seven" or as another time.
-    Only for the voice: what is shown and remembered keeps the digits."""
+    """"11:47" as "eleven forty-seven", plus English money and common units. A speech model reads raw digits or
+    symbols awkwardly. Only for the voice: what is shown and remembered keeps the written text."""
 
     def say(m: re.Match[str]) -> str:
         hour, minute = int(m[1]), int(m[2])
@@ -87,7 +172,7 @@ def spoken_times(text: str) -> str:
             return _in_words(hour) + (after if m[3] else " o'clock" if hour <= 12 else " hundred")
         return f"{_in_words(hour)} {'oh ' if minute < 10 else ''}{_in_words(minute)}{after}"
 
-    return _CLOCK.sub(say, _RANGE.sub(r"\1 to ", text))
+    return _UNIT.sub(_say_unit, _MONEY.sub(_say_money, _CLOCK.sub(say, _RANGE.sub(r"\1 to ", text))))
 
 
 def plain_speech(text: str) -> str:

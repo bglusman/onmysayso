@@ -235,3 +235,30 @@ def test_failed_plain_route_dispatch_is_kept_when_falling_through(monkeypatch: p
     with pytest.raises(BrainError):
         list(agent.run_turn("turn on the kitchen light", decision=decision, turn_id="t3", turn_log=turn_log, cancel=CancelHandle()))
     assert turn_log.how_answered() == {"via": "model", "tools": [HOME_TOOL]}
+
+
+def test_failover_logs_brain_error_category(caplog: pytest.LogCaptureFixture) -> None:
+    from household.llm import ErrorCategory
+
+    class _RateLimitedLLM:
+        name = "hosted:test"
+
+        def chat(self, messages: Any, tools: Any, cancel: Any = None, **kwargs: Any) -> Any:
+            raise BrainError("hosted:test: HTTP 429", category=ErrorCategory.RATE_LIMITED)
+
+    agent = HouseholdAgent(
+        hosted=_RateLimitedLLM(),
+        local=_FakeLLM([[("text", "fallback answer")]]),
+        memory=NoMemoryView(),
+        user="Alice",
+        assistant=SimpleNamespace(timers=SimpleNamespace(remaining=lambda: [])),
+        guest=False,
+        local_is_private=True,
+    )
+    decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    turn_log = _TurnLog()
+    with caplog.at_level("WARNING", logger="household.brain"):
+        out = "".join(agent.run_turn("hello", decision=decision, turn_id="t4", turn_log=turn_log, cancel=CancelHandle()))
+    assert out == "fallback answer"
+    assert "llm hosted:test failed: BrainError (rate_limited)" in turn_log.notes
+    assert "brain llm failed: BrainError (rate_limited)" in caplog.text

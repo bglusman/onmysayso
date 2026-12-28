@@ -2650,6 +2650,35 @@ def test_a_clock_time_is_put_in_words_for_the_voice(written, said):
     assert spoken_times(written) == said
 
 
+@pytest.mark.parametrize(("written", "said"), [
+    ("That costs $1.", "That costs 1 dollar."),
+    ("Total: $5, $1,250, and $1.00.", "Total: 5 dollars, 1,250 dollars, and 1 dollar."),
+    ("It is $5.50 or $1.01 or $1.05.", "It is 5 dollars and 50 cents or 1 dollar and 1 cent or 1 dollar and 5 cents."),
+    ("Save $0.99 or $0.01.", "Save 99 cents or 1 cent."),
+    ("Free at $0.00.", "Free at 0 dollars."),
+    ("Prices: £1, £12.50, £1.01, £0.50.", "Prices: 1 pound, 12 pounds and 50 pence, 1 pound and 1 penny, 50 pence."),
+    ("In Europe: €1, €12.50, €0.05.", "In Europe: 1 euro, 12 euros and 50 cents, 5 cents."),
+    ("Funding is $1.5 million and $2 billion.", "Funding is 1.5 million dollars and 2 billion dollars."),
+    ("It is 72°F outside and -5°C tonight.", "It is 72 degrees Fahrenheit outside and -5 degrees Celsius tonight."),
+    ("Just 1°C and 1 °F.", "Just 1 degree Celsius and 1 degree Fahrenheit."),
+    ("Battery is 75%, humidity 12.5%.", "Battery is 75 percent, humidity 12.5 percent."),
+    ("Drive 5 km at 50 mph or 80 km/h.", "Drive 5 kilometers at 50 miles per hour or 80 kilometers per hour."),
+    ("Wind is 1 m/s and distance is 1 mi.", "Wind is 1 meter per second and distance is 1 mile."),
+    ("Add 250g flour, 2 tbsp oil, 1 tsp salt, and 500 mL water.", "Add 250 grams flour, 2 tablespoons oil, 1 teaspoon salt, and 500 milliliters water."),
+    ("Package weighs 1 kg or 2.2 lbs (1 lb, 16 oz).", "Package weighs 1 kilogram or 2.2 pounds (1 pound, 16 ounces)."),
+    ("Wait 15 mins or 1 min, 1 hr or 2 hrs, 30 sec, 120 ms.", "Wait 15 minutes or 1 minute, 1 hour or 2 hours, 30 seconds, 120 milliseconds."),
+    ("Used 3.5 kWh at 2 kW.", "Used 3.5 kilowatt-hours at 2 kilowatts."),
+    ("Height is 6 ft, 1 ft, 10 yd, 2.5 cm, 4 mm.", "Height is 6 feet, 1 foot, 10 yards, 2.5 centimeters, 4 millimeters."),
+    ("Leave v1.2.3, 192.0.2.1, 10.0.0.1, and HTTP 404 alone.", "Leave v1.2.3, 192.0.2.1, 10.0.0.1, and HTTP 404 alone."),
+    ("Leave 5G, $HOME, foo_5km, ABC-10kg, 10ms-timeout, and $1.2.3 alone.", "Leave 5G, $HOME, foo_5km, ABC-10kg, 10ms-timeout, and $1.2.3 alone."),
+    ("Leave $5.5, $5.123, and 1.2.3 km alone.", "Leave $5.5, $5.123, and 1.2.3 km alone."),
+    ("Leave top 5 in the list and 100%sure alone.", "Leave top 5 in the list and 100%sure alone."),
+    ("At 11:47 PM it is 68°F and costs $4.50.", "At eleven forty-seven PM it is 68 degrees Fahrenheit and costs 4 dollars and 50 cents."),
+])
+def test_money_and_common_units_are_put_in_words_for_the_voice(written, said):
+    assert spoken_times(written) == said
+
+
 @pytest.mark.parametrize("streamed", [False, True])
 def test_the_voice_gets_the_time_in_words_and_the_history_keeps_the_digits(streamed):
     class Streaming(StubBrain):
@@ -2683,3 +2712,10 @@ def test_the_voice_gets_the_time_in_words_and_the_history_keeps_the_digits(strea
     assert " ".join(said) == "It is eleven forty-seven PM. Bedtime is nine oh five."
     assert core._history[ADULT.identity][-1].reply == "It is 11:47 PM. Bedtime is 9:05."
     assert (len(said) > 1) == streamed
+
+
+@pytest.mark.parametrize("written", ["$3-5 million", "$5-10", "$3 to $5 million", "$5 Million", "$5 bn", "$2 hundred", "$5 million dollars",
+                                     "\u20ac12,50", "5g network", "2 g network", "$5k"])
+def test_money_and_units_that_cannot_be_read_whole_are_left_as_written(written):
+    said = spoken_times(f"About {written} here.")
+    assert said == f"About {written} here."

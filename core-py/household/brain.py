@@ -951,8 +951,8 @@ class HouseholdAgent(Agent):
             except TurnCancelled:
                 raise
             except BrainError as e:
-                turn_log.notes.append(f"llm {getattr(llm, 'name', '?')} failed: {type(e).__name__}")
-                log.warning("brain llm failed: %s", type(e).__name__)
+                turn_log.notes.append(f"llm {getattr(llm, 'name', '?')} failed: {type(e).__name__} ({e.category})")
+                log.warning("brain llm failed: %s (%s)", type(e).__name__, e.category)
                 if draft is None:  # otherwise this backend cannot be made to choose, or was too slow
                     if order and not text:
                         llm = order.pop(0)

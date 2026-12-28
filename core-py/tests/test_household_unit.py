@@ -561,3 +561,114 @@ def test_via_curl_reaches_the_brains_ha_client_and_the_request_goes_through_curl
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (400, "bad_request"),
+    (401, "auth"),
+    (403, "auth"),
+    (404, "bad_request"),
+    (408, "timeout"),
+    (418, "unknown"),
+    (422, "bad_request"),
+    (429, "rate_limited"),
+    (500, "server"),
+    (503, "server"),
+])
+def test_brain_error_category_for_http_status(monkeypatch: pytest.MonkeyPatch, status: int, expected: str) -> None:
+    from household.llm import ErrorCategory
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.status = status
+
+        def read(self, n: int = -1) -> bytes:
+            return b""
+
+        def close(self) -> None:
+            pass
+
+    class _FakeConn:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.sock = None
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    client = AbortableOpenAIToolChat("stub", "http://127.0.0.1:9/v1", timeout=5.0)
+    with pytest.raises(BrainError) as ei:
+        list(client.chat([{"role": "user", "content": "hi"}], []))
+    assert str(ei.value) == f"local:stub: HTTP {status}"
+    assert ei.value.category == ErrorCategory(expected)
+
+
+@pytest.mark.parametrize(("exc", "expected"), [
+    (TimeoutError("boom"), "timeout"),
+    (ConnectionRefusedError("refused"), "network"),
+    (OSError("unreachable"), "network"),
+    (http.client.RemoteDisconnected("closed"), "network"),
+    (ValueError("bad value"), "unknown"),
+])
+def test_brain_error_category_for_exception(monkeypatch: pytest.MonkeyPatch, exc: Exception, expected: str) -> None:
+    from household.llm import ErrorCategory
+
+    def fail_connect(self: Any) -> None:
+        raise exc
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", fail_connect)
+    client = AbortableOpenAIToolChat("stub", "http://127.0.0.1:9/v1", timeout=1.0)
+    with pytest.raises(BrainError) as ei:
+        list(client.chat([{"role": "user", "content": "hi"}], []))
+    assert str(ei.value) == f"local:stub: {type(exc).__name__}"
+    assert ei.value.category == ErrorCategory(expected)
+    assert ei.value.__cause__ is exc
+
+
+def test_brain_error_category_for_too_slow_to_choose(monkeypatch: pytest.MonkeyPatch) -> None:
+    from household.llm import ErrorCategory
+
+    class _FakeResp:
+        status = 200
+
+        def getheader(self, name: str) -> str:
+            return "text/event-stream"
+
+        def readline(self) -> bytes:
+            time.sleep(0.05)
+            return b": keepalive\n"
+
+        def close(self) -> None:
+            pass
+
+    class _FakeConn:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.sock = None
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    client = AbortableOpenAIToolChat("stub", "http://127.0.0.1:9/v1", timeout=5.0)
+    tool = {"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}}
+    with pytest.raises(BrainError, match="too slow to choose") as ei:
+        list(client.chat([{"role": "user", "content": "hi"}], [tool], must_call_within=0.02))
+    assert ei.value.category == ErrorCategory.TIMEOUT
