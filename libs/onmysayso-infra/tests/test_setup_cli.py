@@ -317,3 +317,171 @@ def test_every_character_outside_the_safe_set_is_refused_in_a_site_setting(env, 
     (tmp / "site.toml").write_text(SITE.replace('state_dir = "/var/lib/demo"', 'state_dir = "/var/lib/demo"\nlabel = ' + __import__("json").dumps(value)))
     assert cli.main(["setup", "plan", *common]) == 2
     assert "letters, digits" in capsys.readouterr().err
+
+
+TREE_MANIFEST = '''
+schema = 2
+id = "demo"
+version = "1.0.0"
+summary = "demo"
+[[config]]
+key = "commit"
+type = "git-sha"
+required = true
+[[install]]
+id = "source"
+kind = "tree"
+dest = "/opt/demo"
+commit = "${commit}"
+[[install]]
+id = "unit"
+kind = "unit"
+name = "demo.service"
+content_file = "demo.service.tmpl"
+after = ["source"]
+'''
+
+
+def _tree_env(tmp_path, monkeypatch, commit):
+    import io as _io
+    import tarfile
+    from onmysayso_infra import setup_cli
+
+    root = tmp_path / "repo" / "deploy" / "demo"
+    root.mkdir(parents=True)
+    (root / "component.toml").write_text(TREE_MANIFEST)
+    (root / "demo.service.tmpl").write_text("[Service]\nExecStart=/opt/demo/bin\n")
+    (tmp_path / "repo" / "apps").mkdir()
+    site_path = tmp_path / "site.toml"
+    site_text = (
+        'schema = 1\nsite = "t"\n[hosts.here]\ntransport = "local"\n'
+        f'[components.demo]\nhost = "here"\n[components.demo.config]\ncommit = "{commit}"\n'
+    )
+    site_path.write_text(site_text)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("ONMYSAYSO_SITE", str(site_path))
+    active = {"demo.service": False}
+
+    def runner(argv, timeout, input=None):
+        if argv[:2] == ["systemctl", "is-active"]:
+            return RunResult(0 if active.get(argv[3]) else 3, "")
+        if argv[:2] == ["systemctl", "is-enabled"]:
+            return RunResult(0, "")
+        if argv[:2] == ["systemctl", "start"]:
+            active[argv[3]] = True
+        if argv[:2] == ["systemctl", "stop"]:
+            active[argv[3]] = False
+        return RunResult(0, "")
+
+    def fake_archive(repo, sha):
+        buf = _io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            data = f"code-{sha}\n".encode()
+            info = tarfile.TarInfo("code.txt")
+            info.size = len(data)
+            tf.addfile(info, _io.BytesIO(data))
+        return buf.getvalue()
+
+    monkeypatch.setattr(cli, "RUNNER", runner)
+    monkeypatch.setattr(setup_cli.ssh, "git_archive", fake_archive)
+
+    class _FakeHost(setup_cli.LocalTarget):
+        def __init__(self, dest, r):
+            super().__init__(dest, r)
+            self._allow = True   # runner above is in-memory; never calls real systemctl
+
+    monkeypatch.setattr(setup_cli, "LocalTarget", _FakeHost)
+    stage = tmp_path / "stage"
+    (stage / "etc/systemd/system").mkdir(parents=True)
+    return site_path, ["--root", str(tmp_path / "repo"), "--destdir", str(stage)], stage, active
+
+
+def _set_commit(site_path, old, new):
+    site_path.write_text(site_path.read_text().replace(old, new))
+
+
+def test_update_apply_prints_commits_and_rollback_is_refused_with_nothing_changed(tmp_path, capsys, monkeypatch):
+    sha1, sha2 = "1" * 40, "2" * 40
+    site_path, common, stage, active = _tree_env(tmp_path, monkeypatch, sha1)
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    capsys.readouterr()
+
+    _set_commit(site_path, sha1, sha2)
+    (tmp_path / "repo/deploy/demo/demo.service.tmpl").write_text("[Service]\nExecStart=/opt/demo/bin --v2\n")
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    out = capsys.readouterr().out
+    assert f"demo/source: updated from {sha1} to {sha2}" in out
+    run2 = re.search(r"Run (\S+):", out).group(1)
+
+    assert cli.main(["setup", "rollback", run2, "--yes", *common]) == 1
+    out = capsys.readouterr().out
+    assert f'this run replaced {sha1}' in out and f"{sha2}  run {run2}  finished" in out
+    assert "setup plan" in out and "setup apply --plan-hash" in out
+    assert "Nothing was changed." in out
+    assert (stage / "opt/demo/.onmysayso-commit").read_text().strip() == sha2
+    assert (stage / "opt/demo/code.txt").read_text() == f"code-{sha2}\n"
+    assert "--v2" in (stage / "etc/systemd/system/demo.service").read_text()
+    assert active["demo.service"] is True
+
+
+def test_a_settings_only_change_is_undone_and_an_environment_rebuild_is_refused(tmp_path, capsys, monkeypatch):
+    from onmysayso_infra.engine import Journal
+    sha1 = "1" * 40
+    _, common, stage, active = _tree_env(tmp_path, monkeypatch, sha1)
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    capsys.readouterr()
+
+    (tmp_path / "repo/deploy/demo/demo.service.tmpl").write_text("[Service]\nExecStart=/opt/demo/bin --v2\n")
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    run2 = re.search(r"Run (\S+):", capsys.readouterr().out).group(1)
+    assert cli.main(["setup", "rollback", run2, "--yes", *common]) == 0
+    assert "--v2" not in (stage / "etc/systemd/system/demo.service").read_text()
+    assert (stage / "opt/demo/code.txt").read_text() == f"code-{sha1}\n" and active["demo.service"] is True
+    capsys.readouterr()
+
+    j = Journal(tmp_path / "state/onmysayso/journal.jsonl")
+    j.add(run="r-venv", step="demo/venv", state="started", kind="run", params={"argv": ["x"], "check": ["c"], "undo": ["rm", "-rf", "--", "/opt/demo/.venv"]}, host="here@127.0.0.1", running=False)
+    j.add(run="r-venv", step="demo/venv", state="done", receipt={"preexisting": ["/opt/demo/.venv"]})
+    assert cli.main(["setup", "rollback", "r-venv", "--yes", *common]) == 1
+    out = capsys.readouterr().out
+    assert f"{sha1}  run " in out and "Nothing was changed." in out
+
+
+def test_fresh_install_with_tree_is_still_undone_step_by_step(tmp_path, capsys, monkeypatch):
+    sha1 = "1" * 40
+    _, common, stage, active = _tree_env(tmp_path, monkeypatch, sha1)
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    out = capsys.readouterr().out
+    assert "updated from" not in out
+    run1 = re.search(r"Run (\S+):", out).group(1)
+    assert cli.main(["setup", "rollback", run1, "--yes", *common]) == 0
+    assert not (stage / "opt/demo").exists()
+    assert not (stage / "etc/systemd/system/demo.service").exists()
+    assert active["demo.service"] is False
+
+
+def test_garbage_marker_is_never_printed_or_recorded(tmp_path, capsys, monkeypatch):
+    sha2 = "2" * 40
+    garbage = "GARBAGE-MARKER-SHOULD-NOT-APPEAR"
+    _, common, stage, _ = _tree_env(tmp_path, monkeypatch, sha2)
+    (stage / "opt/demo").mkdir(parents=True)
+    (stage / "opt/demo/.onmysayso-commit").write_text(garbage + "\n")
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    apply_out = capsys.readouterr().out
+    assert garbage not in apply_out
+    assert f"demo/source: updated from unknown commit to {sha2}" in apply_out
+    run_id = re.search(r"Run (\S+):", apply_out).group(1)
+
+    assert cli.main(["setup", "rollback", run_id, "--yes", *common]) == 1
+    rollback_out = capsys.readouterr().out
+    assert garbage not in rollback_out
+    assert "this run replaced" not in rollback_out and f"{sha2}  run {run_id}  finished" in rollback_out
+    assert "Nothing was changed." in rollback_out
+    journal_text = (tmp_path / "state/onmysayso/journal.jsonl").read_text()
+    assert garbage not in journal_text

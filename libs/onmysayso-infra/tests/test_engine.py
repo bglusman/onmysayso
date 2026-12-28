@@ -590,3 +590,98 @@ def test_a_link_that_drops_while_checking_a_step_is_a_failed_step_not_an_interna
     plan2 = make_plan(steps(), t)
     res2 = apply(plan2, plan2.hash, t, j, "r1", resume=True)
     assert not res2.failed and set(res.done) <= set(res2.skipped)
+
+
+def test_tree_apply_records_only_a_full_40_hex_previous_commit_and_preexisting_tree_is_never_undone():
+    from onmysayso_infra import engine
+    old_sha, new_sha = "a" * 40, "b" * 40
+    engine.set_source_provider(lambda commit: b"tar-" + commit.encode())
+    try:
+        t = FakeTarget()
+        t.dirs["/opt/app"] = 0o755
+        t.files["/opt/app/.onmysayso-commit"] = (f"{old_sha}\n".encode(), 0o644)
+        p1 = make_plan([Step("core/source", "tree", {"dest": "/opt/app", "commit": new_sha})], t)
+        j = Journal()
+        assert apply(p1, p1.hash, t, j, "r1").done == ["core/source"]
+        assert j.receipt("r1", "core/source") == {"created": False, "previous_commit": old_sha}
+
+        for garbage in (None, b"", b"main\n", b"abc123\n", ("A" * 40 + "\n").encode(), b"deadbeef;rm\n", b"\xff\xfe\n"):
+            t2 = FakeTarget()
+            t2.dirs["/opt/app"] = 0o755
+            if garbage is not None:
+                t2.files["/opt/app/.onmysayso-commit"] = (garbage, 0o644)
+            p2 = make_plan([Step("core/source", "tree", {"dest": "/opt/app", "commit": new_sha})], t2)
+            j2 = Journal()
+            assert apply(p2, p2.hash, t2, j2, "r2").done == ["core/source"]
+            assert j2.receipt("r2", "core/source") == {"created": False}
+            undone, attention = rollback(p2, t2, j2, "r2")
+            assert undone == [] and attention == ["core/source"]
+            assert j2.state("r2", "core/source") == "done"
+            assert "/opt/app" in t2.dirs
+    finally:
+        engine.set_source_provider(None)
+
+
+def test_installed_versions_say_how_each_run_ended_and_a_change_that_failed_still_counts():
+    from onmysayso_infra import engine
+    j = Journal()
+
+    def tree(run, commit, *, existed, state, undone=False):
+        j.add(run=run, step="core/src", state="started", kind="tree", params={"dest": "/opt/x", "commit": commit}, host="h",
+              existed=existed)
+        j.add(run=run, step="core/src", state=state, receipt={"created": not existed} if state == "done" else {})
+        if undone:
+            j.add(run=run, step="core/src", state="undone")
+
+    tree("r1", "a" * 40, existed=False, state="done")
+    tree("r2", "b" * 40, existed=True, state="failed")
+    tree("r3", "c" * 40, existed=True, state="done", undone=True)
+    assert engine.installed_versions(j, "core", host="h") == [
+        ("c" * 40, "r3", "rolled back"), ("b" * 40, "r2", "did not finish: core/src"), ("a" * 40, "r1", "finished")]
+    assert engine.installed_versions(j, "core", host="other") == []
+    assert engine.changed_in_place(j, "r2") == {"core": None}   # the tree step failed over an existing tree: not undone for you
+    assert engine.changed_in_place(j, "r1") == {} and engine.changed_in_place(j, "r3") == {}
+
+
+def test_a_rebuild_that_failed_over_an_existing_environment_still_counts_as_a_change():
+    from onmysayso_infra import engine
+    t = FakeTarget()
+    t.dirs["/opt/x/.venv"] = 0o755
+
+    def run(argv, timeout=30):
+        return RunResult(1, "")
+
+    t.run = run
+    plan = make_plan([Step("core/venv", "run", {"argv": ["build"], "check": ["built"], "creates": ["/opt/x/.venv"],
+                                                "undo": ["rm", "-rf", "--", "/opt/x/.venv"]})], t)
+    j = Journal()
+    assert apply(plan, plan.hash, t, j, "r1").failed == "core/venv"
+    assert engine.changed_in_place(j, "r1") == {"core": None}
+
+
+def test_a_retry_of_a_failed_update_cannot_be_undone_but_a_later_change_of_settings_can():
+    from onmysayso_infra import engine
+    j = Journal()
+
+    def step(run, sid, kind, state, **started):
+        j.add(run=run, step=sid, state="started", kind=kind, params={}, host="h", **started)
+        j.add(run=run, step=sid, state=state, receipt={"created": False} if kind == "tree" else {})
+
+    step("update", "core/src", "tree", "done", existed=True)
+    step("update", "core/unit", "unit", "failed", existed=True)
+    step("retry", "core/unit", "unit", "done", existed=True)
+    step("later", "core/unit", "unit", "done", existed=True)
+    assert engine.changed_in_place(j, "retry") == {"core": None}
+    assert engine.changed_in_place(j, "later") == {}
+
+
+@pytest.mark.parametrize("stopped_at", ["core/unit", "other/thing"])
+def test_a_run_stopped_at_a_check_is_still_an_unfinished_update(stopped_at):
+    from onmysayso_infra import engine
+    j = Journal()
+    j.add(run="update", step="core/src", state="started", kind="tree", params={}, host="h", existed=True)
+    j.add(run="update", step="core/src", state="done", receipt={"created": False})
+    j.add(run="update", step=stopped_at, state="failed", error="TransportError", undone=False, receipt={})   # never "started"
+    j.add(run="retry", step="core/unit", state="started", kind="unit", params={}, host="h", existed=True)
+    j.add(run="retry", step="core/unit", state="done", receipt={})
+    assert engine.changed_in_place(j, "retry") == {"core": None}

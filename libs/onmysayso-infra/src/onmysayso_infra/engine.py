@@ -253,11 +253,30 @@ def set_source_provider(fn: Callable[[str], bytes] | None) -> None:
 
 
 _COMMIT = "/.onmysayso-commit"
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+def valid_commit(value: bytes | str | None) -> str | None:
+    """Return `value` stripped if it is a full lowercase 40-hex commit id, else None."""
+    if isinstance(value, bytes):
+        try:
+            text = value.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(value, str):
+        text = value
+    else:
+        return None
+    text = text.strip()
+    return text if _HEX40.fullmatch(text) else None
 
 
 def tree_check(t: Target, p: Mapping[str, Any]) -> bool:
     got = t.read_file(_path(p, "dest") + _COMMIT)
-    return got is not None and got.decode().strip() == str(p["commit"])
+    try:
+        return got is not None and got.decode().strip() == str(p["commit"])
+    except UnicodeDecodeError:
+        return False
 
 
 def tree_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
@@ -265,10 +284,11 @@ def tree_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
         raise StepError("no source provider: run this from a checkout of the repository")
     dest = _path(p, "dest")
     existed = t.stat(dest) is not None
+    previous = valid_commit(t.read_file(dest + _COMMIT)) if existed else None
     t.make_dir(dest, 0o755)
     t.extract_tar(dest, _SOURCE(str(p["commit"])))
     t.write_file(dest + _COMMIT, (str(p["commit"]) + "\n").encode(), 0o644)
-    return {"created": not existed}
+    return {"created": not existed, **({"previous_commit": previous} if previous else {})}
 
 
 def tree_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
@@ -457,6 +477,11 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
         try:
             already = check(target, s.params)
             running = s.kind == "unit" and not already and active_check(target, s.params)
+            # Whether this step is about to replace something: a tree or a unit file that is there.
+            # An environment rebuilt over one counts too: a rebuild that fails has no receipt to say it was there.
+            paths = ([_path(s.params, "dest")] if s.kind == "tree" else [_unit_path(s.params)] if s.kind == "unit"
+                     else [check_remote_path(str(c)) for c in s.params.get("creates", [])] if s.kind == "run" else [])
+            existed = not already and any(target.stat(path) is not None for path in paths)
         except (StepError, TransportError, tarfile.TarError, OSError, ValueError, KeyError) as e:   # a dropped link while asking the host
             journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=False, receipt={})
             out.failed = s.id
@@ -464,7 +489,8 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
         if already:
             out.skipped.append(s.id)
             continue
-        journal.add(run=run, step=s.id, state="started", kind=s.kind, params=dict(s.params), host=host, running=running)
+        journal.add(run=run, step=s.id, state="started", kind=s.kind, params=dict(s.params), host=host, running=running,
+                    existed=existed)
         receipt: dict[str, Any] | None = None
         try:
             receipt = do(target, {**s.params, "_run": run})   # `_run` names this run's backups; it is never part of the plan hash
@@ -474,8 +500,11 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
             undone = False
             if receipt is not None:   # the step ran but did not take: put it back using its own receipt rather than leave it half done
                 try:
-                    KINDS[s.kind][2](target, s.params, receipt)
-                    undone = True
+                    if s.kind == "tree" and not receipt.get("created"):
+                        undone = False
+                    else:
+                        KINDS[s.kind][2](target, s.params, receipt)
+                        undone = True
                 except (StepError, TransportError, OSError, ValueError, KeyError):
                     undone = False
             journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=undone, receipt=receipt or {})
@@ -484,6 +513,70 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
         journal.add(run=run, step=s.id, state="done", receipt=receipt)
         out.done.append(s.id)
     return out
+
+
+def _code_changes(journal: Journal, run: str) -> dict[str, str | None]:
+    """The components whose code ``run`` replaced (a tree that was there, an environment rebuilt over one), each with the commit
+    it recorded as replaced, or None. A step that failed or was cut off counts: what it left behind is not known."""
+    changed: dict[str, str | None] = {}
+    started = {str(e.get("step", "")): e for e in journal.events if e.get("run") == run and e.get("state") == "started"}
+    for sid, st in started.items():
+        state, receipt = journal.state(run, sid), journal.receipt(run, sid)
+        if state == "undone":
+            continue
+        kind, comp = st.get("kind"), sid.split("/", 1)[0]
+        if kind == "tree" and (st.get("existed") or receipt.get("created") is False):
+            changed[comp] = valid_commit(receipt.get("previous_commit")) or changed.get(comp)
+        elif kind == "run" and (st.get("existed") or receipt.get("preexisting")) and not receipt.get("restore"):
+            changed.setdefault(comp, None)
+    return changed
+
+
+def _unfinished(journal: Journal, run: str, steps: set[str]) -> bool:
+    return any(journal.state(run, sid) in ("failed", "started") for sid in steps)
+
+
+def changed_in_place(journal: Journal, run: str) -> dict[str, str | None]:
+    """The components where undoing ``run`` cannot put the earlier installation back: it replaced their code, or it finished
+    off an earlier run that did and then failed. Settings alone are undone from backups, and a fresh install is removed."""
+    changed = _code_changes(journal, run)
+    order = list(dict.fromkeys(str(e.get("run", "")) for e in journal.events))
+    earlier = order[:order.index(run)][::-1] if run in order else []
+    live = {sid.split("/", 1)[0] for sid in journal.steps_done(run) if journal.state(run, sid) != "undone"}
+    for comp in live - changed.keys():
+        for before in earlier:
+            # Every step it logged, also one that failed at its check and so never "started": a run stops at its first failure,
+            # whichever component that was, and leaves the rest undone.
+            steps = {str(e.get("step", "")) for e in journal.events if e.get("run") == before}
+            if not any(sid.split("/", 1)[0] == comp for sid in steps) and not _unfinished(journal, before, steps):
+                continue
+            if not _unfinished(journal, before, steps):
+                break   # that run got to the end, so ``run`` is not a retry of anything older
+            if comp in (found := _code_changes(journal, before)):
+                changed[comp] = found[comp]
+                break
+    return changed
+
+
+def installed_versions(journal: Journal, comp: str, *, host: str = "") -> list[tuple[str, str, str]]:
+    """What runs put in ``comp``'s tree on this host, newest first: (commit, run, how that run ended). It says what happened
+    and picks nothing: a commit from a run that failed or was rolled back is not one to go back to without looking."""
+    found: list[tuple[str, str, str]] = []
+    for e in journal.events:
+        if e.get("state") != "started" or e.get("kind") != "tree" or str(e.get("step", "")).split("/", 1)[0] != comp:
+            continue
+        if host and e.get("host") and e["host"] != host:
+            continue
+        run = str(e.get("run", ""))
+        commit = valid_commit((e.get("params") or {}).get("commit"))
+        if commit is None:
+            continue
+        states = {sid: journal.state(run, sid) for sid in journal.steps_done(run)}
+        failed = [sid for sid, state in states.items() if state in ("failed", "started")]
+        outcome = ("rolled back" if states.get(str(e["step"])) == "undone"
+                   else f"did not finish: {', '.join(failed)}" if failed else "finished")
+        found.append((commit, run, outcome))
+    return found[::-1]
 
 
 def rollback(plan: Plan, target: Target, journal: Journal, run: str, *, host: str = "") -> tuple[list[str], list[str]]:
@@ -511,6 +604,9 @@ def rollback(plan: Plan, target: Target, journal: Journal, run: str, *, host: st
         _, _, undo = KINDS[kind]
         if kind == "run" and journal.receipt(run, sid).get("preexisting") and not journal.receipt(run, sid).get("restore"):
             attention.append(sid)   # not undone: some of what it declared existed before this run, so it is left for a person
+            continue
+        if kind == "tree" and not journal.receipt(run, sid).get("created"):
+            attention.append(sid)   # not undone: the directory existed before this run, so it is left for a person
             continue
         undo(target, params, journal.receipt(run, sid))
         journal.add(run=run, step=sid, state="undone")

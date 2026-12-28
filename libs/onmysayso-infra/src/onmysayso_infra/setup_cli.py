@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 from onmysayso_infra import ssh_transport as ssh
-from onmysayso_infra.engine import Journal, Plan, Step, StepError, apply, make_plan, rollback, set_source_provider
+from onmysayso_infra.engine import (Journal, Plan, Step, StepError, apply, make_plan, rollback,
+                                     set_source_provider, changed_in_place, installed_versions, valid_commit)
 from onmysayso_infra.manifest import Manifest, ManifestError, find_manifests, load_manifests
 from onmysayso_infra.repairs import REPAIRS, RepairError, repair_steps
 from onmysayso_infra.setup import SetupError, component_variables, listens, steps_for_host
@@ -181,6 +182,28 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     state.chmod(0o700)
     journal = Journal(state / "journal.jsonl")
     if a.setup_command == "rollback":
+        for sid in journal.steps_done(a.run_id):
+            rec_host = journal.recorded(a.run_id, sid).get("host")
+            if host and rec_host and rec_host != host:
+                print(f"onmysayso setup: error: run {a.run_id} was applied to host {rec_host!r}, not {host!r}. Nothing was changed.", file=sys.stderr)
+                return 2
+        updates = changed_in_place(journal, a.run_id)
+        if updates:
+            print(f"Refusing to roll back run {a.run_id}: it replaced code on an existing installation.")
+            print("To go back, set the version you want in the site file and apply it:")
+            for comp, replaced in updates.items():
+                if replaced:
+                    print(f'  {comp}: this run replaced {replaced}: `commit = "{replaced}"`')
+                print(f"  {comp}: versions installed on this host, newest first:")
+                versions = installed_versions(journal, comp, host=host)[:6]
+                for commit, run_id, outcome in versions:
+                    print(f"    {commit}  run {run_id}  {outcome}")
+                if not versions:
+                    print("    none is recorded")
+            print("  Then run: onmysayso setup plan")
+            print("  Then run: onmysayso setup apply --plan-hash <hash>")
+            print("Nothing was changed.")
+            return 1
         done = [sid for sid in reversed(journal.steps_done(a.run_id)) if journal.state(a.run_id, sid) == "done"]
         restart = journal.to_restart(a.run_id, undoing=bool(done))
         unfinished = [sid for sid in journal.steps_done(a.run_id) if journal.state(a.run_id, sid) in ("started", "failed")]
@@ -219,6 +242,14 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(2)
     res = apply(plan, a.plan_hash, target, journal, run_id, host=host)
     print(f"Run {run_id}: done {len(res.done)}, already fine {len(res.skipped)}" + (f", FAILED at {res.failed}" if res.failed else ""))
+    for sid in res.done:
+        rec = journal.recorded(run_id, sid)
+        if rec.get("kind") == "tree":
+            receipt = journal.receipt(run_id, sid)
+            if not receipt.get("created"):
+                old = valid_commit(receipt.get("previous_commit"))
+                new = (rec.get("params") or {}).get("commit", "")
+                print(f"  {sid}: updated from {old or 'unknown commit'} to {new}")
     if res.failed:
         if res.why:
             print(f"  {res.why}")
