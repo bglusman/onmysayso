@@ -497,3 +497,35 @@ def test_a_part_that_did_not_change_is_told_and_named_only_when_offered() -> Non
     assert "ate" not in run().split("change")[0] and run().tell(lambda n: True) == "part of that didn't change, but the rest did"
     ha.targets = []
     assert run().tell(lambda n: True) == "that didn't change"
+
+
+def test_retry_on_miss_false_never_rewrites_to_another_device() -> None:
+    class MissThenSwitch:
+        def __init__(self) -> None:
+            self.asked: list[str] = []
+
+        def converse(self, text: str) -> dict[str, Any]:
+            self.asked.append(text)
+            if "Socket" in text:
+                return {"ok": True, "changed": True, "speech": "Turned off socket", "targets": ["switch.porch_socket"]}
+            return {"ok": False, "changed": False, "speech": "No valid targets", "code": "no_valid_targets", "targets": []}
+
+    ha = MissThenSwitch()
+    tool = HomeTool(ha)  # type: ignore[arg-type]
+    tool.names = [("Porch", "light"), ("Porch Light Socket", "switch")]
+    tool.screen_names = []
+
+    out = tool.run(
+        {"request": "turn off the Porch light"},
+        allow_locks=True,
+        allow_people=True,
+        retry_on_miss=False,
+    )
+    assert isinstance(out, Untried)
+    assert ha.asked == ["turn off the Porch light"]
+
+    # Default retry_on_miss=True retains existing rewrite behaviour for callers that allow it.
+    ha.asked.clear()
+    out_retry = tool.run({"request": "turn off the Porch light"}, allow_locks=True, allow_people=True)
+    assert isinstance(out_retry, Changed)
+    assert ha.asked == ["turn off the Porch light", "turn off the Porch Light Socket"]

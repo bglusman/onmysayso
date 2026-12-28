@@ -606,7 +606,7 @@ class HouseholdAgent(Agent):
             cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
         if (explicit_game := bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE)) or is_invitation(command)):
             route_blocked = True
-        if not busy and not route_blocked and not (review_notice and asked_review):
+        if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
             routed = run_routed_skill(
                 command,
                 router=getattr(self.assistant, "skill_router", None),
@@ -619,6 +619,7 @@ class HouseholdAgent(Agent):
                 on_tool=on_tool,
                 turn_log=turn_log,
                 remaining_s=t0 + deadline_s - time.perf_counter(),
+                on_result=note_devices,
             )
             if cancel.is_set() or not still_valid():
                 raise TurnCancelled("turn cancelled")
@@ -1212,7 +1213,7 @@ class HouseholdBrain:
         self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
         if cfg.decisions.router == "gemini-decision-2" and cfg.decisions.routes:
             merged = SkillRegistry(self._skills.all())
-            for route in load_builtin_routes(cfg.decisions.routes):
+            for route in load_builtin_routes(cfg.decisions.routes, target_picker=cfg.decisions.target_picker):
                 if route.name not in merged:
                     merged.register(route)
             self._skills = merged

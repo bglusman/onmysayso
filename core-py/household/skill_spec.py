@@ -10,10 +10,14 @@ from collections.abc import Iterable
 from onmysayso_tools.skill_spec import (
     FALLBACK_SPOKEN,
     NONE_OPTION,
+    ChoiceRequest,
     Skill,
+    SkillChoice,
     SkillResult,
     SkillStatus,
+    safe_prepare_choice,
     safe_read_args,
+    safe_resolve_choice,
     safe_speak,
     speak_tool_result,
 )
@@ -40,11 +44,15 @@ class SkillRegistry(_BaseSkillRegistry):
 __all__ = [
     "FALLBACK_SPOKEN",
     "NONE_OPTION",
+    "ChoiceRequest",
     "Skill",
+    "SkillChoice",
     "SkillRegistry",
     "SkillResult",
     "SkillStatus",
+    "safe_prepare_choice",
     "safe_read_args",
+    "safe_resolve_choice",
     "safe_speak",
     "speak_tool_result",
 ]

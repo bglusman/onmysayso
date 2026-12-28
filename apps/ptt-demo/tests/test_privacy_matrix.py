@@ -157,7 +157,7 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
     from household.llm import CancelHandle
     from household.policy import decide_turn
     from household.skill_router import SkillRouter, run_routed_skill
-    from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
+    from household.skill_spec import ChoiceRequest, Skill, SkillChoice, SkillRegistry, SkillResult, SkillStatus
 
     class SpyDecision:
         def __init__(self):
@@ -165,6 +165,16 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
 
         def choose(self, model, state, instructions, options):
             self.calls.append((model, state, instructions, dict(options)))
+            return {k: (0.01 if k != "none" else 0.99) for k in options}, None, 1.0
+
+    class SpyChoiceDecision:
+        def __init__(self):
+            self.calls = []
+
+        def choose(self, model, state, instructions, options):
+            self.calls.append((model, state, instructions, dict(options)))
+            if "choice_skill" in options:
+                return {k: (0.98 if k == "choice_skill" else 0.01) for k in options}, None, 1.0
             return {k: (0.01 if k != "none" else 0.99) for k in options}, None, 1.0
 
     class DummyLog:
@@ -189,8 +199,27 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         allow_guest=True,
         allow_child=True,
     )
+    choice_skill = Skill(
+        name="choice_skill",
+        description="Sample skill supplying options for decision picking.",
+        examples=("pick option",),
+        read_args=lambda _t: None,
+        choice=SkillChoice(
+            prepare=lambda _t, _o: ChoiceRequest(options={"opt_a": "Option A"}, instructions="Pick one."),
+            resolve=lambda _t, _o, _p: {},
+        ),
+        run=lambda _a, _c: SkillResult(SkillStatus.OK, value=1),
+        speak=lambda _r: "Ok.",
+        cap=Cap.LOCAL_ANSWER,
+        egress=False,
+        allow_private=True,
+        allow_guest=True,
+        allow_child=True,
+    )
     registry = SkillRegistry([skill])
+    choice_registry = SkillRegistry([choice_skill])
     ctx = tools.ToolContext(SimpleNamespace(skills=registry), MemoryPolicy(LogMemory(":memory:")), "Player", "s")
+    choice_ctx = tools.ToolContext(SimpleNamespace(skills=choice_registry), MemoryPolicy(LogMemory(":memory:")), "Player", "s")
 
     for ceiling, mode, guest_hint in itertools.product(
         ("adult", "child", "guest", "household", "teen"), MODES, (False, True)
@@ -204,6 +233,16 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         router = SkillRouter(spy)
         router.choose("run sample", (skill,), decision=decision)
         assert bool(spy.calls) is expected, (ceiling, mode, guest_hint)
+
+        # Direct SkillRouter.choose_option gate
+        spy_opt = SpyDecision()
+        SkillRouter(spy_opt).choose_option(
+            "pick option",
+            {"opt_a": "Option A"},
+            instructions="Pick one.",
+            decision=decision,
+        )
+        assert bool(spy_opt.calls) is expected, (ceiling, mode, guest_hint, "choose_option")
 
         # run_routed_skill gate
         spy_routed = SpyDecision()
@@ -222,15 +261,49 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         )
         assert bool(spy_routed.calls) is expected, (ceiling, mode, guest_hint)
 
-        # Earlier private content in context must also block both paths.
+        # run_routed_skill second-stage choice gate
+        spy_choice = SpyChoiceDecision()
+        run_routed_skill(
+            "pick option",
+            router=SkillRouter(spy_choice),
+            registry=choice_registry,
+            ctx=choice_ctx,
+            decision=decision,
+            mcp=None,
+            still_valid=lambda: True,
+            cancel=CancelHandle(),
+            on_tool=lambda _r: None,
+            turn_log=DummyLog(),
+        )
+        assert len(spy_choice.calls) == (2 if expected else 0), (ceiling, mode, guest_hint, "choice")
+
+        # Earlier private content in context must also block every path.
         priv_ctx = replace(decision, context_private=True)
         spy_ctx = SpyDecision()
         SkillRouter(spy_ctx).choose("run sample", (skill,), decision=priv_ctx)
+        SkillRouter(spy_ctx).choose_option(
+            "pick option",
+            {"opt_a": "Option A"},
+            instructions="Pick one.",
+            decision=priv_ctx,
+        )
         run_routed_skill(
             "run sample",
             router=SkillRouter(spy_ctx),
             registry=registry,
             ctx=ctx,
+            decision=priv_ctx,
+            mcp=None,
+            still_valid=lambda: True,
+            cancel=CancelHandle(),
+            on_tool=lambda _r: None,
+            turn_log=DummyLog(),
+        )
+        run_routed_skill(
+            "pick option",
+            router=SkillRouter(spy_ctx),
+            registry=choice_registry,
+            ctx=choice_ctx,
             decision=priv_ctx,
             mcp=None,
             still_valid=lambda: True,

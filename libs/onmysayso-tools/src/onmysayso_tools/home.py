@@ -335,6 +335,29 @@ class HomeTool:
         return [(n, d) for n, d in names if (allow_locks or d not in LOCK_DOMAINS)
                 and (allow_people or d not in RESTRICTED_READ_DOMAINS)]
 
+    def target_screening_names(self, *, allow_locks: bool, allow_people: bool = True) -> list[tuple[str, str]]:
+        """Offered names plus local-only ``__blocked__`` entries for restricted/screened devices.
+
+        Restricted lock/cover/people devices are never returned with their real domain (so no target picker
+        can offer them), yet keeping their names under ``"__blocked__"`` ensures lowering ``allow_locks`` or
+        ``allow_people`` never weakens local collision or blocked-target checks.
+        """
+        with self._lock:
+            names = list(self.names)
+            screen = None if self.screen_names is None else list(self.screen_names)
+        if not allow_locks and screen is None:
+            return []
+        out: list[tuple[str, str]] = []
+        for n, d in names:
+            if (allow_locks or d not in LOCK_DOMAINS) and (allow_people or d not in RESTRICTED_READ_DOMAINS):
+                out.append((n, d))
+            else:
+                out.append((n, "__blocked__"))
+        if screen:
+            for n, _d in screen:
+                out.append((n, "__blocked__"))
+        return out
+
     def schema(self, *, allow_locks: bool, allow_people: bool = True) -> dict[str, Any]:
         """Tool schema for this turn. When ``allow_locks`` is False, lock and cover names are omitted."""
         can = {(d.name, d.domain): f" ({', '.join(d.can)})" for d in self._offered(allow_locks, allow_people) if d.can}
@@ -390,7 +413,14 @@ class HomeTool:
             return REFUSED_PEOPLE
         return None
 
-    def run(self, args: dict[str, Any], *, allow_locks: bool, allow_people: bool = True) -> str:
+    def run(
+        self,
+        args: dict[str, Any],
+        *,
+        allow_locks: bool,
+        allow_people: bool = True,
+        retry_on_miss: bool = True,
+    ) -> str:
         """Send one request to Home Assistant's built-in conversation agent. Never raises; never logs request text."""
         request = args.get("request") if isinstance(args, dict) else None
         if not isinstance(request, str) or not request.strip():
@@ -407,7 +437,7 @@ class HomeTool:
             if not allow_locks and (bypassed := _restricted_target_count(out)) > 0:
                 log.warning("home_lock_bypass count=%d", bypassed)
                 return RESTRICTED_AFFECTED
-            if not out["ok"] and out.get("code") in _MISSES:
+            if retry_on_miss and not out["ok"] and out.get("code") in _MISSES:
                 with self._lock:
                     candidates = [n for n, d in self.names if allow_locks or d not in LOCK_DOMAINS]
                 if (closest := closest_name(request, candidates)) is not None:

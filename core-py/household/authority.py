@@ -194,6 +194,9 @@ class _HomeToolOffer:
     def schema(self) -> dict[str, Any]:
         return self._home.schema(allow_locks=self._allow_locks, allow_people=self._allow_people)
 
+    def offered_names(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._home.target_screening_names(allow_locks=self._allow_locks, allow_people=self._allow_people))
+
 
 class _QuestionsOffer:
     name: str = "questions_game"
@@ -361,6 +364,20 @@ def offered_tools(
     return out
 
 
+def target_offered_names(
+    tool_name: str,
+    ctx: ToolContext,
+    *,
+    decision: TurnDecision,
+) -> tuple[tuple[str, str], ...]:
+    """Names offered by ``tool_name`` under ``decision`` for this turn; empty when none."""
+    mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
+    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp):
+        if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
+            return offer.offered_names()
+    return ()
+
+
 def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None = None) -> str | None:
     """Why this turn may not use ``skill``; None: it may. Checked when offering to the router AND when dispatching."""
     if _closed_by_data(skill.name, mcp):
@@ -424,7 +441,14 @@ def dispatch_skill(
     if skill.tool is not None:
         if skill.tool not in TOOL_CAP:
             return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
-        out = dispatch_tool(skill.tool, dict(args), ctx, decision=decision, still_valid=still_valid)
+        out = dispatch_tool(
+            skill.tool,
+            dict(args),
+            ctx,
+            decision=decision,
+            still_valid=still_valid,
+            retry_on_miss=skill.retry_on_miss,
+        )
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
@@ -467,10 +491,11 @@ def dispatch_tool(
     *,
     decision: TurnDecision,
     still_valid: Callable[[], bool] = _always_valid,
+    retry_on_miss: bool = True,
 ) -> str:
     """Run one call through the checks and see that its result says what happened: a refusal or an error of a call that is
     there to change something is a ``Failed``, and one that only looks can fail to change nothing."""
-    out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid)
+    out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss)
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
         return str(out) if isinstance(out, Failed) else out
@@ -484,7 +509,13 @@ def dispatch_tool(
 
 
 def _checked_dispatch(
-    name: str, args: dict[str, Any], ctx: ToolContext, *, decision: TurnDecision, still_valid: Callable[[], bool],
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    decision: TurnDecision,
+    still_valid: Callable[[], bool],
+    retry_on_miss: bool = True,
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
@@ -552,7 +583,14 @@ def _checked_dispatch(
         home: HomeTool | None = getattr(ctx.assistant, "home", None)
         if home is None:
             return f"error: unknown tool {name!r}"
-        return home.run(args, allow_locks=decision.allows(Cap.LOCKS), allow_people=not (decision.guest or decision.child))
+        # Only rights go to both the description and the run; the retry switch is not one, so pass it only when off.
+        retry: dict[str, Any] = {} if retry_on_miss else {"retry_on_miss": False}
+        return home.run(
+            args,
+            allow_locks=decision.allows(Cap.LOCKS),
+            allow_people=not (decision.guest or decision.child),
+            **retry,
+        )
     if name == PROGRAM_TOOL:
         cap = cap_for_tool(name)
         if not decision.allows(cap):

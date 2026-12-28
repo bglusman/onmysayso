@@ -15,14 +15,23 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from onmysayso_providers.opencode_go import BillingSourceError, OpenCodeGoError
 from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 
 from household.action_facts import TurnFacts
-from household.authority import dispatch_skill, permitted_skills, skill_result_outcome
-from household.skill_spec import NONE_OPTION, Skill, SkillRegistry, SkillStatus, safe_read_args, safe_speak
+from household.authority import dispatch_skill, permitted_skills, skill_result_outcome, target_offered_names
+from household.skill_spec import (
+    NONE_OPTION,
+    Skill,
+    SkillRegistry,
+    SkillStatus,
+    safe_prepare_choice,
+    safe_read_args,
+    safe_resolve_choice,
+    safe_speak,
+)
 
 if TYPE_CHECKING:
     from onmysayso_tools.tools import ToolContext
@@ -93,34 +102,54 @@ class SkillRouter:
         self._lock = threading.Lock()
         self._consecutive_failures = 0
         self._backoff_until = 0.0
+        self._picker_failures = 0
+        self._picker_backoff_until = 0.0
         self.disabled = False
 
-    def _in_backoff(self) -> bool:
+    def _in_backoff(self, *, stage: Literal["route", "pick"] = "route") -> bool:
         with self._lock:
-            return self._clock() < self._backoff_until
+            now = self._clock()
+            if now < self._backoff_until:
+                return True
+            return stage == "pick" and now < self._picker_backoff_until
 
-    def _note_failure(self) -> None:
+    def _note_failure(self, *, stage: Literal["route", "pick"] = "route") -> None:
         with self._lock:
-            self._consecutive_failures += 1
-            if self._consecutive_failures >= self.backoff_after:
+            if stage == "pick":
+                self._picker_failures += 1
+                failures = self._picker_failures
+            else:
+                self._consecutive_failures += 1
+                failures = self._consecutive_failures
+            if failures >= self.backoff_after:
                 # Capped: an endpoint that stays down would otherwise overflow the float.
-                exponent = min(self._consecutive_failures - self.backoff_after, 32)
+                exponent = min(failures - self.backoff_after, 32)
                 delay = min(self.max_backoff_s, self.backoff_s * (2**exponent))
-                self._backoff_until = self._clock() + delay
-                log.warning("skill router backing off for %.1fs after %d consecutive failures", delay, self._consecutive_failures)
+                until = self._clock() + delay
+                if stage == "pick":
+                    self._picker_backoff_until = until
+                else:
+                    self._backoff_until = until
+                log.warning("skill router (%s) backing off for %.1fs after %d consecutive failures", stage, delay, failures)
 
-    def _note_response(self) -> None:
+    def _note_response(self, *, stage: Literal["route", "pick"] = "route") -> None:
         with self._lock:
-            self._consecutive_failures = 0
-            self._backoff_until = 0.0
+            if stage == "pick":
+                self._picker_failures = 0
+                self._picker_backoff_until = 0.0
+            else:
+                self._consecutive_failures = 0
+                self._backoff_until = 0.0
 
     def _call_with_timeout(
         self,
         state: str,
+        instructions: str,
         options: dict[str, str],
         *,
         cancel: CancelHandle | None = None,
         remaining_s: float | None = None,
+        stage: Literal["route", "pick"] = "route",
     ) -> tuple[Any, bool]:
         """Run ``client.choose`` on a daemon thread so timeouts and cancels return promptly."""
         effective_timeout = self.timeout_s
@@ -134,7 +163,7 @@ class SkillRouter:
 
         def _invoke() -> None:
             try:
-                scores, _, _ = self.client.choose(ROUTER_MODEL, state, INSTRUCTIONS, options)
+                scores, _, _ = self.client.choose(ROUTER_MODEL, state, instructions, options)
                 holder["scores"] = scores
             except BillingSourceError as exc:
                 self.disabled = True
@@ -153,7 +182,7 @@ class SkillRouter:
             worker.start()
             if not done.wait(effective_timeout):
                 if cancel is None or not cancel.is_set():
-                    self._note_failure()
+                    self._note_failure(stage=stage)
                 log.warning("skill router timed out after %.2fs", effective_timeout)
                 return None, False
         finally:
@@ -166,10 +195,65 @@ class SkillRouter:
             if isinstance(exc, BillingSourceError):
                 log.warning("skill router disabled after %s", type(exc).__name__)
             else:
-                self._note_failure()
+                self._note_failure(stage=stage)
                 log.warning("skill router unavailable: %s", type(exc).__name__)
             return None, False
         return holder.get("scores"), True
+
+    def choose_option(
+        self,
+        text: str,
+        options: Mapping[str, str],
+        *,
+        instructions: str,
+        none_description: str = NONE_DESCRIPTION,
+        decision: TurnDecision,
+        cancel: CancelHandle | None = None,
+        remaining_s: float | None = None,
+        stage: Literal["route", "pick"] = "route",
+    ) -> str | None:
+        """Return the single option key chosen with confidence (never ``"none"``), or ``None`` to fall through."""
+        if self.disabled or not options or not decision.hosted_allowed:
+            return None
+        if self._in_backoff(stage=stage):
+            return None
+        if cancel is not None and cancel.is_set():
+            return None
+        if NONE_OPTION in options:
+            return None
+        full_options = dict(options)
+        full_options[NONE_OPTION] = none_description
+        state = json.dumps({"utterance": text[:500]}, ensure_ascii=False)
+        scores, ok = self._call_with_timeout(
+            state,
+            instructions,
+            full_options,
+            cancel=cancel,
+            remaining_s=remaining_s,
+            stage=stage,
+        )
+        if not ok:
+            return None
+        if not isinstance(scores, Mapping) or set(scores) != set(full_options):
+            self._note_failure(stage=stage)
+            return None
+        numeric: dict[str, float] = {}
+        for key, raw_score in scores.items():
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
+                self._note_failure(stage=stage)
+                return None
+            numeric[key] = float(raw_score)
+        self._note_response(stage=stage)
+        ranked = sorted(numeric.items(), key=lambda kv: kv[1], reverse=True)
+        if not ranked:
+            return None
+        best_name, best_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        if best_name == NONE_OPTION:
+            return None
+        if best_score < self.min_confidence or (best_score - second_score) < self.min_margin:
+            return None
+        return best_name if best_name in options else None
 
     def choose(
         self,
@@ -181,41 +265,20 @@ class SkillRouter:
         remaining_s: float | None = None,
     ) -> Skill | None:
         """Return the single permitted skill chosen with confidence, or ``None`` to fall through."""
-        if self.disabled or not permitted or not decision.hosted_allowed:
-            return None
-        if self._in_backoff():
-            return None
-        if cancel is not None and cancel.is_set():
-            return None
-        if is_compound(text):
+        if not permitted or not decision.hosted_allowed or is_compound(text):
             return None
         by_name = {skill.name: skill for skill in permitted}
         options = {skill.name: skill.choice_text() for skill in permitted}
-        options[NONE_OPTION] = NONE_DESCRIPTION
-        state = json.dumps({"utterance": text[:500]}, ensure_ascii=False)
-        scores, ok = self._call_with_timeout(state, options, cancel=cancel, remaining_s=remaining_s)
-        if not ok:
-            return None
-        if not isinstance(scores, Mapping) or set(scores) != set(options):
-            self._note_failure()
-            return None
-        numeric: dict[str, float] = {}
-        for key, raw_score in scores.items():
-            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
-                self._note_failure()
-                return None
-            numeric[key] = float(raw_score)
-        self._note_response()
-        ranked = sorted(numeric.items(), key=lambda kv: kv[1], reverse=True)
-        if not ranked:
-            return None
-        best_name, best_score = ranked[0]
-        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
-        if best_name == NONE_OPTION:
-            return None
-        if best_score < self.min_confidence or (best_score - second_score) < self.min_margin:
-            return None
-        return by_name.get(best_name)
+        picked = self.choose_option(
+            text,
+            options,
+            instructions=INSTRUCTIONS,
+            none_description=NONE_DESCRIPTION,
+            decision=decision,
+            cancel=cancel,
+            remaining_s=remaining_s,
+        )
+        return by_name.get(picked) if picked is not None else None
 
 
 def run_routed_skill(
@@ -231,6 +294,7 @@ def run_routed_skill(
     on_tool: Callable[[bool], None],
     turn_log: Any,
     remaining_s: float | None = None,
+    on_result: Callable[[str, dict[str, Any], str], None] | None = None,
 ) -> str | None:
     """Attempt to claim and execute one registered skill via the decision router.
 
@@ -252,7 +316,36 @@ def run_routed_skill(
         turn_log.mark("router_end")
     if chosen is None or cancel.is_set() or not still_valid():
         return None
-    args = safe_read_args(chosen, command)
+    offered: tuple[tuple[str, str], ...] = ()
+    if (chosen.read_offered is not None or chosen.choice is not None) and chosen.tool is not None:
+        offered = target_offered_names(chosen.tool, ctx, decision=decision)
+    if chosen.choice is not None:
+        if not decision.hosted_allowed or cancel.is_set() or not still_valid():
+            return None
+        choice_req = safe_prepare_choice(chosen, command, offered=offered)
+        if choice_req is None or cancel.is_set() or not still_valid():
+            return None
+        pick_remaining_s = None if remaining_s is None else remaining_s - (time.perf_counter() - started)
+        pick_started = time.perf_counter()
+        try:
+            picked = router.choose_option(
+                command,
+                choice_req.options,
+                instructions=choice_req.instructions,
+                none_description=choice_req.none_description,
+                decision=decision,
+                cancel=cancel,
+                remaining_s=pick_remaining_s,
+                stage="pick",
+            )
+        finally:
+            turn_log.ms["router"] = turn_log.ms.get("router", 0.0) + (time.perf_counter() - pick_started) * 1000
+            turn_log.mark("router_end")
+        if picked is None or cancel.is_set() or not still_valid():
+            return None
+        args = safe_resolve_choice(chosen, command, offered=offered, picked=picked)
+    else:
+        args = safe_read_args(chosen, command, offered=offered)
     if args is None or cancel.is_set() or not still_valid():
         return None
     call_args = dict(args)
@@ -269,7 +362,9 @@ def run_routed_skill(
     turn_log.route["via"] = "decision"
     turn_log.route["skill"] = chosen.name
     turn_log.route["tools"] = [target_name]
-    if chosen.changes and result.status is SkillStatus.OK:
+    if on_result is not None and chosen.tool is not None and result.status is SkillStatus.OK and isinstance(result.value, (Outcome, Looked)):
+        on_result(target_name, call_args, result.value)
+    elif chosen.changes and result.status is SkillStatus.OK:
         turn_log.acted_on = ()
     if result.status is SkillStatus.FAILED:
         turn_log.must_hear = True

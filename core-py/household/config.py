@@ -23,7 +23,7 @@ from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
-from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS
 from onmysayso_tools.media import MediaConfig
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
@@ -366,22 +366,29 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
-_DECISIONS_KEYS = frozenset({"router", "routes"})
+_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker"})
 _DECISION_ROUTERS = ("off", "gemini-decision-2")
 
 
 @dataclass(frozen=True)
 class DecisionsConfig:
-    """Validated core ``decisions`` section: where fixed-choice decision points run (separate from LLM endpoints)."""
+    """Validated core ``decisions`` section: where fixed-choice decision points run (separate from LLM endpoints).
+
+    With ``target_picker="model"`` (default), enabled route groups may send eligible offered target names to the
+    hosted decision model on permitted (adult normal) turns; ``"exact"`` sends no target names.
+    """
 
     router: str = "off"
     routes: tuple[str, ...] = ()
+    target_picker: str = "model"
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
             raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
         if not isinstance(self.routes, tuple) or not all(isinstance(r, str) and r in BUILTIN_ROUTE_NAMES for r in self.routes):
             raise ValueError(f"decisions.routes entries must be in {BUILTIN_ROUTE_NAMES}")
+        if self.target_picker not in TARGET_PICKERS:
+            raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
 
 
 def _parse_decisions(raw: Any) -> DecisionsConfig:
@@ -400,7 +407,10 @@ def _parse_decisions(raw: Any) -> DecisionsConfig:
     routes = tuple(dict.fromkeys(raw_routes))
     if unknown := [r for r in routes if r not in BUILTIN_ROUTE_NAMES]:
         raise ValueError(f"decisions.routes contains unknown group(s): {unknown}; expected one of {BUILTIN_ROUTE_NAMES}")
-    return DecisionsConfig(router=router, routes=routes)
+    target_picker = raw.get("target_picker", "model")
+    if not isinstance(target_picker, str) or target_picker not in TARGET_PICKERS:
+        raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
+    return DecisionsConfig(router=router, routes=routes, target_picker=target_picker)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:

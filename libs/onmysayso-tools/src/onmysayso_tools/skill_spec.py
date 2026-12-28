@@ -54,6 +54,43 @@ class SkillResult:
 
 
 @dataclass(frozen=True)
+class ChoiceRequest:
+    """Closed-set choice supplied by a skill for the decision model to pick one option (or ``"none"``)."""
+
+    options: Mapping[str, str]
+    instructions: str
+    none_description: str = "None of the offered options matches the entire request, or you are uncertain."
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.options, Mapping) or not self.options or not all(
+            isinstance(k, str) and k and isinstance(v, str) and v for k, v in self.options.items()
+        ):
+            raise ValueError("ChoiceRequest.options must map non-empty strings to non-empty strings")
+        if NONE_OPTION in self.options:
+            raise ValueError(f"ChoiceRequest.options must not contain {NONE_OPTION!r}")
+        if not isinstance(self.instructions, str) or not self.instructions.strip():
+            raise ValueError("ChoiceRequest.instructions must be a non-empty string")
+        if not isinstance(self.none_description, str) or not self.none_description.strip():
+            raise ValueError("ChoiceRequest.none_description must be a non-empty string")
+
+
+@dataclass(frozen=True)
+class SkillChoice:
+    """Optional second-stage decision-model pick from options the skill supplies.
+
+    ``prepare`` returns a ``ChoiceRequest`` (or ``None`` to fall through without calling the decision model);
+    ``resolve`` turns the winning option key into tool arguments (or ``None`` to fall through).
+    """
+
+    prepare: Callable[[str, tuple[tuple[str, str], ...]], ChoiceRequest | None]
+    resolve: Callable[[str, tuple[tuple[str, str], ...], str], Mapping[str, Any] | None]
+
+    def __post_init__(self) -> None:
+        if not callable(self.prepare) or not callable(self.resolve):
+            raise ValueError("SkillChoice.prepare and SkillChoice.resolve must be callable")
+
+
+@dataclass(frozen=True)
 class Skill:
     """One registered skill declaration.
 
@@ -80,6 +117,11 @@ class Skill:
     allow_guest: bool = field(kw_only=True)
     allow_child: bool = field(kw_only=True)
     tool: str | None = field(default=None, kw_only=True)
+    read_offered: Callable[[str, tuple[tuple[str, str], ...]], Mapping[str, Any] | None] | None = field(
+        default=None, kw_only=True
+    )
+    choice: SkillChoice | None = field(default=None, kw_only=True)
+    retry_on_miss: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:
@@ -93,7 +135,7 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: cap must be a Cap")
         if not isinstance(self.parameters, Mapping) or self.parameters.get("type") != "object":
             raise ValueError(f"skill {self.name!r}: parameters must be a JSON Schema object")
-        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child"):
+        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"skill {self.name!r}: {flag_name} must be boolean")
         if self.tool is not None:
@@ -103,6 +145,10 @@ class Skill:
                 raise ValueError(f"skill {self.name!r}: cannot set both run and tool")
         elif self.run is None:
             raise ValueError(f"skill {self.name!r}: must set either run or tool")
+        if self.read_offered is not None and not callable(self.read_offered):
+            raise ValueError(f"skill {self.name!r}: read_offered must be callable")
+        if self.choice is not None and not isinstance(self.choice, SkillChoice):
+            raise ValueError(f"skill {self.name!r}: choice must be a SkillChoice")
 
     def choice_text(self) -> str:
         """One-line description plus example phrases offered to the decision model."""
@@ -159,10 +205,15 @@ def speak_tool_result(result: SkillResult) -> str:
     return FALLBACK_SPOKEN[result.status]
 
 
-def safe_read_args(skill: Skill, text: str) -> Mapping[str, Any] | None:
-    """Call ``skill.read_args(text)``, logging only the skill name and exception type on crash."""
+def safe_read_args(
+    skill: Skill,
+    text: str,
+    *,
+    offered: tuple[tuple[str, str], ...] = (),
+) -> Mapping[str, Any] | None:
+    """Call ``skill.read_offered(text, offered)`` (if set) or ``skill.read_args(text)``, logging only the skill name and exception type on crash."""
     try:
-        parsed = skill.read_args(text)
+        parsed = skill.read_offered(text, offered) if skill.read_offered is not None else skill.read_args(text)
     except Exception as exc:  # noqa: BLE001 - reader crash falls through instead of failing the turn
         log.warning("skill %s read_args failed: %s", skill.name, type(exc).__name__)
         return None
@@ -170,6 +221,51 @@ def safe_read_args(skill: Skill, text: str) -> Mapping[str, Any] | None:
         return None
     if not isinstance(parsed, Mapping):
         log.warning("skill %s read_args failed: non-mapping result %s", skill.name, type(parsed).__name__)
+        return None
+    return parsed
+
+
+def safe_prepare_choice(
+    skill: Skill,
+    text: str,
+    *,
+    offered: tuple[tuple[str, str], ...] = (),
+) -> ChoiceRequest | None:
+    """Call ``skill.choice.prepare(text, offered)``, logging only the skill name and exception type on crash."""
+    if skill.choice is None:
+        return None
+    try:
+        req = skill.choice.prepare(text, offered)
+    except Exception as exc:  # noqa: BLE001 - choice preparation crash falls through instead of failing the turn
+        log.warning("skill %s choice.prepare failed: %s", skill.name, type(exc).__name__)
+        return None
+    if req is None:
+        return None
+    if not isinstance(req, ChoiceRequest):
+        log.warning("skill %s choice.prepare failed: non-ChoiceRequest result %s", skill.name, type(req).__name__)
+        return None
+    return req
+
+
+def safe_resolve_choice(
+    skill: Skill,
+    text: str,
+    *,
+    offered: tuple[tuple[str, str], ...] = (),
+    picked: str,
+) -> Mapping[str, Any] | None:
+    """Call ``skill.choice.resolve(text, offered, picked)``, logging only the skill name and exception type on crash."""
+    if skill.choice is None:
+        return None
+    try:
+        parsed = skill.choice.resolve(text, offered, picked)
+    except Exception as exc:  # noqa: BLE001 - choice resolution crash falls through instead of failing the turn
+        log.warning("skill %s choice.resolve failed: %s", skill.name, type(exc).__name__)
+        return None
+    if parsed is None:
+        return None
+    if not isinstance(parsed, Mapping):
+        log.warning("skill %s choice.resolve failed: non-mapping result %s", skill.name, type(parsed).__name__)
         return None
     return parsed
 
