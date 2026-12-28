@@ -731,3 +731,55 @@ def test_with_people_an_unrecognized_voice_is_ignored_while_something_plays_unle
     assert config(**PEOPLE, while_playing={"sources": ["media_player.den"]}).playback.ignore_unknown is True
     off = config(**PEOPLE, while_playing={"sources": ["media_player.den"], "ignore_unknown": False})
     assert off.playback.ignore_unknown is False
+
+
+@pytest.mark.parametrize(("kind", "how", "nearest", "alike", "ceiling"), [
+    ("shared", "session", "", True, Tier.RESTRICTED),
+    ("shared", "session", "alex", False, Tier.RESTRICTED),
+    ("shared", "session", "kid", True, Tier.RESTRICTED),
+    ("shared", "session", "alex", True, Tier.ADULT),
+    ("shared", "voice", "", False, Tier.ADULT),
+    ("private", "session", "", False, Tier.ADULT),
+])
+async def test_in_a_shared_room_a_turn_carried_over_keeps_the_rights_only_if_it_sounds_like_them(tmp_path, kind, how, nearest, alike, ceiling):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")}, room={"name": "den", "kind": kind})
+
+    class Says:
+        known_by, certain = KnownBy(how, nearest=nearest), how == "voice"
+
+        async def pick(self, pcm):
+            return ALEX
+
+    Says.alike = alike
+    picker = CeilingPicker(Says(), cfg)
+    await picker.pick(b"")
+    assert picker.ceiling == ceiling
+
+
+@pytest.mark.parametrize("name", ["alike", "certain"])
+def test_recording_passes_on_what_the_voice_check_says_about_a_turn(name):
+    class Says:
+        known_by, certain, alike = KnownBy("session", nearest="alex"), True, True
+
+    assert getattr(RecordingPicker(Says(), None), name) is True
+
+
+async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow_up_like_anybody(tmp_path):
+    store = ProfileStore()
+    store.enroll("robin", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "newcomers": {"robin": "kitchen-robin"}},
+                 room={"name": "den", "kind": "shared"})
+
+    class Says:
+        known_by, certain, alike = KnownBy("session", nearest="robin"), False, True
+
+        async def pick(self, pcm):
+            return "kitchen-robin"
+
+    picker = CeilingPicker(Says(), cfg)
+    await picker.pick(b"")
+    assert picker.ceiling == Tier.ADULT

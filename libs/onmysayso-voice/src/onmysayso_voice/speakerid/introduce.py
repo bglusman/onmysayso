@@ -191,6 +191,10 @@ class Introductions:
         return self._voices.certain and not self._only_said
 
     @property
+    def alike(self) -> bool:
+        return self._voices.alike and not self._only_said
+
+    @property
     def known_by(self) -> KnownBy:
         known = self._voices.known_by
         return KnownBy("name", saved=known.saved) if self._only_said else known

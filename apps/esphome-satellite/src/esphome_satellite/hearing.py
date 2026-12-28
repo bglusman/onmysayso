@@ -124,6 +124,10 @@ class RecordingPicker:
     def certain(self) -> bool:
         return bool(getattr(self._picker, "certain", False))
 
+    @property
+    def alike(self) -> bool:
+        return bool(getattr(self._picker, "alike", False))
+
 
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
@@ -150,6 +154,17 @@ class CeilingPicker:
             log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
         return self._roles
 
+    def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
+        """Whether this turn may have the rights of who it is taken for. In a shared room a turn that only goes on from
+        somebody's last one must also sound like them, or a child's "yes" right after an adult would run as the adult. In a
+        private room it goes on as theirs. The one place that says so, for a household's policy to decide later."""
+        if known is None or known.how != "session" or self._cfg.private:
+            return True
+        # ``nearest`` alone only says it is not clearly somebody else: a child nobody enrolled passes that. ``alike`` asks for more.
+        assert self._cfg.people is not None
+        everyone = {**self._cfg.people.accounts, **self._cfg.people.newcomers}  # somebody introduced by voice counts too
+        return everyone.get(known.nearest) == account and bool(getattr(self._inner, "alike", False))
+
     async def pick(self, pcm: bytes, **words: str) -> str:
         self.ceiling = Tier.RESTRICTED  # while this turn is not judged
         account = await self._inner.pick(pcm, **words)
@@ -158,6 +173,8 @@ class CeilingPicker:
         roles = await asyncio.to_thread(self.roles)
         self.ceiling = self._cfg.ceiling(account, roles, recognized=recognized)
         self.drop = False
+        if not self._carried_rights(known, account):
+            self.ceiling = min(self.ceiling, self._cfg.ceiling(account, roles, recognized=False))  # never more than before
         if self._playback_mode() != "off":
             # Only a voice judged from this very request counts: not a session's, not several short ones joined, not a name.
             judged = known is None or (known.how == "voice" and bool(getattr(self._inner, "certain", False)))

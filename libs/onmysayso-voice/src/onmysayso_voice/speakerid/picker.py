@@ -99,6 +99,7 @@ class VoicePicker:
         self._unclear: list[tuple[np.ndarray, float]] = []  # (sound, when), oldest first
         self._last: tuple[str, float] | None = None  # whose session this is, and when they were last heard
         self.certain = False  # the last turn was recognized by itself, not with the help of what was said before
+        self.alike = False  # the last turn was at least `short_threshold` like who it is taken for
         self._saved = tuple(sorted(accounts))
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
 
@@ -114,7 +115,8 @@ class VoicePicker:
 
     async def pick(self, pcm: bytes) -> str:
         """The account this utterance belongs to."""
-        self.certain, self.known_by = False, KnownBy("none", "failed", saved=self._saved)
+        self.certain, self.alike = False, False
+        self.known_by = KnownBy("none", "failed", saved=self._saved)
         try:
             return await asyncio.to_thread(self._pick, samples_of(pcm))
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
@@ -148,6 +150,7 @@ class VoicePicker:
         else:
             near = best in self._accounts and d.confidence >= self._short_threshold and d.margin_to_next >= self._policy.margin
             self.known_by = KnownBy("none", _WHY.get(d.reason, "failed"), best if near else "", self._saved)
+        self.alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown
         log.info("voice of %s (%s): best %.2f, ahead by %.2f, %.1f s", account, why, d.confidence, d.margin_to_next, seconds)
         return account
@@ -191,7 +194,7 @@ class SavedVoices:
     def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker]) -> None:
         self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
         self._picker: VoicePicker | None = None
-        self.certain, self.known_by = False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
+        self.certain, self.alike, self.known_by = False, False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
         self.read()
 
     def read(self) -> None:
@@ -228,6 +231,7 @@ class SavedVoices:
         picker = self._picker
         account = self._unknown if picker is None else await picker.pick(pcm)
         self.certain = picker is not None and picker.certain
+        self.alike = picker is not None and picker.alike
         self.known_by = KnownBy("none", "nobody_saved") if picker is None else picker.known_by
         return account
 
