@@ -20,7 +20,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
@@ -69,7 +69,7 @@ from household.memory_view import ConnectionHistory, HistoryTurn, TurnMemoryView
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
-from household.policy_engine import PolicyDispatcher
+from household.policy_engine import PolicyDispatcher, PolicyEngine
 from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.mcp_tools import AskedChange, McpHub, TurnMcp
@@ -1129,11 +1129,14 @@ class HouseholdBrain:
         skills: SkillRegistry | None = None,
         decision_client: Any = None,
         policy: PolicyDispatcher | None = None,
+        policy_engines: Mapping[str, PolicyEngine] | None = None,
     ) -> None:
         if cfg.programs is not None:
             require_programs_runtime()
         self._cfg = cfg
-        self._policy = policy if policy is not None else PolicyDispatcher()
+        self._policy = policy if policy is not None else PolicyDispatcher(
+            engines=policy_engines, policies=cfg.policy.decisions,
+        )
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
@@ -2168,6 +2171,7 @@ def build_household_config(
     skills: SkillRegistry | None = None,
     decision_client: Any = None,
     policy: PolicyDispatcher | None = None,
+    policy_engines: Mapping[str, PolicyEngine] | None = None,
 ) -> Config:
     """Build a ``web_client.server.Config`` wired with ``HouseholdBrain`` and devices from ``hh_cfg``."""
     scheme = "https" if tls else "http"
@@ -2180,6 +2184,8 @@ def build_household_config(
         brain_kwargs["decision_client"] = decision_client
     if policy is not None:
         brain_kwargs["policy"] = policy
+    if policy_engines is not None:
+        brain_kwargs["policy_engines"] = policy_engines
     return Config(
         devices=hh_cfg.web_devices(),
         allowed_origins=origins,

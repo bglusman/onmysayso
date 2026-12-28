@@ -75,7 +75,13 @@ def main(argv: list[str] | None = None) -> int:
     if not is_loopback(a.host) and a.tls_cert is None:
         ap.error("--host beyond this machine needs --tls-cert and --tls-key (or keep the default and put a TLS proxy on this machine in front)")
     logging.basicConfig(level=a.log_level.upper(), format="%(levelname)s %(name)s: %(message)s")
-    cfg = _config_from_args(a)
+    try:
+        cfg = _config_from_args(a)
+    except (OSError, ValueError, SyntaxError) as exc:
+        print(f"PROBLEM {exc}", file=sys.stderr)
+        if a.check:
+            print("configuration has problems")
+        return 1
     if a.check:
         problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
         for problem in problems:

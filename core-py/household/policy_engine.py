@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, Union, cast, get_args, get_origin, get_type_hints, overload
 
@@ -281,6 +281,36 @@ class _BuiltinError(BaseException):
         self.cause = cause
 
 
+DECISION_NAMES: frozenset[str] = frozenset(_SCHEMAS)
+
+
+def validate_policies(
+    policies: Mapping[str, PolicySpec] | None,
+    *,
+    available_engines: Collection[str] = ("builtin",),
+) -> dict[DecisionName, PolicySpec]:
+    """Validate decision names, engine availability, delegate targets, and delegation cycles."""
+    raw = policies or {}
+    if unknown := set(raw) - DECISION_NAMES:
+        raise ValueError(f"unknown decision(s): {sorted(unknown)}")
+    engines = set(available_engines) | {"builtin"}
+    resolved: dict[DecisionName, PolicySpec] = {name: raw.get(name, PolicySpec()) for name in _SCHEMAS}
+    edges: dict[str, tuple[str, ...]] = {}
+    for name, spec in resolved.items():
+        if spec.engine not in engines:
+            raise ValueError(f"unknown engine {spec.engine!r} for {name!r} (not available)")
+        for target in spec.delegates:
+            if target != "builtin" and target not in _SCHEMAS:
+                raise ValueError(f"unknown delegate target {target!r} in {name!r}")
+        if spec.engine == "builtin":
+            edges[name] = ("hosted_allowed",) if name == "model_route" else ()
+        else:
+            edges[name] = tuple([d for d in spec.delegates if d != "builtin"]
+                                + (["hosted_allowed"] if name == "model_route" and "builtin" in spec.delegates else []))
+    _check_cycles(edges)
+    return resolved
+
+
 class PolicyDispatcher:
     """Per-brain policy registry and fail-closed decision dispatcher."""
 
@@ -293,23 +323,7 @@ class PolicyDispatcher:
     ) -> None:
         self._limits = limits
         self._engines: dict[str, PolicyEngine] = {**(engines or {}), "builtin": BuiltinPolicyEngine()}
-        policies = policies or {}
-        if unknown := set(policies) - set(_SCHEMAS):
-            raise ValueError(f"unknown decision(s): {sorted(unknown)}")
-        self._policies: dict[DecisionName, PolicySpec] = {name: policies.get(name, PolicySpec()) for name in _SCHEMAS}
-        edges: dict[str, tuple[str, ...]] = {}
-        for name, spec in self._policies.items():
-            if spec.engine not in self._engines:
-                raise ValueError(f"unknown engine {spec.engine!r} for {name!r}")
-            for target in spec.delegates:
-                if target != "builtin" and target not in _SCHEMAS:
-                    raise ValueError(f"unknown delegate target {target!r} in {name!r}")
-            if spec.engine == "builtin":
-                edges[name] = ("hosted_allowed",) if name == "model_route" else ()
-            else:
-                edges[name] = tuple([d for d in spec.delegates if d != "builtin"]
-                                    + (["hosted_allowed"] if name == "model_route" and "builtin" in spec.delegates else []))
-        _check_cycles(edges)
+        self._policies = validate_policies(policies, available_engines=self._engines)
         self._compiled: dict[str, CompiledPolicy] = {
             name: self._engines[spec.engine].compile(spec.source, name=name, limits=self._limits)
             for name, spec in self._policies.items() if spec.engine != "builtin"

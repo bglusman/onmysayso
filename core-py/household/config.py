@@ -30,6 +30,7 @@ from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
 from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+from household.policy_engine import DECISION_NAMES, PolicyEngine, PolicySpec, validate_policies
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
 
@@ -545,6 +546,117 @@ def _parse_recipes(raw: Any) -> RecipesConfig | None:
 
 
 @dataclass(frozen=True)
+class PolicyConfig:
+    """Validated core ``policy`` section: optional policy directory and per-decision policy specs."""
+
+    dir: Path | None = None
+    decisions: Mapping[str, PolicySpec] = field(default_factory=dict)
+
+
+def _load_config_json(text: str) -> Any:
+    """The file as JSON. A key written twice is refused where it could drop a policy silently: in the ``policy`` section,
+    or the section itself. Elsewhere the last one wins, as before."""
+    repeated: list[tuple[dict[str, Any], str]] = []
+
+    def collect(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                repeated.append((out, key))
+            out[key] = value
+        return out
+
+    data = json.loads(text, object_pairs_hook=collect)
+    inside: set[int] = set()
+    todo = [data.get("policy")] if isinstance(data, dict) else []
+    while todo:
+        value = todo.pop()
+        if isinstance(value, dict):
+            inside.add(id(value))
+            todo.extend(value.values())
+        elif isinstance(value, list):
+            todo.extend(value)
+    for obj, key in repeated:
+        if id(obj) in inside or (obj is data and key == "policy"):
+            raise ValueError(f"duplicate JSON key: {key!r}")
+    return data
+
+
+def _read_policy_file(policy_dir: Path | None, file_raw: Any, *, name: str) -> str:
+    where = f"policy.decisions.{name}.file"
+    if not isinstance(file_raw, str) or not file_raw.strip():
+        raise ValueError(f"{where} must be a non-empty relative path")
+    if policy_dir is None:
+        raise ValueError(f"policy.dir is required for {where}")
+    if file_raw.startswith("~") or Path(file_raw).is_absolute():
+        raise ValueError(f"{where} escapes policy.dir: {file_raw!r}")
+    try:
+        resolved = (policy_dir / file_raw).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"{where} is invalid: {exc}") from exc
+    if not resolved.is_relative_to(policy_dir):
+        raise ValueError(f"{where} escapes policy.dir: {file_raw!r}")
+    if not resolved.exists() or not resolved.is_file():
+        kind = "does not exist" if not resolved.exists() else "is not a regular file"
+        raise ValueError(f"{where} {kind}: {file_raw!r}")
+    try:
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{where} is unreadable: {exc}") from exc
+
+
+def _parse_policy(raw: Any, *, config_dir: Path | None, engines: Mapping[str, PolicyEngine] | None) -> PolicyConfig:
+    if raw is None:
+        return PolicyConfig()
+    raw = _keys(raw, {"dir", "decisions"}, name="policy")
+    available = {"builtin", *(engines or ())}
+    policy_dir: Path | None = None
+    if (dir_raw := raw.get("dir")) is not None:
+        if not isinstance(dir_raw, str) or not dir_raw.strip():
+            raise ValueError("policy.dir must be a non-empty directory path")
+        dir_path = Path(dir_raw.strip()).expanduser()
+        if not dir_path.is_absolute() and config_dir is not None:
+            dir_path = config_dir / dir_path
+        try:
+            policy_dir = dir_path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"policy.dir must be an existing directory: {dir_raw!r}") from exc
+        if not policy_dir.is_dir():
+            raise ValueError(f"policy.dir must be an existing directory: {dir_raw!r}")
+    raw_decisions = raw.get("decisions")
+    if raw_decisions is None:
+        return PolicyConfig(dir=policy_dir)
+    if not isinstance(raw_decisions, dict):
+        raise ValueError("policy.decisions must be an object")
+    if unknown := set(raw_decisions) - DECISION_NAMES:
+        raise ValueError(f"unknown policy decision(s): {sorted(unknown)}")
+    specs: dict[str, PolicySpec] = {}
+    for name, entry in raw_decisions.items():
+        where = f"policy.decisions.{name}"
+        entry = _keys(entry, {"engine", "file", "delegates"}, name=where)
+        engine = entry.get("engine")
+        if not isinstance(engine, str) or not engine.strip():
+            raise ValueError(f"{where}.engine must be a non-empty string")
+        if engine not in available:
+            raise ValueError(f"{where}: unknown engine {engine!r} (not available)")
+        delegates_raw = entry.get("delegates", [])
+        if not isinstance(delegates_raw, list) or not all(isinstance(d, str) and d for d in delegates_raw):
+            raise ValueError(f"{where}.delegates must be a list of strings")
+        delegates = tuple(dict.fromkeys(delegates_raw))
+        if engine == "builtin":
+            if entry.get("file") is not None:
+                raise ValueError(f"{where}: builtin engine does not use a file")
+            if delegates:
+                raise ValueError(f"{where}: builtin engine does not take delegates")
+            specs[name] = PolicySpec(engine="builtin")
+        else:
+            specs[name] = PolicySpec(engine=engine, source=_read_policy_file(policy_dir, entry.get("file"), name=name),
+                                     delegates=delegates)
+    validated = validate_policies(specs, available_engines=available)
+    return PolicyConfig(dir=policy_dir, decisions={k: v for k, v in validated.items() if k in specs})
+
+
+@dataclass(frozen=True)
 class PersonStyle:
     """How one person is talked to. ``style`` and ``ask_first`` are preferences; only ``memory`` grants something."""
 
@@ -575,6 +687,7 @@ class HouseholdConfig:
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
     questions_allow_children: bool = False
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
+    policy: PolicyConfig = field(default_factory=PolicyConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
@@ -912,7 +1025,13 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     return out
 
 
-def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = None) -> HouseholdConfig:
+def parse_config(
+    raw: dict[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    policy_engines: Mapping[str, PolicyEngine] | None = None,
+    _config_dir: Path | None = None,
+) -> HouseholdConfig:
     """Validate a decoded household JSON object into a ``HouseholdConfig``. ``environ`` defaults to ``os.environ``."""
     env = os.environ if environ is None else environ
     version = raw.get("version")
@@ -929,6 +1048,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
     decisions = _parse_decisions(raw.get("decisions"))
+    policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
@@ -1045,13 +1165,20 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,
         decisions=decisions,
+        policy=policy,
         debug=debug,
     )
 
 
-def load_config(path: Path | str, *, environ: Mapping[str, str] | None = None) -> HouseholdConfig:
+def load_config(
+    path: Path | str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    policy_engines: Mapping[str, PolicyEngine] | None = None,
+) -> HouseholdConfig:
     """Load and validate a household JSON config file (secrets named by ``*_env`` come from ``environ``)."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    cfg_path = Path(path)
+    data = _load_config_json(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("household config root must be a JSON object")
-    return parse_config(data, environ=environ)
+    return parse_config(data, environ=environ, policy_engines=policy_engines, _config_dir=cfg_path.resolve().parent)
