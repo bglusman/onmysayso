@@ -27,7 +27,7 @@ from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, went_wrong
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
-from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+from onmysayso_voice.speakerid.access import Cap, TurnAccess
 
 from household.mcp_config import McpServerConfig, McpToolConfig, Who
 from household.skill_spec import FALLBACK_SPOKEN, Skill, SkillRegistry, SkillResult, SkillStatus, safe_speak
@@ -63,63 +63,25 @@ def parse_profile(name: str) -> ProfileName:
 
 
 def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> TurnAccess:
-    """Single builder for a turn's ``TurnAccess``.
+    """Thin wrapper over the ``turn_access`` decision for callers and tests using ``TurnAccess``."""
+    from household.decisions import TurnAccessFacts, decide, to_turn_access, unwrap_decision
 
-    The device's configured ``ceiling`` sets the maximum capability set. A client ``guest`` hint may only lower
-    capabilities to ``guest`` and clear ``person``.
-    """
-    prof = parse_profile(ceiling)
-    ceiling_caps = PROFILES[prof.value] & ~Cap.WEB_EGRESS if prof is ProfileName.TEEN else PROFILES[prof.value]
-    if prof is ProfileName.ADULT and user is None:
-        prof = ProfileName.HOUSEHOLD  # an adult ceiling needs a named person; nobody linked is a shared device
-    # Only a ceiling that belongs to one person carries that person; shared, guest and unknown ceilings never do.
-    person = user if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.CHILD) else None
-    match prof:
-        case ProfileName.ADULT:
-            dp = DeviceProfile.PERSONAL
-        case ProfileName.TEEN:
-            dp = DeviceProfile.PERSONAL if user is not None else DeviceProfile.SHARED
-        case ProfileName.HOUSEHOLD:
-            dp = DeviceProfile.SHARED
-        case ProfileName.GUEST:
-            dp = DeviceProfile.SHARED
-        case ProfileName.CHILD:
-            dp = DeviceProfile.CHILD
-        case ProfileName.UNKNOWN:
-            dp = DeviceProfile.CHILD
-        case _:
-            assert_never(prof)
-
-    if dp is DeviceProfile.SHARED and person is None:
-        # Nobody identified on a shared device: the guest set, never the device ceiling (fail closed, voice only lowers).
-        guest_caps = ceiling_caps & PROFILES["guest"]  # never above the configured ceiling
-        return TurnAccess(
-            profile="guest",
-            caps=guest_caps,
-            device_profile=dp,
-            basis="guest_hint" if guest_hint else "device",
-            person=None,
-            reason="client_guest_hint" if guest_hint else "shared_device_unidentified",
-        )
-
-    base = TurnAccess(
-        profile=prof.value,
-        caps=ceiling_caps,
-        device_profile=dp,
-        basis="device",
-        person=person,
-        reason="device_ceiling",
+    result = decide(
+        "turn_access",
+        TurnAccessFacts(
+            ceiling=ceiling,
+            device_user=user,
+            is_gateway=False,
+            mode="normal",
+            guest_hint=guest_hint,
+            limit=None,
+            speaker_state="none",
+            speaker_person=None,
+            speaker_ceiling="unknown",
+            speaker_caps=0,
+        ),
     )
-    if guest_hint:
-        return TurnAccess(
-            profile="guest",
-            caps=base.caps & PROFILES["guest"],
-            device_profile=base.device_profile,
-            basis="guest_hint",
-            person=None,
-            reason="client_guest_hint",
-        )
-    return base
+    return to_turn_access(unwrap_decision(result))
 
 
 # Capability required by every tool in onmysayso_tools.tools.BY_NAME plus HOME_TOOL and PROGRAM_TOOL.

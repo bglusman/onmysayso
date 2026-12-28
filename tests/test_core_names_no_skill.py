@@ -40,7 +40,7 @@ CEILING: dict[str, int] = {
     "mcp_tools.py": 1,
     "media_route.py": 10,
     "memory_view.py": 6,
-    "policy.py": 4,
+    "policy.py": 3,
     "programs.py": 73,
     "questions.py": 857,
     "questions_judge.py": 10,

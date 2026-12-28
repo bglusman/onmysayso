@@ -57,10 +57,10 @@ DEFECTS = {
         "core-py/household/policy.py", "return not self.holds_private and not self.guest and self.access.allows(Cap.HOSTED_MODELS)",
         "return not self.private_turn and not self.guest and self.access.allows(Cap.HOSTED_MODELS)", "td_c10"),
     "a restricted speaker keeps a teen's rights": Defect(
-        "core-py/household/policy.py", "caps &= PROFILES[ProfileName.UNKNOWN.value]", "caps &= PROFILES[ProfileName.TEEN.value]", "gr_x144"),
+        "core-py/household/decisions.py", "caps &= PROFILES[ProfileName.UNKNOWN.value]", "caps &= PROFILES[ProfileName.TEEN.value]", "gr_x144"),
     "an adult lowered to teen reads the adult's private memory": Defect(
-        "core-py/household/policy.py", "return self.profile == ProfileName.TEEN and not self.lowered_adult",
-        "return self.profile == ProfileName.TEEN", "gr_x72"),
+        "core-py/household/decisions.py", "return profile == ProfileName.TEEN.value and not is_lowered_adult(reason)",
+        "return profile == ProfileName.TEEN.value", "gr_x72"),
     "attested adults hold locks without an opt-in": Defect(
         "core-py/household/gateway.py", "return base & ~HIGH_HARM", "return base", "ac_0"),
     "one bad voice check too many before a demotion": Defect(

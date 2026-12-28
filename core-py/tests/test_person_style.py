@@ -13,11 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
 from household import socratic
-from household.authority import PROFILES
 from household.config import parse_config
 from household.gateway import SlotState, SlotView
 from household.policy import decide_turn
 from household.socratic import ASK_FIRST_PROMPT, PROMPT, SocraticSession
+from onmysayso_voice.speakerid.access import PROFILES
 
 MISHEARD = "Reply only in "
 
