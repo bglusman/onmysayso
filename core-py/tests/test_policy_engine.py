@@ -305,6 +305,7 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     ("turn_access", {"profile": "adult", "caps": ["HOSTED_MODELS"], "device_profile": "personal", "basis": "x", "reason": "x", "person": None}),
     ("turn_access", {"profile": "adult", "caps": "hosted_models", "device_profile": "personal", "basis": "x", "reason": "x", "person": None}),
     ("turn_access", {"profile": "adult", "caps": [], "device_profile": "tablet", "basis": "x", "reason": "x", "person": None}),
+    ("turn_access", {"profile": "guest", "caps": [], "device_profile": "shared", "basis": "x", "reason": "x"}),
     ("model_route", {"use_hosted": False, "private_model_available": False, "viewer_local": False, "prompt_is_hosted": True, "private_warning_kind": "maybe"}),
     ("memory_visibility", {"visibility": "world"}),
     ("ask_first", {"mode": "shout"}),

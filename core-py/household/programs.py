@@ -57,12 +57,12 @@ def require_programs_runtime() -> None:
             "programs config section requires package 'onmysayso-programs' and 'lupa'"
         ) from exc
     try:
-        from onmysayso_programs.sandbox import load_lupa
+        from onmysayso_lua import load_lupa
 
         load_lupa()
     except ImportError as exc:
         raise RuntimeError(
-            "programs config section requires package 'lupa' (install onmysayso-programs / lupa)"
+            "programs config section requires package 'lupa' (install onmysayso-lua / lupa)"
         ) from exc
 
 

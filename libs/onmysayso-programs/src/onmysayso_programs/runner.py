@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
-from onmysayso_programs.sandbox import (
+from onmysayso_lua.sandbox import (
     INSTRUCTION_LIMIT_SENTINEL,
-    ProgramAbort,
-    _short_error,
-    create_sandbox,
-    sanitize_args,
+    create_vm,
+    is_sequence_keys,
 )
 from onmysayso_programs.types import (
     DEFAULT_LIMITS,
@@ -37,6 +37,140 @@ def _effects(completed: int) -> str:
 
 def _default_wait(event: threading.Event, seconds: float) -> bool:
     return event.wait(seconds)
+
+
+class ProgramAbort(Exception):
+    """Internal control-flow exception raised when a sandbox limit or cancel trips."""
+
+    def __init__(self, code: ProgramErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code: ProgramErrorCode = code
+        self.message = message
+
+
+def _short_error(exc: BaseException) -> str:
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    return text[:300]
+
+
+def sanitize_args(
+    raw: Any,
+    *,
+    lua_type_fn: Callable[[Any], str | None],
+    max_depth: int,
+    max_bytes: int,
+) -> dict[str, Any]:
+    """Convert a Lua table (or None) into a plain JSON-safe Python dict.
+
+    An empty or 1-based array-like Lua table at top-level becomes ``{}``.
+    Rejects non-string dict keys, cycles, excessive nesting/size, NaN/Inf, and Lua functions/userdata.
+    """
+    if raw is None:
+        return {}
+    if lua_type_fn(raw) != "table":
+        raise ProgramAbort("invalid_args", "tool arguments must be a table")
+
+    budget = [0]
+
+    def charge(amount: int) -> None:
+        budget[0] += amount
+        if budget[0] > max_bytes:
+            raise ProgramAbort("invalid_args", f"tool arguments exceed {max_bytes} byte limit")
+
+    def convert(val: Any, depth: int, ancestors: list[Any]) -> Any:
+        if val is None:
+            charge(4)
+            return None
+        if isinstance(val, bool):
+            charge(5)
+            return val
+        if isinstance(val, int):
+            charge(8)
+            return int(val)
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ProgramAbort("invalid_args", "non-finite number in tool arguments")
+            charge(16)
+            return float(val)
+        if isinstance(val, str):
+            charge(len(val.encode("utf-8")) + 2)
+            return val
+        if lua_type_fn(val) == "table":
+            if depth > max_depth:
+                raise ProgramAbort("invalid_args", f"tool arguments nested deeper than {max_depth}")
+            for prev in ancestors:
+                if val == prev:
+                    raise ProgramAbort("invalid_args", "cyclic table in tool arguments")
+            charge(16)
+            ancestors.append(val)
+            try:
+                items: list[tuple[Any, Any]] = []
+                for k, v in val.items():
+                    charge(8)
+                    items.append((k, v))
+                if not items:
+                    return {}
+                keys = [k for k, _ in items]
+                if is_sequence_keys(keys):
+                    by_idx = {k: convert(v, depth + 1, ancestors) for k, v in items}
+                    return [by_idx[i] for i in range(1, len(items) + 1)]
+                out_dict: dict[str, Any] = {}
+                for k, v in items:
+                    if not isinstance(k, str):
+                        raise ProgramAbort("invalid_args", "table keys must be strings or 1-based integers")
+                    charge(len(k.encode("utf-8")) + 2)
+                    out_dict[k] = convert(v, depth + 1, ancestors)
+                return out_dict
+            finally:
+                ancestors.pop()
+        raise ProgramAbort("invalid_args", "unsupported value type in tool arguments")
+
+    charge(16)
+    top_items: list[tuple[Any, Any]] = []
+    for k, v in raw.items():
+        charge(8)
+        top_items.append((k, v))
+    if not top_items:
+        return {}
+    top_keys = [k for k, _ in top_items]
+    if is_sequence_keys(top_keys):
+        # Empty or array-like top-level args table becomes {} (e.g. tools with no params).
+        return {}
+    clean: dict[str, Any] = {}
+    ancestors = [raw]
+    for k, v in top_items:
+        if not isinstance(k, str):
+            raise ProgramAbort("invalid_args", "tool argument keys must be strings")
+        charge(len(k.encode("utf-8")) + 2)
+        clean[k] = convert(v, 2, ancestors)
+    encoded = json.dumps(clean).encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise ProgramAbort("invalid_args", f"tool arguments exceed {max_bytes} byte limit")
+    return clean
+
+
+def create_sandbox(
+    host_funcs: dict[str, Any],
+    limits: ProgramLimits,
+) -> tuple[Any, Any, Callable[[Any], str | None], tuple[type[BaseException], ...], tuple[type[BaseException], ...], tuple[type[BaseException], ...]]:
+    """Create a fresh isolated Lua 5.4 runtime and return ``(lua, run_chunk, lua_type, mem_errs, syn_errs, lua_errs)``."""
+    public_funcs = dict(host_funcs)
+    check_abort = public_funcs.pop("check_abort")
+    on_instruction_limit = public_funcs.pop("on_instruction_limit")
+    vm = create_vm(
+        public_funcs,
+        max_memory_bytes=limits.max_memory_bytes,
+        max_steps=limits.max_instructions,
+        hook_interval=limits.hook_interval,
+        chunk_name="program",
+        check_abort=check_abort,
+        on_step_limit=on_instruction_limit,
+        max_source_chars=limits.max_source_chars,
+        on_source_too_large=lambda msg: ProgramAbort("source_too_large", msg),
+        on_memory_limit=lambda msg: ProgramAbort("memory_limit", msg),
+        on_host_error=lambda exc: exc if isinstance(exc, ProgramAbort) else ProgramAbort("runtime_error", _short_error(exc)),
+    )
+    return vm.lua, lambda source: vm.run_chunk(source, limits.max_instructions), vm.lua_type, vm.mem_errs, vm.syn_errs, vm.lua_errs
 
 
 class _RunState:

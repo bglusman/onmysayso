@@ -121,14 +121,22 @@ def test_refuses_duplicate_decision_key_in_json(tmp_path: Path) -> None:
 def test_refuses_unavailable_engine(tmp_path: Path) -> None:
     pdir = tmp_path / "policies"
     pdir.mkdir()
-    (pdir / "ha.lua").write_text("return {allowed = true}", encoding="utf-8")
-    for eng in ("lua", "starlark", "missing"):
+    (pdir / "ha.lua").write_text("function decide(facts) return {allowed = true} end", encoding="utf-8")
+    for eng in ("starlark", "missing"):
         raw = _base_raw(tmp_path, policy={
             "dir": str(pdir),
             "decisions": {"hosted_allowed": {"engine": eng, "file": "ha.lua"}},
         })
         with pytest.raises(ValueError, match=f"unknown engine '{eng}'"):
             parse_config(raw, environ={})
+
+    lua_raw = _base_raw(tmp_path, policy={
+        "dir": str(pdir),
+        "decisions": {"hosted_allowed": {"engine": "lua", "file": "ha.lua"}},
+    })
+    assert parse_config(lua_raw, environ={}).policy.decisions["hosted_allowed"].engine == "lua"
+    with pytest.raises(ValueError, match="unknown engine 'lua'"):
+        parse_config(lua_raw, environ={}, policy_engines={})
 
 
 def test_refuses_missing_or_unreadable_policy_files_and_bad_dir(tmp_path: Path) -> None:
@@ -278,10 +286,22 @@ def test_endpoint_check_command_reports_policy_errors_and_passes_when_valid(
     outside = tmp_path / "outside.lua"
     outside.write_text("return {}", encoding="utf-8")
     (pdir / "escape.lua").symlink_to(outside)
+    (pdir / "good.lua").write_text("function decide(facts) return {allowed = true} end", encoding="utf-8")
+    (pdir / "bad_syntax.lua").write_text("function decide(facts return end", encoding="utf-8")
+    (pdir / "no_decide.lua").write_text("local x = 1", encoding="utf-8")
+
+    good_lua = _write_cfg(tmp_path, _base_raw(tmp_path, policy={
+        "dir": str(pdir),
+        "decisions": {"hosted_allowed": {"engine": "lua", "file": "good.lua"}},
+    }), "good_lua.json")
+    assert endpoint.main(["--config", str(good_lua), "--check"]) == 0
+    assert "configuration valid" in capsys.readouterr().out
 
     for bad_name, raw_text in [
         ("dup_check.json", json.dumps(_base_raw(tmp_path))[:-1] + ', "policy": {"decisions": {"hosted_allowed": {"engine": "builtin"}, "hosted_allowed": {"engine": "builtin"}}}}'),
         ("eng_check.json", json.dumps(_base_raw(tmp_path, policy={"dir": str(pdir), "decisions": {"hosted_allowed": {"engine": "lua", "file": "escape.lua"}}}))),
+        ("syntax_check.json", json.dumps(_base_raw(tmp_path, policy={"dir": str(pdir), "decisions": {"hosted_allowed": {"engine": "lua", "file": "bad_syntax.lua"}}}))),
+        ("missing_decide_check.json", json.dumps(_base_raw(tmp_path, policy={"dir": str(pdir), "decisions": {"hosted_allowed": {"engine": "lua", "file": "no_decide.lua"}}}))),
         ("key_check.json", json.dumps(_base_raw(tmp_path, policy={"shared": {}}))),
     ]:
         p = tmp_path / bad_name

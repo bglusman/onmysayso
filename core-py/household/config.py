@@ -31,6 +31,7 @@ from web_client.devices import Device
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
 from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
 from household.policy_engine import DECISION_NAMES, PolicyEngine, PolicySpec, validate_policies
+from household.policy_lua import default_policy_engines
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
 
@@ -622,7 +623,8 @@ def _parse_policy(raw: Any, *, config_dir: Path | None, engines: Mapping[str, Po
     if raw is None:
         return PolicyConfig()
     raw = _keys(raw, {"dir", "decisions"}, name="policy")
-    available = {"builtin", *(engines or ())}
+    resolved_engines = default_policy_engines() if engines is None else engines
+    available = {"builtin", *resolved_engines}
     policy_dir: Path | None = None
     if (dir_raw := raw.get("dir")) is not None:
         if not isinstance(dir_raw, str) or not dir_raw.strip():

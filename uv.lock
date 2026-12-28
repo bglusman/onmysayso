@@ -17,6 +17,7 @@ members = [
     "onmysayso-bench",
     "onmysayso-client",
     "onmysayso-infra",
+    "onmysayso-lua",
     "onmysayso-memory",
     "onmysayso-programs",
     "onmysayso-protocol",
@@ -1825,6 +1826,25 @@ dev = [
 dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
+name = "onmysayso-lua"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-lua" }
+dependencies = [
+    { name = "lupa" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "lupa", specifier = "==2.9" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "onmysayso-memory"
 version = "0.0.0"
 source = { editable = "libs/onmysayso-memory" }
@@ -1860,7 +1880,7 @@ name = "onmysayso-programs"
 version = "0.0.0"
 source = { editable = "libs/onmysayso-programs" }
 dependencies = [
-    { name = "lupa" },
+    { name = "onmysayso-lua" },
 ]
 
 [package.dev-dependencies]
@@ -1869,7 +1889,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "lupa", specifier = "==2.9" }]
+requires-dist = [{ name = "onmysayso-lua", editable = "libs/onmysayso-lua" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]

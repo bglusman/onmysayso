@@ -94,6 +94,13 @@ ESCAPE_CASES = [
     pytest.param("sleep(math.huge)", ("invalid_args",), id="18-sleep-inf"),
     # 19. Recursive run_program call
     pytest.param('call("run_program", {code = "return 1"})', ("invalid_args",), id="19-recursive-run-program"),
+    # 21. Internal underscore-prefixed host hooks are hidden from scripts
+    pytest.param("_enter_host()", ("runtime_error",), id="21-hook-enter-host"),
+    pytest.param("_leave_host()", ("runtime_error",), id="21-hook-leave-host"),
+    pytest.param("_check_abort()", ("runtime_error",), id="21-hook-check-abort"),
+    pytest.param("_check_deadline()", ("runtime_error",), id="21-hook-check-deadline"),
+    pytest.param("_on_step_limit()", ("runtime_error",), id="21-hook-on-step-limit"),
+    pytest.param("_get_source()", ("runtime_error",), id="21-hook-get-source"),
 ]
 
 

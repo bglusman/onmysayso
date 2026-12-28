@@ -152,11 +152,16 @@ def _encode(obj: Any, schema: Mapping[str, FieldSpec]) -> PlainDict:
     return out
 
 
-def _decode(raw: PlainDict, schema: Mapping[str, FieldSpec]) -> PlainDict:
-    if set(raw) != set(schema):
+def _decode(raw: PlainDict, schema: Mapping[str, FieldSpec], *, allow_missing_nullable: bool = False) -> PlainDict:
+    if set(raw) - set(schema):
         raise ValueError("policy mapping keys do not match schema")
     out: PlainDict = {}
     for k, spec in schema.items():
+        if k not in raw:
+            if allow_missing_nullable and spec in ("bool?", "str?"):
+                out[k] = None
+                continue
+            raise ValueError("policy mapping keys do not match schema")
         v = raw[k]
         if spec == "caps":
             v = _decode_caps(v)
@@ -257,7 +262,7 @@ class BuiltinPolicyEngine:
             raise ValueError(f"unknown decision {name!r}")
 
         def _run(facts: PlainDict, delegate: DelegateFn) -> PlainDict:
-            typed = spec.facts_type(**_decode(_plain_map(facts), spec.in_fields))
+            typed = spec.facts_type(**_decode(_plain_map(facts), spec.in_fields, allow_missing_nullable=True))
             if decision_name == "model_route":
                 assert isinstance(typed, ModelRouteFacts)
                 res: DecisionResult[Any] = decide_model_route(
@@ -345,6 +350,11 @@ class PolicyDispatcher:
 
     def _make_delegate(self, *, current: DecisionName, current_facts: Any, current_plain: PlainDict,
                        allowed: frozenset[str], depth: int, active: frozenset[str]) -> DelegateFn:
+        def overridden(override: PlainDict, schema: Mapping[str, FieldSpec]) -> PlainDict:
+            # Lua cannot hold nil in a table: a left-out nullable fact keeps its current value; `null` clears it.
+            kept = {k: current_plain[k] for k, spec in schema.items() if spec in ("bool?", "str?") and k in current_plain}
+            return _decode({**kept, **_plain_map(override)}, schema)
+
         def delegate(target: str, override: PlainDict | None = None) -> PlainDict:
             if type(target) is not str:
                 raise TypeError("delegate target must be str")
@@ -352,19 +362,23 @@ class PolicyDispatcher:
                 raise ValueError("delegate depth exceeded")
             if target not in allowed:
                 raise ValueError(f"undeclared delegate target {target!r}")
-            if target == "builtin":
-                typed = current_facts if override is None else _SCHEMAS[current].facts_type(
-                    **_decode(_plain_map(override), _SCHEMAS[current].in_fields))
-                return _encode_outcome(
-                    _SCHEMAS[current],
-                    unwrap_decision(self._run_builtin_propagating(current, typed, depth=depth, active=active)),
-                )
-            if target in active:
-                raise ValueError(f"delegation cycle involving {target!r}")
-            target_name = cast(DecisionName, target)
-            schema = _SCHEMAS[target_name]
-            sub_typed = schema.facts_type(**_decode(current_plain if override is None else _plain_map(override), schema.in_fields))
-            res = self._decide_checked(target_name, sub_typed, depth=depth + 1, active=active | {target_name})
+            try:
+                if target == "builtin":
+                    typed = current_facts if override is None else _SCHEMAS[current].facts_type(
+                        **overridden(override, _SCHEMAS[current].in_fields))
+                    run = self._run_builtin_propagating if override is None else self._run_builtin
+                    return _encode_outcome(_SCHEMAS[current], unwrap_decision(run(current, typed, depth=depth, active=active)))
+                if target in active:
+                    raise ValueError(f"delegation cycle involving {target!r}")
+                target_name = cast(DecisionName, target)
+                schema = _SCHEMAS[target_name]
+                sub_typed = schema.facts_type(**(_decode(current_plain, schema.in_fields) if override is None
+                                                 else overridden(override, schema.in_fields)))
+                res = self._decide_checked(target_name, sub_typed, depth=depth + 1, active=active | {target_name})
+            except _BuiltinError as exc:
+                if override is not None and isinstance(exc.cause, (ValueError, TypeError)):
+                    raise exc.cause from exc
+                raise
             if res.status is DecisionStatus.NEEDS_CONFIRMATION:
                 return {"status": res.status.value, **({"confirmation_reason": res.confirmation_reason}
                                                        if res.confirmation_reason is not None else {})}

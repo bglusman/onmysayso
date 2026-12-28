@@ -70,6 +70,7 @@ from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.policy_engine import PolicyDispatcher, PolicyEngine
+from household.policy_lua import default_policy_engines
 from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.mcp_tools import AskedChange, McpHub, TurnMcp
@@ -1135,8 +1136,9 @@ class HouseholdBrain:
         if cfg.programs is not None:
             require_programs_runtime()
         self._cfg = cfg
+        resolved_engines = default_policy_engines() if policy_engines is None else policy_engines
         self._policy = policy if policy is not None else PolicyDispatcher(
-            engines=policy_engines, policies=cfg.policy.decisions,
+            engines=resolved_engines, policies=cfg.policy.decisions,
         )
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
