@@ -573,6 +573,7 @@ class HouseholdConfig:
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
+    questions_allow_children: bool = False
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
@@ -937,6 +938,9 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
     questions_stop = raw.get("questions_stop", "pause")
     if questions_stop not in ("pause", "end"):
         raise ValueError("questions_stop must be pause or end")
+    questions_allow_children = raw.get("questions_allow_children", False)
+    if not isinstance(questions_allow_children, bool):
+        raise ValueError("questions_allow_children must be boolean")
 
     raw_devices = raw.get("devices")
     if not isinstance(raw_devices, list):
@@ -1039,6 +1043,7 @@ def parse_config(raw: dict[str, Any], *, environ: Mapping[str, str] | None = Non
         people=people,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
+        questions_allow_children=questions_allow_children,
         decisions=decisions,
         debug=debug,
     )

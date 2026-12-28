@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -1603,6 +1604,8 @@ def test_a_teens_or_childs_game_moves_never_reach_the_hosted_judge(tmp_path: Pat
     async def case() -> None:
         try:
             cfg.brain._questions_judge = _Judge()
+            # The game is not offered to a child unless the household says so; the judge rule holds when it does.
+            cfg.brain._cfg = dataclasses.replace(cfg.brain._cfg, questions_allow_children=True)
             async with _WSSession(app) as s:
                 await _identified(s, kid, room="!kit:example.org")
                 await _say_as(s, kid, "k1", "Start solo game of questions now")

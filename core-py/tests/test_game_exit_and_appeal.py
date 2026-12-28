@@ -91,7 +91,7 @@ def test_the_session_in_which_nobody_could_stop_or_challenge(tmp_path: Path) -> 
         async with voice_call(tmp_path, _model(asked=asked), before=kept.append) as (call, _, llm):
             first = await call.say("Would you like to play a game of questions?")
             game = kept[0].questions._games[GAME_KEY]
-            assert await call.say(HEARD) == "Fault, a statement. Librarian leads, fifteen love. Your serve."
+            assert await call.say(HEARD) == "Fault, a statement. SaySo leads, fifteen love. Your serve."
             reply = await call.say("That was a question.")
             assert reply.startswith("Overturned. The point goes back. ")
             assert game.score.points[1] == 0 and len(asked) == 1
@@ -195,7 +195,7 @@ def test_a_stranger_does_not_stop_the_game_with_the_end_of_a_phrase() -> None:
 def test_the_end_of_a_phrase_does_not_stop_the_setup_or_a_game_already_paused() -> None:
     room = RoomQuestions(Questions(), *KEY, "p")
     room.command("Start the game of questions")
-    assert "Say one with Librarian" in (room.command("the game") or "") and room.active()
+    assert "Say one with SaySo" in (room.command("the game") or "") and room.active()
     _, first, _ = _table()
     first.command("stop")
     first.heard("the game")
@@ -302,7 +302,7 @@ def test_the_assistants_serve_after_a_fault_is_undone_with_it() -> None:
     games, room = _solo()
     games._games[KEY].score.server = 1
     reply = room.command(HEARD, lambda previous, line, **k: "statement" if line == HEARD else "ok", lambda previous: "Is it late?")
-    assert reply == "Fault, a statement. Librarian leads, fifteen love. Is it late?"
+    assert reply == "Fault, a statement. SaySo leads, fifteen love. Is it late?"
     seen: list[str] = []
     assert room.command("challenge", _ok, lambda previous: seen.append(previous) or "Says who?") == (
         "Overturned. The point goes back. Says who?")
@@ -432,12 +432,12 @@ def test_the_second_ruling_never_goes_to_the_hosted_judge(tmp_path: Path) -> Non
 # ------------------------------------------------------------------------------------------ short rulings
 
 @pytest.mark.parametrize("points, table, solo", [
-    ([0, 0], "Player 1 leads, fifteen love.", "Librarian leads, fifteen love."),
+    ([0, 0], "Player 1 leads, fifteen love.", "SaySo leads, fifteen love."),
     ([1, 0], "Fifteen all.", "Fifteen all."),
     ([3, 0], "Player 2 leads, forty fifteen.", "You lead, forty fifteen."),
-    ([2, 2], "Player 1 leads, forty thirty.", "Librarian leads, forty thirty."),
+    ([2, 2], "Player 1 leads, forty thirty.", "SaySo leads, forty thirty."),
     ([3, 2], "Deuce.", "Deuce."),
-    ([3, 3], "Advantage Player 1.", "Advantage Librarian."),
+    ([3, 3], "Advantage Player 1.", "Advantage SaySo."),
     ([4, 2], "Advantage Player 2.", "Your advantage.")])
 def test_a_ruling_says_the_points_only(points: list[int], table: str, solo: str) -> None:
     """``points``: of the player at fault, then of the other side."""
@@ -450,11 +450,11 @@ def test_a_ruling_says_the_points_only(points: list[int], table: str, solo: str)
 
 
 @pytest.mark.parametrize("score, said", [
-    ({"points": [0, 3]}, "Game to Librarian. Librarian leads, 1 game to 0."),
-    ({"points": [0, 3], "games": [1, 0]}, "Game to Librarian. 1 game all."),
-    ({"points": [0, 3], "games": [6, 5]}, "Game to Librarian. 6 games all. Tiebreak."),
-    ({"points": [0, 3], "games": [4, 5], "sets": [1, 0]}, "Set to Librarian, 6 to 4. 1 set all."),
-    ({"points": [0, 3], "games": [4, 5], "sets": [1, 1]}, "Set to Librarian, 6 to 4. Librarian wins the match, 2 sets to 1."),
+    ({"points": [0, 3]}, "Game to SaySo. SaySo leads, 1 game to 0."),
+    ({"points": [0, 3], "games": [1, 0]}, "Game to SaySo. 1 game all."),
+    ({"points": [0, 3], "games": [6, 5]}, "Game to SaySo. 6 games all. Tiebreak."),
+    ({"points": [0, 3], "games": [4, 5], "sets": [1, 0]}, "Set to SaySo, 6 to 4. 1 set all."),
+    ({"points": [0, 3], "games": [4, 5], "sets": [1, 1]}, "Set to SaySo, 6 to 4. SaySo wins the match, 2 sets to 1."),
     ({"points": [2, 1], "games": [6, 6], "tiebreak_server": 0}, "2 all."),
     ({"points": [4, 1], "games": [6, 6], "tiebreak_server": 0}, "You lead the tiebreak, 4 to 2.")])
 def test_games_and_sets_are_said_when_one_was_just_won(score: dict[str, Any], said: str) -> None:
@@ -470,7 +470,7 @@ def test_the_whole_score_is_there_for_the_asking() -> None:
     room.command("I like blue.", _statement)
     for phrase in ("What is the score?", "the score", "Score?"):
         assert room.command(phrase, _no_judge) == (
-            "Player 1, Librarian. Player 1 love, Librarian fifteen. Games 0 to 0. Sets 0 to 0.")
+            "Player 1, SaySo. Player 1 love, SaySo fifteen. Games 0 to 0. Sets 0 to 0.")
 
 
 def test_a_silence_is_called_as_shortly(tmp_path: Path) -> None:
@@ -478,7 +478,7 @@ def test_a_silence_is_called_as_shortly(tmp_path: Path) -> None:
         kept: list[Any] = []
         async with voice_call(tmp_path, _model(), before=kept.append) as (call, _, _llm):
             await call.say("Would you like to play a game of questions?")
-            assert kept[0].questions.timeout(GAME_KEY, ALICE) == "Fault, hesitation. Librarian leads, fifteen love. Your serve."
+            assert kept[0].questions.timeout(GAME_KEY, ALICE) == "Fault, hesitation. SaySo leads, fifteen love. Your serve."
 
     run(case())
 

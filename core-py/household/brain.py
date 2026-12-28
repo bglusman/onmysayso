@@ -73,7 +73,10 @@ from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundProgra
 from household.home_route import run_switch, switch_directive
 from household.mcp_tools import AskedChange, McpHub, TurnMcp
 from household.listening import ListeningRequest, listening_directive, spoken_result
-from household.questions import GAME_DESCRIPTION, Questions, RoomQuestions, ai_question, is_invitation, is_stop, parse_generated_question
+from household.questions import (
+    CHILD_PLAY_PROMPT, GAME_DESCRIPTION, GROWN_UP_REPLY, Questions, RoomQuestions, ai_question,
+    is_game_ask, is_invitation, is_stop, parse_generated_question,
+)
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, run_routed_skill
@@ -133,6 +136,7 @@ class _AssistantAdapter:
         programs: TurnPrograms | None = None,
         questions: RoomQuestions | None = None,
         questions_judge: DecisionQuestionsJudge | None = None,
+        child_game_reply: str | None = None,
         socratic: SocraticSession | None = None,
         language: str | None = None,
         style: str = "",
@@ -171,6 +175,7 @@ class _AssistantAdapter:
         self.programs = programs
         self.questions = questions
         self.questions_judge = questions_judge
+        self.child_game_reply = child_game_reply
         self.socratic = socratic
         self.language = language  # of every reply; None: the language of the question
         self.style = style  # how the person of this turn is talked to
@@ -607,8 +612,12 @@ class HouseholdAgent(Agent):
                 return
         if cursors is not None:
             cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
-        if (explicit_game := bool(re.search(r"\b(?:game of questions|questions game)\b", command, re.IGNORECASE)) or is_invitation(command)):
+        if (explicit_game := is_game_ask(command)):
             route_blocked = True
+            if game is None and (reply := getattr(self.assistant, "child_game_reply", None)):
+                turn_log.route["tools"] = []
+                yield reply
+                return
         if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
             routed = run_routed_skill(
                 command,
@@ -763,7 +772,7 @@ class HouseholdAgent(Agent):
                     'Classify the speaker’s intent for the Game of Questions. This is a routing decision, not a reply. '
                     'Use start_shared when the speaker wants TWO HUMAN players using one phone, microphone, or device, '
                     'even if the request includes a long explanation of previous trouble. '
-                    'Use start_solo when ONE HUMAN wants Librarian as the opponent. Use start_two_device only when two '
+                    'Use start_solo when ONE HUMAN wants SaySo as the opponent. Use start_two_device only when two '
                     'humans explicitly want separate Matrix devices. Use start_unknown when they want the game but '
                     'have not chosen players. In setup, choose_solo, choose_shared, or choose_two_device selects a mode. '
                     'In presence or presence_direct, presence_confirm means Player 2 acknowledges being here; accept '
@@ -819,6 +828,7 @@ class HouseholdAgent(Agent):
                 if prog is not None and prog.goes_on is not None and PROGRAM_TOOL in names else "")
              + ("\n\n" + READ_NOW.format(now="; ".join(now)) if now else "")
              # These come last: a small model does not follow them from the middle.
+             + (f"\n\n{CHILD_PLAY_PROMPT}" if child else "")
              + (f"\n\nHow this person wants to be talked to: {style}" if (style := getattr(self.assistant, "style", "")) else "")
              + (f"\n\n{ASK_FIRST_PROMPT}" if socratic is not None and socratic.asks_first() and not socratic_starting
                 and not (game is not None and game.active()) else "")
@@ -1747,12 +1757,13 @@ class HouseholdBrain:
         conn_room = getattr(conn, "room", None)
         if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
+        grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
                           hosted=self._hosted_llm is not None)
             if not state.smoke and rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
-            and attested_acct and not decision.private_turn and not decision.guest else None
+            and attested_acct and not decision.private_turn and not decision.guest and not grown_ups_only else None
         )
         # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
         # For debugging, a household may also keep what memory would not: a guest, an unrecognized voice. Never off the record.
@@ -1786,6 +1797,7 @@ class HouseholdBrain:
             programs=turn_programs,
             questions=room_questions,
             questions_judge=self._questions_judge,
+            child_game_reply=GROWN_UP_REPLY if grown_ups_only else None,
             socratic=socratic_session,
             language=self._language,
             style=person_style.style if person_style is not None else "",

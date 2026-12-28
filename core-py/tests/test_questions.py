@@ -126,7 +126,7 @@ def test_same_phone_request_accepts_natural_phrasing_and_rejects_bystander_resta
 def test_ambiguous_start_requires_player_count_and_second_human_confirmation():
     room = RoomQuestions(Questions(), "gateway", "room", "@first:home")
     assert "Who is playing" in room.command("Start the game of questions")
-    assert "Say one with Librarian" in room.command("Why do you ask?", related)
+    assert "Say one with SaySo" in room.command("Why do you ask?", related)
     assert room.command("Two players on the same phone") == "Player 2, please say I'm here to join the game."
     assert room.command("We both know the rules") == "Player 2, please say I'm here to join the game."
     assert room.command("Player 2 here") == "Do both players know the rules, or should I explain?"
@@ -166,6 +166,9 @@ def test_break_word_ends_active_game_and_disconnect_only_ends_participating_game
     first.command("Start the game of questions")
     other.command("Start the game of questions")
     assert first.command("Librarian, break") == "Game stopped."
+    assert not first.active()
+    first.command("Start the game of questions")
+    assert first.command("SaySo, break") == "Game stopped."
     assert not first.active()
     first.command("Start the game of questions")
     games.end_for_disconnect(("gateway", "one"), {"@bystander:home"})
@@ -705,3 +708,185 @@ def test_a_stop_between_start_now_and_its_announcement_does_not_crash_the_turn()
 
     games.skip_lobby = skip_then_stop
     assert room.command("Start now") == "No game is active. Say start the game of questions."
+
+
+# ---------------------------------------------------------------------------- SaySo persona, rules loop, child gating
+
+@pytest.mark.parametrize("choice", [
+    "one with sayso", "one with say so", "one human with sayso", "play with sayso",
+    "play with say so", "just me and sayso", "sayso and me", "one with librarian",
+])
+def test_solo_mode_accepts_sayso_and_legacy_name(choice):
+    room = RoomQuestions(Questions(), "g", "r", "human")
+    prompt = room.command("Start the game of questions")
+    assert "SaySo" in prompt and "Librarian" not in prompt
+    assert room.command(choice) == "Do you know the rules, or should I explain?"
+
+
+def test_spoken_labels_and_invitations_use_sayso():
+    from household.questions import GAME_DESCRIPTION, is_invitation
+
+    assert "SaySo" in GAME_DESCRIPTION and "Librarian" not in GAME_DESCRIPTION
+    assert is_invitation("Hey SaySo, would you like to play a game of questions?")
+    assert is_invitation("Would you like to play a game of questions, SaySo?")
+    assert is_invitation("Would you like to play a game of questions, Say So?")
+    room = RoomQuestions(Questions(), "g", "r", "human")
+    room.command("Start solo game of questions now")
+    reply = room.command("I like blue.", lambda a, b: "statement")
+    assert "SaySo leads, fifteen love." in reply and "Librarian" not in reply
+
+
+def test_after_rules_are_read_no_not_yet_stop_and_explain_behave_sensibly():
+    def start_and_read_rules():
+        games = Questions()
+        room = RoomQuestions(games, "g", "r", "human")
+        room.command("Start the game of questions")
+        room.command("One with SaySo")
+        rules = room.command("No")
+        assert "Are you ready?" in rules
+        assert games.rules_read(("g", "r"))
+        return games, room, rules
+
+    # "no" ends the game instead of repeating the rules (even if the router misclassifies it)
+    for intent in (None, "rules_explain"):
+        games, room, rules = start_and_read_rules()
+        assert room.settles("No")
+        reply = room.command("No", intent=intent)
+        assert reply != rules and "Are you ready?" not in reply
+        assert not games.active(("g", "r")) and not games.exists(("g", "r"))
+
+    # "not yet" waits without repeating the rules, and "ready" can still start
+    games, room, rules = start_and_read_rules()
+    assert room.settles("Not yet")
+    wait = room.command("Not yet")
+    assert wait != rules and "Are you ready?" not in wait and games.active(("g", "r"))
+    assert room.command("Ready") == START_NOTICE + " Player 1, serve with a question."
+
+    # "stop" ends the game
+    games, room, _ = start_and_read_rules()
+    assert room.command("Stop") == "Game stopped."
+    assert not games.exists(("g", "r"))
+
+    # explicit request still re-reads the rules
+    games, room, rules = start_and_read_rules()
+    assert room.command("Explain the rules") == rules
+
+
+def test_unanswered_lobby_expires_quickly_while_playing_game_stays_active():
+    now = [0.0]
+    games = Questions(clock=lambda: now[0])
+    room = RoomQuestions(games, "g", "r", "human")
+    room.command("Start the game of questions")
+    room.command("One with SaySo")
+    room.command("No")  # rules read, waiting for answer
+    now[0] = 119.0
+    assert games.active(("g", "r"))
+    now[0] = 121.0
+    assert not games.active(("g", "r")) and not games.exists(("g", "r"))
+
+    now[0] = 0.0
+    room.command("Start solo game of questions now")
+    now[0] = 121.0
+    assert games.active(("g", "r"))
+    now[0] = 3601.0
+    assert not games.active(("g", "r"))
+
+
+def test_children_may_not_play_unless_the_household_says_so(tmp_path):
+    from household.config import parse_config
+
+    raw = {"version": 1, "state_dir": str(tmp_path), "devices": [], "llm": {"url": "http://127.0.0.1:1/v1", "model": "x"},
+           "ha": {"url": "http://127.0.0.1:1", "dry_run": True}}
+    assert parse_config(raw, environ={}).questions_allow_children is False
+    assert parse_config({**raw, "questions_allow_children": True}, environ={}).questions_allow_children is True
+    with pytest.raises(ValueError, match="questions_allow_children"):
+        parse_config({**raw, "questions_allow_children": "yes"}, environ={})
+
+
+def test_child_voice_turn_gates_game_and_includes_child_play_prompt(tmp_path):
+    import asyncio
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from call_rig import Call, voice_call
+    from household.questions import CHILD_PLAY_PROMPT, GAME_DESCRIPTION, GROWN_UP_REPLY
+
+    kid = "@kid:example.org"
+
+    def model(_body):
+        return [("text", "Sure.")]
+
+    async def identify_kid(call: Call):
+        await call._send({"type": "speaker.identify", "account": kid, "score": 0.9, "method": "both"})
+        assert (await call._recv())["state"] == "identified"
+
+    async def say_as(call: Call, account: str, text: str, n: int) -> str:
+        await call._send({"type": "turn.start", "turn_id": f"c{n}", "input": "text", "text": text,
+                          "speaker": {"account": account}})
+        said = ""
+        while True:
+            msg = await call._recv()
+            if msg.get("type") == "reply.text" and not msg.get("interim"):
+                said += msg["delta"]
+            if msg.get("type") == "reply.done":
+                return said
+
+    async def case(allow_children: bool):
+        kept = []
+        async with voice_call(tmp_path / str(allow_children), model, before=kept.append,
+                              accounts={kid: {"person": "Sam", "ceiling": "child"}},
+                              questions_allow_children=allow_children) as (call, _, llm):
+            # Adult turn does not get CHILD_PLAY_PROMPT
+            await call.say("Why is the sky blue?")
+            assert CHILD_PLAY_PROMPT not in llm.seen[-1][2]["messages"][0]["content"]
+
+            await identify_kid(call)
+            await say_as(call, kid, "Why is the sky blue?", 1)
+            kid_body = llm.seen[-1][2]
+            kid_sys = kid_body["messages"][0]["content"]
+            kid_tools = {t["function"]["name"] for t in kid_body.get("tools") or []}
+            assert CHILD_PLAY_PROMPT in kid_sys
+            assert "animal" in CHILD_PLAY_PROMPT and "yes-or-no" in CHILD_PLAY_PROMPT
+            assert "story" in CHILD_PLAY_PROMPT and "one sentence" in CHILD_PLAY_PROMPT
+            assert "unasked" in CHILD_PLAY_PROMPT
+            if not allow_children:
+                assert "questions_game" not in kid_tools
+                assert GAME_DESCRIPTION not in kid_sys
+                assert await say_as(call, kid, "What games can we play?", 2) == "No games are available on this turn."
+                seen = len(llm.seen)
+                for i, ask in enumerate(("Let's play the game of questions",
+                                         "Would you like to play a game of questions?",
+                                         "What is the game of questions?"), start=3):
+                    assert await say_as(call, kid, ask, i) == GROWN_UP_REPLY
+                assert len(llm.seen) == seen
+                assert not kept[0].questions.exists(("gw", "!room:example.org"))
+            else:
+                assert "questions_game" in kid_tools
+                assert GAME_DESCRIPTION in kid_sys
+                assert "Game of Questions" in await say_as(call, kid, "What games can we play?", 2)
+                assert await say_as(call, kid, "Would you like to play a game of questions?", 3) in FIRST_REPLIES
+
+    asyncio.run(asyncio.wait_for(case(False), 60))
+    asyncio.run(asyncio.wait_for(case(True), 60))
+
+
+def test_twenty_questions_is_not_this_game():
+    from household.questions import is_game_ask
+
+    for text in ("Can we play the twenty questions game?", "Let's play a 20 question game", "Let us play twenty-questions game",
+                 "Let's play a 20-question game"):
+        assert not is_game_ask(text), text
+    assert is_game_ask("Can we play the questions game?")
+
+
+def test_no_to_whether_the_other_player_knows_the_rules_explains_them():
+    from household.questions import _RULES
+
+    games = Questions()
+    room = RoomQuestions(games, "gateway", "room", "@shared:home")
+    room.command("Start a two player game of questions on this device")
+    room.command("Player 2 here")
+    assert room.command("explain the rules") == _RULES
+    assert "Player 2" in room.command("I know the rules")
+    assert room.command("no") == _RULES
+    assert games.exists(("gateway", "room"))

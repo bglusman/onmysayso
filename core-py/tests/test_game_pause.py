@@ -79,7 +79,7 @@ def test_a_bare_stop_or_a_closer_pauses_and_the_game_goes_on_where_it_was(tmp_pa
             assert len(llm.seen) == asked + 1  # the game's router is not asked about it first
             assert await call.say("continue the game") == f"Back to the game. Player 1, the question was: {question}"
             assert (game.turn, game.previous, game.used, game.score.points) == before
-            assert "Librarian leads, fifteen love." in await call.say("I like blue")  # a move again
+            assert "SaySo leads, fifteen love." in await call.say("I like blue")  # a move again
 
     run(case())
 
@@ -460,7 +460,7 @@ def test_the_setup_has_nothing_to_keep_so_a_bare_stop_ends_it() -> None:
         room = RoomQuestions(Questions(), *KEY, "p")
         assert "Who is playing" in (room.command("Start the game of questions") or "")
         for word in ("continue", "pause", "Librarian"):
-            assert "Say one with Librarian" in (room.command(word) or "")
+            assert "Say one with SaySo" in (room.command(word) or "")
         assert room.command(phrase) == "Game stopped." and not room.active()
 
 
