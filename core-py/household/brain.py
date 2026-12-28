@@ -59,6 +59,8 @@ from household.authority import (
     select_turn_models, validate_skills,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
+from household.decisions import (
+    MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts, decide, unwrap_decision)
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
@@ -380,10 +382,11 @@ class HouseholdAgent(Agent):
         )
         use_hosted = models.use_hosted
         private_warning = models.private_warning
+        mem_reads = unwrap_decision(decide("memory_access", MemoryReadsFacts(use_hosted=use_hosted, viewer_local=models.viewer_local)))
         if isinstance(self.memory, TurnMemoryView):
-            self.memory.allow_core_private_lookup = not use_hosted  # hosted turns never search private records
+            self.memory.allow_core_private_lookup = mem_reads.allow_core_private_lookup  # hosted turns never search private records
         # Hosted turns (or a non-private fallback model) never see person-private events, including via memory tools.
-        if not models.viewer_local:
+        if mem_reads.disallow_private_reads:
             disallow = getattr(self.memory, "disallow_private_reads", None)
             if disallow is not None:
                 disallow()
@@ -1726,7 +1729,6 @@ class HouseholdBrain:
         )
         cancel = CancelHandle()
         # Smoke checks never write to memory.
-        storable = not state.smoke and not no_store and not guest and access.allows(Cap.MEMORY_WRITE)
         prog_key = program_key(state.session_id, turn_id)
         turn_programs = (
             TurnPrograms(
@@ -1754,12 +1756,13 @@ class HouseholdBrain:
         )
         # A prompt repeats the recent conversation, so an off-the-record turn also keeps the turns after it out of the log.
         # For debugging, a household may also keep what memory would not: a guest, an unrecognized voice. Never off the record.
-        keeps_all = self._cfg.debug.save_everyone and not state.smoke and not no_store
-
-        def may_trace() -> bool:
-            return history.may_be_traced_for_everyone() if keeps_all else history.all_storable()
-
-        if self._request_log is not None and (keeps_all or storable) and may_trace():
+        mem_start = unwrap_decision(decide("memory_access", MemoryStartFacts(
+            smoke=state.smoke, no_store=no_store, guest=guest, may_write_memory=access.allows(Cap.MEMORY_WRITE),
+            save_requests=self._request_log is not None, save_everyone=self._cfg.debug.save_everyone,
+            history_all_storable=history.all_storable(),
+            history_traceable_all=history.may_be_traced_for_everyone(),
+        )))
+        if mem_start.start_trace:
             cancel.trace = TurnTrace()
         if not state.smoke and room_questions is None and isinstance(conn_room, str):
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
@@ -1917,7 +1920,10 @@ class HouseholdBrain:
             return tool_since if sleeping else tool_since + self._cfg.wait_line_after_s - tool_spent
 
         def turn_visibility() -> str:
-            return "person" if decision.private_turn or decision.keeps_to_self or turn_log.private_context else "household"
+            return unwrap_decision(decide("memory_access", MemoryVisibilityFacts(
+                private_turn=decision.private_turn, keeps_to_self=decision.keeps_to_self,
+                private_context=turn_log.private_context,
+            ))).visibility
 
         def changes_made() -> str:
             changed = turn_log.facts.changed if turn_log.facts is not None else []
@@ -1936,15 +1942,17 @@ class HouseholdBrain:
             return Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
                          visibility=turn_visibility())
 
-        def may_log() -> bool:
-            """Whether memory would keep this turn. Asked at the end: a zone's answer depends on what the turn turned out to hold."""
-            return storable and memory_view.can_store(spoken_event())
-
-        def zone_refuses(*, loggable: bool) -> bool:
-            """Where this was said is not written down, whoever said it: that also holds for a household that keeps everyone."""
-            if loggable:
-                return False
-            return not active_policy.place_keeps(spoken_event()) if keeps_all else storable
+        def decide_keep(*, zone_can_store: bool | None) -> MemoryKeepOutcome:
+            """Evaluate turn-end storage, refusal and request-log gates with fresh visibility and zone answers."""
+            place_keeps = (bool(active_policy.place_keeps(spoken_event()))
+                           if not (mem_start.storable and zone_can_store) and mem_start.keeps_all else None)
+            return unwrap_decision(decide("memory_access", MemoryKeepFacts(
+                storable=mem_start.storable, keeps_all=mem_start.keeps_all,
+                zone_can_store=zone_can_store, place_keeps=place_keeps,
+                save_requests=self._request_log is not None, has_trace=cancel.trace is not None,
+                history_all_storable=history.all_storable(),
+                history_traceable_all=history.may_be_traced_for_everyone(),
+            )))
 
         try:
             while True:
@@ -2029,10 +2037,10 @@ class HouseholdBrain:
                 for key, past in state.histories.items():
                     if history_key is not None and key.slot == history_key.slot:
                         past.drop(forgetting.gone)
-            loggable = may_log()
+            zone_can_store = bool(memory_view.can_store(spoken_event())) if mem_start.storable else None
+            mem_keep = decide_keep(zone_can_store=zone_can_store)
             # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
-            keep = loggable or (keeps_all and not zone_refuses(loggable=loggable))
-            if self._request_log is not None and cancel.trace is not None and keep and may_trace() and still_valid():
+            if mem_keep.write_request_log and self._request_log is not None and cancel.trace is not None and still_valid():
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
                                         tools=route["tools"], via=route["via"])
@@ -2052,8 +2060,8 @@ class HouseholdBrain:
                 if note and (changing or note not in said):
                     history.add(HistoryTurn(
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
-                        visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices, storable=loggable,
-                        refused=zone_refuses(loggable=loggable)))
+                        visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
+                        storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -2094,10 +2102,10 @@ class HouseholdBrain:
             guest=guest,
             offered_books=assistant.offered_books,
             devices=turn_log.devices,
-            storable=loggable,
-            refused=zone_refuses(loggable=loggable),
+            storable=mem_keep.may_log,
+            refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
         ))
-        if storable and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
+        if mem_keep.append_memory and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
             memory_view.append(Event(
                 session_id=state.session_id,
                 said_by=said_by,

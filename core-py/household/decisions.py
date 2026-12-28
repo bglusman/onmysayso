@@ -1,7 +1,7 @@
 """Named policy-decision boundary over plain data.
 
-Owns ``turn_access``, ``hosted_allowed`` and ``model_route``; later steps move the remaining decisions behind ``decide``
-one at a time.
+Owns ``turn_access``, ``hosted_allowed``, ``model_route`` and ``memory_access``; later steps move the remaining
+decisions behind ``decide`` one at a time.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 T = TypeVar("T")
-DecisionName = Literal["turn_access", "hosted_allowed", "model_route"]
+DecisionName = Literal["turn_access", "hosted_allowed", "model_route", "memory_access"]
 
 
 class DecisionStatus(enum.StrEnum):
@@ -130,6 +130,68 @@ class ModelRouteOutcome:
     private_warning_kind: str
 
 
+@dataclass(frozen=True)
+class MemoryReadsFacts:
+    """Inputs for per-turn memory read gates."""
+    use_hosted: bool
+    viewer_local: bool
+
+@dataclass(frozen=True)
+class MemoryReadsOutcome:
+    allow_core_private_lookup: bool
+    disallow_private_reads: bool
+
+@dataclass(frozen=True)
+class MemoryVisibilityFacts:
+    """Inputs for a turn's event visibility."""
+    private_turn: bool
+    keeps_to_self: bool
+    private_context: bool
+
+@dataclass(frozen=True)
+class MemoryVisibilityOutcome:
+    visibility: Literal["person", "household"]
+
+@dataclass(frozen=True)
+class MemoryStartFacts:
+    """Inputs for turn-start storage and request-tracing gates."""
+    smoke: bool
+    no_store: bool
+    guest: bool
+    may_write_memory: bool
+    save_requests: bool
+    save_everyone: bool
+    history_all_storable: bool
+    history_traceable_all: bool
+
+@dataclass(frozen=True)
+class MemoryStartOutcome:
+    storable: bool
+    keeps_all: bool
+    start_trace: bool
+
+@dataclass(frozen=True)
+class MemoryKeepFacts:
+    """Inputs for turn-end storage, refusal and log gates; None means skipped."""
+    storable: bool
+    keeps_all: bool
+    zone_can_store: bool | None
+    place_keeps: bool | None
+    save_requests: bool
+    has_trace: bool
+    history_all_storable: bool
+    history_traceable_all: bool
+
+@dataclass(frozen=True)
+class MemoryKeepOutcome:
+    may_log: bool
+    zone_refuses: bool
+    write_request_log: bool
+    append_memory: bool
+
+MemoryAccessFacts = MemoryReadsFacts | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts
+MemoryAccessResults = (DecisionResult[MemoryReadsOutcome] | DecisionResult[MemoryVisibilityOutcome]
+                       | DecisionResult[MemoryStartOutcome] | DecisionResult[MemoryKeepOutcome])
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -416,10 +478,41 @@ def _decide_model_route(facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutc
     )
 
 
-DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts
-DecisionResults = (
-    DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome] | DecisionResult[ModelRouteOutcome]
-)
+def _decide_memory_access(facts: MemoryAccessFacts) -> MemoryAccessResults:
+    match facts:
+        case MemoryReadsFacts():
+            return DecisionResult(DecisionStatus.DECIDED, MemoryReadsOutcome(
+                allow_core_private_lookup=not facts.use_hosted, disallow_private_reads=not facts.viewer_local))
+        case MemoryVisibilityFacts():
+            vis: Literal["person", "household"] = (
+                "person" if facts.private_turn or facts.keeps_to_self or facts.private_context else "household")
+            return DecisionResult(DecisionStatus.DECIDED, MemoryVisibilityOutcome(visibility=vis))
+        case MemoryStartFacts():
+            storable = not facts.smoke and not facts.no_store and not facts.guest and facts.may_write_memory
+            keeps_all = facts.save_everyone and not facts.smoke and not facts.no_store
+            may_trace = facts.history_traceable_all if keeps_all else facts.history_all_storable
+            return DecisionResult(DecisionStatus.DECIDED, MemoryStartOutcome(
+                storable=storable, keeps_all=keeps_all,
+                start_trace=facts.save_requests and (keeps_all or storable) and may_trace))
+        case MemoryKeepFacts():
+            if facts.storable and facts.zone_can_store is None:
+                raise ValueError("storable turn requires zone_can_store")
+            may_log = facts.storable and bool(facts.zone_can_store)
+            if not may_log and facts.keeps_all and facts.place_keeps is None:
+                raise ValueError("keeps_all turn that is not logged requires place_keeps")
+            zone_refuses = False if may_log else (not facts.place_keeps if facts.keeps_all else facts.storable)
+            may_trace = facts.history_traceable_all if facts.keeps_all else facts.history_all_storable
+            keep = may_log or (facts.keeps_all and not zone_refuses)
+            return DecisionResult(DecisionStatus.DECIDED, MemoryKeepOutcome(
+                may_log=may_log, zone_refuses=zone_refuses, append_memory=facts.storable,
+                write_request_log=facts.save_requests and facts.has_trace and keep and may_trace))
+        case _:
+            assert_never(facts)
+
+
+DecisionFacts = TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryAccessFacts
+DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
+                   | DecisionResult[ModelRouteOutcome] | MemoryAccessResults)
 
 
 @overload
@@ -432,6 +525,16 @@ def decide(name: Literal["hosted_allowed"], facts: HostedAllowedFacts) -> Decisi
 
 @overload
 def decide(name: Literal["model_route"], facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutcome]: ...
+
+
+@overload
+def decide(name: Literal["memory_access"], facts: MemoryReadsFacts) -> DecisionResult[MemoryReadsOutcome]: ...
+@overload
+def decide(name: Literal["memory_access"], facts: MemoryVisibilityFacts) -> DecisionResult[MemoryVisibilityOutcome]: ...
+@overload
+def decide(name: Literal["memory_access"], facts: MemoryStartFacts) -> DecisionResult[MemoryStartOutcome]: ...
+@overload
+def decide(name: Literal["memory_access"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -449,5 +552,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, ModelRouteFacts):
                 raise TypeError(f"model_route requires ModelRouteFacts, got {type(facts).__name__}")
             return _decide_model_route(facts)
+        case "memory_access":
+            if not isinstance(facts, MemoryAccessFacts):
+                raise TypeError(f"memory_access requires memory access facts, got {type(facts).__name__}")
+            return _decide_memory_access(facts)
         case _:
             assert_never(name)
