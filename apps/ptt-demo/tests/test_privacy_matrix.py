@@ -312,3 +312,12 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
             turn_log=DummyLog(),
         )
         assert spy_ctx.calls == [], (ceiling, mode, guest_hint, "context_private")
+
+        # Dual-backend SkillRouter: hosted is still called ONLY when expected; non-hosted turns use local_client only.
+        dual_hosted, dual_local = SpyDecision(), SpyDecision()
+        SkillRouter(dual_hosted, local_client=dual_local).choose("run sample", (skill,), decision=decision)
+        assert bool(dual_hosted.calls) is expected
+        assert bool(dual_local.calls) is (not expected)
+        dual_hosted2, dual_local2 = SpyDecision(), SpyDecision()
+        SkillRouter(dual_hosted2, local_client=dual_local2).choose("run sample", (skill,), decision=priv_ctx)
+        assert dual_hosted2.calls == [] and len(dual_local2.calls) == 1

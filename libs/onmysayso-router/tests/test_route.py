@@ -324,3 +324,39 @@ def test_softmax_head_l2_shrinks_confidence():
     free = SoftmaxHead(l2=0.0, epochs=500).fit(x, labels).predict(x[0])["timer"]
     shrunk = SoftmaxHead(l2=20.0, epochs=500).fit(x, labels).predict(x[0])["timer"]
     assert shrunk < free - 0.05
+
+
+def test_openai_choice_client_parses_and_validates(monkeypatch):
+    import io
+    import urllib.request
+    from onmysayso_router.route import OpenAIChoiceClient
+
+    seen = {}
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"] = req.full_url
+        seen["auth"] = req.get_header("Authorization")
+        seen["body"] = json.loads(req.data.decode("utf-8"))
+        seen["timeout"] = timeout
+        return _Resp(json.dumps({"choices": [{"message": {"content": '{"choice": "timer_list"}'}}]}).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = OpenAIChoiceClient("http://127.0.0.1:18090/v1/", "qwen-d", api_key="k1", timeout=1.5)
+    scores, _, _ = client.choose("ignored", '{"utterance": "timers?"}', "Pick.", {"timer_list": "list", "none": "else"})
+    assert seen["url"] == "http://127.0.0.1:18090/v1/chat/completions"
+    assert seen["auth"] == "Bearer k1" and seen["timeout"] == 1.5
+    assert seen["body"]["model"] == "qwen-d" and seen["body"]["reasoning_effort"] == "off"
+    assert scores == {"timer_list": 1.0, "none": 0.0}
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Resp(
+        json.dumps({"choices": [{"message": {"content": '{"choice": "bogus"}'}}]}).encode("utf-8")
+    ))
+    with pytest.raises(ValueError, match="invalid choice"):
+        client.choose("ignored", "s", "i", {"timer_list": "list", "none": "else"})

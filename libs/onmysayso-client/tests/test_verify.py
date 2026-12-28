@@ -37,6 +37,8 @@ class FakeCoreBehavior:
     expected_token: str = TOKEN
     features: list[str] = field(default_factory=lambda: ["speaker_attestation", "voice_session", "smoke_check"])
     refuse_accounts: set[str] = field(default_factory=set)
+    router_routed: bool | None = None
+    router_reply: str = "You have no timers running."
     room_reply: str = f"You are in the kitchen. {SECRET_UTTERANCE}"
     room_error: str | None = None
     delayed_reply: str = f"Okay, I'll remind you in five seconds. {SECRET_UTTERANCE}"
@@ -120,6 +122,9 @@ class _FakeWebSocket:
                 else:
                     self._enqueue(m.ReplyText(turn_id=msg.turn_id, seq=0, delta=self._behavior.room_reply))
                     self._enqueue(m.ReplyDone(turn_id=msg.turn_id, reason="complete"))
+            elif text == verify_mod.ROUTER_PROMPT:
+                self._enqueue(m.ReplyText(turn_id=msg.turn_id, seq=0, delta=self._behavior.router_reply))
+                self._enqueue(m.ReplyDone(turn_id=msg.turn_id, reason="complete", routed=self._behavior.router_routed))
             elif text == DELAYED_TASK_PROMPT:
                 if self._behavior.delayed_error:
                     self._enqueue(m.Error(code=self._behavior.delayed_error, message="failed", turn_id=msg.turn_id))
@@ -210,16 +215,17 @@ async def test_all_checks_pass_and_turn_detector_skips_when_absent(tmp_path: Pat
     cfg = load_verify_config(_write_toml(tmp_path))
     results = await run_verify(cfg, TOKEN, environ={}, session=FakeSession(behavior), notify_timeout_s=1.0)
     by = _by_name(results)
-    assert len(results) == 5
+    assert len(results) == 6
     assert all(r.ok for r in results), format_report(results)
     assert by["turn_detector"].skipped
+    assert by["router"].skipped
     assert "not configured" in by["turn_detector"].detail
     assert all(h.smoke is True for h in behavior.seen_hellos)
     assert all(f.privacy_hint is None for f in behavior.seen_turn_frames)
     assert "RAW AUDIO RECORDING: OFF" in by["recording"].detail
     report = format_report(results)
     assert "SKIP turn_detector: not configured" in report
-    assert "4 passed, 1 skipped, 0 failed" in report
+    assert "4 passed, 2 skipped, 0 failed" in report
     assert TOKEN not in report
     assert SECRET_UTTERANCE not in report
 
@@ -690,9 +696,10 @@ def test_cli_exit_codes_and_missing_token_and_no_inline_token(tmp_path: Path, mo
     out = capsys.readouterr()
     assert code == 0, out.out + out.err
     lines = [ln for ln in out.out.splitlines() if ln.strip()]
-    assert len(lines) == 6
+    assert len(lines) == 7
     assert lines[3].startswith("SKIP turn_detector:")
-    assert lines[5] == "Summary: 4 passed, 1 skipped, 0 failed"
+    assert lines[4].startswith("SKIP router:")
+    assert lines[6] == "Summary: 4 passed, 2 skipped, 0 failed"
     assert TOKEN not in out.out and TOKEN not in out.err
     assert SECRET_UTTERANCE not in out.out and SECRET_UTTERANCE not in out.err
 
@@ -724,3 +731,42 @@ def test_cli_exit_codes_and_missing_token_and_no_inline_token(tmp_path: Path, mo
     )
     with pytest.raises(ConfigError, match="token must not appear"):
         load_verify_config(bad_inline)
+
+
+async def test_router_check_reports_state_and_fails_when_enabled_but_not_routed(tmp_path: Path):
+    cfg = load_verify_config(_write_toml(tmp_path))
+    for tag, expected in (("router_off", "off"), ("router_none", "none")):
+        b = FakeCoreBehavior(features=["speaker_attestation", "voice_session", "smoke_check", tag])
+        by = _by_name(await run_verify(cfg, TOKEN, environ={}, session=FakeSession(b), notify_timeout_s=1.0))
+        assert by["router"].ok and by["router"].skipped and expected in by["router"].detail
+
+    b_pass = FakeCoreBehavior(
+        features=["speaker_attestation", "voice_session", "smoke_check", "router_hosted", "router_timers"],
+        router_routed=True,
+    )
+    by_pass = _by_name(await run_verify(cfg, TOKEN, environ={}, session=FakeSession(b_pass), notify_timeout_s=1.0))
+    assert by_pass["router"].ok and not by_pass["router"].skipped and "hosted routed" in by_pass["router"].detail
+
+    b_fail = FakeCoreBehavior(
+        features=["speaker_attestation", "voice_session", "smoke_check", "router_hosted", "router_timers"],
+        router_routed=False,
+    )
+    by_fail = _by_name(await run_verify(cfg, TOKEN, environ={}, session=FakeSession(b_fail), notify_timeout_s=1.0))
+    assert not by_fail["router"].ok and "not routed" in by_fail["router"].detail
+
+    # Shared room (restricted turn): hosted-only skips (never sends restricted to hosted); local tests and enforces routing.
+    shared_cfg = load_verify_config(_write_toml(tmp_path, room_kind="shared"))
+    b_shared_hosted = FakeCoreBehavior(
+        features=["speaker_attestation", "voice_session", "smoke_check", "router_hosted", "router_timers"],
+        delayed_notify_text="Your timer is done.", delayed_notify_label=None, delayed_notify_duration_s=5,
+    )
+    by_sh = _by_name(await run_verify(shared_cfg, TOKEN, environ={}, session=FakeSession(b_shared_hosted), notify_timeout_s=1.0))
+    assert by_sh["router"].ok and by_sh["router"].skipped and verify_mod.ROUTER_PROMPT not in b_shared_hosted.seen_turns
+
+    b_shared_local = FakeCoreBehavior(
+        features=["speaker_attestation", "voice_session", "smoke_check", "router_local", "router_timers"],
+        delayed_notify_text="Your timer is done.", delayed_notify_label=None, delayed_notify_duration_s=5,
+        router_routed=True,
+    )
+    by_sl = _by_name(await run_verify(shared_cfg, TOKEN, environ={}, session=FakeSession(b_shared_local), notify_timeout_s=1.0))
+    assert by_sl["router"].ok and not by_sl["router"].skipped and verify_mod.ROUTER_PROMPT in b_shared_local.seen_turns

@@ -11,6 +11,7 @@ adapted from the author's own earlier decision bench.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol
 
@@ -466,6 +467,53 @@ class OpenAISmallLLMRouter(SmallLLMRouter):
             return d["choices"][0]["message"]["content"]
         except (KeyError, IndexError) as e:
             raise RuntimeError(f"{self.name}: no message content: {e}") from e
+
+
+class OpenAIChoiceClient:
+    """OpenAI-compatible multiple-choice client matching ``SkillRouter``'s ``choose`` interface."""
+
+    def __init__(self, url: str, model: str, api_key: str | None = None, *, timeout: float = 2.0,
+                 headers: Mapping[str, str] | None = None, body: Mapping[str, Any] | None = None) -> None:
+        base = url.strip().rstrip("/")
+        base = base[:-3].rstrip("/") if base.endswith("/v1") else base
+        if not base.startswith(("http://", "https://")):
+            raise ValueError("decisions.local.url must be an http(s) URL")
+        self.base, self.model, self.timeout = base, model, timeout
+        self._headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
+        if api_key:
+            self._headers["Authorization"] = f"Bearer {api_key}"
+        self._body = dict(body or {})
+
+    def choose(self, model: str, state: str, instructions: str,
+               options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model
+        opts = "\n".join(f"- {k}: {v}" for k, v in options.items())
+        body: dict[str, Any] = {
+            "model": self.model, "stream": False, "temperature": 0, "max_tokens": 100,
+            "messages": [{"role": "system", "content": f'{instructions}\nOptions:\n{opts}\nReply with JSON only: {{"choice": "<option>"}}'},
+                         {"role": "user", "content": state}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "choice", "schema": {
+                "type": "object", "properties": {"choice": {"type": "string", "enum": list(options)}}, "required": ["choice"]}}},
+            "reasoning_effort": "off", "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            f"{self.base}/v1/chat/completions",
+            data=json.dumps({k: v for k, v in {**body, **self._body}.items() if v is not None}).encode("utf-8"),
+            headers=self._headers, method="POST",
+        )
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = json.load(resp)
+        except http.client.HTTPException as exc:
+            raise OSError(f"choice HTTP error: {type(exc).__name__}") from exc
+        content = str(raw["choices"][0]["message"]["content"] or "").strip()
+        if content.startswith("```"):
+            content = content.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        picked = json.loads(content).get("choice")
+        if not isinstance(picked, str) or picked not in options:
+            raise ValueError(f"invalid choice {picked!r}")
+        return {k: (1.0 if k == picked else 0.0) for k in options}, None, (time.perf_counter() - t0) * 1000
 
 
 # ---------------------------------------------------------------- backend: jev_api

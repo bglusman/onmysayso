@@ -75,12 +75,13 @@ def is_compound(text: str) -> bool:
 
 
 class SkillRouter:
-    """Calls a decision-model client (``choose``) to pick at most one permitted skill for a turn."""
+    """Calls a hosted or local decision-model client (``choose``) to pick at most one permitted skill for a turn."""
 
     def __init__(
         self,
-        client: Any,
+        client: Any = None,
         *,
+        local_client: Any = None,
         min_confidence: float = MIN_CONFIDENCE,
         min_margin: float = MIN_MARGIN,
         timeout_s: float = ROUTER_TIMEOUT_S,
@@ -91,6 +92,7 @@ class SkillRouter:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client = client
+        self.local_client = local_client
         self.min_confidence = min_confidence
         self.min_margin = min_margin
         self.timeout_s = timeout_s
@@ -141,17 +143,29 @@ class SkillRouter:
                 self._consecutive_failures = 0
                 self._backoff_until = 0.0
 
+    def _backend_for(self, decision: TurnDecision) -> tuple[Any, bool]:
+        """Return ``(client, is_hosted)`` permitted for ``decision``; hosted is never returned unless ``hosted_allowed``."""
+        if decision.hosted_allowed and self.client is not None and not self.disabled:
+            return self.client, True
+        if self.local_client is not None:
+            return self.local_client, False
+        return None, False
+
     def _call_with_timeout(
         self,
         state: str,
         instructions: str,
         options: dict[str, str],
         *,
+        decision: TurnDecision,
         cancel: CancelHandle | None = None,
         remaining_s: float | None = None,
         stage: Literal["route", "pick"] = "route",
     ) -> tuple[Any, bool]:
-        """Run ``client.choose`` on a daemon thread so timeouts and cancels return promptly."""
+        """Run ``backend.choose`` on a daemon thread so timeouts and cancels return promptly."""
+        backend, is_hosted = self._backend_for(decision)
+        if backend is None or (is_hosted and not decision.hosted_allowed):
+            return None, False
         effective_timeout = self.timeout_s
         if remaining_s is not None and math.isfinite(remaining_s):
             effective_timeout = min(effective_timeout, max(0.0, remaining_s * self.deadline_fraction))
@@ -163,10 +177,11 @@ class SkillRouter:
 
         def _invoke() -> None:
             try:
-                scores, _, _ = self.client.choose(ROUTER_MODEL, state, instructions, options)
+                scores, _, _ = backend.choose(ROUTER_MODEL, state, instructions, options)
                 holder["scores"] = scores
             except BillingSourceError as exc:
-                self.disabled = True
+                if is_hosted:
+                    self.disabled = True
                 holder["error"] = exc
             except (OpenCodeGoError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
                 holder["error"] = exc
@@ -213,7 +228,9 @@ class SkillRouter:
         stage: Literal["route", "pick"] = "route",
     ) -> str | None:
         """Return the single option key chosen with confidence (never ``"none"``), or ``None`` to fall through."""
-        if self.disabled or not options or not decision.hosted_allowed:
+        if not options or (not decision.hosted_allowed and self.local_client is None):
+            return None
+        if (self.disabled or self.client is None) and self.local_client is None:
             return None
         if self._in_backoff(stage=stage):
             return None
@@ -228,6 +245,7 @@ class SkillRouter:
             state,
             instructions,
             full_options,
+            decision=decision,
             cancel=cancel,
             remaining_s=remaining_s,
             stage=stage,
@@ -265,7 +283,7 @@ class SkillRouter:
         remaining_s: float | None = None,
     ) -> Skill | None:
         """Return the single permitted skill chosen with confidence, or ``None`` to fall through."""
-        if not permitted or not decision.hosted_allowed or is_compound(text):
+        if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):
             return None
         by_name = {skill.name: skill for skill in permitted}
         options = {skill.name: skill.choice_text() for skill in permitted}
@@ -302,7 +320,7 @@ def run_routed_skill(
     """
     if router is None or not registry or cancel.is_set() or not still_valid():
         return None
-    if not decision.hosted_allowed:
+    if not decision.hosted_allowed and router.local_client is None:
         return None
     permitted = permitted_skills(registry, decision=decision, mcp=mcp)
     if not permitted:
@@ -320,7 +338,7 @@ def run_routed_skill(
     if (chosen.read_offered is not None or chosen.choice is not None) and chosen.tool is not None:
         offered = target_offered_names(chosen.tool, ctx, decision=decision)
     if chosen.choice is not None:
-        if not decision.hosted_allowed or cancel.is_set() or not still_valid():
+        if (not decision.hosted_allowed and router.local_client is None) or cancel.is_set() or not still_valid():
             return None
         choice_req = safe_prepare_choice(chosen, command, offered=offered)
         if choice_req is None or cancel.is_set() or not still_valid():

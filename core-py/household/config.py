@@ -367,8 +367,9 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
-_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker"})
-_DECISION_ROUTERS = ("off", "gemini-decision-2")
+_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local"})
+_DECISION_ROUTERS = ("auto", "off", "gemini-decision-2", "local")
+DEFAULT_DECISION_ROUTES: tuple[str, ...] = BUILTIN_ROUTE_NAMES  # every built-in group
 
 
 @dataclass(frozen=True)
@@ -376,12 +377,13 @@ class DecisionsConfig:
     """Validated core ``decisions`` section: where fixed-choice decision points run (separate from LLM endpoints).
 
     With ``target_picker="model"`` (default), enabled route groups may send eligible offered target names to the
-    hosted decision model on permitted (adult normal) turns; ``"exact"`` sends no target names.
+    decision model on permitted turns; ``"exact"`` sends no target names.
     """
 
-    router: str = "off"
-    routes: tuple[str, ...] = ()
+    router: str = "auto"
+    routes: tuple[str, ...] = DEFAULT_DECISION_ROUTES
     target_picker: str = "model"
+    local: LLMEndpoint | None = None
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
@@ -392,17 +394,17 @@ class DecisionsConfig:
             raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
 
 
-def _parse_decisions(raw: Any) -> DecisionsConfig:
+def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig:
     if raw is None:
         return DecisionsConfig()
     if not isinstance(raw, dict):
         raise ValueError("decisions must be an object")
     if extra := set(raw) - _DECISIONS_KEYS:
         raise ValueError(f"unknown decisions config key(s): {sorted(extra)}")
-    router = raw.get("router", "off")
+    router = raw.get("router", "auto")
     if not isinstance(router, str) or router not in _DECISION_ROUTERS:
         raise ValueError(f"decisions.router must be one of {_DECISION_ROUTERS}")
-    raw_routes = raw.get("routes", ())
+    raw_routes = raw.get("routes", DEFAULT_DECISION_ROUTES)
     if not isinstance(raw_routes, (list, tuple)) or not all(isinstance(r, str) for r in raw_routes):
         raise ValueError("decisions.routes must be a list of route group names")
     routes = tuple(dict.fromkeys(raw_routes))
@@ -411,7 +413,18 @@ def _parse_decisions(raw: Any) -> DecisionsConfig:
     target_picker = raw.get("target_picker", "model")
     if not isinstance(target_picker, str) or target_picker not in TARGET_PICKERS:
         raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
-    return DecisionsConfig(router=router, routes=routes, target_picker=target_picker)
+    local_raw = raw.get("local")
+    local = _parse_endpoint(local_raw, name="decisions.local", environ=environ) if local_raw is not None else None
+    if local is not None:
+        try:
+            parts = urlsplit(local.url)
+        except ValueError as exc:
+            raise ValueError("decisions.local.url must be a valid URL") from exc
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("decisions.local.url must not carry credentials (userinfo); use api_key_env")
+        if not endpoint_is_private_capable(local):
+            raise ValueError("decisions.local must be on the house network or set private_capable=true")
+    return DecisionsConfig(router=router, routes=routes, target_picker=target_picker, local=local)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:
@@ -1047,7 +1060,7 @@ def parse_config(
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
     media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
-    decisions = _parse_decisions(raw.get("decisions"))
+    decisions = _parse_decisions(raw.get("decisions"), environ=env)
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")

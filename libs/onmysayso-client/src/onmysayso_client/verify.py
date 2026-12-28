@@ -63,6 +63,7 @@ DEFAULT_TOTAL_TIMEOUT_S = 55.0
 DEFAULT_NOTIFY_TIMEOUT_S = 15.0
 
 ROOM_PROMPT = "what room am I in?"
+ROUTER_PROMPT = "what timers are running?"
 DELAYED_TASK_PROMPT = "wait five seconds, then say the word pineapple"
 DELAYED_TASK_WORD = "pineapple"
 DELAYED_TASK_DURATION_S = 5
@@ -509,7 +510,36 @@ async def run_verify(
         # (d) turn_detector: SKIP when keys are absent, otherwise enforce min_silence_ms budget
         td_res = check_turn_detector(cfg)
 
-        # (e) notify: harmless delayed task produces a later notify with no lock/cover refusal
+        # (e) router: report router mode and verify a test request is routed when meant to be on
+        r_feats = set(brain.router_features)
+        if turn_account is None or turn_access is None:
+            router_res = CheckResult("router", False, core_old_reason or ("primary account did not connect" if cfg.has_people and connected else "not connected to core"))
+        elif "router_off" in r_feats:
+            router_res = CheckResult("router", True, "off (decisions.router = off)", skipped=True)
+        elif "router_none" in r_feats:
+            router_res = CheckResult("router", True, "none (no hosted key or local endpoint configured)", skipped=True)
+        elif not ({"router_hosted", "router_local"} & r_feats):
+            router_res = CheckResult("router", True, "core does not report router state", skipped=True)
+        else:
+            backends = " + ".join([*(["hosted"] if "router_hosted" in r_feats else []), *(["local"] if "router_local" in r_feats else [])])
+            if "router_timers" not in r_feats:
+                router_res = CheckResult("router", True, f"{backends} (timers route disabled)", skipped=True)
+            elif is_quiet_turn and "router_local" not in r_feats:
+                router_res = CheckResult("router", True, f"{backends} (restricted verify turn never sent to hosted)", skipped=True)
+            elif (rem := _remaining(deadline)) <= 0:
+                router_res = CheckResult("router", False, "timed out before router check")
+            else:
+                try:
+                    reply = await asyncio.wait_for(brain.reply(ROUTER_PROMPT, [], turn_access), timeout=rem)
+                except TimeoutError:
+                    router_res = CheckResult("router", False, f"{backends}: timed out waiting for reply")
+                else:
+                    ok = reply not in SPOKEN_ERRORS.values() and brain.last_routed(turn_account) is True
+                    msg = f"{backends}: core error ({_error_code(reply)})" if reply in SPOKEN_ERRORS.values() else (
+                        f"{backends} routed test request" if ok else f"{backends} is on, but test request was not routed")
+                    router_res = CheckResult("router", ok, msg)
+
+        # (f) notify: harmless delayed task produces a later notify with no lock/cover refusal
         if turn_account is None or turn_access is None:
             reason = (
                 core_old_reason
@@ -587,7 +617,7 @@ async def run_verify(
     finally:
         await brain.close()
 
-    return [accounts_res, room_res, recording_res, td_res, notify_res]
+    return [accounts_res, room_res, recording_res, td_res, router_res, notify_res]
 
 
 def format_report(results: Sequence[CheckResult]) -> str:

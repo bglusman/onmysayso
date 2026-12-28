@@ -131,9 +131,12 @@ class _CoreClient:
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
+        self.router_features: tuple[str, ...] = ()
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
+        self.last_routed: bool | None = None  # on smoke checks: whether the decision router handled the last turn
+        self._done_routed: bool | None = None
 
     @property
     def last_turn_id(self) -> str | None:
@@ -216,6 +219,10 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
+            self.router_features = tuple(
+                f for f in features
+                if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
+            )
             if self.on_connected is not None:
                 self.on_connected()
 
@@ -357,6 +364,8 @@ class _CoreClient:
             if self._turn_q is not None and data["turn_id"] == self._active_turn_id:
                 if data.get("verbatim") is True:
                     self._done_verbatim = True
+                if isinstance(data.get("routed"), bool):
+                    self._done_routed = data["routed"]
                 self._turn_q.put_nowait(data)
             return True
         if mtype == "notify":
@@ -458,6 +467,8 @@ class _CoreClient:
                                       privacy_hint=self._limit)
             self._done_verbatim = False
             self.last_verbatim = False
+            self._done_routed = None
+            self.last_routed = None
 
             turn_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             self._active_turn_id = turn_id
@@ -503,6 +514,7 @@ class _CoreClient:
                         )
                         if reason == "complete":
                             self.last_verbatim = self._done_verbatim
+                            self.last_routed = self._done_routed
                             if self._listening_frame is not None and self._listening_frame[0] == turn_id:
                                 self.listening_request = self._listening_frame[1]
                             # A completed game turn can deliberately contain no reply.text:
@@ -609,6 +621,7 @@ class CoreBrain:
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
+        self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
 
@@ -655,6 +668,7 @@ class CoreBrain:
                 self.knows_voice_sessions = client.knows_voice_sessions
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
+                self.router_features = client.router_features
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink
@@ -665,6 +679,11 @@ class CoreBrain:
         self._notify_sink = sink
         for client in self._clients.values():
             client.notify_sink = sink
+
+    def last_routed(self, identity: str) -> bool | None:
+        """For smoke checks: whether the decision router handled the account's last completed turn."""
+        client = self._clients.get(identity.strip().lower())
+        return None if client is None else client.last_routed
 
     def take_verbatim(self, identity: str) -> bool:
         """True once if the account's last reply is a game ruling or score that must be spoken whole."""

@@ -1128,6 +1128,7 @@ class HouseholdBrain:
         *,
         skills: SkillRegistry | None = None,
         decision_client: Any = None,
+        local_decision_client: Any = None,
         policy: PolicyDispatcher | None = None,
         policy_engines: Mapping[str, PolicyEngine] | None = None,
     ) -> None:
@@ -1242,26 +1243,85 @@ class HouseholdBrain:
             from onmysayso_providers.opencode_go import OpenCodeGo
             self._questions_judge = DecisionQuestionsJudge(OpenCodeGo(timeout=3, retries=0))
         self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
-        if cfg.decisions.router == "gemini-decision-2" and cfg.decisions.routes:
-            merged = SkillRegistry(self._skills.all())
-            for route in load_builtin_routes(cfg.decisions.routes, target_picker=cfg.decisions.target_picker):
-                if route.name not in merged:
-                    merged.register(route)
-            self._skills = merged
-        validate_skills(self._skills)
         self._skill_router: SkillRouter | None = None
-        if cfg.decisions.router == "gemini-decision-2":
-            client = decision_client
-            if client is None:
-                from onmysayso_providers.opencode_go import OpenCodeGo
-                client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
-            self._skill_router = SkillRouter(client)
+        self._router_smoke_tag = "router_none"
+        self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}
         self._wait_lines = itertools.count()  # takes the wait lines in turn
         self._verbatim: dict[tuple[str, str], None] = {}  # turn ids whose reply a voice client must speak whole (game rulings, corrections), bounded
+        self._smoke_routed: dict[tuple[str, str], bool] = {}  # smoke turn ids -> whether decision router handled the turn
         self._demotions = DemotionLedger(cfg.state_dir / "gateway-demotions.sqlite")
+
+    def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
+        dec = cfg.decisions
+        routes_str = ", ".join(dec.routes) if dec.routes else "none"
+        if dec.router == "off":
+            validate_skills(self._skills)
+            self._router_smoke_tag = "router_off"
+            log.info("decision router: off; requests are not routed")
+            return
+        local_ep, local_client = dec.local, local_decision_client
+        if local_client is None and local_ep is not None:
+            from onmysayso_router.route import OpenAIChoiceClient
+            local_client = OpenAIChoiceClient(local_ep.url, local_ep.model, api_key=local_ep.api_key, timeout=ROUTER_TIMEOUT_S, headers=local_ep.headers, body=local_ep.body)
+        hosted_client = decision_client if dec.router in ("auto", "gemini-decision-2") else None
+        if dec.router in ("auto", "gemini-decision-2") and hosted_client is None:
+            from onmysayso_providers.opencode_go import MissingKey, OpenCodeGo
+            if dec.router == "gemini-decision-2":
+                try:
+                    hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
+                except MissingKey as exc:
+                    raise ValueError("decisions.router='gemini-decision-2' requires OPENCODE_GO_API_KEY or OPENCODE_API_KEY") from exc
+            elif os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY"):
+                hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
+        if dec.router == "local" and local_client is None:
+            raise ValueError("decisions.router='local' requires decisions.local (url and model)")
+        if hosted_client is None and local_client is None:
+            validate_skills(self._skills)
+            self._router_smoke_tag = "router_none"
+            log.warning("decision router: none (%s not routed); set OPENCODE_GO_API_KEY or configure decisions.local", routes_str)
+            return
+        if dec.routes:
+            merged = SkillRegistry(self._skills.all())
+            for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+                if route.name not in merged:
+                    merged.register(route)
+            self._skills = merged
+        validate_skills(self._skills)
+        self._skill_router = SkillRouter(hosted_client, local_client=local_client)
+        self._router_smoke_tag = ""
+        if local_ep is not None:
+            try:
+                parts = urlsplit(local_ep.base_url)
+                host = parts.hostname or "(unknown)"
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                host_port = f"{host}:{parts.port}" if parts.port is not None else host
+            except ValueError:
+                host_port = "(invalid url)"
+            local_desc = f"local {local_ep.model} at {host_port}"
+        else:
+            local_desc = "local"
+        if hosted_client is not None and local_client is not None:
+            log.info("decision router: gemini-decision-2 routes %s (adult normal -> opencode.ai); %s routes private/non-hosted", routes_str, local_desc)
+        elif hosted_client is not None:
+            log.info("decision router: gemini-decision-2 routes %s (adult normal -> opencode.ai; private/non-hosted not routed)", routes_str)
+        else:
+            log.info("decision router: %s routes %s (all local; none sent to hosted)", local_desc, routes_str)
+
+    @property
+    def router_features(self) -> tuple[str, ...]:
+        """Gateway ``hello.ok.features`` flags describing active decision-router capabilities."""
+        if self._skill_router is None:
+            return ()
+        return tuple([*(["router_hosted"] if self._skill_router.client is not None else []),
+                      *(["router_local"] if self._skill_router.local_client is not None else []),
+                      *(f"router_{group}" for group in self._cfg.decisions.routes)])
+
+    def smoke_router_feature(self) -> str | None:
+        return self._router_smoke_tag or None
 
     def _init_zones(
         self, mem_cfg: MemoryConfig
@@ -1501,6 +1561,10 @@ class HouseholdBrain:
     def take_verbatim(self, account: str | None, turn_id: str) -> bool:
         """True once if this account's turn reply is a game ruling or score that a voice client must speak whole."""
         return self._verbatim.pop((account or "", turn_id), 0) is None
+
+    def take_routed(self, account: str | None, turn_id: str) -> bool | None:
+        """For smoke checks: whether the decision router handled this completed turn."""
+        return self._smoke_routed.pop((account or "", turn_id), None)
 
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.get(id(conn))
@@ -2108,6 +2172,10 @@ class HouseholdBrain:
                 asked=turn_log.asked_first and not decision.holds_private and not no_store and not turn_log.private_context
             )
 
+        if still_valid() and not cancel.is_set() and state.smoke:
+            self._smoke_routed[(acct or "", turn_id)] = turn_log.how_answered().get("via") == "decision"
+            while len(self._smoke_routed) > 64:
+                self._smoke_routed.pop(next(iter(self._smoke_routed)))
         if (still_valid() and not cancel.is_set()
                 and (turn_log.must_hear or "questions_game" in (turn_log.route.get("tools") or [])
                      or (room_questions is not None and room_questions.active()))):
@@ -2170,6 +2238,7 @@ def build_household_config(
     allow_origin: Sequence[str] = (),
     skills: SkillRegistry | None = None,
     decision_client: Any = None,
+    local_decision_client: Any = None,
     policy: PolicyDispatcher | None = None,
     policy_engines: Mapping[str, PolicyEngine] | None = None,
 ) -> Config:
@@ -2182,6 +2251,8 @@ def build_household_config(
         brain_kwargs["skills"] = skills
     if decision_client is not None:
         brain_kwargs["decision_client"] = decision_client
+    if local_decision_client is not None:
+        brain_kwargs["local_decision_client"] = local_decision_client
     if policy is not None:
         brain_kwargs["policy"] = policy
     if policy_engines is not None:

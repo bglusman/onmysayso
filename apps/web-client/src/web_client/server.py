@@ -235,12 +235,17 @@ class Connection:
         self.smoke = bool(hello.smoke)
         self.watch = list(hello.watch or []) if dev.gateway else []
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
+        smoke_router = (
+            [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
+        )
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
             features=["speaker_attestation", "voice_session", "smoke_check",
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
-                      *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else [])]
+                      *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
+                      *getattr(self.cfg.brain, "router_features", ()),
+                      *smoke_router]
             if dev.gateway else None))
         if self.cfg.brain is not None:
             self._brain_connected = True
@@ -553,7 +558,13 @@ class Connection:
                 await stream.aclose()
             self.reply_turn = None  # free before the client can see reply.done and start the next turn
             verbatim = getattr(self.cfg.brain, "take_verbatim", None)
-            await self.send_msg(m.ReplyDone(turn_id, "complete", verbatim=True if verbatim and verbatim(speaker.account if speaker is not None else None, turn_id) else None))
+            take_routed = getattr(self.cfg.brain, "take_routed", None) if self.smoke else None
+            acct = speaker.account if speaker is not None else None
+            await self.send_msg(m.ReplyDone(
+                turn_id, "complete",
+                verbatim=True if verbatim and verbatim(acct, turn_id) else None,
+                routed=take_routed(acct, turn_id) if take_routed else None,
+            ))
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket

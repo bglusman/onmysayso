@@ -351,6 +351,7 @@ def _make_endpoint(
         ],
         "llm": {"url": local.url, "model": "stub-local"},
         "ha": {"url": ha.url, "token": "fake-ha-tok", "dry_run": False},
+        "decisions": {"router": "off"},
     }
     raw["devices"][0]["attested_accounts"].update(extra_accounts or {})
     if hosted is not None:

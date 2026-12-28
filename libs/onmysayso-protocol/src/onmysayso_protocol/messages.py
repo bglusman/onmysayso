@@ -374,6 +374,7 @@ class ReplyDone:
     turn_id: str
     reason: str = "complete"
     verbatim: bool | None = None  # True: a voice client speaks every word (a game ruling, a score, a correction)
+    routed: bool | None = None  # set only on smoke checks: whether the decision router handled the turn
     type: str = "reply.done"
 
 
@@ -470,7 +471,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
-                               "verbatim": _opt(_bool("verbatim"))}),
+                               "verbatim": _opt(_bool("verbatim")), "routed": _opt(_bool("routed"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7))}),

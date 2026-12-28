@@ -107,7 +107,8 @@ def _make_app(
     local: FakeLLM,
     *,
     skills: SkillRegistry,
-    decision_client: FakeDecisionClient,
+    decision_client: FakeDecisionClient | None = None,
+    local_decision_client: FakeDecisionClient | None = None,
     decisions_cfg: dict[str, Any] | None = None,
     gateway_cfg: dict[str, Any] | None = None,
     turn_deadline_s: float = 5.0,
@@ -149,7 +150,12 @@ def _make_app(
     if decisions_cfg is not None:
         raw["decisions"] = decisions_cfg
     hh_cfg = parse_config(raw)
-    cfg = build_household_config(hh_cfg, skills=skills, decision_client=decision_client)
+    cfg = build_household_config(
+        hh_cfg,
+        skills=skills,
+        decision_client=decision_client,
+        local_decision_client=local_decision_client,
+    )
     cfg.brain._local_llm = local  # type: ignore[union-attr]
     if router_timeout_s is not None and cfg.brain._skill_router is not None:  # type: ignore[union-attr]
         cfg.brain._skill_router.timeout_s = router_timeout_s  # type: ignore[union-attr]
@@ -161,7 +167,8 @@ def _run_gateway_turns(
     turns: list[dict[str, Any]],
     *,
     skills: SkillRegistry,
-    decision_client: FakeDecisionClient,
+    decision_client: FakeDecisionClient | None = None,
+    local_decision_client: FakeDecisionClient | None = None,
     decisions_cfg: dict[str, Any] | None = None,
     account: str = "@alice:example.org",
     room: str = "!room:example.org",
@@ -173,6 +180,7 @@ def _run_gateway_turns(
         local,
         skills=skills,
         decision_client=decision_client,
+        local_decision_client=local_decision_client,
         decisions_cfg=decisions_cfg,
         router_timeout_s=router_timeout_s,
     )
@@ -441,14 +449,14 @@ def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> No
     assert len(hint_llm) == 1
 
 
-def test_router_is_off_by_default(tmp_path: Path) -> None:
+def test_router_explicit_off_never_calls_decision_client(tmp_path: Path) -> None:
     client = FakeDecisionClient()
     _, llm_reqs = _run_gateway_turns(
         tmp_path,
         [{"text": "roll a die"}],
         skills=_dice_registry(),
         decision_client=client,
-        decisions_cfg=None,  # omitted -> defaults to "off"
+        decisions_cfg={"router": "off"},
     )
     assert client.calls == []
     assert len(llm_reqs) == 1
@@ -549,8 +557,23 @@ def test_decisions_config_validation() -> None:
         "llm": {"url": "http://127.0.0.1:9999", "model": "m"},
         "ha": {"url": "http://127.0.0.1:9998", "dry_run": True},
     }
-    assert parse_config(base).decisions.router == "off"
+    default_decisions = parse_config(base).decisions
+    assert default_decisions.router == "auto"
+    assert default_decisions.routes == ("timers", "lights")
+    assert default_decisions.local is None
+    assert parse_config({**base, "decisions": {"router": "off"}}).decisions.router == "off"
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2"}}).decisions.router == "gemini-decision-2"
+    local_parsed = parse_config({
+        **base,
+        "decisions": {"router": "local", "local": {"url": "http://127.0.0.1:8001", "model": "qwen"}},
+    }).decisions
+    assert local_parsed.router == "local"
+    assert local_parsed.local is not None and local_parsed.local.model == "qwen"
+    with pytest.raises(ValueError, match="decisions.local"):
+        parse_config({
+            **base,
+            "decisions": {"router": "local", "local": {"url": "https://api.example.com", "model": "qwen"}},
+        })
     with pytest.raises(ValueError, match="decisions.router"):
         parse_config({**base, "decisions": {"router": "some-llm"}})
     with pytest.raises(ValueError, match="unknown decisions"):
@@ -616,7 +639,7 @@ def test_build_household_config_works_with_one_arg_brain_replacement(
 @pytest.mark.parametrize(
     ("account", "privacy_hint", "decisions_cfg"),
     [
-        ("@alice:example.org", None, None),  # router off
+        ("@alice:example.org", None, {"router": "off"}),  # router off
         ("@sam:example.org", None, {"router": "gemini-decision-2"}),  # child turn
         ("@gus:example.org", None, {"router": "gemini-decision-2"}),  # guest turn
         ("@alice:example.org", "private", {"router": "gemini-decision-2"}),  # private turn
@@ -712,7 +735,7 @@ def test_skill_crashes_in_read_args_run_and_speak_are_logged_without_user_words(
         [{"text": secret_utterance}],
         skills=SkillRegistry([bad_read_skill]),
         decision_client=client_read,
-        decisions_cfg={"router": "gemini-decision-2"},
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
     )
     assert len(llm_reqs) == 1
     assert any(f.get("type") == "reply.done" and f.get("reason") == "complete" for f in replies[0] if isinstance(f, dict))
@@ -761,7 +784,7 @@ def test_skill_crashes_in_read_args_run_and_speak_are_logged_without_user_words(
         [{"text": secret_utterance}],
         skills=SkillRegistry([bad_speak_skill]),
         decision_client=FakeDecisionClient(scores={"bad_speaker": 0.99, "none": 0.01}),
-        decisions_cfg={"router": "gemini-decision-2"},
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
     )
     assert llm_reqs == []
     assert any(f.get("type") == "reply.done" and f.get("reason") == "complete" for f in replies[0] if isinstance(f, dict))
@@ -777,7 +800,7 @@ def test_skill_crashes_in_read_args_run_and_speak_are_logged_without_user_words(
         local,
         skills=SkillRegistry([bad_speak_skill]),
         decision_client=FakeDecisionClient(),
-        decisions_cfg=None,
+        decisions_cfg={"router": "off"},
     )
     llm_replies: list[list[Any]] = []
 
@@ -1280,7 +1303,7 @@ def test_audience_flags_deny_matching_turns(
         local,
         skills=registry,
         decision_client=FakeDecisionClient(),
-        decisions_cfg=None,
+        decisions_cfg={"router": "off"},
     )
 
     async def gw_case() -> None:
@@ -1754,7 +1777,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         local,
         skills=SkillRegistry([changing]),
         decision_client=client,
-        decisions_cfg={"router": "gemini-decision-2"},
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
         turn_deadline_s=0.4,
     )
 
@@ -1826,7 +1849,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         local_ro,
         skills=SkillRegistry([readonly]),
         decision_client=client_ro,
-        decisions_cfg={"router": "gemini-decision-2"},
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
         turn_deadline_s=0.4,
     )
 
@@ -1886,7 +1909,7 @@ def test_cut_short_routed_changing_skill_leaves_history(tmp_path: Path) -> None:
         local_done,
         skills=SkillRegistry([done_skill]),
         decision_client=client_done,
-        decisions_cfg={"router": "gemini-decision-2"},
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
         turn_deadline_s=0.35,
     )
 
@@ -1993,4 +2016,154 @@ def test_backoff_survives_an_endpoint_that_stays_down() -> None:
     for _ in range(1100):
         router._note_failure()
     assert router._in_backoff()
+
+
+def test_explicit_backend_missing_fails_startup_and_auto_selects_and_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    base_raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "devices": [
+            {
+                "device_id": "hh-alice",
+                "token_sha256": _sha("alice-secret-token"),
+                "user": "Alice",
+                "ceiling": "adult",
+            },
+        ],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub-local"},
+        "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
+    }
+
+    with pytest.raises(ValueError, match="OPENCODE_GO_API_KEY"):
+        build_household_config(parse_config({**base_raw, "decisions": {"router": "gemini-decision-2"}}))
+
+    with pytest.raises(ValueError, match="decisions\\.local"):
+        build_household_config(parse_config({**base_raw, "decisions": {"router": "local"}}))
+
+    with caplog.at_level("WARNING"):
+        cfg_none = build_household_config(parse_config(base_raw))
+    assert cfg_none.brain is not None and cfg_none.brain._skill_router is None
+    assert cfg_none.brain.router_features == ()
+    assert cfg_none.brain.smoke_router_feature() == "router_none"
+    warn_msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("decision router: none" in msg and "OPENCODE_GO_API_KEY" in msg for msg in warn_msgs)
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        cfg_local = build_household_config(
+            parse_config({
+                **base_raw,
+                "decisions": {"local": {"url": "http://127.0.0.1:8001", "model": "qwen"}},
+            })
+        )
+    assert cfg_local.brain is not None and cfg_local.brain._skill_router is not None
+    assert cfg_local.brain.router_features == ("router_local", "router_timers", "router_lights")
+    assert cfg_local.brain.smoke_router_feature() is None
+    assert any(
+        "decision router: local qwen at 127.0.0.1:8001" in r.getMessage() and "none sent to hosted" in r.getMessage()
+        for r in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        cfg_off = build_household_config(parse_config({**base_raw, "decisions": {"router": "off"}}))
+    assert cfg_off.brain is not None and cfg_off.brain.router_features == ()
+    assert cfg_off.brain.smoke_router_feature() == "router_off"
+    assert any("decision router: off" in r.getMessage() for r in caplog.records)
+
+
+def test_local_backend_routes_private_guest_and_child_turns_without_calling_hosted(tmp_path: Path) -> None:
+    hosted = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
+    local = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
+    local_ep = {"url": "http://127.0.0.1:8001", "model": "qwen"}
+
+    # Adult normal turn uses hosted; private, guest, and child turns use local and NEVER call hosted.
+    _run_gateway_turns(
+        tmp_path / "both",
+        [
+            {"text": "roll a die"},
+            {"text": "roll a die", "privacy_hint": "private"},
+        ],
+        skills=_dice_registry(),
+        decision_client=hosted,
+        local_decision_client=local,
+        decisions_cfg={"router": "gemini-decision-2", "local": local_ep, "routes": []},
+        account="@alice:example.org",
+    )
+    assert len(hosted.calls) == 1
+    assert len(local.calls) == 1
+
+    hosted.calls.clear()
+    local.calls.clear()
+    for acct in ("@gus:example.org", "@sam:example.org"):
+        _run_gateway_turns(
+            tmp_path / acct.strip("@:").replace(":", "_"),
+            [{"text": "roll a die"}],
+            skills=_dice_registry(),
+            decision_client=hosted,
+            local_decision_client=local,
+            decisions_cfg={"router": "gemini-decision-2", "local": local_ep, "routes": []},
+            account=acct,
+        )
+    assert hosted.calls == []
+    assert len(local.calls) == 2
+
+    # When only hosted is configured (no local backend), private/guest/child turns never call hosted.
+    hosted_only = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
+    _run_gateway_turns(
+        tmp_path / "hosted_only",
+        [{"text": "roll a die", "privacy_hint": "private"}],
+        skills=_dice_registry(),
+        decision_client=hosted_only,
+        decisions_cfg={"router": "gemini-decision-2", "routes": []},
+        account="@alice:example.org",
+    )
+    assert hosted_only.calls == []
+
+
+def test_decisions_local_url_refuses_userinfo_and_brain_logs_host_port_only(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from dataclasses import replace
+
+    from household.config import DecisionsConfig, LLMEndpoint
+
+    base_raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "devices": [
+            {
+                "device_id": "hh-alice",
+                "token_sha256": _sha("alice-secret-token"),
+                "user": "Alice",
+                "ceiling": "adult",
+            },
+        ],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub-local"},
+        "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
+    }
+    for bad_url in (
+        "http://u:SECRETPW@127.0.0.1:8001",
+        "http://token@127.0.0.1:8001",
+        "http://@127.0.0.1:8001",
+    ):
+        with pytest.raises(ValueError, match="decisions\\.local\\.url") as exc_info:
+            parse_config({**base_raw, "decisions": {"local": {"url": bad_url, "model": "q"}}})
+        assert "SECRETPW" not in str(exc_info.value)
+
+    # Even if HouseholdConfig is constructed directly with a userinfo URL, startup logs only host and port.
+    cfg = parse_config(base_raw)
+    cfg = replace(cfg, decisions=DecisionsConfig(local=LLMEndpoint(url="http://u:SECRETPW@127.0.0.1:8001/v1", model="q")))
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        build_household_config(cfg)
+    assert "SECRETPW" not in caplog.text and "u:" not in caplog.text
+    assert any("decision router: local q at 127.0.0.1:8001" in r.getMessage() for r in caplog.records)
 

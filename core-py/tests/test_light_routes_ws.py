@@ -205,7 +205,8 @@ def test_decisions_routes_and_target_picker_config_validation() -> None:
         "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
     }
     default_cfg = parse_config(base).decisions
-    assert default_cfg.routes == ()
+    assert default_cfg.router == "auto"
+    assert default_cfg.routes == ("timers", "lights")
     assert default_cfg.target_picker == "model"
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2", "routes": ["lights", "lights"]}}).decisions.routes == ("lights",)
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2", "routes": ["timers", "lights"], "target_picker": "exact"}}).decisions.target_picker == "exact"

@@ -148,6 +148,101 @@ def test_the_household_backup_command_copies_the_existing_file_aside_with_a_time
     assert len(saved) == 1 and saved[0].read_text() == "hand-edited"
 
 
+def test_household_writes_decisions_default_preserves_explicit_and_manages_local(tmp_path):
+    import json
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+
+    # Fresh file gets router="auto" and routes=["timers", "lights"].
+    res, _ = _run_merge(tmp_path, cfg, envf, applied)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(cfg.read_text())["decisions"] == {"router": "auto", "routes": ["timers", "lights"]}
+
+    # Owner's explicit values in household.json survive re-apply when site didn't change decisions_router.
+    data = json.loads(cfg.read_text())
+    data["decisions"] = {"router": "off", "routes": ["timers"]}
+    cfg.write_text(json.dumps(data))
+    res2, _ = _run_merge(tmp_path, cfg, envf, applied)
+    assert res2.returncode == 0, res2.stderr
+    assert json.loads(cfg.read_text())["decisions"] == {"router": "off", "routes": ["timers"]}
+
+    # Setting decisions_local_* in site writes decisions.local; public URL is refused at plan validation.
+    res3, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_local_url="http://192.0.2.20:18090",
+                         decisions_local_model="qwen-d", decisions_local_api_key_env="LOCAL_DEC_KEY")
+    assert res3.returncode == 0, res3.stderr
+    assert json.loads(cfg.read_text())["decisions"]["local"] == {
+        "url": "http://192.0.2.20:18090", "model": "qwen-d", "api_key_env": "LOCAL_DEC_KEY",
+    }
+    from onmysayso_infra.setup import SetupError
+    with pytest.raises(SetupError, match="private network"):
+        _core_steps(tmp_path, decisions_local_url="https://public.example.com/v1", decisions_local_model="q")
+
+
+def test_household_decisions_site_change_never_silently_ignored_and_default_keeps_hand_edits(tmp_path):
+    """P1: changed site decisions_router/local settings apply or fail naming both; site default keeps owner's hand setting."""
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+
+    # Hand-set router="gemini-decision-2", site changes decisions_router="off" (with applied=auto and without applied):
+    # must fail naming both decisions_router and household.json, keeping household.json untouched.
+    for with_applied in (True, False):
+        if with_applied:
+            applied.write_text("decisions_router=auto\n")
+        elif applied.exists():
+            applied.unlink()
+        cfg.write_text(json.dumps({"decisions": {"router": "gemini-decision-2"}}))
+        res, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_router="off")
+        assert res.returncode != 0, "decisions_router=off must never be silently ignored"
+        out = res.stdout + res.stderr
+        assert "decisions_router" in out and "household.json" in out
+        assert json.loads(cfg.read_text())["decisions"]["router"] == "gemini-decision-2"
+
+    # Site default ("auto", unchanged) keeps owner's hand-set decisions.router and decisions.local.
+    applied.write_text("decisions_router=auto\ndecisions_local_url=none\ndecisions_local_model=none\ndecisions_local_api_key_env=none\n")
+    cfg.write_text(json.dumps({
+        "decisions": {"router": "off", "local": {"url": "http://127.0.0.1:8001", "model": "hand"}},
+    }))
+    res_keep, _ = _run_merge(tmp_path, cfg, envf, applied)
+    assert res_keep.returncode == 0, res_keep.stderr
+    assert json.loads(cfg.read_text())["decisions"]["router"] == "off"
+    assert json.loads(cfg.read_text())["decisions"]["local"] == {"url": "http://127.0.0.1:8001", "model": "hand"}
+
+    # Site setting decisions_local_* to a value disagreeing with hand-set decisions.local fails naming both.
+    res_loc_conflict, _ = _run_merge(
+        tmp_path, cfg, envf, applied,
+        decisions_local_url="http://192.0.2.20:18090", decisions_local_model="qwen-d",
+    )
+    assert res_loc_conflict.returncode != 0
+    out_loc = res_loc_conflict.stdout + res_loc_conflict.stderr
+    assert "decisions_local_url" in out_loc and "household.json" in out_loc
+
+    # Site removing decisions_local_url ("none") after applying one fails naming both if household.json was hand-edited.
+    cfg.write_text(json.dumps({"decisions": {"router": "auto"}}))
+    res_set, inputs_set = _run_merge(
+        tmp_path, cfg, envf, applied,
+        decisions_local_url="http://192.0.2.20:18090", decisions_local_model="qwen-d",
+        decisions_local_api_key_env="LOCAL_DEC_KEY",
+    )
+    assert res_set.returncode == 0, res_set.stderr
+    applied.write_text(inputs_set)
+    hand = json.loads(cfg.read_text())
+    hand["decisions"]["local"]["url"] = "http://127.0.0.1:9999"
+    cfg.write_text(json.dumps(hand))
+    res_rm_conflict, _ = _run_merge(tmp_path, cfg, envf, applied)
+    assert res_rm_conflict.returncode != 0
+    out_rm = res_rm_conflict.stdout + res_rm_conflict.stderr
+    assert "decisions_local_url" in out_rm and "household.json" in out_rm
+
+    # When household.json matches applied, removing decisions_local_url removes decisions.local cleanly.
+    hand["decisions"]["local"]["url"] = "http://192.0.2.20:18090"
+    cfg.write_text(json.dumps(hand))
+    res_rm_ok, _ = _run_merge(tmp_path, cfg, envf, applied)
+    assert res_rm_ok.returncode == 0, res_rm_ok.stderr
+    assert "local" not in json.loads(cfg.read_text())["decisions"]
+
+
 def test_regenerating_the_household_file_keeps_hand_edits_and_other_devices_and_only_owns_its_own_keys(tmp_path):
     import json
     import subprocess
@@ -1007,3 +1102,24 @@ def test_a_hand_set_home_assistant_url_survives_naming_a_token_then_none_then_th
         assert res.returncode == 0, res.stderr
         applied.write_text(inputs)
         assert json.loads(cfg.read_text())["ha"]["url"] == "http://real-ha:8123", name
+
+
+def test_household_refuses_a_local_decision_key_with_no_local_endpoint(tmp_path):
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    cfg.write_text("{}")
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_local_api_key_env="LOCAL_KEY")
+    assert res.returncode != 0 and "decisions_local_url" in res.stdout + res.stderr
+    assert cfg.read_text() == "{}"
+
+
+def test_household_takes_a_local_decision_key_only_with_a_site_endpoint(tmp_path):
+    import json
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+    before = json.dumps({"decisions": {"local": {"url": "http://127.0.0.1:8001", "model": "hand"}}})
+    cfg.write_text(before)
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_local_api_key_env="LOCAL_KEY")
+    assert res.returncode != 0 and "household.json" in res.stdout + res.stderr
+    assert cfg.read_text() == before

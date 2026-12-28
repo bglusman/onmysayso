@@ -69,10 +69,24 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
         if k.key == "llm_url" and not _local_endpoint(str(v)) and not variables.get("llm_remote_ok"):
             raise SetupError(f"{cid}: llm_url points outside this machine and the private network, and the core sends EVERY turn there, including private, off-the-record and guest turns. "
                              "If that is really what you want, set llm_remote_ok = true in the site file.")
+        if k.key == "decisions_local_url" and v != "none":
+            if type_problem("url", (), v):
+                raise SetupError(f"{cid}: setting 'decisions_local_url' is not a valid url")
+            if not _local_endpoint(str(v)):
+                raise SetupError(f"{cid}: decisions_local_url must be on this machine or a private network")
+            u = urlsplit(str(v))
+            if u.username or u.password or u.query or u.fragment:
+                raise SetupError(f"{cid}: setting 'decisions_local_url' may not carry credentials, a query string or a fragment")
         if k.type == "url":
             u = urlsplit(str(v))
             if u.username or u.password or u.query or u.fragment:
                 raise SetupError(f"{cid}: setting {k.key!r} may not carry credentials, a query string or a fragment (they would be written to files other users can read)")
+    if cid == "core":
+        d_url, d_model = variables.get("decisions_local_url", "none"), variables.get("decisions_local_model", "none")
+        if (d_url == "none") != (d_model == "none"):
+            raise SetupError("core: decisions_local_url and decisions_local_model must both be set or both be none")
+        if variables.get("decisions_router") == "local" and d_url == "none":
+            raise SetupError("core: decisions_router='local' requires decisions_local_url and decisions_local_model")
 
 
 def listens(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[str]:
