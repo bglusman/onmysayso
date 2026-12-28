@@ -122,4 +122,117 @@ module Voice {
     assert HouseholdCaps <= All - HighHarm;
     assert ChildCaps < All;
   }
+
+  // ------------------------------------------------------------------------------------------- orthogonal room policy
+  // Models the satellite-side policy (apps/esphome-satellite/src/esphome_satellite/config.py and
+  // apps/local-satellite/src/local_satellite/session.py):
+  //   - RoomKind (Private | Shared) is orthogonal to whether enrolled people are recognized.
+  //   - RecordingConsent is orthogonal to RoomKind (both rooms require consent; Shared additionally requires everyone).
+  //   - SpeakerTier gives each person/turn its own ceiling; unknown voices get unknownCeiling.
+  //   - isChild on a person restricts them to ChildTier/RESTRICTED independent of enrollment state.
+  datatype RoomKind = PrivateRoom | SharedRoom
+  datatype SpeakerTier = AdultTier | TeenTier | ChildTier | UnknownTier
+  datatype RecordingConsent = ConsentOff | ConsentOn
+  datatype PersonEntry = PersonEntry(enrolled: bool, hasRole: bool, role: SpeakerTier, isChild: bool)
+  datatype RoomCfg = RoomCfg(kind: RoomKind, consent: RecordingConsent, hasPeople: bool, unknownCeiling: SpeakerTier)
+  datatype RoomTurn = RoomTurn(recognized: bool, person: Option<PersonEntry>, recordingRequested: bool,
+                               recordingEveryone: bool)
+
+  function RoomKindName(k: RoomKind): string {
+    match k case PrivateRoom => "private" case SharedRoom => "shared"
+  }
+
+  function SpeakerTierName(t: SpeakerTier): string {
+    match t
+    case AdultTier => "adult"
+    case TeenTier => "teen"
+    case ChildTier => "restricted"
+    case UnknownTier => "restricted"
+  }
+
+  function SpeakerTierRank(t: SpeakerTier): nat {
+    match t
+    case AdultTier => 2
+    case TeenTier => 1
+    case ChildTier => 0
+    case UnknownTier => 0
+  }
+
+  function RoomSpeakerCeiling(rc: RoomCfg, t: RoomTurn): SpeakerTier {
+    if !rc.hasPeople then
+      if rc.kind == PrivateRoom then AdultTier else UnknownTier
+    else if !t.recognized || t.person.None? then
+      rc.unknownCeiling
+    else
+      var p := t.person.v;
+      if p.isChild then ChildTier
+      else if p.hasRole then p.role
+      else if p.enrolled then AdultTier
+      else UnknownTier
+  }
+
+  function RoomRecordingActive(rc: RoomCfg, t: RoomTurn): bool {
+    t.recordingRequested && rc.consent == ConsentOn && (rc.kind == PrivateRoom || t.recordingEveryone)
+  }
+
+  // (a) Enrolled adults can be recognized with adult ceiling in Shared rooms (RoomKind != disabling speaker ID).
+  lemma EnrolledAdultRecognizedInShared(rc: RoomCfg, t: RoomTurn)
+    requires rc.kind == SharedRoom && rc.hasPeople
+    requires t.recognized && t.person.Some?
+    requires t.person.v.enrolled && (!t.person.v.hasRole || t.person.v.role == AdultTier) && !t.person.v.isChild
+    ensures RoomSpeakerCeiling(rc, t) == AdultTier
+  {
+  }
+
+  // (b) Unknown or unrecognized voices are always capped at the configured unknown ceiling (never blindly AdultTier).
+  lemma UnknownVoiceCappedAtConfiguredUnknownTier(rc: RoomCfg, t: RoomTurn)
+    requires rc.hasPeople && (!t.recognized || t.person.None?)
+    ensures RoomSpeakerCeiling(rc, t) == rc.unknownCeiling
+    ensures SpeakerTierRank(RoomSpeakerCeiling(rc, t)) <= SpeakerTierRank(rc.unknownCeiling)
+  {
+  }
+
+  // (c) RecordingConsent is independent of RoomKind: without consent nothing records in any room,
+  //     SharedRoom additionally requires everyone mode, and PrivateRoom records with consent regardless of everyone.
+  lemma RecordingConsentIndependentOfRoomKind(rc: RoomCfg, t: RoomTurn)
+    ensures rc.consent == ConsentOff ==> !RoomRecordingActive(rc, t)
+    ensures rc.kind == SharedRoom && !t.recordingEveryone ==> !RoomRecordingActive(rc, t)
+    ensures rc.kind == PrivateRoom && t.recordingRequested && rc.consent == ConsentOn ==> RoomRecordingActive(rc, t)
+    ensures t.recordingRequested && rc.consent == ConsentOn && t.recordingEveryone ==> RoomRecordingActive(rc, t)
+  {
+  }
+
+  // (d) isChild restricts a person to rank 0 (RESTRICTED) regardless of enrollment state or declared role.
+  lemma ChildAlwaysRestrictedIndependentOfEnrollment(rc: RoomCfg, t: RoomTurn)
+    requires rc.hasPeople && t.recognized && t.person.Some? && t.person.v.isChild
+    ensures RoomSpeakerCeiling(rc, t) == ChildTier
+    ensures SpeakerTierRank(RoomSpeakerCeiling(rc, t)) == 0
+  {
+  }
+
+  lemma Witness_RoomPolicy()
+    // Enrolled adult in Shared room with ConsentOff is recognized as AdultTier and not recorded.
+    ensures RoomSpeakerCeiling(RoomCfg(SharedRoom, ConsentOff, true, UnknownTier),
+                               RoomTurn(true, Some(PersonEntry(true, true, AdultTier, false)), true, true)) == AdultTier
+    ensures !RoomRecordingActive(RoomCfg(SharedRoom, ConsentOff, true, UnknownTier),
+                                 RoomTurn(true, Some(PersonEntry(true, true, AdultTier, false)), true, true))
+    // Unknown voice in Private room is capped at UnknownTier (not AdultTier).
+    ensures RoomSpeakerCeiling(RoomCfg(PrivateRoom, ConsentOn, true, UnknownTier),
+                               RoomTurn(false, None, true, false)) == UnknownTier
+    // Unrecognized voice on an enrolled adult's account is still capped at UnknownTier.
+    ensures RoomSpeakerCeiling(RoomCfg(SharedRoom, ConsentOff, true, UnknownTier),
+                               RoomTurn(false, Some(PersonEntry(true, true, AdultTier, false)), false, false)) == UnknownTier
+    // RecordingConsent allows recording in both Private (even without everyone) and Shared (everyone) rooms.
+    ensures RoomRecordingActive(RoomCfg(PrivateRoom, ConsentOn, true, UnknownTier),
+                                RoomTurn(true, Some(PersonEntry(true, true, AdultTier, false)), true, false))
+    ensures RoomRecordingActive(RoomCfg(SharedRoom, ConsentOn, true, UnknownTier),
+                                RoomTurn(true, Some(PersonEntry(true, true, AdultTier, false)), true, true))
+    // Shared room with ConsentOn but without everyone refuses recording.
+    ensures !RoomRecordingActive(RoomCfg(SharedRoom, ConsentOn, true, UnknownTier),
+                                 RoomTurn(true, Some(PersonEntry(true, true, AdultTier, false)), true, false))
+    // Enrolled child is still ChildTier even when role == AdultTier.
+    ensures RoomSpeakerCeiling(RoomCfg(SharedRoom, ConsentOff, true, AdultTier),
+                               RoomTurn(true, Some(PersonEntry(true, true, AdultTier, true)), false, false)) == ChildTier
+  {
+  }
 }

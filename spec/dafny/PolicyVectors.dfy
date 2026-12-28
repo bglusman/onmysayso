@@ -336,7 +336,101 @@ module PolicyVectors {
       [VoiceVector(J.Id("va_o", m * 30 + k), cfg, FactsAt(k))] + VoiceOthers(m, k + 5)
   }
 
+  // ------------------------------------------------------------------------------------------- room policy
+  const RoomKinds: seq<V.RoomKind> := [V.PrivateRoom, V.SharedRoom]
+  const Consents: seq<V.RecordingConsent> := [V.ConsentOff, V.ConsentOn]
+  // ChildTier and UnknownTier both serialize to "restricted" (rank 0), so enumerate the 3 distinct tiers.
+  const SpeakerTiers: seq<V.SpeakerTier> := [V.AdultTier, V.TeenTier, V.ChildTier]
+
+  // 7 person states:
+  // none, enrolled adult, enrolled teen, enrolled child, enrolled adult-role with isChild,
+  // unenrolled newcomer with no role, unenrolled newcomer with learned adult role.
+  const RoomPeople: seq<V.Option<V.PersonEntry>> := [
+    V.None,
+    V.Some(V.PersonEntry(true, true, V.AdultTier, false)),
+    V.Some(V.PersonEntry(true, true, V.TeenTier, false)),
+    V.Some(V.PersonEntry(true, true, V.ChildTier, false)),
+    V.Some(V.PersonEntry(true, true, V.AdultTier, true)),
+    V.Some(V.PersonEntry(false, false, V.UnknownTier, false)),
+    V.Some(V.PersonEntry(false, true, V.AdultTier, false))
+  ]
+
+  function PersonJson(o: V.Option<V.PersonEntry>): string {
+    if o.None? then J.Null()
+    else J.Obj([
+      J.Field("enrolled", J.Bool(o.v.enrolled)),
+      J.Field("has_role", J.Bool(o.v.hasRole)),
+      J.Field("role", J.Quote(V.SpeakerTierName(o.v.role))),
+      J.Field("is_child", J.Bool(o.v.isChild))
+    ])
+  }
+
+  // Independent axes: room_kind (2) x consent (2) x has_people (2) x unknown_ceiling (3)
+  //                   x person (7) x recognized (2) x recording_requested (2) x recording_everyone (2) = 1344
+  // (To keep vector count compact, we enumerate all 2*2*2*3*7*2*2 = 672 combinations of
+  //  room_kind x consent x has_people x unknown_ceiling x person x rec_pair(req,ev) — with recognized
+  //  varying independently via a separate slice below.)
+  function RoomPolicyBaseAt(idx: nat): string requires idx < 2 * 2 * 2 * 3 * 7 * 4 {
+    var k := idx % 2;       var r1 := idx / 2;
+    var c := r1 % 2;        var r2 := r1 / 2;
+    var hp := r2 % 2;       var r3 := r2 / 2;
+    var uc := r3 % 3;       var r4 := r3 / 3;
+    var p := r4 % 7;        var rec := r4 / 7;
+    var req := (rec % 2) == 1;
+    var ev := (rec / 2) == 1;
+    var rc := V.RoomCfg(RoomKinds[k], Consents[c], hp == 1, SpeakerTiers[uc]);
+    var rt := V.RoomTurn(RoomPeople[p].Some?, RoomPeople[p], req, ev);
+    var ceil := V.RoomSpeakerCeiling(rc, rt);
+    J.Obj([
+      J.Field("kind", J.Quote("room_policy")),
+      J.Field("id", J.Quote(J.Id("rp_", idx))),
+      J.Field("input", J.Obj([
+        J.Field("room_kind", J.Quote(V.RoomKindName(rc.kind))),
+        J.Field("consent", J.Bool(rc.consent == V.ConsentOn)),
+        J.Field("has_people", J.Bool(rc.hasPeople)),
+        J.Field("unknown_ceiling", J.Quote(V.SpeakerTierName(rc.unknownCeiling))),
+        J.Field("recognized", J.Bool(rt.recognized)),
+        J.Field("person", PersonJson(rt.person)),
+        J.Field("recording_requested", J.Bool(rt.recordingRequested)),
+        J.Field("recording_everyone", J.Bool(rt.recordingEveryone))])),
+      J.Field("expected", J.Obj([
+        J.Field("ceiling", J.Quote(V.SpeakerTierName(ceil))),
+        J.Field("ceiling_rank", J.NatToString(V.SpeakerTierRank(ceil))),
+        J.Field("recording_active", J.Bool(V.RoomRecordingActive(rc, rt)))]))])
+  }
+
+  // Unrecognized voice on a real person's account: room_kind (2) x unknown_ceiling (3) x person (6 non-none) = 36
+  function RoomPolicyUnrecAt(idx: nat): string requires idx < 2 * 3 * 6 {
+    var k := idx % 2;       var r1 := idx / 2;
+    var uc := r1 % 3;       var p := (r1 / 3) + 1;
+    var rc := V.RoomCfg(RoomKinds[k], V.ConsentOff, true, SpeakerTiers[uc]);
+    var rt := V.RoomTurn(false, RoomPeople[p], false, false);
+    var ceil := V.RoomSpeakerCeiling(rc, rt);
+    J.Obj([
+      J.Field("kind", J.Quote("room_policy")),
+      J.Field("id", J.Quote(J.Id("rpu_", idx))),
+      J.Field("input", J.Obj([
+        J.Field("room_kind", J.Quote(V.RoomKindName(rc.kind))),
+        J.Field("consent", J.Bool(false)),
+        J.Field("has_people", J.Bool(true)),
+        J.Field("unknown_ceiling", J.Quote(V.SpeakerTierName(rc.unknownCeiling))),
+        J.Field("recognized", J.Bool(false)),
+        J.Field("person", PersonJson(rt.person)),
+        J.Field("recording_requested", J.Bool(false)),
+        J.Field("recording_everyone", J.Bool(false))])),
+      J.Field("expected", J.Obj([
+        J.Field("ceiling", J.Quote(V.SpeakerTierName(ceil))),
+        J.Field("ceiling_rank", J.NatToString(V.SpeakerTierRank(ceil))),
+        J.Field("recording_active", J.Bool(false))]))])
+  }
+
+  function RoomPolicyVectors(i: nat): seq<string> requires i <= 708 decreases 708 - i {
+    if i == 708 then []
+    else [if i < 672 then RoomPolicyBaseAt(i) else RoomPolicyUnrecAt(i - 672)] + RoomPolicyVectors(i + 1)
+  }
+
   function Vectors(): seq<string> {
     TurnVectors(0) + AttestedVectors(0) + ResolveVectors(0) + HomeVectors(0) + VoiceEnforce(0, 0) + VoiceOthers(0, 0)
+      + RoomPolicyVectors(0)
   }
 }

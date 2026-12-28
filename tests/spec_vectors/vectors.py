@@ -18,6 +18,7 @@ KINDS = (
     "reauth",
     "turn_decision",
     "voice_access",
+    "room_policy",
     "attested_caps",
     "gateway_resolve",
     "home_request",
