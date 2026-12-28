@@ -553,6 +553,16 @@ def test_a_radio_station_is_turned_down_where_there_is_none(backend: str) -> Non
     assert type(out) is Untried and "radio" in out and ha.posts == []
 
 
+@pytest.mark.parametrize(("arriving", "plays"), [("No input connected", True), ("Dolby Digital Plus 5.1", False), (None, False)])
+def test_a_soundbar_left_on_the_tv_input_with_nothing_arriving_is_free(arriving, plays):
+    t, ha = tool()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    if arriving is not None:
+        ha.states["sensor." + SOUNDBAR.split(".")[1] + "_audio_input_format"] = {"state": arriving, "attributes": {}}
+    said = t.run({"action": "pause"})
+    assert ("line input" not in said) is plays and bool(ha.posts) is plays
+
+
 def test_a_stream_that_needs_a_login_is_replaced_by_the_sessions_own_address_for_players():
     client = AbsClient("http://abs.invalid:13378", "t", "lib1")
     client._call = lambda *a, **k: {"id": "0f8fad5b-d9cb-469f-a165-70867728950e", "currentTime": 4000, "audioTracks": [

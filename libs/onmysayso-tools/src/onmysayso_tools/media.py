@@ -234,7 +234,7 @@ class MediaTool:
             return resolved
         room, entity = resolved
         try:
-            if action != "now_playing" and external_input(self._state(entity)):
+            if action != "now_playing" and self._someone_elses(entity):
                 return Failed(f"refused: the {room} speaker is playing from a TV or line input, so I left it alone",
                               "that speaker is playing from a TV or line input, so I left it alone")
             if action == "play":
@@ -323,6 +323,20 @@ class MediaTool:
     def _state(self, entity: str) -> dict[str, Any]:
         st = self.ha.state(entity)
         return st if isinstance(st, dict) else {}
+
+    def _someone_elses(self, entity: str) -> bool:
+        """Is the speaker on a TV or line input that somebody is using? A soundbar stays switched to the TV after the TV is
+        off and says it is playing it. Where it also says what arrives on that input, nothing arriving means it is free."""
+        state = self._state(entity)
+        if not external_input(state):
+            return False
+        if str((state.get("attributes") or {}).get("source") or "").strip().lower() != "tv":
+            return True
+        try:
+            arriving = self.ha.state(f"sensor.{entity.split('.', 1)[-1]}_audio_input_format")
+        except (HaError, AllowlistError):
+            return True  # it cannot be told: left alone
+        return not (isinstance(arriving, dict) and str(arriving.get("state")).strip().lower() == "no input connected")
 
     def _done(self, text: str) -> str:
         """The result of an action the speaker took. Every other text of this tool is a failure, a question or a look."""
