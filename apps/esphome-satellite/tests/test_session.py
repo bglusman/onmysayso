@@ -764,3 +764,47 @@ async def test_wake_words_switched_off_by_somebody_while_it_runs_stay_off():
         await asyncio.sleep(0.4)
         assert dev.words == []
     assert dev.words == []
+
+
+def _sources(seen: list) -> Brain:
+    """A brain that notes what the voice loop tells it each turn followed; "" when it is told nothing, and so judges nothing."""
+
+    class Who(Brain):
+        accepts_turn_source = True
+
+        async def reply(self, text, history, access, turn_source: str = ""):
+            seen.append((text, turn_source))
+            return "Yes."
+
+    return Who()
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_only_what_the_button_was_pressed_for_skips_the_check(barge_in):
+    """The core judges "wake" and "followup" turns and no other: a press is deliberate, what follows the reply is not."""
+    dev, seen = FakeDevice(), []
+    stt = Stt("one", "two", "three")
+    async with running(dev, stt, brain=_sources(seen), listening={"barge_in": barge_in}) as s:
+        await dev.wake(None)  # the button
+        await dev.say(SPEECH)
+        await until(lambda: dev.runs == 2 or (barge_in and s.transport.phase is Phase.LISTENING and len(seen) == 1))
+        await dev.say(SPEECH)
+        await until(lambda: len(seen) == 2)
+        await until(lambda: dev.state == "IDLE")
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: len(seen) == 3)
+        assert [source for _, source in seen] == ["", "followup", "wake"]
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_a_noise_after_a_press_leaves_the_press_still_waiting(barge_in):
+    dev, seen = FakeDevice(speed=20), []
+    async with running(dev, Stt("", "what time is it"), brain=_sources(seen),
+                       listening={"barge_in": barge_in, "listen_s": 8.0}) as s:
+        await dev.wake(None)
+        await dev.say(SPEECH)  # heard as nothing
+        await until(lambda: dev.state == "STREAMING_MICROPHONE" and s.transport.phase is Phase.LISTENING)
+        await dev.say(SPEECH)
+        await until(lambda: len(seen) == 1)
+        assert seen == [("what time is it", "")]

@@ -81,6 +81,7 @@ class EspTransport(Transport):
         self._going_on = False  # the next run is a follow-up, not a new conversation
         self._refusal: asyncio.TimerHandle | None = None
         self._asked = False  # this listening was asked for by the wake word or the button
+        self._pressed = False  # it was asked for by the button
         self._began = float("-inf")
         self._deadline: asyncio.TimerHandle | None = None
         self._carry, self._speech, self._spoke = b"", 0, False
@@ -100,7 +101,11 @@ class EspTransport(Transport):
 
     @property
     def turn_source(self) -> str:
-        """Whether this utterance followed a wake word/button press or follow-up listening."""
+        """What this utterance followed: its button, a wake word, or follow-up listening. A button press is deliberate, so it
+        is reported as ``engaged``, which the voice loop leaves out, so the core never asks whether it was meant for it.
+        That holds until something is said back: what is heard after a reply is a follow-up like any other."""
+        if self._pressed:
+            return "engaged"
         return "wake" if self._asked else "followup"
 
     # -- Transport ---------------------------------------------------------------------------------------------------------
@@ -298,6 +303,8 @@ class EspTransport(Transport):
     def turn_started(self) -> None:
         self._turns += 1
         self._cancelled, self.outcome = False, None
+        if self._said:  # something was said back already: this is what follows it, not what the button was pressed for
+            self._pressed = False
         self._said = False
         if self.phase is Phase.LISTENING:
             if self._live:
@@ -384,6 +391,8 @@ class EspTransport(Transport):
         if not again:
             self._heard_until = time.monotonic() + self._listen_s
         self._asked = wake_word is not None or not self._going_on
+        if not again:  # a microphone opened again after a noise is still waiting for what the button was pressed for
+            self._pressed = self._asked and wake_word is None
         self._going_on, self._routing.identity = False, self.speaker.identity
         # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
         self._live = self._barge_in and self.device.can_listen_while_playing and self.playback_mode() == "off"
