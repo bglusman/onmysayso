@@ -14,6 +14,7 @@ takes, plus ``--config PATH`` for real in-process household turns.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -83,11 +84,15 @@ def main(argv: list[str] | None = None) -> int:
             print("configuration has problems")
         return 1
     if a.check:
-        problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
-        for problem in problems:
-            print(f"PROBLEM {problem}", file=sys.stderr)
-        print("configuration has problems" if problems else "configuration valid")
-        return 1 if problems else 0
+        try:
+            problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
+            for problem in problems:
+                print(f"PROBLEM {problem}", file=sys.stderr)
+            print("configuration has problems" if problems else "configuration valid")
+            return 1 if problems else 0
+        finally:
+            if cfg.brain is not None:
+                asyncio.run(cfg.brain.shutdown())
     uvicorn.run(create_app(cfg), host=a.host, port=a.port, access_log=False, log_level="warning", ws_max_size=MAX_WS_BYTES,
                 ssl_certfile=a.tls_cert, ssl_keyfile=a.tls_key,
                 # Only a proxy on this machine is believed about who connects and whether that was encrypted.
