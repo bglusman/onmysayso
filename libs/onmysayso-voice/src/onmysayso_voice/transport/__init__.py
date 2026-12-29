@@ -6,9 +6,9 @@ from onmysayso_voice.transport.policy import BargeIn, MuteWhilePlaying, Playback
 from onmysayso_voice.transport.segment import EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
 from onmysayso_voice.transport.wake_gate import (
-    LISTENING_MODES, TranscriptWakeDetector, WakeDetector, WakeGate, WakeMatch,
+    LISTENING_MODES, TranscriptWakeDetector, WakeDetector, WakeGate, WakeMatch, is_closer,
 )
 
-__all__ = ["LISTENING_MODES", "TranscriptWakeDetector", "WakeDetector", "WakeGate", "WakeMatch", "BargeIn", "Brain", "EnergyVad", "MuteWhilePlaying", "PlaybackPolicy", "SAMPLE_RATE", "Segmenter", "Speaker",
+__all__ = ["LISTENING_MODES", "TranscriptWakeDetector", "WakeDetector", "WakeGate", "WakeMatch", "is_closer", "BargeIn", "Brain", "EnergyVad", "MuteWhilePlaying", "PlaybackPolicy", "SAMPLE_RATE", "Segmenter", "Speaker",
            "SpeakerStream", "Synthesizer", "Transcriber", "Transport", "TurnCheck", "TurnChecker", "VoiceActivity",
            "VoiceCore", "VoiceId", "access_for", "ceiling_for", "count_real_words"]

@@ -210,11 +210,13 @@ class WakeGate:
         self.counts["mode_changes"] += changed
         log.info("wake_gate mode=%s changed=%s mode_changes=%d", mode, changed, self.counts["mode_changes"])
 
-    def open_window(self, identity: str, seconds: float) -> None:
+    def open_window(self, identity: str, seconds: float, *, woke: bool = False) -> None:
         """A short conversation window for ``identity`` without a wake phrase (the assistant spoke first: a timer is due,
         and "snooze" or "stop" should work). Never shortens a window already open; no effect in ``always`` mode."""
         if self._mode == WAKE_WORD and seconds > 0:
             self._open_until[identity] = max(self._open_until.get(identity, 0.0), self._clock() + seconds)
+            if woke:  # the wake model heard them: what comes next counts as said after a wake word
+                self._after_bare_wake.add(identity)
 
     def hand_over(self, old: str, new: str) -> None:
         """The conversation at one microphone goes on with another person."""

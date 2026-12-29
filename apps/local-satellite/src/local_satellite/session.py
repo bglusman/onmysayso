@@ -17,7 +17,7 @@ from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
-    BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate,
+    BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate, WakeMatch, is_closer,
 )
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_dirs, recording_env
 from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
@@ -36,6 +36,28 @@ SETTLE_MS = 500  # an echo canceller needs the start of a reply to adapt: speech
 REFUSED_RETRY_S = 60.0
 OWN_VOICE_MAX_S = 600.0  # longer than any reply, whose end is always reported: this only bounds a bug
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
+
+
+GARBLED_WORDS, WOKEN_S = 5, 15.0  # "okay say so" written as "one might say so"
+
+
+class _AfterWake(TranscriptWakeDetector):
+    """With the wake model trusted: a few words right after it that are nearly a phrase were the phrase, badly written down."""
+
+    def __init__(self, phrases: tuple[str, ...], session: Session) -> None:
+        super().__init__(phrases)
+        self._said, self._session = phrases, session
+
+    def detect(self, text: str, pcm: bytes) -> WakeMatch | None:
+        woken, self._session._woken = self._session._woken, 0.0
+        if (match := super().detect(text, pcm)) is not None or not woken or time.monotonic() - woken > WOKEN_S:
+            return match
+        words = "".join(c for c in text.lower() if c.isalnum() or c.isspace()).split()
+        if not words or len(words) > GARBLED_WORDS or is_closer(text):
+            return None
+        # "okay say so" written as "one might say so" still ends "say so". One word is not enough: "call the librarian".
+        ends = any(len(phrase := p.split()) >= 2 and words[-2:] == phrase[-2:] for p in self._said)
+        return WakeMatch("") if ends else None
 
 
 class SileroFrames:
@@ -115,7 +137,9 @@ class Session:
             vad_factory = lambda: SileroFrames(silero)
         if spotter is None:
             spotter = build_spotter(cfg)
-        self.wake_gate = WakeGate(TranscriptWakeDetector(cfg.phrases), mode="always" if cfg.wake == "off" else "wake_word",
+        self._woken = 0.0  # when the wake model last fired, until what was said then has been looked at
+        detector = _AfterWake(cfg.phrases, self) if cfg.trust_wake else TranscriptWakeDetector(cfg.phrases)
+        self.wake_gate = WakeGate(detector, mode="always" if cfg.wake == "off" else "wake_word",
                                   idle_s=cfg.idle_s, switchable=False)  # only the config file decides
         self._talking: tuple[int, float] | None = None  # (phrases heard so far, when this conversation began)
         self.gate = MicGate(spotter, vad_factory().is_speech, engaged=self.in_conversation, on_wake=self._woke)
@@ -179,6 +203,9 @@ class Session:
         return self._playing or self._turns > 0
 
     def _woke(self) -> None:
+        if self.cfg.trust_wake:  # open the conversation now: the transcript need not repeat the phrase
+            self._woken = time.monotonic()
+            self.wake_gate.open_window(self.cfg.account, self.cfg.idle_s, woke=True)
         if self._tone is not None:
             self.transport.tone(self._tone)
         self._on_change()

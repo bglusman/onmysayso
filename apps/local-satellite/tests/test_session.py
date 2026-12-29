@@ -515,3 +515,36 @@ def test_the_installers_debug_audio_setting_records_everyone_but_consent_stays_i
     env = recording_env(cfg.recording, {"ONMYSAYSO_DEBUG_AUDIO": "everyone", "ONMYSAYSO_DEBUG_AUDIO_DIR": "/var/x"})
     assert (env["ONMYSAYSO_RAW_AUDIO_DIR"], env["ONMYSAYSO_RAW_AUDIO_ACCOUNT"]) == ("/var/x", "*")
     assert "ONMYSAYSO_RAW_AUDIO_DIR" not in recording_env(cfg.recording, {"ONMYSAYSO_DEBUG_AUDIO": "off"})
+
+
+@pytest.mark.parametrize(("heard", "trust", "asked"), [
+    ("One might say so, what time is it", True, ["One might say so, what time is it"]),
+    ("what time is it", True, ["what time is it"]),
+    ("what time is it", False, []),
+])
+async def test_a_trusted_wake_takes_what_follows_however_the_phrase_was_written(heard, trust, asked):
+    cfg = config(listening={"trust_wake_model": trust, "phrases": ["okay say so"]})
+    async with Running(FakeRoom(), cfg, stt=Stt(heard)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.stt.heard) == 1)
+        await until(lambda: r.brain.asked == asked, 8)
+
+
+async def test_a_trusted_wake_treats_a_garbled_phrase_alone_as_the_phrase():
+    cfg = config(listening={"trust_wake_model": True, "phrases": ["okay say so"]})
+    async with Running(FakeRoom(), cfg, stt=Stt("One might say so.", "what time is it")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: r.tts.said and not r.s._playing, 12)
+        await asyncio.sleep(0.5)
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked == ["what time is it"], 8)
+
+
+@pytest.mark.parametrize("said", ["Okay, stop.", "Okay, that's all.", "Hey, play radio.", "Call the librarian."])
+async def test_a_trusted_wake_never_takes_a_request_for_the_phrase(said):
+    cfg = config(listening={"trust_wake_model": True, "phrases": ["okay say so", "hey say so", "hey librarian"]})
+    async with Running(FakeRoom(), cfg, stt=Stt(said)) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.stt.heard) == 1)
+        await until(lambda: r.brain.asked == [said] or r.s.state_line().startswith("ASLEEP"), 8)
+        assert "Yes?" not in r.tts.said

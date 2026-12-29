@@ -680,3 +680,15 @@ def test_a_closer_said_more_than_once_closes_the_window_like_one(said):
     g.open_window("a", 30)
     assert g.admit("a", said, b"").action == "closed"
     assert g.admit("a", "what time is it", b"").action == "drop"
+
+
+def test_a_window_opened_by_the_wake_model_counts_as_said_after_a_wake_word() -> None:
+    from onmysayso_voice.transport.wake_gate import TranscriptWakeDetector, WakeGate
+
+    heard = WakeGate(TranscriptWakeDetector(("okay say so",)), mode="wake_word")
+    heard.open_window("a", 10.0, woke=True)
+    assert heard.admit("a", "what time is it", b"").kind == "wake"
+    assert heard.admit("a", "and tomorrow", b"").kind == "followup"  # once only
+    timer = WakeGate(TranscriptWakeDetector(("okay say so",)), mode="wake_word")
+    timer.open_window("a", 10.0)  # the assistant spoke first
+    assert timer.admit("a", "snooze it", b"").kind == "followup"

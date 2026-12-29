@@ -32,7 +32,7 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
-    "listening": {"wake", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
+    "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
                   "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
@@ -83,6 +83,7 @@ class Config:
     ignore_apps: tuple[str, ...]  # apps that may use one without that, by name
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
     recording: RecordingSettings = field(default_factory=RecordingSettings)
+    trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -154,6 +155,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     score = number(listening, "score", "[listening] score", 2.0, float, errors, positive=True)
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
+    trust = flag(listening, "trust_wake_model", "[listening] trust_wake_model", False, errors)
     turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
     calls = flag(listening, "yield_to_calls", "[listening] yield_to_calls", True, errors)
     raw_ignored = listening.get("ignore_apps", [])
@@ -187,7 +189,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
-        ignore_apps=ignored, turn_detector=turn_detector, recording=recording)
+        ignore_apps=ignored, turn_detector=turn_detector, recording=recording, trust_wake=trust)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:
