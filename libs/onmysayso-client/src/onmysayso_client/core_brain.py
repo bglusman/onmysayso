@@ -135,6 +135,8 @@ class _CoreClient:
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
+        self.last_flags: tuple[bool, bool] | None = (False, False)  # (game_active, program_running); None: older core
+        self._done_flags: tuple[bool, bool] | None = (False, False)
         self.last_routed: bool | None = None  # on smoke checks: whether the decision router handled the last turn
         self._done_routed: bool | None = None
         self.last_ignored = False  # the last completed turn was judged not addressed; stop follow-up listening
@@ -370,6 +372,10 @@ class _CoreClient:
                     self._done_routed = data["routed"]
                 if data.get("ignored") is True:
                     self._done_ignored = True
+                if "game_active" in data or "program_running" in data:
+                    self._done_flags = (data.get("game_active") is True, data.get("program_running") is True)
+                else:  # older core without flags: arm the countdown, but do not treat "stop" as core-bound after it
+                    self._done_flags = None
                 self._turn_q.put_nowait(data)
             return True
         if mtype == "notify":
@@ -472,6 +478,7 @@ class _CoreClient:
                                       turn_source=turn_source, privacy_hint=self._limit)
             self._done_verbatim = False
             self.last_verbatim = False
+            self._done_flags = self.last_flags = (False, False)
             self._done_routed = None
             self.last_routed = None
             self._done_ignored = False
@@ -521,6 +528,7 @@ class _CoreClient:
                         )
                         if reason == "complete":
                             self.last_verbatim = self._done_verbatim
+                            self.last_flags = self._done_flags
                             self.last_routed = self._done_routed
                             self.last_ignored = self._done_ignored
                             if self._listening_frame is not None and self._listening_frame[0] == turn_id:
@@ -709,6 +717,10 @@ class CoreBrain:
             return False
         flag, client.last_ignored = client.last_ignored, False
         return flag
+
+    def turn_flags(self, identity: str) -> tuple[bool, bool] | None:
+        client = self._clients.get(identity.strip().lower())
+        return client.last_flags if client is not None else (False, False)
 
     def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
         return self._last_turns.get(identity.strip().lower())

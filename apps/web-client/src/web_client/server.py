@@ -505,7 +505,10 @@ class Connection:
             if result:
                 await self.send_msg(m.ReplyText(turn_id, 0, result))
             self.reply_turn = None
-            await self.send_msg(m.ReplyDone(turn_id, "complete", verbatim=True if result else None))
+            tf = getattr(self.cfg.brain, "take_turn_flags", None)
+            ga, pr = tf(speaker.account, turn_id) if tf else (False, False)
+            await self.send_msg(m.ReplyDone(turn_id, "complete", verbatim=True if result else None,
+                                            game_active=bool(ga), program_running=bool(pr)))
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - timeout failures must not strand the client turn
@@ -563,11 +566,14 @@ class Connection:
             take_routed = getattr(self.cfg.brain, "take_routed", None) if self.smoke else None
             take_ignored = getattr(self.cfg.brain, "take_ignored", None)
             acct = speaker.account if speaker is not None else None
+            tf = getattr(self.cfg.brain, "take_turn_flags", None)
+            ga, pr = tf(acct, turn_id) if tf else (False, False)
             await self.send_msg(m.ReplyDone(
                 turn_id, "complete",
                 verbatim=True if verbatim and verbatim(acct, turn_id) else None,
                 routed=take_routed(acct, turn_id) if take_routed else None,
                 ignored=True if take_ignored and take_ignored(acct, turn_id) else None,
+                game_active=bool(ga), program_running=bool(pr),
             ))
         except (asyncio.CancelledError, ConnectionError):
             raise

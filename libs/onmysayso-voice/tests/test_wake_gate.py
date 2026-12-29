@@ -682,6 +682,252 @@ def test_a_closer_said_more_than_once_closes_the_window_like_one(said):
     assert g.admit("a", "what time is it", b"").action == "drop"
 
 
+def test_turn_flags_gate_countdown_and_stop_forwarding():
+    class FlagBrain(GameBrain):
+        def __init__(self):
+            super().__init__("ok")
+            self.flags = (False, False)
+
+        def turn_flags(self, identity):
+            return self.flags
+
+    brain = FlagBrain()
+    t, _, tts, core = build("Librarian, hi", "stop", "stop", "stop", brain=brain, idle_s=30.0)
+    core._game_timeout_s = 5.0
+
+    async def script():
+        t.add_speaker(ADULT)
+        # No game: countdown does not arm, and follow-up "stop" closes the window.
+        await speak(t, ADULT)
+        assert core._game_timer_identity is None
+        await speak(t, ADULT)
+        assert [a[0] for a in brain.asked] == ["hi"] and not core._gate.window_open(ADULT.identity)
+        # Background program running, window CLOSED: stray "stop" is still dropped.
+        brain.flags = (False, True)
+        await speak(t, ADULT)
+        assert len(brain.asked) == 1
+        # Background program running, window OPEN: "stop" reaches the core without arming a game countdown.
+        core._gate.open_window(ADULT.identity, 30.0)
+        core._arm_game_timer(t, ADULT.identity)
+        assert core._game_timer_identity is None
+        await speak(t, ADULT)
+        assert [a[0] for a in brain.asked] == ["hi", "stop"]
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("ruling", ["Fault, hesitation. Match over.", "Paused."])
+def test_countdown_ruling_that_ends_or_pauses_game_clears_timer_identity(ruling):
+    class EndingGameBrain(GameBrain):
+        def __init__(self):
+            super().__init__("Your serve.")
+            self.flags = (True, False)
+
+        def turn_flags(self, identity):
+            return self.flags
+
+        async def game_timeout(self, identity):
+            self.timeouts.append(identity)
+            self.flags = (False, False)
+            return ruling
+
+    brain = EndingGameBrain()
+    t, _, tts, core = build("Librarian, start", "pass the salt please", brain=brain, idle_s=0.05)
+    core._game_timeout_s = 0.02
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)  # countdown fires, ruling spoken, follow-up window expires
+        assert ruling in tts.said
+        assert core._game_timer_identity is None and core._game_due is None
+        await speak(t, ADULT)  # un-waked room chatter after the game ended/paused
+        assert [a[0] for a in brain.asked] == ["start"]
+
+    run(drive(core, t, script))
+
+
+def test_declined_countdown_arm_keeps_other_players_timer():
+    class PerPlayerFlagBrain(GameBrain):
+        def __init__(self):
+            super().__init__("ok")
+            self.flags = {ADULT.identity: (True, False), TEEN.identity: (False, False)}
+
+        def turn_flags(self, identity):
+            return self.flags[identity]
+
+    brain = PerPlayerFlagBrain()
+    t, _, _, core = build(brain=brain, idle_s=30.0)
+    core._game_timeout_s = 5.0
+
+    async def script():
+        core._arm_game_timer(t, ADULT.identity)
+        assert core._game_timer_identity == ADULT.identity
+        core._arm_game_timer(t, TEEN.identity)
+        assert core._game_timer_identity == ADULT.identity and core._game_due == ADULT.identity
+        core._cancel_game_timer(force=True)
+
+    run(script())
+
+
+def test_older_core_unknown_flags_arms_countdown_but_closes_stop_after_it():
+    class OlderCoreBrain(GameBrain):
+        def turn_flags(self, identity):
+            return None
+
+    brain = OlderCoreBrain("hi back")
+    t, _, tts, core = build("Librarian, hi", "stop", brain=brain, idle_s=30.0)
+    core._game_timeout_s = 0.3
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core._game_timer_identity == ADULT.identity
+        await asyncio.sleep(0.45)  # countdown expired with empty timeout; window still open
+        assert brain.timeouts == [ADULT.identity]
+        assert core._game_timer_identity is None and core._gate.window_open(ADULT.identity)
+        await speak(t, ADULT)
+        assert [a[0] for a in brain.asked] == ["hi"]
+        assert tts.said[-1] == "Okay."
+        assert not core._gate.window_open(ADULT.identity)
+
+    run(drive(core, t, script))
+
+
+def test_older_core_stop_before_countdown_expires_still_reaches_core():
+    class OlderCoreBrain(GameBrain):
+        def turn_flags(self, identity):
+            return None
+
+    brain = OlderCoreBrain("hi back")
+    t, _, _, core = build("Librarian, hi", "stop", brain=brain, idle_s=30.0)
+    core._game_timeout_s = 5.0
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        assert core._game_timer_identity == ADULT.identity
+        await speak(t, ADULT)
+        assert [a[0] for a in brain.asked] == ["hi", "stop"]
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("ruling", ["Fault, hesitation. Match over.", "Paused."])
+def test_cut_countdown_ruling_that_ends_or_pauses_game_clears_timer_identity(ruling):
+    class EndingGameBrain(GameBrain):
+        def __init__(self):
+            super().__init__("Your serve.")
+            self.flags = (True, False)
+
+        def turn_flags(self, identity):
+            return self.flags
+
+        async def game_timeout(self, identity):
+            self.timeouts.append(identity)
+            self.flags = (False, False)
+            return ruling
+
+    brain = EndingGameBrain()
+    t, _, tts, core = build("Librarian, start", "pass the salt please", brain=brain, idle_s=0.05, play_seconds=0.3)
+    core._game_timeout_s = 0.02
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        for _ in range(100):
+            if ruling in tts.said:
+                break
+            await asyncio.sleep(0.01)
+        assert ruling in tts.said
+        await core.interrupt()  # cut the game-ending ruling (stop key)
+        await asyncio.sleep(0.25)  # window closes
+        assert core._game_timer_identity is None and core._game_due is None and core._engaged is None
+        await speak(t, ADULT)  # un-waked room chatter after the game ended/paused
+        assert [a[0] for a in brain.asked] == ["start"]
+
+    run(drive(core, t, script))
+
+
+def test_failed_countdown_ruling_playback_that_ends_game_clears_timer_identity():
+    ruling = "Paused."
+
+    class EndingGameBrain(GameBrain):
+        def __init__(self):
+            super().__init__("Your serve.")
+            self.flags = (True, False)
+
+        def turn_flags(self, identity):
+            return self.flags
+
+        async def game_timeout(self, identity):
+            self.timeouts.append(identity)
+            self.flags = (False, False)
+            return ruling
+
+    class FailingRulingTTS(StubSynthesizer):
+        async def synthesize_pcm(self, text):
+            self.said.append(text)
+            if text == ruling:
+                raise RuntimeError("tts down")
+            yield bytes([1]) * 8
+
+    brain = EndingGameBrain()
+    tts = FailingRulingTTS()
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("Librarian, start", "pass the salt please"), synthesizer=tts,
+                     brain=brain, guard_s=0, wake_gate=WakeGate(mode="wake_word", idle_s=0.05))
+    core._game_timeout_s = 0.02
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.25)  # timeout fires, playback fails, window closes
+        assert ruling in tts.said
+        assert core._game_timer_identity is None and core._game_due is None and core._engaged is None
+        await speak(t, ADULT)
+        assert [a[0] for a in brain.asked] == ["start"]
+
+    run(drive(core, t, script))
+
+
+def test_cut_game_ending_ruling_keeps_stop_reaching_running_program():
+    ruling = "Paused."
+
+    class ProgramStillRunningBrain(GameBrain):
+        def __init__(self):
+            super().__init__("Your serve.")
+            self.flags = (True, True)
+
+        def turn_flags(self, identity):
+            return self.flags
+
+        async def game_timeout(self, identity):
+            self.timeouts.append(identity)
+            self.flags = (False, True)
+            return ruling
+
+    brain = ProgramStillRunningBrain()
+    t, _, tts, core = build("Librarian, start", "stop", brain=brain, idle_s=30.0, play_seconds=0.3)
+    core._game_timeout_s = 0.02
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        for _ in range(100):
+            if ruling in tts.said:
+                break
+            await asyncio.sleep(0.01)
+        assert ruling in tts.said
+        await core.interrupt()
+        await asyncio.sleep(0.1)
+        assert core._game_timer_identity is None and core._game_due is None
+        await speak(t, ADULT)  # "stop" inside the open window still reaches the running program
+        assert [a[0] for a in brain.asked] == ["start", "stop"]
+
+    run(drive(core, t, script))
+
+
 def test_a_window_opened_by_the_wake_model_counts_as_said_after_a_wake_word() -> None:
     from onmysayso_voice.transport.wake_gate import TranscriptWakeDetector, WakeGate
 

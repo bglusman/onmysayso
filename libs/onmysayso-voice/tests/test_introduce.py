@@ -183,6 +183,11 @@ async def test_a_yes_to_what_a_game_asks_meanwhile_deletes_nothing(house):
     assert await house.say(ALEX, "Yes.") == "from the core" and saved(house) == before
 
 
+def test_introductions_preserves_unknown_flags_from_older_core(house):
+    house.brain.turn_flags = lambda identity: None
+    assert house.device.turn_flags("k-alex") is None
+
+
 @pytest.mark.parametrize("how", ["late", "stop"])
 @sync
 async def test_a_yes_to_no_open_question_deletes_nothing(house, how):

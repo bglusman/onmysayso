@@ -1303,6 +1303,7 @@ class HouseholdBrain:
         self._verbatim: dict[tuple[str, str], None] = {}  # turn ids whose reply a voice client must speak whole (game rulings, corrections), bounded
         self._smoke_routed: dict[tuple[str, str], bool] = {}  # smoke turn ids -> whether decision router handled the turn
         self._ignored: dict[tuple[str, str], None] = {}  # satellite turn ids judged not addressed
+        self._turn_flags: dict[tuple[str, str], tuple[bool, bool]] = {}  # (acct, turn_id) -> (countdown, stoppable)
         self._demotions = DemotionLedger(cfg.state_dir / "gateway-demotions.sqlite")
 
     def _log_addressed_status(self, cfg: HouseholdConfig) -> None:
@@ -1632,6 +1633,9 @@ class HouseholdBrain:
         """True once if this satellite turn was judged not addressed to the assistant."""
         return self._ignored.pop((account or "", turn_id), 0) is None
 
+    def take_turn_flags(self, account: str | None, turn_id: str) -> tuple[bool, bool]:
+        return self._turn_flags.pop((account or "", turn_id), (False, False))
+
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.get(id(conn))
         own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
@@ -1731,7 +1735,16 @@ class HouseholdBrain:
         if (not still_valid() or decision.private_turn or decision.guest or slot.state != SlotState.IDENTIFIED
                 or slot.account is None or not decision.allows(Cap.LOCAL_ANSWER)):
             return ""
-        return self.questions.timeout((device.device_id, room), slot.account)
+        result = self.questions.timeout((device.device_id, room), slot.account)
+        owner = (state.delivery_owner if state.delivery_account == slot.account and state.delivery_owner
+                 else f"~unknown:{state.session_id}")
+        stoppable = self._background is not None and bool(self._background.of(owner, state.session_id))
+        flags = (self.questions.active((device.device_id, room)), stoppable)
+        if any(flags):
+            self._turn_flags[(speaker.account, turn_id)] = flags
+            while len(self._turn_flags) > 64:
+                self._turn_flags.pop(next(iter(self._turn_flags)))
+        return result
 
     async def reply(
         self,
@@ -2244,12 +2257,14 @@ class HouseholdBrain:
                 if len(self._ignored) > 64:
                     self._ignored.pop(next(iter(self._ignored)))
             return
+        play_open = room_questions is not None and room_questions.active()
+        learning = False
         if socratic_session is not None and still_valid() and not cancel.is_set():
             if turn_log.socratic_action is not None:
                 socratic_session.turn(on=turn_log.socratic_action == "start", pause=turn_log.socratic_named)
-            elif room_questions is not None and room_questions.active():
+            elif play_open:
                 socratic_session.active = False
-            socratic_session.note_asked(
+            learning = socratic_session.note_asked(
                 asked=turn_log.asked_first and not decision.holds_private and not no_store and not turn_log.private_context
             )
 
@@ -2258,11 +2273,17 @@ class HouseholdBrain:
             while len(self._smoke_routed) > 64:
                 self._smoke_routed.pop(next(iter(self._smoke_routed)))
         if (still_valid() and not cancel.is_set()
-                and (turn_log.must_hear or "questions_game" in (turn_log.route.get("tools") or [])
-                     or (room_questions is not None and room_questions.active()))):
+                and (turn_log.must_hear or "questions_game" in (turn_log.route.get("tools") or []) or play_open)):
             self._verbatim[(acct or "", turn_id)] = None
             while len(self._verbatim) > 64:
                 self._verbatim.pop(next(iter(self._verbatim)))
+        stoppable = learning or (  # "stop" has something to reach
+            self._background is not None and bool(self._background.of(timer_owner, state.session_id)))
+        flags = (play_open, stoppable)
+        if still_valid() and not cancel.is_set() and any(flags):
+            self._turn_flags[(acct or "", turn_id)] = flags
+            while len(self._turn_flags) > 64:
+                self._turn_flags.pop(next(iter(self._turn_flags)))
 
         if listening_request is not None and listening_request.requested is not None and still_valid() and not cancel.is_set():
             await conn.send_msg(m.ListeningMode(turn_id=turn_id, mode=listening_request.requested))

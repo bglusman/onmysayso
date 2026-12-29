@@ -218,6 +218,17 @@ def test_reply_done_can_say_to_speak_it_verbatim():
         m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","verbatim":"yes"}')
 
 
+def test_reply_done_carries_game_and_program_flags():
+    done = m.ReplyDone("t1", "complete", game_active=True, program_running=True)
+    assert m.parse_server(m.encode(done)) == done
+    plain = m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete"}')
+    assert plain.game_active is None and plain.program_running is None
+    with pytest.raises(m.ProtocolError):
+        m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","game_active":"yes"}')
+    with pytest.raises(m.ProtocolError):
+        m.parse_server('{"type":"reply.done","turn_id":"t1","reason":"complete","program_running":1}')
+
+
 @pytest.mark.parametrize("voice", [m.SpeakerVoice("voice", saved=("alex", "sam")), m.SpeakerVoice("none", "not_alike", "alex"), m.SpeakerVoice("name"), m.SpeakerVoice("session", nearest="alex")])
 def test_a_turn_says_how_the_speaker_is_known(voice):
     turn = m.TurnStart("t1", "text", text="hi", speaker=m.TurnSpeaker("@a:x", voice=voice))

@@ -1385,9 +1385,10 @@ def test_a_game_reply_is_marked_verbatim_and_an_ordinary_reply_is_not(tmp_path: 
                 await _identify(s, "@alice:example.org")
                 out = await _say_in_mode(s, "v1", "@alice:example.org", "hello there", "always", 40)
                 assert out[-1].get("verbatim") is None
+                assert out[-1]["game_active"] is False and out[-1]["program_running"] is False
                 out = await _say_in_mode(s, "v2", "@alice:example.org", "Start solo game of questions now", "always", 40)
                 assert out[-1]["type"] == "reply.done" and out[-1]["verbatim"] is True
-                assert m.parse_server(json.dumps(out[-1])) == m.ReplyDone("v2", "complete", verbatim=True)
+                assert m.parse_server(json.dumps(out[-1])) == m.ReplyDone("v2", "complete", verbatim=True, game_active=True, program_running=False)
         finally:
             await cfg.brain.shutdown()
 
@@ -1727,3 +1728,132 @@ def test_only_a_gateway_device_can_say_how_a_voice_is_known(tmp_path: Path) -> N
         local.stop()
         ha.stop()
     assert "told nothing about their voice" in prompt and "Bob" not in prompt
+
+
+def test_reply_done_says_stop_has_something_to_reach_while_learning_mode_is_on(tmp_path: Path) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                alice = "@alice:example.org"
+                assert (await s.hello("matrix-gw", "gw-secret-token"))["type"] == "hello.ok"
+                await s.send({"type": "speaker.identify", "account": alice, "score": 0.9, "method": "both"})
+                assert (await s.recv())["state"] == "identified"
+
+                async def done(tid: str, utterance: str) -> Any:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": utterance,
+                                  "speaker": {"account": alice}})
+                    return (await s.until("reply.done"))[-1]
+
+                assert (await done("l1", "Start Socratic mode"))["program_running"] is True
+                assert (await done("l2", "Please stop Socratic mode"))["program_running"] is False
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()
+
+
+def test_game_timeout_reports_running_program_flag(tmp_path: Path) -> None:
+    from household.programs import BackgroundPrograms, ProgramLimits, _Job
+
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+    cfg.brain._background = BackgroundPrograms(limits=ProgramLimits(), per_person=2, tell=lambda *a: None)  # type: ignore[attr-defined]
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                alice = "@alice:example.org"
+                room = "!study:example.org"
+                assert (await s.hello("matrix-gw", "gw-secret-token", room=room))["type"] == "hello.ok"
+                await _identify(s, alice)
+                out = await _say_in_mode(s, "g1", alice, "Start solo game of questions now", "always", 40)
+                assert out[-1]["game_active"] is True and out[-1]["program_running"] is False
+                # Put a live background job on Alice's owner id (different session id to prove owner match).
+                st = next(iter(cfg.brain._sessions.values()))  # type: ignore[attr-defined]
+                assert st.delivery_owner is not None
+                job = _Job(owner=st.delivery_owner, session="other-session", device="matrix-gw", asked="", zone=None)
+                assert cfg.brain._background.admit(job)  # type: ignore[attr-defined]
+                # Pause the game via stop_asked timeout: game_active becomes False while job keeps running.
+                game = cfg.brain.questions._get(("matrix-gw", room))  # type: ignore[attr-defined]
+                assert game is not None
+                game.phase = "playing"
+                game.turn = alice
+                game.stop_asked = True
+                await s.send({"type": "turn.start", "turn_id": "gt1", "input": "game_timeout",
+                              "speaker": {"account": alice}})
+                msgs = await s.until("reply.done")
+                assert any("paused" in x.get("delta", "").lower() for x in msgs if x["type"] == "reply.text")
+                assert msgs[-1]["reason"] == "complete"
+                assert msgs[-1]["game_active"] is False
+                assert msgs[-1]["program_running"] is True
+                # Once the job ends, a subsequent empty timeout clears program_running too.
+                job.end()
+                await s.send({"type": "turn.start", "turn_id": "gt2", "input": "game_timeout",
+                              "speaker": {"account": alice}})
+                msgs2 = await s.until("reply.done")
+                assert msgs2[-1]["game_active"] is False and msgs2[-1]["program_running"] is False
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()
+
+
+def test_empty_game_timeout_in_setup_keeps_game_active_flag(tmp_path: Path) -> None:
+    from household.programs import BackgroundPrograms, ProgramLimits, _Job
+
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+    cfg.brain._background = BackgroundPrograms(limits=ProgramLimits(), per_person=2, tell=lambda *a: None)  # type: ignore[attr-defined]
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                alice = "@alice:example.org"
+                room = "!study:example.org"
+                assert (await s.hello("matrix-gw", "gw-secret-token", room=room))["type"] == "hello.ok"
+                await _identify(s, alice)
+                out = await _say_in_mode(s, "s1", alice, "Start the game of questions now", "always", 40)
+                assert out[-1]["game_active"] is True
+                assert cfg.brain.questions.active(("matrix-gw", room))  # type: ignore[attr-defined]
+                # Empty timeout during setup: no ruling spoken, game still active.
+                await s.send({"type": "turn.start", "turn_id": "gt1", "input": "game_timeout",
+                              "speaker": {"account": alice}})
+                msgs = await s.until("reply.done")
+                assert not [x for x in msgs if x["type"] == "reply.text"]
+                assert msgs[-1]["reason"] == "complete"
+                assert msgs[-1]["game_active"] is True
+                assert msgs[-1]["program_running"] is False
+                # With a background job also running during setup, both flags stay True.
+                st = next(iter(cfg.brain._sessions.values()))  # type: ignore[attr-defined]
+                assert st.delivery_owner is not None
+                job = _Job(owner=st.delivery_owner, session="other-session", device="matrix-gw", asked="", zone=None)
+                assert cfg.brain._background.admit(job)  # type: ignore[attr-defined]
+                await s.send({"type": "turn.start", "turn_id": "gt2", "input": "game_timeout",
+                              "speaker": {"account": alice}})
+                msgs2 = await s.until("reply.done")
+                assert msgs2[-1]["game_active"] is True and msgs2[-1]["program_running"] is True
+                # A guest hint must never receive live game or program flags.
+                await s.send({"type": "turn.start", "turn_id": "gt3", "input": "game_timeout",
+                              "privacy_hint": "guest", "speaker": {"account": alice}})
+                msgs3 = await s.until("reply.done")
+                assert msgs3[-1]["game_active"] is False and msgs3[-1]["program_running"] is False
+                job.end()
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()

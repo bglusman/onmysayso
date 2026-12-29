@@ -96,8 +96,10 @@ class SocraticSession:
     def just_asked(self) -> bool:
         return time.monotonic() < self.asked_until
 
-    def note_asked(self, *, asked: bool) -> None:
+    def note_asked(self, *, asked: bool) -> bool:
+        """Closes a turn. True while the mode is still on, so that "stop" has something here to end."""
         self.asked_until = time.monotonic() + ASK_FIRST_TTL_S if asked else 0.0
+        return self.active
 
     def turn(self, *, on: bool, pause: bool = False) -> None:
         """``pause``: they named the mode, so asking first stops for a while too. A plain "stop" only ends a lesson."""

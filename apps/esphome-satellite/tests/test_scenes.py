@@ -373,6 +373,7 @@ class HouseholdBridge:
         self._turn_seq = 0
         self._ignored: dict[str, bool] = {}
         self._verbatim: dict[str, bool] = {}
+        self._turn_flags: dict[str, tuple[bool, bool]] = {}
         self._closed = False
         self.turns: list[dict[str, Any]] = []
 
@@ -402,6 +403,9 @@ class HouseholdBridge:
 
     def take_verbatim(self, identity: str) -> bool:
         return self._verbatim.pop(identity.strip().lower(), False)
+
+    def turn_flags(self, identity: str) -> tuple[bool, bool]:
+        return self._turn_flags.get(identity.strip().lower(), (False, False))
 
     def take_listening_mode(self, identity: str) -> str | None:
         return None
@@ -456,6 +460,7 @@ class HouseholdBridge:
         verbatim = self.brain.take_verbatim(acct, turn_id)
         self._ignored[acct] = ignored
         self._verbatim[acct] = verbatim
+        self._turn_flags[acct] = self.brain.take_turn_flags(acct, turn_id)
         self.turns.append({
             "turn_id": turn_id,
             "account": acct,
@@ -477,7 +482,7 @@ class HouseholdBridge:
         self._turn_seq += 1
         turn_id = f"gt-{self._turn_seq}"
         await self.brain.on_turn_start(self.hh_dev, conn, turn_id, m.TurnSpeaker(account=acct))
-        return await self.brain.game_timeout(
+        res = await self.brain.game_timeout(
             conn=conn,
             device=self.hh_dev,
             turn_id=turn_id,
@@ -486,6 +491,8 @@ class HouseholdBridge:
             child=False,
             speaker=m.TurnSpeaker(account=acct),
         )
+        self._turn_flags[acct] = self.brain.take_turn_flags(acct, turn_id)
+        return res
 
     async def close(self) -> None:
         if self._closed:
@@ -687,6 +694,9 @@ def make_rig(
     while_playing: dict[str, Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     game_timeout_s: float = 0.0,
+    programs: dict[str, Any] | None = None,
+    wake_words: dict[str, str] | None = None,
+    use_people: bool = True,
 ) -> SceneRig:
     profiles = tmp_path / "voices.npz"
     store = ProfileStore()
@@ -710,10 +720,13 @@ def make_rig(
     sections: dict[str, Any] = {
         "room": {"name": ROOM, "kind": room_kind, "account": MAYA},
         "listening": {"listen_s": listen_s, "conversation_max_s": conversation_max_s, "barge_in": barge_in},
-        "people": people_cfg,
     }
+    if use_people:
+        sections["people"] = people_cfg
     if while_playing is not None:
         sections["while_playing"] = while_playing
+    if wake_words is not None:
+        sections["wake_words"] = wake_words
     cfg = config(**sections)
 
     hh_raw: dict[str, Any] = {
@@ -738,6 +751,8 @@ def make_rig(
         "ha": {"url": "http://127.0.0.1:9998", "dry_run": True},
         "decisions": {"router": "gemini-decision-2", "addressed": addressed},
     }
+    if programs is not None:
+        hh_raw["programs"] = programs
     threads_before = {t.ident for t in threading.enumerate()}
     hh_cfg = parse_household_config(hh_raw)
     hosted_noul = SceneNoulClient(decision_score, delay_s=decision_delay_s)
@@ -1639,5 +1654,307 @@ async def test_scene_f_tv_playing_with_addressed_on(tmp_path: Path) -> None:
         await until(lambda: len(rig.tts.said) == 1, 4.0)
         await wait_idle(rig, 3.0)
         assert rig.dev.runs == runs_before + 1
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (g): default 8 s game countdown must not hijack ordinary follow-ups or "stop"
+# ============================================================================
+
+
+@pytest.mark.parametrize("addressed", ["on", "log"])
+async def test_scene_g_ordinary_followup_is_judged_by_decision_model(tmp_path: Path, addressed: str) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.05
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "pass the salt please"],
+        addressed=addressed,
+        decision_score=scorer,
+        listen_s=1.0,
+        game_timeout_s=8.0,  # VoiceCore production default (> 7 s listen window)
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("maya", "pass the salt please", wake=False, seconds=1.2))
+        if addressed == "on":
+            await wait_idle(rig, 4.0)
+            assert rig.llm.user_texts == ["what time is it"]
+        else:
+            await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert rig.bridge.turns[-1]["turn_source"] == "followup"
+        assert any("pass the salt" in c["utterance"] and c["source"] == "followup" for c in rig.hosted_noul.calls)
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.parametrize("wake_for_stop", [False, True])
+async def test_scene_g_stop_after_reply_ends_conversation(tmp_path: Path, wake_for_stop: bool) -> None:
+    def chat(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del messages, after_tool
+        if "what time" in user.lower():
+            yield ("text", "It is three o'clock.")
+        else:
+            yield ("text", f"CHAT-ANSWERED:{user}")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "stop"],
+        llm_handler=chat,
+        listen_s=0.35 if wake_for_stop else 1.0,
+        game_timeout_s=8.0,
+        use_people=not wake_for_stop,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        if wake_for_stop:
+            await wait_idle(rig, 3.0)  # listen window expired, 8 s game countdown still armed
+        else:
+            await wait_listening(rig, after_runs=runs_before)
+
+        # wake=True models a device that stripped the wake word and sent STT="stop" right after the reply.
+        await rig.speak(Step("maya", "stop", wake=wake_for_stop, seconds=0.8))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        await wait_idle(rig, 4.0)
+        assert rig.tts.said[-1] == "Okay."
+        assert rig.llm.user_texts == ["what time is it"]
+        assert not rig.gate.window_open(MAYA)
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.parametrize("game_timeout_s", [8.0, 0.0])
+async def test_scene_g_stop_still_stops_active_game(tmp_path: Path, game_timeout_s: float) -> None:
+    def game_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del messages, after_tool
+        if "questions" in user.lower():
+            yield ("tool_calls", [{"id": "g1", "name": "questions_game", "args": {"action": "start", "solo": True}}])
+        else:
+            yield ("text", f"CHAT-ANSWERED:{user}")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["start a solo game of questions", "stop"],
+        llm_handler=game_llm,
+        listen_s=1.0,
+        game_timeout_s=game_timeout_s,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "start a solo game of questions", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.hh_brain.questions.active((SAT_ID, ROOM))
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("maya", "stop", wake=False, seconds=0.8))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert not rig.hh_brain.questions.active((SAT_ID, ROOM))
+        assert not any("stop" in u.lower() for u in rig.llm.user_texts)
+    finally:
+        await rig.stop()
+
+
+async def test_scene_g_stop_still_stops_running_program_while_followup_still_judged(tmp_path: Path) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.05
+
+    def prog_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del messages, after_tool
+        if "what time" in user.lower():
+            yield ("text", "It is three o'clock.")
+        else:
+            yield ("text", f"CHAT-ANSWERED:{user}")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "pass the salt please", "what time is it", "stop"],
+        llm_handler=prog_llm,
+        addressed="on",
+        decision_score=scorer,
+        listen_s=1.0,
+        game_timeout_s=8.0,
+        programs={"foreground_s": 0.1},
+    )
+    await rig.start()
+    try:
+        from household.programs import _Job
+
+        assert rig.hh_brain._background is not None
+        conn = await rig.bridge.ensure_conn(MAYA)
+        state = rig.hh_brain._conn_state(rig.hh_brain._cfg.web_devices()[SAT_ID], conn)
+        job = _Job(owner=MAYA, session=state.session_id, device=SAT_ID, asked="watch the light", zone=None)
+        assert rig.hh_brain._background.admit(job) is True
+
+        # 1. Ordinary follow-up while a program runs is still judged by the decision model.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("maya", "pass the salt please", wake=False, seconds=1.2))
+        await wait_idle(rig, 4.0)
+        assert rig.bridge.turns[-1]["turn_source"] == "followup"
+        assert any("pass the salt" in c["utterance"] for c in rig.hosted_noul.calls)
+        assert rig.hh_brain._background.of(MAYA, state.session_id)
+
+        # 2. Follow-up "stop" right after a reply still stops the running background program.
+        runs_before = rig.dev.runs
+        said_before = len(rig.tts.said)
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == said_before + 1, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("maya", "stop", wake=False, seconds=0.8))
+        await until(lambda: len(rig.tts.said) == said_before + 2, 4.0)
+        assert not rig.hh_brain._background.of(MAYA, state.session_id)
+        assert "stopped" in rig.tts.said[-1].lower()
+        assert rig.llm.user_texts == ["what time is it", "what time is it"]
+    finally:
+        await rig.stop()
+
+
+async def test_scene_g_stop_after_timer_set_and_ring_ends_conversation(tmp_path: Path) -> None:
+    def timer_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del messages
+        if not after_tool and "timer" in user.lower():
+            yield ("tool_calls", [{"id": "t1", "name": "set_timer", "args": {"seconds": 1, "label": "tea"}}])
+        elif after_tool:
+            yield ("text", "Timer set for one second.")
+        else:
+            yield ("text", f"CHAT-ANSWERED:{user}")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["set a tea timer", "stop"],
+        llm_handler=timer_llm,
+        listen_s=1.0,
+        game_timeout_s=8.0,
+    )
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "set a tea timer", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) >= 1 and "Timer set" in rig.tts.said[0], 4.0)
+        await until(lambda: any("timer is done" in s.lower() for s in rig.tts.said), 4.0)
+        await wait_listening(rig, after_runs=0, within_s=2.0)
+
+        said_before = len(rig.tts.said)
+        await rig.speak(Step("maya", "stop", wake=False, seconds=0.8))
+        await until(lambda: len(rig.tts.said) >= said_before + 1, 3.0)
+        await wait_idle(rig, 3.0)
+        assert rig.tts.said[-1] == "Okay."
+        assert rig.llm.user_texts == ["set a tea timer"]
+    finally:
+        await rig.stop()
+
+
+async def test_scene_g_game_countdown_and_engaged_answer_still_work(tmp_path: Path) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.01
+
+    def game_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del messages, after_tool
+        if "questions" in user.lower():
+            yield ("tool_calls", [{"id": "g1", "name": "questions_game", "args": {"action": "start", "solo": True}}])
+        else:
+            yield ("text", f"GAME-MOVE:{user}")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["start a solo game of questions", "is it an animal"],
+        llm_handler=game_llm,
+        addressed="on",
+        decision_score=scorer,
+        listen_s=1.0,
+        game_timeout_s=8.0,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "start a solo game of questions", wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.hh_brain.questions.active((SAT_ID, ROOM))
+        await wait_listening(rig, after_runs=runs_before)
+
+        # Engaged game move needs no wake word and is NOT sent to the decision model.
+        await rig.speak(Step("maya", "is it an animal", wake=False, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert rig.bridge.turns[-1]["turn_source"] is None
+        assert not any("animal" in c["utterance"] for c in rig.hosted_noul.calls)
+    finally:
+        await rig.stop()
+
+
+async def test_scene_g_two_player_game_countdown_scores_hesitation(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=[],
+        listen_s=0.4,
+        game_timeout_s=0.25,
+    )
+    await rig.start()
+    try:
+        from household.questions import RoomQuestions
+
+        await rig.bridge.ensure_conn(MAYA)
+        await rig.bridge.ensure_conn(ROBIN)
+        key = (SAT_ID, ROOM)
+        first = RoomQuestions(rig.hh_brain.questions, *key, MAYA)
+        second = RoomQuestions(rig.hh_brain.questions, *key, ROBIN)
+        first.command("Start the game of questions now")
+        first.command("Two on separate devices")
+        first.command("Why do you ask?", lambda *_: "ok")
+        second.command("Why shouldn't I?", lambda *_: "ok")
+        # Arm through the real game-active state (a completed turn while the game is active).
+        rig.bridge._turn_flags[MAYA] = (True, False)
+        rig.core._arm_game_timer(rig.transport, MAYA)
+        await until(lambda: any("hesitation" in s.lower() for s in rig.tts.said), 3.0)
+    finally:
+        await rig.stop()
+
+
+async def test_scene_g_two_player_game_paused_by_silence_clears_countdown_identity(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["stop", "pass the salt please"],
+        listen_s=0.1,
+        game_timeout_s=0.25,
+    )
+    await rig.start()
+    try:
+        from household.questions import RoomQuestions
+
+        await rig.bridge.ensure_conn(MAYA)
+        await rig.bridge.ensure_conn(ROBIN)
+        key = (SAT_ID, ROOM)
+        first = RoomQuestions(rig.hh_brain.questions, *key, MAYA)
+        second = RoomQuestions(rig.hh_brain.questions, *key, ROBIN)
+        first.command("Start the game of questions now")
+        first.command("Two on separate devices")
+        first.command("Why do you ask?", lambda *_: "ok")
+        second.command("Why shouldn't I?", lambda *_: "ok")
+        rig.bridge._turn_flags[MAYA] = (True, False)
+        rig.core._arm_game_timer(rig.transport, MAYA)
+        # Maya asks to stop, then stays silent: timeout pauses the game and ends active state.
+        game = rig.hh_brain.questions._get(key)
+        assert game is not None
+        game.stop_asked = True
+        await until(lambda: any("paused" in s.lower() for s in rig.tts.said), 3.0)
+        assert not rig.hh_brain.questions.active(key)
+        assert rig.core._game_timer_identity is None and rig.core._game_due is None
+        await wait_idle(rig, 2.0)
+        await rig.speak(Step("maya", "pass the salt please", wake=False, seconds=0.8))
+        await wait_idle(rig, 2.0)
+        assert rig.llm.user_texts == []
     finally:
         await rig.stop()

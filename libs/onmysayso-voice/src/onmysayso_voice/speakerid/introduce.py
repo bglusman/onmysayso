@@ -304,6 +304,13 @@ class Introductions:
         if (inner := getattr(self._brain, "window_closed", None)) is not None:
             inner(identity)
 
+    def turn_flags(self, identity: str) -> tuple[bool, bool] | None:
+        inner: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
+        got = inner(identity) if inner is not None else (False, False)
+        if got is None:
+            return None
+        return (self._meeting is not None and self._clock() - self._touched <= EXPIRES_S) or got[0], got[1]
+
     def take_verbatim(self, identity: str) -> bool:
         own, self._own_line = self._own_line, False
         inner = getattr(self._brain, "take_verbatim", None)

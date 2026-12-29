@@ -1307,6 +1307,119 @@ async def test_a_reply_done_marked_verbatim_is_handed_over_once() -> None:
             await brain.close()
 
 
+async def test_core_brain_reads_and_resets_turn_flags():
+    from aiohttp import WSMsgType
+
+    async def handler(ws) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                tid = data["turn_id"]
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "ok"})
+                await ws.send_json({"type": "reply.done", "turn_id": tid, "reason": "complete",
+                                    "game_active": tid == "t-1", "program_running": tid == "t-1"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+        try:
+            await brain.reply("start", [], access)
+            assert brain.turn_flags(ALICE.identity) == (True, True)
+            await brain.reply("after", [], access)
+            assert brain.turn_flags(ALICE.identity) == (False, False)
+        finally:
+            await brain.close()
+
+
+
+async def test_an_older_core_that_says_nothing_about_games_is_treated_as_before():
+    from aiohttp import WSMsgType
+
+    async def handler(ws) -> None:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data["type"] == "hello":
+                await ws.send_json({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": "normal", "guest": True,
+                                    "child": False, "features": ["speaker_attestation"]})
+            elif data["type"] == "speaker.identify":
+                await ws.send_json({"type": "speaker.state", "account": data["account"], "state": "identified",
+                                    "reason": "identified"})
+            elif data["type"] == "turn.start":
+                tid = data["turn_id"]
+                await ws.send_json({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "ok"})
+                await ws.send_json({"type": "reply.done", "turn_id": tid, "reason": "complete"})
+
+    async with StubWSServer(handler) as srv:
+        brain = CoreBrain(_core_cfg(srv.ws_url), GW_TOKEN, room="!room:example.org")
+        access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+        try:
+            await brain.reply("start", [], access)
+            assert brain.turn_flags(ALICE.identity) is None  # arm the countdown, do not forward "stop" after it
+        finally:
+            await brain.close()
+
+
+async def test_older_core_through_voice_core_closes_stop_after_countdown():
+    """No loopback socket: feed reply.done without flags directly through CoreBrain + VoiceCore."""
+    from onmysayso_voice.transport import VoiceCore, WakeGate
+    from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+
+    brain = CoreBrain(_core_cfg("ws://127.0.0.1:9/ws"), GW_TOKEN, room="!room:example.org")
+    client = brain._client_for(ALICE.identity.lower())
+    sent: list[dict] = []
+
+    class FakeWS:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+        async def send_str(self, raw: str) -> None:
+            data = json.loads(raw)
+            sent.append(data)
+            tid = data["turn_id"]
+            if data["input"] == "text":
+                client._dispatch_server_msg({"type": "reply.text", "turn_id": tid, "seq": 0, "delta": "hi back"})
+            client._dispatch_server_msg({"type": "reply.done", "turn_id": tid, "reason": "complete"})
+
+    client._ws = FakeWS()
+    client._identified = True
+    client._demoted = False
+    t, tts = FakeTransport(), StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("Librarian, hi", "stop"), synthesizer=tts, brain=brain,
+                     guard_s=0, game_timeout_s=0.12, wake_gate=gate)
+
+    task = asyncio.create_task(core.run(t))
+    try:
+        t.add_speaker(ALICE)
+        t.feed(ALICE.identity, b"\x00\x00" * 4800 + (b"\x40\x1f" * 9600) + b"\x00\x00" * 14400)
+        await asyncio.sleep(0.05)
+        assert brain.turn_flags(ALICE.identity) is None
+        assert core._game_timer_identity == ALICE.identity
+        await asyncio.sleep(0.2)  # countdown expires with empty timeout; window still open
+        assert core._game_timer_identity is None and gate.window_open(ALICE.identity)
+        t.feed(ALICE.identity, b"\x00\x00" * 4800 + (b"\x40\x1f" * 9600) + b"\x00\x00" * 14400)
+        await asyncio.sleep(0.15)
+        assert [m["text"] for m in sent if m["input"] == "text"] == ["hi"]
+        assert tts.said[-1] == "Okay."
+        assert not gate.window_open(ALICE.identity)
+    finally:
+        t.close()
+        await task
+        await brain.close()
+
+
 @pytest.mark.parametrize("external_session", [False, True])
 async def test_gateway_redirect_never_sends_credentials(external_session):
     import aiohttp

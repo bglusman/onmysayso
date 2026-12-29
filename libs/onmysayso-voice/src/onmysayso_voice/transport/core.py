@@ -33,7 +33,7 @@ from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER,
                                                      early_sentence, is_continue, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
-from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate
+from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, _closer_core
 
 log = logging.getLogger("onmysayso_voice.transport")
 _CLOCK_DOMAIN = uuid.uuid4().hex  # one process lifetime, so restarts cannot be mixed in reports
@@ -602,8 +602,20 @@ class VoiceCore:
             and (not reply.asked or len(set(words) & set(reply.words)) >= ECHO_QUESTION_COVERAGE * len(set(reply.words)))
             for reply in replies)
 
+    def _clear_game_for(self, identity: str) -> None:
+        if self._game_timer_identity == identity:
+            self._cancel_game_timer()
+        if self._game_due == identity:
+            self._game_due = None
+        if self._engaged is not None and self._engaged[0] == identity:
+            self._engaged = None
+
     def _arm_game_timer(self, transport: Transport, identity: str) -> None:
         if self._game_timeout_s <= 0 or self._replies_held or not hasattr(self._brain, "game_timeout"):
+            return
+        flags: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
+        if flags is not None and (got := flags(identity)) is not None and not got[0]:
+            self._clear_game_for(identity)
             return
         self._cancel_game_timer()
         generation = self._game_generation
@@ -630,8 +642,10 @@ class VoiceCore:
                     return
                 if not result:  # no game is waiting on this speaker: nothing is counting down any more
                     if generation == self._game_generation:
-                        self._game_timer_identity = None
+                        self._game_timer_identity = self._game_due = None
                     return
+                if flags is not None and (got := flags(identity)) is not None and not got[0]:
+                    self._clear_game_for(identity)
                 async with self._floor:
                     if (teardowns == self._game_teardowns and await self._speak(transport, result)
                             and generation == self._game_generation):
@@ -1261,7 +1275,11 @@ class VoiceCore:
         if self._is_echo(text, echo_of):
             return "echo"  # the room played our own reply back: not a person, not answered, not stored
         self._ack_owed.pop(who.identity, None)  # these words get their own answer
-        verdict = self._gate.admit(who.identity, text, utt, engaged=engaged)
+        flags: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
+        got = flags(who.identity) if flags is not None else None
+        stop_core = (not engaged and self._gate.window_open(who.identity) and _closer_core(text) == "stop"
+                     and got is not None and any(got))
+        verdict = self._gate.admit(who.identity, text, utt, engaged=engaged or stop_core)
         if verdict.action == "drop":
             return "no_wake"  # people talking to each other: not a turn, not answered, not stored
         if verdict.action in ("ack", "closed"):

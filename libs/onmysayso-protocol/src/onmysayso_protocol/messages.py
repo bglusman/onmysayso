@@ -378,6 +378,8 @@ class ReplyDone:
     verbatim: bool | None = None  # True: a voice client speaks every word (a game ruling, a score, a correction)
     routed: bool | None = None  # set only on smoke checks: whether the decision router handled the turn
     ignored: bool | None = None  # True: satellite speech judged not addressed to the assistant; stop follow-up listening
+    game_active: bool | None = None  # True: a game is under way in this room (arms hesitation countdown)
+    program_running: bool | None = None  # True: a background program is running ("stop" goes to the core)
     type: str = "reply.done"
 
 
@@ -476,7 +478,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
                                "verbatim": _opt(_bool("verbatim")), "routed": _opt(_bool("routed")),
-                               "ignored": _opt(_bool("ignored"))}),
+                               "ignored": _opt(_bool("ignored")), "game_active": _opt(_bool("game_active")),
+                               "program_running": _opt(_bool("program_running"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7))}),
