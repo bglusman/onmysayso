@@ -60,28 +60,54 @@ class WyomingTranscriber:
 
 
 class WyomingSynthesizer:
-    def __init__(self, host: str, port: int, *, voice: str | None = None, sample_rate: int = 24000, timeout: float = 30.0,
-                 client_factory: Callable[[str, int], Any] = AsyncTcpClient) -> None:
-        self._host, self._port, self._voice, self.sample_rate = host, port, voice, sample_rate
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        voice: str | None = None,
+        speaker: str | None = None,
+        context: dict[str, Any] | None = None,
+        sample_rate: int = 24000,
+        accept_server_format: bool = False,
+        timeout: float = 30.0,
+        client_factory: Callable[[str, int], Any] = AsyncTcpClient,
+    ) -> None:
+        self._host, self._port, self._voice, self._speaker = host, port, voice, speaker
+        self._context, self.sample_rate = context, sample_rate
+        self._accept_server_format = accept_server_format
         self._client_factory, self._timeout = client_factory, timeout
+        self.audio_format: tuple[int, int, int] | None = None
 
     async def synthesize_pcm(self, text: str, on_start: Callable[[], None] | None = None) -> AsyncGenerator[bytes]:
-        """The text as raw mono 16-bit PCM chunks at ``sample_rate`` as the server streams them. ``on_start`` runs once
-        the server's AudioStart has been checked against the configured format."""
-        voice = SynthesizeVoice(name=self._voice) if self._voice else None
+        """The text as raw 16-bit PCM chunks as the server streams them (mono at ``sample_rate`` unless
+        ``accept_server_format=True``). ``on_start`` runs once the server's AudioStart has been checked."""
+        self.audio_format = None
+        voice = (
+            SynthesizeVoice(name=self._voice, speaker=self._speaker)
+            if self._voice is not None or self._speaker is not None
+            else None
+        )
         try:
             async with contextlib.AsyncExitStack() as stack:  # connect and every read are bounded: a stalled host fails
                 client = await asyncio.wait_for(stack.enter_async_context(self._client_factory(self._host, self._port)),
                                                 self._timeout)
-                await client.write_event(Synthesize(text=text, voice=voice).event())
+                await client.write_event(Synthesize(text=text, voice=voice, context=self._context).event())
                 started = False
                 while (event := await asyncio.wait_for(client.read_event(), self._timeout)) is not None:
                     if AudioStart.is_type(event.type):
                         start = AudioStart.from_event(event)
-                        if (start.rate, start.channels, start.width) != (self.sample_rate, 1, 2):
+                        if self._accept_server_format:
+                            if start.width != 2 or start.channels < 1 or start.rate <= 0:
+                                raise WyomingError(
+                                    f"Wyoming TTS sent unsupported {start.rate} Hz/{start.channels} ch/{start.width * 8}-bit",
+                                    retryable=False,
+                                )
+                        elif (start.rate, start.channels, start.width) != (self.sample_rate, 1, 2):
                             raise WyomingError(
                                 f"Wyoming TTS sent {start.rate} Hz/{start.channels} ch/{start.width * 8}-bit; "
                                 f"configured {self.sample_rate} Hz mono 16-bit (set [tts] sample_rate)", retryable=False)
+                        self.audio_format = (start.rate, start.channels, start.width)
                         if on_start is not None:
                             on_start()
                         started = True
@@ -90,11 +116,13 @@ class WyomingSynthesizer:
                     elif Error.is_type(event.type):
                         raise WyomingError(f"Wyoming TTS error: {Error.from_event(event).text}")
                     elif AudioStop.is_type(event.type):
+                        if not started:
+                            raise WyomingError("Wyoming TTS sent AudioStop before AudioStart")
                         return
         except WyomingError:
             raise
         except TimeoutError as e:
             raise WyomingError(f"Wyoming TTS {self._host}:{self._port} timed out after {self._timeout:g}s") from e
-        except OSError as e:
+        except (OSError, EOFError) as e:
             raise WyomingError(f"Wyoming TTS {self._host}:{self._port} failed: {type(e).__name__}") from e
         raise WyomingError("Wyoming TTS closed before AudioStop")

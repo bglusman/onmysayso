@@ -175,6 +175,24 @@ class _SlowDetectorWorker:
             self._cond.notify()
             return None
 
+    def wait_idle(self, timeout_s: float | None = None) -> bool:
+        """Wait until queued and in-flight work finishes (or the worker stops/fails)."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        with self._cond:
+            while (
+                not self._stop
+                and self._failed is None
+                and (self._pending_count > 0 or self._reset_epoch is not None or self._in_flight_since is not None)
+            ):
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(timeout=remaining)
+            return True
+
     def stop(self) -> None:
         with self._cond:
             self._stop = True
@@ -217,6 +235,7 @@ class _SlowDetectorWorker:
                     return
                 with self._cond:
                     self._in_flight_since = None
+                    self._cond.notify_all()
                 continue
 
             batch_epoch, batch_silence_id, batch_frame, batch_is_speech, batch_silence_ms, batch_utterance = batch
@@ -238,9 +257,11 @@ class _SlowDetectorWorker:
             with self._cond:
                 self._in_flight_since = None
                 if self._stop or self._failed is not None:
+                    self._cond.notify_all()
                     return
                 if batch_epoch == self._epoch and batch_silence_id != 0 and not sig.undecided:
                     self._results.append((batch_epoch, batch_silence_id, sig))
+                self._cond.notify_all()
 
 
 class Segmenter:

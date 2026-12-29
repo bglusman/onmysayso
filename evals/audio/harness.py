@@ -1,0 +1,725 @@
+"""Offline background-noise evaluation harness using local-satellite's real wake, VAD, and turn-end paths.
+
+No audio is ever played or recorded; everything runs on WAV files given by flags.
+Outputs aggregates only: no file names and no transcripts of room recordings appear in either output.
+
+Example:
+    uv run python -m evals.audio.harness \\
+        --clean-dir /path/to/clean --noise-dir /path/to/noise \\
+        --room-dir /path/to/room --output-json /tmp/noise-report.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import re
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from evals.audio.generate import MANIFEST_NAME, parse_host_port
+from evals.audio.mix import (
+    ClipMode,
+    ClippingError,
+    active_end_ms,
+    float_to_pcm16,
+    mix_at_snr,
+    read_wav_16k,
+    speech_active_mask,
+)
+from local_satellite.config import Config, DEFAULT_MODELS, parse_config
+from local_satellite.mic_gate import MicGate, WakeSpotter
+from local_satellite.session import SileroFrames, build_spotter, silero_model
+from onmysayso_client.settings import ConfigError
+from onmysayso_client.wyoming_client import WyomingError, WyomingTranscriber
+from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, SLOW_CALL_TIMEOUT_S, Segmenter, VoiceActivity
+from onmysayso_voice.transport.types import SAMPLE_RATE
+from onmysayso_voice.transport.wake_gate import TranscriptWakeDetector
+from onmysayso_voice.turn_config import TurnDetectorError, TurnDetectorSettings, build_segmenter_factory
+from onmysayso_voice.voxturn import VOXTURN_LICENSE
+
+DEFAULT_SNRS: tuple[float | None, ...] = (None, 20.0, 10.0, 5.0, 0.0)
+DEFAULT_PHRASES: tuple[str, ...] = ("librarian", "hey librarian")
+LEAD_PAD_MS = 300
+TAIL_PAD_MS = 2000
+EARLY_TOL_MS = 150.0
+LATE_TOL_MS = 300.0
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+TurnCut = Literal["early", "on_time", "late", "never"]
+
+
+class DetectorFailedError(RuntimeError):
+    """The chosen turn detector stopped answering part-way through."""
+
+
+class ModelMissingError(RuntimeError):
+    """Raised when a required local wake, VAD, or turn-detector model is absent."""
+
+
+@dataclass(frozen=True)
+class CleanUtterance:
+    """One clean wake+command utterance loaded from ``--clean-dir`` (id is pseudonymous)."""
+
+    id: str
+    samples: np.ndarray
+    expected_text: str
+    expected_command: str | None = None
+
+
+@dataclass(frozen=True)
+class Models:
+    """Model-boundary factories matching ``local_satellite.session.Session``."""
+
+    spotter_factory: Callable[[], WakeSpotter]
+    vad_factory: Callable[[], VoiceActivity]
+    segmenter_factory: Callable[[VoiceActivity], Segmenter]
+
+
+@dataclass(frozen=True)
+class FalseWakeStats:
+    """Aggregate false-wake statistics over noise-only or real room recordings."""
+
+    files: int
+    duration_s: float
+    wakes: int
+    wakes_per_hour: float | None
+
+
+@dataclass(frozen=True)
+class ConditionReport:
+    """Aggregate results for one SNR / level-drop condition (no file names, no transcripts)."""
+
+    condition: str
+    snr_db: float | None
+    level_drop_db: float
+    clips: int
+    wake_detected: int
+    wake_rate: float
+    no_wake: int
+    early_cuts: int
+    on_time_cuts: int
+    late_cuts: int
+    never_cuts: int
+    scaled_mixes: int
+    mean_measured_snr_db: float | None
+    words_checked: int | None
+    words_matched: int | None
+    word_match_rate: float | None
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    """Full aggregate evaluation report (safe to serialize directly to JSON/Markdown)."""
+
+    seed: int
+    on_clip: str
+    hang_ms: int
+    early_tol_ms: float
+    late_tol_ms: float
+    stt_enabled: bool
+    turn_detector: str
+    conditions: list[ConditionReport]
+    false_wakes_noise: FalseWakeStats
+    false_wakes_room: FalseWakeStats | None
+
+
+def _satellite_config(
+    *,
+    models_dir: Path,
+    phrases: tuple[str, ...],
+    wake_score: float,
+    wake_threshold: float,
+    turn_detector: str,
+    voxturn_model_dir: Path | None,
+) -> Config:
+    listening: dict[str, Any] = {
+        "wake": "acoustic",
+        "phrases": list(phrases),
+        "score": wake_score,
+        "threshold": wake_threshold,
+        "models_dir": str(models_dir),
+        "turn_detector": turn_detector,
+    }
+    if voxturn_model_dir is not None:
+        listening["voxturn_model_dir"] = str(voxturn_model_dir)
+    return parse_config(
+        {
+            "device": {"input": "default", "output": "default"},
+            "room": {"name": "eval", "kind": "shared", "account": "eval-guest"},
+            "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "eval", "token_env": "EVAL_TOKEN"},
+            "stt": {"host": "127.0.0.1", "port": 1},
+            "tts": {"host": "127.0.0.1", "port": 2},
+            "listening": listening,
+        }
+    )
+
+
+def load_models(
+    *,
+    models_dir: Path = Path(DEFAULT_MODELS),
+    phrases: tuple[str, ...] = DEFAULT_PHRASES,
+    wake_score: float = 2.0,
+    wake_threshold: float = 0.15,
+    turn_detector: str = "silence",
+    voxturn_model_dir: Path | None = None,
+    hang_ms: int = 600,
+    min_ms: int = 240,
+    max_s: float = 30.0,
+) -> Models:
+    """Load local-satellite's real wake spotter, Silero VAD, and segmenter factory without downloading."""
+    try:
+        cfg = _satellite_config(
+            models_dir=models_dir.expanduser(),
+            phrases=phrases,
+            wake_score=wake_score,
+            wake_threshold=wake_threshold,
+            turn_detector=turn_detector,
+            voxturn_model_dir=voxturn_model_dir.expanduser() if voxturn_model_dir is not None else None,
+        )
+        vad_path = silero_model(cfg)
+        probe_spotter = build_spotter(cfg)
+        if probe_spotter is None:
+            raise ModelMissingError("acoustic wake detector is disabled")
+        seg_base = build_segmenter_factory(
+            TurnDetectorSettings(
+                detector=cfg.turn_detector.detector,
+                voxturn_model_dir=cfg.turn_detector.voxturn_model_dir,
+                eot_threshold=cfg.turn_detector.eot_threshold,
+                min_silence_ms=cfg.turn_detector.min_silence_ms,
+            ),
+            preload=True,
+        )
+    except (ConfigError, TurnDetectorError, FileNotFoundError, ImportError) as exc:
+        raise ModelMissingError(str(exc)) from exc
+
+    def _spotter_factory() -> WakeSpotter:
+        spotter = build_spotter(cfg)
+        if spotter is None:
+            raise ModelMissingError("acoustic wake detector is disabled")
+        return spotter
+
+    def _vad_factory() -> VoiceActivity:
+        return SileroFrames(vad_path)
+
+    def _seg_factory(vad: VoiceActivity) -> Segmenter:
+        return seg_base(vad, hang_ms=hang_ms, min_ms=min_ms, max_s=max_s)
+
+    return Models(spotter_factory=_spotter_factory, vad_factory=_vad_factory, segmenter_factory=_seg_factory)
+
+
+def _safe_child_path(root: Path, rel: str) -> Path:
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("manifest entry 'file' must be a non-empty relative path")
+    candidate = Path(rel)
+    if candidate.is_absolute():
+        raise ValueError("manifest entry 'file' must be relative to clean_dir")
+    resolved_root = root.resolve()
+    resolved = (resolved_root / candidate).resolve()
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError("manifest entry 'file' escapes clean_dir")
+    if not resolved.is_file():
+        raise FileNotFoundError("manifest entry references a missing audio file")
+    return resolved
+
+
+def load_clean_utterances(clean_dir: Path) -> list[CleanUtterance]:
+    """Load clean utterances and expected words from ``clean_dir/manifest.jsonl`` using pseudonymous IDs."""
+    root = clean_dir.expanduser()
+    if not root.is_dir():
+        raise FileNotFoundError("clean_dir does not exist or is not a directory")
+    manifest = root / MANIFEST_NAME
+    if not manifest.is_file() or not manifest.resolve().is_relative_to(root.resolve()):
+        raise FileNotFoundError(f"clean_dir must contain {MANIFEST_NAME}")
+    items: list[CleanUtterance] = []
+    for line_no, line in enumerate(manifest.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{MANIFEST_NAME} line {line_no}: invalid JSON") from exc
+        if not isinstance(entry, dict):
+            raise ValueError(f"{MANIFEST_NAME} line {line_no}: entry must be a JSON object")
+        text = entry.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"{MANIFEST_NAME} line {line_no}: requires non-empty string 'text'")
+        cmd = entry.get("command")
+        if cmd is not None and (not isinstance(cmd, str) or not cmd.strip()):
+            raise ValueError(f"{MANIFEST_NAME} line {line_no}: 'command' must be a non-empty string when present")
+        wav_path = _safe_child_path(root, entry.get("file", ""))
+        items.append(
+            CleanUtterance(
+                id=f"utt_{len(items) + 1:05d}",
+                samples=read_wav_16k(wav_path),
+                expected_text=text.strip(),
+                expected_command=cmd.strip() if cmd is not None else None,
+            )
+        )
+    if not items:
+        raise ValueError(f"no utterances found in {MANIFEST_NAME}")
+    return items
+
+
+def load_wav_dir(folder: Path, label: str) -> list[np.ndarray]:
+    """Load all ``*.wav`` files directly under ``folder`` without exposing file names."""
+    root = folder.expanduser()
+    if not root.is_dir():
+        raise FileNotFoundError(f"{label} does not exist or is not a directory")
+    resolved_root = root.resolve()
+    clips: list[np.ndarray] = []
+    for wav_path in sorted(root.glob("*.wav")):
+        resolved = wav_path.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            raise ValueError(f"audio file escapes {label}")
+        if resolved.is_file():
+            clips.append(read_wav_16k(resolved))
+    if not clips:
+        raise ValueError(f"no WAV files found in {label}")
+    return clips
+
+
+def classify_turn_cut(
+    cut_speech_end_ms: float | None,
+    true_end_ms: float,
+    *,
+    early_tol_ms: float = EARLY_TOL_MS,
+    late_tol_ms: float = LATE_TOL_MS,
+) -> TurnCut:
+    """Classify where the segmenter ended speech compared with ``true_end_ms``."""
+    if cut_speech_end_ms is None:
+        return "never"
+    delta = cut_speech_end_ms - true_end_ms
+    if delta < -early_tol_ms:
+        return "early"
+    if delta > late_tol_ms:
+        return "late"
+    return "on_time"
+
+
+def false_wakes_per_hour(wakes: int, duration_s: float) -> float | None:
+    """Compute false wakes per hour from wake count and total audio duration in seconds."""
+    if wakes < 0:
+        raise ValueError("wakes must be non-negative")
+    if duration_s < 0:
+        raise ValueError("duration_s must be non-negative")
+    if duration_s == 0:
+        return None
+    return (wakes / duration_s) * 3600.0
+
+
+def normalize_words(text: str) -> tuple[str, ...]:
+    """Lowercase and split text into alphanumeric/apostrophe word tokens."""
+    return tuple(_WORD_RE.findall(text.lower()))
+
+
+def words_match(
+    transcript: str,
+    expected_text: str,
+    *,
+    expected_command: str | None = None,
+    wake_detector: TranscriptWakeDetector | None = None,
+    pcm: bytes = b"",
+) -> bool:
+    """Return True if STT words match the expected command (if provided) or full text."""
+    if expected_command is not None:
+        detector = wake_detector or TranscriptWakeDetector(DEFAULT_PHRASES)
+        match = detector.detect(transcript, pcm)
+        heard = match.command if match is not None else transcript
+        return normalize_words(heard) == normalize_words(expected_command)
+    return normalize_words(transcript) == normalize_words(expected_text)
+
+
+def _count_clip_wakes(clip: np.ndarray, models: Models) -> tuple[int, int]:
+    if clip.size == 0:
+        return 0, 0
+    now = 0.0
+    step_s = FRAME_MS / 1000.0
+    gate = MicGate(
+        models.spotter_factory(),
+        models.vad_factory().is_speech,
+        engaged=lambda: False,
+        clock=lambda: now,
+    )
+    pcm = float_to_pcm16(clip)
+    n_bytes = len(pcm) // FRAME_BYTES * FRAME_BYTES
+    for offset in range(0, n_bytes, FRAME_BYTES):
+        now += step_s
+        gate.push(pcm[offset : offset + FRAME_BYTES])
+    return gate.wakes, n_bytes // 2
+
+
+def count_false_wakes(clips: Sequence[np.ndarray], models: Models) -> FalseWakeStats:
+    """Stream noise-only or room recordings through ``MicGate`` and count wake triggers."""
+    total_wakes = 0
+    total_samples = 0
+    for clip in clips:
+        wakes, samples = _count_clip_wakes(clip, models)
+        total_wakes += wakes
+        total_samples += samples
+    duration_s = total_samples / SAMPLE_RATE
+    return FalseWakeStats(
+        files=len(clips),
+        duration_s=duration_s,
+        wakes=total_wakes,
+        wakes_per_hour=false_wakes_per_hour(total_wakes, duration_s),
+    )
+
+
+def _run_one_utterance(
+    mixed_pcm: bytes,
+    true_end_ms: float,
+    models: Models,
+    *,
+    early_tol_ms: float,
+    late_tol_ms: float,
+) -> tuple[bool, TurnCut, bytes | None]:
+    now = 0.0
+    step_s = FRAME_MS / 1000.0
+    gate = MicGate(
+        models.spotter_factory(),
+        models.vad_factory().is_speech,
+        engaged=lambda: False,
+        clock=lambda: now,
+    )
+    seg = models.segmenter_factory(models.vad_factory())
+    worker = getattr(seg, "_slow", None)
+    worker_thread = getattr(worker, "_thread", None)
+    try:
+        n_frames = len(mixed_pcm) // FRAME_BYTES
+        emitted_utt: bytes | None = None
+        cut_speech_end_ms: float | None = None
+        for frame_idx in range(n_frames):
+            now = (frame_idx + 1) * step_s
+            chunk = mixed_pcm[frame_idx * FRAME_BYTES : (frame_idx + 1) * FRAME_BYTES]
+            out = gate.push(chunk)
+            if not out:
+                continue
+            start_idx = frame_idx - len(out) + 1
+            for offset_i, gated_frame in enumerate(out):
+                src_idx = start_idx + offset_i
+                utts = seg.push(gated_frame)
+                if utts and emitted_utt is None:
+                    emitted_utt = utts[0]
+                    end_sil_ms = seg.end_silence_ms[0] if seg.end_silence_ms else 0
+                    cut_speech_end_ms = (src_idx + 1) * FRAME_MS - end_sil_ms
+                    break
+                if worker is not None:
+                    # Drive slow turn detectors deterministically so each frame's inference finishes
+                    # before the next frame is polled (no sleep overhead or scheduling jitter).
+                    if not worker.wait_idle(SLOW_CALL_TIMEOUT_S):  # live would have given up on it here
+                        raise DetectorFailedError("the turn detector was slower than the live limit, so no report is written")
+            if emitted_utt is not None:
+                break
+        if getattr(seg, "_detector_failed", False):
+            # The segmenter goes on with the plain silence rule; a report naming the detector would then be wrong.
+            raise DetectorFailedError("the turn detector failed or was too slow during the run, so no report is written")
+        wake_detected = gate.wakes > 0
+        if not wake_detected:
+            return False, "never", None
+        return True, classify_turn_cut(cut_speech_end_ms, true_end_ms, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms), emitted_utt
+    finally:
+        seg.close()
+        if worker_thread is not None:
+            worker_thread.join(timeout=SLOW_CALL_TIMEOUT_S + 1.0)
+
+
+def _condition_label(snr_db: float | None, level_drop_db: float) -> str:
+    base = "clean" if snr_db is None else f"{snr_db:g} dB"
+    if level_drop_db > 0:
+        return f"{base} (-{level_drop_db:g} dB)"
+    return base
+
+
+async def evaluate_conditions(
+    utterances: Sequence[CleanUtterance],
+    noise_clips: Sequence[np.ndarray],
+    models: Models,
+    *,
+    snrs: Sequence[float | None] = DEFAULT_SNRS,
+    level_drop_db: float = 0.0,
+    seed: int = 0,
+    on_clip: ClipMode = "error",
+    room_clips: Sequence[np.ndarray] | None = None,
+    hang_ms: int = 600,
+    early_tol_ms: float = EARLY_TOL_MS,
+    late_tol_ms: float = LATE_TOL_MS,
+    transcriber: Any | None = None,
+    phrases: tuple[str, ...] = DEFAULT_PHRASES,
+    turn_detector: str = "silence",
+) -> EvalResult:
+    """Evaluate all SNR conditions plus false wakes on noise alone and optional room recordings."""
+    if not utterances:
+        raise ValueError("utterances must not be empty")
+    if not noise_clips:
+        raise ValueError("noise_clips must not be empty")
+    if not snrs:
+        raise ValueError("snrs must not be empty")
+
+    lead_pad = np.zeros(SAMPLE_RATE * LEAD_PAD_MS // 1000, dtype=np.float32)
+    tail_pad = np.zeros(SAMPLE_RATE * max(TAIL_PAD_MS, hang_ms + 1500) // 1000, dtype=np.float32)
+    wake_det = TranscriptWakeDetector(phrases)
+
+    false_noise = count_false_wakes(noise_clips, models)
+    false_room = count_false_wakes(room_clips, models) if room_clips is not None else None
+
+    conditions: list[ConditionReport] = []
+    for snr_db in snrs:
+        woken = 0
+        no_wake = 0
+        cuts: dict[TurnCut, int] = {"early": 0, "on_time": 0, "late": 0, "never": 0}
+        scaled_mixes = 0
+        measured_snrs: list[float] = []
+        words_checked = 0
+        words_matched = 0
+
+        for utt_idx, utt in enumerate(utterances):
+            padded = np.concatenate([lead_pad, utt.samples, tail_pad])
+            mask = speech_active_mask(padded)
+            true_end_ms = active_end_ms(mask)
+            # Deterministic per (seed, utterance) so every SNR row uses the exact same noise clip and segment.
+            item_seed = seed * 1_000_003 + utt_idx
+            noise_clip = noise_clips[item_seed % len(noise_clips)]
+            mix = mix_at_snr(
+                padded,
+                noise_clip if snr_db is not None else None,
+                snr_db=snr_db,
+                seed=item_seed,
+                level_drop_db=level_drop_db,
+                on_clip=on_clip,
+                active_mask=mask,
+            )
+            if mix.scaled:
+                scaled_mixes += 1
+            if mix.measured_snr_db is not None:
+                measured_snrs.append(mix.measured_snr_db)
+
+            mixed_pcm = float_to_pcm16(mix.mixed)
+            wake_ok, cut, emitted_utt = _run_one_utterance(
+                mixed_pcm,
+                true_end_ms,
+                models,
+                early_tol_ms=early_tol_ms,
+                late_tol_ms=late_tol_ms,
+            )
+            if wake_ok:
+                woken += 1
+                cuts[cut] += 1
+                if transcriber is not None and emitted_utt is not None:
+                    transcript = await transcriber.transcribe(emitted_utt)
+                    words_checked += 1
+                    if words_match(
+                        transcript,
+                        utt.expected_text,
+                        expected_command=utt.expected_command,
+                        wake_detector=wake_det,
+                        pcm=emitted_utt,
+                    ):
+                        words_matched += 1
+            else:
+                no_wake += 1
+
+        n = len(utterances)
+        conditions.append(
+            ConditionReport(
+                condition=_condition_label(snr_db, level_drop_db),
+                snr_db=snr_db,
+                level_drop_db=level_drop_db,
+                clips=n,
+                wake_detected=woken,
+                wake_rate=woken / n,
+                no_wake=no_wake,
+                early_cuts=cuts["early"],
+                on_time_cuts=cuts["on_time"],
+                late_cuts=cuts["late"],
+                never_cuts=cuts["never"],
+                scaled_mixes=scaled_mixes,
+                mean_measured_snr_db=(sum(measured_snrs) / len(measured_snrs)) if measured_snrs else None,
+                words_checked=words_checked if transcriber is not None else None,
+                words_matched=words_matched if transcriber is not None else None,
+                word_match_rate=(words_matched / words_checked) if (transcriber is not None and words_checked > 0) else None,
+            )
+        )
+
+    return EvalResult(
+        seed=seed,
+        on_clip=on_clip,
+        hang_ms=hang_ms,
+        early_tol_ms=early_tol_ms,
+        late_tol_ms=late_tol_ms,
+        stt_enabled=transcriber is not None,
+        turn_detector=turn_detector,
+        conditions=conditions,
+        false_wakes_noise=false_noise,
+        false_wakes_room=false_room,
+    )
+
+
+def _fmt_opt_rate(val: float | None) -> str:
+    return "-" if val is None else f"{val:.1f}"
+
+
+def format_markdown(result: EvalResult) -> str:
+    """Format an aggregate Markdown table (no file names, no transcripts)."""
+    headers = ["Condition", "Clips", "Wake", "Early", "On-time", "Late", "Never", "No-wake", "Scaled"]
+    if result.stt_enabled:
+        headers.append("Words")
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for c in result.conditions:
+        row = [
+            c.condition,
+            str(c.clips),
+            f"{c.wake_detected}/{c.clips} ({c.wake_rate * 100:.0f}%)",
+            str(c.early_cuts),
+            str(c.on_time_cuts),
+            str(c.late_cuts),
+            str(c.never_cuts),
+            str(c.no_wake),
+            str(c.scaled_mixes),
+        ]
+        if result.stt_enabled:
+            if c.word_match_rate is None or c.words_checked is None or c.words_matched is None:
+                row.append("-")
+            else:
+                row.append(f"{c.words_matched}/{c.words_checked} ({c.word_match_rate * 100:.0f}%)")
+        lines.append("| " + " | ".join(row) + " |")
+    noise = result.false_wakes_noise
+    lines.append("")
+    lines.append(
+        f"False wakes (noise alone): {noise.wakes} in {noise.duration_s:.1f}s "
+        f"({_fmt_opt_rate(noise.wakes_per_hour)}/hr)"
+    )
+    if result.false_wakes_room is not None:
+        room = result.false_wakes_room
+        lines.append(
+            f"False wakes (room recordings): {room.wakes} in {room.duration_s:.1f}s "
+            f"({_fmt_opt_rate(room.wakes_per_hour)}/hr)"
+        )
+    return "\n".join(lines)
+
+
+def _parse_snr_arg(raw: Sequence[str]) -> tuple[float | None, ...]:
+    out: list[float | None] = []
+    for token in raw:
+        t = token.strip().lower()
+        if t == "clean":
+            out.append(None)
+        else:
+            val = float(t)
+            if not math.isfinite(val):
+                raise ValueError(f"--snr values must be finite numbers or 'clean', got {token!r}")
+            out.append(val)
+    return tuple(out)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="python -m evals.audio.harness",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--clean-dir", required=True, type=Path, help=f"folder of clean utterances + {MANIFEST_NAME}")
+    ap.add_argument("--noise-dir", required=True, type=Path, help="folder of background noise WAV files")
+    ap.add_argument("--room-dir", type=Path, default=None, help="optional folder of real room recordings (no assistant requests)")
+    ap.add_argument("--models-dir", type=Path, default=Path(DEFAULT_MODELS), help=f"local models directory (default: {DEFAULT_MODELS})")
+    ap.add_argument("--snr", nargs="+", default=["clean", "20", "10", "5", "0"], help="SNR values in dB or 'clean' (default: clean 20 10 5 0)")
+    ap.add_argument("--level-drop-db", type=float, default=0.0, help="speech attenuation in dB to imitate distance (default: 0)")
+    ap.add_argument("--seed", type=int, default=0, help="random seed for deterministic mixing (default: 0)")
+    ap.add_argument("--on-clip", choices=("error", "scale"), default="error", help="when a mix exceeds full scale (default: error)")
+    ap.add_argument("--stt", default=None, help="optional Wyoming STT server as host:port to check word match")
+    ap.add_argument("--stt-language", default="en", help="language passed to Wyoming STT (default: en)")
+    ap.add_argument("--phrases", nargs="+", default=list(DEFAULT_PHRASES), help="wake phrases (default: librarian 'hey librarian')")
+    ap.add_argument("--wake-score", type=float, default=2.0, help="KWS score (default: 2.0)")
+    ap.add_argument("--wake-threshold", type=float, default=0.15, help="KWS threshold (default: 0.15)")
+    ap.add_argument("--hang-ms", type=int, default=600, help="Segmenter silence hang_ms (default: 600)")
+    ap.add_argument("--min-ms", type=int, default=240, help="Segmenter min_ms (default: 240)")
+    ap.add_argument("--max-s", type=float, default=30.0, help="Segmenter max_s (default: 30.0)")
+    ap.add_argument("--early-tol-ms", type=float, default=EARLY_TOL_MS, help=f"early-cut tolerance in ms (default: {EARLY_TOL_MS:g})")
+    ap.add_argument("--late-tol-ms", type=float, default=LATE_TOL_MS, help=f"late-cut tolerance in ms (default: {LATE_TOL_MS:g})")
+    ap.add_argument("--turn-detector", choices=("silence", "voxturn"), default="silence", help=f"turn detector (voxturn is {VOXTURN_LICENSE})")
+    ap.add_argument("--voxturn-model-dir", type=Path, default=None, help=f"local VoxTurn weights dir ({VOXTURN_LICENSE}; never downloaded)")
+    ap.add_argument("--output-json", type=Path, default=None, help="path to write aggregate JSON report")
+    ap.add_argument("--output-md", type=Path, default=None, help="path to write aggregate Markdown table")
+    return ap
+
+
+def main(argv: list[str] | None = None, *, models: Models | None = None, transcriber: Any | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        snrs = _parse_snr_arg(args.snr)
+        phrases = tuple(p.strip().lower() for p in args.phrases if p.strip())
+        if not phrases:
+            raise ValueError("--phrases must contain at least one non-empty phrase")
+        if args.stt is not None and transcriber is None:
+            host, port = parse_host_port(args.stt, "--stt")
+            transcriber = WyomingTranscriber(host, port, language=args.stt_language)
+        if models is None:
+            models = load_models(
+                models_dir=args.models_dir,
+                phrases=phrases,
+                wake_score=args.wake_score,
+                wake_threshold=args.wake_threshold,
+                turn_detector=args.turn_detector,
+                voxturn_model_dir=args.voxturn_model_dir,
+                hang_ms=args.hang_ms,
+                min_ms=args.min_ms,
+                max_s=args.max_s,
+            )
+        utterances = load_clean_utterances(args.clean_dir)
+        noise_clips = load_wav_dir(args.noise_dir, "noise_dir")
+        room_clips = load_wav_dir(args.room_dir, "room_dir") if args.room_dir is not None else None
+        result = asyncio.run(
+            evaluate_conditions(
+                utterances,
+                noise_clips,
+                models,
+                snrs=snrs,
+                level_drop_db=args.level_drop_db,
+                seed=args.seed,
+                on_clip=args.on_clip,
+                room_clips=room_clips,
+                hang_ms=args.hang_ms,
+                early_tol_ms=args.early_tol_ms,
+                late_tol_ms=args.late_tol_ms,
+                transcriber=transcriber,
+                phrases=phrases,
+                turn_detector=args.turn_detector,
+            )
+        )
+    except (ModelMissingError, DetectorFailedError) as exc:
+        print(f"error: required local model missing: {exc} (no downloads are performed)", file=sys.stderr)
+        return 2
+    except (ClippingError, FileNotFoundError, OSError, ValueError, WyomingError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    md = format_markdown(result)
+    print(md)
+    if args.output_md is not None:
+        try:
+            args.output_md.expanduser().write_text(md + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    if args.output_json is not None:
+        try:
+            args.output_json.expanduser().write_text(json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
