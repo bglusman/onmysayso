@@ -304,13 +304,16 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                 if chunk_raw == "[DONE]":
                     complete = True
                     break
-                ch = json.loads(chunk_raw).get("choices") or [{}]
+                chunk = json.loads(chunk_raw)
+                ch = chunk.get("choices") or [{}]
                 if ch[0].get("finish_reason") is not None:
                     complete = True
                 delta = ch[0].get("delta") or {}
                 if saved is not None:
                     if delta.get("content") or delta.get("tool_calls"):
                         saved.heard(text=delta.get("content"), calls=delta.get("tool_calls"))
+                        if chunk.get("usage"):  # some providers put the figures on a chunk that also says something
+                            saved.other.append(json.dumps({"usage": chunk["usage"]}))
                     else:  # a finish reason, reasoning, usage or an error
                         saved.other.append(chunk_raw)
                 if tok := delta.get("content"):

@@ -1,0 +1,164 @@
+# Hosted model entries for evals/models/run.py (local OpenAI-compatible endpoints are passed via --local).
+# api_key_env takes the NAME(s) of environment variables holding the key (never a literal key).
+# Optional [models.headers]: "{conversation}" is replaced with a stable id per (case_id, repeat).
+# Default User-Agent is "onmysayso-eval/1.0"; OpenCode Go URLs also default x-opencode-session to "{conversation}".
+# In [models.extra], set any core default field to "drop" (TOML has no null) to omit it from the request body
+# (for example reasoning_effort = "drop" or chat_template_kwargs = "drop" for hosted models that reject them).
+# OpenCode Go flat-rate subscription guard: ONLY https://opencode.ai/zen/go/v1 is allowed (never /zen/v1),
+# and run.py stops that model on any refusal (HTTP 401/402/403) or billing_source != "go".
+# One request at a time per model.
+# Optional [models.prices]: USD per 1M input/output tokens for cost reporting (0.0 on flat-rate Go subscription).
+
+[[models]]
+name = "go-deepseek-v4.1-flash"
+url = "https://opencode.ai/zen/go/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-claude-haiku-5-5"
+url = "https://opencode.ai/zen/go/v1"
+model = "claude-haiku-5-5"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-gpt-6-luna"
+url = "https://opencode.ai/zen/go/v1"
+model = "gpt-6-luna"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-glm-5.3-flash"
+url = "https://opencode.ai/zen/go/v1"
+model = "glm-5.3-flash"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-qwen3.8-flash"
+url = "https://opencode.ai/zen/go/v1"
+model = "qwen3.8-flash"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-minimax-m3.1-flash"
+url = "https://opencode.ai/zen/go/v1"
+model = "minimax-m3.1-flash"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"
+
+[[models]]
+name = "go-muse-ember-1.1"
+url = "https://opencode.ai/zen/go/v1"
+model = "muse-ember-1.1"
+api_key_env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+tier = "hosted"
+private_capable = false
+require_go_billing = true
+
+[models.headers]
+User-Agent = "onmysayso-eval/1.0"
+x-opencode-session = "{conversation}"
+
+[models.prices]
+input_per_1m = 0.0
+output_per_1m = 0.0
+
+[models.extra]
+temperature = 0.2
+reasoning_effort = "drop"
+chat_template_kwargs = "drop"

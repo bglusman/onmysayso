@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -296,3 +297,36 @@ def test_a_guest_is_kept_for_debugging_only_where_the_zone_keeps_anything(tmp_pa
     zones = {"zones_path": str(tmp_path / "zones.toml"), "people_path": str(tmp_path / "people.toml")}
     talk(tmp_path, ("Is the lamp glowing?", "guest"), debug=ON | {"save_everyone": True}, memory=zones)
     assert bool(saved(tmp_path)) is kept
+
+
+def test_usage_that_arrives_with_words_is_kept() -> None:
+    """Some providers put the token and billing figures on a chunk that also carries text."""
+    stream = "".join(f"data: {json.dumps(c)}\n\n" for c in (
+        {"choices": [{"delta": {"content": "Hi."}}], "usage": {"prompt_tokens": 7, "billing_source": "go"}},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    )) + "data: [DONE]\n\n"
+
+    class Events(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(stream.encode())
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Events)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cancel = CancelHandle()
+    cancel.trace = TurnTrace()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        out = list(AbortableOpenAIToolChat("m", url).chat([{"role": "user", "content": "hi"}], [], cancel=cancel))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert out == [("text", "Hi.")]
+    [call] = cancel.trace.calls
+    assert call.as_dict()["text"] == "Hi." and "billing_source" in json.dumps(call.as_dict()["other"])
