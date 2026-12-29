@@ -119,6 +119,7 @@ _ANYTHING = _FILLERS | frozenset("some any something anything songs tracks album
                                    "more new newest latest recent old older early popular famous biggest classic classics favorite "
                                    "favourite random few bit lot mix playlist radio kind sort play".split())
 _KINDS = frozenset("song songs music track tracks album albums hits tunes playlist something anything everything stuff".split())  # "love songs": a kind of thing, no title
+_SMALL = frozenset("for to me my with".split())  # "music for cooking"
 _ALBUM_WORDS = frozenset("album soundtrack ost score".split())
 _ALIKE = 0.8  # "Pink" and "P!nk", "The Weekend" and "The Weeknd", "Rapsody" and "Rhapsody"
 _WELL_BACKED = 3  # so many other hits by the same people: the search is sure whom it means, and more say no more
@@ -126,9 +127,14 @@ _ENOUGH = 0.6  # of the words asked for: "The Sound of Music" is not the song "S
 MOST_SENT = 12  # words of a title and what it is from together
 
 
+_NUMBERS = {w: str(n) for n, both in enumerate((
+    "one first", "two second", "three third", "four fourth", "five fifth", "six sixth", "seven seventh", "eight eighth", "nine ninth"), 1)
+    for w in both.split()}
+
+
 def _bare(text: str) -> frozenset[str]:
-    """The words of a name as compared: no accents, case or punctuation, and "&" is "and"."""
-    return frozenset(key(text).split())
+    """The words of a name as compared: no accents, case or punctuation, "&" is "and", and "symphony number five" is "No. 5"."""
+    return frozenset(_NUMBERS.get(w, w) for w in key(text).split())
 
 
 def _alike(a: str, b: str) -> bool:
@@ -157,6 +163,16 @@ class _Hit:
         run = "".join(wanted)
         return bool(run) and (set(wanted) <= self.says or run in self.run
                               or any(_alike(run, "".join(n.split())) for n in (*self.by, self.album)))
+
+    def is_near(self, wanted: frozenset[str], query: str) -> bool:
+        """Spelled nearly like it, or most of the words that say something are about it ("relaxing piano for dinner"). An artist only
+        by the spelling or when all of it is in the name ("Beethoven"): sharing a word with a name says nothing."""
+        asked, name = wanted - _ANYTHING - _SMALL or wanted, self.found.name
+        said = key(query).split()
+        spellings = ("".join(said), "".join(w for w in said if w not in _ANYTHING))  # "some Pink songs" is "Pink"
+        if any(_alike(q, "".join(key(n).split())) for q in spellings for n in (name, f"{name} {self.found.artist}")):
+            return True
+        return asked <= self.title if self.kind == "artist" else len(asked & self.says) >= _ENOUGH * len(asked)
 
     def is_called_about(self, wanted: frozenset[str], query: str) -> bool:
         """For a hit already known to be from the right place: a part of a longer title, or nearly the same, will do."""
@@ -214,11 +230,14 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
     songs = [h for h in hits if h.kind in ("track", "album")]
     if source and source != wanted - _FILLERS:
         named = [h for h in songs if h.is_from(origin)]
+        whose = "".join(key(origin).split())  # "Pink" is P!nk before it is Pink Floyd
+        theirs = [h for h in named if any(_alike(whose, "".join(n.split())) for n in h.by)]
         called = [h for h in named if h.found.exact]
         clear = called or ([] if wanted <= _ANYTHING else [h for h in named if h.title <= wanted or h.fits(wanted | source)]
                            or [h for h in named if h.is_called_about(wanted, query)])
         if clear:
-            return min(clear, key=order).found
+            return min(clear, key=lambda h: (h not in theirs, *order(h))).found
+        named = theirs or named
         if wanted <= _ANYTHING or wanted & _KINDS:  # "some songs", "love songs" by somebody, "the soundtrack" of a film
             run = "".join(key(origin).split())
 
@@ -247,8 +266,17 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
     artist = next((h for h in exact if h.kind == "artist"), None)
     if artist is not None and (not fits or backing(artist) >= max(1, backing(fits[0]))):
         return artist.found
-    best = next(iter(fits), None) or next(iter(exact), None) or next(iter(hits), None)
-    return best.found if best is not None else None
+    best = next(iter(fits), None) or next(iter(exact), None)
+    if best is None:  # "some songs by Adele", "the songs from Frozen", all of it in the query
+        for middle in (" by ", " from "):
+            what, found_it, whose = query.lower().rpartition(middle)
+            if found_it and what.strip() and whose.strip() and (named_hit := _ma_pick(results, what, mtype, whose)) is not None:
+                return named_hit
+        whose, found_it, what = query.replace("\u2019", "'").partition("'s ")  # "Pink's new album"
+        if found_it and what.strip() and whose.strip() and (named_hit := _ma_pick(results, what, mtype, whose)) is not None:
+            return named_hit
+        best = next((h for h in hits if h.is_near(wanted, query)), None)
+    return best.found if best is not None else None  # nothing like it: a search always finds something, which is no reason to play it
 
 
 @dataclass(frozen=True)
@@ -610,6 +638,7 @@ class MediaTool:
         else:
             problem = self._not_set_up()
         found: Found | None = None
+        nearest = ""
         if not problem and self.config.music_backend == "spotify":
             assert self.spotify is not None
             if mtype == "radio":
@@ -640,7 +669,7 @@ class MediaTool:
                     problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
                                       f"the {room} speaker is not a Music Assistant player")
                 else:
-                    found = self._ma_find(entry_id, name, mtype, origin or "")
+                    found, nearest = self._ma_find(entry_id, name, mtype, origin or "")
             except HaError as e:
                 if not hits:
                     raise
@@ -649,7 +678,9 @@ class MediaTool:
                 return Untried(f"Music Assistant has no {query} from {origin}. Nothing was changed. Say so; do not play another one unasked.",
                                "I didn't find that one", name=query, named=f"I didn't find {query} from {origin}")
             if not problem and found is None and not hits:
-                return Untried(f"Music Assistant has nothing called {query}.", "Music Assistant has nothing by that name",
+                ask = f" The first song it found is {nearest}: if that may be meant, ask whether it is." if nearest else ""
+                return Untried(f"Music Assistant has nothing like {query}. Nothing was changed.{ask} If it is no music at all (a film, a "
+                               "series), say that this cannot be played here.", "Music Assistant has nothing by that name",
                                among="Music Assistant has nothing for {n} of those", name=query,
                                named=f"Music Assistant has nothing called {query}")
         if hits:
@@ -674,15 +705,18 @@ class MediaTool:
             self._last_played[entity] = (found.uris, time.monotonic())
         return out
 
-    def _ma_find(self, entry_id: str, query: str, mtype: str | None, origin: str) -> Found | None:
+    def _ma_find(self, entry_id: str, query: str, mtype: str | None, origin: str) -> tuple[Found | None, str]:
+        """What is meant, or None and the first song that was found, to ask about: it knows songs by a line of their text."""
+        results = self.ha.music_assistant_search(entry_id, f"{query} {origin}".strip(), media_type=mtype, limit=10)
+        found = _ma_pick(results, query, mtype, origin)
+        nearest = next((h.found.spoken for h in _ma_hits(results, query, mtype) if h.kind == "track"), "")
         if origin:
-            return _ma_pick(self.ha.music_assistant_search(entry_id, f"{query} {origin}", media_type=mtype, limit=10), query, mtype, origin)
-        found = _ma_pick(self.ha.music_assistant_search(entry_id, query, media_type=mtype, limit=10), query, mtype)
+            return found, nearest
         title, by, artist = query.rpartition(" by ")
         if (found is None or not found.exact) and by and title.strip() and artist.strip() and mtype in (None, "album", "track"):
             found = _ma_pick(self.ha.music_assistant_search(
                 entry_id, title.strip(), media_type=mtype, artist=artist.strip()), query, mtype) or found
-        return found
+        return found, nearest
 
     def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str) -> str:
         backend = self.config.music_backend

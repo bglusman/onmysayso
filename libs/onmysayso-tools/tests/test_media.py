@@ -148,11 +148,11 @@ def test_music_assistant_retries_title_by_artist_and_prefers_exact_match_across_
 def test_music_assistant_reports_nothing_found_and_skips_items_without_uri():
     t, ha = tool(FakeHA(ma_catalog={"tracks": [_ma_item("track", "Ghost", "")]}))
     out = t.run({"action": "play", "kind": "music", "query": "Ghost"})
-    assert type(out) is Untried and "Music Assistant has nothing called Ghost." == out and ha.posts == []
+    assert type(out) is Untried and "Music Assistant has nothing like Ghost. Nothing was changed. If it is no music at all (a film, a series), say that this cannot be played here." == out and ha.posts == []
     # Wrong media_type does not fall back to another category.
     t2, ha2 = tool()
     out2 = t2.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "track"})
-    assert type(out2) is Untried and "nothing called Kind of Blue" in out2 and ha2.posts == []
+    assert type(out2) is Untried and "nothing like Kind of Blue" in out2 and ha2.posts == []
 
 
 def test_music_assistant_reports_a_non_ma_speaker_and_keeps_transport_controls_working():
@@ -1184,7 +1184,6 @@ def test_the_song_that_is_playing_already_is_not_started_again_for_the_same_word
     ("Rumours", {"albums": [ma_hit("Rumours", ("Fleetwood Mac",), uri="x://m")],
                  "tracks": [ma_hit("Rumours", ("Somebody",)), ma_hit("Dreams", ("Fleetwood Mac",)), ma_hit("The Chain", ("Fleetwood Mac",))]}, "x://m"),
     ("let it be beatles", {"tracks": [ma_hit("Let It Be", ("Labrinth",)), ma_hit("Let It Be", ("The Beatles",), uri="x://b")]}, "x://b"),
-    ("hello from the other side", {"artists": [ma_hit("Other Side", uri="x://first")], "tracks": [ma_hit("Hello", ("Somebody",))]}, "x://first"),
     ("What It Sounds Like acapella", SOUNDS_LIKE, "x://What_It_Sounds_Like_(Acapella)-" + CAST[0].replace(" ", "_") + "-" + FILM.replace(" ", "_") + "-"),
 ])
 def test_names_that_say_whom_they_mean_still_win(query: str, results: dict[str, Any], meant: str) -> None:
@@ -1223,6 +1222,11 @@ def test_another_version_is_played_only_when_asked_for() -> None:
         "something else", "everything", "something slow", "all the songs", "love songs",
          "Christmas songs", "my favorite songs", "a couple of songs", "the first album", "popular songs", "a few songs",
         "greatest hits", "a playlist", "a bit of music", "something new")),
+    ("Let It Go", "Frozen", {"tracks": [ma_hit("Snow", ("Frozen",)), ma_hit("Let It Go", ("Idina Menzel",), "Frozen", uri="x://m")]}),
+    ("My Shot", "Hamilton", {"tracks": [ma_hit("Alexander Hamilton", ("Hamilton Cast",)), ma_hit("My Shot", ("Lin-Manuel Miranda",), "Hamilton", uri="x://m")]}),
+    ("So What", "Pink", {"tracks": [ma_hit("So What", ("Pink Floyd",)), ma_hit("So What", ("P!nk",), uri="x://m")]}),
+    ("the new album", "Pink", {"artists": [ma_hit("P!nk")], "tracks": [ma_hit(n, ("Pink Floyd",)) for n in ("Time", "Money", "Dogs")],
+                               "albums": [ma_hit("The Wall", ("Pink Floyd",)), ma_hit("Trustfall", ("P!nk",), uri="x://m")]}),
     ("some songs", "Pink", {"artists": [ma_hit("Pink Floyd"), ma_hit("P!nk", uri="x://m")]}),
     ("some songs", "Elvis", {"artists": [ma_hit("Elvis"), ma_hit("Elvis Presley", uri="x://m")], "tracks": [ma_hit("Hound Dog", ("Elvis Presley",))]}),
     ("something", "Adele", {"tracks": [ma_hit("Something", ("The Beatles",)), ma_hit("Hello", ("Adele",), uri="x://m")]}),
@@ -1247,3 +1251,38 @@ def test_what_a_song_is_from_is_recognized_as_people_say_it(query: str, origin: 
 def test_a_sentence_is_not_sent_to_the_search_in_two_halves_either(args: dict[str, str]) -> None:
     t, ha = tool(AnswersHA(ma_catalog=SOUNDS_LIKE))
     assert type(t.run({"action": "play", **args})) is Malformed and ha.reads == [] and ha.posts == []
+
+
+@pytest.mark.parametrize("query", ["The Last Living Pickpocket in New York City", "that thing from yesterday", "last night in New York"])
+def test_a_search_result_that_is_nothing_like_it_is_not_played(query: str) -> None:
+    """Asked for something it does not have, it must not play a band with a similar word in its name."""
+    found = {"artists": [ma_hit("The La's"), ma_hit("New York Night")], "albums": [ma_hit("New York", ("Lou Reed",))], "tracks": [ma_hit("Last Train", ("Somebody",))],
+             "playlists": [ma_hit("City Sounds")]}
+    t, ha = tool(AnswersHA(ma_catalog=found))
+    out = t.run({"action": "play", "query": query})
+    assert isinstance(out, Untried) and "nothing like" in out and played(ha) == []
+    assert "Last Train by Somebody: if that may be meant, ask" in out  # a line of a song finds the song: the person decides
+
+
+@pytest.mark.parametrize(("query", "results"), [
+    ("Bohemian Rapsody", {"artists": [ma_hit("Rap")], "tracks": [ma_hit("Bohemian Rhapsody", ("Queen",), uri="x://m")]}),
+    ("some Adele", {"artists": [ma_hit("Adele", uri="x://m")]}),
+    ("Beethoven", {"artists": [ma_hit("Ludwig van Beethoven", uri="x://m")], "albums": [ma_hit("Complete Symphonies", ("Ludwig van Beethoven",))]}),
+    ("some Pink songs", {"artists": [ma_hit("P!nk", uri="x://m")], "albums": [ma_hit("Songs", ("Somebody",))]}),
+    ("some Colplay", {"artists": [ma_hit("Coldplay", uri="x://m")]}),
+    ("music for cooking", {"artists": [ma_hit("For Me")], "playlists": [ma_hit("Cooking Music", uri="x://m")]}),
+    *((q, {"artists": [ma_hit("P!nk")], "tracks": [ma_hit(n, ("Pink Floyd",)) for n in ("Time", "Money")],
+           "albums": [ma_hit("The Wall", ("Pink Floyd",)), ma_hit("Trustfall", ("P!nk",), uri="x://m")]}) for q in ("Pink's new album", "Pink\u2019s new album")),
+    ("Pachelbel's Canon", {"tracks": [ma_hit("Canon in D Major", ("Johann Pachelbel",), uri="x://m")]}),
+    ("songs for the road trip", {"playlists": [ma_hit("Road Trip Songs", uri="x://m")]}),
+    ("some songs by Adele", {"artists": [ma_hit("Adele", uri="x://m")], "tracks": [ma_hit("Hello", ("Adele",))]}),
+    ("the songs from Frozen", {"artists": [ma_hit("Frozen")], "albums": [ma_hit("Frozen (Original Soundtrack)", ("Cast",), uri="x://m")]}),
+    ("some music from the 80s", {"artists": [ma_hit("Eighty")], "playlists": [ma_hit("80s Hits", uri="x://m")]}),
+    ("Beyonse", {"artists": [ma_hit("Beyonc\u00e9", uri="x://m")]}),
+    ("relaxing piano for dinner", {"artists": [ma_hit("Dinner")], "playlists": [ma_hit("Relaxing Dinner Piano", uri="x://m")]}),
+    ("Beethoven symphony number five", {"tracks": [ma_hit("Symphony No. 5: I. Allegro", ("Ludwig van Beethoven",), uri="x://m")]}),
+])
+def test_what_is_nearly_it_still_plays(query: str, results: dict[str, Any]) -> None:
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    t.run({"action": "play", "query": query})
+    assert played(ha) == ["x://m"]
