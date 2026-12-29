@@ -58,6 +58,12 @@ class KnownBy:
     saved: tuple[str, ...] = ()  # the people of this device who have a saved voice
 
 
+def judged_from_turn(picker: object, known: KnownBy | None) -> bool:
+    """Whether ``picker`` judged this turn from this utterance's voice alone (never session, joined, or name).
+    Fails closed when ``known`` is None."""
+    return known is not None and known.how == "voice" and bool(getattr(picker, "certain", False))
+
+
 _WHY = {"ambiguous_lower_tier": "between_two", "ambiguous_same_tier": "between_two",
         "ambiguous_adult_unlabelled": "between_two", "below_threshold": "not_alike", "too_short": "too_short",
         "no_profiles": "nobody_saved", "ok": "not_alike"}  # ok: recognized, but nobody of this device
@@ -98,10 +104,14 @@ class VoicePicker:
         self._joined = replace(joined, threshold=max(joined.threshold, self._policy.threshold), margin=max(joined.margin, self._policy.margin))
         self._unclear: list[tuple[np.ndarray, float]] = []  # (sound, when), oldest first
         self._last: tuple[str, float] | None = None  # whose session this is, and when they were last heard
+        self._pending: tuple[tuple[str, float] | None, list[tuple[np.ndarray, float]]] | None = None
         self.certain = False  # the last turn was recognized by itself, not with the help of what was said before
         self.alike = False  # the last turn was at least `short_threshold` like who it is taken for
+        self.too_short = False  # the last turn was shorter than policy.min_seconds
         self._saved = tuple(sorted(accounts))
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
+
+    accepts_defer = True
 
     def goes_on_from(self, before: VoicePicker) -> None:
         """Takes the place of ``before``, whose voices changed: the session of who spoke last goes on. What was unclear to the
@@ -111,73 +121,97 @@ class VoicePicker:
 
     def end_session(self) -> None:
         """The next turn is judged by itself."""
-        self._last, self._unclear = None, []
+        self._last, self._unclear, self._pending = None, [], None
 
-    async def pick(self, pcm: bytes) -> str:
+    def commit_pick(self) -> None:
+        """Apply the session and unclear-audio updates deferred by ``pick(..., defer=True)``."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            self._last, self._unclear = pending
+
+    def discard_pick(self) -> None:
+        """Drop the session and unclear-audio updates deferred by ``pick(..., defer=True)``."""
+        self._pending = None
+
+    async def pick(self, pcm: bytes, *, defer: bool = False, fresh: bool = False) -> str:
         """The account this utterance belongs to."""
-        self.certain, self.alike = False, False
+        self._pending = None
+        self.certain, self.alike, self.too_short = False, False, False
         self.known_by = KnownBy("none", "failed", saved=self._saved)
         try:
-            return await asyncio.to_thread(self._pick, samples_of(pcm))
+            return await asyncio.to_thread(self._pick, samples_of(pcm), defer=defer, fresh=fresh)
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
             log.error("voice check failed: %s", type(e).__name__)
-            self._last, self._unclear = None, []
+            if defer:
+                self._pending = (None, [])
+            else:
+                self._last, self._unclear = None, []
             return self._unknown
 
-    def _pick(self, x: np.ndarray) -> str:
+    def _pick(self, x: np.ndarray, *, defer: bool = False, fresh: bool = False) -> str:
         seconds, now = len(x) / MODEL_RATE, self._clock()
         scores = self._store.scores(self._embed(x)) if len(x) else {}
         d = decide(scores, self._store.roles, seconds, self._policy)
         best = max(scores, key=lambda n: scores[n], default="")
         voice, why, how = d.label, d.reason, "voice"
         unclear = d.reason in ("too_short", "below_threshold") and self._keep_s > 0 and self._sessions()
-        self._unclear = [(c, t) for c, t in self._unclear if now - t < JOIN_S] if unclear else []
+        last_before = None if fresh else self._last
+        prior_unclear = [] if fresh else ([(c, t) for c, t in self._unclear if now - t < JOIN_S] if unclear else [])
         if voice is not None:
             self.certain = True
-        elif (last := self._stays_with(scores, d, seconds, now)) is not None:
+        elif (last := self._stays_with(scores, d, seconds, now, last=last_before)) is not None:
             voice, why, how = last, "session", "session"
-        elif unclear and (name := self._with_what_was_said_before(x, scores, d)) is not None:
+        elif unclear and (name := self._with_what_was_said_before(x, scores, d, unclear=prior_unclear)) is not None:
             voice, why = name, "joined"
         sounds_like = how == "session" and voice is not None and d.confidence >= self._stay_threshold and not self._could_be(voice, scores)
-        since = self._last[1] if self._last is not None and how == "session" and not sounds_like else now  # others do not make it last longer
-        self._last = (voice, since) if voice in self._accounts else None
+        since = last_before[1] if last_before is not None and how == "session" and not sounds_like else now  # others do not make it last longer
+        next_last = (voice, since) if voice in self._accounts else None
         if voice is not None:
-            self._unclear = []
+            next_unclear: list[tuple[np.ndarray, float]] = []
         elif unclear:
-            self._unclear = [*self._unclear, (x, now)][-MOST_UNCLEAR:]
+            next_unclear = [*prior_unclear, (x, now)][-MOST_UNCLEAR:]
+        else:
+            next_unclear = []
+        if defer:
+            self._pending = (next_last, next_unclear)
+        else:
+            self._last, self._unclear = next_last, next_unclear
         if voice in self._accounts:
             self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved)
         else:
             near = best in self._accounts and d.confidence >= self._short_threshold and d.margin_to_next >= self._policy.margin
             self.known_by = KnownBy("none", _WHY.get(d.reason, "failed"), best if near else "", self._saved)
         self.alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
+        self.too_short = d.reason == "too_short"
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown
         log.info("voice of %s (%s): best %.2f, ahead by %.2f, %.1f s", account, why, d.confidence, d.margin_to_next, seconds)
         return account
 
-    def _with_what_was_said_before(self, x: np.ndarray, scores: Mapping[str, float], d: Decision) -> str | None:
+    def _with_what_was_said_before(self, x: np.ndarray, scores: Mapping[str, float], d: Decision,
+                                    *, unclear: list[tuple[np.ndarray, float]]) -> str | None:
         best = max(scores, key=lambda n: scores[n], default="")
-        if not self._unclear or not len(x) or d.confidence < self._short_threshold or d.margin_to_next < self._policy.margin:
+        if not unclear or not len(x) or d.confidence < self._short_threshold or d.margin_to_next < self._policy.margin:
             return None
-        both = np.concatenate([*(c for c, _ in self._unclear), x])
+        both = np.concatenate([*(c for c, _ in unclear), x])
         d = decide(self._store.scores(self._embed(both)), self._store.roles, len(both) / MODEL_RATE, self._joined)
-        log.info("with %d unclear turns before (%s): best %.2f, ahead by %.2f, %.1f s", len(self._unclear), d.reason, d.confidence, d.margin_to_next,
+        log.info("with %d unclear turns before (%s): best %.2f, ahead by %.2f, %.1f s", len(unclear), d.reason, d.confidence, d.margin_to_next,
                  len(both) / MODEL_RATE)
         return best if d.label == best else None
 
-    def _stays_with(self, scores: Mapping[str, float], d: Decision, seconds: float, now: float) -> str | None:
+    def _stays_with(self, scores: Mapping[str, float], d: Decision, seconds: float, now: float,
+                    *, last: tuple[str, float] | None) -> str | None:
         """The person whose session goes on with this turn. Less like them than before is no reason to end it, only clearly not them
         is, or like somebody else at least as much."""
-        if self._last is None or not scores or d.reason == "bad_scores" or now - self._last[1] >= self._keep_s or not self._sessions():
+        if last is None or not scores or d.reason == "bad_scores" or now - last[1] >= self._keep_s or not self._sessions():
             return None
-        last, own = self._last[0], scores.get(self._last[0], -1.0)
-        other = max((s for n, s in scores.items() if n != last), default=-1.0)
+        name, own = last[0], scores.get(last[0], -1.0)
+        other = max((s for n, s in scores.items() if n != name), default=-1.0)
         if other >= self._policy.threshold and other >= own:
             return None  # another voice, but too short to be recognized or too close to a third: this turn is nobody's
         tiers = {n: ROLE_TIER[role] for n, role in self._store.roles.items()}
-        if self._close_call_ends and any(tiers[n] < tiers[last] for n in self._could_be(last, scores)):
+        if self._close_call_ends and any(tiers[n] < tiers[name] for n in self._could_be(name, scores)):
             return None
-        return None if seconds >= self._judge_s and own < self._stay_threshold else last
+        return None if seconds >= self._judge_s and own < self._stay_threshold else name
 
     def _could_be(self, voice: str, scores: Mapping[str, float]) -> list[str]:
         """Who else than ``voice`` a turn could be by, however weak it is: whoever fits better, or worse by no more than the margin."""
@@ -194,8 +228,11 @@ class SavedVoices:
     def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker]) -> None:
         self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
         self._picker: VoicePicker | None = None
-        self.certain, self.alike, self.known_by = False, False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
+        self._pending_picker: VoicePicker | None = None
+        self.certain, self.alike, self.too_short, self.known_by = False, False, False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
         self.read()
+
+    accepts_defer = True
 
     def read(self) -> None:
         """All or nothing."""
@@ -223,15 +260,30 @@ class SavedVoices:
             log.error("the changed voice profiles cannot be read, the old ones stay: %s", type(e).__name__)
 
     def end_session(self) -> None:
+        self._pending_picker = None
         if self._picker is not None:
             self._picker.end_session()
 
-    async def pick(self, pcm: bytes) -> str:
+    def commit_pick(self) -> None:
+        picker, self._pending_picker = self._pending_picker, None
+        if picker is not None:
+            picker.commit_pick()
+
+    def discard_pick(self) -> None:
+        picker, self._pending_picker = self._pending_picker, None
+        if picker is not None:
+            picker.discard_pick()
+
+    async def pick(self, pcm: bytes, *, defer: bool = False, fresh: bool = False) -> str:
+        self._pending_picker = None
         await asyncio.to_thread(self.refresh)
         picker = self._picker
-        account = self._unknown if picker is None else await picker.pick(pcm)
+        account = self._unknown if picker is None else await picker.pick(pcm, defer=defer, fresh=fresh)
+        if defer and picker is not None:
+            self._pending_picker = picker
         self.certain = picker is not None and picker.certain
         self.alike = picker is not None and picker.alike
+        self.too_short = picker is not None and picker.too_short
         self.known_by = KnownBy("none", "nobody_saved") if picker is None else picker.known_by
         return account
 

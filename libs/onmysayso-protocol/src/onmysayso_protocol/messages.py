@@ -418,6 +418,13 @@ class PlaybackState:
 
 
 @dataclass(frozen=True)
+class ProgramState:
+    """Whether a background program or learning mode is running for this connection (``program_running``)."""
+    running: bool
+    type: str = "program.state"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -428,7 +435,7 @@ class Error:
 
 ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | ListeningMode | PlaybackState | Error)
+                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | Error)
 
 MAX_WATCHED = 8
 # A media player, a soundbar's sensor of what is coming in (it says "no audio" when nothing is), or a binary sensor somebody named
@@ -464,6 +471,7 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "playback.state": (PlaybackState, {"on": _bool("on")}),
+    "program.state": (ProgramState, {"running": _bool("running")}),
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,

@@ -306,7 +306,10 @@ class _ConnState:
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
     socratic_sessions: dict[_DialogKey, SocraticSession] = field(default_factory=dict)
+    learning_slots: set[_DialogKey] = field(default_factory=set)
     smoke: bool = False
+    conn: NotifyTarget | None = None
+    device: Device | None = None
 
 
 def _speaker_limit(hint: str | None) -> str | None:
@@ -1367,6 +1370,7 @@ class HouseholdBrain:
         later = cfg.programs.background_limits() if cfg.programs is not None else None
         self._background = BackgroundPrograms(limits=later, per_person=cfg.programs.background_per_person,
                                               tell=self.timers.tell,
+                                              on_change=self._notify_stoppable,
                                               clock=lambda: (self._program_clock or time.monotonic)()) if later is not None and cfg.programs is not None else None
         self.questions = Questions(
             review_sink=review_sink(os.environ.get("ONMYSAYSO_QUESTIONS_REVIEW_DIR")),
@@ -1390,6 +1394,8 @@ class HouseholdBrain:
         self._smoke_routed: dict[tuple[str, str], bool] = {}  # smoke turn ids -> whether decision router handled the turn
         self._ignored: dict[tuple[str, str], None] = {}  # satellite turn ids judged not addressed
         self._turn_flags: dict[tuple[str, str], tuple[bool, bool]] = {}  # (acct, turn_id) -> (countdown, stoppable)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._push_tasks: set[asyncio.Task[None]] = set()
         self._demotions = DemotionLedger(cfg.state_dir / "gateway-demotions.sqlite")
 
     def _log_addressed_status(self, cfg: HouseholdConfig) -> None:
@@ -1643,15 +1649,19 @@ class HouseholdBrain:
 
     def _clear_zone_override(self, state: _ConnState, account: str | None) -> None:
         if account is not None:
-            state.socratic_sessions.pop(_DialogKey(slot=account), None)
+            key = _DialogKey(slot=account)
+            state.socratic_sessions.pop(key, None)
+            state.learning_slots.discard(key)
         if self._zone_registry is None:
             return
         self._zone_registry.router.clear_override(self._slot_override_key(state, account))
 
     async def on_connect(self, device: Device, conn: NotifyTarget) -> None:
+        self._loop = asyncio.get_running_loop()
         if not self.timers.started:
             self.timers.start(asyncio.get_running_loop())
         state = self._new_conn_state(device)
+        state.conn, state.device = conn, device
         self._sessions[id(conn)] = state
         rec = self._records.get(device.device_id)
         smoke = bool(getattr(conn, "smoke", False))
@@ -1727,11 +1737,58 @@ class HouseholdBrain:
         own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
         self.timers.schedule_deliver_due(device.device_id, owner=own)
 
+    def _is_stoppable(self, device: Device, state: _ConnState) -> bool:
+        rec = self._records.get(device.device_id)
+        key = _DialogKey(slot=state.delivery_account if rec is not None and rec.gateway else None)
+        if key in state.learning_slots:
+            return True
+        if self._background is None:
+            return False
+        owner = self._delivery_owner(device, state) or f"~unknown:{state.session_id}"
+        return bool(self._background.of(owner, state.session_id))
+
+    def _notify_stoppable(self, job: Any) -> None:
+        """Tell affected connections when a background job starts or ends (thread-safe).
+        Recomputes the flag on the event loop so queued updates cannot outlive a later end."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        owner, session = job.owner, job.session
+
+        def queue() -> None:
+            task = loop.create_task(self._push_stoppable(owner, session))
+            self._push_tasks.add(task)
+            task.add_done_callback(self._push_tasks.discard)
+
+        try:
+            loop.call_soon_threadsafe(queue)
+        except RuntimeError:
+            return
+
+    async def _push_stoppable(self, owner: str, session: str) -> None:
+        if self._background is None:
+            return
+        for state in list(self._sessions.values()):
+            if state.conn is None or state.device is None:
+                continue
+            same_session = state.session_id == session
+            same_owner = not state.smoke and self._delivery_owner(state.device, state) == owner
+            if not (same_session or same_owner):
+                continue
+            send = getattr(state.conn, "send_stoppable", None)
+            if send is None:
+                continue
+            try:
+                await send(self._is_stoppable(state.device, state))
+            except (ConnectionError, OSError, RuntimeError):
+                log.warning("stoppable state delivery failed device=%s", state.device.device_id)
+
     def _conn_state(self, device: Device, conn: Any) -> _ConnState:
         st = self._sessions.get(id(conn))
         if st is None:
             st = self._new_conn_state(device)
             self._sessions[id(conn)] = st
+        st.conn, st.device = conn, device
         return st
 
     async def on_speaker_message(
@@ -1762,6 +1819,9 @@ class HouseholdBrain:
                     self.timers.schedule_deliver_due(device.device_id)
             if event is not None:
                 await conn.send_msg(event)
+            send = getattr(conn, "send_stoppable", None)
+            if (event is None or event.reason != "identify_refused") and not state.smoke and send is not None and self._is_stoppable(device, state):
+                await send(True)
             return
         res = state.gateway.apply_check(msg.turn_id, msg.account, score=msg.score, mixed=msg.mixed)
         if res.error is not None:
@@ -2354,6 +2414,10 @@ class HouseholdBrain:
             learning = socratic_session.note_asked(
                 asked=turn_log.asked_first and not decision.holds_private and not no_store and not turn_log.private_context
             )
+            if learning:
+                state.learning_slots.add(conversation_key)
+            else:
+                state.learning_slots.discard(conversation_key)
 
         if still_valid() and not cancel.is_set() and state.smoke:
             self._smoke_routed[(acct or "", turn_id)] = turn_log.how_answered().get("via") == "decision"

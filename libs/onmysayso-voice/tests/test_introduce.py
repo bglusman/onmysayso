@@ -880,6 +880,39 @@ async def test_only_what_is_recognized_for_certain_is_learned_from(learning):
     assert learning.device._practice["alex"].marks
 
 
+@sync
+async def test_deferred_pick_skips_practice_learning(learning):
+    assert await learning.device.pick(sound(ALEX, 1.5), text="stop", defer=True) == "k-alex"
+    assert not learning.device._practice
+    assert await learning.device.pick(sound(ALEX, 1.5), text="stop", defer=False) == "k-alex"
+    assert learning.device._practice["alex"].marks
+
+
+@sync
+async def test_deferred_pick_discard_leaves_picker_buffers_pcm_and_session_untouched(house):
+    await house.say(ALEX, "Meet Sam.")
+    vp = house.device._voices._picker
+    vp._last = ("alex", 10.0)
+    vp._unclear = [(np.ones(16000, np.float32), 10.0)]
+    prev_pcm = house.device._pcm
+    prev_only_said = house.device._only_said
+    stop_pcm = sound(NOBODY, 0.8)
+    await house.device.pick(stop_pcm, text="stop", defer=True)
+    assert house.device._pcm == prev_pcm
+    assert vp._last == ("alex", 10.0)
+    assert len(vp._unclear) == 1
+    house.device.discard_pick()
+    assert house.device._pcm == prev_pcm
+    assert house.device._only_said is prev_only_said
+    assert vp._last == ("alex", 10.0)
+    assert len(vp._unclear) == 1
+    # Committing a deferred pick during a meeting applies _pcm and ends the session.
+    await house.device.pick(stop_pcm, text="stop", defer=True)
+    house.device.commit_pick()
+    assert house.device._pcm == stop_pcm
+    assert vp._last is None and vp._unclear == []
+
+
 def session(device, nearest=""):
     voices = device._voices
 

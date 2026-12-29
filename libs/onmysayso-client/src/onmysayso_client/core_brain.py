@@ -168,6 +168,8 @@ class _CoreClient:
     async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
         await self.close()
         self._identified = False
+        self.last_flags = (False, False)
+        self._done_flags = (False, False)
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
         self._drain_state_q()
 
@@ -339,6 +341,15 @@ class _CoreClient:
         if mtype == "playback.state":
             if self._on_playback is not None and isinstance(data.get("on"), bool):
                 self._on_playback(data["on"])
+            return True
+        if mtype == "program.state":
+            running = data.get("running")
+            if not isinstance(running, bool):
+                return False
+            if self.last_flags is not None:
+                self.last_flags = (self.last_flags[0], running)
+            if self._done_flags is not None:
+                self._done_flags = (self._done_flags[0], running)
             return True
         if mtype == "speaker.state":
             acct = data.get("account")

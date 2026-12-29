@@ -36,6 +36,15 @@ LATER_OFF = 'sleep(300)\ncall("home_assistant", {request = "turn off the office 
 ASK = "Set the office lights to 5%, then add 5% every five seconds up to 20%."
 
 
+def told_nothing(out: asyncio.Queue[Any]) -> Any:
+    """The first message that tells the person something, or None. That a program runs or has ended goes to the device only."""
+    while not out.empty():
+        msg = out.get_nowait()
+        if json.loads(msg.get("text") or "{}").get("type") != "program.state":
+            return msg
+    return None
+
+
 class Clock:
     """Program time: it stands still until ``tick``. A sleep ends when it has passed or the program is cancelled."""
 
@@ -98,7 +107,7 @@ class House:
 
     async def nothing_heard(self) -> None:
         await asyncio.sleep(0.05)
-        assert self.call._out.empty(), self.call._out.get_nowait()
+        assert told_nothing(self.call._out) is None
 
 
 Script = dict[str, Any]  # what is said -> the model's steps, or a function of the tool results
@@ -745,7 +754,7 @@ def test_a_notice_is_never_for_the_house_speaker(tmp_path: Path, mode: str, why:
         await until(lambda: not h.jobs)
         await until(lambda: h.brain.timers._notices)
         await asyncio.sleep(0.05)
-        assert aloud == [] and h.call._out.empty() and len(h.brain.timers._notices) == 1  # it is kept
+        assert aloud == [] and told_nothing(h.call._out) is None and len(h.brain.timers._notices) == 1  # it is kept
         if why == "hang up":
             h.call = again = Call(h.call._app)
             await again.open()
@@ -786,6 +795,104 @@ def test_words_of_a_private_talk_are_not_repeated(tmp_path: Path) -> None:
     assert '"dim it"' in note("dim it")
     for hidden in (note(""), note("dim it", words=False), note("dim it", owner="bob")):
         assert "one started" in hidden and "dim it" not in hidden
+
+
+def test_background_programs_on_change_fires_outside_lock_on_admit_and_drop() -> None:
+    from household.programs import BackgroundPrograms, _Job
+    from onmysayso_programs.types import ProgramLimits
+
+    events: list[str] = []
+    programs: BackgroundPrograms
+
+    def on_change(job: _Job) -> None:
+        # Must not hold _lock when invoked (re-entering of() would deadlock if held).
+        events.append(f"{job.owner}:{len(programs.of(job.owner, job.session))}")
+
+    programs = BackgroundPrograms(limits=ProgramLimits(), per_person=1, tell=lambda *a: None,
+                                  clock=lambda: 0.0, on_change=on_change)
+    j1 = _Job(owner="alice", session="s1", device="d", asked="", zone=None)
+    j2 = _Job(owner="alice", session="s1", device="d", asked="", zone=None)
+    assert programs.admit(j1) is True
+    assert programs.admit(j2) is False  # refused: must not emit
+    programs.drop(j2)  # unknown: must not emit
+    programs.drop(j1)
+    assert events == ["alice:1", "alice:0"]
+
+
+def test_brain_pushes_program_state_only_to_owner_and_recomputes_on_event_loop(tmp_path: Path) -> None:
+    import hashlib
+    from household.brain import HouseholdBrain, _DialogKey
+    from household.programs import BackgroundPrograms, _Job
+    from onmysayso_programs.types import ProgramLimits
+    from onmysayso_protocol import messages as m
+
+    class FakeConn:
+        busy = False
+
+        def __init__(self) -> None:
+            self.sent: list[Any] = []
+
+        async def send_msg(self, msg: Any) -> None:
+            self.sent.append(msg)
+
+        async def send_stoppable(self, running: bool) -> None:
+            await self.send_msg(m.ProgramState(running=running))
+
+    cfg = parse_config({
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "devices": [{"device_id": "sat-1", "token_sha256": hashlib.sha256(b"tok").hexdigest(), "ceiling": "household"}],
+        "llm": {"url": "http://127.0.0.1:1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:1", "dry_run": True},
+    })
+    brain = HouseholdBrain(cfg)
+    brain._background = BackgroundPrograms(limits=ProgramLimits(), per_person=2, tell=lambda *a: None,
+                                           on_change=brain._notify_stoppable)
+    dev = cfg.web_devices()["sat-1"]
+    alex_conn, other_conn, smoke_conn = FakeConn(), FakeConn(), FakeConn()
+
+    async def main() -> None:
+        brain._loop = asyncio.get_running_loop()
+        s_alex = brain._conn_state(dev, alex_conn)
+        s_alex.delivery_owner = "alex"
+        s_other = brain._conn_state(dev, other_conn)
+        s_other.delivery_owner = "kid"
+        s_smoke = brain._conn_state(dev, smoke_conn)
+        s_smoke.delivery_owner = "alex"
+        s_smoke.smoke = True
+
+        async def drain() -> None:
+            await asyncio.sleep(0)
+            if brain._push_tasks:
+                await asyncio.gather(*list(brain._push_tasks))
+
+        job = _Job(owner="alex", session=s_alex.session_id, device=dev.device_id, asked="", zone=None)
+        assert brain._background.admit(job) is True
+        await drain()
+        assert alex_conn.sent == [m.ProgramState(True)]
+        assert other_conn.sent == []
+        assert smoke_conn.sent == []
+
+        # Drop before event loop drains queued admit notification: recomputed state must be False.
+        alex_conn.sent.clear()
+        assert brain._background.admit(_Job(owner="alex", session=s_alex.session_id, device=dev.device_id, asked="", zone=None))
+        job2 = brain._background._jobs[-1]
+        brain._background.drop(job)
+        brain._background.drop(job2)
+        await drain()
+        assert all(msg == m.ProgramState(False) for msg in alex_conn.sent) and alex_conn.sent
+        assert other_conn.sent == [] and smoke_conn.sent == []
+
+        # Active Socratic learning mode keeps program.state True even after background job drops.
+        alex_conn.sent.clear()
+        s_alex.learning_slots.add(_DialogKey(slot=None))
+        job3 = _Job(owner="alex", session=s_alex.session_id, device=dev.device_id, asked="", zone=None)
+        assert brain._background.admit(job3)
+        brain._background.drop(job3)
+        await drain()
+        assert alex_conn.sent[-1] == m.ProgramState(True)
+
+    asyncio.run(main())
 
 
 def test_words_of_one_memory_zone_are_not_told_in_another(tmp_path: Path) -> None:

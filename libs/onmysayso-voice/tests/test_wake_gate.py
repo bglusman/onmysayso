@@ -7,6 +7,8 @@ import random
 
 import pytest
 
+from onmysayso_voice.speakerid.access import Cap
+from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
@@ -938,3 +940,713 @@ def test_a_window_opened_by_the_wake_model_counts_as_said_after_a_wake_word() ->
     timer = WakeGate(TranscriptWakeDetector(("okay say so",)), mode="wake_word")
     timer.open_window("a", 10.0)  # the assistant spoke first
     assert timer.admit("a", "snooze it", b"").kind == "followup"
+
+
+class _PerPersonFlagBrain(StubBrain):
+    def __init__(self, flags: dict[str, tuple[bool, bool]]):
+        super().__init__("ok")
+        self.flags = dict(flags)
+        self.calls: list[tuple[str, str]] = []
+        self.closed: list[str] = []
+
+    def turn_flags(self, identity: str) -> tuple[bool, bool]:
+        return self.flags.get(identity, (False, False))
+
+    def window_closed(self, identity: str) -> None:
+        self.closed.append(identity)
+
+    async def reply(self, text: str, history, access, **kwargs) -> str:
+        self.calls.append((access.person or "", text))
+        return await super().reply(text, history, access)
+
+
+_VOICE_KNOWN = KnownBy("voice")
+
+
+class _ScriptPicker:
+    def __init__(self, *accounts: str, drops: bool = False, started: asyncio.Event | None = None,
+                 release: asyncio.Event | None = None, known_by: KnownBy | None = _VOICE_KNOWN,
+                 certain: bool = True):
+        self._accounts = list(accounts)
+        self.drop = drops
+        self.calls = 0
+        self._started = started
+        self._release = release
+        self.known_by = known_by
+        self.certain = certain
+
+    async def pick(self, pcm: bytes) -> str:
+        self.calls += 1
+        if self._started is not None:
+            self._started.set()
+        if self._release is not None:
+            await self._release.wait()
+        return self._accounts.pop(0)
+
+
+@pytest.mark.parametrize("flags,picked,forwards,closed_by,expected_said", [
+    # Room account (ADULT) has nothing running; TEEN has a running program.
+    ({TEEN.identity: (False, True)}, TEEN, True, None, "ok"),
+    ({TEEN.identity: (False, True)}, ADULT, False, ADULT, "I stopped listening, but a program is still running."),
+    ({TEEN.identity: (False, True)}, GUEST, False, GUEST, "I stopped listening, but a program is still running."),
+    # Room account (ADULT) has nothing running; TEEN has an active game (no program).
+    ({TEEN.identity: (True, False)}, TEEN, True, None, "ok"),
+    ({TEEN.identity: (True, False)}, ADULT, False, ADULT, "Okay."),
+    # Room account (ADULT) has a running program; TEEN and unrecognised voice have nothing running.
+    ({ADULT.identity: (False, True)}, ADULT, True, None, "ok"),
+    ({ADULT.identity: (False, True)}, TEEN, False, TEEN, "I stopped listening, but a program is still running."),
+    ({ADULT.identity: (False, True)}, GUEST, False, GUEST, "I stopped listening, but a program is still running."),
+])
+def test_stop_uses_picked_speakers_flags_not_room_account(flags, picked, forwards, closed_by, expected_said):
+    brain = _PerPersonFlagBrain(flags)
+    picker = _ScriptPicker(picked.identity)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)  # register all room speakers
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE)
+        if picked.identity != ADULT.identity:
+            gate.open_window(picked.identity, 30.0)
+            core._rest[picked.identity] = ("picked rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        if forwards:
+            assert brain.calls == [(picked.identity, "stop")]
+            assert tts.said == [expected_said]
+            assert not gate.window_open(picked.identity)
+            assert not gate.window_open(ADULT.identity)
+            assert ADULT.identity not in core._rest
+            assert not any(ev == "turn" and d == "window_closed" for ev, d in events)
+        else:
+            assert brain.calls == []
+            assert tts.said == [expected_said]
+            assert not gate.window_open(ADULT.identity)
+            assert not gate.window_open(picked.identity)
+            assert ADULT.identity not in core._rest
+            assert picked.identity not in core._rest
+            assert brain.closed == [closed_by.identity]
+            assert ("turn", "window_closed") in events
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("flags", [
+    {ADULT.identity: (False, True)},
+    {TEEN.identity: (False, True)},
+])
+def test_stop_drops_unrecognised_voice_when_picker_drops(flags):
+    brain = _PerPersonFlagBrain(flags)
+    picker = _ScriptPicker(GUEST.identity, drops=True)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop", "go on"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        assert brain.calls == []
+        assert tts.said == []
+        assert not gate.window_open(ADULT.identity)
+        assert ADULT.identity not in core._rest
+        assert ("turn", "no_wake") in events
+        # A subsequent "go on" must not speak the dropped held rest.
+        await speak(t, ADULT)
+        assert "rest of long reply" not in tts.said
+
+    run(drive(core, t, script))
+
+
+def test_stop_with_nothing_running_does_not_call_picker():
+    brain = _PerPersonFlagBrain({})
+    picker = _ScriptPicker(ADULT.identity)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        await speak(t, ADULT)
+        assert picker.calls == 0
+        assert brain.calls == []
+        assert tts.said == ["Okay."]
+        assert not gate.window_open(ADULT.identity)
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("flags,picked,forwards", [
+    ({TEEN.identity: (False, True)}, TEEN, True),
+    ({ADULT.identity: (False, True)}, TEEN, False),
+    ({ADULT.identity: (False, True)}, GUEST, False),
+])
+def test_stop_while_speaking_cuts_before_picking_then_decides_on_picked_flags(flags, picked, forwards):
+    class SpeechGate:
+        def is_speech(self, frame: bytes) -> bool:
+            s = array.array("h")
+            s.frombytes(frame)
+            return max(abs(x) for x in s) > 1000
+
+    started, release = asyncio.Event(), asyncio.Event()
+    brain = _PerPersonFlagBrain(flags)
+    picker = _ScriptPicker(ADULT.identity, picked.identity, started=started, release=release)
+    t = FakeTransport(play_seconds=2.0)
+    tts = StubSynthesizer(3)
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("librarian first", "stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker, barge_words=2, barge_verify_ms=700,
+                     voice_gate=SpeechGate, barge_voice_ms=240,
+                     policy=BargeIn(min_speech_ms=250, ignore_ms=100))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        # First turn: release picker immediately so the reply starts playing.
+        release.set()
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+        assert core.playing and picker.calls == 1
+        # Block the picker for the "stop" utterance to verify playback is cut before pick() finishes.
+        started.clear()
+        release.clear()
+        stops_before = t.stops
+        await speak(t, ADULT, ms=600)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert t.stops > stops_before  # reply stopped at once, even while picker is still running
+        assert not core.playing
+        release.set()
+        await asyncio.sleep(0.2)
+        assert picker.calls == 2
+        if forwards:
+            assert brain.calls == [(ADULT.identity, "first"), (picked.identity, "stop")]
+            assert tts.said[-1] == "ok"
+        else:
+            assert brain.calls == [(ADULT.identity, "first")]
+            assert tts.said[-1] == "I stopped listening, but a program is still running."
+            assert not gate.window_open(ADULT.identity)
+            assert not gate.window_open(picked.identity)
+
+    run(drive(core, t, script))
+
+
+class _DetailedPicker:
+    accepts_defer = True
+
+    def __init__(self, account: str, *, known_by: KnownBy, certain: bool, ceiling: Tier | None = None,
+                 drops: bool = False, on_pick=None, too_short: bool = False):
+        self._account = account
+        self.known_by = known_by
+        self.certain = certain
+        self.ceiling = ceiling
+        self.drop = drops
+        self.too_short = too_short
+        self._on_pick = on_pick
+        self.calls = 0
+        self.saw_defer: list[bool] = []
+        self.commits = 0
+        self.discards = 0
+
+    async def pick(self, pcm: bytes, *, defer: bool = False) -> str:
+        self.calls += 1
+        self.saw_defer.append(defer)
+        if self._on_pick is not None:
+            self._on_pick()
+        return self._account
+
+    def commit_pick(self) -> None:
+        self.commits += 1
+
+    def discard_pick(self) -> None:
+        self.discards += 1
+
+
+class _RecordingFlagBrain(_PerPersonFlagBrain):
+    accepts_known_by = True
+
+    def __init__(self, flags: dict[str, tuple[bool, bool]]):
+        super().__init__(flags)
+        self.seen: list[tuple[str | None, str, KnownBy | None]] = []
+
+    async def reply(self, text: str, history, access, **kwargs) -> str:
+        self.seen.append((access.person, access.profile, kwargs.get("known_by")))
+        return await super().reply(text, history, access)
+
+
+@pytest.mark.parametrize("flags,picked,known_by,certain,ceiling,expected_person,expected_profile", [
+    # Owner of running program says a short "stop" after keep_s: counts as single running program's owner, restricted.
+    ({ADULT.identity: (False, True)}, GUEST, KnownBy("none", "too_short"), False, Tier.RESTRICTED, ADULT.identity, "unknown"),
+    # Session carry-over on flagged room account: reaches core with known_by and downgraded picker ceiling.
+    ({ADULT.identity: (False, True)}, ADULT, KnownBy("session", nearest=""), False, Tier.RESTRICTED, ADULT.identity, "unknown"),
+    # Certain voice on flagged non-room account: reaches core with known_by and picker ceiling.
+    ({TEEN.identity: (False, True)}, TEEN, KnownBy("voice"), True, Tier.RESTRICTED, TEEN.identity, "unknown"),
+])
+def test_stop_forwards_known_by_and_picker_ceiling_when_early_pick_passes(
+    flags, picked, known_by, certain, ceiling, expected_person, expected_profile,
+):
+    brain = _RecordingFlagBrain(flags)
+    picker = _DetailedPicker(picked.identity, known_by=known_by, certain=certain, ceiling=ceiling)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        assert picker.saw_defer == [True]
+        assert picker.commits == 1 and picker.discards == 0
+        assert brain.calls == [(expected_person, "stop")]
+        assert brain.seen == [(expected_person, expected_profile, known_by)]
+        assert "Okay." not in tts.said
+        assert ADULT.identity not in core._rest
+        assert not gate.window_open(expected_person)
+        assert not gate.window_open(ADULT.identity)
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("picked,known_by,certain,ceiling", [
+    (TEEN, KnownBy("session", nearest=""), False, Tier.RESTRICTED),
+    (TEEN, KnownBy("voice"), False, Tier.TEEN),
+    (TEEN, KnownBy("name"), False, Tier.TEEN),
+])
+def test_unsure_stop_for_unflagged_room_speaker_closes_window_and_reports_still_running(picked, known_by, certain, ceiling):
+    brain = _RecordingFlagBrain({TEEN.identity: (False, True)})
+    picker = _DetailedPicker(picked.identity, known_by=known_by, certain=certain, ceiling=ceiling)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        assert picker.saw_defer == [True]
+        assert picker.commits == 0 and picker.discards == 1
+        assert brain.calls == []
+        assert tts.said == ["I stopped listening, but a program is still running."]
+        assert not gate.window_open(ADULT.identity)
+        assert ADULT.identity not in core._rest
+        assert brain.closed == [ADULT.identity]
+        assert not any(ev == "person" for ev, _ in events)
+        assert ("turn", "window_closed") in events
+
+    run(drive(core, t, script))
+
+
+def test_short_stop_with_real_voice_picker_counts_as_single_program_owner_only():
+    import numpy as np
+    from onmysayso_voice.speakerid.picker import VoicePicker
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+
+    store = ProfileStore()
+    store.enroll("teen", Role.TEEN, [np.array([1.0, 0.0])])
+    store.enroll("adult", Role.ADULT, [np.array([0.0, 1.0])])
+
+    def make_picker():
+        return VoicePicker(
+            lambda x: np.array([1.0, 0.0]),
+            store,
+            {"teen": TEEN.identity, "adult": ADULT.identity},
+            GUEST.identity,
+        )
+
+    # One program running (TEEN): a clip under 1 s (too_short) routes to TEEN with restricted rights.
+    brain_one = _RecordingFlagBrain({TEEN.identity: (False, True)})
+    tts_one = StubSynthesizer()
+    t_one = FakeTransport()
+    gate_one = WakeGate(mode="wake_word", idle_s=30.0)
+    core_one = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts_one, brain=brain_one, guard_s=0,
+                         wake_gate=gate_one, person_picker=make_picker())
+
+    async def script_one():
+        t_one.add_speaker(ADULT)
+        t_one.add_speaker(TEEN)
+        t_one.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate_one.open_window(GUEST.identity, 30.0)
+        await speak(t_one, GUEST, ms=500)
+        assert brain_one.calls == [(TEEN.identity, "stop")]
+        assert brain_one.seen[0][1] == "unknown"
+        assert brain_one.seen[0][2].how == "none" and brain_one.seen[0][2].why == "too_short"
+        assert "Okay." not in tts_one.said
+
+    run(drive(core_one, t_one, script_one))
+
+    # Two programs running (ADULT and TEEN): a clip under 1 s does not guess who it is and says programs still run.
+    brain_two = _RecordingFlagBrain({ADULT.identity: (False, True), TEEN.identity: (False, True)})
+    tts_two = StubSynthesizer()
+    t_two = FakeTransport()
+    gate_two = WakeGate(mode="wake_word", idle_s=30.0)
+    core_two = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts_two, brain=brain_two, guard_s=0,
+                         wake_gate=gate_two, person_picker=make_picker())
+
+    async def script_two():
+        t_two.add_speaker(ADULT)
+        t_two.add_speaker(TEEN)
+        t_two.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate_two.open_window(GUEST.identity, 30.0)
+        core_two._rest[GUEST.identity] = ("guest rest", float("inf"), False, Cap.NONE)
+        await speak(t_two, GUEST, ms=500)
+        assert brain_two.calls == []
+        assert tts_two.said == ["I stopped listening, but programs are still running."]
+        assert not gate_two.window_open(GUEST.identity)
+        assert GUEST.identity not in core_two._rest
+
+    run(drive(core_two, t_two, script_two))
+
+
+def test_short_stop_in_live_session_with_real_voice_picker():
+    import numpy as np
+    from onmysayso_voice.speakerid.picker import VoicePicker
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+
+    store = ProfileStore()
+    store.enroll("teen", Role.TEEN, [np.array([1.0, 0.0, 0.0])])
+    store.enroll("adult", Role.ADULT, [np.array([0.0, 1.0, 0.0])])
+    now = [100.0]
+    vec = [np.array([1.0, 0.0, 0.0])]
+
+    def make_picker():
+        return VoicePicker(
+            lambda x: vec[0],
+            store,
+            {"teen": TEEN.identity, "adult": ADULT.identity},
+            GUEST.identity,
+            clock=lambda: now[0],
+        )
+
+    async def establish_session(picker, who_vec, text_gate, transport):
+        vec[0] = who_vec
+        await speak(transport, GUEST, ms=1500)
+        assert picker.known_by.how == "voice"
+        now[0] += 30.0  # well within default keep_s=180
+
+    # 1) Single program owned by TEEN, live TEEN session, 0.5 s "stop" -> forwards restricted and closes windows.
+    brain_one = _RecordingFlagBrain({TEEN.identity: (False, True)})
+    tts_one, t_one, gate_one, picker_one = StubSynthesizer(), FakeTransport(), WakeGate(mode="wake_word", idle_s=30.0), make_picker()
+    core_one = VoiceCore(transcriber=StubTranscriber("librarian hello", "stop"), synthesizer=tts_one, brain=brain_one,
+                         guard_s=0, wake_gate=gate_one, person_picker=picker_one)
+
+    async def script_one():
+        t_one.add_speaker(ADULT)
+        t_one.add_speaker(TEEN)
+        t_one.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        await establish_session(picker_one, np.array([1.0, 0.0, 0.0]), gate_one, t_one)
+        gate_one.open_window(GUEST.identity, 30.0)
+        brain_one.calls.clear()
+        brain_one.seen.clear()
+        await speak(t_one, GUEST, ms=500)
+        assert picker_one.known_by.how == "session" and picker_one.too_short is True
+        assert brain_one.calls == [(TEEN.identity, "stop")]
+        assert brain_one.seen[0][1] == "unknown"
+        assert not gate_one.window_open(GUEST.identity)
+        assert not gate_one.window_open(TEEN.identity)
+        assert "Okay." not in tts_one.said
+
+    run(drive(core_one, t_one, script_one))
+
+    # 2) Two programs running (ADULT and TEEN), live TEEN session, 0.5 s "stop" -> does not guess.
+    brain_two = _RecordingFlagBrain({ADULT.identity: (False, True), TEEN.identity: (False, True)})
+    tts_two, t_two, gate_two, picker_two = StubSynthesizer(), FakeTransport(), WakeGate(mode="wake_word", idle_s=30.0), make_picker()
+    core_two = VoiceCore(transcriber=StubTranscriber("librarian hello", "stop"), synthesizer=tts_two, brain=brain_two,
+                         guard_s=0, wake_gate=gate_two, person_picker=picker_two)
+
+    async def script_two():
+        t_two.add_speaker(ADULT)
+        t_two.add_speaker(TEEN)
+        t_two.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        await establish_session(picker_two, np.array([1.0, 0.0, 0.0]), gate_two, t_two)
+        gate_two.open_window(GUEST.identity, 30.0)
+        brain_two.calls.clear()
+        await speak(t_two, GUEST, ms=500)
+        assert picker_two.known_by.how == "session" and picker_two.too_short is True
+        assert brain_two.calls == []
+        assert tts_two.said[-1] == "I stopped listening, but programs are still running."
+        assert not gate_two.window_open(GUEST.identity)
+
+    run(drive(core_two, t_two, script_two))
+
+    # 3) Single program owned by TEEN, live TEEN session, 1.5 s unclear stop (not too_short) -> stays closed.
+    brain_long = _RecordingFlagBrain({TEEN.identity: (False, True)})
+    tts_long, t_long, gate_long, picker_long = StubSynthesizer(), FakeTransport(), WakeGate(mode="wake_word", idle_s=30.0), make_picker()
+    core_long = VoiceCore(transcriber=StubTranscriber("librarian hello", "stop"), synthesizer=tts_long, brain=brain_long,
+                          guard_s=0, wake_gate=gate_long, person_picker=picker_long)
+
+    async def script_long():
+        t_long.add_speaker(ADULT)
+        t_long.add_speaker(TEEN)
+        t_long.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        await establish_session(picker_long, np.array([1.0, 0.0, 0.0]), gate_long, t_long)
+        gate_long.open_window(GUEST.identity, 30.0)
+        brain_long.calls.clear()
+        vec[0] = np.array([0.2, 0.0, 0.98])  # cosine ~0.2 with TEEN -> below_threshold, stays in TEEN's session
+        await speak(t_long, GUEST, ms=1500)
+        assert picker_long.known_by.how == "session" and picker_long.too_short is False
+        assert brain_long.calls == []
+        assert tts_long.said[-1] == "I stopped listening, but a program is still running."
+        assert not gate_long.window_open(GUEST.identity)
+
+    run(drive(core_long, t_long, script_long))
+
+    # 4) Single program owned by TEEN, live ADULT session, 0.5 s "stop" -> not TEEN's session, does not forward.
+    brain_other = _RecordingFlagBrain({TEEN.identity: (False, True)})
+    tts_other, t_other, gate_other, picker_other = StubSynthesizer(), FakeTransport(), WakeGate(mode="wake_word", idle_s=30.0), make_picker()
+    core_other = VoiceCore(transcriber=StubTranscriber("librarian hello", "stop"), synthesizer=tts_other, brain=brain_other,
+                           guard_s=0, wake_gate=gate_other, person_picker=picker_other)
+
+    async def script_other():
+        t_other.add_speaker(ADULT)
+        t_other.add_speaker(TEEN)
+        t_other.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        await establish_session(picker_other, np.array([0.0, 1.0, 0.0]), gate_other, t_other)
+        gate_other.open_window(GUEST.identity, 30.0)
+        brain_other.calls.clear()
+        await speak(t_other, GUEST, ms=500)
+        assert picker_other.known_by.how == "session" and picker_other.too_short is True
+        assert brain_other.calls == []
+        assert tts_other.said[-1] == "I stopped listening, but a program is still running."
+        assert not gate_other.window_open(GUEST.identity)
+
+    run(drive(core_other, t_other, script_other))
+
+
+def test_detailed_picker_short_session_stop_only_matches_program_owner():
+    for owner, picked, expect_forward in ((TEEN, TEEN, True), (TEEN, ADULT, False)):
+        brain = _RecordingFlagBrain({owner.identity: (False, True)})
+        picker = _DetailedPicker(picked.identity, known_by=KnownBy("session", nearest=""), certain=False,
+                                 ceiling=Tier.RESTRICTED, too_short=True)
+        t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+        core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                         wake_gate=gate, person_picker=picker)
+
+        async def script(brain=brain, picker=picker, t=t, tts=tts, gate=gate, owner=owner, expect_forward=expect_forward):
+            t.add_speaker(ADULT)
+            t.add_speaker(TEEN)
+            t.add_speaker(GUEST)
+            await asyncio.sleep(0.05)
+            gate.open_window(GUEST.identity, 30.0)
+            await speak(t, GUEST)
+            if expect_forward:
+                assert brain.calls == [(owner.identity, "stop")]
+                assert brain.seen[0][1] == "unknown"
+            else:
+                assert brain.calls == []
+                assert tts.said == ["I stopped listening, but a program is still running."]
+            assert not gate.window_open(GUEST.identity)
+            assert not gate.window_open(owner.identity)
+
+        run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("flags,picked", [
+    ({ADULT.identity: (False, True)}, TEEN),
+    ({TEEN.identity: (False, True)}, TEEN),
+])
+def test_picker_without_known_by_fails_closed_on_stop(flags, picked):
+    brain = _RecordingFlagBrain(flags)
+    picker = _ScriptPicker(picked.identity, known_by=None, certain=False)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert brain.calls == []
+        assert tts.said == ["I stopped listening, but a program is still running."]
+        assert not gate.window_open(ADULT.identity)
+        assert ADULT.identity not in core._rest
+
+    run(drive(core, t, script))
+
+
+def test_unsure_pick_for_unflagged_speaker_while_room_flagged_reports_still_running():
+    brain = _RecordingFlagBrain({ADULT.identity: (False, True)})
+    picker = _DetailedPicker(TEEN.identity, known_by=KnownBy("session", nearest=""), certain=False, ceiling=Tier.RESTRICTED)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.saw_defer == [True]
+        assert picker.commits == 0 and picker.discards == 1
+        assert brain.calls == []
+        assert tts.said == ["I stopped listening, but a program is still running."]
+        assert not gate.window_open(ADULT.identity)
+        assert ADULT.identity not in core._rest
+
+    run(drive(core, t, script))
+
+
+def test_closing_stop_defers_and_discards_picker_without_handover_or_person_event():
+    brain = _PerPersonFlagBrain({TEEN.identity: (False, True)})
+    picker = _DetailedPicker(ADULT.identity, known_by=KnownBy("voice"), certain=True)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        await speak(t, ADULT)
+        assert picker.saw_defer == [True]
+        assert picker.commits == 0 and picker.discards == 1
+        assert not any(ev == "person" for ev, _ in events)
+        assert brain.calls == []
+        assert tts.said == ["I stopped listening, but a program is still running."]
+        assert ("turn", "window_closed") in events
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("utterance,flags,expect_defer", [
+    ("stop", {TEEN.identity: (False, True)}, True),
+    ("hello", {TEEN.identity: (False, True)}, False),
+])
+def test_drop_on_stop_or_normal_turn_does_not_hand_over_or_steal_bare_wake(utterance, flags, expect_defer):
+    brain = _PerPersonFlagBrain(flags)
+    picker = _DetailedPicker(GUEST.identity, known_by=KnownBy("none", "not_alike"), certain=False, drops=True)
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber(utterance), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0, woke=True)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        assert picker.saw_defer == [expect_defer]
+        assert picker.commits == 0 and picker.discards == (1 if expect_defer else 0)
+        assert brain.calls == []
+        assert tts.said == []
+        assert ("turn", "no_wake") in events
+        assert ADULT.identity not in gate._after_bare_wake
+        assert GUEST.identity not in gate._after_bare_wake
+        if expect_defer:
+            assert not gate.window_open(ADULT.identity)
+            assert ADULT.identity not in core._rest
+        else:
+            assert gate.window_open(ADULT.identity)
+            assert ADULT.identity in core._rest
+        assert not gate.window_open(GUEST.identity)
+        assert not any(ev == "person" for ev, _ in events)
+
+    run(drive(core, t, script))
+
+
+def test_engaged_stop_runs_admit_before_picker():
+    import time
+
+    seen_followups: list[int] = []
+    brain = _PerPersonFlagBrain({ADULT.identity: (True, False)})
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    picker = _DetailedPicker(
+        GUEST.identity,
+        known_by=KnownBy("none", "not_alike"),
+        certain=False,
+        drops=True,
+        on_pick=lambda: seen_followups.append(gate.counts["followups"]),
+    )
+    t = FakeTransport()
+    tts = StubSynthesizer()
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.add_speaker(TEEN)
+        t.add_speaker(GUEST)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0, woke=True)
+        core._engaged = (ADULT.identity, time.monotonic() + 30.0)
+        await speak(t, ADULT)
+        assert picker.calls == 1
+        assert picker.saw_defer == [False]
+        assert seen_followups == [1]
+        assert ADULT.identity not in gate._after_bare_wake
+        assert ("turn", "no_wake") in events
+
+    run(drive(core, t, script))
+

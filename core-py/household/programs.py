@@ -236,9 +236,11 @@ class BackgroundPrograms:
     """The programs that go on after their turn. Thread-safe."""
 
     def __init__(self, *, limits: ProgramLimits, per_person: int, tell: Callable[[str, str, str], None],
-                 clock: ClockFn = time.monotonic) -> None:
-        """``tell(device, owner, text)`` brings one sentence to a connection of this person, now or later."""
+                 clock: ClockFn = time.monotonic, on_change: Callable[[_Job], None] | None = None) -> None:
+        """``tell(device, owner, text)`` brings one sentence to a connection of this person, now or later.
+        ``on_change(job)`` runs outside the lock when a job is admitted or dropped."""
         self.limits, self.per_person, self.tell, self.clock = limits, per_person, tell, clock
+        self._on_change = on_change
         self._lock = threading.Lock()
         self._jobs: list[_Job] = []
 
@@ -248,12 +250,17 @@ class BackgroundPrograms:
                 return False
             job.started = self.clock()
             self._jobs.append(job)
-            return True
+        if self._on_change is not None:
+            self._on_change(job)
+        return True
 
     def drop(self, job: _Job) -> None:
         with self._lock:
-            if job in self._jobs:
+            removed = job in self._jobs
+            if removed:
                 self._jobs.remove(job)
+        if removed and self._on_change is not None:
+            self._on_change(job)
 
     def of(self, owner: str, session: str) -> list[_Job]:
         """This person's, and those asked for on this connection: whoever holds it may stop them, also with fewer rights."""

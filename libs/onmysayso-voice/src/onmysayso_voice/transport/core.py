@@ -23,7 +23,7 @@ from typing import Any, Protocol
 from onmysayso_voice.handsfree import looks_unfinished
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
 from onmysayso_voice.speakerid.policy import Decision, Tier
-from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.policy import MuteWhilePlaying, PlaybackPolicy, count_real_words, echo_words
 from onmysayso_voice.transport.careful_stt import CarefulTranscriber
@@ -50,6 +50,8 @@ BARGE_PAUSE_MAX_S = 3.0  # a reply that fell silent for somebody goes on after t
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
 REST_NOISES, REST_MAX_S = 3, 15.0  # it is not waited for longer than this, whatever noise there is
 REST_WINDOW_S = 2.0  # a conversation that ran out while a sentence waited for its rest stays open this long for it
+STILL_RUNNING = "I stopped listening, but a program is still running."
+STILL_RUNNING_MANY = "I stopped listening, but programs are still running."
 MAX_JOINED_BYTES = 30 * 2 * SAMPLE_RATE  # halves of a sentence are joined up to about half a minute
 QUEUE = 4  # finished utterances waiting for one speaker; more are dropped (and counted in the log)
 ENGAGED_TTL_S = 30.0  # speech that interrupted a game's countdown counts as the player's answer for this long
@@ -439,7 +441,9 @@ class PersonPicker(Protocol):
     async def pick(self, pcm: bytes) -> str:
         """The account of whoever is speaking, one of the transport's own speakers. A picker with ``accepts_text`` also takes
         ``text``, what was said: a name counts for something there. One with ``known_by`` (``speakerid.picker.KnownBy``) says how it
-        knows, about the last turn; a brain with ``accepts_known_by`` is told."""
+        knows, about the last turn; a brain with ``accepts_known_by`` is told. One with ``accepts_defer = True`` also takes
+        ``defer=True`` and defers recording, learning, and session/unclear-audio mutations until ``commit_pick()`` or
+        ``discard_pick()`` is called."""
         ...
 
 
@@ -610,11 +614,14 @@ class VoiceCore:
         if self._engaged is not None and self._engaged[0] == identity:
             self._engaged = None
 
+    def _turn_flags(self, identity: str) -> tuple[bool, bool] | None:
+        flags: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
+        return flags(identity) if flags is not None else None
+
     def _arm_game_timer(self, transport: Transport, identity: str) -> None:
         if self._game_timeout_s <= 0 or self._replies_held or not hasattr(self._brain, "game_timeout"):
             return
-        flags: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
-        if flags is not None and (got := flags(identity)) is not None and not got[0]:
+        if (got := self._turn_flags(identity)) is not None and not got[0]:
             self._clear_game_for(identity)
             return
         self._cancel_game_timer()
@@ -644,7 +651,7 @@ class VoiceCore:
                     if generation == self._game_generation:
                         self._game_timer_identity = self._game_due = None
                     return
-                if flags is not None and (got := flags(identity)) is not None and not got[0]:
+                if (got := self._turn_flags(identity)) is not None and not got[0]:
                     self._clear_game_for(identity)
                 async with self._floor:
                     if (teardowns == self._game_teardowns and await self._speak(transport, result)
@@ -1227,11 +1234,17 @@ class VoiceCore:
                 await e.abort(cancelled=False)
             raise
 
-    async def _person(self, who: Speaker, utt: bytes, text: str) -> tuple[Speaker, KnownBy | None]:
-        """Whose turn this is and how that is known, for a microphone that several people share. From here on the conversation is theirs."""
+    async def _pick_person(self, utt: bytes, text: str, *, defer: bool = False) -> tuple[Speaker, KnownBy | None, bool]:
+        """Ask the picker whose turn this is without handing the conversation over. Returns ``(person, known, dropped)``.
+        With ``defer=True``, a picker that supports it holds off recording and learning until ``_finish_pick`` runs."""
         assert self._person_picker is not None
         picker: Any = self._person_picker
-        account = await (picker.pick(utt, text=text) if getattr(picker, "accepts_text", False) else picker.pick(utt))
+        kw: dict[str, Any] = {}
+        if getattr(picker, "accepts_text", False):
+            kw["text"] = text
+        if defer and getattr(picker, "accepts_defer", False):
+            kw["defer"] = True
+        account = await picker.pick(utt, **kw)
         known: KnownBy | None = getattr(picker, "known_by", None)
         person = self._speakers.get(account.lower())
         if person is None:
@@ -1239,9 +1252,17 @@ class VoiceCore:
         ceiling: Tier | None = getattr(picker, "ceiling", None)  # a picker that knows whose turn may do what, turn by turn
         if ceiling is not None:
             person = replace(person, ceiling=ceiling)
-        self._gate.hand_over(who.identity, person.identity)
-        self._tell("person", person.identity)
-        return person, known
+        return person, known, bool(getattr(picker, "drop", False))
+
+    def _finish_pick(self, *, keep: bool) -> None:
+        method = "commit_pick" if keep else "discard_pick"
+        if callable(fn := getattr(self._person_picker, method, None)):
+            fn()
+
+    def _hand_over(self, old: Speaker, new: Speaker) -> None:
+        """From here on the conversation at this microphone is ``new``'s."""
+        self._gate.hand_over(old.identity, new.identity)
+        self._tell("person", new.identity)
 
     async def _turn_body(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
@@ -1275,32 +1296,98 @@ class VoiceCore:
         if self._is_echo(text, echo_of):
             return "echo"  # the room played our own reply back: not a person, not answered, not stored
         self._ack_owed.pop(who.identity, None)  # these words get their own answer
-        flags: Callable[[str], tuple[bool, bool] | None] | None = getattr(self._brain, "turn_flags", None)
-        got = flags(who.identity) if flags is not None else None
-        stop_core = (not engaged and self._gate.window_open(who.identity) and _closer_core(text) == "stop"
-                     and got is not None and any(got))
-        verdict = self._gate.admit(who.identity, text, utt, engaged=engaged or stop_core)
+        room_who = who
+        known: KnownBy | None = None
+        picked = False
+        has_flags = getattr(self._brain, "turn_flags", None) is not None
+        maybe_stop = not engaged and self._gate.window_open(room_who.identity) and _closer_core(text) == "stop" and has_flags
+
+        def flagged(identity: str) -> bool:
+            return (got := self._turn_flags(identity)) is not None and any(got)
+
+        def has_program(identity: str) -> bool:
+            return (got := self._turn_flags(identity)) is not None and got[1]
+
+        room_flagged = maybe_stop and flagged(room_who.identity)
+        program_speakers = [s for s in self._speakers.values() if has_program(s.identity)] if maybe_stop else []
+        any_flagged = maybe_stop and (
+            room_flagged or any(flagged(s.identity) for k, s in self._speakers.items() if k != room_who.identity.lower())
+        )
+        picked_who = room_who
+        if maybe_stop and self._person_picker is not None and any_flagged:
+            picked_who, known, dropped = await self._pick_person(utt, text, defer=True)
+            picked = True
+            if dropped:
+                self._finish_pick(keep=False)
+                self._gate.close_window(room_who.identity)
+                self._rest.pop(room_who.identity, None)
+                return "no_wake"  # not answered, not stored: window closed and held rest dropped
+        sure = picked and judged_from_turn(self._person_picker, known)
+        too_short = picked and known is not None and (
+            (known.how == "none" and known.why == "too_short")
+            or (known.how == "session" and bool(getattr(self._person_picker, "too_short", False))
+                and len(program_speakers) == 1 and picked_who.identity == program_speakers[0].identity)
+        )
+        forward_who = picked_who
+        if not maybe_stop:
+            stop_core = False
+        elif not picked:
+            stop_core = room_flagged
+        elif sure:
+            stop_core = flagged(picked_who.identity)
+        elif too_short and len(program_speakers) == 1:
+            # A stop too short for the voice check counts as the single running program's owner, with restricted rights.
+            stop_core = True
+            forward_who = replace(program_speakers[0], ceiling=Tier.RESTRICTED)
+        elif too_short and len(program_speakers) > 1:
+            stop_core = False
+        elif room_flagged and picked_who.identity == room_who.identity:
+            stop_core = True
+        else:
+            stop_core = False
+        verdict = self._gate.admit(room_who.identity, text, utt, engaged=engaged or stop_core)
         if verdict.action == "drop":
+            if picked:
+                self._finish_pick(keep=False)
             return "no_wake"  # people talking to each other: not a turn, not answered, not stored
         if verdict.action in ("ack", "closed"):
+            if picked:
+                self._finish_pick(keep=False)
+            spoken = verdict.text
             if verdict.action == "closed":
-                self._rest.pop(who.identity, None)  # "stop" dismisses the held rest of a long reply
+                # Per-speaker here (multi-mic transports exist); shared-mic satellites close the room on "window_closed".
+                close_who = picked_who.identity if sure else room_who.identity
+                self._rest.pop(room_who.identity, None)  # "stop" dismisses the held rest of a long reply
+                if close_who != room_who.identity:
+                    self._gate.close_window(close_who)
+                    self._rest.pop(close_who, None)
                 if callable(closed := getattr(self._brain, "window_closed", None)):
-                    closed(who.identity)
+                    closed(close_who)
+                if program_speakers:
+                    spoken = STILL_RUNNING if len(program_speakers) == 1 else STILL_RUNNING_MANY
             if verdict.action == "ack" and self.has_more_to_hear(who.identity):  # "Librarian ... turn on": no "Yes?" over it
-                self._ack_owed[who.identity] = verdict.text
+                self._ack_owed[who.identity] = spoken
             else:
                 async with self._floor:
-                    await self._speak(transport, verdict.text)
+                    await self._speak(transport, spoken)
             if verdict.action == "ack":
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"
+        if maybe_stop:
+            self._rest.pop(room_who.identity, None)
         text = verdict.text
-        known: KnownBy | None = None
-        if self._person_picker is not None:
-            who, known = await self._person(who, utt, text)
-            if getattr(self._person_picker, "drop", False):
+        if picked:
+            self._finish_pick(keep=True)
+            who = forward_who
+            self._hand_over(room_who, who)
+        elif self._person_picker is not None:
+            who, known, dropped = await self._pick_person(utt, text)
+            if dropped:
                 return "no_wake"  # not answered, not stored: as talk that was not for the assistant
+            self._hand_over(room_who, who)
+        if stop_core:
+            self._gate.close_window(room_who.identity)
+            self._gate.close_window(who.identity)
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
@@ -1393,7 +1480,8 @@ class VoiceCore:
                 if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
                     turn.reply = reply
         mark("playout_end")
-        self._gate.touch(who.identity)
+        if not stop_core:
+            self._gate.touch(who.identity)
         if heard:
             self._arm_game_timer(transport, who.identity)
         if past is not None:

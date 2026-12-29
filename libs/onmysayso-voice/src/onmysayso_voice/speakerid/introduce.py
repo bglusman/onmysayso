@@ -173,6 +173,7 @@ class Introductions:
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
+        self._pending_pick: tuple[bytes, bool, bool] | None = None
         self._own_line = False
         self._still_learning, self._children = still_learning, frozenset(children)
         self._practice: dict[str, _Practice] = {}
@@ -185,6 +186,7 @@ class Introductions:
         return getattr(self._brain, name)
 
     accepts_text = True  # pick() takes what was said
+    accepts_defer = True  # pick() can skip practice learning until confirmed
 
     @property
     def certain(self) -> bool:
@@ -195,17 +197,45 @@ class Introductions:
         return self._voices.alike and not self._only_said
 
     @property
+    def too_short(self) -> bool:
+        return bool(getattr(self._voices, "too_short", False)) and not self._only_said
+
+    @property
     def known_by(self) -> KnownBy:
         known = self._voices.known_by
         return KnownBy("name", saved=known.saved) if self._only_said else known
 
     # -- the picker ------------------------------------------------------------------------------------------------------
-    async def pick(self, pcm: bytes, text: str = "") -> str:
+    def commit_pick(self) -> None:
+        pending, self._pending_pick = self._pending_pick, None
+        if pending is None:
+            return
+        pcm, had_meeting, _ = pending
+        self._pcm = pcm
+        if had_meeting:
+            self._voices.end_session()
+        else:
+            self._voices.commit_pick()
+
+    def discard_pick(self) -> None:
+        pending, self._pending_pick = self._pending_pick, None
+        if pending is not None:
+            self._only_said = pending[2]
+        self._voices.discard_pick()
+
+    async def pick(self, pcm: bytes, text: str = "", *, defer: bool = False) -> str:
+        self._pending_pick = None
+        had_meeting = self._meeting is not None
+        if defer:
+            prev_only_said, self._only_said = self._only_said, False
+            account = await self._voices.pick(pcm, defer=True, fresh=had_meeting)
+            self._pending_pick = (pcm, had_meeting, prev_only_said)
+            return account
         self._pcm, self._only_said = pcm, False
-        if self._meeting is not None:  # the next to speak is most likely somebody else
+        if had_meeting:  # the next to speak is most likely somebody else
             self._voices.end_session()
         account = await self._voices.pick(pcm)
-        if not self._still_learning or self._meeting is not None:
+        if not self._still_learning or had_meeting:
             return account
         keep = self._private.search(text) is None  # what is private is not learned from, and is still theirs
         voice, x = self._voices.voice_of.get(account), samples_of(pcm)

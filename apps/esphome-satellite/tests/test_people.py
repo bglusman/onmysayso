@@ -730,6 +730,20 @@ async def test_while_something_plays_a_voice_joined_from_several_does_not_count(
     assert picker.ceiling == Tier.RESTRICTED
 
 
+async def test_while_something_plays_missing_known_by_fails_closed(tmp_path):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")}, while_playing={"sources": ["media_player.den"]})
+
+    class NoKnownBy:
+        async def pick(self, pcm):
+            return ALEX
+
+    assert cfg.people is not None
+    picker = CeilingPicker(NoKnownBy(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
+    await picker.pick(b"")
+    assert picker.ceiling == Tier.RESTRICTED
+
+
 def test_the_recording_picker_passes_on_whether_the_voice_was_certain():
     assert RecordingPicker(Picker(ALEX), Recorder.__new__(Recorder)).certain is True
 

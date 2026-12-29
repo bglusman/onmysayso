@@ -212,8 +212,13 @@ def test_the_picker_tells_how_it_knows_or_why_it_does_not(picker):
         return x.tobytes()
 
     assert after(said("alex", 0.5)) == ("none", "too_short", "alex")
+    assert picker.too_short is True
     assert after(said("alex")) == ("voice", "", "")
+    assert picker.too_short is False
     assert after(said("alex", 0.5)) == ("session", "", "alex")
+    assert picker.too_short is True
+    assert after(like(0.2, 0.0)) == ("session", "", "alex")
+    assert picker.too_short is False
     picker.end_session()
     assert after(like(0.4, 0)) == ("none", "not_alike", "alex")
     assert after(said("guest")) == ("none", "not_alike", "")
@@ -332,3 +337,26 @@ def test_the_last_turn_of_several_must_itself_be_ahead_of_every_other_voice(addi
     adding._joined = Policy(threshold=0.5)
     first = like(1.6, alex=0.49, guest=0.87)
     assert picks(adding, first, like(0.9, alex=0.45, kid=kid, guest=-(1 - 0.45**2 - kid**2) ** 0.5)) == ["room-someone", account]
+
+
+def test_deferred_pick_holds_session_and_unclear_audio_until_commit_or_discard(adding):
+    import asyncio
+
+    assert picks(adding, HALF_A) == ["room-someone"]
+    assert len(adding._unclear) == 1
+    assert asyncio.run(adding.pick(HALF_B, defer=True)) == "room-alex"
+    assert adding._last is None and len(adding._unclear) == 1
+    adding.discard_pick()
+    assert adding._last is None and len(adding._unclear) == 1
+    assert asyncio.run(adding.pick(HALF_B, defer=True)) == "room-alex"
+    adding.commit_pick()
+    assert adding._last is not None and adding._last[0] == "alex" and adding._unclear == []
+    # Exception during deferred pick must not wipe existing session until committed.
+    good, adding._embed = adding._embed, lambda x: 1 / 0
+    try:
+        assert asyncio.run(adding.pick(HALF_B, defer=True)) == "room-someone"
+        assert adding._last is not None and adding._last[0] == "alex"
+        adding.discard_pick()
+        assert adding._last is not None and adding._last[0] == "alex"
+    finally:
+        adding._embed = good

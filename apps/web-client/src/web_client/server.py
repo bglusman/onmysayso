@@ -190,6 +190,9 @@ class Connection:
         async with self.lock:
             await self._send({"type": "websocket.send", "text": m.encode(msg)})
 
+    async def send_stoppable(self, running: bool) -> None:
+        await self.send_msg(m.ProgramState(running=running))
+
     async def send_bytes(self, data: bytes) -> None:
         async with self.lock:
             await self._send({"type": "websocket.send", "bytes": data})

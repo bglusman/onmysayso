@@ -14,7 +14,7 @@ from satfakes import ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, LoudWak
 from local_satellite.__main__ import check, main
 from local_satellite.session import Session
 from onmysayso_client import people
-from onmysayso_client.hearing import CeilingPicker
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
@@ -480,3 +480,131 @@ async def test_a_follow_up_only_carried_on_from_somebody_keeps_their_rights_only
     finally:
         s.quit()
         await asyncio.wait_for(task, 5)
+
+
+async def test_closing_stop_through_ceiling_and_recording_picker_does_not_record(tmp_path):
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
+
+    class SpyRecorder:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, KnownBy | None, bool]] = []
+
+        def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None, *, certain: bool = False) -> None:
+            self.calls.append((account, known, certain))
+
+    class CertainPicker(Picker):
+        def __init__(self, *accounts: str) -> None:
+            super().__init__(*accounts)
+            self.known_by = KnownBy("voice")
+
+    class FlagBrain(Brain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flags = {KID: (False, True)}
+
+        def turn_flags(self, identity: str) -> tuple[bool, bool]:
+            return self.flags.get(identity, (False, False))
+
+    cfg = config(room={"kind": "shared"}, people=PEOPLE["people"] | {"profiles": str(profiles)})
+    recorder = SpyRecorder()
+    recording = RecordingPicker(CertainPicker(ALEX, KID), recorder)
+    room, brain = FakeRoom(), FlagBrain()
+    s = Session(cfg, room, stt=Stt("stop", "stop"), tts=Tts(0.1), brain=brain, picker=recording, **parts())
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.transport.audio.up)
+        # First turn: ALEX (not flagged) says "stop" while KID is flagged -> closes window, nothing recorded.
+        s.wake_gate.open_window(SOMEONE, 30.0)
+        room.speak(wake_and(0.5))
+        await until(lambda: not s.wake_gate.window_open(SOMEONE) and not s.busy)
+        assert recorder.calls == []
+        assert recording._pending is None
+        # Second turn: KID (flagged) says "stop" -> forwarded to core, recorded once.
+        s.wake_gate.open_window(SOMEONE, 30.0)
+        room.speak(wake_and(0.5))
+        await until(lambda: len(brain.access) == 1 and not s.busy)
+        assert [c[0] for c in recorder.calls] == [KID]
+        assert brain.access[0].person == KID
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+
+
+async def test_recording_picker_forwards_commit_pick_to_inner():
+    class Inner:
+        accepts_defer = True
+        known_by = KnownBy("voice")
+        certain = True
+        alike = True
+
+        def __init__(self) -> None:
+            self.commits = 0
+            self.discards = 0
+            self.saw_defer: list[bool] = []
+
+        async def pick(self, pcm: bytes, *, defer: bool = False) -> str:
+            self.saw_defer.append(defer)
+            return ALEX
+
+        def commit_pick(self) -> None:
+            self.commits += 1
+
+        def discard_pick(self) -> None:
+            self.discards += 1
+
+    class SpyRec:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None, *, certain: bool = False) -> None:
+            self.calls.append(account)
+
+    inner, rec = Inner(), SpyRec()
+    rp = RecordingPicker(inner, rec)
+    assert await rp.pick(b"\x00\x00", defer=True) == ALEX
+    assert inner.saw_defer == [True] and inner.commits == 0 and rec.calls == []
+    rp.commit_pick()
+    assert inner.commits == 1 and rec.calls == [ALEX]
+    assert await rp.pick(b"\x00\x00", defer=True) == ALEX
+    rp.discard_pick()
+    assert inner.discards == 1 and inner.commits == 1 and rec.calls == [ALEX]
+
+
+async def test_closing_stop_through_real_recorder_and_introductions_skips_recording_practice_and_unclear(tmp_path, monkeypatch):
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX}
+    cfg = config(
+        room={"kind": "shared"},
+        recording={"consent": True},
+        people=PEOPLE["people"] | {"profiles": str(profiles), "still_learning": True},
+    )
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.eye(4)[0] if np.abs(x).max() > 0.35 else np.eye(4)[1])
+
+    class FlagBrain(Brain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flags = {KID: (False, True)}
+
+        def turn_flags(self, identity: str) -> tuple[bool, bool]:
+            return self.flags.get(identity, (False, False))
+
+    room, brain = FakeRoom(), FlagBrain()
+    s = Session(cfg, room, stt=Stt("stop"), tts=Tts(0.1), brain=brain, **{**parts(), "environ": env})
+    intro = s._brain
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.transport.audio.up)
+        s.wake_gate.open_window(SOMEONE, 30.0)
+        room.speak(np.concatenate([noise(0.5, WAKE_LEVEL), noise(1.2, 0.5), np.zeros(16000, "<i2")]))
+        await until(lambda: not s.wake_gate.window_open(SOMEONE) and not s.busy)
+        assert not intro._practice
+        assert intro._voices._picker._last is None
+        assert intro._voices._picker._unclear == []
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+    (call,) = (tmp_path / "raw").iterdir()
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    assert [e for e in events if e["event"] == "run_start"] == []

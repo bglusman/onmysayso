@@ -11,7 +11,7 @@ from typing import Any
 from onmysayso_client.people import People, voice_ceiling
 from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
-from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
@@ -127,15 +127,36 @@ class Recorder:
 class RecordingPicker:
     """A ``PersonPicker`` that hands each request to the recorder together with whose it is, so that the two cannot be mixed up."""
 
+    accepts_defer = True
+
     def __init__(self, picker: PersonPicker, recorder: Recorder) -> None:
         self._picker: Any = picker
         self._recorder = recorder
         self.accepts_text = getattr(picker, "accepts_text", False)
+        self._pending: tuple[str, bytes, KnownBy | None, bool] | None = None
 
-    async def pick(self, pcm: bytes, **words: str) -> str:
-        account = await self._picker.pick(pcm, **words)
-        self._recorder.recognized(account, pcm, self.known_by, certain=getattr(self._picker, "certain", False))
+    async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
+        self._pending = None
+        inner = self._picker
+        account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
+        if defer:
+            self._pending = (account, pcm, self.known_by, getattr(inner, "certain", False))
+        else:
+            self._recorder.recognized(account, pcm, self.known_by, certain=getattr(inner, "certain", False))
         return account
+
+    def commit_pick(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            account, pcm, known, certain = pending
+            self._recorder.recognized(account, pcm, known, certain=certain)
+        if callable(commit := getattr(self._picker, "commit_pick", None)):
+            commit()
+
+    def discard_pick(self) -> None:
+        self._pending = None
+        if callable(discard := getattr(self._picker, "discard_pick", None)):
+            discard()
 
     @property
     def known_by(self) -> KnownBy | None:
@@ -149,10 +170,16 @@ class RecordingPicker:
     def alike(self) -> bool:
         return bool(getattr(self._picker, "alike", False))
 
+    @property
+    def too_short(self) -> bool:
+        return bool(getattr(self._picker, "too_short", False))
+
 
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
+
+    accepts_defer = True
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
                  ignore_unknown: bool = False, playback_mode: Callable[[], str] = lambda: "off") -> None:
@@ -188,9 +215,10 @@ class CeilingPicker:
         everyone = {**self._people.accounts, **self._people.newcomers}  # somebody introduced by voice counts too
         return everyone.get(known.nearest) == account and bool(getattr(self._inner, "alike", False))
 
-    async def pick(self, pcm: bytes, **words: str) -> str:
+    async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self.ceiling = Tier.RESTRICTED  # while this turn is not judged
-        account = await self._inner.pick(pcm, **words)
+        inner = self._inner
+        account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
         recognized = known.how != "none" if known is not None else account != self._people.unknown
         roles = await asyncio.to_thread(self.roles)
@@ -200,7 +228,7 @@ class CeilingPicker:
             self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
         if self._playback_mode() != "off":
             # Only a voice judged from this very request counts: not a session's, not several short ones joined, not a name.
-            judged = known is None or (known.how == "voice" and bool(getattr(self._inner, "certain", False)))
+            judged = judged_from_turn(self._inner, known)
             if not (recognized and judged):  # never more than before: somebody known to be a child stays one
                 self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))
                 # Only a voice nobody is: somebody recognized a moment ago who says "pause" is still answered, with less.
@@ -208,6 +236,14 @@ class CeilingPicker:
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
         return account
+
+    def commit_pick(self) -> None:
+        if callable(commit := getattr(self._inner, "commit_pick", None)):
+            commit()
+
+    def discard_pick(self) -> None:
+        if callable(discard := getattr(self._inner, "discard_pick", None)):
+            discard()
 
 
 def check_recorder_account(account: str, accounts: list[str], *, consent: bool, people: People | None = None) -> None:

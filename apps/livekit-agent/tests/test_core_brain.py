@@ -1420,6 +1420,46 @@ async def test_older_core_through_voice_core_closes_stop_after_countdown():
         await brain.close()
 
 
+async def test_program_state_updates_cached_flag_so_kid_stop_says_okay():
+    from onmysayso_voice.transport.wake_gate import WakeGate
+
+    brain = CoreBrain(_core_cfg("ws://127.0.0.1:9/ws"), GW_TOKEN, room="!room:example.org")
+    kid_id = "@kid:example.org"
+    kid = Speaker(identity=kid_id, ceiling=Tier.RESTRICTED)
+    alice_client = brain._client_for(ALICE.identity)
+    kid_client = brain._client_for(kid_id)
+    # Program started on ALICE's connection, then ended in silence.
+    alice_client.last_flags = (False, True)
+    kid_client.last_flags = (False, False)
+    assert alice_client._dispatch_server_msg({"type": "program.state", "running": "yes"}) is False
+    assert alice_client._dispatch_server_msg({"type": "program.state", "running": 1}) is False
+    assert alice_client._dispatch_server_msg({"type": "program.state", "running": False}) is True
+    assert brain.turn_flags(ALICE.identity) == (False, False)
+    t, tts = FakeTransport(), StubSynthesizer()
+    gate = WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0, wake_gate=gate)
+    task = asyncio.create_task(core.run(t))
+    try:
+        t.add_speaker(ALICE)
+        t.add_speaker(kid)
+        await asyncio.sleep(0.05)
+        gate.open_window(kid_id, 30.0)
+        t.feed(kid_id, b"\x00\x00" * 4800 + (b"\x40\x1f" * 9600) + b"\x00\x00" * 14400)
+        await asyncio.sleep(0.15)
+        assert tts.said == ["Okay."]
+        assert not gate.window_open(kid_id)
+        # program.state(running=True) updates the flag; older core (None) stays None.
+        assert alice_client._dispatch_server_msg({"type": "program.state", "running": True}) is True
+        assert brain.turn_flags(ALICE.identity) == (False, True)
+        alice_client.last_flags = None
+        assert alice_client._dispatch_server_msg({"type": "program.state", "running": False}) is True
+        assert brain.turn_flags(ALICE.identity) is None
+    finally:
+        t.close()
+        await task
+        await brain.close()
+
+
 @pytest.mark.parametrize("external_session", [False, True])
 async def test_gateway_redirect_never_sends_credentials(external_session):
     import aiohttp
