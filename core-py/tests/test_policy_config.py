@@ -37,8 +37,8 @@ def _base_raw(tmp_path: Path, **extra: Any) -> dict[str, Any]:
             {"device_id": "guest-dev", "token_sha256": hashlib.sha256(b"guest-tok").hexdigest(),
              "user": None, "ceiling": "guest"},
         ],
-        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local-stub", "private_capable": True},
-        "hosted": {"url": "http://127.0.0.1:18081/v1", "model": "hosted-stub", "prefer": True},
+        "llm": {"url": "http://127.0.0.1:9/v1", "model": "local-stub", "private_capable": True},
+        "hosted": {"url": "http://127.0.0.1:9/v1", "model": "hosted-stub", "prefer": True},
         "ha": {"url": "http://127.0.0.1:18123", "token": "stub", "dry_run": True, "home_tool": False},
         **extra,
     }

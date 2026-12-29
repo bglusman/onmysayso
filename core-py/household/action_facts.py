@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from onmysayso_tools.home import HOME_TOOL, UNANSWERED
-from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried, went_wrong
+from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Unsure, Untried, went_wrong
 
 from household.authority import may_change
 
@@ -92,6 +92,20 @@ class _Failure:
                 or self.step == 0 and name == HOME_TOOL and isinstance(out, Changed))
 
 
+@dataclass(frozen=True)
+class _LookupFailure:
+    name: str
+    args: dict[str, Any]
+    out: LookupFailed
+    step: int
+
+    def cleared_by(self, name: str, args: dict[str, Any], step: int) -> bool:
+        """Same call succeeds, or a non-refusal lookup on the same tool succeeds in a later step."""
+        if _same(name, args) == _same(self.name, self.args):
+            return True
+        return not self.out.startswith("refused") and step > self.step and name == self.name
+
+
 @dataclass
 class TurnFacts:
     command: str
@@ -104,6 +118,7 @@ class TurnFacts:
     asked: bool = False  # the model was already made to choose
     changed: list[Changed] = field(default_factory=list)
     failed: list[_Failure] = field(default_factory=list)
+    lookup_failed: list[_LookupFailure] = field(default_factory=list)
     _staged: list[Changed] = field(default_factory=list)  # of ``changed``: what is taken back when the turn breaks
     skills: SkillRegistry | None = None
 
@@ -118,7 +133,7 @@ class TurnFacts:
     @property
     def holds(self) -> bool:
         """What the model writes now may turn out not to be said."""
-        return bool(self.failed) or self.must_choose
+        return bool(self.failed) or self.must_choose or bool(self.lookup_failed)
 
     @property
     def nothing_tried(self) -> bool:
@@ -129,6 +144,9 @@ class TurnFacts:
             self.failed.append(_Failure(name, args, out, self.step, bool(self.spoken.strip())))
             self.called = self.called or not isinstance(out, Untried)
             return
+        if isinstance(out, LookupFailed):
+            self.lookup_failed.append(_LookupFailure(name, args, out, self.step))
+            return
         self.called = self.called or isinstance(out, Changed) or (may_change(name, args, skills=self.skills) and not isinstance(out, Looked))
         if isinstance(out, Changed):
             self.changed.append(out)
@@ -137,6 +155,7 @@ class TurnFacts:
         if not went_wrong(out):
             self.looked = True
             self.failed = [f for f in self.failed if not f.cleared_by(name, args, out, self.step)]
+            self.lookup_failed = [f for f in self.lookup_failed if not f.cleared_by(name, args, self.step)]
 
     def rolled_back(self) -> None:
         """The turn broke: its timers were not set or cancelled after all."""
@@ -166,3 +185,28 @@ class TurnFacts:
                               *(o.tell(lambda n: _words(n) <= heard) for o in self.changed)])
         first, *rest = [t.rstrip(".") for t in told]
         return " ".join([f"{'Oh, whoops' if after_words else 'Sorry'}, {first}.", *(f"{t[0].upper()}{t[1:]}." for t in rest)])
+
+    def changed_report(self, *, skip: Iterable[Changed] = ()) -> str:
+        """What changed in this turn, as sentences, "" when nothing new changed."""
+        skipped = {id(c) for c in skip}
+        remaining = [c for c in self.changed if id(c) not in skipped]
+        if not remaining:
+            return ""
+        heard = _words(f"{self.command} {self.spoken} the and")
+        told = dict.fromkeys(o.tell(lambda n: _words(n) <= heard).rstrip(".") for o in remaining)
+        return " ".join(f"{t[0].upper()}{t[1:]}." for t in told if t)
+
+    def lookup_report(self) -> str:
+        """What failed or was refused among read-only lookups, "" when none."""
+        if not self.lookup_failed:
+            return ""
+        seen: list[str] = []
+        for f in self.lookup_failed:
+            said = f.out.tell(lambda _n: False).strip()
+            if not said:
+                continue
+            if said[-1] not in ".!?":
+                said = f"{said[0].upper()}{said[1:]}."
+            if said not in seen:
+                seen.append(said)
+        return " ".join(seen)

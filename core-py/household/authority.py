@@ -24,7 +24,7 @@ from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
-from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, went_wrong
+from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -436,11 +436,11 @@ def skill_result_outcome(skill: Skill, result: SkillResult, spoken: str) -> str:
             return Looked(spoken)
         case SkillStatus.REFUSED:
             raw = result.reason.strip()
-            text = raw if raw.startswith("refused") else (f"refused: {raw}" if raw else f"refused: {skill.name} is not permitted for this turn")
+            text = raw if raw.startswith("refused:") else (f"refused: {raw}" if raw else f"refused: {skill.name} is not permitted for this turn")
             return Failed(text, spoken)
         case SkillStatus.FAILED:
             raw = result.reason.strip()
-            text = raw if raw.startswith(("failed", "error")) else (f"failed: {raw}" if raw else f"failed: {skill.name}")
+            text = raw if raw.startswith(("failed:", "error:")) else (f"failed: {raw}" if raw else f"failed: {skill.name}")
             return Failed(text, spoken)
         case _:
             assert_never(result.status)
@@ -460,7 +460,9 @@ def dispatch_tool(
     out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss)
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
-        return str(out) if isinstance(out, Failed) else out
+        if isinstance(out, Failed):
+            return LookupFailed(str(out), out.said)
+        return out
     if isinstance(out, (Outcome, Looked)) or not went_wrong(out):
         return out
     if out.startswith(("error: unknown tool", "error: missing argument")):

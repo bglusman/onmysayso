@@ -27,7 +27,7 @@ from onmysayso_programs.schema import PROGRAM_TOOL
 from onmysayso_programs.types import ClockFn, ProgramLimits, ProgramResult, WaitFn
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.logic import describe_duration
-from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Outcome, Unsure, Untried, went_wrong
+from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, Unsure, Untried, went_wrong
 from onmysayso_tools.tools import ToolContext
 from onmysayso_voice.speakerid.access import Cap
 
@@ -379,7 +379,11 @@ class CoreHostTools:
         if self._made is not None:
             self._made.append((name, args, out))
         if self._job is not None and self._job.later is not None and went_wrong(out):  # also a call that was running when the turn ended
-            said = out.tell(lambda name: _words(name) <= _words(self._job.asked if self._job else "")) if isinstance(out, Failed) else Failed.said
+            said = (
+                out.tell(lambda name: _words(name) <= _words(self._job.asked if self._job else ""))
+                if isinstance(out, (Failed, LookupFailed))
+                else Failed.said
+            )
             self._job.end(said.removesuffix(" on this turn"))
         return out
 

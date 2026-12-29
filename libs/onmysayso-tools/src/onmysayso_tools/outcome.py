@@ -54,9 +54,17 @@ class Unsure(Failed):
     among = "I'm not sure {n} of those went through"
 
 
+class LookupFailed(Outcome):
+    """A read-only lookup failed or was refused; not a failed change, and not a successful answer."""
+
+    said = "that didn't work"
+
+
 def went_wrong(out: str) -> bool:
     """A refusal or an error, also of a tool that only looks something up and so returns plain text."""
-    return isinstance(out, Failed) or out.startswith(("error", "refused", "failed"))
+    if isinstance(out, Looked):
+        return False
+    return isinstance(out, (Failed, LookupFailed)) or out.startswith(("error", "refused", "failed"))
 
 
 class Looked(str):

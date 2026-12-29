@@ -43,7 +43,7 @@ from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, MediaTool
-from onmysayso_tools.outcome import Changed, Failed, Outcome
+from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
@@ -1047,6 +1047,7 @@ class HouseholdAgent(Agent):
             return name == "forget" or mcp is not None and mcp.asked is not None and name == mcp.asked.name
 
         filler_done = told_started = False
+        told_changed: list[Changed] = []
         llm = order.pop(0)
         step = 0
         attempt = 0
@@ -1133,7 +1134,7 @@ class HouseholdAgent(Agent):
             calls = [c for c in calls if c["name"] != NO_ACTION]
             if to_ask() and (calls or all(only_asks(n) for n, _, _ in turn_log.tool_results)):
                 held, facts.asked = "", facts.asked or not calls  # it can only be about that, and the core says it itself
-            if not calls and facts.must_choose and held.strip() and not facts.failed and not classified:
+            if not calls and facts.must_choose and held.strip() and not facts.failed and not facts.lookup_failed and not classified:
                 classified, (asks, request) = True, what_is_asked(llm)
                 if request and step < self.max_steps - 1:
                     # The model said "it's already on" where it should have called the tool: the call is made for it.
@@ -1146,7 +1147,7 @@ class HouseholdAgent(Agent):
                 elif step >= self.max_steps - 1:  # too late to choose
                     held = facts.unproven(asks)
             if last or not calls:
-                if facts.must_choose and held.strip() and step < self.max_steps - 1:  # the last step has no tools
+                if facts.must_choose and not facts.lookup_failed and held.strip() and step < self.max_steps - 1:  # the last step has no tools
                     draft, facts.asked = held, True
                     turn_log.notes.append("asked the model to choose between a tool and no_action")
                     messages += [{"role": "assistant", "content": held}, {"role": "system", "content": CHOOSE}]
@@ -1159,11 +1160,14 @@ class HouseholdAgent(Agent):
                     else:
                         held = "" if facts.failed else facts.unproven(asks)
                         log.warning("the model did not choose between a tool and no_action; its reply is not spoken")
-                if facts.failed:
+                if facts.failed or facts.lookup_failed:
                     turn_log.must_hear = True
                     turn_log.notes.append("the core reported a failed action")
-                    yield from out_loud(facts.report(), first=True)
-                if facts.nothing_tried or not facts.failed:  # what the model asks or answers now still matters
+                    failed_part = facts.report() or facts.changed_report(skip=told_changed)
+                    yield from out_loud(" ".join(filter(None, (failed_part, facts.lookup_report()))), first=True)
+                if (facts.nothing_tried or not facts.failed) and (
+                    not facts.lookup_failed or (facts.looked and not facts.changed and not told_started)
+                ):  # what the model asks or answers now still matters
                     yield from out_loud(held, first=not spoke)
                 break
             draft = None
@@ -1212,10 +1216,12 @@ class HouseholdAgent(Agent):
                 if out == "refused: speaker identity was withdrawn":
                     log.info("tool refused turn=%s tool=%s reason=identity_withdrawn", turn_id, turn_log.safe_tool_name(c["name"]))
                 turn_log.tool_results.append((c["name"], c["args"], out))
-                for made in prog.take_made() if prog is not None else ():  # what a program did counts call by call
+                made_calls = prog.take_made() if prog is not None else ()
+                for made in made_calls:  # what a program did counts call by call
                     facts.add(*made)
                     note_devices(*made)
-                facts.add(c["name"], c["args"], out)
+                if not (made_calls and isinstance(out, Looked)):
+                    facts.add(c["name"], c["args"], out)
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
@@ -1223,10 +1229,16 @@ class HouseholdAgent(Agent):
                 # The core says that it has started: the model would say that it is done. With a failure, ``report`` says it.
                 told_started = True
                 others = [o for n, _, o in turn_log.tool_results if n != PROGRAM_TOOL]
-                yield from out_loud(" ".join([*(f"{o.said[0].upper()}{o.said[1:]}." for o in others
-                                                if isinstance(o, Changed) and o.said != Changed.said), STARTED]), first=True)
+                parts = [*(f"{o.said[0].upper()}{o.said[1:]}." for o in others
+                           if isinstance(o, Changed) and o.said != Changed.said), STARTED]
                 if all(isinstance(o, Outcome) for o in others):
+                    if facts.lookup_failed:
+                        turn_log.must_hear = True
+                        parts.append(facts.lookup_report())
+                    yield from out_loud(" ".join(parts), first=True)
                     break  # nothing else to answer
+                told_changed = list(facts.changed)
+                yield from out_loud(" ".join(parts), first=True)
 
         if mcp is not None and mcp.has_line:
             turn_log.must_hear = mcp.put = True
@@ -1339,12 +1351,13 @@ class HouseholdBrain:
             )
         self._local_llm = AbortableOpenAIToolChat(
             cfg.llm.model, cfg.llm.url, api_key=cfg.llm.api_key, timeout=llm_timeout, label_prefix="local",
-            headers=cfg.llm.headers, body=cfg.llm.body,
+            headers=cfg.llm.headers, body=cfg.llm.body, private_capable=self._llm_private_capable,
         )
         self._hosted_llm = (
             AbortableOpenAIToolChat(
                 cfg.hosted.model, cfg.hosted.url, api_key=cfg.hosted.api_key, timeout=llm_timeout, label_prefix="hosted",
                 headers=cfg.hosted.headers, body=cfg.hosted.body,
+                private_capable=endpoint_is_private_capable(cfg.hosted),
             )
             if cfg.hosted is not None and cfg.hosted.prefer
             else None
@@ -1565,8 +1578,12 @@ class HouseholdBrain:
             threading.Thread(target=self._media.check_music, daemon=True, name="music-check").start()
 
     def check(self) -> list[str]:
-        """``endpoint.py --check``: what the configuration names but the services do not have (read-only calls)."""
+        """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
         problems = [] if self._mcp is None else self._mcp.check()
+        if p := self._local_llm.probe():
+            problems.append(f"llm: {p}")
+        if self._hosted_llm is not None and (p := self._hosted_llm.probe()):
+            problems.append(f"hosted: {p}")
         if self._media is not None:
             if self._media.config.music_backend != "none" and (p := self._media.check_music() or self._media.unchecked):
                 problems.append(f"media.music: {p}")
