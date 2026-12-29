@@ -30,6 +30,7 @@ CONNECT_S = 15.0
 BUSY = "another client (Home Assistant?) holds this device's voice channel: disable the device there first"
 HALF_DUPLEX = ("m5stack.atom",)  # firmware whose microphone is off while it plays: microphone and speaker share one audio bus
 MUTES = ("mute", "mute_microphones")  # Voice PE and Atom, Satellite1
+ROOM_RECORDING = "room_recording"
 Ev = VoiceAssistantEventType
 
 
@@ -55,6 +56,9 @@ class Device:
         self._client: Any = None
         self._player: int | None = None
         self._mute: int | None = None
+        self._room_rec: int | None = None
+        self._room_rec_stop: asyncio.Task[None] | None = None
+        self.room_recording = False
         self._pending: asyncio.Task[None] | None = None  # kept so that it is not collected while it runs
         self._quiet: asyncio.Task[None] | None = None
         self._announcing = False
@@ -93,6 +97,7 @@ class Device:
                 handler.on_state(f"cannot reach the device ({type(e).__name__})")
             finally:
                 self._client = None
+                self.room_recording = False
                 try:
                     await client.disconnect(force=gone.is_set())
                 except (APIConnectionError, OSError, TimeoutError) as e:
@@ -110,11 +115,20 @@ class Device:
         self._announcing = False
         self.can_listen_while_playing = player is not None and not str(getattr(info, "project_name", "")).lower().startswith(HALF_DUPLEX)
         self._mute = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id in MUTES), None)
+        self._room_rec = next((e.key for e in entities if isinstance(e, SwitchInfo) and e.object_id == ROOM_RECORDING), None)
+        self.room_recording = False
 
         def state(s: Any) -> None:
             if isinstance(s, SwitchState) and s.key == self._mute and s.state != self.muted:
                 self.muted = s.state
                 handler.on_mute()
+            elif isinstance(s, SwitchState) and self._room_rec is not None and s.key == self._room_rec:
+                was, self.room_recording = self.room_recording, bool(s.state)
+                if self.room_recording:
+                    if not was:
+                        log.warning("Room recording was turned on while running; refusing audio and switching it off")
+                        self._room_rec_stop = asyncio.create_task(handler.on_stop(True))
+                    self._turn_off_room_recording()
             elif isinstance(s, MediaPlayerEntityState) and s.key == self._player:
                 was, self._announcing = self._announcing, s.state is MediaPlayerState.ANNOUNCING
                 if was and not self._announcing:
@@ -129,17 +143,25 @@ class Device:
         client.subscribe_logs(line, log_level=LogLevel.LOG_LEVEL_ERROR)
 
         async def start(_conversation: str, _flags: int, _settings: Any, wake_word: str | None) -> int | None:
+            if self.room_recording:
+                log.warning("refused voice run because Room recording is on; switching it off")
+                self._turn_off_room_recording()
+                return None
             if await handler.on_start(None if wake_word is None else self._ids.get(wake_word, wake_word)) is False:
                 return None  # refused: the device is told so, and goes back to waiting
             return 0  # audio comes over this connection, not UDP
 
         async def audio(data: bytes, _second_channel: bytes | None = None) -> None:
+            if self.room_recording:
+                return
             await handler.on_audio(data)
 
         async def finished(_msg: Any) -> None:
             await handler.on_played()
 
         self._client = client
+        if self.room_recording:
+            self._turn_off_room_recording()
         handler.on_state(None)
         client.subscribe_voice_assistant(handle_start=start, handle_stop=handler.on_stop, handle_audio=audio,
                                          handle_announcement_finished=finished)
@@ -216,6 +238,15 @@ class Device:
         if self._player is not None:
             key = self._player
             self._send(lambda c: c.media_player_command(key, command=MediaPlayerCommand.STOP, announcement=True))
+
+    def _turn_off_room_recording(self) -> None:
+        if self._room_rec is None or self._client is None:
+            return
+        key = self._room_rec
+        try:
+            self._client.switch_command(key, False)
+        except (APIConnectionError, OSError, RuntimeError) as e:
+            log.warning("could not turn off Room recording switch: %s", type(e).__name__)
 
     def _send(self, what: Callable[[Any], None]) -> None:
         if self._client is None:
