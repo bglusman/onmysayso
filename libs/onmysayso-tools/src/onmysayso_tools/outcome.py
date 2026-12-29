@@ -32,6 +32,12 @@ class Changed(Outcome):
     said = "part of it did go through"  # of what was asked: "the rest" would claim that nothing else is missing
 
 
+class Heard(Changed):
+    """What was done is heard by the person at once: a spoken turn that asked for nothing else needs no words about it."""
+
+    accounts_for: frozenset[str] = frozenset()  # the words of a request that this answers: any other word may be a second wish
+
+
 class Failed(Outcome):
     """A change was asked for and did not happen."""
 

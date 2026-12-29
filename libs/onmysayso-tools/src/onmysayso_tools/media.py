@@ -31,7 +31,7 @@ from typing import Any
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
-from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
+from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
 
 log = logging.getLogger(__name__)
@@ -43,6 +43,16 @@ _MA_KEYS: dict[str, str] = {"artist": "artists", "album": "albums", "track": "tr
 _CHANGES: dict[str, bool] = {"play": True, "pause": True, "resume": True, "stop": True, "next": True, "previous": True,
                              "volume": True, "now_playing": False, "suggest_audiobooks": False}  # does the action change something?
 ACTIONS: tuple[str, ...] = tuple(_CHANGES)
+# How each action is asked for in plain words. A word that is not here or in what was passed on is told to the chat model: it may be
+# a second wish ("set a timer"), or how it is wanted ("quietly", "two songs").
+_PLAYER = "music song songs track album playlist audiobook book playback speaker speakers it this that the a some my".split()
+_PLAIN_WORDS: dict[str, frozenset[str]] = {a: frozenset([*_PLAYER, *w.split()]) for a, w in {
+    "play": "play put on start listen to hear by from again of soundtrack movie film show radio station",
+    "pause": "pause hold stop playing", "resume": "resume continue unpause go on play playing keep", "stop": "stop playing",  # not "turn off": with a room's name it is a wish of its own
+    "next": "next skip one forward go to", "previous": "previous last back go to one again",
+    "volume": "volume turn up down louder quieter softer lower raise make set to percent bit little too loud quiet its is sound more",
+}.items()}
+RESUMING = "resuming at"
 SAME_AGAIN_S = 300.0  # asked for the same words again so soon: more likely the wrong song than a favourite
 _AGAIN = re.compile(r"\b(?:again|repeat|replay|one more time|once more|from the (?:start|beginning|top)|start (?:it |that )?over)\b", re.IGNORECASE)
 # Words that, with the names of the speakers, make a turn one about this skill.
@@ -467,11 +477,14 @@ class MediaTool:
             if action != "now_playing" and (refused := self._someone_elses(room, entity)) is not None:
                 return refused
             if action == "play":
-                return self._play(args, room, entity, may_books=may_play_audiobooks, said=said, about_books=about_books,
-                                  may_send_out=may_send_out)
+                out = self._play(args, room, entity, may_books=may_play_audiobooks, said=said, about_books=about_books,
+                                 may_send_out=may_send_out)
+                if RESUMING in out and _AGAIN.search(said):  # "from the start", and it goes on from the saved place: told
+                    return Changed(out)
+                return self._told(args, room, out)
             if action == "resume" and not may_play_audiobooks and self._holds_book(entity):
                 return REFUSED_BOOK
-            return getattr(self, f"_{action}")(args, room, entity)
+            return self._told(args, room, getattr(self, f"_{action}")(args, room, entity))
         except (HaError, AllowlistError, AbsError, SpotifyError) as e:
             why = getattr(e, "reason", "") or "that is not allowed"
             log.warning("media %s failed: %s (%s)", action, type(e).__name__, _log_reason(e))
@@ -605,9 +618,20 @@ class MediaTool:
             return self._input_sensor_refusal(room, tv.input_sensor, guessed=False)
         return self._input_sensor_refusal(room, f"sensor.{entity.split('.', 1)[-1]}_audio_input_format", guessed=True)
 
-    def _done(self, text: str) -> str:
+    def _told(self, args: Mapping[str, Any], room: str, out: str) -> str:
+        """A result that is heard says which words of the request it answers."""
+        if isinstance(out, Heard):
+            level, passed_on = args.get("level"), [room, *(str(args[k]) for k in ("query", "from", "room") if args.get(k))]
+            passed_on += [f"{level:g}"] if isinstance(level, (int, float)) else []
+            passed_on += [name for name, of in self.config.aliases.items() if of == room]
+            out.accounts_for = _PLAIN_WORDS[str(args.get("action"))] | frozenset(w for text in passed_on for w in key(text).split())
+        return out
+
+    def _done(self, text: str, *, heard: bool = True) -> str:
         """The result of an action the speaker took. Every other text of this tool is a failure, a question or a look."""
-        return Changed(text + (" (dry run, nothing sent)." if self.ha.dry_run else "."))
+        if self.ha.dry_run:
+            return Changed(f"{text} (dry run, nothing sent).")
+        return Heard(f"{text}.") if heard else Changed(f"{text}.")
 
     # ------------------------------------------------------------------ actions
     def _play(self, args: Mapping[str, Any], room: str, entity: str, *, may_books: bool, said: str, about_books: bool,
@@ -844,7 +868,7 @@ class MediaTool:
                               "it's playing, but I'm not sure I skipped ahead to your place")
             return Failed(f"{playing}, but I could not skip ahead to your place.", "it's playing, but I couldn't skip ahead to your place")
         book.keep_s = 0.0
-        return self._done(f"{playing}, resuming at {int(seek_s + pb.track_start_s) // 60} minutes")
+        return self._done(f"{playing}, {RESUMING} {int(seek_s + pb.track_start_s) // 60} minutes")
 
     def _save_book_position(self, entity: str, *, forget: bool) -> None:
         """Save where an audiobook we started on this speaker got to, so a later play resumes there. Best effort: a
@@ -934,7 +958,7 @@ class MediaTool:
         pct = int(max(0, min(cap, round(level))))
         self.ha.media_call("media_player/volume_set", entity, {"volume_level": pct / 100})
         capped = " (the most I will set)" if level > cap else ""
-        return self._done(f"Volume in the {room} is {pct} percent{capped}")
+        return self._done(f"Volume in the {room} is {pct} percent{capped}", heard=not capped)  # less than was asked for: told
 
     def _now_playing(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         st = self._state(entity)

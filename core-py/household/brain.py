@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import nullcontext
@@ -43,7 +44,7 @@ from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, MediaTool
-from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
+from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
@@ -239,6 +240,7 @@ class _TurnLog:
     must_hear: bool = False  # the reply says that something failed: it is not cut to the word limit
     wait_line: str = ""  # said by the event loop while a tool ran, for the worker to tell the model
     addressed: dict[str, Any] | None = None
+    heard_instead: str = ""  # nothing was said, because what was done is heard; this is what it was
     addr_lock: threading.Lock = field(default_factory=threading.Lock)
     addr_logged: bool = False
 
@@ -314,6 +316,18 @@ class _ConnState:
 
 def _speaker_limit(hint: str | None) -> str | None:
     return hint if hint in m.SPEAKER_LIMITS else None
+
+
+_POLITE = frozenset("please can could would will you i want d like let s us me we lets just now here in at for thanks thank hey ok okay so "
+                    "assistant right".split())
+
+
+def all_answered(command: str, results: Sequence[Heard]) -> bool:
+    """Whether every word of ``command`` belongs to what was done. One left over may be a second wish, or how it was wanted: then the
+    model is asked, as always, whether something is left."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", command) if not unicodedata.combining(c)).casefold()
+    left = set(re.findall(r"[^\W_]+", plain.replace("&", " and "))) - _POLITE
+    return bool(results) and left <= frozenset().union(*(r.accounts_for for r in results))
 
 
 def _endpoint_key(llm: Any) -> EndpointKey | None:
@@ -712,9 +726,12 @@ class HouseholdAgent(Agent):
                     return
             # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
             if book_ask is not None:
+                book_out: list[str] = []
+
                 def book_call(a: dict[str, Any]) -> str:
                     turn_log.note_tool(MEDIA_TOOL)
-                    return dispatch_tool(MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid)
+                    book_out.append(dispatch_tool(MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid))
+                    return book_out[-1]
 
                 on_tool(True)
                 try:
@@ -724,6 +741,9 @@ class HouseholdAgent(Agent):
                 if reply is not None:
                     if MEDIA_TOOL not in (turn_log.route.get("tools") or ()):
                         turn_log.note_tool(MEDIA_TOOL)
+                    if getattr(self.assistant, "reply_max_words", None) is not None and isinstance(book_out[-1], Heard):
+                        turn_log.heard_instead = reply
+                        return
                     yield reply
                     return
             # A plain recipe request is not left to the model: it answered from memory and never called the tool.
@@ -1225,6 +1245,12 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
+            heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
+            if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
+                    and all_answered(command, heard)):
+                # The person hears what was done: words would only be in the way, and cost a model call.
+                turn_log.heard_instead = " ".join(str(out) for _, _, out in turn_log.tool_results)
+                break
             if prog is not None and prog.started and not facts.failed and not told_started:
                 # The core says that it has started: the model would say that it is done. With a failure, ``report`` says it.
                 told_started = True
@@ -1250,7 +1276,7 @@ class HouseholdAgent(Agent):
             turn_log.must_hear = forgetting.put = True
             yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
         turn_log.route["steps"] = step
-        if not facts.spoken:
+        if not facts.spoken and not turn_log.heard_instead:
             yield "Sorry, I don't have an answer for that."
 
 
@@ -2458,7 +2484,10 @@ class HouseholdBrain:
             log.info("listening mode turn=%s acct=%s mode=%s", turn_id, account_tag(acct) if acct else "-",
                      listening_request.requested)
 
+        # Unsaid, but the next words may be about it ("no, the other one"): kept as what the assistant did.
         reply_text = "".join(chunks)
+        if turn_log.heard_instead:
+            reply_text = f"{reply_text} ({turn_log.heard_instead} Not said aloud.)".strip()
         vis = turn_visibility()
         said_by = agent_user
         if not still_valid() or cancel.is_set():

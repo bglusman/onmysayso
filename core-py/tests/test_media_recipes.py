@@ -19,6 +19,7 @@ import pytest
 from onmysayso_memory.memory import LogMemory, MemoryPolicy
 from onmysayso_tools.ha import HaClient
 from onmysayso_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, TvSource, _Playing
+from onmysayso_tools.outcome import Heard
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.tools import ToolContext
@@ -29,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from household.authority import REFUSED_PRIVATE_NETWORK, TOOL_CAP, dispatch_tool, offered_tools  # noqa: E402
-from household.brain import build_household_config  # noqa: E402
+from household.brain import all_answered, build_household_config  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skills import capability_prompt, skill_listing  # noqa: E402
@@ -296,7 +297,7 @@ class _LLM(BaseHTTPRequestHandler):
         else:
             tc = [{"index": 0, "id": "c1", "type": "function",
                    "function": {"name": MEDIA_TOOL, "arguments": json.dumps({"action": "play", "kind": "music", "query": "jazz"})}}]
-            delta = {"role": "assistant", "tool_calls": tc}
+            delta = {"role": "assistant", "tool_calls": tc, **({"content": owner.first_words} if owner.first_words else {})}
         self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\ndata: [DONE]\n\n".encode())
         self.wfile.flush()
 
@@ -336,11 +337,20 @@ class _HA(BaseHTTPRequestHandler):
         self._send([])
 
 
+class _BrokenHA(_HA):
+    def do_POST(self) -> None:
+        if self.path.endswith("/play_media"):
+            self.send_error(500)
+            return
+        super().do_POST()
+
+
 class _Stub:
     def __init__(self, handler: type[BaseHTTPRequestHandler]) -> None:
         self.offered: list[list[str]] = []
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.system = ""
+        self.first_words = ""  # what the model says before its call
         self.srv = _Quiet(handler, self)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
@@ -350,7 +360,7 @@ class _Stub:
         self.srv.server_close()
 
 
-async def _turn(app: Any, device: str, token: str, text: str) -> str:
+async def _turn(app: Any, device: str, token: str, text: str, *, voice_of: str | None = None) -> str:
     to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     from_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     scope = {"type": "websocket", "path": "/ws", "query_string": b"", "headers": [], "scheme": "ws", "subprotocols": [],
@@ -365,7 +375,12 @@ async def _turn(app: Any, device: str, token: str, text: str) -> str:
     await send({"type": "hello", "protocol": 1, "device_id": device, "token": token, "client_kind": "satellite",
                 "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
     assert json.loads((await asyncio.wait_for(from_app.get(), 3))["text"])["type"] == "hello.ok"
-    await send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": text})
+    spoken: dict[str, Any] = {}
+    if voice_of is not None:  # a satellite: it names the account, and how many words a spoken reply may take
+        await send({"type": "speaker.identify", "account": voice_of, "method": "both", "score": 0.9})
+        assert json.loads((await asyncio.wait_for(from_app.get(), 3))["text"])["type"] == "speaker.state"
+        spoken = {"speaker": {"account": voice_of}, "reply_max_words": 60, "turn_source": "wake"}
+    await send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": text, **spoken})
     said = ""
     while True:
         ev = await asyncio.wait_for(from_app.get(), 5)
@@ -384,7 +399,9 @@ def _app(tmp_path: Path, llm: _Stub, ha: _Stub) -> tuple[Any, Any]:
     raw["state_dir"] = str(tmp_path / "state")
     raw["turn_deadline_s"] = 5.0
     raw["devices"] = [{"device_id": "hh-alice", "token_sha256": _sha("a"), "user": "Alice", "ceiling": "adult"},
-                      {"device_id": "hh-kid", "token_sha256": _sha("k"), "user": "Sam", "ceiling": "child"}]
+                      {"device_id": "hh-kid", "token_sha256": _sha("k"), "user": "Sam", "ceiling": "child"},
+                      {"device_id": "room", "token_sha256": _sha("r"), "user": None, "ceiling": "unknown", "gateway": True,
+                       "attested_accounts": {"@alice:example.org": {"person": "alice", "ceiling": "adult", "caps": "all"}}}]
     raw["llm"] = {"url": f"http://127.0.0.1:{llm.port}/v1", "model": "stub"}
     raw["ha"] = {"url": f"http://127.0.0.1:{ha.port}", "token": "t", "dry_run": False}
     cfg = build_household_config(parse_config(raw), host="127.0.0.1", port=8765)
@@ -418,6 +435,33 @@ def test_adult_turn_plays_on_the_configured_speaker_and_a_child_turn_is_refused(
     finally:
         llm.stop()
         ha.stop()
+
+
+@pytest.mark.parametrize(("voice", "text", "broken", "calls", "words"), [
+    ("@alice:example.org", "play some jazz", False, 1, ""),  # heard at once: nothing is said, and the model is not asked again
+    (None, "play some jazz", False, 2, "Playing Jazz Mix"),  # in writing it answers
+    ("@alice:example.org", "play some jazz and also tell me a joke", False, 2, "Playing Jazz Mix"),  # something else was asked
+    ("@alice:example.org", "play some jazz and set a timer for ten minutes", False, 2, "Playing Jazz Mix"),
+    ("@alice:example.org", "play some jazz", True, 2, "didn't work"),  # it did not start: told
+])
+def test_what_is_heard_at_once_is_not_told_as_well(tmp_path, voice, text, broken, calls, words):
+    llm, ha = _Stub(_LLM), _Stub(_BrokenHA if broken else _HA)
+    app, cfg = _app(tmp_path, llm, ha)
+
+    async def case() -> str:
+        await cfg.brain.startup()
+        try:
+            return await _turn(app, "room" if voice else "hh-alice", "r" if voice else "a", text, voice_of=voice)
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        said = asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+    assert (words in said) if words else said == ""
+    assert len(llm.offered) == calls and (broken or len(ha.posts) == 1)
 
 
 class _BookAbs:
@@ -550,3 +594,56 @@ def test_a_guest_resumes_what_another_app_put_on_after_the_book(tmp_path):
     book = _TrackedBook("spotify:track:something-else")
     dec = decide_turn(ceiling="guest", user=None, mode="normal", guest_hint=False)
     assert dispatch_tool(MEDIA_TOOL, {"action": "resume"}, _ctx(tmp_path, book.media, None, []), decision=dec).startswith("Resumed")
+
+
+@pytest.mark.parametrize(("command", "args", "all_of_it"), [
+    ("pause the music", {"action": "pause"}, True),
+    ("could you turn it down a bit please", {"action": "volume", "change": "down"}, True),
+    ("set the volume to 30 percent", {"action": "volume", "level": 30}, True),
+    ("play Hall and Oates", {"action": "play", "query": "Hall & Oates"}, True),
+    ("play What It Sounds Like from KPop Demon Hunters", {"action": "play", "query": "What It Sounds Like", "from": "KPop Demon Hunters"}, True),
+    ("pause the music and set a timer for ten minutes", {"action": "pause"}, False),
+    ("pause the music, set a timer for ten minutes", {"action": "pause"}, False),
+    ("turn it down, how long is left on my timer?", {"action": "volume", "change": "down"}, False),
+    ("play Hall and Oates and dim the lights", {"action": "play", "query": "Hall & Oates"}, False),
+    ("play some jazz quietly", {"action": "play", "query": "jazz"}, False),
+    ("play some jazz at volume 20", {"action": "play", "query": "jazz"}, False),
+    ("skip two songs", {"action": "next"}, False),
+    ("stop the music, turn off the living room", {"action": "stop"}, False),
+    ("stop the music in the living room", {"action": "stop"}, True),
+    ("pause the sonos", {"action": "pause"}, True),
+    ("play Beyonc\u00e9", {"action": "play", "query": "Beyonce"}, True),
+])
+def test_silence_only_when_every_word_was_answered(command, args, all_of_it):
+    media, _, ha = _tools()
+    media.config = replace(media.config, aliases={"sonos": "living room"})
+    ha.state = lambda _e: {"state": "playing", "attributes": {"volume_level": 0.4}}  # type: ignore[method-assign]
+    out = media._told(args, "living room", Heard("Done."))
+    assert all_answered(command, [out]) is all_of_it
+    if args["action"] != "play":  # what plays is searched for first: see the turns above
+        out = media.run(args)
+        assert isinstance(out, Heard) and all_answered(command, [out]) is all_of_it
+
+
+@pytest.mark.parametrize("first_words", ["", "Sure! "])
+def test_what_was_done_without_words_stays_in_the_conversation(tmp_path, first_words):
+    """"No, the other one" has to refer to something."""
+    llm, ha = _Stub(_LLM), _Stub(_HA)
+    llm.first_words = first_words
+    app, cfg = _app(tmp_path, llm, ha)
+
+    async def case() -> list[str]:
+        await cfg.brain.startup()
+        try:
+            await _turn(app, "room", "r", "play some jazz", voice_of="@alice:example.org")
+            cfg.brain._memory_policy.flush()
+            return [t for (t,) in cfg.brain._log_memory.db.execute("SELECT text FROM events WHERE kind = 'assistant'").fetchall()]
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        kept = asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+    assert len(kept) == 1 and kept[0].startswith(first_words.strip()) and "Playing Jazz Mix" in kept[0]

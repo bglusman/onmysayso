@@ -10,7 +10,7 @@ import pytest
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_media, http_reason
 from onmysayso_tools.media import REFUSED_BOOK, MediaConfig, MediaTool, TvSource, parse_tv
-from onmysayso_tools.outcome import Changed, Failed, Malformed, Untried
+from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Untried
 
 SOUNDBAR = "media_player.test_bar"
 KITCHEN = "media_player.test_kitchen"
@@ -1251,6 +1251,22 @@ def test_what_a_song_is_from_is_recognized_as_people_say_it(query: str, origin: 
 def test_a_sentence_is_not_sent_to_the_search_in_two_halves_either(args: dict[str, str]) -> None:
     t, ha = tool(AnswersHA(ma_catalog=SOUNDS_LIKE))
     assert type(t.run({"action": "play", **args})) is Malformed and ha.reads == [] and ha.posts == []
+
+
+@pytest.mark.parametrize(("ask", "heard"), [({"level": 40}, True), ({"level": 100}, False), ({"change": "up"}, False)])
+def test_less_than_was_asked_for_is_no_result_that_speaks_for_itself(ask: dict[str, Any], heard: bool) -> None:
+    t, ha = tool()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"volume_level": 0.7}}  # the most that is set
+    out = t.run({"action": "volume", **ask})
+    assert isinstance(out, Changed) and isinstance(out, Heard) is heard and ("most I will set" in out) is not heard
+
+
+@pytest.mark.parametrize(("said", "heard"), [("play the long walk", True), ("play the long walk from the start", False)])
+def test_going_on_from_the_saved_place_is_told_to_somebody_who_wants_the_start(said: str, heard: bool) -> None:
+    t, _, fake = abs_tool()
+    start_long_walk(t, fake)
+    out = t.run({"action": "play", "kind": "audiobook", "query": "long walk"}, may_play_audiobooks=True, said=said)
+    assert "resuming at 66 minutes" in out and isinstance(out, Heard) is heard
 
 
 @pytest.mark.parametrize("query", ["The Last Living Pickpocket in New York City", "that thing from yesterday", "last night in New York"])
