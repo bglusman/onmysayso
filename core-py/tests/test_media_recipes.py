@@ -51,14 +51,28 @@ class _Resp(io.BytesIO):
 
 
 class _FakeHA(HaClient):
-    def __init__(self) -> None:
+    def __init__(self, *, ma_players: set[str] | None = None) -> None:
         super().__init__(token="t", url="http://ha.example:8123", dry_run=False)
         self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.reads: list[tuple[str, dict[str, Any]]] = []
+        self.ma_players = {BAR} if ma_players is None else ma_players
 
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if method == "GET":
             return {"state": "idle", "attributes": {}}
-        self.posts.append((path, body or {}))
+        data = body or {}
+        if path == "/api/template":
+            self.reads.append((path, data))
+            tpl = str(data.get("template") or "")
+            return "ma-entry-1" if any(f"'{e}'" in tpl for e in self.ma_players) else None
+        if path == "/api/services/music_assistant/search?return_response":
+            self.reads.append((path, data))
+            q = str(data.get("name") or "")
+            items = ([{"media_type": "playlist", "uri": "library://playlist/9", "name": "Jazz Mix", "version": "", "image": None}]
+                     if "jazz" in q.lower() else [])
+            return {"changed_states": [], "service_response": {
+                "artists": [], "albums": [], "tracks": [], "playlists": items, "radio": [], "audiobooks": [], "podcasts": []}}
+        self.posts.append((path, data))
         return []
 
 
@@ -101,6 +115,24 @@ def test_who_is_offered_media_and_recipes(tmp_path, ceiling, user, mode, hint, w
     got = {t.name for t in offered_tools(decision=dec, media=media, recipes=recipes)} & {MEDIA_TOOL, RECIPE_TOOL}
     assert got == want
     assert not {t.name for t in offered_tools(decision=dec)} & {MEDIA_TOOL, RECIPE_TOOL}  # not configured: never offered
+
+
+@pytest.mark.parametrize("backend", ["spotify", "music_assistant"])
+@pytest.mark.parametrize("mode,context_private", [("private", False), ("off_the_record", False), ("normal", True)])
+def test_music_search_never_leaves_in_private_modes(tmp_path, backend, mode, context_private):
+    asked: list[str] = []
+
+    def opener(req: Any, timeout: float = 0) -> _Resp:
+        asked.append(req.full_url)
+        return _Resp(b"{}")
+
+    ha = _FakeHA()
+    media = MediaTool(ha, MediaConfig(speakers={"living room": BAR}, default_room="living room", music_backend=backend),
+                      spotify=SpotifyClient("id", "secret", opener=opener))
+    dec = replace(decide_turn(ceiling="adult", user="Alice", mode=mode, guest_hint=False), context_private=context_private)
+    out = dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "music", "query": "Miles Davis"}, _ctx(tmp_path, media, None, []),
+                        decision=dec)
+    assert out.startswith("refused:") and not asked and not ha.posts and not ha.reads
 
 
 @pytest.mark.parametrize("ceiling,user,mode,media_ok,recipe_ok", [
@@ -266,7 +298,18 @@ class _HA(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        self.server.owner.posts.append((urlsplit(self.path).path, json.loads(raw or b"{}")))  # type: ignore[attr-defined]
+        body = json.loads(raw or b"{}")
+        if self.path == "/api/template":
+            self._send("ma-entry-1" if f"'{BAR}'" in str(body.get("template") or "") else None)
+            return
+        if self.path == "/api/services/music_assistant/search?return_response":
+            q = str(body.get("name") or "")
+            items = ([{"media_type": "playlist", "uri": "library://playlist/9", "name": "Jazz Mix", "version": "", "image": None}]
+                     if "jazz" in q.lower() else [])
+            self._send({"changed_states": [], "service_response": {
+                "artists": [], "albums": [], "tracks": [], "playlists": items, "radio": [], "audiobooks": [], "podcasts": []}})
+            return
+        self.server.owner.posts.append((urlsplit(self.path).path, body))  # type: ignore[attr-defined]
         self._send([])
 
 
@@ -335,9 +378,10 @@ def test_adult_turn_plays_on_the_configured_speaker_and_a_child_turn_is_refused(
             said = await _turn(app, "hh-alice", "a", "play some jazz")
             assert set(llm.offered[0]) >= {MEDIA_TOOL, RECIPE_TOOL}
             assert "media tool" in llm.system and "recipe tool" in llm.system
-            assert "Asked for jazz on the living room speaker." in said
+            assert "Playing Jazz Mix on the living room speaker." in said
             assert ha.posts == [("/api/services/music_assistant/play_media",
-                                 {"media_id": "jazz", "enqueue": "replace", "entity_id": BAR})]
+                                 {"media_id": "library://playlist/9", "media_type": "playlist", "enqueue": "replace",
+                                  "entity_id": BAR})]
             llm.offered.clear()
             ha.posts.clear()
             said = await _turn(app, "hh-kid", "k", "play some jazz")
@@ -430,11 +474,28 @@ def test_a_music_search_leaves_the_house_only_on_a_turn_with_web_egress(tmp_path
     assert dec.allows(Cap.WEB_EGRESS) is leaves
     out = dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "music", "query": "Miles Davis"}, _ctx(tmp_path, media, None, []),
                         decision=dec)
-    assert bool(asked or ha.posts) is leaves
+    assert bool(asked or ha.posts or ha.reads) is leaves
     assert out.startswith("refused:") is not leaves
     if not leaves:
         assert "may not use the web" in out
         assert dispatch_tool(MEDIA_TOOL, {"action": "pause"}, _ctx(tmp_path, media, None, []), decision=dec).startswith("Paused")
+
+
+def test_music_assistant_volume_cap_and_audit_through_dispatch(tmp_path):
+    media, _, ha = _tools()
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    ctx = _ctx(tmp_path, media, None, [])
+    assert "70 percent" in dispatch_tool(MEDIA_TOOL, {"action": "volume", "level": 100}, ctx, decision=dec)
+    assert ha.posts[-1] == ("/api/services/media_player/volume_set", {"volume_level": 0.7, "entity_id": BAR})
+    assert ha.calls[-1]["path"] == "/api/services/media_player/volume_set"
+    out = dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "music", "query": "jazz"}, ctx, decision=dec)
+    assert out == "Playing Jazz Mix on the living room speaker."
+    assert ha.calls[-1]["path"] == "/api/services/music_assistant/play_media"
+    assert ha.calls[-1]["body"]["media_id"] == "library://playlist/9"
+    # Guest may play music, with the same volume cap and no audiobooks.
+    guest = decide_turn(ceiling="guest", user=None, mode="normal", guest_hint=False)
+    assert dispatch_tool(MEDIA_TOOL, {"action": "play", "kind": "music", "query": "jazz"}, ctx, decision=guest).startswith("Playing")
+    assert dispatch_tool(MEDIA_TOOL, {"action": "volume", "level": 95}, ctx, decision=guest).endswith("70 percent (the most I will set).")
 
 
 class _TrackedBook:

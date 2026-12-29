@@ -12,7 +12,7 @@ import pytest
 from onmysayso_tools.audiobookshelf import AbsBook, AbsError
 from onmysayso_tools.ha import HaClient, HaError, http_reason, safe_reason
 from onmysayso_tools.media import MediaConfig, MediaTool, media_schema
-from onmysayso_tools.spotify import SEARCH_URL, TOKEN_URL, SpotifyClient, SpotifyError, music_name
+from onmysayso_tools.spotify import SEARCH_URL, TOKEN_URL, SpotifyClient, SpotifyError, matches_name, music_name
 
 BAR = "media_player.test_bar"
 TRACK, ALBUM, OTHER = "spotify:track:0aaaaaaaaaaaaaaaaaaaa1", "spotify:album:0bbbbbbbbbbbbbbbbbbbb1", "spotify:track:0ccccccccccccccccccccc"
@@ -127,6 +127,21 @@ def test_the_exact_name_wins_over_the_first_result():
     t, ha = tool(web)
     play(t, "Blue")
     assert ha.posts[0][1]["media_content_id"] == ALBUM
+
+
+@pytest.mark.parametrize(("query", "name", "artists", "want"), [
+    ("Hall and Oates", "Hall & Oates", (), True),
+    ("Sigur Ros", "Sigur Rós", (), True),
+    ("Don't Stop", "Don\u2019t Stop", (), True),
+    ("The Beatles", "Beatles", (), True),
+    ("So What BY Miles Davis", "So What", ("Miles Davis",), True),
+    ("Bridge Over Troubled Water by Hall and Oates", "Bridge Over Troubled Water", ("Hall & Oates",), True),
+    ("So What by ", "So What", ("",), False),
+    ("Stand by Me", "The Stand", ("R.E.M.",), False),
+    ("Kind of Blue", "Kind of Blue (Deluxe)", ("Miles Davis",), False),
+])
+def test_matches_name_handles_ampersand_accents_apostrophes_and_by(query, name, artists, want):
+    assert matches_name(query, name, artists) is want
 
 
 def test_nothing_found_and_radio_are_said_plainly():

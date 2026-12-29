@@ -16,18 +16,66 @@ SOUNDBAR = "media_player.test_bar"
 KITCHEN = "media_player.test_kitchen"
 
 
-class FakeHA(HaClient):
-    """Records every request; entity states come from ``states``."""
+def _ma_item(media_type: str, name: str, uri: str, *artists: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"media_type": media_type, "uri": uri, "name": name, "version": "", "image": None}
+    if artists:
+        out["artists"] = [{"media_type": "artist", "uri": f"library://artist/{a}", "name": a, "version": "", "image": None}
+                          for a in artists]
+    return out
 
-    def __init__(self, *, dry_run: bool = False) -> None:
+
+DEFAULT_MA_CATALOG: dict[str, list[dict[str, Any]]] = {
+    "artists": [_ma_item("artist", "Miles Davis", "library://artist/1")],
+    "albums": [_ma_item("album", "Kind of Blue", "library://album/2", "Miles Davis")],
+    "tracks": [
+        _ma_item("track", "So What", "spotify://track/3", "Miles Davis"),
+        _ma_item("track", "Stand by Me", "spotify://track/4", "Ben E. King"),
+    ],
+    "playlists": [_ma_item("playlist", "Late Night Jazz", "library://playlist/5")],
+    "radio": [_ma_item("radio", "Jazz FM", "library://radio/6")],
+}
+MA_KEYS = {"artist": "artists", "album": "albums", "track": "tracks", "playlist": "playlists", "radio": "radio"}
+
+
+class FakeHA(HaClient):
+    """Records every request; entity states come from ``states`` and Music Assistant searches from ``ma_catalog``."""
+
+    def __init__(self, *, dry_run: bool = False, ma_players: set[str] | None = None,
+                 ma_catalog: dict[str, list[dict[str, Any]]] | None = None) -> None:
         super().__init__(token="t", url="http://ha.example:8123", dry_run=dry_run)
         self.states: dict[str, dict[str, Any]] = {}
         self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.reads: list[tuple[str, dict[str, Any]]] = []
+        self.ma_players: set[str] = {SOUNDBAR, KITCHEN} if ma_players is None else ma_players
+        self.ma_catalog: dict[str, list[dict[str, Any]]] = DEFAULT_MA_CATALOG if ma_catalog is None else ma_catalog
+
+    def _ma_search(self, body: dict[str, Any]) -> dict[str, Any]:
+        assert body.get("config_entry_id") == "ma-entry-1"
+        q = str(body.get("name") or "").lower()
+        artist = str(body.get("artist") or "").lower()
+        wanted = {MA_KEYS[t] for t in body.get("media_type") or MA_KEYS if t in MA_KEYS}
+        res = {k: [] for k in ("artists", "albums", "tracks", "playlists", "radio", "audiobooks", "podcasts")}
+        for k in wanted:
+            for item in self.ma_catalog.get(k, ()):
+                names = [str(a.get("name") or "").lower() for a in item.get("artists") or ()]
+                if q and q in str(item.get("name") or "").lower() and (not artist or any(artist in n for n in names)):
+                    res[k].append(item)
+        return {"changed_states": [], "service_response": res}
 
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if method == "GET":
+            if path == "/api/services":
+                return [{"domain": "media_player"}, {"domain": "music_assistant"}]
             return self.states.get(path.rsplit("/", 1)[-1], {"state": "idle", "attributes": {}})
-        self.posts.append((path, body or {}))
+        data = body or {}
+        if path == "/api/template":
+            self.reads.append((path, data))
+            tpl = str(data.get("template") or "")
+            return "ma-entry-1" if any(f"'{e}'" in tpl for e in self.ma_players) else None
+        if path == "/api/services/music_assistant/search?return_response":
+            self.reads.append((path, data))
+            return self._ma_search(data)
+        self.posts.append((path, data))
         return []
 
 
@@ -51,12 +99,203 @@ def tool(ha: FakeHA | None = None, abs_client: AbsClient | None = None, **kw: An
 
 # ------------------------------------------------------------------------------------------- music
 
-def test_music_assistant_play_sends_one_media_call_to_the_default_room():
+def test_music_assistant_play_searches_then_plays_the_matched_uri():
     t, ha = tool()
     out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
-    assert out == "Asked for Miles Davis on the living room speaker."
+    assert out == "Playing Miles Davis on the living room speaker."
+    assert ha.reads[-1] == ("/api/services/music_assistant/search?return_response",
+                            {"config_entry_id": "ma-entry-1", "name": "Miles Davis", "limit": 5, "media_type": ["artist"]})
     assert ha.posts == [("/api/services/music_assistant/play_media",
-                         {"media_id": "Miles Davis", "enqueue": "replace", "media_type": "artist", "entity_id": SOUNDBAR})]
+                         {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace", "entity_id": SOUNDBAR})]
+
+
+@pytest.mark.parametrize(("query", "mtype", "uri", "spoken"), [
+    ("Kind of Blue", "album", "library://album/2", "Kind of Blue by Miles Davis"),
+    ("So What", "track", "spotify://track/3", "So What by Miles Davis"),
+    ("Late Night Jazz", "playlist", "library://playlist/5", "Late Night Jazz"),
+    ("Jazz FM", "radio", "library://radio/6", "Jazz FM"),
+    ("Stand by Me", "track", "spotify://track/4", "Stand by Me by Ben E. King"),
+])
+def test_music_assistant_plays_album_track_playlist_radio_and_titles_with_by(query, mtype, uri, spoken):
+    t, ha = tool()
+    out = t.run({"action": "play", "kind": "music", "query": query, "media_type": mtype})
+    assert out == f"Playing {spoken} on the living room speaker."
+    assert ha.posts == [("/api/services/music_assistant/play_media",
+                         {"media_id": uri, "media_type": mtype, "enqueue": "replace", "entity_id": SOUNDBAR})]
+    assert len([p for p, _ in ha.reads if "search" in p]) == 1
+
+
+def test_music_assistant_retries_title_by_artist_and_prefers_exact_match_across_categories():
+    cat = {
+        "artists": [_ma_item("artist", "So What Band", "library://artist/9")],
+        "tracks": [_ma_item("track", "So What", "spotify://track/3", "Miles Davis")],
+    }
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    assert t.run({"action": "play", "kind": "music", "query": "So What by Miles Davis"}) == (
+        "Playing So What by Miles Davis on the living room speaker.")
+    searches = [b for p, b in ha.reads if "search" in p]
+    assert searches == [
+        {"config_entry_id": "ma-entry-1", "name": "So What by Miles Davis", "limit": 5},
+        {"config_entry_id": "ma-entry-1", "name": "So What", "limit": 5, "artist": "Miles Davis"},
+    ]
+    ha.reads.clear()
+    ha.posts.clear()
+    assert t.run({"action": "play", "kind": "music", "query": "So What"}) == (
+        "Playing So What by Miles Davis on the living room speaker.")
+    assert ha.posts[0][1]["media_id"] == "spotify://track/3"
+
+
+def test_music_assistant_reports_nothing_found_and_skips_items_without_uri():
+    t, ha = tool(FakeHA(ma_catalog={"tracks": [_ma_item("track", "Ghost", "")]}))
+    out = t.run({"action": "play", "kind": "music", "query": "Ghost"})
+    assert type(out) is Untried and "Music Assistant has nothing called Ghost." == out and ha.posts == []
+    # Wrong media_type does not fall back to another category.
+    t2, ha2 = tool()
+    out2 = t2.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "track"})
+    assert type(out2) is Untried and "nothing called Kind of Blue" in out2 and ha2.posts == []
+
+
+def test_music_assistant_reports_a_non_ma_speaker_and_keeps_transport_controls_working():
+    ha = FakeHA(ma_players={SOUNDBAR})
+    t, _ = tool(ha)
+    assert t.check_music() == ""  # one speaker IS a Music Assistant player
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "room": "kitchen"})
+    assert type(out) is Untried and "kitchen speaker is not a Music Assistant player" in out
+    assert ha.posts == [] and not any("search" in p for p, _ in ha.reads)
+    assert isinstance(t.run({"action": "pause", "room": "kitchen"}), Changed)
+    assert ha.posts[-1][0] == "/api/services/media_player/media_pause"
+    # None of the configured speakers is a Music Assistant player: reported at check time too.
+    t_none, _ = tool(FakeHA(ma_players=set()))
+    assert t_none.check_music() == "none of the configured speakers is a Music Assistant player"
+
+
+def test_music_assistant_search_errors_and_guards():
+    with pytest.raises(AllowlistError):
+        FakeHA().music_assistant_entry("light.office")
+    with pytest.raises(HaError, match="config_entry_id"):
+        FakeHA().music_assistant_search("", "jazz")
+
+    class BadSearch(FakeHA):
+        def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            if "search" in path:
+                return {"changed_states": []}
+            return super()._req(method, path, body)
+
+    out = tool(BadSearch())[0].run({"action": "play", "kind": "music", "query": "Miles Davis"})
+    assert isinstance(out, Failed) and "answer I couldn't use" in out
+
+    class FailingSearch(FakeHA):
+        def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            if "search" in path:
+                raise HaError("POST search: http 500", "Home Assistant hit an internal error", status=500)
+            return super()._req(method, path, body)
+
+    out2 = tool(FailingSearch())[0].run({"action": "play", "kind": "music", "query": "Miles Davis"})
+    assert isinstance(out2, Failed) and "internal error" in out2
+
+
+def test_music_assistant_play_media_failure_and_no_domain_check(caplog: pytest.LogCaptureFixture) -> None:
+    class FailingPlay(FakeHA):
+        def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            if path == "/api/services/music_assistant/play_media":
+                raise HaError("POST play_media: http 500",
+                              http_reason("Home Assistant", 500, '{"message": "Player unavailable for Miles Davis"}'),
+                              status=500)
+            return super()._req(method, path, body)
+
+    out = tool(FailingPlay())[0].run({"action": "play", "kind": "music", "query": "Miles Davis"})
+    assert isinstance(out, Failed) and "Player unavailable" in out
+    assert "HaError (http 500)" in caplog.text and "Miles Davis" not in caplog.text
+
+    class NoMA(FakeHA):
+        def service_domains(self) -> set[str]:
+            return {"media_player", "light"}
+
+    assert tool(NoMA())[0].check_music() == "Home Assistant has no Music Assistant integration"
+
+
+def test_music_assistant_audiobook_disambiguation() -> None:
+    cat = {"tracks": [_ma_item("track", "Heavy Water", "spotify://track/10", "Some Artist"),
+                      _ma_item("track", "Blue Water", "spotify://track/11", "Other Artist")]}
+    t, ha, fake = abs_tool()
+    ha.ma_catalog = cat
+    fake.search_books = [hit("li_1", "Heavy Water")]
+    # Exact music match + matching audiobook -> asks which one
+    out = t.run({"action": "play", "kind": "music", "query": "Heavy Water"}, may_play_audiobooks=True)
+    assert "Ask the user which one" in out and "Heavy Water by Some Artist" in out and ha.posts == []
+    # Partial music match only + matching audiobook -> plays the audiobook
+    ha.ma_catalog = {"tracks": [_ma_item("track", "Heavy Water Blues", "spotify://track/12", "Other")]}
+    fake.session = {"currentTime": 0, "duration": 10, "audioTracks": [{"startOffset": 0, "duration": 10, "contentUrl": "/t/1"}]}
+    out2 = t.run({"action": "play", "kind": "music", "query": "Heavy Water"}, may_play_audiobooks=True)
+    assert out2.startswith("Playing Heavy Water") and ha.posts[-1][0] == "/api/services/media_player/play_media"
+    # Non-MA speaker + matching audiobook -> plays the audiobook
+    ha.ma_players = set()
+    ha.posts.clear()
+    out3 = t.run({"action": "play", "kind": "music", "query": "Heavy Water"}, may_play_audiobooks=True)
+    assert out3.startswith("Playing Heavy Water") and ha.posts[-1][0] == "/api/services/media_player/play_media"
+
+
+@pytest.mark.parametrize(("query", "ma_item", "book_author"), [
+    ("Hall and Oates", _ma_item("artist", "Hall & Oates", "library://artist/20"), "A. Author"),
+    ("Sigur Ros", _ma_item("artist", "Sigur Rós", "library://artist/21"), "A. Author"),
+    ("Bridge Over Troubled Water by Hall and Oates",
+     _ma_item("track", "Bridge Over Troubled Water", "library://track/22", "Hall & Oates"), "Hall & Oates"),
+    ("Don't Stop", _ma_item("track", "Don\u2019t Stop", "library://track/23", "Fleetwood Mac"), "A. Author"),
+])
+def test_music_assistant_exact_match_handles_ampersand_accents_and_disambiguation(
+    query: str, ma_item: dict[str, Any], book_author: str
+) -> None:
+    class ExactSearchHA(FakeHA):
+        def _ma_search(self, body: dict[str, Any]) -> dict[str, Any]:
+            res = {k: [] for k in ("artists", "albums", "tracks", "playlists", "radio", "audiobooks", "podcasts")}
+            res[MA_KEYS[ma_item["media_type"]]].append(ma_item)
+            return {"changed_states": [], "service_response": res}
+
+    t, _, fake = abs_tool()
+    ha_search = ExactSearchHA()
+    t.ha = ha_search
+    book_title = query.rpartition(" by ")[0] if " by " in query else query
+    fake.search_books = [{"libraryItem": {"id": "li_1", "media": {"metadata": {"title": book_title, "authorName": book_author}}}}]
+    fake.session = {"currentTime": 0, "duration": 10, "audioTracks": [{"startOffset": 0, "duration": 10, "contentUrl": "/t/1"}]}
+    out = t.run({"action": "play", "kind": "music", "query": query}, may_play_audiobooks=True)
+    assert "Ask the user which one" in out and ha_search.posts == []
+    assert len([p for p, _ in ha_search.reads if "search" in p]) == 1
+
+
+@pytest.mark.parametrize("query", [
+    "the song my sister said reminded her of jane@example.com 90210",
+    "call 5551234",
+])
+def test_music_assistant_refuses_non_name_query_without_searching(query: str) -> None:
+    t, ha = tool()
+    out = t.run({"action": "play", "kind": "music", "query": query})
+    assert type(out) is Malformed and ha.posts == [] and ha.reads == []
+
+
+def test_music_assistant_entry_lookup_failure_falls_back_to_audiobook() -> None:
+    class FailingTemplate(FakeHA):
+        def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            if path == "/api/template":
+                raise HaError("POST template: http 500", "Home Assistant hit an internal error", status=500)
+            return super()._req(method, path, body)
+
+    t, ha, fake = abs_tool()
+    t.ha = failing = FailingTemplate()
+    fake.search_books = [hit("li_1", "Heavy Water")]
+    fake.session = {"currentTime": 0, "duration": 10, "audioTracks": [{"startOffset": 0, "duration": 10, "contentUrl": "/t/1"}]}
+    out = t.run({"action": "play", "kind": "music", "query": "Heavy Water"}, may_play_audiobooks=True)
+    assert out.startswith("Playing Heavy Water") and failing.posts[-1][0] == "/api/services/media_player/play_media"
+    # Without a matching audiobook, the template failure is still reported.
+    fake.search_books = []
+    out2 = t.run({"action": "play", "kind": "music", "query": "Miles Davis"}, may_play_audiobooks=True)
+    assert isinstance(out2, Failed) and "internal error" in out2
+
+
+def test_music_assistant_entry_template_checks_integration_and_tojson() -> None:
+    t, ha = tool()
+    t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    tpl = next(b["template"] for p, b in ha.reads if p == "/api/template")
+    assert "integration_entities('music_assistant')" in tpl and "config_entry_id(e) | tojson" in tpl
 
 
 def test_plex_backend_uses_a_plex_content_id_on_the_speaker():
@@ -408,7 +647,7 @@ def test_only_an_identified_adults_turn_plays_an_audiobook():
     for kwargs in ({}, {"may_play_audiobooks": False}):
         assert t.run({"action": "play", "kind": "audiobook", "query": "long walk"}, **kwargs).startswith("refused:")
     assert fake.calls == [] and ha.posts == []
-    assert t.run({"action": "play", "kind": "music", "query": "jazz"}).startswith("Asked for")  # music is for everyone
+    assert t.run({"action": "play", "kind": "music", "query": "jazz"}).startswith("Playing Late Night Jazz")  # music is for everyone
 
 
 @pytest.mark.parametrize("client", [AbsClient, HaClient])
@@ -569,3 +808,29 @@ def test_a_stream_that_needs_a_login_is_replaced_by_the_sessions_own_address_for
         {"index": 1, "startOffset": 0, "duration": 3600, "contentUrl": "/api/items/i1/file/1"},
         {"index": 2, "startOffset": 3600, "duration": 3600, "contentUrl": "/api/items/i1/file/2"}]}
     assert client.start("i1").url == "http://abs.invalid:13378/public/session/0f8fad5b-d9cb-469f-a165-70867728950e/track/2"
+
+
+def test_names_in_other_alphabets_are_compared_and_never_all_equal() -> None:
+    from onmysayso_tools.spotify import key, matches_name
+
+    assert not matches_name("Кино", "Ария") and matches_name("кино", "Кино")
+    assert key("Sigur Rós") == key("sigur ros") and key("Hall & Oates") == key("hall and oates")
+    assert not matches_name("???", "!!!")
+
+
+def test_a_long_book_title_plays_on_music_assistant_and_is_not_sent_to_the_search() -> None:
+    t, ha, fake = abs_tool()
+    title = "The Man Who Mistook His Wife for a Hat"
+    fake.search_books = [hit("li_1", title)]
+    fake.session = {"currentTime": 0, "duration": 10, "audioTracks": [{"startOffset": 0, "duration": 10, "contentUrl": "/t/1"}]}
+    out = t.run({"action": "play", "kind": "music", "query": title}, may_play_audiobooks=True)
+    assert out.startswith("Playing " + title[:10])
+    assert not any("music_assistant/search" in path for path, *_ in ha.posts + ha.reads)
+
+
+@pytest.mark.parametrize(("query", "other"), [("Кино", "Кино и немцы"), ("バス", "パス"), ("काला", "कोली")])
+def test_titles_and_names_in_other_scripts_are_not_merged(query: str, other: str) -> None:
+    from onmysayso_tools.media import _plain
+    from onmysayso_tools.spotify import matches_name
+
+    assert _plain(query) != _plain(other) and not matches_name(query, other) and matches_name(query, query)

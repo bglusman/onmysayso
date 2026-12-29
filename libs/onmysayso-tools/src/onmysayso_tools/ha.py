@@ -420,6 +420,32 @@ class HaClient:
             raise HaError("services did not return a list")
         return {d["domain"] for d in out if isinstance(d, dict) and isinstance(d.get("domain"), str)}
 
+    def music_assistant_entry(self, entity_id: str) -> str | None:
+        """The Music Assistant ``config_entry_id`` owning ``entity_id``, or None if it is not a Music Assistant player.
+        Read-only template render."""
+        if not _MEDIA_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a media_player entity")
+        tpl = (f"{{% set e = '{entity_id}' %}}{{% if e in integration_entities('music_assistant') %}}"
+               "{{ config_entry_id(e) | tojson }}{% else %}null{% endif %}")
+        out = self._req("POST", "/api/template", {"template": tpl})
+        return out if isinstance(out, str) and out else None
+
+    def music_assistant_search(self, config_entry_id: str, name: str, *, media_type: str | None = None,
+                               artist: str | None = None, limit: int = 5) -> dict[str, list[dict[str, Any]]]:
+        """Search Music Assistant (read-only service call with ``?return_response``). Never logs what was searched."""
+        if not isinstance(config_entry_id, str) or not config_entry_id.strip():
+            raise HaError("missing Music Assistant config_entry_id", "Music Assistant is not set up")
+        data: dict[str, Any] = {"config_entry_id": config_entry_id, "name": name, "limit": limit}
+        if media_type:
+            data["media_type"] = [media_type]
+        if artist:
+            data["artist"] = artist
+        out = self._req("POST", "/api/services/music_assistant/search?return_response", data)
+        resp = out.get("service_response") if isinstance(out, dict) else None
+        if not isinstance(resp, dict):
+            raise HaError("music_assistant.search did not return results", "Music Assistant gave an answer I couldn't use")
+        return {k: [i for i in v if isinstance(i, dict)] for k, v in resp.items() if isinstance(v, list)}
+
     def browse_media(self, entity_id: str, content_type: str, content_id: str) -> list[dict[str, Any]]:
         """The children of one node of a speaker's media browser. It only lists: nothing is played or changed."""
         if not _MEDIA_ENTITY.fullmatch(entity_id or ""):

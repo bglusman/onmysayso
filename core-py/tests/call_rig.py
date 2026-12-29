@@ -90,9 +90,18 @@ def tool_results(body: Any) -> list[str]:
 
 
 class HomeAssistant(Server):
-    def __init__(self) -> None:
+    def __init__(self, *, ma_players: set[str] | None = None,
+                 ma_catalog: dict[str, list[dict[str, Any]]] | None = None) -> None:
         self.fail: dict[str, tuple[int, str]] = {}
         self.slow_s = 0.0
+        self.ma_players: set[str] = {BAR} if ma_players is None else ma_players
+        self.ma_catalog: dict[str, list[dict[str, Any]]] = ma_catalog or {
+            "tracks": [{"media_type": "track", "uri": "library://track/1", "name": "Heavy Water", "version": "",
+                        "image": None, "artists": [{"media_type": "artist", "uri": "library://artist/1", "name": "A. Band",
+                                                    "version": "", "image": None}]}],
+            "playlists": [{"media_type": "playlist", "uri": "library://playlist/2", "name": "Jazz Mix", "version": "",
+                           "image": None}],
+        }
         super().__init__(self._answer)
 
     def _answer(self, method: str, path: str, body: Any) -> Any:
@@ -106,6 +115,15 @@ class HomeAssistant(Server):
             return {"state": "idle", "attributes": {}}
         if path == "/api/services":
             return [{"domain": "media_player"}, {"domain": "light"}, {"domain": "music_assistant"}]
+        if path == "/api/template":
+            tpl = str((body or {}).get("template") or "")
+            return "ma-entry-1" if any(f"'{e}'" in tpl for e in self.ma_players) else None
+        if path == "/api/services/music_assistant/search?return_response":
+            q = str((body or {}).get("name") or "").lower()
+            res = {k: [] for k in ("artists", "albums", "tracks", "playlists", "radio", "audiobooks", "podcasts")}
+            for k, items in self.ma_catalog.items():
+                res[k] = [i for i in items if q and q in str(i.get("name") or "").lower()]
+            return {"changed_states": [], "service_response": res}
         if "conversation" in path:
             time.sleep(self.slow_s)
             return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Turned off the lights"}}, "data": {}}}

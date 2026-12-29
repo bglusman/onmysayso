@@ -22,7 +22,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -49,10 +49,33 @@ class SpotifyError(RuntimeError):
         self.reason, self.transient = reason, transient  # transient: nothing is wrong with the set-up
 
 
+def words(text: str) -> list[str]:
+    """The words of ``text`` in any script, without case or punctuation. Marks stay with their letters."""
+    plain = text.replace("\u2019", "").replace("'", "").casefold()
+    return "".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in plain).split()
+
+
 def key(text: str) -> str:
     """A name as compared: no accents, case, punctuation or leading article."""
-    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower().replace("&", " and ").replace("'", "")
-    return re.sub(r"^(?:the|a|an) ", "", " ".join(re.findall(r"[a-z0-9]+", plain)))
+    base, kept = "", []
+    for c in unicodedata.normalize("NFKD", text):
+        if not unicodedata.combining(c):
+            base = c
+        elif base.isascii():
+            continue  # an accent on a Latin letter; elsewhere a mark makes another letter (バ/パ) or vowel
+        kept.append(c)
+    return re.sub(r"^(?:the|a|an) ", "", " ".join(words("".join(kept).replace("&", " and "))))
+
+
+def matches_name(query: str, name: str, artists: Iterable[str] = ()) -> bool:
+    """Whether ``name`` (by ``artists``) is ``query`` exactly, or ``<title> by <artist>``."""
+    called = key(name)
+    if not called:  # a name with nothing to compare is nobody's exact match
+        return False
+    if called == key(query):
+        return True
+    title, by, who = query.lower().rpartition(" by ")
+    return bool(by and key(who) and called == key(title) and key(who) in {key(a) for a in artists})
 
 
 def music_name(query: str) -> str | None:
@@ -146,12 +169,9 @@ class SpotifyClient:
         best = ((out.get("best_match") or {}).get("items") or [None])[0]
         best = best if isinstance(best, dict) else None
         items = [i for k in kinds for i in (out.get(f"{k}s") or {}).get("items") or [] if isinstance(i, dict)]
-        title, by, who = name.lower().rpartition(" by ")
-
         def is_exact(item: dict[str, Any]) -> bool:
-            called = key(str(item.get("name") or ""))
-            artists = {key(str(a.get("name") or "")) for a in item.get("artists") or [] if isinstance(a, dict)}
-            return called == key(name) or bool(by and called == key(title) and key(who) in artists)
+            artists = (str(a.get("name") or "") for a in item.get("artists") or [] if isinstance(a, dict))
+            return matches_name(name, str(item.get("name") or ""), artists)
 
         exact = [i for i in items if is_exact(i)]
         # The service's own best match first, when it is what was asked for; then an exact name; then its first guess.

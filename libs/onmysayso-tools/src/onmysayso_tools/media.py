@@ -5,8 +5,8 @@ Everything goes through ``onmysayso_tools.ha.HaClient.media_call`` (a closed lis
 resolved by an exact name from the site's configuration, never by fuzzy matching: an unknown room is an error that lists
 the known ones. A speaker that is on a TV or line input is never taken over.
 
-Music reaches a speaker through one configured backend: ``music_assistant`` (``music_assistant.play_media``, which
-searches by free text), ``plex`` (``media_player.play_media`` with a ``plex://`` content id, which a Sonos speaker
+Music reaches a speaker through one configured backend: ``music_assistant`` (``music_assistant.search`` with
+``?return_response``, then ``music_assistant.play_media`` with the matched URI on a Music Assistant player), ``plex`` (``media_player.play_media`` with a ``plex://`` content id, which a Sonos speaker
 resolves itself), ``spotify`` (the name is looked up with ``SpotifyClient`` and its ``spotify:`` URI handed to a Sonos speaker
 that has Spotify linked in the Sonos app) or ``none``. ``check_music`` says whether the backend can work at all: a backend that
 cannot (a Plex server with no such library) is reported as not set up, not as an error at each request. Audiobooks need the ``audiobookshelf`` section and are off unless it says ``enabled``. Reading an
@@ -31,13 +31,14 @@ from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
-from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, music_name
+from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, matches_name, music_name, words
 
 log = logging.getLogger(__name__)
 
 MEDIA_TOOL = "media"
 MUSIC_BACKENDS: frozenset[str] = frozenset({"music_assistant", "plex", "spotify", "none"})
 MUSIC_TYPES: tuple[str, ...] = ("artist", "album", "track", "playlist", "radio")
+_MA_KEYS: dict[str, str] = {"artist": "artists", "album": "albums", "track": "tracks", "playlist": "playlists", "radio": "radio"}
 _CHANGES: dict[str, bool] = {"play": True, "pause": True, "resume": True, "stop": True, "next": True, "previous": True,
                              "volume": True, "now_playing": False, "suggest_audiobooks": False}  # does the action change something?
 ACTIONS: tuple[str, ...] = tuple(_CHANGES)
@@ -94,7 +95,28 @@ def _is_called(book: AbsBook, query: str) -> bool:
 
 
 def _plain(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", "")))
+    return " ".join(words(text))
+
+
+def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str | None) -> Found | None:
+    """Best Music Assistant search hit: an exact name (or title by artist) match first, else first hit in category order."""
+    kinds = (mtype,) if mtype in _MA_KEYS else tuple(_MA_KEYS)
+    first: Found | None = None
+    for kind in kinds:
+        for item in results.get(_MA_KEYS[kind]) or ():
+            uri, name = item.get("uri"), item.get("name")
+            if not (isinstance(uri, str) and uri.strip() and isinstance(name, str) and name.strip()):
+                continue
+            artists = item.get("artists")
+            names = [str(a.get("name") or "").strip() for a in artists if isinstance(a, dict)] if isinstance(artists, list) else []
+            exact = matches_name(query, name, names)
+            raw_type = item.get("media_type")
+            item_kind = raw_type if isinstance(raw_type, str) and raw_type in _MA_KEYS else kind
+            found = Found(item_kind, name.strip(), names[0] if names else "", (uri.strip(),), exact)
+            if exact:
+                return found
+            first = first or found
+    return first
 
 
 @dataclass(frozen=True)
@@ -268,6 +290,8 @@ class MediaTool:
             elif backend == "music_assistant":
                 if "music_assistant" not in self.ha.service_domains():
                     problem = "Home Assistant has no Music Assistant integration"
+                elif not any(self.ha.music_assistant_entry(e) for e in self.config.speakers.values()):
+                    problem = "none of the configured speakers is a Music Assistant player"
             elif (libraries := self._plex_libraries()) is None:
                 problem = "the speaker has no Plex server"
             elif self.config.plex_library.lower() not in libraries:
@@ -386,9 +410,29 @@ class MediaTool:
             if found is None and not hits:
                 return Untried(f"Spotify has nothing called {query}.", "Spotify has nothing by that name",
                                among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}")
+        name = music_name(query) if not problem and self.config.music_backend == "music_assistant" else None
+        if not problem and self.config.music_backend == "music_assistant":
+            if name is None and not hits:
+                return Malformed("error: query must be just the name of an artist, album, song or playlist")
+        if name is not None:  # a long title is still an owned book's title: it is played, and never sent to the search
+            try:
+                entry_id = self.ha.music_assistant_entry(entity)
+                if entry_id is None:
+                    problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
+                                      f"the {room} speaker is not a Music Assistant player")
+                else:
+                    found = self._ma_find(entry_id, name, mtype)
+            except HaError as e:
+                if not hits:
+                    raise
+                log.warning("music lookup failed, playing the book instead: %s", _log_reason(e))
+            if not problem and found is None and not hits:
+                return Untried(f"Music Assistant has nothing called {query}.", "Music Assistant has nothing by that name",
+                               among="Music Assistant has nothing for {n} of those", name=query,
+                               named=f"Music Assistant has nothing called {query}")
         if hits:
             title = spoken_title(hits[0].title)
-            if problem or (self.config.music_backend == "spotify" and (found is None or not found.exact)):
+            if problem or (self.config.music_backend in ("spotify", "music_assistant") and (found is None or not found.exact)):
                 return self._start_one_of(hits, query, room, entity)
             other = f"the music ({found.spoken})" if found is not None else "music of that name"
             return f"There is an audiobook called {title} and {other}. Ask the user which one, then call again with that kind."
@@ -396,11 +440,24 @@ class MediaTool:
             return problem
         return self._play_music(query, mtype, found, room, entity)
 
+    def _ma_find(self, entry_id: str, query: str, mtype: str | None) -> Found | None:
+        found = _ma_pick(self.ha.music_assistant_search(entry_id, query, media_type=mtype), query, mtype)
+        title, by, artist = query.rpartition(" by ")
+        if (found is None or not found.exact) and by and title.strip() and artist.strip() and mtype in (None, "album", "track"):
+            found = _ma_pick(self.ha.music_assistant_search(
+                entry_id, title.strip(), media_type=mtype, artist=artist.strip()), query, mtype) or found
+        return found
+
     def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str) -> str:
         backend = self.config.music_backend
         if backend == "plex" and mtype == "radio":
             return Untried("error: the Plex backend cannot play radio; ask for an artist, album, track or playlist")
         self._save_book_position(entity, forget=True)
+        if backend == "music_assistant":
+            assert found is not None
+            self.ha.media_call("music_assistant/play_media", entity, {
+                "media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"})
+            return self._done(f"Playing {found.spoken} on the {room} speaker")
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
@@ -412,17 +469,11 @@ class MediaTool:
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
             return self._done(f"Playing {found.spoken} on the {room} speaker")
-        if backend == "music_assistant":
-            data: dict[str, Any] = {"media_id": query, "enqueue": "replace"}
-            if mtype:
-                data["media_type"] = mtype
-            self.ha.media_call("music_assistant/play_media", entity, data)
-        else:
-            key = {"artist": "artist_name", "album": "album_name", "track": "track_name",
-                   "playlist": "playlist_name"}[mtype or "artist"]
-            self.ha.media_call("media_player/play_media", entity, {
-                "media_content_type": "music",
-                "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})})
+        key = {"artist": "artist_name", "album": "album_name", "track": "track_name",
+               "playlist": "playlist_name"}[mtype or "artist"]
+        self.ha.media_call("media_player/play_media", entity, {
+            "media_content_type": "music",
+            "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})})
         return self._done(f"Asked for {query} on the {room} speaker")
 
     # ------------------------------------------------------------------ audiobooks
