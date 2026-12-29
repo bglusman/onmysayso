@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import wave
 from dataclasses import replace
 
@@ -15,7 +16,7 @@ from test_session import running
 from onmysayso_client import people
 from esphome_satellite.__main__ import check, main
 from onmysayso_client.people import People
-from onmysayso_client.hearing import CeilingPicker, Recorder, RecordingPicker
+from onmysayso_client.hearing import CeilingPicker, Recorder, RecordingPicker, TurnSource
 from esphome_satellite.session import Session
 from esphome_satellite.transport import Phase
 from onmysayso_client.settings import ConfigError
@@ -133,7 +134,8 @@ async def test_each_turn_is_given_what_its_voice_and_its_role_allow(tmp_path):
 
     says = Says()
     assert cfg.people is not None
-    picker = CeilingPicker(says, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
+    picker = CeilingPicker(says, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.WAKE)
     store = ProfileStore()
     for role, ceiling in ((Role.ADULT, Tier.ADULT), (Role.CHILD, Tier.RESTRICTED)):  # learnt again while it runs
         store.enroll("alex", role, [np.eye(8)[0]])
@@ -669,7 +671,8 @@ async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path,
 
     assert cfg.people is not None
     picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful" if plays else "off")
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful" if plays else "off",
+                           turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert (picker.ceiling, picker.drop) == (ceiling, drop)
 
@@ -697,6 +700,193 @@ async def test_a_dropped_turn_is_not_answered(tmp_path, monkeypatch):
         assert brain.asked == [] and dev.urls == []
 
 
+@pytest.mark.parametrize("mode", ["careful", "button"])
+@pytest.mark.parametrize(("source", "drop"), [
+    (TurnSource.BUTTON, False),
+    (TurnSource.WAKE, True),
+    (TurnSource.FOLLOWUP, True),
+    ("engaged", True),  # overloaded WakeGate value must NOT bypass ignore_unknown
+    ("button", True),   # bare string (not TurnSource enum) fails closed
+    ("buton", True),    # typo fails closed
+])
+async def test_a_button_press_is_never_dropped_by_ignore_unknown_but_keeps_restricted_rights(tmp_path, mode, source, drop):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
+                 while_playing={"sources": ["media_player.den"], "behavior": mode, "ignore_unknown": True})
+
+    class Unknown:
+        known_by, certain = KnownBy("none"), False
+
+        async def pick(self, pcm):
+            return SOMEONE
+
+    assert cfg.people is not None
+    picker = CeilingPicker(Unknown(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: mode,
+                           turn_source=lambda: source)  # type: ignore[arg-type,return-value]
+    await picker.pick(b"")
+    assert picker.drop is drop
+    assert picker.ceiling == Tier.RESTRICTED
+
+
+def test_ceiling_picker_requires_turn_source(tmp_path):
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")})
+
+    class Unknown:
+        known_by, certain = KnownBy("none"), False
+
+        async def pick(self, pcm):
+            return SOMEONE
+
+    assert cfg.people is not None
+    with pytest.raises(TypeError, match="turn_source"):
+        CeilingPicker(Unknown(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)  # type: ignore[call-arg]
+
+
+async def test_a_button_press_from_an_unknown_voice_is_answered_in_button_mode_with_restricted_rights(tmp_path, monkeypatch, caplog):
+    from esphome_satellite import session as sat_session
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    srv = InMemoryAudioServer()
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
+    dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
+    brain, tts = Brain(reply="It is noon."), Tts()
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")},
+                 while_playing={"sources": ["media_player.den"], "behavior": "button", "ignore_unknown": True})
+
+    with caplog.at_level(logging.WARNING, logger="esphome_satellite.session"):
+        s = sat_session.Session(cfg, stt=Stt("what time is it"), tts=tts, brain=brain,
+                                vad_factory=EnergyVad, stand_in=dev)
+        task = asyncio.create_task(s.run())
+        await until(lambda: s.transport.problem is None)
+        try:
+            s._playback_heard(True)
+            await dev.wake(None)  # button press
+            await dev.say(noise(2.5))
+            await until(lambda: brain.asked == ["what time is it"] and dev.state == "IDLE")
+            assert brain.access[0].person == SOMEONE
+            assert brain.access[0].profile == "unknown"
+            assert tts.said == ["It is noon."]
+            assert any("button press answered while wake words are off because of media_player.den" in r.message for r in caplog.records)
+        finally:
+            s.quit()
+            await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_follow_up_after_button_press_is_ordinary_again(tmp_path, monkeypatch, barge_in):
+    from esphome_satellite import session as sat_session
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    srv = InMemoryAudioServer()
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
+    dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
+    brain, tts = Brain(reply="It is noon."), Tts()
+    cfg = config(people={"profiles": str(tmp_path / "v.npz"), "unknown": SOMEONE, "accounts": {"alex": ALEX}},
+                 while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": True},
+                 listening={"listen_s": 2.0, "barge_in": barge_in})
+    started_second = asyncio.Event()
+    release_second = asyncio.Event()
+
+    class GatedStt(Stt):
+        def __init__(self):
+            super().__init__("first", "second")
+            self.calls = 0
+
+        async def transcribe(self, pcm):
+            self.calls += 1
+            if self.calls == 2:
+                started_second.set()
+                await release_second.wait()
+            return await super().transcribe(pcm)
+
+    s = sat_session.Session(cfg, stt=GatedStt(), tts=tts, brain=brain,
+                            vad_factory=EnergyVad, stand_in=dev)
+    task = asyncio.create_task(s.run())
+    await until(lambda: s.transport.problem is None)
+    try:
+        # Playback off: button press gets answered and opens follow-up listening.
+        await dev.wake(None)
+        assert s.transport.turn_source is TurnSource.BUTTON
+        await dev.say(noise(2.5))
+        await until(lambda: brain.asked == ["first"] and (s.transport.phase is Phase.LISTENING if barge_in else dev.state == "STREAMING_MICROPHONE"))
+        # Speak a real follow-up request; playback turns on while STT runs so it reaches CeilingPicker.pick()
+        # with playback_mode() == "careful". It must be treated as a follow-up (not a button press) and dropped.
+        await dev.say(noise(2.5))
+        await asyncio.wait_for(started_second.wait(), 5)
+        s._playback_heard(True)
+        release_second.set()
+        await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+        await asyncio.sleep(0.1)
+        assert s.transport.turn_source is TurnSource.FOLLOWUP
+        assert brain.asked == ["first"]
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+
+
+async def test_tv_wake_turn_is_still_dropped_if_button_is_pressed_while_it_is_judged(tmp_path, monkeypatch):
+    from esphome_satellite import session as sat_session
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    srv = InMemoryAudioServer()
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
+    dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
+    brain, tts = Brain(reply="It is noon."), Tts()
+    cfg = config(people={"profiles": str(tmp_path / "v.npz"), "unknown": SOMEONE, "accounts": {"alex": ALEX}},
+                 while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": True},
+                 listening={"listen_s": 2.0})
+    in_stt = asyncio.Event()
+    release_stt = asyncio.Event()
+
+    class SlowFirstStt(Stt):
+        def __init__(self):
+            super().__init__("tv dialogue", "my question")
+            self.calls = 0
+
+        async def transcribe(self, pcm):
+            self.calls += 1
+            if self.calls == 1:
+                in_stt.set()
+                await release_stt.wait()
+            return await super().transcribe(pcm)
+
+    s = sat_session.Session(cfg, stt=SlowFirstStt(), tts=tts, brain=brain,
+                            vad_factory=EnergyVad, stand_in=dev)
+    task = asyncio.create_task(s.run())
+    await until(lambda: s.transport.problem is None)
+    try:
+        s._playback_heard(True)
+        await dev.wake("Okay Nabu")  # TV wakes the device
+        await dev.say(noise(2.5))
+        await asyncio.wait_for(in_stt.wait(), 5)
+        # While the TV turn is in THINKING (STT running), the user cancels and presses the button for a new run.
+        await s.transport.on_stop(abort=True)
+        await dev.wake(None)
+        assert s.transport.turn_source is TurnSource.BUTTON
+        release_stt.set()
+        await asyncio.sleep(0.2)
+        assert brain.asked == []
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+
+
 async def test_while_something_plays_a_childs_rights_are_never_widened(tmp_path):
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "children": ["kid"], "unknown_ceiling": "adult"},
                  while_playing={"sources": ["media_player.den"]})
@@ -709,7 +899,8 @@ async def test_while_something_plays_a_childs_rights_are_never_widened(tmp_path)
 
     assert cfg.people is not None
     picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful",
+                           turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -725,7 +916,8 @@ async def test_while_something_plays_a_voice_joined_from_several_does_not_count(
 
     assert cfg.people is not None
     picker = CeilingPicker(Joined(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful",
+                           turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -739,7 +931,7 @@ async def test_while_something_plays_missing_known_by_fails_closed(tmp_path):
 
     assert cfg.people is not None
     picker = CeilingPicker(NoKnownBy(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful", turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -776,7 +968,8 @@ async def test_in_a_shared_room_a_turn_carried_over_keeps_the_rights_only_if_it_
 
     Says.alike = alike
     assert cfg.people is not None
-    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.FOLLOWUP)
     await picker.pick(b"")
     assert picker.ceiling == ceiling
 
@@ -803,6 +996,7 @@ async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow
             return "kitchen-robin"
 
     assert cfg.people is not None
-    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.FOLLOWUP)
     await picker.pick(b"")
     assert picker.ceiling == Tier.ADULT

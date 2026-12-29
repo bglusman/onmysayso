@@ -48,11 +48,11 @@ class Handler(Protocol):
 
 class Device:
     def __init__(self, host: str, port: int = 6053, *, key: str | None = None, wake_words: Sequence[str] = (),
-                 on_address: Callable[[str, str], Awaitable[None]], retry_s: float = 5.0,
-                 make_client: Callable[..., Any] = APIClient) -> None:
+                 on_address: Callable[[str, str], Awaitable[None]], on_change: Callable[[], None] = lambda: None,
+                 retry_s: float = 5.0, make_client: Callable[..., Any] = APIClient) -> None:
         """``on_address`` gets (our address, the device's) before the voice channel is taken."""
         self._host, self._port, self._key, self._wake_words = host, port, key, list(wake_words)
-        self._on_address, self._retry_s, self._make = on_address, retry_s, make_client
+        self._on_address, self._on_change, self._retry_s, self._make = on_address, on_change, retry_s, make_client
         self._client: Any = None
         self._player: int | None = None
         self._mute: int | None = None
@@ -67,10 +67,20 @@ class Device:
         self._wake_off = False  # its wake words are switched off (playback mode, button only)
         self._usual_words: list[str] = []  # what is switched on otherwise
         self._switched_off = False  # by this program: only then is anything switched back on
+        self.wake_words_active: list[str] | None = None  # last reported active wake words (None: unknown)
         self._switching = asyncio.Lock()  # "back on" that arrives while "off" is being sent waits for it
         self.wants_flac = False  # what it says its announcements must be; one that says nothing takes a WAV
         self.name = host
         self._ids: dict[str, str] = {}  # what the device calls a wake word when it reports one -> its id
+
+    @property
+    def wake_words_switched_off(self) -> bool:
+        return self._switched_off
+
+    def _set_wake_words_active(self, words: list[str] | None) -> None:
+        if words != self.wake_words_active:
+            self.wake_words_active = words
+            self._on_change()
 
     async def run(self, handler: Handler) -> None:
         while True:
@@ -173,6 +183,9 @@ class Device:
             if missing := [w for w in self._wake_words if w not in self._ids.values()]:
                 log.error("the device has no wake word %s, only: %s", ", ".join(missing), ", ".join(self._ids.values()))
             self._usual_words = [w for w in self._wake_words if w not in missing]
+        self._set_wake_words_active(list(known.active_wake_words))
+        if not known.active_wake_words and not self._wake_off:
+            log.warning("wake words are off on the device (none active)")
         if self._wake_off:
             await self._switch_off(known.active_wake_words)
         elif self._wake_words or self._switched_off:
@@ -180,6 +193,7 @@ class Device:
             if wanted and sorted(known.active_wake_words) != sorted(wanted):
                 # More than one works although firmware 25.6 announces a limit of one: it turns on each word it is sent.
                 await self._client.set_voice_assistant_configuration(wanted)
+                self._set_wake_words_active(list(wanted))
             self._switched_off = False
 
     async def _switch_off(self, active: Sequence[str]) -> None:
@@ -189,6 +203,7 @@ class Device:
         if active and self._usual_words:
             await self._client.set_voice_assistant_configuration([])
             self._switched_off = True
+            self._set_wake_words_active([])
 
     async def wake_words_on(self, on: bool) -> None:
         """Switches the device's wake words off, or back on: switched off, a television cannot even wake it. Its button stays."""
@@ -204,6 +219,7 @@ class Device:
                     await self._switch_off(known.active_wake_words)
                 elif self._switched_off and self._usual_words:
                     await self._client.set_voice_assistant_configuration(self._usual_words)
+                    self._set_wake_words_active(list(self._usual_words))
                     self._switched_off = False
             except (APIConnectionError, TimeoutError) as e:
                 log.warning("could not switch the wake words: %s", type(e).__name__)

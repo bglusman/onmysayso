@@ -13,6 +13,10 @@ MODES = ("off", "careful", "button")
 LINGER_S = 120.0  # a player reports a short stop between scenes: the mode stays on over it
 
 
+def is_audio_input_format(entity: str) -> bool:
+    return entity.startswith("sensor.") and entity.endswith("_audio_input_format")
+
+
 @dataclass(frozen=True)
 class PlaybackSettings:
     sources: tuple[str, ...] = ()  # everything this device can hear: any one playing turns it on

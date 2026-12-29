@@ -380,7 +380,8 @@ class EveningRig:
             else:
                 picker = SavedVoices(self.cfg.people.profiles, self.cfg.people.accounts, self.cfg.people.unknown, maker)
             picker = CeilingPicker(picker, self.cfg.people, private=self.cfg.private, unknown_ceiling=self.cfg.unknown_ceiling,
-                                   ignore_unknown=self.cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
+                                   ignore_unknown=self.cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   turn_source=lambda: self.transport.turn_source)
         self.picker = picker
         self.brain_for_core = brain_for_core
 

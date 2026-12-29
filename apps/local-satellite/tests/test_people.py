@@ -14,7 +14,7 @@ from satfakes import ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, LoudWak
 from local_satellite.__main__ import check, main
 from local_satellite.session import Session
 from onmysayso_client import people
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
@@ -128,7 +128,8 @@ async def test_shared_room_vs_private_room_session_carried_rights(tmp_path):
     for kind, expected in (("private", Tier.ADULT), ("shared", Tier.RESTRICTED)):
         cfg = config(room={"kind": kind}, people=PEOPLE["people"] | {"profiles": str(profiles)})
         assert cfg.people is not None
-        picker = CeilingPicker(SessionSays(), cfg.people, private=kind == "private", unknown_ceiling=cfg.unknown_ceiling)
+        picker = CeilingPicker(SessionSays(), cfg.people, private=kind == "private", unknown_ceiling=cfg.unknown_ceiling,
+                               turn_source=lambda: TurnSource.FOLLOWUP)
         await picker.pick(b"")
         assert picker.ceiling is expected
 

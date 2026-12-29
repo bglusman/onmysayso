@@ -38,6 +38,7 @@ READ_ALLOWLIST: frozenset[str] = frozenset({WEATHER_ENTITY}) | OFFICE_LIGHTS
 READ_PATTERNS: tuple[str, ...] = (r"sensor\.office_[a-z0-9_]+",)
 RESTRICTED_READ_DOMAINS: frozenset[str] = frozenset(
     {"lock", "alarm_control_panel", "camera", "person", "device_tracker"})
+PLAYER_FREE: frozenset[str] = frozenset({"paused", "idle", "standby", "off"})
 DEFAULT_URL = "http://homeassistant.local:8123"
 
 
@@ -274,6 +275,9 @@ class HaClient:
     def any_playing(self, players: list[str]) -> bool | None:
         """Is any of these playing: a media player, a soundbar input carrying sound, a ``..._playing`` binary sensor? None: none of them could be read. Read only, and nothing but the answer."""
         seen = False
+        player_seen = False
+        players_free = True
+        format_pcm = False
         for entity in players:
             player = entity.startswith("media_player.")
             sound = entity.startswith("sensor.") and entity.endswith("_audio_input_format")
@@ -281,14 +285,29 @@ class HaClient:
             if not (player or sound or flag):
                 continue
             try:
-                state = str(self.state(entity).get("state"))
+                cur = str(self.state(entity).get("state")).strip().lower()
             except HaError:
                 continue
-            if state in ("unavailable", "unknown"):
+            if cur in ("unavailable", "unknown"):
                 continue
             seen = True
-            if (state in ("playing", "buffering") if player else state == "on" if flag else not state.lower().startswith("no ")):
-                return True
+            if player:
+                player_seen = True
+                if cur in ("playing", "buffering"):
+                    return True
+                if cur not in PLAYER_FREE:
+                    players_free = False
+            elif flag:
+                if cur == "on":
+                    return True
+            elif not cur.startswith("no "):
+                # PCM alone is left out only when every readable media_player is in PLAYER_FREE; other formats always count.
+                if "pcm" in cur:
+                    format_pcm = True
+                else:
+                    return True
+        if format_pcm and not (player_seen and players_free):
+            return True
         return False if seen else None
 
     def converse(self, text: str) -> dict[str, Any]:

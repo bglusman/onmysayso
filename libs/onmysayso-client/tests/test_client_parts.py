@@ -1,10 +1,11 @@
 """The parts of the library that have no other home for a test; CoreBrain's own tests run with the agent that first used it."""
 
 import logging
+import struct
 
 import pytest
 
-from onmysayso_client.hearing import Ear
+from onmysayso_client.hearing import Ear, MicLevelLog
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, core_section, on_house_network
 from onmysayso_client.wyoming_client import WyomingError, WyomingTranscriber
@@ -65,3 +66,67 @@ def test_ear_tracks_speaker_and_resets_previous_stream_only_when_idle():
     assert ear.speaker == unknown and ear.identity == "unknown" and resets == ["unknown", "alex"]
     ear.reset("KID")
     assert ear.speaker == kid and ear.identity == "kid" and resets == ["unknown", "alex", "unknown"]
+
+
+def test_mic_level_log_reports_number_once_per_minute_and_warns_when_flat(caplog):
+    now = [0.0]
+    logger = logging.getLogger("test.mic_level")
+    meter = MicLevelLog(interval_s=60.0, clock=lambda: now[0], logger=logger)
+    tone = struct.pack("<" + "h" * 100, *([1000, -1000] * 50))
+    silence = bytes(200)
+    stuck_dc = struct.pack("<" + "h" * 100, *([1234] * 100))
+
+    with caplog.at_level(logging.INFO, logger="test.mic_level"):
+        assert meter.feed(b"") is None
+        assert meter.feed(b"\x01") is None
+        assert meter.feed(tone) is None
+        now[0] = 59.9  # just under the limit
+        assert meter.feed(tone) is None
+        assert caplog.records == []
+        now[0] = 60.0  # hits the limit
+        dbfs = meter.feed(tone)
+        assert dbfs is not None and -31.0 < dbfs < -29.0
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.INFO
+        assert "dBFS" in caplog.records[0].message and meter.last_flat is False
+
+        # Flat silence warns.
+        caplog.clear()
+        now[0] = 119.9
+        assert meter.feed(silence) is None
+        assert caplog.records == []
+        now[0] = 120.0
+        dbfs = meter.feed(silence)
+        assert dbfs == -96.0 and meter.last_flat is True
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert "flat" in caplog.records[0].message
+
+        # Flat non-zero DC also warns and resets zero_samples.
+        caplog.clear()
+        now[0] = 180.0
+        dbfs = meter.feed(stuck_dc)
+        assert dbfs is not None and -29.5 < dbfs < -27.5 and meter.last_flat is True
+        assert meter.zero_samples == 0
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert "flat" in caplog.records[0].message
+
+
+def test_mic_level_log_reports_observed_audio_duration_not_idle_gap_and_counts_zeros(caplog):
+    now = [0.0]
+    logger = logging.getLogger("test.mic_level_gap")
+    meter = MicLevelLog(interval_s=60.0, sample_rate=16000, clock=lambda: now[0], logger=logger)
+    one_sec = bytes(16000 * 2)
+
+    with caplog.at_level(logging.WARNING, logger="test.mic_level_gap"):
+        meter.feed(one_sec)
+        assert meter.zero_samples == 16000
+        now[0] = 3600.0  # one-hour idle gap between ESPHome runs
+        meter.feed(one_sec)
+        assert meter.zero_samples == 32000
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "2.0 s of audio" in msg and "3600" not in msg
+        meter.feed(struct.pack("<h", 1))
+        assert meter.zero_samples == 0

@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 
 import numpy as np
 
-from onmysayso_client.hearing import Ear, Recorder
+from onmysayso_client.hearing import Ear, MicLevelLog, Recorder
 from onmysayso_voice.transport import PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, Transport
 from local_satellite.audio_io import Backend, DuplexAudio
 from local_satellite.echo import SoftwareEcho
@@ -37,6 +37,7 @@ class LocalTransport(Transport):
         self.speakers, self.gate, self._echo, self._routing = speakers, gate, echo, Ear(speakers, lambda _i: self._offer(_RESET))
         self.more_to_hear: Callable[[str], bool] = lambda _: False
         self.recorder: Recorder | None = None
+        self.mic_level = MicLevelLog(logger=log)
         self.audio = DuplexAudio(backend, input_name, output_name, on_mic=self._heard,
                                  on_reference=echo.played if echo is not None else None, on_state=self._device_state,
                                  retry_s=retry_s)
@@ -44,7 +45,6 @@ class LocalTransport(Transport):
         self._frames: dict[str, asyncio.Queue[bytes | None]] = {s.identity: asyncio.Queue(maxsize=QUEUE_FRAMES) for s in speakers}
         self._over = asyncio.Event()
         self.resetting: set[str] = set()
-        self._zeros = 0  # samples of exact digital silence in a row: a real microphone always has some noise
 
     async def join(self) -> None:
         await self.audio.start()
@@ -125,7 +125,7 @@ class LocalTransport(Transport):
     @property
     def microphone_silent(self) -> bool:
         """Nothing but zeros for five seconds: what macOS delivers when the microphone permission is missing."""
-        return self._zeros > 5 * SAMPLE_RATE
+        return self.mic_level.zero_samples > 5 * SAMPLE_RATE
 
     def _device_state(self, problem: str | None) -> None:
         if problem is not None:
@@ -134,7 +134,7 @@ class LocalTransport(Transport):
 
     # -- microphone ----------------------------------------------------------------------------------------------
     def _heard(self, pcm: bytes) -> None:
-        self._zeros = 0 if pcm.strip(b"\0") else self._zeros + len(pcm) // 2
+        self.mic_level.feed(pcm)
         if self._echo is not None:
             pcm = self._echo.clean(pcm)
         was_open = self.gate.is_open

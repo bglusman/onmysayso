@@ -225,6 +225,24 @@ async def test_a_microphone_without_permission_is_said_not_left_a_mystery():
         assert "only silence" not in r.s.state_line()
 
 
+async def test_local_transport_logs_mic_level_and_warns_when_flat(caplog):
+    import logging
+    from onmysayso_client.hearing import MicLevelLog
+
+    now = [0.0]
+    async with Running(FakeRoom(), stt=Stt()) as r:
+        r.s.transport.mic_level = MicLevelLog(clock=lambda: now[0], logger=logging.getLogger("local_satellite.transport"))
+        with caplog.at_level(logging.INFO, logger="local_satellite.transport"):
+            r.s.transport._heard(bytes(3200))
+            now[0] = 60.0
+            r.s.transport._heard(bytes(3200))
+            assert any("flat" in rec.message and "-96.0 dBFS" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records)
+            caplog.clear()
+            now[0] = 120.0
+            r.s.transport._heard(noise(0.05, 0.1).tobytes())
+            assert any("microphone input level:" in rec.message and "dBFS" in rec.message and rec.levelno == logging.INFO for rec in caplog.records)
+
+
 async def test_the_stop_key_ends_a_reply_when_the_microphone_cannot():
     async with Running(FakeRoom(), stt=Stt("Librarian, talk"), tts=Tts(6.0)) as r:
         r.room.speak(wake_and())

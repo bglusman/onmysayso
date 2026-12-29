@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import time
@@ -25,7 +26,7 @@ from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, make_recorder
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from onmysayso_client.people import introductions, load_picker
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
@@ -71,6 +72,11 @@ class Session:
         self.playback = PlaybackMode(cfg.playback, clock=clock)
         self._playback_over: asyncio.TimerHandle | None = None
         self._playing = False
+        self._last_mode = "off"
+        self._button_wake_off: str | None = None
+        self._button_pending_log = False
+        self._turn_source_var: contextvars.ContextVar[TurnSource | None] = contextvars.ContextVar("turn_source", default=None)
+        self._follow_lock = asyncio.Lock()
         self._following: set[asyncio.Task[None]] = set()
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
@@ -81,7 +87,8 @@ class Session:
             loudspeaker = ComputerSpeaker(cfg.speaker)
         server = AudioServer(loudspeaker)
         self.device = stand_in or Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
-                             on_address=lambda here, there: server.start(here, cfg.audio_port, there), **device)
+                             on_address=lambda here, there: server.start(here, cfg.audio_port, there),
+                             on_change=self._device_changed, **device)
         self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
         self.transport.playback_mode = lambda: self.playback.mode
@@ -98,7 +105,8 @@ class Session:
             picker = RecordingPicker(picker, recorder)
         if picker is not None and cfg.people is not None:
             picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
+                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   turn_source=self._turn_source_for_picker)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         try:
@@ -119,13 +127,25 @@ class Session:
         self.transport.on_mic_closed = self.core.microphone_closed
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
 
+    def _turn_source_for_picker(self) -> TurnSource:
+        # Use the source captured when this turn started, so a later button press cannot reclassify an earlier turn.
+        captured = self._turn_source_var.get()
+        return self.transport.turn_source if captured is None else captured
+
     def _event(self, event: str, detail: str) -> None:
         if event == "turn":
             if detail == "start":
                 self.transport.turn_started()
+                src = self.transport.turn_source
+                self._turn_source_var.set(src)
+                self._button_wake_off = self.wake_words_off_reason() if src is TurnSource.BUTTON else None
             else:
                 self.transport.outcome = detail
                 self.transport.turn_ended()
+                if detail in ("heard", "cut") and self._button_wake_off is not None:
+                    log.warning("button press answered while %s", self._button_wake_off)
+                self._button_wake_off = None
+                self._turn_source_var.set(None)
         elif event == "person":
             self.transport.talking_with(detail)
         elif event == "holding":
@@ -137,6 +157,28 @@ class Session:
         elif event == "announce":
             self.transport.announcing_for(detail)
 
+    def _device_changed(self) -> None:
+        if self._button_pending_log and self.playback.mode == "button":
+            active = getattr(self.device, "wake_words_active", None)
+            if active == []:
+                self._button_pending_log = False
+                source = self._playback_source_label()
+                if getattr(self.device, "wake_words_switched_off", False):
+                    log.warning("playback mode on (button): wake words are off because of %s", source)
+                else:
+                    log.warning("playback mode on (button): wake words are off on the device (none active) (source: %s)", source)
+        self._on_change()
+
+    def _playback_source_label(self) -> str:
+        return ", ".join(self.cfg.playback.sources) or "playback source"
+
+    def wake_words_off_reason(self) -> str | None:
+        if getattr(self.device, "wake_words_active", None) != []:
+            return None
+        if self.playback.mode == "button" and getattr(self.device, "wake_words_switched_off", False):
+            return f"wake words are off because of {self._playback_source_label()}"
+        return "wake words are off on the device (none active)"
+
     def state_line(self) -> str:
         t = self.transport
         if t.problem is not None:
@@ -146,10 +188,16 @@ class Session:
         else:
             state = {Phase.IDLE: "ASLEEP       say its wake word or press its button", Phase.LISTENING: "LISTENING",
                      Phase.THINKING: "THINKING", Phase.SPEAKING: "SPEAKING"}[t.phase]
+        reason = self.wake_words_off_reason()
+        if self.playback.mode == "button":
+            playback_note = f"   [PLAYBACK MODE: button - {reason}]" if reason else "   [PLAYBACK MODE: button]"
+        elif self.playback.mode != "off":
+            playback_note = f"   [PLAYBACK MODE: {self.playback.mode}]" + (f"   [{reason}]" if reason else "")
+        else:
+            playback_note = f"   [{reason}]" if reason else ""
         return state + (f"   [{self.core_problem}]" if self.core_problem else "") + (
             "" if t.recorder is None else "   [NOT RECORDING: it failed, see the log]" if t.recorder.failed else "   [RECORDING]") + (
-            "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "") + (
-            "" if self.playback.mode == "off" else f"   [PLAYBACK MODE: {self.playback.mode}]")
+            "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "") + playback_note
 
     def quit(self) -> None:
         self.transport.hang_up()
@@ -165,24 +213,73 @@ class Session:
                 self._on_change()
             await asyncio.sleep(RECONNECT_S)
 
+    def _transition_mode(self, mode: str) -> tuple[str, str] | None:
+        if mode == self._last_mode:
+            return None
+        old, self._last_mode = self._last_mode, mode
+        if old != "button" and mode != "button":
+            source = self._playback_source_label()
+            if mode != "off":
+                log.info("playback mode on (%s): because of %s", mode, source)
+            else:
+                log.info("playback mode off (source: %s)", source)
+        self._on_change()
+        return (old, mode) if (old == "button" or mode == "button") else None
+
     def _playback_heard(self, on: bool) -> None:
-        before, was = self.playback.mode, self._playing
+        was = self._playing
         self._playing = on
         self.playback.heard(on)
         self.transport.playback_began()
-        self._follow_playback()
         if on and self._playback_over is not None:
             self._playback_over.cancel()
+            self._playback_over = None
         if was and not on:  # the mode ends by itself when its time is over: look again then (each connection says the same)
-            self._playback_over = asyncio.get_running_loop().call_later(self.cfg.playback.linger_s + 0.1, self._follow_playback)
-        log.info("playback %s: mode %s", "playing" if on else "stopped", self.playback.mode)
-        if self.playback.mode != before:
-            self._on_change()
+            self._playback_over = asyncio.get_running_loop().call_later(self.cfg.playback.linger_s + 0.1, self._playback_expired)
+        self._follow_playback(self._transition_mode(self.playback.mode))
 
-    def _follow_playback(self) -> None:
-        task = asyncio.create_task(self.transport.follow_playback())
+    def _playback_expired(self) -> None:
+        self._playback_over = None
+        self._follow_playback(self._transition_mode(self.playback.mode))
+
+    def _follow_playback(self, transition: tuple[str, str] | None) -> None:
+        task = asyncio.create_task(self._run_follow_playback(transition))
         self._following.add(task)
         task.add_done_callback(self._following.discard)
+
+    async def _run_follow_playback(self, transition: tuple[str, str] | None) -> None:
+        async with self._follow_lock:
+            was_switched_off = bool(getattr(self.device, "wake_words_switched_off", False))
+            await self.transport.follow_playback()
+            if transition is None:
+                return
+            _old, mode = transition
+            source = self._playback_source_label()
+            active = getattr(self.device, "wake_words_active", None)
+            switched_off = bool(getattr(self.device, "wake_words_switched_off", False))
+            if mode == "button":
+                if not getattr(self.device, "up", True):
+                    self._button_pending_log = True
+                    log.info("playback mode on (button): waiting for device to switch wake words off (source: %s)", source)
+                elif switched_off and active == []:
+                    self._button_pending_log = False
+                    log.warning("playback mode on (button): wake words are off because of %s", source)
+                elif active == []:
+                    self._button_pending_log = False
+                    log.warning("playback mode on (button): wake words are off on the device (none active) (source: %s)", source)
+                else:
+                    self._button_pending_log = False
+                    log.warning("playback mode on (button): wake words were not switched off on the device (source: %s)", source)
+            elif was_switched_off and not switched_off and active:
+                self._button_pending_log = False
+                log.warning("playback mode off: wake words are back on (source: %s)", source)
+            elif was_switched_off and active == []:
+                self._button_pending_log = False
+                log.warning("playback mode off: wake words are still off on the device (source: %s)", source)
+            else:
+                self._button_pending_log = False
+                log.info("playback mode off (source: %s)", source)
+            self._on_change()
 
     async def _expire_recordings(self) -> None:
         while True:
@@ -195,6 +292,9 @@ class Session:
         try:
             await self.core.run(self.transport)
         finally:
+            if self._playback_over is not None:
+                self._playback_over.cancel()
+                self._playback_over = None
             for keeper in keepers:
                 keeper.cancel()
             await asyncio.gather(*keepers, return_exceptions=True)

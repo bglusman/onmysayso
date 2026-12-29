@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
 from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.playback import is_audio_input_format
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from esphome_satellite.config import Config, load_config
@@ -55,6 +57,8 @@ async def check(cfg: Config) -> int:
         if ids:
             report(set(cfg.wake_words) <= set(ids),
                    f"wake words it has: {', '.join(ids)}; in use: {', '.join(words.active_wake_words) or 'none (button only)'}")
+            if not words.active_wake_words:
+                print("note     wake words are off on the device (button only)")
         else:  # it lists them only to the client that holds its voice channel, which this check never takes
             print("note     its wake words can be read only while `run` holds the device")
         print("         it will fetch replies from " + await local_address(address, cfg.port))
@@ -82,16 +86,40 @@ async def check(cfg: Config) -> int:
             report(True, f"voices of {', '.join(sorted(cfg.people.accounts))}")
         except ConfigError as e:
             report(False, str(e))
+    if format_sources := [s for s in cfg.playback.sources if is_audio_input_format(s)]:
+        if any(s.startswith("media_player.") for s in cfg.playback.sources):
+            print(f"note     [while_playing] {', '.join(format_sources)} can stay on a constant PCM value; when every readable "
+                  "media_player says paused, idle, standby or off, PCM alone does not turn playback mode on; "
+                  "a player saying on, other formats and an unavailable player still do")
+        else:
+            print(f"note     [while_playing] {', '.join(format_sources)} can stay on a constant PCM value (weak evidence that a TV is on); "
+                  "add a media_player source if available")
+    playing: list[bool] = []
     if (token := secret(cfg.core.token_env)) is None:
         report(False, f"set {cfg.core.token_env} in the environment (this device's own token)")
     else:
-        brain = CoreBrain(cfg.core, token, room=cfg.room)
+        heard_state = asyncio.Event()
+
+        def on_playback(on: bool) -> None:
+            playing.append(on)
+            heard_state.set()
+
+        brain = CoreBrain(cfg.core, token, room=cfg.room, watch=cfg.playback.sources, on_playback=on_playback)
         try:
             problem = await brain.ensure_connected(cfg.account)
+            if problem is None and cfg.playback.sources:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(heard_state.wait(), 0.5)
         finally:
             await brain.close()
         report(problem is None, "the core knows this device and its account" if problem is None else
                f"{CORE_PROBLEMS.get(problem, problem)} at {cfg.core.url}")
+    if cfg.playback.behavior == "button" and cfg.playback.sources:
+        src = ", ".join(cfg.playback.sources)
+        if playing and playing[-1]:
+            print(f"note     wake words are off because of {src} (playback mode: button)")
+        else:
+            print(f"note     playback mode (button) turns wake words off while {src} plays")
     try:
         tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         report(bool(b"".join([c async for c in tts.synthesize_pcm("Ready.")])), "text to speech answers")

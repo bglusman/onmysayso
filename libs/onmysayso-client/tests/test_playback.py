@@ -1,6 +1,6 @@
 """Playback mode: when it applies, and what its settings may say."""
 
-from onmysayso_client.playback import PlaybackMode, PlaybackSettings, playback_settings
+from onmysayso_client.playback import PlaybackMode, PlaybackSettings, is_audio_input_format, playback_settings
 
 
 def test_it_applies_while_something_plays_and_stays_on_over_a_short_stop():
@@ -44,3 +44,12 @@ def test_unrecognized_voices_are_ignored_by_default_only_where_voices_are_told_a
     assert playback_settings({}, errors, people=True).ignore_unknown is True
     assert playback_settings({}, errors).ignore_unknown is False
     assert playback_settings({"ignore_unknown": False}, errors, people=True).ignore_unknown is False and not errors
+
+
+def test_audio_input_format_sensor_is_kept_so_the_core_can_judge_its_value():
+    assert is_audio_input_format("sensor.bar_audio_input_format")
+    assert not is_audio_input_format("media_player.den")
+    assert not is_audio_input_format("binary_sensor.tv_playing")
+
+    both = PlaybackSettings(sources=("media_player.den", "sensor.bar_audio_input_format", "binary_sensor.tv_playing"))
+    assert both.sources == ("media_player.den", "sensor.bar_audio_input_format", "binary_sensor.tv_playing")

@@ -16,7 +16,7 @@ from aioesphomeapi import MediaPlayerFormatPurpose, MediaPlayerInfo, MediaPlayer
 from esphome_satellite import session
 from esphome_satellite.audio_server import TAIL_S, Flac
 from esphome_satellite.device import wants_flac
-from onmysayso_client.hearing import Recorder
+from onmysayso_client.hearing import Recorder, TurnSource
 from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase
@@ -810,3 +810,583 @@ async def test_a_noise_after_a_press_or_a_wake_word_leaves_it_still_waiting(barg
         await dev.say(SPEECH)
         await until(lambda: len(seen) == 1)
         assert seen == [("what time is it", source)]
+
+
+async def test_playback_mode_logs_once_per_transition_with_source_and_explains_wake_words_off(caplog, monkeypatch):
+    import logging
+    from contextlib import asynccontextmanager
+    from esphome_satellite import session as sat_session
+    from onmysayso_voice.transport import EnergyVad
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    servers: list[InMemoryAudioServer] = []
+
+    def make_server(loudspeaker=None):
+        srv = InMemoryAudioServer()
+        servers.append(srv)
+        return srv
+
+    monkeypatch.setattr(sat_session, "AudioServer", make_server)
+
+    dev_holder: list[SceneDevice] = []
+    brain, tts = Brain(reply="It is noon."), Tts()
+    cfg = config(
+        wake_words={"okay_nabu": ACCOUNT},
+        while_playing={
+            "sources": ["media_player.den", "sensor.bar_audio_input_format"],
+            "behavior": "button",
+            "linger_s": 0.15,
+        },
+    )
+
+    class StandIn:
+        muted = False
+        up = True
+        wants_flac = False
+        can_listen_while_playing = False
+
+        def __init__(self):
+            self._inner: SceneDevice | None = None
+            self.wake_words_active: list[str] | None = ["okay_nabu"]
+            self.wake_words_switched_off = False
+
+        async def run(self, handler):
+            self._inner = SceneDevice(servers[0], speed=40.0, wake_words=["okay_nabu"])
+            dev_holder.append(self._inner)
+            await self._inner.run(handler)
+
+        def event(self, kind, **data):
+            assert self._inner is not None
+            self._inner.event(kind, **data)
+
+        def announce(self, url, *, then_listen):
+            assert self._inner is not None
+            self._inner.announce(url, then_listen=then_listen)
+
+        def play(self, url):
+            assert self._inner is not None
+            self._inner.play(url)
+
+        def stop_playing(self):
+            assert self._inner is not None
+            self._inner.stop_playing()
+
+        async def wake_words_on(self, on: bool):
+            assert self._inner is not None
+            await self._inner.wake_words_on(on)
+            self.wake_words_active = list(self._inner.words)
+            self.wake_words_switched_off = self._inner.wake_words_switched_off
+
+    @asynccontextmanager
+    async def run_standin():
+        stand_in = StandIn()
+        s = sat_session.Session(cfg, stt=Stt("what time is it", ""), tts=tts, brain=brain,
+                                vad_factory=EnergyVad, stand_in=stand_in)
+        task = asyncio.create_task(s.run())
+        await until(lambda: s.transport.problem is None and bool(dev_holder))
+        try:
+            yield s, dev_holder[0]
+        finally:
+            s.quit()
+            await asyncio.wait_for(task, 5)
+
+    with caplog.at_level(logging.INFO, logger="esphome_satellite.session"):
+        async with run_standin() as (s, dev):
+            assert dev.words == ["okay_nabu"]
+            caplog.clear()
+            for _ in range(7):
+                s._playback_heard(True)
+            await asyncio.gather(*list(s._following))
+            on_logs = [r.message for r in caplog.records if "playback mode on" in r.message]
+            assert len(on_logs) == 1
+            assert "wake words are off" in on_logs[0] and "media_player.den" in on_logs[0]
+            assert "sensor.bar_audio_input_format" in on_logs[0]
+            line = s.state_line()
+            assert "PLAYBACK MODE: button" in line
+            assert "wake words are off because of media_player.den" in line
+            assert "sensor.bar_audio_input_format" in line
+
+            # Button press answered: reply unchanged, log states wake words are off and the source.
+            caplog.clear()
+            await dev.wake(None)
+            await dev.say(SPEECH)
+            await until(lambda: tts.said == ["It is noon."] and dev.state == "IDLE")
+            press_logs = [r.message for r in caplog.records if "button press answered" in r.message]
+            assert len(press_logs) == 1
+            assert "wake words are off because of media_player.den" in press_logs[0]
+
+            # Empty button press is not logged as answered.
+            caplog.clear()
+            await dev.wake(None)
+            await dev.say(SPEECH)
+            await until(lambda: dev.state == "IDLE" and s.transport.phase is Phase.IDLE)
+            assert not any("button press answered" in r.message for r in caplog.records)
+
+            # Turning off across 7 connections logs once after linger expires.
+            caplog.clear()
+            for _ in range(7):
+                s._playback_heard(False)
+            assert not any("playback mode off" in r.message for r in caplog.records)
+            await until(lambda: any("playback mode off" in r.message for r in caplog.records), 2.0)
+            await asyncio.sleep(0.1)
+            off_logs = [r.message for r in caplog.records if "playback mode off" in r.message]
+            assert len(off_logs) == 1 and "media_player.den" in off_logs[0]
+            assert "wake words are off" not in s.state_line()
+
+
+async def test_state_line_reports_wake_words_off_on_the_device():
+    from types import SimpleNamespace as NS
+
+    stand_in = NS(muted=False, up=True, wants_flac=False, can_listen_while_playing=False, wake_words_active=[])
+    s = Session(config(wake_words={}), stt=Stt(), tts=Tts(), brain=Brain(), stand_in=stand_in,
+                vad_factory=lambda: __import__("onmysayso_voice.transport", fromlist=["EnergyVad"]).EnergyVad())
+    s.transport.problem = None
+    assert "wake words are off on the device" in s.state_line()
+    stand_in.wake_words_active = ["okay_nabu"]
+    assert "wake words are off" not in s.state_line()
+
+
+async def test_check_reports_wake_words_off_and_audio_input_format_notes(monkeypatch, capsys):
+    from esphome_satellite import __main__ as cli
+    from types import SimpleNamespace as NS
+
+    class FakeCheckClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def connect(self, login=True):
+            pass
+
+        async def device_info(self):
+            return NS(voice_assistant_feature_flags=4, name="den-voice", project_version="1.0", esphome_version="2025.6")
+
+        async def get_voice_assistant_configuration(self, timeout):  # noqa: ASYNC109 - the real client's signature
+            return NS(available_wake_words=[NS(id="okay_nabu", wake_word="Okay Nabu")], active_wake_words=[])
+
+        async def disconnect(self, force=True):
+            pass
+
+    class FakeBrain:
+        def __init__(self, cfg, token, room="", watch=(), on_playback=None):
+            self._on_playback = on_playback
+            self._watch = watch
+
+        async def ensure_connected(self, account):
+            if self._on_playback is not None and self._watch:
+                self._on_playback(True)
+            return None
+
+        async def close(self):
+            pass
+
+    class FakeTts:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def synthesize_pcm(self, text):
+            yield bytes(16)
+
+    class FakeStt:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def transcribe(self, pcm):
+            return "ready"
+
+    monkeypatch.setattr(cli, "APIClient", FakeCheckClient)
+    monkeypatch.setattr(cli, "CoreBrain", FakeBrain)
+    monkeypatch.setattr(cli, "WyomingSynthesizer", FakeTts)
+    monkeypatch.setattr(cli, "WyomingTranscriber", FakeStt)
+    monkeypatch.setattr(cli, "SileroFrames", lambda cfg: None)
+
+    async def fake_ip(host, port):
+        return "127.0.0.1"
+
+    async def fake_local(addr, port):
+        return "127.0.0.1"
+
+    monkeypatch.setattr(cli, "ipv4_address", fake_ip)
+    monkeypatch.setattr(cli, "local_address", fake_local)
+    monkeypatch.setenv("ESP_TOKEN", "fake-token")
+
+    cfg_both = config(while_playing={"sources": ["media_player.den", "sensor.bar_audio_input_format"], "behavior": "button"})
+    await cli.check(cfg_both)
+    out_both = capsys.readouterr().out
+    assert "wake words are off on the device" in out_both
+    assert "paused, idle, standby or off" in out_both
+    assert "PCM alone does not turn playback mode on" in out_both
+    assert "wake words are off because of media_player.den, sensor.bar_audio_input_format" in out_both
+
+    cfg_only = config(while_playing={"sources": ["sensor.bar_audio_input_format"], "behavior": "careful"})
+    await cli.check(cfg_only)
+    out_only = capsys.readouterr().out
+    assert "constant PCM value" in out_only and "weak evidence" in out_only
+
+
+async def test_esphome_transport_feeds_mic_level_log(caplog):
+    import logging
+
+    dev = FakeDevice()
+    now = [0.0]
+    async with running(dev, Stt()) as s:
+        s.transport.mic_level._clock = lambda: now[0]
+        with caplog.at_level(logging.INFO, logger="esphome_satellite.transport"):
+            await s.transport.on_audio(bytes(3200))
+            now[0] = 60.0
+            await s.transport.on_audio(bytes(3200))
+        assert any("flat" in r.message and "-96.0 dBFS" in r.message and r.levelno == logging.WARNING for r in caplog.records)
+
+
+async def test_real_device_tracks_wake_words_active_and_notifies_on_change(caplog, monkeypatch):
+    import logging
+    from types import SimpleNamespace as NS
+    from esphome_satellite import device as sat_device
+    from esphome_satellite.device import Device
+
+    async def fake_local_addr(_d, _p):
+        return "127.0.0.1"
+
+    monkeypatch.setattr(sat_device, "local_address", fake_local_addr)
+
+    class TrackingFakeClient:
+        def __init__(self, initial_words: list[str]) -> None:
+            self.active = list(initial_words)
+            self.fail_set: Exception | None = None
+
+        async def device_info(self):
+            return NS(name="den-voice", project_name="")
+
+        async def list_entities_services(self):
+            return [], []
+
+        def subscribe_states(self, cb):
+            pass
+
+        def subscribe_logs(self, cb, log_level):
+            pass
+
+        def subscribe_voice_assistant(self, **kw):
+            pass
+
+        async def get_voice_assistant_configuration(self, timeout):  # noqa: ASYNC109
+            return NS(available_wake_words=[NS(id="okay_nabu", wake_word="Okay Nabu"), NS(id="hey_jarvis", wake_word="Hey Jarvis")],
+                      active_wake_words=list(self.active))
+
+        async def set_voice_assistant_configuration(self, words):
+            if self.fail_set is not None:
+                raise self.fail_set
+            self.active = list(words)
+
+    changes: list[list[str] | None] = []
+    dev_holder: list[Device] = []
+
+    async def no_addr(_h, _p):
+        pass
+
+    # 1) Startup with no active wake words: sets wake_words_active=[], fires on_change, and logs warning.
+    dev_empty = Device("127.0.0.1", on_address=no_addr, on_change=lambda: changes.append(dev_holder[0].wake_words_active))
+    dev_holder.append(dev_empty)
+    handler = NS(on_state=lambda _p: None, on_mute=lambda: None, on_stop=lambda _a: None, on_played=lambda: None, on_player_quiet=lambda: None)
+    with caplog.at_level(logging.WARNING, logger="esphome_satellite.device"):
+        await dev_empty._set_up(TrackingFakeClient([]), "127.0.0.1", handler, asyncio.Event())
+    assert dev_empty.wake_words_active == []
+    assert changes == [[]]
+    assert any("wake words are off on the device" in r.message for r in caplog.records)
+
+    # 2) Startup with configured wake words updates active list, 3) switch off sets [], 4) switch on restores.
+    client = TrackingFakeClient(["hey_jarvis"])
+    changes.clear()
+    dev_holder.clear()
+    dev = Device("127.0.0.1", wake_words=["okay_nabu"], on_address=no_addr, on_change=lambda: changes.append(dev_holder[0].wake_words_active))
+    dev_holder.append(dev)
+    await dev._set_up(client, "127.0.0.1", handler, asyncio.Event())
+    assert dev.wake_words_active == ["okay_nabu"]
+    assert client.active == ["okay_nabu"]
+
+    # Failed switch-off leaves wake_words_active unchanged and switched_off False.
+    client.fail_set = TimeoutError("boom")
+    await dev.wake_words_on(False)
+    assert dev.wake_words_active == ["okay_nabu"]
+    assert dev.wake_words_switched_off is False
+
+    # Reset flag to simulate a later retry that succeeds.
+    client.fail_set = None
+    dev._wake_off = False
+    await dev.wake_words_on(False)
+    assert dev.wake_words_active == []
+    assert dev.wake_words_switched_off is True
+
+    # Failed switch-on leaves wake_words_active as [] and switched_off True.
+    client.fail_set = TimeoutError("boom")
+    await dev.wake_words_on(True)
+    assert dev.wake_words_active == []
+    assert dev.wake_words_switched_off is True
+
+    # Succeeding switch-on restores wake_words_active and clears switched_off.
+    client.fail_set = None
+    dev._wake_off = True
+    await dev.wake_words_on(True)
+    assert dev.wake_words_active == ["okay_nabu"]
+    assert dev.wake_words_switched_off is False
+
+
+async def test_session_logs_and_state_line_follow_confirmed_wake_word_state(caplog):
+    import logging
+    from onmysayso_voice.transport import EnergyVad
+
+    class FakeControlDevice:
+        muted = False
+        up = True
+        wants_flac = False
+        can_listen_while_playing = False
+
+        def __init__(self, active: list[str], *, fail_switch: bool = False) -> None:
+            self.wake_words_active: list[str] | None = list(active)
+            self.wake_words_switched_off = False
+            self.fail_switch = fail_switch
+            self._usual = list(active)
+
+        async def wake_words_on(self, on: bool) -> None:
+            if self.fail_switch:
+                return  # simulates APIConnectionError/TimeoutError leaving state unchanged
+            if not on and self.wake_words_active:
+                self.wake_words_active = []
+                self.wake_words_switched_off = True
+            elif on and self.wake_words_switched_off:
+                self.wake_words_active = list(self._usual)
+                self.wake_words_switched_off = False
+
+    cfg = config(wake_words={"okay_nabu": ACCOUNT},
+                 while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.05})
+
+    # (a) Switch-off fails: state line and log must NOT claim wake words are off.
+    dev_fail_off = FakeControlDevice(["okay_nabu"], fail_switch=True)
+    s_off = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), stand_in=dev_fail_off, vad_factory=EnergyVad)
+    s_off.transport.problem = None
+    with caplog.at_level(logging.INFO, logger="esphome_satellite.session"):
+        s_off._playback_heard(True)
+        await asyncio.gather(*list(s_off._following))
+    assert "wake words are off" not in s_off.state_line()
+    assert any("were not switched off" in r.message for r in caplog.records)
+    assert not any("wake words are off because of" in r.message for r in caplog.records)
+
+    # (b) Switch-on fails when playback ends: log must NOT say "wake words are back on".
+    caplog.clear()
+    dev_fail_on = FakeControlDevice(["okay_nabu"], fail_switch=False)
+    s_on = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), stand_in=dev_fail_on, vad_factory=EnergyVad)
+    s_on.transport.problem = None
+    with caplog.at_level(logging.INFO, logger="esphome_satellite.session"):
+        s_on._playback_heard(True)
+        await asyncio.gather(*list(s_on._following))
+        assert "wake words are off because of media_player.den" in s_on.state_line()
+        dev_fail_on.fail_switch = True
+        s_on._playback_heard(False)
+        await asyncio.sleep(0.2)
+        await asyncio.gather(*list(s_on._following))
+    assert not any("wake words are back on" in r.message for r in caplog.records)
+    assert any("still off on the device" in r.message for r in caplog.records)
+    assert "wake words are off on the device" in s_on.state_line()
+
+    # (c) Wake words already off in Home Assistant: log must NOT say "wake words are back on" or blame playback.
+    caplog.clear()
+    dev_ha_off = FakeControlDevice([])
+    s_ha = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), stand_in=dev_ha_off, vad_factory=EnergyVad)
+    s_ha.transport.problem = None
+    with caplog.at_level(logging.INFO, logger="esphome_satellite.session"):
+        s_ha._playback_heard(True)
+        await asyncio.gather(*list(s_ha._following))
+        assert "wake words are off on the device" in s_ha.state_line()
+        assert "because of" not in s_ha.state_line()
+        s_ha._playback_heard(False)
+        await asyncio.sleep(0.2)
+        await asyncio.gather(*list(s_ha._following))
+    assert not any("wake words are back on" in r.message for r in caplog.records)
+
+    # (d) Normal button cycle: on_change fires AFTER wake words come back on so the state line is not stale.
+    lines: list[str] = []
+    dev_ok = FakeControlDevice(["okay_nabu"])
+    s_ok = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), stand_in=dev_ok, vad_factory=EnergyVad,
+                   on_change=lambda: lines.append(s_ok.state_line()))
+    s_ok.transport.problem = None
+    s_ok._playback_heard(True)
+    await asyncio.gather(*list(s_ok._following))
+    assert "wake words are off because of media_player.den" in lines[-1]
+    s_ok._playback_heard(False)
+    await asyncio.sleep(0.2)
+    await asyncio.gather(*list(s_ok._following))
+    assert "wake words are off" not in lines[-1]
+
+
+async def test_barge_in_follow_up_after_button_press_does_not_log_button_wake_off(caplog, monkeypatch):
+    import logging
+    from esphome_satellite import session as sat_session
+    from onmysayso_voice.transport import EnergyVad
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    srv = InMemoryAudioServer()
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
+    dev = SceneDevice(srv, speed=40.0, wake_words=[])
+    dev.words = []
+    dev.wake_words_active = []
+    brain, tts = Brain(reply="One."), Tts()
+    cfg = config(wake_words={}, listening={"barge_in": True, "listen_s": 2.0})
+    with caplog.at_level(logging.WARNING, logger="esphome_satellite.session"):
+        s = sat_session.Session(cfg, stt=Stt("first", "second"), tts=tts, brain=brain,
+                                vad_factory=EnergyVad, stand_in=dev)
+        task = asyncio.create_task(s.run())
+        await until(lambda: s.transport.problem is None)
+        try:
+            await dev.wake(None)  # button press
+            await dev.say(SPEECH)
+            await until(lambda: brain.asked == ["first"] and s.transport.phase is Phase.LISTENING)
+            button_logs = [r.message for r in caplog.records if "button press answered" in r.message]
+            assert len(button_logs) == 1
+            caplog.clear()
+            await dev.say(SPEECH)  # follow-up turn in barge_in mode
+            await until(lambda: brain.asked == ["first", "second"])
+            await until(lambda: dev.state == "STREAMING_MICROPHONE" and s.transport.phase is Phase.LISTENING)
+            assert not any("button press answered" in r.message for r in caplog.records)
+        finally:
+            s.quit()
+            await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("initial_active, expected_log", [
+    (["okay_nabu"], "wake words are off because of media_player.den"),
+    ([], "wake words are off on the device (none active)"),
+])
+async def test_startup_playback_before_device_connects_logs_once_wake_words_are_off(
+    caplog, monkeypatch, initial_active, expected_log
+):
+    import logging
+    from types import SimpleNamespace as NS
+    from esphome_satellite import device as sat_device
+    from esphome_satellite import session as sat_session
+    from onmysayso_voice.transport import EnergyVad
+    from test_scenes import InMemoryAudioServer
+
+    class FakeServer(InMemoryAudioServer):
+        async def start(self, *_a):
+            pass
+
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: FakeServer())
+
+    async def fake_local_addr(_d, _p):
+        return "127.0.0.1"
+
+    monkeypatch.setattr(sat_device, "local_address", fake_local_addr)
+
+    class ConnectingFakeClient:
+        def __init__(self, active: list[str]) -> None:
+            self.active = list(active)
+
+        async def device_info(self):
+            return NS(name="den-voice", project_name="")
+
+        async def list_entities_services(self):
+            return [], []
+
+        def subscribe_states(self, cb):
+            pass
+
+        def subscribe_logs(self, cb, log_level):
+            pass
+
+        def subscribe_voice_assistant(self, **kw):
+            pass
+
+        async def get_voice_assistant_configuration(self, timeout):  # noqa: ASYNC109
+            return NS(
+                available_wake_words=[NS(id="okay_nabu", wake_word="Okay Nabu")],
+                active_wake_words=list(self.active),
+            )
+
+        async def set_voice_assistant_configuration(self, words):
+            self.active = list(words)
+
+    cfg = config(
+        wake_words={"okay_nabu": ACCOUNT},
+        while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.05},
+    )
+    s = sat_session.Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad)
+    assert s.device.up is False
+
+    with caplog.at_level(logging.INFO, logger="esphome_satellite.session"):
+        # Core reports playback is on before the device has connected.
+        s._playback_heard(True)
+        await asyncio.gather(*list(s._following))
+        assert not any("were not switched off" in r.message for r in caplog.records)
+        assert any("waiting for device" in r.message for r in caplog.records)
+
+        # Now the device connects and applies the pending switch-off.
+        client = ConnectingFakeClient(initial_active)
+        await s.device._set_up(client, "127.0.0.1", s.transport, asyncio.Event())
+
+    assert client.active == []
+    off_logs = [r.message for r in caplog.records if expected_log in r.message]
+    assert len(off_logs) == 1
+    assert not any("were not switched off" in r.message for r in caplog.records)
+    if initial_active:
+        assert "wake words are off because of media_player.den" in s.state_line()
+    else:
+        assert "wake words are off on the device (none active)" in s.state_line()
+
+
+async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_follow_up(monkeypatch):
+    from types import SimpleNamespace as NS
+    from esphome_satellite import session as sat_session
+    from onmysayso_voice.transport import EnergyVad
+    from test_scenes import InMemoryAudioServer, SceneDevice
+
+    class MuteAwareDevice(SceneDevice):
+        async def _playback(self, url: str) -> None:
+            await self._sound(url)
+            self.state = "IDLE"
+            await self._finished(NS(success=True))
+            # Real firmware does not open follow-up listening while the hardware mute switch is on.
+            if self.go_on and self.state == "IDLE" and not self.muted:
+                self.go_on = False
+                await self.wake(None)
+
+    srv = InMemoryAudioServer()
+    monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
+    dev = MuteAwareDevice(srv, speed=40.0, wake_words=["okay_nabu"])
+    cfg = config(wake_words={"okay_nabu": ACCOUNT},
+                 while_playing={"sources": ["media_player.den"], "behavior": "careful", "linger_s": 5.0})
+    s = sat_session.Session(cfg, stt=Stt("what time is it"), tts=Tts(seconds=0.5), brain=Brain(reply="Noon."),
+                            vad_factory=EnergyVad, stand_in=dev)
+    task = asyncio.create_task(s.run())
+    await until(lambda: s.transport.problem is None)
+    try:
+        # 1. Playback off: a reply starts and grants follow-up listening (_going_on=True).
+        await dev.wake(None)
+        await dev.say(SPEECH)
+        await until(lambda: s.transport.phase is Phase.SPEAKING)
+        assert s.transport._going_on is True
+        # 2. Device is muted during the reply, so it will not start the follow-up.
+        dev._tell_state(SwitchState(key=2, state=True))
+        await until(lambda: s.transport.phase is Phase.IDLE)
+        assert dev.runs == 1
+        assert s.transport._going_on is False
+        # 3. TV starts, person unmutes, and presses the button: must NOT be refused as a stale follow-up.
+        s._playback_heard(True)
+        dev._tell_state(SwitchState(key=2, state=False))
+        assert await s.transport.on_start(None) is None
+        assert s.transport.turn_source is TurnSource.BUTTON
+        assert s.transport.phase is Phase.LISTENING
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+
+    # Control: when NOT muted, a follow-up granted before playback began IS still refused once playback starts.
+    s2 = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
+                 stand_in=type("D", (), {"muted": False, "up": True, "wants_flac": False, "can_listen_while_playing": False,
+                                         "event": lambda *a, **kw: None, "wake_words_active": ["okay_nabu"]})())
+    s2.transport._going_on = True
+    s2._playback_heard(True)
+    assert await s2.transport.on_start(None) is False
+    assert s2.transport._going_on is False
+    # While already muted, _go_on() does not grant a follow-up even when playback is off.
+    s2._playback_heard(False)
+    s2.device.muted = True
+    assert s2.transport._go_on() is False

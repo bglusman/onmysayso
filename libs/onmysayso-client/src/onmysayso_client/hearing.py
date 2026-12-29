@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import logging
+import math
+import sys
 import time
+from array import array
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -18,6 +22,14 @@ from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
 
 log = logging.getLogger("onmysayso_client.hearing")
+
+
+class TurnSource(enum.StrEnum):
+    """What started a turn on a satellite. ``BUTTON`` is distinct from ``WakeGate``'s ``"engaged"`` game-wait state."""
+
+    BUTTON = "button"
+    WAKE = "wake"
+    FOLLOWUP = "followup"
 
 
 class Ear:
@@ -182,8 +194,10 @@ class CeilingPicker:
     accepts_defer = True
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
-                 ignore_unknown: bool = False, playback_mode: Callable[[], str] = lambda: "off") -> None:
+                 ignore_unknown: bool = False, playback_mode: Callable[[], str] = lambda: "off",
+                 turn_source: Callable[[], TurnSource]) -> None:
         self._playback_mode = playback_mode
+        self._turn_source = turn_source
         self.drop = False  # this turn gets no answer
         self._inner: Any = picker
         self._people = people
@@ -232,7 +246,8 @@ class CeilingPicker:
             if not (recognized and judged):  # never more than before: somebody known to be a child stays one
                 self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))
                 # Only a voice nobody is: somebody recognized a moment ago who says "pause" is still answered, with less.
-                self.drop = self._ignore_unknown and not recognized
+                # Only an explicit TurnSource.BUTTON is exempt (never WakeGate's "engaged" or a bare string/typo).
+                self.drop = self._ignore_unknown and not recognized and self._turn_source() is not TurnSource.BUTTON
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
         return account
@@ -268,3 +283,62 @@ def make_recorder(environ: Mapping[str, str], accounts: list[str], *, consent: b
     if account == EVERYONE:
         return Recorder(environ[DIR_ENV].strip(), account, reply_rate=reply_rate)
     return Recorder(environ[DIR_ENV].strip(), account, by_voice=people is not None, reply_rate=reply_rate)
+
+
+class MicLevelLog:
+    """Logs the microphone's input level at INFO about once a minute (shown with ``-v``) as a number only (no audio, no words),
+    and logs a WARNING when it stays flat."""
+
+    def __init__(self, *, interval_s: float = 60.0, sample_rate: int = SAMPLE_RATE, clock: Callable[[], float] = time.monotonic,
+                 logger: logging.Logger | None = None) -> None:
+        self._interval_s = interval_s
+        self._sample_rate = sample_rate
+        self._clock = clock
+        self._log = logger or log
+        self._window_start: float | None = None
+        self._sum_sq = 0
+        self._count = 0
+        self._min: int | None = None
+        self._max: int | None = None
+        self.zero_samples = 0  # consecutive exact-zero samples observed
+        self.last_dbfs: float | None = None
+        self.last_flat = False
+
+    def feed(self, pcm: bytes) -> float | None:
+        n = len(pcm) - (len(pcm) % 2)
+        if n == 0:
+            return None
+        samples = array("h")
+        samples.frombytes(pcm[:n])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        lo, hi = min(samples), max(samples)
+        if lo == 0 and hi == 0:
+            self.zero_samples += len(samples)
+        else:
+            self.zero_samples = 0
+        self._sum_sq += sum(x * x for x in samples)
+        self._count += len(samples)
+        self._min = lo if self._min is None else min(self._min, lo)
+        self._max = hi if self._max is None else max(self._max, hi)
+        now = self._clock()
+        if self._window_start is None:
+            self._window_start = now
+            return None
+        elapsed = now - self._window_start
+        if elapsed < self._interval_s:
+            return None
+        rms = math.sqrt(self._sum_sq / self._count) / 32768.0
+        dbfs = max(-96.0, 20.0 * math.log10(rms)) if rms > 0.0 else -96.0
+        flat = self._min == self._max
+        audio_s = self._count / self._sample_rate
+        self.last_dbfs, self.last_flat = dbfs, flat
+        if flat:
+            self._log.warning("microphone input level stayed flat at %.1f dBFS across %.1f s of audio", dbfs, audio_s)
+        else:
+            self._log.info("microphone input level: %.1f dBFS", dbfs)
+        self._window_start = now
+        self._sum_sq = 0
+        self._count = 0
+        self._min = self._max = None
+        return dbfs

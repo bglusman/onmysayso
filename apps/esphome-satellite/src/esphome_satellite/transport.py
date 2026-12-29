@@ -21,7 +21,7 @@ from onmysayso_voice.transport import BargeIn, PlaybackPolicy, Speaker, SpeakerS
 from onmysayso_voice.transport.segment import FRAME_BYTES
 from esphome_satellite.audio_server import AudioServer, Clip
 from esphome_satellite.device import Device, Ev
-from onmysayso_client.hearing import Ear, Recorder
+from onmysayso_client.hearing import Ear, MicLevelLog, Recorder, TurnSource
 
 log = logging.getLogger("esphome_satellite.transport")
 _RESET = bytes(2)  # handed over with the policy saying "do not listen", which makes the core drop a half-heard utterance
@@ -60,6 +60,7 @@ class EspTransport(Transport):
         self.on_abandon: Callable[[], None] = lambda: None
         self.on_mic_closed: Callable[[], None] = lambda: None
         self.recorder: Recorder | None = None
+        self.mic_level = MicLevelLog(logger=log)
         self.playback_mode: Callable[[], str] = lambda: "off"  # "careful" or "button" while something this device hears plays
         self.phase, self.problem = Phase.IDLE, "connecting"
         self._live = False  # this run's microphone stays open through the replies
@@ -100,13 +101,14 @@ class EspTransport(Transport):
         return self._routing.identity
 
     @property
-    def turn_source(self) -> str:
+    def turn_source(self) -> TurnSource:
         """What this utterance followed: its button, a wake word, or follow-up listening. A button press is deliberate, so it
-        is reported as ``engaged``, which the voice loop leaves out, so the core never asks whether it was meant for it.
-        That holds until something is said back: what is heard after a reply is a follow-up like any other."""
+        is reported as ``TurnSource.BUTTON``, which the voice loop leaves out (it only forwards ``"wake"`` and ``"followup"``),
+        so the core never asks whether it was meant for it. That holds until something is said back: what is heard after a
+        reply is a follow-up like any other."""
         if self._pressed:
-            return "engaged"
-        return "wake" if self._asked else "followup"
+            return TurnSource.BUTTON
+        return TurnSource.WAKE if self._asked else TurnSource.FOLLOWUP
 
     # -- Transport ---------------------------------------------------------------------------------------------------------
     async def join(self) -> None:
@@ -189,8 +191,8 @@ class EspTransport(Transport):
 
     def _go_on(self, *, after: bool = False) -> bool:
         """Listen again after this reply? Not after a goodbye, and not for ever: a television must not keep a conversation going."""
-        if self.playback_mode() != "off":
-            return False  # while one plays, every request is asked for by the wake word or the button
+        if self.device.muted or self.playback_mode() != "off":
+            return False  # muted, or while one plays: every request is asked for by the wake word or the button
         if not self._turns and not after:
             return True  # the assistant spoke first: "stop" or "snooze" may follow
         return ((self._gate.mode == "always" or self._gate.window_open(self.speaker.identity))
@@ -408,6 +410,7 @@ class EspTransport(Transport):
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
 
     async def on_audio(self, pcm: bytes) -> None:
+        self.mic_level.feed(pcm)
         # Asked each time: something may have started playing since the run did.
         if not (self.phase is Phase.LISTENING or (self._live and self.playback_mode() == "off")) or self._over.is_set():
             return
@@ -483,6 +486,7 @@ class EspTransport(Transport):
     def on_mute(self) -> None:
         if self.device.muted:
             self.on_mic_closed()
+            self._going_on = False
             if self.phase is Phase.LISTENING:
                 self._forget()
                 self._end_run()

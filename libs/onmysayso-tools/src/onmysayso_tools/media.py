@@ -30,7 +30,7 @@ from typing import Any
 
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
-from onmysayso_tools.ha import AllowlistError, HaClient, HaError
+from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
 
@@ -60,7 +60,6 @@ _MUSIC_WORDS = re.compile(r"\b(?:some|music|songs?|albums?|tracks?|artists?|band
 _ROOM = re.compile(r"[a-z0-9 ]{1,40}")
 _ENTITY = re.compile(r"media_player\.[a-z0-9_]{1,80}")
 _SENSOR = re.compile(r"sensor\.[a-z0-9_]{1,80}")
-_TV_FREE: frozenset[str] = frozenset({"paused", "idle", "standby", "off"})
 
 
 def _ma_name(query: str) -> str | None:
@@ -565,7 +564,7 @@ class MediaTool:
             if not isinstance(tv_state, dict):
                 return self._in_use_refusal(room)
             cur = str(tv_state.get("state") or "").strip().lower()
-            if cur in _TV_FREE:
+            if cur in PLAYER_FREE:
                 if tv.input_sensor is None:
                     return None
                 # Something else may be playing through the same TV. A box that is paused or asleep can keep plain PCM going,

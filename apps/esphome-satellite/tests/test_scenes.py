@@ -151,6 +151,8 @@ class SceneDevice(FakeDevice):
         self._announcing = False
         self._usual_words = list(wake_words or ["okay_nabu"])
         self.words = list(self._usual_words)
+        self.wake_words_active: list[str] | None = list(self._usual_words)
+        self.wake_words_switched_off = False
         self.up = False
         self.muted = False
         self.wants_flac = False
@@ -212,6 +214,8 @@ class SceneDevice(FakeDevice):
         wanted = list(self._usual_words) if on else []
         if self.words != wanted:
             self.words = wanted
+            self.wake_words_active = list(wanted)
+            self.wake_words_switched_off = not on
             self.wake_word_changes.append(wanted)
 
     async def hear(self, pcm: bytes, pace_s: float = 0.0002) -> None:
@@ -579,7 +583,8 @@ class SceneRig:
                 from onmysayso_voice.speakerid.picker import SavedVoices
                 picker = SavedVoices(cfg.people.profiles, cfg.people.accounts, cfg.people.unknown, maker)
             picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
+                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   turn_source=lambda: self.transport.turn_source)
         self.picker = picker
         self.brain_for_core = brain_for_core
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
@@ -1537,10 +1542,12 @@ async def test_scene_f_tv_playing_button_mode_blocks_wake_allows_button(tmp_path
         await until(lambda: len(rig.tts.said) == 1, 4.0)
         await wait_idle(rig, 3.0)
 
-        # Button press from unknown voice (> judge_s) is dropped (ignore_unknown defaults True with [people]).
+        # Button press from unknown voice (> judge_s) is always answered, at restricted rights.
         await rig.speak(Step("stranger", "turn on the office light", wake=None, seconds=2.8))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
         await wait_idle(rig, 3.0)
-        assert len(rig.tts.said) == 1
+        assert rig.bridge.turns[-1]["account"] == UNKNOWN
+        assert rig.bridge.turns[-1]["limit"] == "restricted"
 
         # After TV stops and linger passes, wake words return and follow-up works again.
         rig.playback_heard(False)
@@ -1560,16 +1567,16 @@ async def test_scene_f_tv_playing_short_stranger_after_adult_is_ignored(tmp_path
         tmp_path,
         stt_texts=["what time is it", "turn on the office light"],
         listen_s=0.7,
-        while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.1},
+        while_playing={"sources": ["media_player.den"], "behavior": "careful", "linger_s": 0.1},
     )
     await rig.start()
     try:
         rig.playback_heard(True)
-        await rig.speak(Step("maya", "what time is it", wake=None, seconds=1.5))
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
         await until(lambda: len(rig.tts.said) == 1, 4.0)
         await wait_idle(rig, 3.0)
 
-        await rig.speak(Step("stranger", "turn on the office light", wake=None, seconds=1.5))
+        await rig.speak(Step("stranger", "turn on the office light", wake=True, seconds=1.5))
         await wait_idle(rig, 3.0)
         if len(rig.tts.said) != 1:
             raise _ShortStrangerAnswered(f"short stranger was answered: {rig.tts.said!r}")

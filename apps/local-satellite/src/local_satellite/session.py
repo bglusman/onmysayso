@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, check_recorder_account, make_recorder
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, check_recorder_account, make_recorder
 from onmysayso_client.people import introductions, load_picker
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
@@ -152,7 +152,8 @@ class Session:
         if picker is not None and self._recorder is not None:
             picker = RecordingPicker(picker, self._recorder)
         if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg.people, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling)
+            picker = CeilingPicker(picker, cfg.people, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
+                                   turn_source=lambda: TurnSource.FOLLOWUP)
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
