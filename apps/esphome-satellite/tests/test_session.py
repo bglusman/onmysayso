@@ -798,13 +798,15 @@ async def test_only_what_the_button_was_pressed_for_skips_the_check(barge_in):
 
 
 @pytest.mark.parametrize("barge_in", [False, True])
-async def test_a_noise_after_a_press_leaves_the_press_still_waiting(barge_in):
+@pytest.mark.parametrize(("woken_by", "source"), [(None, ""), ("okay_nabu", "wake")])
+async def test_a_noise_after_a_press_or_a_wake_word_leaves_it_still_waiting(barge_in, woken_by, source):
+    """The start of a request can come out empty: its end is then no follow-up talk."""
     dev, seen = FakeDevice(speed=20), []
     async with running(dev, Stt("", "what time is it"), brain=_sources(seen),
                        listening={"barge_in": barge_in, "listen_s": 8.0}) as s:
-        await dev.wake(None)
+        await dev.wake(woken_by)
         await dev.say(SPEECH)  # heard as nothing
         await until(lambda: dev.state == "STREAMING_MICROPHONE" and s.transport.phase is Phase.LISTENING)
         await dev.say(SPEECH)
         await until(lambda: len(seen) == 1)
-        assert seen == [("what time is it", "")]
+        assert seen == [("what time is it", source)]

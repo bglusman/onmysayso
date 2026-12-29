@@ -280,7 +280,7 @@ class EspTransport(Transport):
 
     def _listen(self, seconds: float) -> None:
         """The run goes on: wait this long for somebody to speak. Whoever is speaking already is not interrupted."""
-        self._asked = False
+        self._asked = self._asked and not self._said  # after a noise it still waits for what it was woken for
         self._routing.follow(idle=not self.more_to_hear(self._ear))
         self._gate.open_window(self._ear, seconds + UTTERANCE_S)
         self._deaf()
@@ -390,8 +390,8 @@ class EspTransport(Transport):
         again, self._again = self._again and self._going_on and wake_word is None, False
         if not again:
             self._heard_until = time.monotonic() + self._listen_s
-        self._asked = wake_word is not None or not self._going_on
-        if not again:  # a microphone opened again after a noise is still waiting for what the button was pressed for
+        if not again:  # a microphone opened again after a noise is still waiting for what it was woken or pressed for
+            self._asked = wake_word is not None or not self._going_on
             self._pressed = self._asked and wake_word is None
         self._going_on, self._routing.identity = False, self.speaker.identity
         # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
