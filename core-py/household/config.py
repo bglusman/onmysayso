@@ -368,8 +368,9 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
-_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local"})
+_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local", "addressed", "addressed_wake_threshold", "addressed_followup_threshold"})
 _DECISION_ROUTERS = ("auto", "off", "gemini-decision-2", "local")
+_ADDRESSED_MODES = ("off", "log", "on")
 DEFAULT_DECISION_ROUTES: tuple[str, ...] = BUILTIN_ROUTE_NAMES  # every built-in group
 
 
@@ -379,12 +380,16 @@ class DecisionsConfig:
 
     With ``target_picker="model"`` (default), enabled route groups may send eligible offered target names to the
     decision model on permitted turns; ``"exact"`` sends no target names.
+    ``addressed`` controls ignoring satellite speech not meant for the assistant (``off`` | ``log`` | ``on``).
     """
 
     router: str = "auto"
     routes: tuple[str, ...] = DEFAULT_DECISION_ROUTES
     target_picker: str = "model"
     local: LLMEndpoint | None = None
+    addressed: str = "log"
+    addressed_wake_threshold: float = 0.05
+    addressed_followup_threshold: float = 0.30
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
@@ -393,6 +398,10 @@ class DecisionsConfig:
             raise ValueError(f"decisions.routes entries must be in {BUILTIN_ROUTE_NAMES}")
         if self.target_picker not in TARGET_PICKERS:
             raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
+        if self.addressed not in _ADDRESSED_MODES:
+            raise ValueError(f"decisions.addressed must be one of {_ADDRESSED_MODES}")
+        _unit_float(self.addressed_wake_threshold, "decisions.addressed_wake_threshold")
+        _unit_float(self.addressed_followup_threshold, "decisions.addressed_followup_threshold")
 
 
 def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig:
@@ -425,7 +434,13 @@ def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig
             raise ValueError("decisions.local.url must not carry credentials (userinfo); use api_key_env")
         if not endpoint_is_private_capable(local):
             raise ValueError("decisions.local must be on the house network or set private_capable=true")
-    return DecisionsConfig(router=router, routes=routes, target_picker=target_picker, local=local)
+    addressed = raw.get("addressed", "log")
+    if not isinstance(addressed, str) or addressed not in _ADDRESSED_MODES:
+        raise ValueError(f"decisions.addressed must be one of {_ADDRESSED_MODES}")
+    wake_t = _unit_float(raw.get("addressed_wake_threshold", 0.05), "decisions.addressed_wake_threshold")
+    followup_t = _unit_float(raw.get("addressed_followup_threshold", 0.30), "decisions.addressed_followup_threshold")
+    return DecisionsConfig(router=router, routes=routes, target_picker=target_picker, local=local,
+                           addressed=addressed, addressed_wake_threshold=wake_t, addressed_followup_threshold=followup_t)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:

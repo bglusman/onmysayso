@@ -1,0 +1,30 @@
+{"id":1,"text":"turn off the kitchen lights","source":"wake","previous_reply":null,"addressed":true}
+{"id":2,"text":"what time is it","source":"wake","previous_reply":null,"addressed":true}
+{"id":3,"text":"set a timer for ten minutes","source":"wake","previous_reply":null,"addressed":true}
+{"id":4,"text":"will it rain tomorrow","source":"wake","previous_reply":null,"addressed":true}
+{"id":5,"text":"lock the back door","source":"wake","previous_reply":null,"addressed":true}
+{"id":6,"text":"dim the lamp to thirty percent","source":"wake","previous_reply":null,"addressed":true}
+{"id":7,"text":"what is on the calendar on friday","source":"wake","previous_reply":null,"addressed":true}
+{"id":8,"text":"play something quiet","source":"wake","previous_reply":null,"addressed":true}
+{"id":9,"text":"and the hallway too","source":"followup","previous_reply":"Okay, I turned off the kitchen lights.","addressed":true}
+{"id":10,"text":"make it five minutes instead","source":"followup","previous_reply":"Timer set for ten minutes.","addressed":true}
+{"id":11,"text":"how about on sunday","source":"followup","previous_reply":"Tomorrow looks clear and sunny with a high of 68.","addressed":true}
+{"id":12,"text":"yes please","source":"followup","previous_reply":"Would you like me to lock the front door as well?","addressed":true}
+{"id":13,"text":"a little warmer","source":"followup","previous_reply":"The living room thermostat is set to 67.","addressed":true}
+{"id":14,"text":"repeat that","source":"followup","previous_reply":"Step three: whisk in two eggs.","addressed":true}
+{"id":15,"text":"no thanks","source":"followup","previous_reply":"Should I add milk to the list?","addressed":true}
+{"id":16,"text":"did you see where I left my keys","source":"wake","previous_reply":null,"addressed":false}
+{"id":17,"text":"pass the salt please","source":"wake","previous_reply":null,"addressed":false}
+{"id":18,"text":"coming right up honey","source":"wake","previous_reply":null,"addressed":false}
+{"id":19,"text":"the game starts at eight on channel four","source":"wake","previous_reply":null,"addressed":false}
+{"id":20,"text":"I think we need to leave in twenty minutes","source":"wake","previous_reply":null,"addressed":false}
+{"id":21,"text":"did the dog already go out","source":"followup","previous_reply":"Okay, I turned off the kitchen lights.","addressed":false}
+{"id":22,"text":"watch out that pan is hot","source":"followup","previous_reply":"Timer set for ten minutes.","addressed":false}
+{"id":23,"text":"no I meant the blue jacket on the chair","source":"followup","previous_reply":"Tomorrow looks clear and sunny with a high of 68.","addressed":false}
+{"id":24,"text":"he literally scored from halfway down the field","source":"followup","previous_reply":"The living room thermostat is set to 67.","addressed":false}
+{"id":25,"text":"grab a napkin before you sit down","source":"followup","previous_reply":"Step three: whisk in two eggs.","addressed":false}
+{"id":26,"text":"tell your sister dinner is ready","source":"followup","previous_reply":"Okay, I turned off the kitchen lights.","addressed":false}
+{"id":27,"text":"we still have leftovers in the fridge","source":"followup","previous_reply":"Should I add milk to the list?","addressed":false}
+{"id":28,"text":"turn the page when you are done reading","source":"followup","previous_reply":"It is 7:15 PM.","addressed":false}
+{"id":29,"text":"I hate this commercial","source":"followup","previous_reply":"It is 7:15 PM.","addressed":false}
+{"id":30,"text":"what do you want for lunch tomorrow","source":"followup","previous_reply":"The timer is set for five minutes.","addressed":false}

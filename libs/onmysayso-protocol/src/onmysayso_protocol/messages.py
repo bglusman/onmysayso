@@ -30,6 +30,7 @@ UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 littl
 SPEAKER_METHODS = ("account", "voice", "both")
 SPEAKER_STATES = ("identified", "unknown")
 LISTENING_MODES = ("wake_word", "always")
+TURN_SOURCES = ("wake", "followup")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
@@ -281,6 +282,7 @@ class TurnStart:
     speaker: TurnSpeaker | None = None
     listening_mode: str | None = None  # gateway voice clients: the mode the call is in now (``always`` | ``wake_word``)
     reply_max_words: int | None = None  # voice clients: the most words the reply may take to speak (a ceiling, never a goal)
+    turn_source: str | None = None  # voice clients: ``wake`` (after wake word/button) | ``followup`` (open listen window)
     type: str = "turn.start"
 
 
@@ -375,6 +377,7 @@ class ReplyDone:
     reason: str = "complete"
     verbatim: bool | None = None  # True: a voice client speaks every word (a game ruling, a score, a correction)
     routed: bool | None = None  # set only on smoke checks: whether the decision router handled the turn
+    ignored: bool | None = None  # True: satellite speech judged not addressed to the assistant; stop follow-up listening
     type: str = "reply.done"
 
 
@@ -448,7 +451,8 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
                                "speaker": _opt(_speaker),
                                "listening_mode": _opt(_enum("listening_mode", LISTENING_MODES)),
-                               "reply_max_words": _opt(_int("reply_max_words", 5, 2000))}),
+                               "reply_max_words": _opt(_int("reply_max_words", 5, 2000)),
+                               "turn_source": _opt(_enum("turn_source", TURN_SOURCES))}),
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
     "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),
@@ -471,7 +475,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
-                               "verbatim": _opt(_bool("verbatim")), "routed": _opt(_bool("routed"))}),
+                               "verbatim": _opt(_bool("verbatim")), "routed": _opt(_bool("routed")),
+                               "ignored": _opt(_bool("ignored"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7))}),

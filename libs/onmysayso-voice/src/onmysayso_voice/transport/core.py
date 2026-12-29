@@ -1287,7 +1287,9 @@ class VoiceCore:
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
         access = replace(access_for(who.ceiling, voice), person=who.identity)
+        held_go_on = False
         if held is not None and held[1] > time.monotonic() and is_continue(text):
+            held_go_on = True
             if check is not None and (check.mixed or check.score is None or check.score < self._rest_min_score):
                 # Not clearly the speaker whose reply it was (a second voice at the same microphone saying "yes"): the
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
@@ -1320,6 +1322,9 @@ class VoiceCore:
                 kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
             if self._reply_target is not None:
                 kwargs["reply_max_words"] = self._reply_detail if detail else self._reply_target
+        if getattr(self._brain, "accepts_turn_source", False):  # a wake word, or follow-up listening with none
+            if not (engaged or held_go_on) and (src := getattr(transport, "turn_source", None) or verdict.kind) in ("wake", "followup"):
+                kwargs["turn_source"] = src
         early: _EarlyReply | None = None
         stream = self._stream_first and getattr(self._brain, "accepts_stream", False)
         interim = getattr(self._brain, "accepts_interim", False)
@@ -1348,6 +1353,9 @@ class VoiceCore:
         if not reply:
             if early is not None and early.first is not None:
                 await early.finish("")
+            if callable(take_ig := getattr(self._brain, "take_ignored", None)) and bool(take_ig(who.identity)):
+                self._gate.close_window(who.identity)
+                return "no_wake"
             self._arm_game_timer(transport, who.identity)
             return "no_reply"
         reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)

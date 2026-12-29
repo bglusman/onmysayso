@@ -61,6 +61,7 @@ from household.authority import (
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
     MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts, decide, unwrap_decision)
+from household.confirm import read_answer
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
@@ -81,7 +82,9 @@ from household.questions import (
 )
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
-from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, run_routed_skill
+from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, never_drop, run_routed_skill
+from onmysayso_voice.transport.reply_budget import is_continue
+from onmysayso_voice.transport.wake_gate import is_closer
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
 from household.socratic import (
@@ -159,12 +162,11 @@ class _AssistantAdapter:
         forgetting: ForgetRequest | None = None,
         speaker_voice: m.SpeakerVoice | None = None,
         mcp: TurnMcp | None = None,
-        skills: SkillRegistry | None = None,
-        skill_router: SkillRouter | None = None,
+        skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
+        turn_source: str | None = None, addressed_cfg: tuple[str, float, float] = ("off", 0.05, 0.30), ringing: bool = False,
     ) -> None:
-        self.mcp = mcp
-        self.skills = skills
-        self.skill_router = skill_router
+        self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
+        self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
@@ -232,6 +234,9 @@ class _TurnLog:
     about: tuple[str, ...] | None = None  # home devices it named or followed up on
     must_hear: bool = False  # the reply says that something failed: it is not cut to the word limit
     wait_line: str = ""  # said by the event loop while a tool ran, for the worker to tell the model
+    addressed: dict[str, Any] | None = None
+    addr_lock: threading.Lock = field(default_factory=threading.Lock)
+    addr_logged: bool = False
 
     @property
     def devices(self) -> tuple[str, ...] | None:
@@ -428,11 +433,53 @@ class HouseholdAgent(Agent):
                     "Cloud review is unavailable while this conversation holds private content."))
                 self.assistant.questions = game
                 review_notice, asked_review = game.keep_local()
-        if game is not None:
-            game.heard(command)
+        forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
+        mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
         # paused game has stopped already. "Stop the ..." is for the model: it is told what runs, and can stop it.
         busy = (game is not None and game.active()) or (socratic is not None and socratic.active)
+        if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30)))[0] in ("log", "on")
+                and (raw_src := getattr(self.assistant, "turn_source", None)) is not None and raw_src != "engaged"
+                and (addr_router := getattr(self.assistant, "skill_router", None)) is not None
+                and not getattr(self.assistant, "ringing", False)
+                and not busy
+                and not (forgetting is not None and forgetting._before is not None)
+                and not (mcp is not None and mcp.awaits)
+                and not never_drop(command) and not is_stop(command) and not is_closer(command)):
+            prev_reply = next((e.text for e in reversed(self.memory.recent(policy_viewer)) if e.kind == "assistant" and e.text and not e.no_store), None)
+            asked = prev_reply is not None and prev_reply.rstrip().endswith("?")
+            if not (asked and (read_answer(command) is not None or is_continue(command))):
+                src = "followup" if raw_src == "followup" else "wake"
+                # The assistant's own question may be answered in any words: as strict then as after a wake word.
+                thresh = addr_cfg[2] if src == "followup" and not asked else addr_cfg[1]
+                is_binary = bool(getattr(addr_router, "addressed_is_binary", lambda _d: False)(decision))
+
+                def _judge(*, sync: bool) -> dict[str, Any] | None:
+                    addr_t0 = time.perf_counter()
+                    prob = addr_router.addressed(command, turn_source=src, previous_reply=prev_reply, decision=decision,
+                                                 cancel=cancel if sync else None,
+                                                 remaining_s=(t0 + deadline_s - time.perf_counter()) if sync else None)
+                    elapsed_ms = (time.perf_counter() - addr_t0) * 1000
+                    if prob is None:
+                        return None
+                    drop = prob < thresh
+                    verdict = {"p": round(prob, 4), "src": src, "mode": addr_cfg[0],
+                               "ignored": addr_cfg[0] == "on" and drop and not is_binary, "would_ignore": drop,
+                               **({"binary": True} if is_binary else {})}
+                    with turn_log.addr_lock:
+                        if not turn_log.addr_logged:
+                            turn_log.ms["addressed"], turn_log.addressed = elapsed_ms, verdict
+                        else:
+                            log.info("core_addressed %s", json.dumps({"version": 1, "ms": round(elapsed_ms, 3), "addressed": verdict}, separators=(",", ":"), sort_keys=True))
+                    return verdict
+
+                if addr_cfg[0] == "log":
+                    threading.Thread(target=_judge, kwargs={"sync": False}, daemon=True, name="addressed-log").start()
+                elif (verdict := _judge(sync=True)) is not None and verdict["ignored"]:
+                    turn_log.route["via"], turn_log.route["tools"] = "ignored", []
+                    return
+        if game is not None:
+            game.heard(command)
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         if prog is not None and prog.running():
             halted = None if busy else prog.stop_asked(command, timers=bool(self.assistant.timers.remaining()))
@@ -499,7 +546,6 @@ class HouseholdAgent(Agent):
         home: HomeTool | None = getattr(self.assistant, "home", None)
         media: MediaTool | None = getattr(self.assistant, "media", None)
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
-        mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         skills_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
@@ -515,7 +561,6 @@ class HouseholdAgent(Agent):
                 return
         if cancel.is_set():
             raise TurnCancelled("turn cancelled")
-        forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
         voice: m.SpeakerVoice | None = getattr(self.assistant, "speaker_voice", None)
         was_private_before = bool(
             forgetting is not None
@@ -1176,12 +1221,14 @@ class HouseholdBrain:
                 if ann_mode != AnnounceMode.WS_ONLY and ann_cfg.targets.configured
                 else None
             )
+        self._alerts: dict[str, float] = {}
         self.timers = PersistentTimerScheduler(
             cfg.state_dir / "timers.sqlite",
             time_scale=cfg.time_scale,
             mode=ann_mode,
             announcer=announcer,
             late_after_s=late_after_s,
+            on_alert=lambda dev: self._alerts.__setitem__(dev, time.monotonic()),
         )
 
         request_dir = cfg.state_dir / DIR_NAME
@@ -1248,13 +1295,26 @@ class HouseholdBrain:
         self._skill_router: SkillRouter | None = None
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
+        self._log_addressed_status(cfg)
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}
         self._wait_lines = itertools.count()  # takes the wait lines in turn
         self._verbatim: dict[tuple[str, str], None] = {}  # turn ids whose reply a voice client must speak whole (game rulings, corrections), bounded
         self._smoke_routed: dict[tuple[str, str], bool] = {}  # smoke turn ids -> whether decision router handled the turn
+        self._ignored: dict[tuple[str, str], None] = {}  # satellite turn ids judged not addressed
         self._demotions = DemotionLedger(cfg.state_dir / "gateway-demotions.sqlite")
+
+    def _log_addressed_status(self, cfg: HouseholdConfig) -> None:
+        dec = cfg.decisions
+        if dec.addressed == "off":
+            log.info("addressed check: off; all voice turns are answered")
+        elif self._skill_router is None:
+            log.warning("addressed check: %s configured but no decision backend available; all voice turns will be answered", dec.addressed)
+        else:
+            log.info("addressed check: %s (wake<%.2f, followup<%.2f)", dec.addressed, dec.addressed_wake_threshold, dec.addressed_followup_threshold)
+            if dec.addressed == "on" and (getattr(self._skill_router.client, "binary_noul", False) or getattr(self._skill_router.local_client, "binary_noul", False)):
+                log.warning("addressed check: on, but binary backend gives no real probability; recording instead of dropping on it")
 
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
@@ -1568,6 +1628,10 @@ class HouseholdBrain:
         """For smoke checks: whether the decision router handled this completed turn."""
         return self._smoke_routed.pop((account or "", turn_id), None)
 
+    def take_ignored(self, account: str | None, turn_id: str) -> bool:
+        """True once if this satellite turn was judged not addressed to the assistant."""
+        return self._ignored.pop((account or "", turn_id), 0) is None
+
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.get(id(conn))
         own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
@@ -1683,6 +1747,7 @@ class HouseholdBrain:
         privacy_hint: str | None = None,
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
+        turn_source: str | None = None,
     ) -> AsyncIterator[str]:
         """Run one household turn in a worker thread, streaming deltas within ``turn_deadline_s``."""
         request_started = time.perf_counter()
@@ -1907,6 +1972,9 @@ class HouseholdBrain:
             speaker_voice=voice,
             skills=self._skills,
             skill_router=self._skill_router,
+            turn_source=turn_source if rec is not None and rec.gateway else None,
+            addressed_cfg=(self._cfg.decisions.addressed, self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold),
+            ringing=device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0,
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
@@ -2097,7 +2165,7 @@ class HouseholdBrain:
                     sleeping = True
                 elif kind == "done":
                     finished = True
-                    outcome = "complete"
+                    outcome = "ignored" if (turn_log.addressed or {}).get("ignored") else "complete"
                     break
                 elif kind == "error":
                     finished = True
@@ -2108,18 +2176,22 @@ class HouseholdBrain:
             raise
         finally:
             # Keep this record free of utterances, identities, tool arguments and memory content.
-            timings = {key: round(value, 3) for key, value in turn_log.ms.items()
-                       if key in ("first_token", "home_read", "classify", "router") or (key.startswith(("llm_step", "tool_step"))
-                                                   and key.partition("step")[2].isdigit())}
+            with turn_log.addr_lock:
+                turn_log.addr_logged = True
+                addr_rec = turn_log.addressed
+                timings = {key: round(value, 3) for key, value in turn_log.ms.items()
+                           if key in ("first_token", "home_read", "classify", "router", "addressed") or (key.startswith(("llm_step", "tool_step"))
+                                                       and key.partition("step")[2].isdigit())}
             timings["policy_setup"] = round((turn_started - request_started) * 1000, 3)
             timings["core_total"] = round((time.perf_counter() - turn_started) * 1000, 3)
             if first_delta_ms is not None:
                 timings["first_delta"] = round(first_delta_ms, 3)
             turn_log.mark("response_end")
             route = turn_log.how_answered()
-            log.info("core_turn %s", json.dumps({"version": 1, "outcome": outcome, "ms": timings, "route": route,
-                                                "timestamps_ms": {k: round(v, 3) for k, v in turn_log.timestamps.items()}},
-                                                separators=(",", ":"), sort_keys=True))
+            record = {"version": 1, "outcome": outcome, "ms": timings, "route": route,
+                      "timestamps_ms": {k: round(v, 3) for k, v in turn_log.timestamps.items()},
+                      **({"addressed": addr_rec} if addr_rec is not None else {})}
+            log.info("core_turn %s", json.dumps(record, separators=(",", ":"), sort_keys=True))
             if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
                 turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
@@ -2142,7 +2214,8 @@ class HouseholdBrain:
             if mem_keep.write_request_log and self._request_log is not None and cancel.trace is not None and still_valid():
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
-                                        tools=route["tools"], via=route["via"])
+                                        tools=route["tools"], via=route["via"],
+                                        **({"addressed": addr_rec} if addr_rec is not None else {}))
             state.active_program_keys.discard(prog_key)
             self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.
@@ -2165,6 +2238,12 @@ class HouseholdBrain:
                 await asyncio.to_thread(worker.join, 0.15)
 
         # Commit dialogue state only after a completed turn, on the event loop.
+        if outcome == "ignored":
+            if still_valid():
+                self._ignored[(acct or "", turn_id)] = None
+                if len(self._ignored) > 64:
+                    self._ignored.pop(next(iter(self._ignored)))
+            return
         if socratic_session is not None and still_valid() and not cancel.is_set():
             if turn_log.socratic_action is not None:
                 socratic_session.turn(on=turn_log.socratic_action == "start", pause=turn_log.socratic_named)

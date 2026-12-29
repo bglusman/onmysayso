@@ -137,6 +137,8 @@ class _CoreClient:
         self._done_verbatim = False
         self.last_routed: bool | None = None  # on smoke checks: whether the decision router handled the last turn
         self._done_routed: bool | None = None
+        self.last_ignored = False  # the last completed turn was judged not addressed; stop follow-up listening
+        self._done_ignored = False
 
     @property
     def last_turn_id(self) -> str | None:
@@ -366,6 +368,8 @@ class _CoreClient:
                     self._done_verbatim = True
                 if isinstance(data.get("routed"), bool):
                     self._done_routed = data["routed"]
+                if data.get("ignored") is True:
+                    self._done_ignored = True
                 self._turn_q.put_nowait(data)
             return True
         if mtype == "notify":
@@ -421,6 +425,7 @@ class _CoreClient:
 
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
+                   turn_source: str | None = None,
                    known_by: KnownBy | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None) -> str:
@@ -464,11 +469,13 @@ class _CoreClient:
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
                                       listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                      privacy_hint=self._limit)
+                                      turn_source=turn_source, privacy_hint=self._limit)
             self._done_verbatim = False
             self.last_verbatim = False
             self._done_routed = None
             self.last_routed = None
+            self._done_ignored = False
+            self.last_ignored = False
 
             turn_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             self._active_turn_id = turn_id
@@ -515,6 +522,7 @@ class _CoreClient:
                         if reason == "complete":
                             self.last_verbatim = self._done_verbatim
                             self.last_routed = self._done_routed
+                            self.last_ignored = self._done_ignored
                             if self._listening_frame is not None and self._listening_frame[0] == turn_id:
                                 self.listening_request = self._listening_frame[1]
                             # A completed game turn can deliberately contain no reply.text:
@@ -590,6 +598,7 @@ class CoreBrain:
     accepts_check = True
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
     accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
+    accepts_turn_source = True  # reply() takes ``turn_source``: "wake" or "followup"
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
 
@@ -693,6 +702,14 @@ class CoreBrain:
         flag, client.last_verbatim = client.last_verbatim, False
         return flag
 
+    def take_ignored(self, identity: str) -> bool:
+        """True once if the account's last turn was judged not addressed to the assistant."""
+        client = self._clients.get(identity.strip().lower())
+        if client is None:
+            return False
+        flag, client.last_ignored = client.last_ignored, False
+        return flag
+
     def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
         return self._last_turns.get(identity.strip().lower())
 
@@ -705,6 +722,7 @@ class CoreBrain:
         check: TurnCheck | None = None,
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
+        turn_source: str | None = None,
         known_by: KnownBy | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
@@ -722,7 +740,8 @@ class CoreBrain:
         client._listening_frame = None
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                    known_by=known_by, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    turn_source=turn_source, known_by=known_by, limit=_limit_for(access),
+                                    on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)

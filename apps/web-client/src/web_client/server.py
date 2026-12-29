@@ -362,7 +362,7 @@ class Connection:
         if msg.input == "text":
             assert msg.text is not None
             self.start_reply(msg.turn_id, msg.text, msg.privacy_hint, speaker=speaker,
-                             voice=(msg.listening_mode, msg.reply_max_words))
+                             voice=(msg.listening_mode, msg.reply_max_words, msg.turn_source))
             return
         if msg.input == "game_timeout":
             self.start_reply(msg.turn_id, "", msg.privacy_hint, speaker=speaker, game_timeout=True)
@@ -440,7 +440,7 @@ class Connection:
         already_moded: bool = False,
         speaker: m.TurnSpeaker | None = None,
         game_timeout: bool = False,
-        voice: tuple[str | None, int | None] = (None, None),
+        voice: tuple[str | None, int | None, str | None] = (None, None, None),
     ) -> None:
         self.reply_turn = turn_id
         self.reply_task = asyncio.create_task(
@@ -454,7 +454,7 @@ class Connection:
         already_moded: bool,
         speaker: m.TurnSpeaker | None = None,
         game_timeout: bool = False,
-        voice: tuple[str | None, int | None] = (None, None),
+        voice: tuple[str | None, int | None, str | None] = (None, None, None),
     ) -> None:
         if self.cfg.brain is not None:
             if game_timeout:
@@ -524,7 +524,7 @@ class Connection:
         hint: str | None,
         already_moded: bool,
         speaker: m.TurnSpeaker | None = None,
-        voice: tuple[str | None, int | None] = (None, None),
+        voice: tuple[str | None, int | None, str | None] = (None, None, None),
     ) -> None:
         assert self.device is not None and self.cfg.brain is not None
         try:
@@ -544,6 +544,8 @@ class Connection:
                     extra["listening_mode"] = voice[0]
                 if voice[1] is not None:
                     extra["reply_max_words"] = voice[1]
+                if voice[2] is not None:
+                    extra["turn_source"] = voice[2]
             stream = self.cfg.brain.reply(
                 conn=self, device=self.device, turn_id=turn_id, text=text,
                 mode=mode, guest=guest, child=child, **extra,
@@ -559,11 +561,13 @@ class Connection:
             self.reply_turn = None  # free before the client can see reply.done and start the next turn
             verbatim = getattr(self.cfg.brain, "take_verbatim", None)
             take_routed = getattr(self.cfg.brain, "take_routed", None) if self.smoke else None
+            take_ignored = getattr(self.cfg.brain, "take_ignored", None)
             acct = speaker.account if speaker is not None else None
             await self.send_msg(m.ReplyDone(
                 turn_id, "complete",
                 verbatim=True if verbatim and verbatim(acct, turn_id) else None,
                 routed=take_routed(acct, turn_id) if take_routed else None,
+                ignored=True if take_ignored and take_ignored(acct, turn_id) else None,
             ))
         except (asyncio.CancelledError, ConnectionError):
             raise

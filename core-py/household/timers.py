@@ -123,7 +123,9 @@ class PersistentTimerScheduler:
         late_after_s: float = DEFAULT_LATE_AFTER_S,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         backoff_fn: Callable[[int], float] | None = None,
+        on_alert: Callable[[str], None] | None = None,
     ) -> None:
+        self._on_alert = on_alert
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.time_scale = time_scale
@@ -629,6 +631,8 @@ class PersistentTimerScheduler:
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("timer notify delivery failed timer=%d device=%s", tid, device_id)
                 self.unregister_connection(device_id, target)
+        if ok and self._on_alert is not None:
+            self._on_alert(device_id)
         return ok
 
     async def _deliver_ha(
@@ -644,10 +648,13 @@ class PersistentTimerScheduler:
             return False
         text = announcement("" if quiet else label, late=late)
         try:
-            return bool(await asyncio.to_thread(self._announcer, text))
+            announced = bool(await asyncio.to_thread(self._announcer, text))
         except Exception as exc:  # noqa: BLE001 - retry via un-claim; log IDs and error type only
             log.warning("timer ha delivery failed timer=%d device=%s err=%s", tid, device_id, type(exc).__name__)
             return False
+        if announced and self._on_alert is not None:  # ringing, however it was announced
+            self._on_alert(device_id)
+        return announced
 
     def _peek(self, tid: int) -> tuple[str, float, str] | None:
         with self._db_lock:

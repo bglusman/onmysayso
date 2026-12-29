@@ -91,6 +91,11 @@ class EspTransport(Transport):
         self.outcome: str | None = None  # how the last turn ended, as the voice loop names it
         self._reopening: asyncio.Task[None] | None = None
 
+    @property
+    def turn_source(self) -> str:
+        """Whether this utterance followed a wake word/button press or follow-up listening."""
+        return "wake" if self._asked else "followup"
+
     # -- Transport ---------------------------------------------------------------------------------------------------------
     async def join(self) -> None:
         self._runner = asyncio.create_task(self.device.run(self))

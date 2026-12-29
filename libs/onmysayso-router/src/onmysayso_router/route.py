@@ -472,6 +472,8 @@ class OpenAISmallLLMRouter(SmallLLMRouter):
 class OpenAIChoiceClient:
     """OpenAI-compatible multiple-choice client matching ``SkillRouter``'s ``choose`` interface."""
 
+    binary_noul = True  # systemone answers booleans mapped to 0.0/1.0, not real probabilities
+
     def __init__(self, url: str, model: str, api_key: str | None = None, *, timeout: float = 2.0,
                  headers: Mapping[str, str] | None = None, body: Mapping[str, Any] | None = None) -> None:
         base = url.strip().rstrip("/")
@@ -484,23 +486,9 @@ class OpenAIChoiceClient:
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._body = dict(body or {})
 
-    def choose(self, model: str, state: str, instructions: str,
-               options: dict[str, str]) -> tuple[dict[str, float], None, float]:
-        del model
-        opts = "\n".join(f"- {k}: {v}" for k, v in options.items())
-        body: dict[str, Any] = {
-            "model": self.model, "stream": False, "temperature": 0, "max_tokens": 100,
-            "messages": [{"role": "system", "content": f'{instructions}\nOptions:\n{opts}\nReply with JSON only: {{"choice": "<option>"}}'},
-                         {"role": "user", "content": state}],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "choice", "schema": {
-                "type": "object", "properties": {"choice": {"type": "string", "enum": list(options)}}, "required": ["choice"]}}},
-            "reasoning_effort": "off", "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": False},
-        }
-        req = urllib.request.Request(
-            f"{self.base}/v1/chat/completions",
-            data=json.dumps({k: v for k, v in {**body, **self._body}.items() if v is not None}).encode("utf-8"),
-            headers=self._headers, method="POST",
-        )
+    def _post_json(self, body: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        req = urllib.request.Request(f"{self.base}/v1/chat/completions", headers=self._headers, method="POST",
+            data=json.dumps({k: v for k, v in {**body, **self._body}.items() if v is not None}).encode("utf-8"))
         t0 = time.perf_counter()
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -510,10 +498,39 @@ class OpenAIChoiceClient:
         content = str(raw["choices"][0]["message"]["content"] or "").strip()
         if content.startswith("```"):
             content = content.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        picked = json.loads(content).get("choice")
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("expected JSON object from local decision endpoint")
+        return parsed, (time.perf_counter() - t0) * 1000
+
+    def _ask_schema(self, system: str, state: str, name: str, props: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        return self._post_json({
+            "model": self.model, "stream": False, "temperature": 0, "max_tokens": 100,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": state}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": {
+                "type": "object", "properties": props, "required": list(props)}}},
+            "reasoning_effort": "off", "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": False},
+        })
+
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model
+        opts = "\n".join(f"- {k}: {v}" for k, v in options.items())
+        parsed, ms = self._ask_schema(f'{instructions}\nOptions:\n{opts}\nReply with JSON only: {{"choice": "<option>"}}',
+                                      state, "choice", {"choice": {"type": "string", "enum": list(options)}})
+        picked = parsed.get("choice")
         if not isinstance(picked, str) or picked not in options:
             raise ValueError(f"invalid choice {picked!r}")
-        return {k: (1.0 if k == picked else 0.0) for k in options}, None, (time.perf_counter() - t0) * 1000
+        return {k: (1.0 if k == picked else 0.0) for k in options}, None, ms
+
+    def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        """OpenAI-compatible yes/no ``noul`` adapter matching ``OpenCodeGo.systemone``."""
+        del model
+        qs = "\n".join(f"- {k}: {v}" for k, v in questions.items())
+        parsed, ms = self._ask_schema(f"Answer each yes/no question as JSON booleans.\n{qs}", state, "noul",
+                                      {k: {"type": "boolean"} for k in questions})
+        if bad := [k for k in questions if not isinstance(parsed.get(k), bool)]:
+            raise ValueError(f"invalid noul answer for {bad[0]!r}: {parsed.get(bad[0])!r}")
+        return {k: (1.0 if parsed[k] else 0.0) for k in questions}, None, ms
 
 
 # ---------------------------------------------------------------- backend: jev_api

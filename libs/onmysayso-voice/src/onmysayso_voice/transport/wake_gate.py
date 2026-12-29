@@ -168,6 +168,7 @@ class GateDecision:
 
     action: Action
     text: str = ""
+    kind: Literal["wake", "followup", "engaged"] | None = None
 
 
 class WakeGate:
@@ -183,6 +184,7 @@ class WakeGate:
         self._mode, self._idle_s, self._ack, self._close_ack, self._clock = mode, idle_s, ack, close_ack, clock
         self.switchable = switchable
         self._open_until: dict[str, float] = {}
+        self._after_bare_wake: set[str] = set()  # per speaker: the next admitted utterance counts as "wake"
         self.counts = {"wakes": 0, "bare_wakes": 0, "ignored": 0, "followups": 0, "closed_by_request": 0,
                        "closed_by_timeout": 0, "mode_changes": 0}
 
@@ -202,6 +204,7 @@ class WakeGate:
         self._mode = mode
         if changed:  # asking for the mode the call is already in must not close anyone else's conversation
             self._open_until.clear()
+            self._after_bare_wake.clear()
         if mode == WAKE_WORD and identity is not None:
             self._open_until[identity] = self._clock() + self._idle_s
         self.counts["mode_changes"] += changed
@@ -217,10 +220,15 @@ class WakeGate:
         """The conversation at one microphone goes on with another person."""
         if old in self._open_until:
             self._open_until[new] = max(self._open_until.get(new, 0.0), self._open_until[old])
+        if old in self._after_bare_wake:
+            self._after_bare_wake.add(new)
+            if old != new:
+                self._after_bare_wake.discard(old)
 
     def close_window(self, identity: str) -> None:
         """End ``identity``'s conversation without a word (they muted their microphone): the phrase is needed again."""
         self._open_until.pop(identity, None)
+        self._after_bare_wake.discard(identity)
 
     def touch(self, identity: str) -> None:
         """Activity (a reply was heard): an open window restarts its idle timer, so a long answer cannot eat it."""
@@ -246,8 +254,9 @@ class WakeGate:
         if engaged:
             match = self._detector.detect(text, pcm)
             self._open_until[identity] = self._clock() + self._idle_s
+            self._after_bare_wake.discard(identity)
             self.counts["followups"] += 1
-            return GateDecision("pass", match.command if match is not None and match.command else text)
+            return GateDecision("pass", match.command if match is not None and match.command else text, kind="engaged")
         now = self._clock()
         match = self._detector.detect(text, pcm)
         if match is not None:
@@ -256,16 +265,23 @@ class WakeGate:
                 # "Librarian, that's all": the phrase plus a goodbye ends the conversation. A bare "stop" after the
                 # phrase still goes to the core, where it stops a game or an answer.
                 self._open_until.pop(identity, None)
+                self._after_bare_wake.discard(identity)
                 self.counts["closed_by_request"] += 1
                 self._log("close")
                 return GateDecision("closed", self._close_ack)
             self._open_until[identity] = now + self._idle_s
             bare = not match.command
+            if bare:
+                self._after_bare_wake.add(identity)
+            else:
+                self._after_bare_wake.discard(identity)
             self.counts["bare_wakes"] += bare
             self._log("wake", bare=bare)
-            return GateDecision("ack", self._ack) if bare else GateDecision("pass", match.command)
+            return GateDecision("ack", self._ack, kind="wake") if bare else GateDecision("pass", match.command, kind="wake")
         until = self._open_until.get(identity)
         if until is not None and until > now:
+            after_bare = identity in self._after_bare_wake
+            self._after_bare_wake.discard(identity)
             if is_closer(text):
                 del self._open_until[identity]
                 self.counts["closed_by_request"] += 1
@@ -273,9 +289,10 @@ class WakeGate:
                 return GateDecision("closed", self._close_ack)
             self._open_until[identity] = now + self._idle_s
             self.counts["followups"] += 1
-            return GateDecision("pass", text)
+            return GateDecision("pass", text, kind="wake" if after_bare else "followup")
         if until is not None:
             del self._open_until[identity]
+            self._after_bare_wake.discard(identity)
             self.counts["closed_by_timeout"] += 1
             self._log("timeout")
         self.counts["ignored"] += 1
