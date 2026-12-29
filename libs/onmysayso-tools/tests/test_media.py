@@ -9,7 +9,7 @@ import pytest
 
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_media, http_reason
-from onmysayso_tools.media import REFUSED_BOOK, MediaConfig, MediaTool
+from onmysayso_tools.media import REFUSED_BOOK, MediaConfig, MediaTool, TvSource, parse_tv
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Untried
 
 SOUNDBAR = "media_player.test_bar"
@@ -802,6 +802,218 @@ def test_a_soundbar_left_on_the_tv_input_with_nothing_arriving_is_free(arriving,
     assert ("line input" not in said) is plays and bool(ha.posts) is plays
 
 
+class _TvHA(FakeHA):
+    """FakeHA that tracks state reads and can raise errors (such as 404) for specific entities."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state_reads: list[str] = []
+        self.errors: dict[str, Exception] = {}
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        if method == "GET" and path.startswith("/api/states/"):
+            ent = path.rsplit("/", 1)[-1]
+            self.state_reads.append(ent)
+            if ent in self.errors:
+                raise self.errors[ent]
+            return self.states[ent] if ent in self.states else {"state": "idle", "attributes": {}}
+        return super()._req(method, path, body)
+
+
+TV_PLAYER = "media_player.test_tv"
+TV_SENSOR = "sensor.test_arc_audio_input_format"
+GUESSED_SENSOR = "sensor." + SOUNDBAR.split(".")[1] + "_audio_input_format"
+
+
+@pytest.mark.parametrize("tv_state", ["paused", "idle", "standby", "off"])
+def test_tv_player_free_states_allow_music_even_with_constant_pcm_sensor(tv_state: str) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": tv_state, "attributes": {}}
+    ha.states[TV_SENSOR] = {"state": "Linear PCM 2.0", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert isinstance(out, Changed) and out == "Playing Miles Davis on the living room speaker."
+    assert TV_PLAYER in ha.state_reads and ha.posts
+
+
+@pytest.mark.parametrize("arriving", ["Dolby Digital Plus 5.1", "Dolby Atmos (TrueHD)", "unavailable", HaError("GET: 500", "boom", status=500)])
+@pytest.mark.parametrize("tv_state", ["paused", "off"])
+def test_something_else_playing_through_the_tv_keeps_the_speaker(tv_state: str, arriving: Any) -> None:
+    """A console on the same TV: the named box is off, but a compressed signal still arrives."""
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": tv_state, "attributes": {}}
+    if isinstance(arriving, Exception):
+        ha.errors[TV_SENSOR] = arriving
+    else:
+        ha.states[TV_SENSOR] = {"state": arriving, "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Failed and ha.posts == []
+
+
+@pytest.mark.parametrize("tv_state", ["playing", "buffering"])
+def test_tv_player_active_states_refuse_even_if_input_sensor_says_no_input(tv_state: str) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": tv_state, "attributes": {}}
+    ha.states[TV_SENSOR] = {"state": "No input connected", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Failed and "TV or line input" in out and ha.posts == []
+    assert TV_SENSOR not in ha.state_reads
+
+
+def test_tv_player_on_without_input_sensor_is_in_use() -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": "on", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Failed and "TV or line input" in out and ha.posts == []
+
+
+@pytest.mark.parametrize(("arriving", "plays"), [
+    ("No input connected", True),
+    ("Dolby Digital Plus 5.1", False),
+    ("unavailable", False),
+    (HaError("GET: 404", "not found", status=404), False),
+    (HaError("GET: 500", "boom", status=500), False),
+    (AllowlistError("nope"), False),
+])
+def test_tv_player_on_with_input_sensor_defers_to_sensor(arriving: Any, plays: bool) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": "on", "attributes": {}}
+    if isinstance(arriving, Exception):
+        ha.errors[TV_SENSOR] = arriving
+    else:
+        ha.states[TV_SENSOR] = {"state": arriving, "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert isinstance(out, Changed) is plays and bool(ha.posts) is plays
+    if not plays:
+        assert type(out) is Failed and "TV or line input" in out
+
+
+@pytest.mark.parametrize("bad", [
+    {"state": "unavailable", "attributes": {}},
+    {"state": "unknown", "attributes": {}},
+    {"state": "", "attributes": {}},
+    {"state": "surprise", "attributes": {}},
+    "not-a-dict",
+    HaError("GET: 404", "not found", status=404),
+    HaError("GET: 500", "boom", status=500),
+    AllowlistError("nope"),
+])
+def test_tv_player_unreadable_or_unavailable_is_in_use(bad: Any) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    if isinstance(bad, Exception):
+        ha.errors[TV_PLAYER] = bad
+    else:
+        ha.states[TV_PLAYER] = bad  # type: ignore[assignment]
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Failed and "TV or line input" in out and ha.posts == []
+    assert TV_SENSOR not in ha.state_reads
+
+
+@pytest.mark.parametrize(("arriving", "plays"), [
+    ("No input connected", True),
+    ("Dolby Digital Plus 5.1", False),
+    (HaError("GET: 404", "not found", status=404), False),
+    (HaError("GET: 500", "boom", status=500), False),
+])
+def test_tv_input_sensor_without_player_replaces_guessed_name(arriving: Any, plays: bool) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    if isinstance(arriving, Exception):
+        ha.errors[TV_SENSOR] = arriving
+    else:
+        ha.states[TV_SENSOR] = {"state": arriving, "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(input_sensor=TV_SENSOR)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert isinstance(out, Changed) is plays and bool(ha.posts) is plays
+    assert TV_SENSOR in ha.state_reads and GUESSED_SENSOR not in ha.state_reads
+    if not plays:
+        assert type(out) is Failed and "TV or line input" in out
+
+
+def test_missing_guessed_sensor_reports_missing_tv_setting_not_tv_playing() -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.errors[GUESSED_SENSOR] = HaError("GET: 404", "Home Assistant does not know that request", status=404)
+    t, _ = tool(ha)
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Untried and "media.tv" in out and "media.tv" in out.said
+    assert "line input" not in out and "playing from a TV" not in out
+    assert SOUNDBAR not in out and GUESSED_SENSOR not in out and GUESSED_SENSOR not in out.said
+    assert ha.posts == []
+    # A transient error (non-404) on the guessed sensor still refuses as TV or line input.
+    ha.errors[GUESSED_SENSOR] = HaError("GET: 500", "Home Assistant hit an internal error", status=500)
+    out2 = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out2) is Failed and "TV or line input" in out2 and ha.posts == []
+
+
+@pytest.mark.parametrize("attrs", [{"source": "HDMI"}, {"source": "Line In"}, {"source": "Optical"}, {"source": "HDMI", "app_name": "TV"}])
+def test_non_tv_line_input_stays_somebody_elses_even_when_tv_is_off(attrs: dict[str, str]) -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": attrs}
+    ha.states[TV_PLAYER] = {"state": "off", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER)})
+    out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
+    assert type(out) is Failed and "TV or line input" in out and ha.posts == []
+    assert TV_PLAYER not in ha.state_reads
+
+
+def test_stop_pause_volume_and_now_playing_follow_tv_state_as_today() -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV", "volume_level": 0.3, "media_title": "TV"}}
+    ha.states[TV_PLAYER] = {"state": "playing", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER)})
+    for args in ({"action": "stop"}, {"action": "pause"}, {"action": "volume", "level": 20}):
+        out = t.run(args)
+        assert type(out) is Failed and "TV or line input" in out
+    assert ha.posts == []
+    assert "playing: TV" in t.run({"action": "now_playing"})
+    ha.states[TV_PLAYER] = {"state": "paused", "attributes": {}}
+    assert isinstance(t.run({"action": "stop"}), Changed)
+    assert isinstance(t.run({"action": "pause"}), Changed)
+    assert isinstance(t.run({"action": "volume", "level": 20}), Changed)
+    assert [p.rsplit("/", 1)[-1] for p, _ in ha.posts] == ["media_stop", "media_pause", "volume_set"]
+
+
+def test_tv_config_and_parser_validate_entries() -> None:
+    assert parse_tv(None) == {}
+    assert parse_tv({"Living Room": {"player": TV_PLAYER}}) == {"living room": TvSource(player=TV_PLAYER)}
+    assert parse_tv({"living room": {"input_sensor": TV_SENSOR}}) == {"living room": TvSource(input_sensor=TV_SENSOR)}
+    assert parse_tv({"living room": {"player": TV_PLAYER, "input_sensor": TV_SENSOR}}) == {
+        "living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)}
+    assert parse_tv({"living room": {"player": None, "input_sensor": TV_SENSOR}}) == {
+        "living room": TvSource(input_sensor=TV_SENSOR)}
+    for bad_tv in (
+        [],
+        {"living room": "media_player.x"},
+        {"living room": {}},
+        {"living room": {"player": None, "input_sensor": None}},
+        {"living room": {"player": TV_PLAYER, "extra": 1}},
+        {"living room": {"player": 123}},
+        {"living room": {"input_sensor": ""}},
+        {"living room": {"player": "light.tv"}},
+        {"living room": {"input_sensor": "media_player.tv"}},
+        {"living room": {"player": "media_player.TV"}},
+        {"Living Room": {"player": TV_PLAYER}, "living room": {"input_sensor": TV_SENSOR}},
+    ):
+        with pytest.raises(ValueError):
+            parse_tv(bad_tv)
+    with pytest.raises(ValueError):
+        cfg(tv={"attic": TvSource(player=TV_PLAYER)})
+    with pytest.raises(ValueError):
+        cfg(tv={"living room": {"player": TV_PLAYER}})  # type: ignore[dict-item]
+
+
 def test_a_stream_that_needs_a_login_is_replaced_by_the_sessions_own_address_for_players():
     client = AbsClient("http://abs.invalid:13378", "t", "lib1")
     client._call = lambda *a, **k: {"id": "0f8fad5b-d9cb-469f-a165-70867728950e", "currentTime": 4000, "audioTracks": [
@@ -834,3 +1046,38 @@ def test_titles_and_names_in_other_scripts_are_not_merged(query: str, other: str
     from onmysayso_tools.spotify import matches_name
 
     assert _plain(query) != _plain(other) and not matches_name(query, other) and matches_name(query, query)
+
+
+def test_each_room_is_judged_by_its_own_tv() -> None:
+    ha = _TvHA()
+    for speaker in (SOUNDBAR, KITCHEN):
+        ha.states[speaker] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER], ha.states["media_player.test_tv_2"] = {"state": "off", "attributes": {}}, {"state": "playing", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER), "kitchen": TvSource(player="media_player.test_tv_2")})
+    ask = {"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"}
+    assert type(t.run(ask | {"room": "kitchen"})) is Failed and ha.posts == []
+    assert isinstance(t.run(ask | {"room": "living room"}), Changed)
+
+
+@pytest.mark.parametrize("source", [TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR), TvSource(input_sensor=TV_SENSOR)])
+def test_plain_pcm_is_somebody_watching_unless_the_named_player_is_known_to_be_free(source: TvSource) -> None:
+    """Without a player that says otherwise ("on" says nothing more), any signal means that the TV is in use."""
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[TV_PLAYER] = {"state": "on", "attributes": {}}
+    ask = {"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"}
+    for signal in ("Linear PCM 2.0", "Dolby Multichannel PCM 5.1"):
+        ha.states[TV_SENSOR] = {"state": signal, "attributes": {}}
+        t, _ = tool(ha, tv={"living room": source})
+        assert type(t.run(ask)) is Failed and ha.posts == [], signal
+    ha.states[TV_PLAYER] = {"state": "paused", "attributes": {}}
+    t, _ = tool(ha, tv={"living room": TvSource(player=TV_PLAYER, input_sensor=TV_SENSOR)})
+    assert isinstance(t.run(ask), Changed)  # both spellings of PCM: the last one here, "Linear PCM" above
+
+
+def test_plain_pcm_on_the_guessed_sensor_is_somebody_watching() -> None:
+    ha = _TvHA()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"source": "TV"}}
+    ha.states[GUESSED_SENSOR] = {"state": "Dolby Multichannel PCM 5.1", "attributes": {}}
+    t, _ = tool(ha)
+    assert type(t.run({"action": "play", "kind": "music", "query": "Miles Davis"})) is Failed and ha.posts == []

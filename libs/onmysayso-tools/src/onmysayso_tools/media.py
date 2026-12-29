@@ -3,7 +3,7 @@
 Everything goes through ``onmysayso_tools.ha.HaClient.media_call`` (a closed list of media services on configured
 ``media_player`` entities); nothing here opens a connection except the optional Audiobookshelf client. Which room is
 resolved by an exact name from the site's configuration, never by fuzzy matching: an unknown room is an error that lists
-the known ones. A speaker that is on a TV or line input is never taken over.
+the known ones. A speaker that is playing from a TV or line input is never taken over (see ``media.tv``).
 
 Music reaches a speaker through one configured backend: ``music_assistant`` (``music_assistant.search`` with
 ``?return_response``, then ``music_assistant.play_media`` with the matched URI on a Music Assistant player), ``plex`` (``media_player.play_media`` with a ``plex://`` content id, which a Sonos speaker
@@ -56,6 +56,8 @@ _BOOK_WORDS = re.compile(r"\b(?:books?|novel)\b", re.I)
 _MUSIC_WORDS = re.compile(r"\b(?:some|music|songs?|albums?|tracks?|artists?|band|playlists?|radio|station|soundtrack|spotify)\b", re.I)
 _ROOM = re.compile(r"[a-z0-9 ]{1,40}")
 _ENTITY = re.compile(r"media_player\.[a-z0-9_]{1,80}")
+_SENSOR = re.compile(r"sensor\.[a-z0-9_]{1,80}")
+_TV_FREE: frozenset[str] = frozenset({"paused", "idle", "standby", "off"})
 
 
 class BookOffer(str):
@@ -120,6 +122,45 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
 
 
 @dataclass(frozen=True)
+class TvSource:
+    """How to tell whether a room's speaker, when its source is the TV, is really playing the TV."""
+
+    player: str | None = None        # media_player.<x>: the TV or streaming box
+    input_sensor: str | None = None  # sensor.<y>: audio input format ("no input connected" means free)
+
+    def __post_init__(self) -> None:
+        if self.player is None and self.input_sensor is None:
+            raise ValueError("media.tv entry must set player, input_sensor, or both")
+        if self.player is not None and not _ENTITY.fullmatch(self.player):
+            raise ValueError("media.tv player must be a media_player.<name> entity")
+        if self.input_sensor is not None and not _SENSOR.fullmatch(self.input_sensor):
+            raise ValueError("media.tv input_sensor must be a sensor.<name> entity")
+
+
+def parse_tv(raw: Any) -> dict[str, TvSource]:
+    """Validate the ``media.tv`` mapping: room -> ``{"player"?, "input_sensor"?}``."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("media.tv must map a room of media.speakers to an object with player and/or input_sensor")
+    out: dict[str, TvSource] = {}
+    for room, entry in raw.items():
+        if not isinstance(room, str) or not isinstance(entry, dict) or set(entry) - {"player", "input_sensor"}:
+            raise ValueError("media.tv must map a room name to an object with player and/or input_sensor")
+        key = room.strip().lower()
+        if key in out:
+            raise ValueError(f"media.tv lists room {key!r} more than once")
+        vals: dict[str, str | None] = {}
+        for field_name in ("player", "input_sensor"):
+            val = entry.get(field_name)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"media.tv[{key!r}].{field_name} must be an entity id string")
+            vals[field_name] = val.strip() if isinstance(val, str) else None
+        out[key] = TvSource(player=vals["player"], input_sensor=vals["input_sensor"])
+    return out
+
+
+@dataclass(frozen=True)
 class MediaConfig:
     speakers: Mapping[str, str]  # room name (lowercase) -> media_player entity
     default_room: str
@@ -129,6 +170,7 @@ class MediaConfig:
     volume_step: int = 10  # percent, for "louder" / "quieter"
     aliases: Mapping[str, str] = field(default_factory=dict)  # another spoken name -> a room of ``speakers`` ("sonos")
     audiobooks: bool = False  # needs ``AbsClient``; off unless the site turns it on
+    tv: Mapping[str, TvSource] = field(default_factory=dict)  # room of ``speakers`` -> how to tell whether its TV is playing
 
     def __post_init__(self) -> None:
         if not self.speakers:
@@ -143,6 +185,11 @@ class MediaConfig:
                 raise ValueError(f"media.aliases {name!r} must be lowercase words that are not already a room")
             if room not in self.speakers:
                 raise ValueError(f"media.aliases[{name!r}] must be one of media.speakers")
+        for room, src in self.tv.items():
+            if room not in self.speakers:
+                raise ValueError(f"media.tv[{room!r}] must be one of media.speakers")
+            if not isinstance(src, TvSource):
+                raise ValueError(f"media.tv[{room!r}] must be a TvSource")
         if self.default_room not in self.speakers:
             raise ValueError("media.default_room must be one of media.speakers")
         if self.music_backend not in MUSIC_BACKENDS:
@@ -256,9 +303,8 @@ class MediaTool:
             return resolved
         room, entity = resolved
         try:
-            if action != "now_playing" and self._someone_elses(entity):
-                return Failed(f"refused: the {room} speaker is playing from a TV or line input, so I left it alone",
-                              "that speaker is playing from a TV or line input, so I left it alone")
+            if action != "now_playing" and (refused := self._someone_elses(room, entity)) is not None:
+                return refused
             if action == "play":
                 return self._play(args, room, entity, may_books=may_play_audiobooks, said=said, about_books=about_books,
                                   may_send_out=may_send_out)
@@ -348,19 +394,55 @@ class MediaTool:
         st = self.ha.state(entity)
         return st if isinstance(st, dict) else {}
 
-    def _someone_elses(self, entity: str) -> bool:
+    def _in_use_refusal(self, room: str) -> Failed:
+        return Failed(f"refused: the {room} speaker is playing from a TV or line input, so I left it alone",
+                      "that speaker is playing from a TV or line input, so I left it alone")
+
+    def _input_sensor_refusal(self, room: str, sensor: str, *, guessed: bool, pcm_is_silence: bool = False) -> Failed | None:
+        try:
+            arriving = self.ha.state(sensor)
+        except (HaError, AllowlistError) as e:
+            if guessed and isinstance(e, HaError) and e.status == 404:
+                return Untried(
+                    f"error: the {room} speaker is on its TV source, but I cannot tell whether the TV is playing because "
+                    f"its input sensor is missing; set media.tv for {room} in the config",
+                    f"I can't tell whether the {room} TV is playing because media.tv is not set up for it")
+            return self._in_use_refusal(room)  # it cannot be told: left alone
+        heard = str(arriving.get("state")).strip().lower() if isinstance(arriving, dict) else ""
+        if heard == "no input connected" or (pcm_is_silence and re.search(r"\bpcm\b", heard)):
+            return None
+        return self._in_use_refusal(room)
+
+    def _someone_elses(self, room: str, entity: str) -> Failed | None:
         """Is the speaker on a TV or line input that somebody is using? A soundbar stays switched to the TV after the TV is
-        off and says it is playing it. Where it also says what arrives on that input, nothing arriving means it is free."""
+        off and says it is playing it. ``media.tv`` names the TV player and/or input sensor; without it, the guessed Sonos
+        sensor decides (and a missing sensor is reported as the missing setting)."""
         state = self._state(entity)
         if not external_input(state):
-            return False
+            return None
         if str((state.get("attributes") or {}).get("source") or "").strip().lower() != "tv":
-            return True
-        try:
-            arriving = self.ha.state(f"sensor.{entity.split('.', 1)[-1]}_audio_input_format")
-        except (HaError, AllowlistError):
-            return True  # it cannot be told: left alone
-        return not (isinstance(arriving, dict) and str(arriving.get("state")).strip().lower() == "no input connected")
+            return self._in_use_refusal(room)
+        tv = self.config.tv.get(room)
+        if tv is not None and tv.player is not None:
+            try:
+                tv_state = self.ha.state(tv.player)
+            except (HaError, AllowlistError):
+                return self._in_use_refusal(room)  # unreadable: left alone
+            if not isinstance(tv_state, dict):
+                return self._in_use_refusal(room)
+            cur = str(tv_state.get("state") or "").strip().lower()
+            if cur in _TV_FREE:
+                if tv.input_sensor is None:
+                    return None
+                # Something else may be playing through the same TV. A box that is paused or asleep can keep plain PCM going,
+                # so PCM says nothing here; a compressed format is only sent by something that plays.
+                return self._input_sensor_refusal(room, tv.input_sensor, guessed=False, pcm_is_silence=True)
+            if cur == "on" and tv.input_sensor is not None:
+                return self._input_sensor_refusal(room, tv.input_sensor, guessed=False)
+            return self._in_use_refusal(room)  # playing, buffering, on without sensor, unavailable, unknown, etc.
+        if tv is not None and tv.input_sensor is not None:
+            return self._input_sensor_refusal(room, tv.input_sensor, guessed=False)
+        return self._input_sensor_refusal(room, f"sensor.{entity.split('.', 1)[-1]}_audio_input_format", guessed=True)
 
     def _done(self, text: str) -> str:
         """The result of an action the speaker took. Every other text of this tool is a failure, a question or a look."""

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import pytest
 from onmysayso_memory.memory import LogMemory, MemoryPolicy
 from onmysayso_tools.ha import HaClient
-from onmysayso_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, _Playing
+from onmysayso_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, TvSource, _Playing
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.tools import ToolContext
@@ -231,10 +231,33 @@ def test_audiobooks_stay_off_when_the_flag_is_false_or_missing(tmp_path):
     {"speakers": {"den": BAR}, "default_room": "den", "music": {"backend": "spotify"}},
     {"speakers": {"den": BAR}, "default_room": "den", "audiobookshelf": {"enabled": True, "url": "http://a", "token_env": "UNSET_VAR"}},
     {"speakers": {"den": BAR}, "default_room": "den", "audiobookshelf": {"enabled": True, "url": "ftp://a", "token_env": "X"}},
+    {"speakers": {"den": BAR}, "default_room": "den", "tv": {"den": {}}},
+    {"speakers": {"den": BAR}, "default_room": "den", "tv": {"attic": {"player": BAR}}},
+    {"speakers": {"den": BAR}, "default_room": "den", "tv": {"den": {"player": "light.tv"}}},
+    {"speakers": {"den": BAR}, "default_room": "den", "tv": {"den": {"input_sensor": BAR}}},
+    {"speakers": {"den": BAR}, "default_room": "den", "tv": {"den": {"player": BAR, "extra": 1}}},
 ])
 def test_bad_media_config_is_a_startup_error(tmp_path, media):
     with pytest.raises(ValueError):
         parse_config(_raw(tmp_path, media=media), environ={"X": "y"})
+
+
+def test_media_tv_config_parses_through_parse_config(tmp_path):
+    raw = _raw(tmp_path, media={
+        "speakers": {"Living Room": BAR, "den": "media_player.den"},
+        "default_room": "living room",
+        "tv": {
+            "Living Room": {"player": "media_player.living_tv", "input_sensor": "sensor.bar_input"},
+            "den": {"input_sensor": "sensor.den_input"},
+        },
+    })
+    cfg = parse_config(raw)
+    assert cfg.media is not None
+    assert cfg.media.config.tv == {
+        "living room": TvSource(player="media_player.living_tv", input_sensor="sensor.bar_input"),
+        "den": TvSource(input_sensor="sensor.den_input"),
+    }
+    assert parse_config(_raw(tmp_path, media={"speakers": {"den": BAR}, "default_room": "den", "tv": None})).media.config.tv == {}  # type: ignore[union-attr]
 
 
 # ------------------------------------------------------------------------------------------- end to end

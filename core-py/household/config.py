@@ -24,7 +24,7 @@ from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS
-from onmysayso_tools.media import MediaConfig
+from onmysayso_tools.media import MediaConfig, parse_tv
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from web_client.devices import Device
 
@@ -500,7 +500,7 @@ class RecipesConfig:
     file: Path | None = None  # the household's own recipes, looked in first
 
 
-_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases"})
+_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases", "tv"})
 
 
 def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | None:
@@ -560,6 +560,7 @@ def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | Non
         plex_library=str(music.get("plex_library", "Music")),
         audiobooks=abs_cfg is not None,
         aliases={k.strip().lower(): v.strip().lower() for k, v in aliases.items()},
+        tv=parse_tv(raw.get("tv")),
         **kwargs,
     )
     return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify)
