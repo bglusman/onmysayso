@@ -55,8 +55,8 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    TOOL_CAP, ProfileName, cap_for_tool, dispatch_tool, may_change, may_set_listening, mcp_refusal, offered_tools,
-    select_turn_models, validate_skills,
+    TOOL_CAP, cap_for_tool, dispatch_tool, may_change, may_set_listening, mcp_refusal, offered_tools,
+    permitted_skills, ProfileName, select_turn_models, validate_skills,
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
@@ -82,7 +82,7 @@ from household.questions import (
 )
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
-from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter, never_drop, run_routed_skill
+from household.skill_router import ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_routed_skill
 from onmysayso_voice.transport.reply_budget import is_continue
 from onmysayso_voice.transport.wake_gate import is_closer
 from household.skill_spec import SkillRegistry
@@ -163,7 +163,7 @@ class _AssistantAdapter:
         speaker_voice: m.SpeakerVoice | None = None,
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
-        turn_source: str | None = None, addressed_cfg: tuple[str, float, float] = ("off", 0.05, 0.30), ringing: bool = False,
+        turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
     ) -> None:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
@@ -437,8 +437,46 @@ class HouseholdAgent(Agent):
         mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
         # paused game has stopped already. "Stop the ..." is for the model: it is told what runs, and can stop it.
-        busy = (game is not None and game.active()) or (socratic is not None and socratic.active)
-        if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30)))[0] in ("log", "on")
+        activity_on = game is not None and game.active()
+        busy = activity_on or (socratic is not None and socratic.active)
+        prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
+        mode_directive = directive(command)
+        has_mode = socratic is not None
+        order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
+        home: HomeTool | None = getattr(self.assistant, "home", None)
+        media: MediaTool | None = getattr(self.assistant, "media", None)
+        recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
+        skills_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
+        program_limits: ProgramLimits | None = prog.limits if prog is not None else None
+        names: set[str] = set()
+        listing: str | None = None
+        if still_valid() and not cancel.is_set():
+            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
+            names = {tool.name for tool in available}
+            md_starts = mode_directive is not None and has_mode and mode_directive.action == "start" and mode_directive.has_topic
+            listing = None if md_starts or (game is not None and "questions_game" in names and game.active()) \
+                else skill_listing(command, names, socratic_available=socratic is not None)
+
+        # Neither is a plain "turn off the office lights": it answered "Turning off the office lights." and called nothing.
+        def find(text: str, last: tuple[str, ...] = ()) -> list[HomeDevice]:
+            """The devices ``text`` is about, with the rights ``dispatch_tool`` gives the home tool."""
+            if home is None or HOME_TOOL not in names:
+                return []
+            return home.find(text, last=last, allow_locks=decision.allows(Cap.LOCKS), allow_people=not (guest or child))
+
+        last_ids, just_now = getattr(self.assistant, "last_devices", lambda viewer: ((), False))(viewer)
+        about = find(command, last_ids)
+        it = about[0].name if just_now and len(last_ids) == len(about) == 1 and about[0].entity_id in last_ids else ""
+        switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
+                  if home is not None and HOME_TOOL in names and not activity_on else None)
+        book_ask = (audiobook_directive(command, books_offered=getattr(self.assistant, "books_offered", False))
+                    if media is not None and media.config.audiobooks and MEDIA_TOOL in names
+                    and not activity_on else None)
+        ask = recipe_ask if recipes is not None else None
+        explicit_game = is_game_ask(command)
+        has_other = bool(self.assistant.timers.remaining()) if prog is not None and prog.running() else False
+        pending_route: PendingRoute | None = None
+        if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30, "parallel")))[0] in ("log", "on")
                 and (raw_src := getattr(self.assistant, "turn_source", None)) is not None and raw_src != "engaged"
                 and (addr_router := getattr(self.assistant, "skill_router", None)) is not None
                 and not getattr(self.assistant, "ringing", False)
@@ -475,226 +513,227 @@ class HouseholdAgent(Agent):
 
                 if addr_cfg[0] == "log":
                     threading.Thread(target=_judge, kwargs={"sync": False}, daemon=True, name="addressed-log").start()
-                elif (verdict := _judge(sync=True)) is not None and verdict["ignored"]:
-                    turn_log.route["via"], turn_log.route["tools"] = "ignored", []
-                    return
-        if game is not None:
-            game.heard(command)
-        prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
-        if prog is not None and prog.running():
-            halted = None if busy else prog.stop_asked(command, timers=bool(self.assistant.timers.remaining()))
-            if halted is not None:
-                turn_log.route["tools"] = [PROGRAM_TOOL]
-                yield halted
-                return
-        # Explicit mode controls take priority over game moves. Bare stop is for the active activity.
-        mode_directive = directive(command)
-        if mode_directive is not None and mode_directive.generic and (socratic is None or not socratic.active):
+                else:
+                    addr_run = addr_cfg[3] if len(addr_cfg) > 3 else "parallel"
+                    paused_activity = game is not None and game.paused()
+                    md_blocks = mode_directive is not None and (has_mode or not mode_directive.generic or paused_activity)
+                    prog_blocks = prog is not None and prog.running() and prog.would_stop(command, cautious=has_other)
+                    can_spec = (addr_run == "parallel" and still_valid() and not cancel.is_set() and order and skills_reg is not None
+                                and not md_blocks and not prog_blocks and listing is None and switch is None and book_ask is None
+                                and not (ask is not None and cursors is not None) and not explicit_game and not (review_notice and asked_review))
+                    if can_spec:
+                        assert skills_reg is not None
+                        spec_permitted = permitted_skills(skills_reg, decision=decision, mcp=mcp)
+                        spec_rem = t0 + deadline_s - time.perf_counter()
+                        if getattr(addr_router, "can_route", lambda *_a, **_kw: False)(
+                            command, spec_permitted, decision=decision, cancel=cancel, remaining_s=spec_rem
+                        ):
+                            pending_route = PendingRoute(addr_router, command, spec_permitted, decision=decision,
+                                                         parent_cancel=cancel, remaining_s=spec_rem, turn_started=turn_log.started)
+                    try:
+                        verdict = _judge(sync=True)
+                    except BaseException:
+                        if pending_route is not None:
+                            pending_route.abort()
+                        raise
+                    if verdict is not None and verdict["ignored"]:
+                        if pending_route is not None:
+                            pending_route.abort()
+                        turn_log.route["via"], turn_log.route["tools"] = "ignored", []
+                        return
+        try:
             if game is not None:
-                halted = game.steer(command)  # the site decides whether "stop" pauses or ends it
-                if halted is None and game.active():
-                    halted = game.run({"action": "stop"})  # "cancel", "back to normal mode"
+                game.heard(command)
+            if prog is not None and prog.running():
+                halted = None if busy else prog.stop_asked(command, timers=has_other)
                 if halted is not None:
-                    turn_log.route["tools"] = ["questions_game"]
+                    turn_log.route["tools"] = [PROGRAM_TOOL]
                     yield halted
                     return
-            mode_directive = None
-        if mode_directive is not None and socratic is None:
-            turn_log.route["tools"] = []
-            # Without a session the mode is already off, so a stop request is simply true.
-            yield ("Socratic dialogue is off." if mode_directive.action == "stop"
-                   else "A recognized account is needed to keep learning mode on across turns.")
-            return
-        socratic_starting = False
-        route_blocked = False
-        if mode_directive is not None:
-            assert socratic is not None
-            if mode_directive.action == "stop":
-                turn_log.socratic_action, turn_log.socratic_named = "stop", not mode_directive.generic
+            # Explicit mode controls take priority over game moves. Bare stop is for the active activity.
+            if mode_directive is not None and mode_directive.generic and (socratic is None or not socratic.active):
+                if game is not None:
+                    halted = game.steer(command)  # the site decides whether "stop" pauses or ends it
+                    if halted is None and game.active():
+                        halted = game.run({"action": "stop"})  # "cancel", "back to normal mode"
+                    if halted is not None:
+                        turn_log.route["tools"] = ["questions_game"]
+                        yield halted
+                        return
+                mode_directive = None
+            if mode_directive is not None and socratic is None:
                 turn_log.route["tools"] = []
-                yield f"Socratic dialogue is off. {review_notice}".strip()
+                # Without a session the mode is already off, so a stop request is simply true.
+                yield ("Socratic dialogue is off." if mode_directive.action == "stop"
+                       else "A recognized account is needed to keep learning mode on across turns.")
                 return
-            if game is not None and game.active():
-                stopped = game.run({"action": "stop"})
-                if stopped != "Game stopped.":
-                    yield stopped
+            socratic_starting = False
+            route_blocked = False
+            if mode_directive is not None:
+                assert socratic is not None
+                if mode_directive.action == "stop":
+                    turn_log.socratic_action, turn_log.socratic_named = "stop", not mode_directive.generic
+                    turn_log.route["tools"] = []
+                    yield f"Socratic dialogue is off. {review_notice}".strip()
                     return
-            elif game is not None and game.paused():
-                game.run({"action": "stop"})  # refused when it is other people's game, which can stay paused
-            turn_log.socratic_action = "start"
-            if not mode_directive.has_topic:
-                turn_log.route["tools"] = []
-                yield "Socratic dialogue is on. What would you like to explore?"
-                return
-            socratic_starting = route_blocked = True
-        order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
-        if not order:
-            raise BrainError("no LLM endpoint configured")
+                if game is not None and game.active():
+                    stopped = game.run({"action": "stop"})
+                    if stopped != "Game stopped.":
+                        yield stopped
+                        return
+                elif game is not None and game.paused():
+                    game.run({"action": "stop"})  # refused when it is other people's game, which can stay paused
+                turn_log.socratic_action = "start"
+                if not mode_directive.has_topic:
+                    turn_log.route["tools"] = []
+                    yield "Socratic dialogue is on. What would you like to explore?"
+                    return
+                socratic_starting = route_blocked = True
+            if not order:
+                raise BrainError("no LLM endpoint configured")
 
-        ctx = ToolContext(
-            self.assistant,
-            self.memory,
-            self.user,
-            self.memory._session or "",
-            private=decision.holds_private,
-            no_store=no_store,
-            turn_id=turn_id,
-            guest=guest,
-            child=child,
-            person_visibility=decision.keeps_to_self,
-        )
-        home: HomeTool | None = getattr(self.assistant, "home", None)
-        media: MediaTool | None = getattr(self.assistant, "media", None)
-        recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
-        skills_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
-        program_limits: ProgramLimits | None = prog.limits if prog is not None else None
-        names: set[str] = set()
-        if still_valid() and not cancel.is_set():
-            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
-            names = {tool.name for tool in available}
-            turn_log.offered_tools = frozenset(names)
-            listing = None if socratic_starting or (game is not None and "questions_game" in names and game.active()) \
-                else skill_listing(command, names, socratic_available=socratic is not None)
-            if listing is not None:
-                turn_log.route["tools"] = []
-                yield listing
-                return
-        if cancel.is_set():
-            raise TurnCancelled("turn cancelled")
-        voice: m.SpeakerVoice | None = getattr(self.assistant, "speaker_voice", None)
-        was_private_before = bool(
-            forgetting is not None
-            and forgetting._before is not None
-            and (forgetting._before.private or forgetting._before.local)
-        )
-        if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
-            if was_private_before:
-                turn_log.private_context = True
-            turn_log.route["tools"], turn_log.must_hear = ["forget"], True
-            yield reply
-            return
-        if mcp is not None and mcp.awaits:
-            # The person heard every word of that call, so private content that this turn's prompt would hold is not in it.
-            asked_in = replace(decision, context_private=False)
-            on_tool(True)
-            try:
-                reply = mcp.answer(command, person=decision.person,
-                                   may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
-            finally:
-                on_tool(False)
-            if reply is not None:
-                turn_log.route["tools"], turn_log.must_hear = ["mcp"], True
+            ctx = ToolContext(
+                self.assistant,
+                self.memory,
+                self.user,
+                self.memory._session or "",
+                private=decision.holds_private,
+                no_store=no_store,
+                turn_id=turn_id,
+                guest=guest,
+                child=child,
+                person_visibility=decision.keeps_to_self,
+            )
+            if still_valid() and not cancel.is_set():
+                turn_log.offered_tools = frozenset(names)
+                if listing is not None:
+                    turn_log.route["tools"] = []
+                    yield listing
+                    return
+            if cancel.is_set():
+                raise TurnCancelled("turn cancelled")
+            voice: m.SpeakerVoice | None = getattr(self.assistant, "speaker_voice", None)
+            was_private_before = bool(
+                forgetting is not None
+                and forgetting._before is not None
+                and (forgetting._before.private or forgetting._before.local)
+            )
+            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
+                if was_private_before:
+                    turn_log.private_context = True
+                turn_log.route["tools"], turn_log.must_hear = ["forget"], True
                 yield reply
                 return
-        # Neither is a plain "turn off the office lights": it answered "Turning off the office lights." and called nothing.
-        def find(text: str, last: tuple[str, ...] = ()) -> list[HomeDevice]:
-            """The devices ``text`` is about, with the rights ``dispatch_tool`` gives the home tool."""
-            if home is None or HOME_TOOL not in names:
-                return []
-            return home.find(text, last=last, allow_locks=decision.allows(Cap.LOCKS), allow_people=not (guest or child))
+            if mcp is not None and mcp.awaits:
+                # The person heard every word of that call, so private content that this turn's prompt would hold is not in it.
+                asked_in = replace(decision, context_private=False)
+                on_tool(True)
+                try:
+                    reply = mcp.answer(command, person=decision.person,
+                                       may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
+                finally:
+                    on_tool(False)
+                if reply is not None:
+                    turn_log.route["tools"], turn_log.must_hear = ["mcp"], True
+                    yield reply
+                    return
 
-        last_ids, just_now = getattr(self.assistant, "last_devices", lambda viewer: ((), False))(viewer)
-        about = find(command, last_ids)
-        it = about[0].name if just_now and len(last_ids) == len(about) == 1 and about[0].entity_id in last_ids else ""
+            def note_devices(name: str, args: dict[str, Any], out: str) -> None:
+                """Keep which devices this turn acted on, for "it" in the next one."""
+                if name == HOME_TOOL and not isinstance(out, Failed):
+                    acted = [d.entity_id for d in find(str(args.get("request")))]
+                    turn_log.acted_on = tuple(dict.fromkeys([*(turn_log.acted_on or ()), *acted]))
+                elif name == "office_light" and not isinstance(out, Failed):
+                    turn_log.acted_on = (OFFICE_LIGHT,)
+                elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args, skills=skills_reg) and not (mcp is not None and mcp.reads_only(name)):
+                    turn_log.acted_on = ()
 
-        def note_devices(name: str, args: dict[str, Any], out: str) -> None:
-            """Keep which devices this turn acted on, for "it" in the next one."""
-            if name == HOME_TOOL and not isinstance(out, Failed):
-                acted = [d.entity_id for d in find(str(args.get("request")))]
-                turn_log.acted_on = tuple(dict.fromkeys([*(turn_log.acted_on or ()), *acted]))
-            elif name == "office_light" and not isinstance(out, Failed):
-                turn_log.acted_on = (OFFICE_LIGHT,)
-            elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args, skills=skills_reg) and not (mcp is not None and mcp.reads_only(name)):
-                turn_log.acted_on = ()
-
-        switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
-                  if home is not None and HOME_TOOL in names and not (game is not None and game.active()) else None)
-        switch_out: list[tuple[dict[str, Any], str]] = []
-        if switch is not None:
-            def switch_call(a: dict[str, Any]) -> str:
-                turn_log.note_tool(HOME_TOOL)
-                switch_out.append((a, dispatch_tool(HOME_TOOL, a, ctx, decision=decision, still_valid=still_valid)))
-                return switch_out[-1][1]
-
-            on_tool(True)
-            try:
-                reply = run_switch(switch, switch_call)
-            finally:
-                on_tool(False)
-            if reply is not None:
-                note_devices(HOME_TOOL, *switch_out[-1])
-                if HOME_TOOL not in (turn_log.route.get("tools") or ()):
+            switch_out: list[tuple[dict[str, Any], str]] = []
+            if switch is not None:
+                def switch_call(a: dict[str, Any]) -> str:
                     turn_log.note_tool(HOME_TOOL)
-                yield reply
-                return
-        # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
-        book_ask = (audiobook_directive(command, books_offered=getattr(self.assistant, "books_offered", False))
-                    if media is not None and media.config.audiobooks and MEDIA_TOOL in names
-                    and not (game is not None and game.active()) else None)
-        if book_ask is not None:
-            def book_call(a: dict[str, Any]) -> str:
-                turn_log.note_tool(MEDIA_TOOL)
-                return dispatch_tool(MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid)
-
-            on_tool(True)
-            try:
-                reply = run_audiobook_ask(book_ask, book_call)
-            finally:
-                on_tool(False)
-            if reply is not None:
-                if MEDIA_TOOL not in (turn_log.route.get("tools") or ()):
-                    turn_log.note_tool(MEDIA_TOOL)
-                yield reply
-                return
-        # A plain recipe request is not left to the model: it answered from memory and never called the tool.
-        ask = recipe_ask if recipes is not None else None
-        if ask is not None and cursors is not None and not (game is not None and game.active()) \
-                and not (socratic is not None and socratic.active):
-            if "recipe" not in names:
-                reply = NOT_OFFERED if ask.kind in ("search", "ingredients") and ask.query else None
-            else:
-                def recipe_call(a: dict[str, Any]) -> str:
-                    turn_log.note_tool("recipe")
-                    return dispatch_tool("recipe", a, ctx, decision=decision, still_valid=still_valid)
+                    switch_out.append((a, dispatch_tool(HOME_TOOL, a, ctx, decision=decision, still_valid=still_valid)))
+                    return switch_out[-1][1]
 
                 on_tool(True)
                 try:
-                    reply = run_recipe_ask(ask, recipe_call, cursors, recipe_key)
+                    reply = run_switch(switch, switch_call)
                 finally:
                     on_tool(False)
-            if reply is not None:
-                if "recipe" not in (turn_log.route.get("tools") or ()):
-                    turn_log.note_tool("recipe")
-                yield reply
-                return
-        if cursors is not None:
-            cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
-        if (explicit_game := is_game_ask(command)):
-            route_blocked = True
-            if game is None and (reply := getattr(self.assistant, "child_game_reply", None)):
-                turn_log.route["tools"] = []
-                yield reply
-                return
-        if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
-            routed = run_routed_skill(
-                command,
-                router=getattr(self.assistant, "skill_router", None),
-                registry=getattr(self.assistant, "skills", None),
-                ctx=ctx,
-                decision=decision,
-                mcp=mcp,
-                still_valid=still_valid,
-                cancel=cancel,
-                on_tool=on_tool,
-                turn_log=turn_log,
-                remaining_s=t0 + deadline_s - time.perf_counter(),
-                on_result=note_devices,
-            )
-            if cancel.is_set() or not still_valid():
-                raise TurnCancelled("turn cancelled")
-            if routed is not None:
-                yield routed
-                return
+                if reply is not None:
+                    note_devices(HOME_TOOL, *switch_out[-1])
+                    if HOME_TOOL not in (turn_log.route.get("tools") or ()):
+                        turn_log.note_tool(HOME_TOOL)
+                    yield reply
+                    return
+            # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
+            if book_ask is not None:
+                def book_call(a: dict[str, Any]) -> str:
+                    turn_log.note_tool(MEDIA_TOOL)
+                    return dispatch_tool(MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid)
+
+                on_tool(True)
+                try:
+                    reply = run_audiobook_ask(book_ask, book_call)
+                finally:
+                    on_tool(False)
+                if reply is not None:
+                    if MEDIA_TOOL not in (turn_log.route.get("tools") or ()):
+                        turn_log.note_tool(MEDIA_TOOL)
+                    yield reply
+                    return
+            # A plain recipe request is not left to the model: it answered from memory and never called the tool.
+            if ask is not None and cursors is not None and not (game is not None and game.active()) \
+                    and not (socratic is not None and socratic.active):
+                if "recipe" not in names:
+                    reply = NOT_OFFERED if ask.kind in ("search", "ingredients") and ask.query else None
+                else:
+                    def recipe_call(a: dict[str, Any]) -> str:
+                        turn_log.note_tool("recipe")
+                        return dispatch_tool("recipe", a, ctx, decision=decision, still_valid=still_valid)
+
+                    on_tool(True)
+                    try:
+                        reply = run_recipe_ask(ask, recipe_call, cursors, recipe_key)
+                    finally:
+                        on_tool(False)
+                if reply is not None:
+                    if "recipe" not in (turn_log.route.get("tools") or ()):
+                        turn_log.note_tool("recipe")
+                    yield reply
+                    return
+            if cursors is not None:
+                cursors.stale(recipe_key)  # the model (or media control) handles this turn: bare "next" is not the recipe's now
+            if explicit_game:
+                route_blocked = True
+                if game is None and (reply := getattr(self.assistant, "child_game_reply", None)):
+                    turn_log.route["tools"] = []
+                    yield reply
+                    return
+            if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
+                routed = run_routed_skill(
+                    command,
+                    router=getattr(self.assistant, "skill_router", None),
+                    registry=getattr(self.assistant, "skills", None),
+                    ctx=ctx,
+                    decision=decision,
+                    mcp=mcp,
+                    still_valid=still_valid,
+                    cancel=cancel,
+                    on_tool=on_tool,
+                    turn_log=turn_log,
+                    remaining_s=t0 + deadline_s - time.perf_counter(),
+                    on_result=note_devices,
+                    prefetched=pending_route,
+                )
+                if cancel.is_set() or not still_valid():
+                    raise TurnCancelled("turn cancelled")
+                if routed is not None:
+                    yield routed
+                    return
+        finally:
+            if pending_route is not None:
+                pending_route.abort()
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
             invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
@@ -1313,7 +1352,7 @@ class HouseholdBrain:
         elif self._skill_router is None:
             log.warning("addressed check: %s configured but no decision backend available; all voice turns will be answered", dec.addressed)
         else:
-            log.info("addressed check: %s (wake<%.2f, followup<%.2f)", dec.addressed, dec.addressed_wake_threshold, dec.addressed_followup_threshold)
+            log.info("addressed check: %s (wake<%.2f, followup<%.2f, run=%s)", dec.addressed, dec.addressed_wake_threshold, dec.addressed_followup_threshold, dec.addressed_run)
             if dec.addressed == "on" and (getattr(self._skill_router.client, "binary_noul", False) or getattr(self._skill_router.local_client, "binary_noul", False)):
                 log.warning("addressed check: on, but binary backend gives no real probability; recording instead of dropping on it")
 
@@ -1986,7 +2025,7 @@ class HouseholdBrain:
             skills=self._skills,
             skill_router=self._skill_router,
             turn_source=turn_source if rec is not None and rec.gateway else None,
-            addressed_cfg=(self._cfg.decisions.addressed, self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold),
+            addressed_cfg=(self._cfg.decisions.addressed, self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold, self._cfg.decisions.addressed_run),
             ringing=device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0,
         )
         if turn_programs is not None and self._background is not None:

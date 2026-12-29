@@ -589,14 +589,17 @@ class TurnPrograms:
         return Changed("stopped: nothing more of it will be done", "I stopped what was running") if jobs else Untried(
             "nothing is running in the background", "nothing was running")
 
+    def would_stop(self, text: str, *, cautious: bool) -> bool:
+        """True when ``stop_asked`` would end a running job for ``text`` (pure check, nothing ended)."""
+        m = _STOP.fullmatch(" ".join(re.findall(r"[a-z0-9]+", text.lower())) + " ") if self.running() else None
+        return m is not None and not (cautious and m["verb"] == "cancel")
+
     def stop_asked(self, text: str, *, timers: bool) -> str | None:
         """The reply when ``text`` is a plain "stop" that names nothing and something is running; else None, and nothing was done: what
         "stop the ..." is about is for the model to say. ``timers``: the person has timers, so "cancel" is not clear."""
-        jobs = self.running()
-        m = _STOP.fullmatch(" ".join(re.findall(r"[a-z0-9]+", text.lower())) + " ") if jobs else None
-        if m is None or (timers and m["verb"] == "cancel"):
+        if not self.would_stop(text, cautious=timers):
             return None
-        self.stop(jobs)
+        self.stop(self.running())
         return "Okay, I stopped that." + (" Your timer is still running." if timers else "")
 
     def note(self, *, words: bool, zone: str | None) -> str:

@@ -221,11 +221,14 @@ def test_wake_gate_tracks_kind_per_turn_and_speaker() -> None:
 def test_config_addressed_defaults_and_validation(tmp_path: Path) -> None:
     dec = parse_config(_base_cfg(tmp_path)).decisions
     assert dec.addressed == "log"
+    assert dec.addressed_run == "parallel"
     assert dec.addressed_wake_threshold == 0.05
     assert dec.addressed_followup_threshold == 0.30
     assert parse_config(_base_cfg(tmp_path, {"addressed": "off"})).decisions.addressed == "off"
+    assert parse_config(_base_cfg(tmp_path, {"addressed_run": "serial"})).decisions.addressed_run == "serial"
+    assert parse_config(_base_cfg(tmp_path, {"addressed_run": "parallel"})).decisions.addressed_run == "parallel"
     assert parse_config(_base_cfg(tmp_path, {"addressed": "on", "addressed_wake_threshold": 0.0, "addressed_followup_threshold": 1.0})).decisions.addressed == "on"
-    for bad in ({"addressed": "maybe"}, {"addressed": True}, {"addressed_wake_threshold": -0.01}, {"addressed_followup_threshold": 1.01}, {"addressed_wake_threshold": True}):
+    for bad in ({"addressed": "maybe"}, {"addressed": True}, {"addressed_run": "fast"}, {"addressed_run": True}, {"addressed_run": None}, {"addressed_wake_threshold": -0.01}, {"addressed_followup_threshold": 1.01}, {"addressed_wake_threshold": True}):
         with pytest.raises(ValueError, match="addressed"):
             parse_config(_base_cfg(tmp_path, bad))
 
@@ -713,3 +716,431 @@ def test_an_alert_announced_through_home_assistant_counts_as_ringing(tmp_path: P
     hub = PersistentTimerScheduler(db_path=tmp_path / "t.sqlite", announcer=lambda _text: True, on_alert=rang.append)
     assert asyncio.run(hub._deliver_ha(1, "sat-1", "tea", quiet=False, late=False)) is True
     assert rang == ["sat-1"]
+
+
+# ---------------------------------------------------------------------------- parallel addressed + route
+
+
+def _visible_skill(effects: list[str], *, cap: Any = None) -> tuple[Any, Any]:
+    from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
+    from onmysayso_voice.speakerid.access import Cap
+
+    def read_args(text: str) -> dict[str, Any]:
+        effects.append(f"read:{text}")
+        return {"text": text}
+
+    def run(args: Any, ctx: Any) -> SkillResult:
+        del ctx
+        effects.append(f"run:{args['text']}")
+        return SkillResult(SkillStatus.OK, value="done")
+
+    def speak(res: SkillResult) -> str:
+        effects.append(f"speak:{res.status.value}")
+        return "Skill ran!"
+
+    skill = Skill(
+        name="zap",
+        description="Run a visible test action.",
+        examples=("zap the thing",),
+        read_args=read_args,
+        run=run,
+        speak=speak,
+        cap=Cap.LOCAL_ANSWER if cap is None else cap,
+        egress=False,
+        allow_private=True,
+        allow_guest=True,
+        allow_child=True,
+        changes=True,
+    )
+    return skill, SkillRegistry((skill,))
+
+
+class _SyncDecisionClient:
+    """Fake decision backend with barrier/event hooks for deterministic overlap and cancel testing."""
+
+    def __init__(
+        self,
+        *,
+        addr_score: Any = 0.05,
+        route_scores: dict[str, float] | None = None,
+        on_addr: Any = None,
+        on_route: Any = None,
+        addr_error: Exception | None = None,
+        route_error: Exception | None = None,
+    ) -> None:
+        self.addr_score = addr_score
+        self.route_scores = route_scores
+        self.on_addr = on_addr
+        self.on_route = on_route
+        self.addr_error = addr_error
+        self.route_error = route_error
+        self.addr_calls: list[str] = []
+        self.route_calls: list[str] = []
+
+    def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model, questions
+        self.addr_calls.append(json.loads(state)["utterance"])
+        if self.on_addr is not None:
+            self.on_addr()
+        if self.addr_error is not None:
+            raise self.addr_error
+        return {"addressed": self.addr_score}, None, 1.0
+
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model, instructions
+        self.route_calls.append(json.loads(state)["utterance"])
+        if self.on_route is not None:
+            self.on_route()
+        if self.route_error is not None:
+            raise self.route_error
+        if self.route_scores is not None:
+            return dict(self.route_scores), None, 1.0
+        return {k: (0.95 if k == "zap" else 0.01) for k in options}, None, 1.0
+
+
+def _make_parallel_brain(
+    tmp_path: Path,
+    client: Any,
+    registry: Any,
+    *,
+    local_client: Any = None,
+    addressed: str = "on",
+    addressed_run: str = "parallel",
+    routes: list[str] | None = None,
+    turn_deadline_s: float = 5.0,
+) -> tuple[HouseholdBrain, FakeLLM, Any, _FakeConn]:
+    raw = _base_cfg(
+        tmp_path,
+        decisions={
+            "router": "gemini-decision-2",
+            "routes": [] if routes is None else routes,
+            "addressed": addressed,
+            "addressed_run": addressed_run,
+        },
+    )
+    raw["turn_deadline_s"] = turn_deadline_s
+    hh = parse_config(raw)
+    brain = HouseholdBrain(hh, skills=registry, decision_client=client, local_decision_client=local_client)
+    fake_llm = FakeLLM("LLM reply.")
+    brain._local_llm = fake_llm
+    brain._hosted_llm = None
+    return brain, fake_llm, hh.web_devices()["sat-1"], _FakeConn()
+
+
+@pytest.mark.parametrize("mode", ["parallel", "serial"])
+def test_ignored_turn_is_traceless_in_both_modes_and_serial_skips_route(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: str,
+) -> None:
+    import threading
+
+    async def run() -> None:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        route_entered = threading.Event()
+        client = _SyncDecisionClient(
+            addr_score=0.05,  # < followup 0.30
+            on_addr=(lambda: route_entered.wait(2.0)) if mode == "parallel" else None,
+            on_route=route_entered.set,
+        )
+        brain, llm, dev, conn = _make_parallel_brain(tmp_path / mode, client, reg, addressed_run=mode)
+        await _identify(brain, dev, conn)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="core_py.brain"):
+            out = await _say(brain, dev, conn, "zap the thing", turn_id=f"ig-{mode}", turn_source="followup")
+        assert out == []
+        assert effects == []
+        assert llm.calls == []
+        assert brain.take_ignored("@alice:example.org", f"ig-{mode}") is True
+        assert brain._sessions[id(conn)].histories == {} or all(len(h) == 0 for h in brain._sessions[id(conn)].histories.values())
+        logs = [json.loads(r.getMessage().removeprefix("core_turn ")) for r in caplog.records if r.getMessage().startswith("core_turn ")]
+        assert len(logs) == 1
+        assert logs[0]["outcome"] == "ignored"
+        assert logs[0]["route"] == {"via": "ignored", "tools": []}
+        assert logs[0]["addressed"] == {"p": 0.05, "src": "followup", "mode": "on", "ignored": True, "would_ignore": True}
+        assert "router" not in logs[0]["ms"]
+        assert "router_start" not in logs[0]["timestamps_ms"]
+        assert "router_end" not in logs[0]["timestamps_ms"]
+        if mode == "serial":
+            assert client.route_calls == []
+        else:
+            assert client.route_calls == ["zap the thing"]
+        assert client.addr_calls == ["zap the thing"]
+
+    asyncio.run(run())
+
+
+def test_parallel_and_serial_ignored_turn_traces_match(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def run_one(mode: str) -> dict[str, Any]:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        client = _SyncDecisionClient(addr_score=0.05)
+        brain, llm, dev, conn = _make_parallel_brain(tmp_path / mode, client, reg, addressed_run=mode)
+        await _identify(brain, dev, conn)
+        # Also confirm a paused game is not touched by an ignored turn.
+        brain.questions.control((dev.device_id, conn.room), "@alice:example.org", "start", solo=True, direct=True)
+        brain.questions.control((dev.device_id, conn.room), "@alice:example.org", "stop")
+        before_paused = brain.questions.paused((dev.device_id, conn.room))
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="core_py.brain"):
+            out = await _say(brain, dev, conn, "zap the thing", turn_id=f"eq-{mode}", turn_source="followup")
+        assert out == [] and effects == [] and llm.calls == []
+        assert brain.questions.paused((dev.device_id, conn.room)) == before_paused
+        return [json.loads(r.getMessage().removeprefix("core_turn ")) for r in caplog.records if r.getMessage().startswith("core_turn ")][-1]
+
+    async def run() -> None:
+        par = await run_one("parallel")
+        ser = await run_one("serial")
+        assert par["outcome"] == ser["outcome"] == "ignored"
+        assert par["route"] == ser["route"] == {"via": "ignored", "tools": []}
+        assert par["addressed"] == ser["addressed"]
+        assert set(par["ms"]) == set(ser["ms"])
+        assert set(par["timestamps_ms"]) == set(ser["timestamps_ms"])
+
+    asyncio.run(run())
+
+
+def test_parallel_overlaps_model_calls_and_holds_route_until_verdict(tmp_path: Path) -> None:
+    import threading
+
+    async def run_case(name: str, addr_score: float, expect_ran: bool) -> None:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        addr_entered = threading.Event()
+        route_entered = threading.Event()
+        route_returned = threading.Event()
+        release_addr = threading.Event()
+        saw_overlap: list[bool] = []
+
+        def on_addr() -> None:
+            addr_entered.set()
+            saw_overlap.append(route_entered.wait(2.0))
+            assert release_addr.wait(2.0)
+
+        def on_route() -> None:
+            route_entered.set()
+            saw_overlap.append(addr_entered.wait(2.0))
+            route_returned.set()
+
+        client = _SyncDecisionClient(addr_score=addr_score, on_addr=on_addr, on_route=on_route)
+        brain, llm, dev, conn = _make_parallel_brain(tmp_path / name, client, reg, addressed_run="parallel")
+        await _identify(brain, dev, conn)
+
+        task = asyncio.create_task(_say(brain, dev, conn, "zap the thing", turn_id=f"ov-{name}", turn_source="followup"))
+        # Wait until BOTH model calls are in flight and route has finished.
+        assert await asyncio.to_thread(route_returned.wait, 2.0)
+        assert await asyncio.to_thread(addr_entered.wait, 2.0)
+        # Route already answered, yet NOTHING may act before addressed verdict returns.
+        assert effects == []
+        release_addr.set()
+        out = await task
+        assert saw_overlap == [True, True]
+        assert llm.calls == []
+        assert client.addr_calls == ["zap the thing"]
+        assert client.route_calls == ["zap the thing"]
+        if expect_ran:
+            assert out == ["Skill ran!"]
+            assert effects == ["read:zap the thing", "run:zap the thing", "speak:ok"]
+        else:
+            assert out == []
+            assert effects == []
+            assert brain.take_ignored("@alice:example.org", f"ov-{name}") is True
+
+    asyncio.run(run_case("answer", 0.9, True))
+    asyncio.run(run_case("ignore", 0.05, False))
+
+
+def test_parallel_ignore_and_barge_in_and_deadline_cancel_reach_route(tmp_path: Path) -> None:
+    import threading
+
+    # Case A: ignored verdict cancels an in-flight route call immediately without counting a route failure.
+    async def run_ignore() -> None:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        route_entered = threading.Event()
+        route_release = threading.Event()
+        captured_cancels: list[Any] = []
+        client = _SyncDecisionClient(
+            addr_score=0.05,
+            on_addr=lambda: route_entered.wait(2.0),
+            on_route=lambda: (route_entered.set(), route_release.wait(2.0)),
+        )
+        brain, llm, dev, conn = _make_parallel_brain(tmp_path / "ign", client, reg, addressed_run="parallel")
+        assert brain._skill_router is not None
+        orig_choose = brain._skill_router.choose
+
+        def spy_choose(*args: Any, **kwargs: Any) -> Any:
+            captured_cancels.append(kwargs.get("cancel"))
+            return orig_choose(*args, **kwargs)
+
+        brain._skill_router.choose = spy_choose  # type: ignore[method-assign]
+        await _identify(brain, dev, conn)
+        out = await _say(brain, dev, conn, "zap the thing", turn_id="ci-1", turn_source="followup")
+        assert out == [] and effects == [] and llm.calls == []
+        assert len(captured_cancels) == 1 and captured_cancels[0] is not None
+        assert captured_cancels[0].is_set() is True
+        assert brain._skill_router._consecutive_failures == 0
+        assert brain._skill_router._in_backoff(stage="route") is False
+        route_release.set()
+
+    # Case B: turn deadline cancels both addressed and route calls without counting failures.
+    async def run_deadline() -> None:
+        from household.llm import BrainError
+
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        release = threading.Event()
+        addr_cancels: list[Any] = []
+        route_cancels: list[Any] = []
+        client = _SyncDecisionClient(
+            addr_score=0.9,
+            on_addr=lambda: release.wait(2.0),
+            on_route=lambda: release.wait(2.0),
+        )
+        brain, _, dev, conn = _make_parallel_brain(tmp_path / "dl", client, reg, addressed_run="parallel", turn_deadline_s=0.15)
+        assert brain._skill_router is not None
+        # Ensure the turn deadline (not the router's 25% sub-timeout) fires while both calls are in flight.
+        brain._skill_router.deadline_fraction = 10.0
+        brain._skill_router.timeout_s = 10.0
+        orig_addr = brain._skill_router.addressed
+        orig_choose = brain._skill_router.choose
+
+        def spy_addr(*args: Any, **kwargs: Any) -> Any:
+            addr_cancels.append(kwargs.get("cancel"))
+            return orig_addr(*args, **kwargs)
+
+        def spy_choose(*args: Any, **kwargs: Any) -> Any:
+            route_cancels.append(kwargs.get("cancel"))
+            return orig_choose(*args, **kwargs)
+
+        brain._skill_router.addressed = spy_addr  # type: ignore[method-assign]
+        brain._skill_router.choose = spy_choose  # type: ignore[method-assign]
+        await _identify(brain, dev, conn)
+        with pytest.raises((TimeoutError, BrainError)):
+            await _say(brain, dev, conn, "zap the thing", turn_id="cd-1", turn_source="followup")
+        assert len(addr_cancels) == 1 and addr_cancels[0].is_set() is True
+        assert len(route_cancels) == 1 and route_cancels[0].is_set() is True
+        assert effects == []
+        release.set()
+
+    # Case C: direct CancelHandle abort (barge-in) cancels both addressed and route immediately.
+    def test_parent_cancel_child_propagation() -> None:
+        from household.llm import CancelHandle
+        from household.skill_router import PendingRoute
+
+        entered = threading.Event()
+        release = threading.Event()
+        effects: list[str] = []
+        skill, _ = _visible_skill(effects)
+        client = _SyncDecisionClient(on_route=lambda: (entered.set(), release.wait(2.0)))
+        router = SkillRouter(client)
+        dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+        parent = CancelHandle()
+        pending = PendingRoute(router, "zap the thing", (skill,), decision=dec, parent_cancel=parent, remaining_s=5.0, turn_started=time.perf_counter())
+        assert entered.wait(2.0)
+        parent.abort()
+        assert pending.cancel.is_set() is True
+        assert router._consecutive_failures == 0
+        release.set()
+
+    asyncio.run(run_ignore())
+    asyncio.run(run_deadline())
+    test_parent_cancel_child_propagation()
+
+
+def test_parallel_skips_unwanted_route_calls(tmp_path: Path) -> None:
+    from household.skill_spec import SkillRegistry
+
+    async def run() -> None:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+
+        # Compound utterance: addressed called, route NOT called.
+        c1 = _SyncDecisionClient(addr_score=0.05)
+        b1, _, d1, k1 = _make_parallel_brain(tmp_path / "comp", c1, reg, addressed_run="parallel")
+        await _identify(b1, d1, k1)
+        assert await _say(b1, d1, k1, "zap the thing and then check weather", turn_id="u1", turn_source="followup") == []
+        assert c1.addr_calls and c1.route_calls == []
+
+        # No permitted skills: addressed called, route NOT called.
+        c2 = _SyncDecisionClient(addr_score=0.05)
+        b2, _, d2, k2 = _make_parallel_brain(tmp_path / "noskill", c2, SkillRegistry(), addressed_run="parallel")
+        await _identify(b2, d2, k2)
+        assert await _say(b2, d2, k2, "pass the salt", turn_id="u2", turn_source="followup") == []
+        assert c2.addr_calls and c2.route_calls == []
+
+        # Hosted not allowed (private turn with no local backend): neither hosted addressed nor hosted route called.
+        c3 = _SyncDecisionClient(addr_score=0.05)
+        b3, llm3, d3, k3 = _make_parallel_brain(tmp_path / "priv", c3, reg, addressed_run="parallel")
+        await _identify(b3, d3, k3)
+        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="private") == ["LLM reply."]
+        assert c3.addr_calls == [] and c3.route_calls == [] and len(llm3.calls) == 1
+
+        # Skill listing directive: addressed called, route NOT called.
+        c4 = _SyncDecisionClient(addr_score=0.05)
+        b4, _, d4, k4 = _make_parallel_brain(tmp_path / "list", c4, reg, addressed_run="parallel")
+        await _identify(b4, d4, k4)
+        assert await _say(b4, d4, k4, "what can you do", turn_id="u4", turn_source="followup") == []
+        assert c4.addr_calls and c4.route_calls == []
+
+    asyncio.run(run())
+
+
+def test_parallel_error_timeout_and_backoff_stay_isolated(tmp_path: Path) -> None:
+    import threading
+
+    async def run() -> None:
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+
+        # Addressed errors AFTER route succeeds -> turn answered via parallel route; failure counted on addressed only.
+        route_done = threading.Event()
+        c1 = _SyncDecisionClient(
+            addr_error=OpenCodeGoError("503"),
+            on_addr=lambda: route_done.wait(2.0),
+            on_route=route_done.set,
+        )
+        b1, llm1, d1, k1 = _make_parallel_brain(tmp_path / "aerr", c1, reg, addressed_run="parallel")
+        await _identify(b1, d1, k1)
+        assert await _say(b1, d1, k1, "zap the thing", turn_id="e1", turn_source="followup") == ["Skill ran!"]
+        assert b1._skill_router._addressed_failures == 1  # type: ignore[union-attr]
+        assert b1._skill_router._consecutive_failures == 0  # type: ignore[union-attr]
+        assert llm1.calls == []
+
+        # Addressed in backoff -> skips systemone, still runs route and answers.
+        b1._skill_router._note_failure(stage="addressed")  # type: ignore[union-attr]
+        assert b1._skill_router._in_backoff(stage="addressed") is True  # type: ignore[union-attr]
+        c1.addr_calls.clear()
+        c1.route_calls.clear()
+        assert await _say(b1, d1, k1, "zap the thing", turn_id="e2", turn_source="followup") == ["Skill ran!"]
+        assert c1.addr_calls == [] and c1.route_calls == ["zap the thing"]
+
+        # Route errors while addressed answers -> failure counted on route only; falls through to LLM.
+        c2 = _SyncDecisionClient(addr_score=0.9, route_error=OpenCodeGoError("502"))
+        b2, llm2, d2, k2 = _make_parallel_brain(tmp_path / "rerr", c2, reg, addressed_run="parallel")
+        await _identify(b2, d2, k2)
+        assert await _say(b2, d2, k2, "zap the thing", turn_id="e3", turn_source="followup") == ["LLM reply."]
+        assert b2._skill_router._addressed_failures == 0  # type: ignore[union-attr]
+        assert b2._skill_router._consecutive_failures == 1  # type: ignore[union-attr]
+        assert len(llm2.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_log_mode_unaffected_by_addressed_run_parallel(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def run() -> None:
+        import threading
+
+        effects: list[str] = []
+        _, reg = _visible_skill(effects)
+        release = threading.Event()
+        client = _SyncDecisionClient(addr_score=0.01, on_addr=lambda: release.wait(2.0))
+        brain, llm, dev, conn = _make_parallel_brain(tmp_path, client, reg, addressed="log", addressed_run="parallel")
+        await _identify(brain, dev, conn)
+        with caplog.at_level(logging.INFO, logger="core_py.brain"):
+            out = await _say(brain, dev, conn, "zap the thing", turn_id="lg-1", turn_source="followup")
+            assert out == ["Skill ran!"] and llm.calls == []
+            release.set()
+            rec = _wait_addressed_record(caplog)
+        assert rec["addressed"] == {"p": 0.01, "src": "followup", "mode": "log", "ignored": False, "would_ignore": True}
+
+    asyncio.run(run())

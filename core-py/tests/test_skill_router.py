@@ -2167,3 +2167,26 @@ def test_decisions_local_url_refuses_userinfo_and_brain_logs_host_port_only(
     assert "SECRETPW" not in caplog.text and "u:" not in caplog.text
     assert any("decision router: local q at 127.0.0.1:8001" in r.getMessage() for r in caplog.records)
 
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_speculative_route_counts_only_when_the_turn_is_answered(answered: bool) -> None:
+    from household.brain import _TurnLog
+    from household.llm import CancelHandle
+    from household.skill_router import PendingRoute
+
+    class Down(FakeDecisionClient):
+        def choose(self, *args: Any, **kwargs: Any) -> Any:
+            raise TimeoutError("down")
+
+    router = SkillRouter(Down(scores={}), backoff_after=2)
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    for _ in range(3):
+        pending = PendingRoute(router, "roll the die", list(_dice_registry().all()), decision=dec,
+                               parent_cancel=CancelHandle(), remaining_s=None, turn_started=0.0)
+        if answered:
+            assert pending.wait(cancel=CancelHandle(), turn_log=_TurnLog()) is None
+        else:
+            pending._done.wait(5.0)  # the call has already failed when the verdict comes back "ignore"
+            pending.abort()
+    assert router._in_backoff(stage="route") is answered

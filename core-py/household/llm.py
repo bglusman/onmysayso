@@ -102,6 +102,7 @@ class CancelHandle:
         self._resps: list[http.client.HTTPResponse] = []
         self._socks: list[socket.socket] = []
         self._listeners: list[threading.Event] = []
+        self._children: list[CancelHandle] = []
         self.trace: TurnTrace | None = None  # set when this turn's model calls are saved for debugging
 
     def is_set(self) -> bool:
@@ -121,6 +122,21 @@ class CancelHandle:
         with self._lock:
             if event in self._listeners:
                 self._listeners.remove(event)
+
+    def add_child(self, child: CancelHandle) -> None:
+        """Abort ``child`` immediately when (or if already) this handle is aborted."""
+        with self._lock:
+            if not self._event.is_set():
+                if child not in self._children:
+                    self._children.append(child)
+                return
+        child.abort()
+
+    def remove_child(self, child: CancelHandle) -> None:
+        """Stop forwarding future aborts to ``child``."""
+        with self._lock:
+            if child in self._children:
+                self._children.remove(child)
 
     def register(
         self,
@@ -161,18 +177,22 @@ class CancelHandle:
         """Signal cancellation, notify listeners, and forcibly close every tracked socket/response/connection."""
         self._event.set()
         with self._lock:
-            socks, resps, conns, listeners = (
+            socks, resps, conns, listeners, children = (
                 list(self._socks),
                 list(self._resps),
                 list(self._conns),
                 list(self._listeners),
+                list(self._children),
             )
             self._socks.clear()
             self._resps.clear()
             self._conns.clear()
             self._listeners.clear()
+            self._children.clear()
         for ev in listeners:
             ev.set()
+        for child in children:
+            child.abort()
         for sock in socks:
             _shutdown_sock(sock)
         for resp in resps:

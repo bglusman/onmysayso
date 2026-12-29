@@ -160,11 +160,11 @@ def test_household_writes_decisions_default_preserves_explicit_and_manages_local
 
     # Owner's explicit values in household.json survive re-apply when site didn't change decisions_router.
     data = json.loads(cfg.read_text())
-    data["decisions"] = {"router": "off", "routes": ["timers"]}
+    data["decisions"] = {"router": "off", "routes": ["timers"], "addressed_run": "serial"}
     cfg.write_text(json.dumps(data))
     res2, _ = _run_merge(tmp_path, cfg, envf, applied)
     assert res2.returncode == 0, res2.stderr
-    assert json.loads(cfg.read_text())["decisions"] == {"router": "off", "routes": ["timers"]}
+    assert json.loads(cfg.read_text())["decisions"] == {"router": "off", "routes": ["timers"], "addressed_run": "serial"}
 
     # Setting decisions_local_* in site writes decisions.local; public URL is refused at plan validation.
     res3, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_local_url="http://192.0.2.20:18090",

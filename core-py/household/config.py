@@ -368,9 +368,10 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
-_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local", "addressed", "addressed_wake_threshold", "addressed_followup_threshold"})
+_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local", "addressed", "addressed_wake_threshold", "addressed_followup_threshold", "addressed_run"})
 _DECISION_ROUTERS = ("auto", "off", "gemini-decision-2", "local")
 _ADDRESSED_MODES = ("off", "log", "on")
+_ADDRESSED_RUN_MODES = ("parallel", "serial")
 DEFAULT_DECISION_ROUTES: tuple[str, ...] = BUILTIN_ROUTE_NAMES  # every built-in group
 
 
@@ -381,6 +382,7 @@ class DecisionsConfig:
     With ``target_picker="model"`` (default), enabled route groups may send eligible offered target names to the
     decision model on permitted turns; ``"exact"`` sends no target names.
     ``addressed`` controls ignoring satellite speech not meant for the assistant (``off`` | ``log`` | ``on``).
+    ``addressed_run`` controls whether the addressed check and skill route decision run in ``parallel`` or ``serial``.
     """
 
     router: str = "auto"
@@ -390,6 +392,7 @@ class DecisionsConfig:
     addressed: str = "log"
     addressed_wake_threshold: float = 0.05
     addressed_followup_threshold: float = 0.30
+    addressed_run: str = "parallel"
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
@@ -400,6 +403,8 @@ class DecisionsConfig:
             raise ValueError(f"decisions.target_picker must be one of {TARGET_PICKERS}")
         if self.addressed not in _ADDRESSED_MODES:
             raise ValueError(f"decisions.addressed must be one of {_ADDRESSED_MODES}")
+        if self.addressed_run not in _ADDRESSED_RUN_MODES:
+            raise ValueError(f"decisions.addressed_run must be one of {_ADDRESSED_RUN_MODES}")
         _unit_float(self.addressed_wake_threshold, "decisions.addressed_wake_threshold")
         _unit_float(self.addressed_followup_threshold, "decisions.addressed_followup_threshold")
 
@@ -437,10 +442,14 @@ def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig
     addressed = raw.get("addressed", "log")
     if not isinstance(addressed, str) or addressed not in _ADDRESSED_MODES:
         raise ValueError(f"decisions.addressed must be one of {_ADDRESSED_MODES}")
+    addressed_run = raw.get("addressed_run", "parallel")
+    if not isinstance(addressed_run, str) or addressed_run not in _ADDRESSED_RUN_MODES:
+        raise ValueError(f"decisions.addressed_run must be one of {_ADDRESSED_RUN_MODES}")
     wake_t = _unit_float(raw.get("addressed_wake_threshold", 0.05), "decisions.addressed_wake_threshold")
     followup_t = _unit_float(raw.get("addressed_followup_threshold", 0.30), "decisions.addressed_followup_threshold")
     return DecisionsConfig(router=router, routes=routes, target_picker=target_picker, local=local,
-                           addressed=addressed, addressed_wake_threshold=wake_t, addressed_followup_threshold=followup_t)
+                           addressed=addressed, addressed_wake_threshold=wake_t, addressed_followup_threshold=followup_t,
+                           addressed_run=addressed_run)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:

@@ -36,9 +36,10 @@ from household.skill_spec import (
 if TYPE_CHECKING:
     from onmysayso_tools.tools import ToolContext
 
-    from household.llm import CancelHandle
     from household.mcp_tools import TurnMcp
     from household.policy import TurnDecision
+
+from household.llm import CancelHandle
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ class SkillRouter:
         self._addressed_failures = 0
         self._addressed_backoff_until = 0.0
         self.disabled = False
+        self._speculative = threading.local()  # ``notes``: what a speculative call would have counted, held by its thread
 
     def _in_backoff(self, *, stage: Literal["route", "pick", "addressed"] = "route") -> bool:
         with self._lock:
@@ -130,6 +132,9 @@ class SkillRouter:
             return stage == "pick" and now < self._picker_backoff_until
 
     def _note_failure(self, *, stage: Literal["route", "pick", "addressed"] = "route") -> None:
+        if (held := getattr(self._speculative, "notes", None)) is not None:
+            held.append((False, stage))
+            return
         with self._lock:
             if stage == "addressed":
                 self._addressed_failures += 1
@@ -154,6 +159,9 @@ class SkillRouter:
                 log.warning("skill router (%s) backing off for %.1fs after %d consecutive failures", stage, delay, failures)
 
     def _note_response(self, *, stage: Literal["route", "pick", "addressed"] = "route") -> None:
+        if (held := getattr(self._speculative, "notes", None)) is not None:
+            held.append((True, stage))
+            return
         with self._lock:
             if stage == "addressed":
                 self._addressed_failures = 0
@@ -338,6 +346,121 @@ class SkillRouter:
         )
         return by_name.get(picked) if picked is not None else None
 
+    def can_route(
+        self,
+        text: str,
+        permitted: Sequence[Skill],
+        *,
+        decision: TurnDecision,
+        cancel: CancelHandle | None = None,
+        remaining_s: float | None = None,
+    ) -> bool:
+        """True when ``choose`` would issue a decision-model call right now (pure check, no call made)."""
+        if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):
+            return False
+        if (self.disabled or self.client is None) and self.local_client is None:
+            return False
+        if self._in_backoff(stage="route") or (cancel is not None and cancel.is_set()):
+            return False
+        if NONE_OPTION in {s.name for s in permitted}:
+            return False
+        backend, is_hosted = self._backend_for(decision)
+        if backend is None or (is_hosted and not decision.hosted_allowed):
+            return False
+        if remaining_s is not None and math.isfinite(remaining_s) and min(self.timeout_s, max(0.0, remaining_s * self.deadline_fraction)) <= 0.0:
+            return False
+        return True
+
+
+class PendingRoute:
+    """In-flight speculative ``SkillRouter.choose`` call that touches no state, tools or turn log until consumed."""
+
+    def __init__(
+        self,
+        router: SkillRouter,
+        command: str,
+        permitted: Sequence[Skill],
+        *,
+        decision: TurnDecision,
+        parent_cancel: CancelHandle,
+        remaining_s: float | None,
+        turn_started: float,
+    ) -> None:
+        self.cancel = CancelHandle()
+        self._router = router
+        self._notes: list[tuple[bool, Literal["route", "pick", "addressed"]]] = []
+        self._parent_cancel = parent_cancel
+        self._parent_cancel.add_child(self.cancel)
+        self._done = threading.Event()
+        self._result: Skill | None = None
+        self._started_at = time.perf_counter()
+        self._start_ts = (self._started_at - turn_started) * 1000
+        self._end_ts = self._start_ts
+        self._elapsed_ms = 0.0
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(router, command, permitted, decision, remaining_s, turn_started),
+            daemon=True,
+            name="skill-route-parallel",
+        )
+        self._thread.start()
+
+    def _run(
+        self,
+        router: SkillRouter,
+        command: str,
+        permitted: Sequence[Skill],
+        decision: TurnDecision,
+        remaining_s: float | None,
+        turn_started: float,
+    ) -> None:
+        router._speculative.notes = self._notes  # an ignored turn must leave no mark on the router's back-off
+        try:
+            self._result = self._call(router, command, permitted, decision=decision, remaining_s=remaining_s)
+        finally:
+            router._speculative.notes = None
+            ended = time.perf_counter()
+            self._elapsed_ms = (ended - self._started_at) * 1000
+            self._end_ts = (ended - turn_started) * 1000
+            self._done.set()
+
+    def _call(
+        self,
+        router: SkillRouter,
+        command: str,
+        permitted: Sequence[Skill],
+        *,
+        decision: TurnDecision,
+        remaining_s: float | None,
+    ) -> Skill | None:
+        if not decision.hosted_allowed and router.local_client is None:
+            return None
+        return router.choose(
+            command, permitted, decision=decision, cancel=self.cancel, remaining_s=remaining_s,
+        )
+
+    def abort(self) -> None:
+        """Cancel the speculative call and detach from the parent cancel handle."""
+        self.cancel.abort()
+        self._parent_cancel.remove_child(self.cancel)
+
+    def wait(self, *, cancel: CancelHandle, turn_log: Any) -> Skill | None:
+        """Wait for the in-flight route call, record its timings on ``turn_log``, and return the chosen skill or ``None``."""
+        cancel.add_listener(self._done)
+        try:
+            self._done.wait()
+        finally:
+            cancel.remove_listener(self._done)
+            self._parent_cancel.remove_child(self.cancel)
+        if self.cancel.is_set() or cancel.is_set():
+            return None
+        for ok, stage in self._notes:  # the turn is answered: the call counts like any other
+            (self._router._note_response if ok else self._router._note_failure)(stage=stage)
+        turn_log.timestamps["router_start"] = self._start_ts
+        turn_log.timestamps["router_end"] = self._end_ts
+        turn_log.ms["router"] = self._elapsed_ms
+        return self._result
+
 
 def run_routed_skill(
     command: str,
@@ -353,6 +476,7 @@ def run_routed_skill(
     turn_log: Any,
     remaining_s: float | None = None,
     on_result: Callable[[str, dict[str, Any], str], None] | None = None,
+    prefetched: PendingRoute | None = None,
 ) -> str | None:
     """Attempt to claim and execute one registered skill via the decision router.
 
@@ -365,13 +489,20 @@ def run_routed_skill(
     permitted = permitted_skills(registry, decision=decision, mcp=mcp)
     if not permitted:
         return None
-    turn_log.mark("router_start")
     started = time.perf_counter()
-    try:
-        chosen = router.choose(command, permitted, decision=decision, cancel=cancel, remaining_s=remaining_s)
-    finally:
-        turn_log.ms["router"] = (time.perf_counter() - started) * 1000
-        turn_log.mark("router_end")
+    if prefetched is not None:
+        chosen = prefetched.wait(cancel=cancel, turn_log=turn_log)
+        if chosen is not None and chosen not in permitted:
+            chosen = None
+        pick_remaining_s = remaining_s
+    else:
+        turn_log.mark("router_start")
+        try:
+            chosen = router.choose(command, permitted, decision=decision, cancel=cancel, remaining_s=remaining_s)
+        finally:
+            turn_log.ms["router"] = (time.perf_counter() - started) * 1000
+            turn_log.mark("router_end")
+        pick_remaining_s = None if remaining_s is None else remaining_s - (time.perf_counter() - started)
     if chosen is None or cancel.is_set() or not still_valid():
         return None
     offered: tuple[tuple[str, str], ...] = ()
@@ -383,7 +514,6 @@ def run_routed_skill(
         choice_req = safe_prepare_choice(chosen, command, offered=offered)
         if choice_req is None or cancel.is_set() or not still_valid():
             return None
-        pick_remaining_s = None if remaining_s is None else remaining_s - (time.perf_counter() - started)
         pick_started = time.perf_counter()
         try:
             picked = router.choose_option(
