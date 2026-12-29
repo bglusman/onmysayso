@@ -66,10 +66,11 @@ from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
-from household.memory_view import ConnectionHistory, HistoryTurn, TurnMemoryView, memory_for_turn
+from household.memory_view import ConnectionHistory, EndpointKey, HistoryTurn, TurnMemoryView, memory_for_turn
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
+from household.private_match import BESIDE_PRIVATE, touches
 from household.policy_engine import PolicyDispatcher, PolicyEngine
 from household.policy_lua import default_policy_engines
 from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
@@ -228,6 +229,9 @@ class _TurnLog:
     socratic_named: bool = False  # "stop learning mode", not a plain "stop"
     asked_first: bool = False
     private_context: bool = False
+    private_since: float | None = None  # set: private only because the prompt repeats a matter last touched then
+    core_private_reply: bool = False  # the core read out something from a private record into the reply
+    seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent this turn and answered it
     facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
     running: tuple[str, dict[str, Any]] | None = None  # the tool call that has not answered yet
     acted_on: tuple[str, ...] | None = None  # home devices this turn changed or asked for; (): it changed something else
@@ -309,17 +313,51 @@ def _speaker_limit(hint: str | None) -> str | None:
     return hint if hint in m.SPEAKER_LIMITS else None
 
 
+def _endpoint_key(llm: Any) -> EndpointKey | None:
+    """Identity of an LLM endpoint for same-endpoint history replay (None: unknown / no model)."""
+    if llm is None:
+        return None
+    base = getattr(llm, "base", None)
+    model = getattr(llm, "model", None)
+    name = getattr(llm, "name", None)
+    if isinstance(base, str) and isinstance(model, str):
+        return (base, model, str(name or ""))
+    if isinstance(name, str) and name:
+        return ("", "", name)
+    return None
+
+
+PRIVATE_MATCHES = 500
+
+
 def _holds_private(memory: Any, viewer: Viewer, command: str) -> bool:
-    """True if ``viewer`` reads anything a household-level reader (same profile, not local) would not: private or
-    off-the-record events, remembered facts or timer labels. Such a turn must not offer network tools (nothing may leave
-    the house) and its reply is private too. A hosted viewer is never local, so it holds nothing private."""
-    if not viewer.local:
-        return False
+    """True if this turn holds private content and must stay person-visible with no network tools.
+
+    - For a private-capable local viewer: True if the viewer reads anything a household-level reader would not
+      (profile, open items, recent history, or matching records).
+    - For a non-private local endpoint (``viewer.local`` is False, core private lookup enabled): judge only by
+      the turn's own words (matching private records), never by unrelated profile facts, open items or timer labels.
+    - For a hosted endpoint (core private lookup disabled): False (hosted turns never search private records).
+    """
     public = Viewer(viewer.profile, local=False, guest=viewer.guest)
 
     def texts(events: list[Any]) -> list[tuple[str, str]]:
         return [(e.kind, e.text) for e in events]
 
+    if not viewer.local:
+        if viewer.guest or not getattr(memory, "allow_core_private_lookup", False):
+            return False
+        local_viewer = Viewer(viewer.profile, local=True, guest=viewer.guest)
+        core_ctx = getattr(memory, "allow_core_private", nullcontext)
+        with core_ctx():
+            try:
+                # Many, not the best few: household mentions of the same word must not push the private record out of sight.
+                found = (memory.search(command, local_viewer, "person", PRIVATE_MATCHES, strict=True)
+                         if isinstance(memory, TurnMemoryView) else memory.search(command, local_viewer, "person", PRIVATE_MATCHES))
+            except Exception as e:  # noqa: BLE001 - whatever stopped the search, nobody knows that the turn is harmless
+                log.warning("private records could not be searched (%s): the turn is treated as private", type(e).__name__)
+                return True
+            return any(touches(command, e, public) for e in found)
     if (memory.profile(viewer) != memory.profile(public) or memory.open_items(viewer) != memory.open_items(public)
             or texts(memory.recent(viewer)) != texts(memory.recent(public))):
         return True
@@ -413,14 +451,13 @@ class HouseholdAgent(Agent):
             if disallow is not None:
                 disallow()
         viewer = Viewer(self.user, local=models.viewer_local, guest=guest)
-        # Classify private context core-side with the policy-permitted viewer, never exposing it to a non-private model.
-        policy_viewer = Viewer(
-            self.user,
-            local=not use_hosted and (decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader),
-            guest=guest,
-        )
-        with getattr(self.memory, "allow_core_private", nullcontext)():
-            holds_private = _holds_private(self.memory, policy_viewer, command)
+        # Classify private context from what the model's viewer receives, never from withheld private records.
+        holds_private = _holds_private(self.memory, viewer, command)
+        order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
+        endpoint = _endpoint_key(order[0]) if len(order) == 1 else None
+        if not holds_private and not viewer.local and isinstance(self.memory, TurnMemoryView):
+            turn_log.private_since = self.memory.repeats_private(viewer, endpoint)  # "yes" to a private question is about it too
+            holds_private = turn_log.private_since is not None
         if holds_private:
             # A local prompt may include private history. Network tools go; timers, programs and the game stay.
             decision = replace(decision, context_private=True)
@@ -442,7 +479,6 @@ class HouseholdAgent(Agent):
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         mode_directive = directive(command)
         has_mode = socratic is not None
-        order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
         home: HomeTool | None = getattr(self.assistant, "home", None)
         media: MediaTool | None = getattr(self.assistant, "media", None)
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
@@ -484,8 +520,12 @@ class HouseholdAgent(Agent):
                 and not (forgetting is not None and forgetting._before is not None)
                 and not (mcp is not None and mcp.awaits)
                 and not never_drop(command) and not is_stop(command) and not is_closer(command)):
-            prev_reply = next((e.text for e in reversed(self.memory.recent(policy_viewer)) if e.kind == "assistant" and e.text and not e.no_store), None)
-            asked = prev_reply is not None and prev_reply.rstrip().endswith("?")
+            prev_reply = next((e.text for e in reversed(self.memory.recent(viewer)) if e.kind == "assistant" and e.text and not e.no_store), None)
+            # Whether we asked something is for the core to know, also when the router may not be shown what it was.
+            with getattr(self.memory, "allow_core_private", nullcontext)():
+                last = next((e.text for e in reversed(self.memory.recent(Viewer(self.user, local=True, guest=guest)))
+                             if e.kind == "assistant" and e.text), None)
+            asked = (last or prev_reply or "").rstrip().endswith("?")
             if not (asked and (read_answer(command) is not None or is_continue(command))):
                 src = "followup" if raw_src == "followup" else "wake"
                 # The assistant's own question may be answered in any words: as strict then as after a wake word.
@@ -621,6 +661,7 @@ class HouseholdAgent(Agent):
             if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
                 if was_private_before:
                     turn_log.private_context = True
+                    turn_log.core_private_reply = True
                 turn_log.route["tools"], turn_log.must_hear = ["forget"], True
                 yield reply
                 return
@@ -911,6 +952,9 @@ class HouseholdAgent(Agent):
         ask_first_line, turn_log.asked_first = ask_first_prompt(
             socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
             dispatcher=decision.dispatcher)
+        # Only replay same-endpoint person-visible turns after the addressed router (which may be a different endpoint).
+        if isinstance(self.memory, TurnMemoryView):
+            self.memory.prompt_endpoint = endpoint
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
              + _prompt_room_line(getattr(self.assistant, "room", None))
@@ -1059,6 +1103,7 @@ class HouseholdAgent(Agent):
                             spoke = True
                     else:
                         calls = val
+                turn_log.seen_by = _endpoint_key(llm)
             except TurnCancelled:
                 raise
             except BrainError as e:
@@ -1067,6 +1112,7 @@ class HouseholdAgent(Agent):
                 if draft is None:  # otherwise this backend cannot be made to choose, or was too slow
                     if order and not text:
                         llm = order.pop(0)
+                        turn_log.seen_by = None
                         continue
                     if not facts.failed and not to_ask():
                         raise
@@ -1185,6 +1231,7 @@ class HouseholdAgent(Agent):
         if forgetting is not None and forgetting.has_line:
             if (forgetting.asked is not None and (forgetting.asked.private or forgetting.asked.local)) or forgetting.touched_private:
                 turn_log.private_context = True
+                turn_log.core_private_reply = True
             turn_log.must_hear = forgetting.put = True
             yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
         turn_log.route["steps"] = step
@@ -2285,7 +2332,8 @@ class HouseholdBrain:
                     history.add(HistoryTurn(
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
-                        storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses))
+                        storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -2349,8 +2397,15 @@ class HouseholdBrain:
             devices=turn_log.devices,
             storable=mem_keep.may_log,
             refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
+            private_turn=decision.private_turn,
+            core_private_reply=turn_log.core_private_reply,
+            seen_by=turn_log.seen_by,
+            private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
         ))
         if mem_keep.append_memory and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
+            # Only a turn that nobody asked to keep private: what was said in private mode is private for its own words.
+            asked_private = decision.private_turn or decision.keeps_to_self
+            near = {BESIDE_PRIVATE: True} if turn_log.private_since is not None and not asked_private else {}
             memory_view.append(Event(
                 session_id=state.session_id,
                 said_by=said_by,
@@ -2358,6 +2413,7 @@ class HouseholdBrain:
                 text=text,
                 turn_id=turn_id,
                 visibility=vis,
+                meta=dict(near),
             ))
             memory_view.append(Event(
                 session_id=state.session_id,
@@ -2366,6 +2422,7 @@ class HouseholdBrain:
                 text=reply_text,
                 turn_id=turn_id,
                 visibility=vis,
+                meta=dict(near),
             ))
             await asyncio.to_thread(memory_view.flush)
 

@@ -272,6 +272,19 @@ def test_pending_facts_are_pushed_when_the_store_starts(tmp_path, fake):
     assert [c["content"] for c in fake.conclusions] == ["the dog is called Rex"]
 
 
+def test_the_backend_is_asked_for_few_and_the_local_log_for_as_many_as_wanted(store, monkeypatch):
+    """Private records are only in the local log: many household mentions of the same word must not hide one."""
+    asked = []
+    monkeypatch.setattr(store.people, "search", lambda _p, _q, limit=5: asked.append(limit) or [])
+    pol = MemoryPolicy(store)
+    pol.append(Event(session_id="s", said_by="robin", kind="remember", text="the dentist found something", visibility="person"))
+    for i in range(60):
+        pol.append(Event(session_id="s", said_by="robin", kind="utterance", text=f"dentist at {i}", visibility="household"))
+    found = [e.text for e in pol.search("dentist", Viewer("robin", local=True), limit=500)]
+    assert "the dentist found something" in found and len(found) == 61
+    assert asked == [20]
+
+
 def test_forget_removes_the_fact_from_the_backend_search_and_context(store, fake):
     pol = MemoryPolicy(store)
     remember(pol, "robin", "the safe code is 1234 behind the painting")

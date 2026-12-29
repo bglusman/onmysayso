@@ -26,6 +26,8 @@ from onmysayso_voice.speakerid.access import Cap, TurnAccess
 MAX_HISTORY_TURNS = 8
 FOLLOW_TURNS = 3
 FOLLOW_S = 300.0
+PRIVATE_MATTER_S = 300.0  # how long after it was last named a private matter is still repeated to the model
+EndpointKey = tuple[str, str, str]  # (base_url, model, label); None means unknown / no endpoint saw it
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,10 @@ class HistoryTurn:
     storable: bool = False  # these words may be written to disk
     at: float = field(default_factory=time.monotonic)
     refused: bool = False  # a memory zone would not keep it, though who spoke might have
+    private_turn: bool = False  # the speaker asked for private or off-the-record mode
+    core_private_reply: bool = False  # the core read out something from a private record into the reply
+    seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
+    private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -90,14 +96,40 @@ class ConnectionHistory:
                 return turn.devices, back == 0
         return (), False
 
-    def events(self, session_id: str, viewer: Viewer) -> list[Event]:
+    def _may_replay_to(self, t: HistoryTurn, viewer: Viewer, endpoint: EndpointKey | None) -> bool:
+        """Whether ``endpoint`` may see a person-visible turn it was already sent.
+
+        Only when the same endpoint already received those words and that reply, and none of the exclusions apply:
+        private/off-the-record turn, another person's turn, a guest, or a core-made readout from a private record.
+        """
+        return (
+            endpoint is not None
+            and t.seen_by == endpoint
+            and not viewer.guest
+            and not t.guest
+            and not t.no_store
+            and not t.private_turn
+            and not t.core_private_reply
+            and t.said_by == viewer.profile
+            # A private matter is repeated only while it is being talked about; after that nothing it touched stays private.
+            and not (t.private_since is not None and time.monotonic() - t.private_since > PRIVATE_MATTER_S)
+        )
+
+    def repeats_private(self, viewer: Viewer, endpoint: EndpointKey | None) -> float | None:
+        """When the private matter was last named that the next prompt to ``endpoint`` repeats: what is said then may restate
+        it. None: it repeats none. The time is handed on unchanged, so talking on about other things does not prolong it."""
+        return max((t.private_since for t in self._turns if t.private_since is not None and self._may_replay_to(t, viewer, endpoint)),
+                   default=None)
+
+    def events(self, session_id: str, viewer: Viewer, *, endpoint: EndpointKey | None = None) -> list[Event]:
         out: list[Event] = []
         for t in self._turns:
             u = _event(t, session_id, "utterance", t.user_text)
             a = _event(t, session_id, "assistant", t.reply_text)
-            if viewer.can_see(u):
+            replay = not viewer.local and self._may_replay_to(t, viewer, endpoint)
+            if viewer.can_see(u) or replay:
                 out.append(u)
-            if viewer.can_see(a):
+            if viewer.can_see(a) or replay:
                 out.append(a)
         return out
 
@@ -186,6 +218,7 @@ class TurnMemoryView:
         self._private = private
         self._allow_private_reads = True
         self.allow_core_private_lookup = False
+        self.prompt_endpoint: EndpointKey | None = None
         self._private_reader = private_reader
         self._policy = policy
         self._history = history
@@ -232,8 +265,14 @@ class TurnMemoryView:
     def open_items(self, viewer: Viewer) -> list[str]:  # noqa: ARG002 - the callback is already bound to this turn's owner
         return self._open_items_fn() if self._open_items_fn else []
 
+    def repeats_private(self, viewer: Viewer, endpoint: EndpointKey | None) -> float | None:
+        return self._history.repeats_private(viewer, endpoint)
+
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        events = self._history.events(self._session, self._viewer(viewer))
+        if self.prompt_endpoint is not None:
+            events = self._history.events(self._session, self._viewer(viewer), endpoint=self.prompt_endpoint)
+        else:
+            events = self._history.events(self._session, self._viewer(viewer))
         if n is None:
             return events
         return events[-n:] if n > 0 else []

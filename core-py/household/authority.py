@@ -628,6 +628,17 @@ class TurnModels:
     private_warning: str
 
 
+PRIVATE_WARNING_KEPT = (
+    "Note: this private turn is kept for you locally, but it is not truly private "
+    "because it goes to a model that is not marked private, and private memories were withheld. "
+)
+PRIVATE_WARNING_NOT_KEPT = (
+    "Note: nothing is kept locally for this turn, but it is not truly private "
+    "because it goes to a model that is not marked private, and private memories were withheld. "
+)
+PRIVATE_WARNINGS: tuple[str, ...] = (PRIVATE_WARNING_KEPT, PRIVATE_WARNING_NOT_KEPT)
+
+
 def select_turn_models(
     *,
     decision: TurnDecision,
@@ -661,15 +672,9 @@ def select_turn_models(
         case PrivateWarningKind.NONE:
             private_warning = ""
         case PrivateWarningKind.KEPT:
-            private_warning = (
-                "Note: this private turn is kept for you locally, but it is not truly private "
-                "because it goes to a model that is not marked private, and private memories were withheld. "
-            )
+            private_warning = PRIVATE_WARNING_KEPT
         case PrivateWarningKind.NOT_KEPT:
-            private_warning = (
-                "Note: nothing is kept locally for this turn, but it is not truly private "
-                "because it goes to a model that is not marked private, and private memories were withheld. "
-            )
+            private_warning = PRIVATE_WARNING_NOT_KEPT
         case _:
             assert_never(warning_kind)
     return TurnModels(

@@ -18,6 +18,8 @@ from onmysayso_protocol.messages import SpeakerVoice
 from onmysayso_tools.outcome import Failed, Looked, Malformed, Untried
 from onmysayso_tools.tools import ToolContext
 
+from household.private_match import hidden_from_household
+
 log = logging.getLogger("household.forget")
 ANSWER_S = 60.0  # for the yes
 MOST = 5  # all of them are read out: more is nothing a person can agree to by ear
@@ -71,19 +73,6 @@ def _short(text: str) -> str:
     return (text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS].rsplit(" ", 1)[0]).rstrip(".")
 
 
-def _hidden_from_household(event: Any, public: Viewer) -> bool:
-    """True when ``event`` is not visibly household-safe to ``public`` (privacy first: unknown shape counts as private)."""
-    vis = getattr(event, "visibility", None)
-    no_store = getattr(event, "no_store", None)
-    guest = getattr(event, "guest", None)
-    if vis not in ("household", "person") or not isinstance(no_store, bool) or not isinstance(guest, bool):
-        return True
-    if not isinstance(getattr(event, "said_by", None), str):
-        return True
-    try:
-        return not public.can_see(event)
-    except Exception:  # noqa: BLE001 - privacy first: if we cannot tell, keep it private
-        return True
 
 
 def closest(what: str, found: list[Event]) -> list[str]:
@@ -147,7 +136,7 @@ class ForgetRequest:
             return Failed("error: not all of the memory could be searched, so nothing is forgotten",
                           "I can't look through all of my memory right now, so I haven't forgotten anything")
         public = Viewer(ctx.user, local=False, guest=ctx.guest)
-        found_private = any(_hidden_from_household(e, public) for e in found)
+        found_private = any(hidden_from_household(e, public) for e in found)
         if found_private:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]

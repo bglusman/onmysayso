@@ -185,6 +185,9 @@ class LocalPeopleMemory:
         return self.store.capabilities()
 
 
+REMOTE_MOST = 20  # what a people backend is asked for at once: it ranks by meaning. The local log, with every private record, has no such limit
+
+
 class PeopleStore:
     """A ``MemoryStore`` over a ``PeopleMemory``, so ``MemoryPolicy`` and the memory tools need no change.
 
@@ -253,7 +256,7 @@ class PeopleStore:
             return hits
         seen = {e.text for e in hits}
         try:
-            remote = self.people.search(person, query, limit)
+            remote = self.people.search(person, query, min(limit, REMOTE_MOST))
         except Exception as e:
             log.warning("people search failed: %s", type(e).__name__)
             if strict:
