@@ -128,7 +128,10 @@ module Voice {
   // apps/local-satellite/src/local_satellite/session.py):
   //   - RoomKind (Private | Shared) is orthogonal to whether enrolled people are recognized.
   //   - RecordingConsent is orthogonal to RoomKind (both rooms require consent; Shared additionally requires everyone).
+  //     Note: RoomRecordingActive models only local_satellite.session.recording_check's room/consent gate (assuming
+  //     wake == "acoustic" and a valid account); it does not model esphome_satellite.hearing.make_recorder.
   //   - SpeakerTier gives each person/turn its own ceiling; unknown voices get unknownCeiling.
+  //     Note: RoomTurn holds a single Option<PersonEntry> and does not model shared-account min(names) aggregation.
   //   - isChild on a person restricts them to ChildTier/RESTRICTED independent of enrollment state.
   datatype RoomKind = PrivateRoom | SharedRoom
   datatype SpeakerTier = AdultTier | TeenTier | ChildTier | UnknownTier
@@ -184,11 +187,10 @@ module Voice {
   {
   }
 
-  // (b) Unknown or unrecognized voices are always capped at the configured unknown ceiling (never blindly AdultTier).
+  // (b) Unknown or unrecognized voices always equal the configured unknown ceiling (never unconditionally AdultTier).
   lemma UnknownVoiceCappedAtConfiguredUnknownTier(rc: RoomCfg, t: RoomTurn)
     requires rc.hasPeople && (!t.recognized || t.person.None?)
     ensures RoomSpeakerCeiling(rc, t) == rc.unknownCeiling
-    ensures SpeakerTierRank(RoomSpeakerCeiling(rc, t)) <= SpeakerTierRank(rc.unknownCeiling)
   {
   }
 

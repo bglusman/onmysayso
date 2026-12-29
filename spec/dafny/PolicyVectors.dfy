@@ -342,17 +342,21 @@ module PolicyVectors {
   // ChildTier and UnknownTier both serialize to "restricted" (rank 0), so enumerate the 3 distinct tiers.
   const SpeakerTiers: seq<V.SpeakerTier> := [V.AdultTier, V.TeenTier, V.ChildTier]
 
-  // 7 person states:
+  // 10 person states:
   // none, enrolled adult, enrolled teen, enrolled child, enrolled adult-role with isChild,
-  // unenrolled newcomer with no role, unenrolled newcomer with learned adult role.
+  // enrolled without role, unenrolled newcomer with no role, unenrolled newcomer with learned adult role,
+  // unenrolled child with no role, unenrolled child with learned adult role.
   const RoomPeople: seq<V.Option<V.PersonEntry>> := [
     V.None,
     V.Some(V.PersonEntry(true, true, V.AdultTier, false)),
     V.Some(V.PersonEntry(true, true, V.TeenTier, false)),
     V.Some(V.PersonEntry(true, true, V.ChildTier, false)),
     V.Some(V.PersonEntry(true, true, V.AdultTier, true)),
+    V.Some(V.PersonEntry(true, false, V.UnknownTier, false)),
     V.Some(V.PersonEntry(false, false, V.UnknownTier, false)),
-    V.Some(V.PersonEntry(false, true, V.AdultTier, false))
+    V.Some(V.PersonEntry(false, true, V.AdultTier, false)),
+    V.Some(V.PersonEntry(false, false, V.UnknownTier, true)),
+    V.Some(V.PersonEntry(false, true, V.AdultTier, true))
   ]
 
   function PersonJson(o: V.Option<V.PersonEntry>): string {
@@ -366,16 +370,16 @@ module PolicyVectors {
   }
 
   // Independent axes: room_kind (2) x consent (2) x has_people (2) x unknown_ceiling (3)
-  //                   x person (7) x recognized (2) x recording_requested (2) x recording_everyone (2) = 1344
-  // (To keep vector count compact, we enumerate all 2*2*2*3*7*2*2 = 672 combinations of
+  //                   x person (10) x recognized (2) x recording_requested (2) x recording_everyone (2) = 1920
+  // (To keep vector count compact, we enumerate all 2*2*2*3*10*2*2 = 960 combinations of
   //  room_kind x consent x has_people x unknown_ceiling x person x rec_pair(req,ev) — with recognized
   //  varying independently via a separate slice below.)
-  function RoomPolicyBaseAt(idx: nat): string requires idx < 2 * 2 * 2 * 3 * 7 * 4 {
+  function RoomPolicyBaseAt(idx: nat): string requires idx < 2 * 2 * 2 * 3 * 10 * 4 {
     var k := idx % 2;       var r1 := idx / 2;
     var c := r1 % 2;        var r2 := r1 / 2;
     var hp := r2 % 2;       var r3 := r2 / 2;
     var uc := r3 % 3;       var r4 := r3 / 3;
-    var p := r4 % 7;        var rec := r4 / 7;
+    var p := r4 % 10;       var rec := r4 / 10;
     var req := (rec % 2) == 1;
     var ev := (rec / 2) == 1;
     var rc := V.RoomCfg(RoomKinds[k], Consents[c], hp == 1, SpeakerTiers[uc]);
@@ -399,8 +403,8 @@ module PolicyVectors {
         J.Field("recording_active", J.Bool(V.RoomRecordingActive(rc, rt)))]))])
   }
 
-  // Unrecognized voice on a real person's account: room_kind (2) x unknown_ceiling (3) x person (6 non-none) = 36
-  function RoomPolicyUnrecAt(idx: nat): string requires idx < 2 * 3 * 6 {
+  // Unrecognized voice on a real person's account: room_kind (2) x unknown_ceiling (3) x person (9 non-none) = 54
+  function RoomPolicyUnrecAt(idx: nat): string requires idx < 2 * 3 * 9 {
     var k := idx % 2;       var r1 := idx / 2;
     var uc := r1 % 3;       var p := (r1 / 3) + 1;
     var rc := V.RoomCfg(RoomKinds[k], V.ConsentOff, true, SpeakerTiers[uc]);
@@ -424,9 +428,9 @@ module PolicyVectors {
         J.Field("recording_active", J.Bool(false))]))])
   }
 
-  function RoomPolicyVectors(i: nat): seq<string> requires i <= 708 decreases 708 - i {
-    if i == 708 then []
-    else [if i < 672 then RoomPolicyBaseAt(i) else RoomPolicyUnrecAt(i - 672)] + RoomPolicyVectors(i + 1)
+  function RoomPolicyVectors(i: nat): seq<string> requires i <= 1014 decreases 1014 - i {
+    if i == 1014 then []
+    else [if i < 960 then RoomPolicyBaseAt(i) else RoomPolicyUnrecAt(i - 960)] + RoomPolicyVectors(i + 1)
   }
 
   function Vectors(): seq<string> {

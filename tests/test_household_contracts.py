@@ -108,14 +108,14 @@ def _host_tools() -> CoreHostTools:
                 Device("Office Lights", "light", "light.office"),
                 Device("Front Door", "lock", "lock.front"),
                 Device("Garage Door", "cover", "cover.garage"),
-                Device("Living Room Window Shade", "cover", "cover.window_shade"),
             ]
 
         def restricted_names(self) -> list[tuple[str, str]]:
+            # Include an unexposed restricted device so screen_names-only lock screening is exercised.
             return [("Front Door", "lock"), ("Garage Door", "cover"), ("Living Room Window Shade", "cover")]
 
     home = HomeTool(_FakeHA())  # type: ignore[arg-type]
-    assert home.refresh() == 4
+    assert home.refresh() == 3
     assert home.screen_names is not None
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     ctx = ToolContext(SimpleNamespace(home=home, mcp=None, skills=None), None, "Alice", "s")  # type: ignore[arg-type]
@@ -125,6 +125,7 @@ def _host_tools() -> CoreHostTools:
 # ------------------------------------------------------------------ Household Behavior Matrix
 
 
+@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize(
     ("account", "roles", "recognized", "children", "unknown_ceiling", "expected_tier"),
     [
@@ -140,6 +141,7 @@ def _host_tools() -> CoreHostTools:
     ],
 )
 def test_household_speaker_ceiling_matrix(
+    private: bool,
     account: str,
     roles: dict[str, Role],
     recognized: bool,
@@ -148,7 +150,7 @@ def test_household_speaker_ceiling_matrix(
     expected_tier: Tier,
 ) -> None:
     accounts = {"alice": "acct-alice", "kid": "acct-kid"}
-    cfg = _satellite_cfg(private=False, accounts=accounts, children=children, unknown_ceiling=unknown_ceiling)
+    cfg = _satellite_cfg(private=private, accounts=accounts, children=children, unknown_ceiling=unknown_ceiling)
     assert cfg.ceiling(account, roles, recognized=recognized) is expected_tier
     by_acct = {s.identity: s.ceiling for s in cfg.speakers(roles)}
     assert by_acct["acct-unknown"] is unknown_ceiling
@@ -178,20 +180,20 @@ def test_household_room_name_prompt_contract() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "wake", "consent", "account_env", "should_pass"),
+    ("kind", "wake", "consent", "account_env", "expected_error"),
     [
         # Bug #3: no consent -> refused in BOTH private and shared rooms.
-        (RoomKind.PRIVATE, "acoustic", False, "acct-alice", False),
-        (RoomKind.SHARED, "acoustic", False, EVERYONE, False),
+        (RoomKind.PRIVATE, "acoustic", False, "acct-alice", "consent"),
+        (RoomKind.SHARED, "acoustic", False, EVERYONE, "consent"),
         # With consent -> permitted in private (own account) and shared (everyone).
-        (RoomKind.PRIVATE, "acoustic", True, "acct-alice", True),
-        (RoomKind.SHARED, "acoustic", True, EVERYONE, True),
+        (RoomKind.PRIVATE, "acoustic", True, "acct-alice", None),
+        (RoomKind.SHARED, "acoustic", True, EVERYONE, None),
         # Shared room without account=* still refused even with consent.
-        (RoomKind.SHARED, "acoustic", True, "acct-alice", False),
+        (RoomKind.SHARED, "acoustic", True, "acct-alice", r"shared|\*|everyone"),
         # Mismatched private account refused even with consent.
-        (RoomKind.PRIVATE, "acoustic", True, "acct-other", False),
+        (RoomKind.PRIVATE, "acoustic", True, "acct-other", r"account|match|acct-alice"),
         # Non-acoustic wake refuses recording even with consent.
-        (RoomKind.PRIVATE, "off", True, "acct-alice", False),
+        (RoomKind.PRIVATE, "off", True, "acct-alice", "wake"),
     ],
 )
 def test_household_recording_consent_matrix(
@@ -200,7 +202,7 @@ def test_household_recording_consent_matrix(
     wake: str,
     consent: bool,
     account_env: str,
-    should_pass: bool,
+    expected_error: str | None,
 ) -> None:
     cfg: Any = SimpleNamespace(
         kind=kind,
@@ -209,10 +211,10 @@ def test_household_recording_consent_matrix(
         recording=RecordingSettings(consent=consent),
     )
     env = {DIR_ENV: str(tmp_path), ACCOUNT_ENV: account_env}
-    if should_pass:
+    if expected_error is None:
         assert recording_check(cfg, env) is True
     else:
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError, match=expected_error):
             recording_check(cfg, env)
 
 
@@ -267,6 +269,7 @@ def test_homonym_harmless_delayed_programs_never_trip_lock_guard(lua_code: str) 
         'sleep(60)\ncall("home_assistant", {request = "unlock the front door"})',
         'sleep(60)\ncall("home_assistant", {request = "open the garage door"})',
         'sleep(60)\ncall("home_assistant", {request = "close the living room window shade"})',
+        # Concatenated tool name exercises the _plain_calls -> _texts fallback alongside line 272.
         'sleep(60)\ncall("home_" .. "assistant", {request = "unlock the front door"})',
         # Variable-held request exercises the _plain_calls -> _texts fallback path.
         'local req = "unlock the front door"\nsleep(60)\ncall("home_assistant", {request = req})',
@@ -298,4 +301,10 @@ def test_voice_apps_share_turn_config_owner() -> None:
             and n.func.id == "parse_turn_detector_settings"
             for n in ast.walk(tree)
         )
-        assert imported and called, f"{rel} must import and call parse_turn_detector_settings"
+        shadowed = any(
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "parse_turn_detector_settings"
+            for n in ast.walk(tree)
+        )
+        assert imported and called and not shadowed, (
+            f"{rel} must import and call parse_turn_detector_settings without shadowing it"
+        )

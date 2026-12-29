@@ -76,7 +76,7 @@ def _make_cfg(i: dict[str, Any]) -> Config:
         wake_words={},
         room="living room",
         private=private,
-        account="acct-default",
+        account="acct-unknown" if has_people else "acct-default",
         core=None,  # type: ignore[arg-type]
         stt=None,  # type: ignore[arg-type]
         stt_language="en",
@@ -115,7 +115,17 @@ def _check_real_recording_gate(tmp_path: Path, i: dict[str, Any]) -> bool:
         env[ACCOUNT_ENV] = EVERYONE if i["recording_everyone"] else "acct-default"
     try:
         return recording_check(local_cfg, env)
-    except ConfigError:
+    except ConfigError as exc:
+        msg = str(exc).lower()
+        # recording_check checks shared-room without EVERYONE before checking consent.
+        if i["room_kind"] == "shared" and not i["recording_everyone"]:
+            assert "shared" in msg or "*" in msg or "everyone" in msg, (
+                f"unexpected ConfigError for shared room without everyone: {exc}"
+            )
+        elif not i["consent"]:
+            assert "consent" in msg, f"unexpected ConfigError for missing consent: {exc}"
+        else:
+            pytest.fail(f"unexpected ConfigError for {i}: {exc}")
         return False
 
 
@@ -135,11 +145,46 @@ def test_room_policy_vector(vec: dict[str, Any], tmp_path: Path) -> None:
             roles["p1"] = _ROLE_MAP[person["role"]]
         acct = "acct-p1" if person is not None else "acct-unknown"
         got_tier = cfg.ceiling(acct, roles, recognized=bool(i["recognized"]))
-        # Also verify Config.speakers(roles) caps people.unknown at unknown_ceiling.
+        # Also verify Config.speakers(roles) caps people.unknown at unknown_ceiling and matches acct-p1 when recognized.
         by_acct = {s.identity: s.ceiling for s in cfg.speakers(roles)}
         assert by_acct["acct-unknown"] is cfg.unknown_ceiling
+        if person is not None and i["recognized"]:
+            assert by_acct["acct-p1"] is got_tier
     got_name = got_tier.name.lower()
     assert got_name == want["ceiling"], f"{vec['id']}: got {got_name}, want {want['ceiling']} for {i}"
     assert int(got_tier) == want["ceiling_rank"], f"{vec['id']}: rank mismatch for {i}"
     rec = _check_real_recording_gate(tmp_path, i)
     assert rec == want["recording_active"], f"{vec['id']}: recording mismatch for {i}"
+
+
+def test_shared_unknown_account_stays_capped() -> None:
+    """When people.unknown shares an enrolled person's account, Config.speakers() still uses unknown_ceiling."""
+    cfg = _make_cfg(
+        {
+            "room_kind": "shared",
+            "consent": False,
+            "has_people": True,
+            "unknown_ceiling": "restricted",
+            "person": {"enrolled": True, "has_role": True, "role": "adult", "is_child": False},
+        }
+    )
+    assert cfg.people is not None
+    shared_people = People(
+        profiles=cfg.people.profiles,
+        model=cfg.people.model,
+        accounts={"p1": "acct-unknown"},
+        unknown="acct-unknown",
+        threshold=cfg.people.threshold,
+        margin=cfg.people.margin,
+        keep_s=cfg.people.keep_s,
+        stay_threshold=cfg.people.stay_threshold,
+        judge_s=cfg.people.judge_s,
+        short_threshold=cfg.people.short_threshold,
+        joined_threshold=cfg.people.joined_threshold,
+        joined_margin=cfg.people.joined_margin,
+        newcomers={},
+        children=(),
+    )
+    shared_cfg = Config(**{**cfg.__dict__, "people": shared_people})
+    by_acct = {s.identity: s.ceiling for s in shared_cfg.speakers({"p1": Role.ADULT})}
+    assert by_acct["acct-unknown"] is Tier.RESTRICTED
