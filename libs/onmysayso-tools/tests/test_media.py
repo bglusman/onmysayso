@@ -104,7 +104,7 @@ def test_music_assistant_play_searches_then_plays_the_matched_uri():
     out = t.run({"action": "play", "kind": "music", "query": "Miles Davis", "media_type": "artist"})
     assert out == "Playing Miles Davis on the living room speaker."
     assert ha.reads[-1] == ("/api/services/music_assistant/search?return_response",
-                            {"config_entry_id": "ma-entry-1", "name": "Miles Davis", "limit": 5, "media_type": ["artist"]})
+                            {"config_entry_id": "ma-entry-1", "name": "Miles Davis", "limit": 10, "media_type": ["artist"]})
     assert ha.posts == [("/api/services/music_assistant/play_media",
                          {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace", "entity_id": SOUNDBAR})]
 
@@ -135,7 +135,7 @@ def test_music_assistant_retries_title_by_artist_and_prefers_exact_match_across_
         "Playing So What by Miles Davis on the living room speaker.")
     searches = [b for p, b in ha.reads if "search" in p]
     assert searches == [
-        {"config_entry_id": "ma-entry-1", "name": "So What by Miles Davis", "limit": 5},
+        {"config_entry_id": "ma-entry-1", "name": "So What by Miles Davis", "limit": 10},
         {"config_entry_id": "ma-entry-1", "name": "So What", "limit": 5, "artist": "Miles Davis"},
     ]
     ha.reads.clear()
@@ -1081,3 +1081,169 @@ def test_plain_pcm_on_the_guessed_sensor_is_somebody_watching() -> None:
     ha.states[GUESSED_SENSOR] = {"state": "Dolby Multichannel PCM 5.1", "attributes": {}}
     t, _ = tool(ha)
     assert type(t.run({"action": "play", "kind": "music", "query": "Miles Davis"})) is Failed and ha.posts == []
+
+
+# ------------------------------------------------------------------------------------------- which song is meant
+
+FILM, CAST = "KPop Demon Hunters (Soundtrack from the Netflix Film)", ("HUNTR/X, EJAE, AUDREY NUNA, REI AMI & KPop Demon Hunters Cast",)
+
+
+def ma_hit(name: str, artists: tuple[str, ...] = (), album: str = "", version: str = "", uri: str = "") -> dict[str, Any]:
+    return {"name": name, "version": version, "artists": [{"name": a} for a in artists], "album": {"name": album},
+            "uri": uri or "x://" + "-".join([name, *artists, album, version]).replace(" ", "_")}
+
+
+# An answer of Music Assistant in its order: the song that is meant is not alone.
+SOUNDS_LIKE: dict[str, list[dict[str, Any]]] = {
+    "tracks": [ma_hit("What It Sounds Like", CAST, FILM, uri="x://meant"),
+               ma_hit("What It Sounds Like", ("HUNTR/X", "EJAE", "AUDREY NUNA", "REI AMI", "KPop Demon Hunters Cast"), FILM),
+               ma_hit("What It Sounds Like", ("Kenshi",), "Hunters of Rock - EP", "Rock Version"),
+               ma_hit("Takedown", ("HUNTR/X", "EJAE", "AUDREY NUNA", "REI AMI", "KPop Demon Hunters Cast"), FILM),
+               ma_hit("What It Sounds Like (Acapella)", CAST, FILM)],
+    "albums": [ma_hit("This Is What It Sounds Like", ("Joshua Piper",), version="Single", uri="x://stranger"),
+               ma_hit("This Is What It Sounds Like", ("Baby Chuch",), version="Single"),
+               ma_hit("This Is What It Sounds Like (Inspired By Kpop Demon Hunters)", ("SouniQ.Music",), version="Single"),
+               ma_hit("What It Sounds Like (from the Netflix film KPop Demon Hunters)", ("KPop Demon Hunters Cast", "HUNTR/X")),
+               ma_hit(FILM, ("KPop Demon Hunters Cast", "HUNTR/X", "Saja Boys"))],
+    "playlists": [ma_hit("This is what it sounds like"), ma_hit("This Is Lorde")]}
+
+
+class AnswersHA(FakeHA):
+    """Music Assistant's own answer, whatever is asked: its search is fuzzy, the fake catalogue's is not."""
+
+    def _ma_search(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.asked = body
+        return {"changed_states": [], "service_response": self.ma_catalog}
+
+
+def played(ha: FakeHA) -> list[str]:
+    return [d["media_id"] for p, d in ha.posts if p.endswith("play_media")]
+
+
+def test_the_film_song_is_played_and_not_a_stranger_whose_title_has_the_same_words() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=SOUNDS_LIKE))
+    t.run({"action": "play", "query": "This Is What It Sounds Like"})
+    assert played(ha) == ["x://meant"]
+
+
+@pytest.mark.parametrize("film", ["KPop Demon Hunters", "K-pop Demon Hunters", "the KPop Demon Hunters movie"])
+def test_naming_the_film_plays_the_song_from_it(film: str) -> None:
+    others = {**SOUNDS_LIKE, "tracks": [ma_hit("This Is What It Sounds Like", ("Mr. Shadow",), "Can't Be Stopped"), *SOUNDS_LIKE["tracks"]]}
+    t, ha = tool(AnswersHA(ma_catalog=others))
+    t.run({"action": "play", "query": "This Is What It Sounds Like", "from": film})
+    assert played(ha) == ["x://meant"] and film in ha.asked["name"]  # type: ignore[attr-defined]
+
+
+def test_a_song_that_is_not_from_that_film_is_not_played_instead() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=SOUNDS_LIKE))
+    out = t.run({"action": "play", "query": "This Is What It Sounds Like", "from": "Frozen"})
+    assert isinstance(out, Untried) and "Frozen" in out.named and played(ha) == []
+
+
+def test_the_song_that_is_playing_already_is_not_started_again_for_the_same_words() -> None:
+    t, ha = tool(AnswersHA(ma_catalog={"tracks": [ma_hit("Hello", ("Somebody",))]}))
+    ask = {"action": "play", "query": "Hello"}
+    assert isinstance(t.run(ask), Changed)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"media_title": "Hello"}}
+    out = t.run(ask, said="play hello")
+    assert isinstance(out, Failed) and "Who is yours by" in out.said and len(played(ha)) == 1
+    assert isinstance(t.run(ask, said="play hello again"), Changed)  # said so: it is meant
+    for answer in ({**ask, "from": "Somebody"}, {**ask, "query": "Hello by Somebody"}):  # the question answered: not asked again
+        assert isinstance(t.run(answer, said="it is by somebody"), Changed)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"media_title": "Morning News"}}
+    assert isinstance(t.run(ask, said="play hello"), Changed)  # something else is playing by now
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"media_title": "Hello"}}
+    ha.ma_catalog = {"tracks": [ma_hit("Hello", ("Another",))]}
+    assert isinstance(t.run(ask, said="play hello"), Changed)  # the search means another one now
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    assert isinstance(t.run(ask, said="play hello"), Changed)  # over or stopped: a new wish
+
+
+@pytest.mark.parametrize(("query", "results", "meant"), [
+    ("Joshua Piper", {"artists": [ma_hit("Joshua Piper", uri="x://him")], **SOUNDS_LIKE}, "x://him"),
+    ("Radiohead", {"artists": [ma_hit("Radiohead", uri="x://band")], "albums": [ma_hit("Radiohead", ("Somebody",))],
+                   "tracks": [ma_hit("Creep", ("Radiohead",)), ma_hit("Karma Police", ("Radiohead",))]}, "x://band"),
+    ("Let It Be", {"artists": [ma_hit("Let It Be"), ma_hit("Let It Be", uri="x://2"), ma_hit("Let It Be", uri="x://3")], "albums": [ma_hit("Let It Be", ("Somebody",))],
+                   "tracks": [ma_hit("Let It Be", ("The Beatles",), uri="x://b"), ma_hit("Let It Be", ("Labrinth",))]}, "x://b"),
+    ("This Is What It Sounds Like by Joshua Piper", SOUNDS_LIKE, "x://stranger"),
+    ("The Sound of Music", {"tracks": [ma_hit("Sound", ("Somebody",))], "albums": [ma_hit("The Sound of Music", ("Cast",), uri="x://m")]}, "x://m"),
+    ("The Sound of Music", {"tracks": [ma_hit(n, ("Band",)) for n in ("Sound", "One", "Two", "Three")],
+                            "albums": [ma_hit("The Sound of Music", ("Cast",), uri="x://m")]}, "x://m"),
+    ("This Sounds Like Rain", {"tracks": [ma_hit("Sounds Like Rain", ("Band",)), ma_hit("One", ("Band",)),
+                                        ma_hit("This Sounds Like Rain", ("Somebody",), uri="x://m")]}, "x://m"),
+    ("This Is Radiohead", {"tracks": [ma_hit("Radiohead", ("Somebody",))], "playlists": [ma_hit("This Is Radiohead", uri="x://m")]}, "x://m"),
+    ("This Is Earth Wind and Fire", {"albums": [ma_hit("Earth, Wind & Fire", ("Earth, Wind & Fire",))], "playlists": [
+        ma_hit("This Is Earth, Wind & Fire", uri="x://m")], "tracks": [ma_hit(n, ("Earth, Wind & Fire",)) for n in ("One", "Two", "Three")]}, "x://m"),
+    ("KPop Demon Hunters soundtrack", {"tracks": [ma_hit("Soundtrack", ("Somebody",))], "albums": [ma_hit("Soundtracks", ("Else",)),
+        ma_hit("KPop Demon Hunters (Soundtrack from the Netflix Film)", ("KPop Demon Hunters Cast",), uri="x://m")]}, "x://m"),
+    ("Fleetwood Mac music", {"artists": [ma_hit("Fleetwood Mac", uri="x://m")], "albums": [ma_hit("Fleetwood Mac", ("Fleetwood Mac",))],
+                             "tracks": [ma_hit(n, ("Fleetwood Mac",)) for n in ("Dreams", "The Chain", "Everywhere")]}, "x://m"),
+    ("Johnny Cash music", {"artists": [ma_hit("Johnny Cash", uri="x://m")], "tracks": [
+        ma_hit("Johnny Cash", ("Somebody",)), ma_hit("Hurt", ("Johnny Cash",))]}, "x://m"),
+    ("Stand by Me", {"artists": [ma_hit("Stand by Me")], "tracks": [ma_hit("Stand by Me", ("Ben E. King",), uri="x://m")]}, "x://m"),
+    ("Rumours", {"albums": [ma_hit("Rumours", ("Fleetwood Mac",), uri="x://m")],
+                 "tracks": [ma_hit("Rumours", ("Somebody",)), ma_hit("Dreams", ("Fleetwood Mac",)), ma_hit("The Chain", ("Fleetwood Mac",))]}, "x://m"),
+    ("let it be beatles", {"tracks": [ma_hit("Let It Be", ("Labrinth",)), ma_hit("Let It Be", ("The Beatles",), uri="x://b")]}, "x://b"),
+    ("hello from the other side", {"artists": [ma_hit("Other Side", uri="x://first")], "tracks": [ma_hit("Hello", ("Somebody",))]}, "x://first"),
+    ("What It Sounds Like acapella", SOUNDS_LIKE, "x://What_It_Sounds_Like_(Acapella)-" + CAST[0].replace(" ", "_") + "-" + FILM.replace(" ", "_") + "-"),
+])
+def test_names_that_say_whom_they_mean_still_win(query: str, results: dict[str, Any], meant: str) -> None:
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    t.run({"action": "play", "query": query})
+    assert played(ha) == [meant]
+
+
+def test_only_music_assistant_is_told_what_a_song_is_from() -> None:
+    def fields(backend: str) -> set[str]:
+        return set(MediaTool(FakeHA(), cfg(music_backend=backend)).schema()["function"]["parameters"]["properties"])
+
+    assert "from" in fields("music_assistant") and "from" not in fields("plex")
+
+
+def test_another_version_is_played_only_when_asked_for() -> None:
+    sung = SOUNDS_LIKE["tracks"]
+    t, ha = tool(AnswersHA(ma_catalog={**SOUNDS_LIKE, "tracks": [sung[4], *sung[:4]]}))  # the a cappella version comes first
+    t.run({"action": "play", "query": "This Is What It Sounds Like"})
+    assert played(ha) == ["x://meant"]
+
+
+@pytest.mark.parametrize(("query", "origin", "results"), [
+    ("Halo", "Beyonce", {"tracks": [ma_hit("Halo", ("Somebody",)), ma_hit("Halo", ("Beyonc\u00e9",), uri="x://m")]}),
+    ("Bridge", "Hall and Oates", {"tracks": [ma_hit("Bridge", ("Somebody",)), ma_hit("Bridge", ("Hall & Oates",), uri="x://m")]}),
+    ("My Heart Will Go On", "Titanic", {"tracks": [ma_hit("My Heart Will Go On - Love Theme from Titanic", ("C\u00e9line Dion",), uri="x://m")]}),
+    ("the soundtrack", "Frozen", {"artists": [ma_hit("Frozen")], "tracks": [ma_hit("Frozen", ("Madonna",))], "albums": [ma_hit("Frozen (Original Soundtrack)", ("Cast",), uri="x://m")]}),
+    ("Radiohead", "Radiohead", {"artists": [ma_hit("Radiohead", uri="x://m")], "tracks": [ma_hit("Creep", ("Radiohead",))]}),
+    ("some songs", "Adele", {"artists": [ma_hit("Adele", uri="x://m")], "tracks": [ma_hit("Hello", ("Adele",)), ma_hit("Some Songs", ("Else",))]}),
+    ("Something", "The Beatles", {"artists": [ma_hit("The Beatles")], "tracks": [ma_hit("One", ("The Beatles",)), ma_hit("Something", ("The Beatles",), uri="x://m")]}),
+    ("The Best", "Tina Turner", {"artists": [ma_hit("Tina Turner")], "tracks": [ma_hit("One", ("Tina Turner",)), ma_hit("The Best", ("Tina Turner",), uri="x://m")]}),
+    ("More", "Usher", {"artists": [ma_hit("Usher")], "tracks": [ma_hit("One", ("Usher",)), ma_hit("More", ("Usher",), uri="x://m")]}),
+    ("the new album", "Taylor Swift", {"artists": [ma_hit("Taylor Swift")], "tracks": [ma_hit("Fearless", ("Taylor Swift",))],
+                                       "albums": [ma_hit("Midnights", ("Taylor Swift",), uri="x://m")]}),
+    *((q, "Adele", {"artists": [ma_hit("Adele", uri="x://m")], "tracks": [ma_hit("Hello", ("Adele",))]}) for q in (
+        "something else", "everything", "something slow", "all the songs", "love songs",
+         "Christmas songs", "my favorite songs", "a couple of songs", "the first album", "popular songs", "a few songs",
+        "greatest hits", "a playlist", "a bit of music", "something new")),
+    ("some songs", "Pink", {"artists": [ma_hit("Pink Floyd"), ma_hit("P!nk", uri="x://m")]}),
+    ("some songs", "Elvis", {"artists": [ma_hit("Elvis"), ma_hit("Elvis Presley", uri="x://m")], "tracks": [ma_hit("Hound Dog", ("Elvis Presley",))]}),
+    ("something", "Adele", {"tracks": [ma_hit("Something", ("The Beatles",)), ma_hit("Hello", ("Adele",), uri="x://m")]}),
+    ("the songs", "Frozen", {"artists": [ma_hit("Frozen")], "tracks": [ma_hit("Let It Go", ("Cast",), "Frozen")], "albums": [ma_hit("Frozen (Original Soundtrack)", ("Cast",), uri="x://m")]}),
+    ("So What", "Pink", {"tracks": [ma_hit("So What", ("Miles Davis",)), ma_hit("So What", ("P!nk",), uri="x://m")]}),
+    ("Blinding Lights", "The Weekend", {"tracks": [ma_hit("Blinding Lights", ("Somebody",)), ma_hit("Blinding Lights", ("The Weeknd",), uri="x://m")]}),
+    ("Symphony No. 5", "Beethoven", {"tracks": [ma_hit("Symphony No. 5 in C Minor, Op. 67: I. Allegro", ("Ludwig van Beethoven",), uri="x://m")]}),
+    ("Bohemian Rapsody", "Queen", {"tracks": [ma_hit("Bohemian Rhapsody", ("Queen",), uri="x://m")]}),
+])
+def test_what_a_song_is_from_is_recognized_as_people_say_it(query: str, origin: str, results: dict[str, Any]) -> None:
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    t.run({"action": "play", "query": query, "from": origin})
+    assert played(ha) == ["x://m"]
+
+
+@pytest.mark.parametrize("args", [
+    {"query": "songs for my wife after her stay at the hospital on Monday"},
+    {"query": "something calm for a bad day at home", "from": "the things my sister told me this morning at breakfast"},
+    {"query": "Hello", "from": "my sister told me this morning at breakfast yes"},
+    {"query": "one two three four five six seven", "from": "eight nine ten eleven twelve thirteen"},
+])
+def test_a_sentence_is_not_sent_to_the_search_in_two_halves_either(args: dict[str, str]) -> None:
+    t, ha = tool(AnswersHA(ma_catalog=SOUNDS_LIKE))
+    assert type(t.run({"action": "play", **args})) is Malformed and ha.reads == [] and ha.posts == []
