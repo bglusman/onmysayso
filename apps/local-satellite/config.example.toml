@@ -12,6 +12,30 @@ name = "office"                       # the room this device is in, sent to the 
 kind = "private"
 account = "office-owner"              # the account in this device's own entry in the core's config (attested_accounts)
 
+# Several people at one microphone, told apart by voice, in a private or a shared room. Uncommenting this replaces
+# [room] account with voice recognition: only the voice decides who is speaking, and [room] account is not used.
+# Learn each voice first (`local-satellite learn alex --role adult alex.wav`), from half a minute or more of speech.
+# By default an unclear or unknown voice is `restricted` (unknown_ceiling = "restricted"). A voice is not a lock.
+# [people]
+# profiles = "~/.config/onmysayso/voices.npz"
+# unknown = "office-someone"            # the account of everybody until their voice is recognized, and of any other voice
+# unknown_ceiling = "restricted"        # what an unclear or unknown voice may do: "restricted" (default), "teen" or "adult"
+# accounts = { alex = "office-alex", sam = "office-sam" }
+# newcomers = { robin = "office-robin" } # who may be introduced aloud ("Meet Robin", said by an adult whose voice is known)
+# children = ["robin"]                  # which accounts or newcomers are children: always restricted; adult agrees to learn
+# still_learning = false                # true believes a spoken name when nearest and keeps learning (easier to fool; off by default)
+# private_phrases = ["between us"]      # what your core takes for private besides "private" and "off the record": not learned from
+# sensitivity = "balanced"              # "relaxed", "balanced" or "strict"; sets the limits below unless overridden
+# threshold = 0.4                       # how alike a voice must be (model-specific; inspect with `local-satellite who`)
+# margin = 0.05                         # how far ahead of the next voice it must be
+# keep_s = 180                          # how long a recognized person's session lasts (0: judge every turn alone)
+# stay_threshold = 0.15                 # below this on a longer turn ends the session
+# judge_s = 2.5                         # how long counts as longer (0: every turn)
+# close_call_ends = false               # true: a close call with a lower-tier voice (e.g. a child) ends the session
+# joined_threshold = 0.5                # combined score for short unclear turns joined together (never looser than threshold)
+# joined_margin = 0.05
+# short_threshold = 0.3                 # minimum score for the last short turn by itself
+
 [core]
 url = "ws://127.0.0.1:18765/ws"       # by default the core listens on loopback only: use an ssh tunnel (see the README), or its wss:// address
 device_id = "office-satellite"        # this device's own id, never another gateway's

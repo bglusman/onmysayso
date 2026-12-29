@@ -3,6 +3,8 @@
     local-satellite devices          list the audio devices by name (opens none of them)
     local-satellite check            check config, models, devices, the core and the speech servers (no microphone, no sound)
     local-satellite run              talk to it (m: mute, s: stop talking, q: quit)
+    local-satellite learn NAME --role adult|teen|child FILE...   learn a voice from recordings, for [people]
+    local-satellite who FILE...                                  how much a recording is like each voice
 """
 
 from __future__ import annotations
@@ -14,8 +16,10 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 
 from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.people import introductions, learn_voice, load_picker, who
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
@@ -136,6 +140,15 @@ async def check(cfg: Config) -> int:
             report(True, str(what()))
         except (ConfigError, TurnDetectorError) as e:
             report(False, str(e))
+    if cfg.people is not None:
+        try:
+            picker = load_picker(cfg.people)
+            if cfg.people.newcomers or cfg.people.still_learning:
+                introductions(cfg.people, None)
+            known = sorted(set(cfg.people.accounts) | (set(cfg.people.newcomers) & set(picker.store.roles)))
+            report(True, f"voices of {', '.join(known)}")
+        except ConfigError as e:
+            report(False, str(e))
     token = secret(cfg.core.token_env)
     if token is None:
         report(False, f"set {cfg.core.token_env} in the environment (this device's own token)")
@@ -170,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("devices", help="list audio devices by name")
     sub.add_parser("check", help="check the setup without listening or making a sound")
     sub.add_parser("run", help="start the satellite")
+    learn_p = sub.add_parser("learn", help="learn a voice from recordings, for [people]")
+    learn_p.add_argument("name", help="lowercase name of the person")
+    learn_p.add_argument("--role", required=True, choices=("adult", "teen", "child"), help="what this person is")
+    learn_p.add_argument("files", nargs="+", help="recording files")
+    who_p = sub.add_parser("who", help="how much a recording is like each voice")
+    who_p.add_argument("files", nargs="+", help="recording files")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
@@ -182,6 +201,14 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(a.config)
         if a.command == "check":
             return asyncio.run(check(cfg))
+        if a.command in ("learn", "who"):
+            if cfg.people is None:
+                raise ConfigError("this needs the [people] section")
+            if a.command == "who":
+                print("\n".join(who(cfg.people, [Path(f) for f in a.files])))
+            else:
+                print(learn_voice(cfg.people, a.name, a.role, [Path(f) for f in a.files]))
+            return 0
         for directory in recording_dirs(cfg.recording, os.environ):
             expire_at_startup(directory)
         print(cfg.who_line())

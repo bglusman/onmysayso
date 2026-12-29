@@ -4,9 +4,12 @@ import logging
 
 import pytest
 
+from onmysayso_client.hearing import Ear
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, core_section, on_house_network
 from onmysayso_client.wyoming_client import WyomingError, WyomingTranscriber
+from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.transport import Speaker
 
 LOG = logging.getLogger("test.recording")
 ON = {"ONMYSAYSO_RAW_AUDIO_DIR": "/some/dir", "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "owner"}
@@ -44,3 +47,21 @@ def test_a_device_records_everyone_when_told_to_or_when_nobody_else_can_speak_on
     assert not records_everyone(ON, ["owner", "other"])
     assert not records_everyone(ON)  # a call: anyone can join
     assert not records_everyone({"ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}, ["owner"])
+
+
+def test_ear_tracks_speaker_and_resets_previous_stream_only_when_idle():
+    unknown, alex, kid = Speaker("unknown", Tier.RESTRICTED), Speaker("alex", Tier.ADULT), Speaker("kid", Tier.RESTRICTED)
+    resets: list[str] = []
+    ear = Ear([unknown, alex, kid], resets.append)
+    assert ear.speaker == unknown and ear.identity == "unknown"
+    ear.point_to("ALEX")
+    assert ear.speaker == alex and ear.identity == "unknown" and resets == []
+    assert not ear.follow(idle=False) and ear.identity == "unknown" and resets == []
+    assert ear.follow(idle=True) and ear.identity == "alex" and resets == ["unknown"]
+    assert not ear.follow(idle=True) and resets == ["unknown"]
+    ear.point_to("missing")
+    assert ear.speaker == alex
+    ear.reset("missing")
+    assert ear.speaker == unknown and ear.identity == "unknown" and resets == ["unknown", "alex"]
+    ear.reset("KID")
+    assert ear.speaker == kid and ear.identity == "kid" and resets == ["unknown", "alex", "unknown"]

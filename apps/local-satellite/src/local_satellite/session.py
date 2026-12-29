@@ -13,12 +13,15 @@ from pathlib import Path
 import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker, check_recorder_account, make_recorder
+from onmysayso_client.people import introductions, load_picker
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
     BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate, WakeMatch, is_closer,
 )
+from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_dirs, recording_env
 from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
 from onmysayso_voice.wakeword import KwsWake, StreamVad
@@ -99,15 +102,20 @@ def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bo
         if cfg.wake != "acoustic":
             raise ConfigError("recording is on but [listening] wake is not \"acoustic\": everything said in the room would be "
                               f"recorded, all day. Unset {DIR_ENV}")
-        if cfg.kind is RoomKind.SHARED and env.get(ACCOUNT_ENV, "").strip() != EVERYONE:
-            raise ConfigError(f"recording is on for one account in a shared room, where nobody is identified: nothing would be recorded. "
-                              f"Set {ACCOUNT_ENV} (or [recording] account) to {EVERYONE}")
-        if not cfg.recording.consent:
-            raise ConfigError("recording is on but [recording] consent is not true: set it once the people who can be heard have "
-                              f"agreed, or unset {DIR_ENV}")
-        if (env.get(ACCOUNT_ENV) or "").strip() not in (cfg.account, EVERYONE):
-            raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
-                              "to this device's account")
+        people = getattr(cfg, "people", None)
+        if people is not None:
+            check_recorder_account(env.get(ACCOUNT_ENV, "").strip(), [s.identity for s in cfg.speakers()],
+                                   consent=cfg.recording.consent, people=people)
+        else:
+            if cfg.kind is RoomKind.SHARED and env.get(ACCOUNT_ENV, "").strip() != EVERYONE:
+                raise ConfigError(f"recording is on for one account in a shared room, where nobody is identified: nothing would be recorded. "
+                                  f"Set {ACCOUNT_ENV} (or [recording] account) to {EVERYONE}")
+            if not cfg.recording.consent:
+                raise ConfigError("recording is on but [recording] consent is not true: set it once the people who can be heard have "
+                                  f"agreed, or unset {DIR_ENV}")
+            if (env.get(ACCOUNT_ENV) or "").strip() not in (cfg.account, EVERYONE):
+                raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
+                                  "to this device's account")
     return status.enabled
 
 
@@ -116,22 +124,35 @@ class Session:
 
     def __init__(self, cfg: Config, backend: Backend, *, environ: Mapping[str, str] | None = None,
                  spotter: WakeSpotter | None = None, stt: Transcriber | None = None, tts: Synthesizer | None = None,
-                 brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
+                 picker: PersonPicker | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
                  on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0,
-                 mic_in_use: Callable[[], str | None] | None = None, call_poll_s: float = 1.0, call_tail_s: float = 5.0) -> None:
+                 mic_in_use: Callable[[], str | None] | None = None, call_poll_s: float = 1.0, call_tail_s: float = 5.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         """``mic_in_use``: the name of another app that is using a microphone (a call); then this one is closed. None: do not look."""
         env = recording_env(cfg.recording, os.environ if environ is None else environ)
         self.recording = recording_check(cfg, env)
         log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
-        speaker = cfg.speaker()
+        speakers = cfg.speakers()
         if brain is None:
             token = secret(cfg.core.token_env, env)
             if token is None:
                 raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
             brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room,
-                              records_all=records_everyone(env, [cfg.account]))
+                              records_all=records_everyone(env, [s.identity for s in speakers]))
         self._brain = brain
+        self._recorder = (make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
+                                        people=cfg.people, reply_rate=cfg.tts_sample_rate)
+                          if self.recording and cfg.people is not None else None)
+        if picker is None and cfg.people is not None:
+            if cfg.people.newcomers or cfg.people.still_learning:
+                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
+            else:
+                picker = load_picker(cfg.people, self._brain, clock=clock)
+        if picker is not None and self._recorder is not None:
+            picker = RecordingPicker(picker, self._recorder)
+        if picker is not None and cfg.people is not None:
+            picker = CeilingPicker(picker, cfg.people, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling)
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
@@ -145,9 +166,10 @@ class Session:
         self.gate = MicGate(spotter, vad_factory().is_speech, engaged=self.in_conversation, on_wake=self._woke)
         self._cancels = cfg.echo != "mute"
         gated = GatedPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=SETTLE_MS) if self._cancels else MuteWhilePlaying())
-        self.transport = LocalTransport(speaker, backend, input_name=cfg.input, output_name=cfg.output, gate=self.gate,
+        self.transport = LocalTransport(speakers, backend, input_name=cfg.input, output_name=cfg.output, gate=self.gate,
                                         echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
                                         retry_s=retry_s)
+        self.transport.recorder = self._recorder
         gated.transport = self.transport
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
@@ -159,13 +181,15 @@ class Session:
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
-            synthesizer=voice, brain=brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
-            raw_audio_dir=env.get(DIR_ENV) if self.recording else None,
-            raw_audio_account=env.get(ACCOUNT_ENV) if self.recording else None, wake_gate=self.wake_gate,
+            synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
+            raw_audio_dir=env.get(DIR_ENV) if self.recording and cfg.people is None else None,
+            raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,
+            person_picker=picker,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
+        self.transport.more_to_hear = self.core.has_more_to_hear
         self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
         self._ready = asyncio.Event()  # announcements can be spoken
         self.muted = False
@@ -185,7 +209,9 @@ class Session:
         hold a conversation for ever: it ends ``conversation_max_s`` after the phrase was last said."""
         if self.wake_gate.mode == "always":
             return True
-        if not self.wake_gate.window_open(self.cfg.account):
+        if not any(self.wake_gate.window_open(s.identity) for s in self.transport.speakers):
+            if self._talking is not None and not self.busy:
+                self.transport.reset_ear()
             self._talking = None
             return False
         wakes, now = self.wake_gate.counts["wakes"], time.monotonic()
@@ -193,7 +219,9 @@ class Session:
             self._talking = (wakes, now)
         if now - self._talking[1] < self.cfg.conversation_max_s:
             return True
-        self.wake_gate.close_window(self.cfg.account)  # also where the core alone decides, from the transcript
+        for s in self.transport.speakers:
+            self.wake_gate.close_window(s.identity)  # also where the core alone decides, from the transcript
+        self.transport.reset_ear()
         self._talking = None
         return False
 
@@ -203,9 +231,10 @@ class Session:
         return self._playing or self._turns > 0
 
     def _woke(self) -> None:
+        self.transport.reset_ear()
         if self.cfg.trust_wake:  # open the conversation now: the transcript need not repeat the phrase
             self._woken = time.monotonic()
-            self.wake_gate.open_window(self.cfg.account, self.cfg.idle_s, woke=True)
+            self.wake_gate.open_window(self.transport.speaker.identity, self.cfg.idle_s, woke=True)
         if self._tone is not None:
             self.transport.tone(self._tone)
         self._on_change()
@@ -218,8 +247,20 @@ class Session:
                 self._turns += 1
                 self.gate.turn_started()
             else:
-                self._turns -= 1
+                self._turns = max(0, self._turns - 1)
                 self.gate.turn_ended()
+                if detail == "window_closed":
+                    for s in self.transport.speakers:
+                        self.wake_gate.close_window(s.identity)
+                    if not self._turns:
+                        self.transport.reset_ear()
+                elif not self._turns:
+                    self.transport.sync_ear()
+        elif event == "person":
+            self.transport.talking_with(detail, active=self._turns == 1)
+        elif event == "announce":
+            if not self._turns:
+                self.transport.announcing_for(detail)
         elif event == "holding":  # the rest of a sentence may still come: the microphone stays open for it
             (self.gate.turn_started if detail == "start" else self.gate.turn_ended)()
         elif event == "speech":
@@ -261,8 +302,9 @@ class Session:
             state += "   [cannot tell when a call is on: mute it yourself]"
         if self.transport.microphone_silent and not self.muted and not self.in_call:
             state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
+        rec_failed = self._recorder.failed if self._recorder is not None else self.core.recording_stopped
         return state + (f"   [{self._core_problem}]" if self._core_problem else "") + (
-            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if self.core.recording_stopped else "   [RECORDING]") + (
+            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if rec_failed else "   [RECORDING]") + (
             "   [NOT RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "")
 
     # -- control -----------------------------------------------------------------------------------------------------
@@ -275,7 +317,9 @@ class Session:
         async with self._mic_change:
             # What is said after this needs the phrase again. Also when it opens: a turn that was still being transcribed, or a
             # timer, may have opened the window meanwhile.
-            self.wake_gate.close_window(self.cfg.account)
+            for s in self.transport.speakers:
+                self.wake_gate.close_window(s.identity)
+            self.transport.reset_ear()
             if self.muted or self.in_call:
                 self.core.microphone_closed()
             await self.transport.mute(self.muted or self.in_call)
@@ -324,7 +368,8 @@ class Session:
         connect = getattr(self._brain, "ensure_connected", None)
         await self._ready.wait()  # the core hands over a timer that is overdue as soon as it is connected, and only once
         while connect is not None:
-            problem = await connect(self.cfg.account)
+            answers = [await connect(s.identity) for s in self.transport.speakers]  # all of them: a timer can be anyone's
+            problem = next((a for a in answers if a), None)
             shown = CORE_PROBLEMS.get(problem, problem) if problem else None
             if shown != self._core_problem:
                 self._core_problem = shown
@@ -351,5 +396,8 @@ class Session:
             for keeper in keepers:
                 keeper.cancel()
             await asyncio.gather(*keepers, return_exceptions=True)
+            if self._recorder is not None:
+                self._recorder.close()
+                self.transport.recorder = None
             if (close := getattr(self._brain, "close", None)) is not None:
                 await close()  # the voice core closed it, but the keeper may have opened it again, and a failed start never got there

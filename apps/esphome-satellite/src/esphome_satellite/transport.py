@@ -21,7 +21,7 @@ from onmysayso_voice.transport import BargeIn, PlaybackPolicy, Speaker, SpeakerS
 from onmysayso_voice.transport.segment import FRAME_BYTES
 from esphome_satellite.audio_server import AudioServer, Clip
 from esphome_satellite.device import Device, Ev
-from esphome_satellite.hearing import Recorder
+from onmysayso_client.hearing import Ear, Recorder
 
 log = logging.getLogger("esphome_satellite.transport")
 _RESET = bytes(2)  # handed over with the policy saying "do not listen", which makes the core drop a half-heard utterance
@@ -49,7 +49,7 @@ class EspTransport(Transport):
                  listen_s: float, conversation_max_s: float, wake_words: Mapping[str, str] | None = None, barge_in: bool = False,
                  on_change: Callable[[], None] = lambda: None) -> None:
         """``speakers``: everyone this device can stand for, first the one for its button. ``wake_words``: id -> identity."""
-        self.speakers, self.speaker = speakers, speakers[0]
+        self.speakers, self._routing = speakers, Ear(speakers, lambda i: self._frames[i].put_nowait(_RESET))
         self._by_word = {w: next(s for s in speakers if s.identity == a) for w, a in (wake_words or {}).items()}
         self.device, self.server, self._gate, self._vad = device, server, wake_gate, vad
         self._listen_s, self._longest_s, self._changed = listen_s, conversation_max_s, on_change
@@ -65,7 +65,6 @@ class EspTransport(Transport):
         self._live = False  # this run's microphone stays open through the replies
         self._beside = False  # the reply in progress is played by the media player
         self._said = self._stopping = False
-        self._ear = speakers[0].identity  # whose stream the microphone feeds
         self._reply_of = self._ear  # whom the reply in progress is for, or the last one
         self.announced: str | None = None  # the account of what is being said outside a turn
         self.holding = False  # what was said is being read, or waits for its rest
@@ -90,6 +89,14 @@ class EspTransport(Transport):
         self._heard_until, self._again = 0.0, False
         self.outcome: str | None = None  # how the last turn ended, as the voice loop names it
         self._reopening: asyncio.Task[None] | None = None
+
+    @property
+    def speaker(self) -> Speaker:
+        return self._routing.speaker
+
+    @property
+    def _ear(self) -> str:
+        return self._routing.identity
 
     @property
     def turn_source(self) -> str:
@@ -269,9 +276,7 @@ class EspTransport(Transport):
     def _listen(self, seconds: float) -> None:
         """The run goes on: wait this long for somebody to speak. Whoever is speaking already is not interrupted."""
         self._asked = False
-        if self._ear != self.speaker.identity and not self.more_to_hear(self._ear):
-            self._frames[self._ear].put_nowait(_RESET)
-            self._ear = self.speaker.identity
+        self._routing.follow(idle=not self.more_to_hear(self._ear))
         self._gate.open_window(self._ear, seconds + UTTERANCE_S)
         self._deaf()
         self._heard_until = time.monotonic() + seconds
@@ -307,13 +312,13 @@ class EspTransport(Transport):
         """The voice says whose turn this is: what follows without a wake word is theirs too."""
         if self._turns != 1 or self.phase is Phase.LISTENING:
             return  # a late answer about an earlier request, while somebody already speaks or waits for the next one
-        self.speaker = next((s for s in self.speakers if s.identity == account.lower()), self.speaker)
+        self._routing.point_to(account)
 
     def announcing_for(self, account: str) -> None:
         """The assistant is about to speak first, to this account: what is said back is theirs."""
         self.announced = account.lower()
         if not self._turns and self.phase is Phase.IDLE:
-            self.speaker = next((s for s in self.speakers if s.identity == account.lower()), self.speaker)
+            self._routing.point_to(account)
 
     def turn_ended(self) -> None:
         self._turns = max(0, self._turns - 1)
@@ -374,12 +379,12 @@ class EspTransport(Transport):
             return False
         if wake_word is not None or not self._going_on:
             self._began = time.monotonic()
-            self.speaker = self._by_word.get(wake_word or "", self.speakers[0])
+            self._routing.speaker = self._by_word.get(wake_word or "", self.speakers[0])
         again, self._again = self._again and self._going_on and wake_word is None, False
         if not again:
             self._heard_until = time.monotonic() + self._listen_s
         self._asked = wake_word is not None or not self._going_on
-        self._going_on, self._ear = False, self.speaker.identity
+        self._going_on, self._routing.identity = False, self.speaker.identity
         # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
         self._live = self._barge_in and self.device.can_listen_while_playing and self.playback_mode() == "off"
         self._said = False

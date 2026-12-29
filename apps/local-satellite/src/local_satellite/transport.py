@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 
 import numpy as np
 
+from onmysayso_client.hearing import Ear, Recorder
 from onmysayso_voice.transport import PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, Transport
 from local_satellite.audio_io import Backend, DuplexAudio
 from local_satellite.echo import SoftwareEcho
@@ -28,19 +29,21 @@ def wake_tone(rate: int = SAMPLE_RATE, level: float = 0.06) -> bytes:
 
 
 class LocalTransport(Transport):
-    """``speaker`` is who this microphone belongs to, set by the site's config, never by what is heard."""
+    """``speakers`` are who this microphone can stand for, first the default one, set by the site's config, never by what is heard."""
 
-    def __init__(self, speaker: Speaker, backend: Backend, *, input_name: str, output_name: str, gate: MicGate,
+    def __init__(self, speakers: list[Speaker], backend: Backend, *, input_name: str, output_name: str, gate: MicGate,
                  echo: SoftwareEcho | None = None, on_state: Callable[[str | None], None] = lambda _p: None,
                  retry_s: float = 2.0) -> None:
-        self.speaker, self.gate, self._echo = speaker, gate, echo
+        self.speakers, self.gate, self._echo, self._routing = speakers, gate, echo, Ear(speakers, lambda _i: self._offer(_RESET))
+        self.more_to_hear: Callable[[str], bool] = lambda _: False
+        self.recorder: Recorder | None = None
         self.audio = DuplexAudio(backend, input_name, output_name, on_mic=self._heard,
                                  on_reference=echo.played if echo is not None else None, on_state=self._device_state,
                                  retry_s=retry_s)
         self._tell_state = on_state
-        self._frames: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=QUEUE_FRAMES)
+        self._frames: dict[str, asyncio.Queue[bytes | None]] = {s.identity: asyncio.Queue(maxsize=QUEUE_FRAMES) for s in speakers}
         self._over = asyncio.Event()
-        self.resetting = False
+        self.resetting: set[str] = set()
         self._zeros = 0  # samples of exact digital silence in a row: a real microphone always has some noise
 
     async def join(self) -> None:
@@ -52,12 +55,43 @@ class LocalTransport(Transport):
 
     def hang_up(self) -> None:
         """End the session: the core finishes and calls ``leave``."""
-        self._over.set()
-        self._offer(None)
+        if not self._over.is_set():
+            self._over.set()
+            for q in self._frames.values():
+                if q.full():
+                    q.get_nowait()
+                q.put_nowait(None)
 
     async def streams(self) -> AsyncIterator[SpeakerStream]:
-        yield SpeakerStream(self.speaker, self._stream())
+        for s in self.speakers:
+            yield SpeakerStream(s, self._stream(s.identity))
         await self._over.wait()
+
+    @property
+    def speaker(self) -> Speaker:
+        return self._routing.speaker
+
+    @property
+    def _ear(self) -> str:
+        return self._routing.identity
+
+    def talking_with(self, account: str, *, active: bool = True) -> None:
+        """The voice says whose turn this is: move the ear there when the old stream is idle."""
+        if active:
+            self._routing.point_to(account)
+            self.sync_ear()
+
+    def announcing_for(self, account: str) -> None:
+        """The assistant is about to speak first, to this account: route what is said back to its stream."""
+        self._routing.reset(account)
+
+    def sync_ear(self) -> None:
+        """Move the ear to the active speaker once the previous stream has nothing left to hear."""
+        self._routing.follow(idle=not self.more_to_hear(self._ear))
+
+    def reset_ear(self) -> None:
+        """Return microphone routing to the default (unknown) speaker."""
+        self._routing.reset()
 
     async def roster(self) -> list[Speaker | None] | None:
         return None  # a microphone cannot tell who else is in the room
@@ -103,25 +137,31 @@ class LocalTransport(Transport):
         self._zeros = 0 if pcm.strip(b"\0") else self._zeros + len(pcm) // 2
         if self._echo is not None:
             pcm = self._echo.clean(pcm)
+        was_open = self.gate.is_open
         out = self.gate.push(pcm)
         if self.gate.take_dirty():
             self._offer(_RESET)
+        if self.recorder is not None and out and not was_open:
+            self.recorder.run_started(self._ear)
         for f in out:
+            if self.recorder is not None:
+                self.recorder.write(self._ear, f)
             self._offer(f)
 
     def _offer(self, frame: bytes | None) -> None:
         if self._over.is_set() and frame is not None:
             return  # the end marker is, or was, the last thing in the queue
-        if self._frames.full():
+        q = self._frames[self._ear]
+        if q.full():
             log.warning("the voice loop is not reading the microphone: dropping audio")
-            while not self._frames.empty():
-                self._frames.get_nowait()
-            self._frames.put_nowait(_RESET)  # what comes next must not run into what was before the gap
-        self._frames.put_nowait(frame)
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait(_RESET)  # what comes next must not run into what was before the gap
+        q.put_nowait(frame)
 
-    async def _stream(self) -> AsyncIterator[bytes]:
-        while (f := await self._frames.get()) is not None:
-            self.resetting = f is _RESET
+    async def _stream(self, identity: str) -> AsyncIterator[bytes]:
+        while (f := await self._frames[identity].get()) is not None:
+            (self.resetting.add if f is _RESET else self.resetting.discard)(identity)
             yield f
 
 
@@ -134,7 +174,7 @@ class GatedPolicy:
         self.ignore_ms = int(getattr(inner, "ignore_ms", 0))
 
     def listen(self, speaker: Speaker, *, playing: bool) -> bool:
-        return not (self.transport is not None and self.transport.resetting) and self._inner.listen(speaker, playing=playing)
+        return not (self.transport is not None and speaker.identity in self.transport.resetting) and self._inner.listen(speaker, playing=playing)
 
     def barge_in(self, speaker: Speaker, *, playing: bool, speaking: bool, speech_ms: int = 0, played_ms: int = 0) -> bool:
         return self._inner.barge_in(speaker, playing=playing, speaking=speaking, speech_ms=speech_ms, played_ms=played_ms)

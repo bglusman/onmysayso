@@ -16,7 +16,7 @@ from aioesphomeapi import MediaPlayerFormatPurpose, MediaPlayerInfo, MediaPlayer
 from esphome_satellite import session
 from esphome_satellite.audio_server import TAIL_S, Flac
 from esphome_satellite.device import wants_flac
-from esphome_satellite.hearing import Recorder
+from onmysayso_client.hearing import Recorder
 from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase

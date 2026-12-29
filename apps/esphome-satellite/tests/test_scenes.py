@@ -1,6 +1,6 @@
 """Whole-conversation scene tests driving the REAL pieces together:
 - ``esphome_satellite.transport.EspTransport`` + ``ResetPolicy``
-- ``esphome_satellite.hearing.CeilingPicker``
+- ``onmysayso_client.hearing.CeilingPicker``
 - ``onmysayso_client.playback.PlaybackMode``
 - ``onmysayso_voice.transport.VoiceCore`` + ``WakeGate`` + ``TranscriptWakeDetector`` + ``EnergyVad``
 - ``onmysayso_voice.speakerid.introduce.Introductions`` + ``VoicePicker`` / ``SavedVoices``
@@ -37,11 +37,11 @@ import pytest
 from aioesphomeapi import MediaPlayerEntityState, MediaPlayerState, SwitchState
 from espfakes import FakeDevice, Stt, Tts, config, until
 
-from esphome_satellite import people as sat_people
 from esphome_satellite.audio_server import Clip
 from esphome_satellite.config import Config
-from esphome_satellite.hearing import CeilingPicker
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
+from onmysayso_client import people as sat_people
+from onmysayso_client.hearing import CeilingPicker
 from onmysayso_client.core_brain import _limit_for
 from onmysayso_client.playback import PlaybackMode
 from onmysayso_protocol import messages as m
@@ -578,7 +578,8 @@ class SceneRig:
                 maker = sat_people._maker(cfg.people, embed, self.bridge, clock)
                 from onmysayso_voice.speakerid.picker import SavedVoices
                 picker = SavedVoices(cfg.people.profiles, cfg.people.accounts, cfg.people.unknown, maker)
-            picker = CeilingPicker(picker, cfg, playback_mode=lambda: self.playback.mode)
+            picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
         self.picker = picker
         self.brain_for_core = brain_for_core
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)

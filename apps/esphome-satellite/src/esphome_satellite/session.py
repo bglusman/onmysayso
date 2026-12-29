@@ -25,9 +25,9 @@ from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from esphome_satellite.hearing import CeilingPicker, RecordingPicker, make_recorder
+from onmysayso_client.hearing import CeilingPicker, RecordingPicker, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
-from esphome_satellite.people import introductions, load_picker
+from onmysayso_client.people import introductions, load_picker
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
@@ -97,7 +97,8 @@ class Session:
         if picker is not None and recorder is not None:
             picker = RecordingPicker(picker, recorder)
         if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg, playback_mode=lambda: self.playback.mode)
+            picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         try:

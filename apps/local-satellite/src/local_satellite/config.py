@@ -14,9 +14,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from onmysayso_client.people import (
+    PEOPLE_KEYS,
+    People,
+    people_section,
+    people_speakers,
+    people_who_line,
+    unknown_ceiling_setting,
+    voice_ceiling,
+)
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
 from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
-from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
 from local_satellite.echo import ECHO_MODES
@@ -28,6 +37,7 @@ DEFAULT_MODELS = "~/.local/share/onmysayso/models"
 _KEYS = {
     "device": {"input", "output"},
     "room": {"name", "kind", "account"},
+    "people": set(PEOPLE_KEYS),
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
     "stt": {"host", "port", "language"},
@@ -84,12 +94,29 @@ class Config:
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
     recording: RecordingSettings = field(default_factory=RecordingSettings)
     trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
+    people: People | None = None
+    unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
         return Speaker(self.account, Tier.ADULT if self.kind is RoomKind.PRIVATE else Tier.RESTRICTED)
 
+    def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
+        """Who this microphone can stand for, first the default one. The core's own device entry is the other half of the
+        limit; this side only lowers."""
+        if self.people is None:
+            return [self.speaker()]
+        return people_speakers(self.people, self.unknown_ceiling, (self.account,), roles)
+
+    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool) -> Tier:
+        """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
+        somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's."""
+        assert self.people is not None
+        return voice_ceiling(self.people, self.unknown_ceiling, account, roles, recognized=recognized)
+
     def who_line(self) -> str:
+        if self.people is not None:
+            return people_who_line(self.people, self.unknown_ceiling)
         if self.kind is RoomKind.PRIVATE:
             return (f"PRIVATE ROOM: anyone who speaks here is treated as {self.account!r}, with that person's memory and "
                     "permissions. Use this only in a room that is yours alone.")
@@ -129,7 +156,11 @@ def parse_config(raw: dict[str, Any]) -> Config:
             errors.append(f"[device] {k} is required: a device name from `local-satellite devices`, or \"default\"")
     # No default: whether everyone who speaks is treated as one person has to be a decision, not an accident.
     kind = RoomKind(_choice(room, "kind", "[room] kind", tuple(k.value for k in RoomKind), None, errors))
-    account = str(room.get("account") or "").strip()
+    people_table = _table(raw, "people", errors)
+    people = people_section(people_table, errors) if "people" in raw else None
+    unknown_ceiling = unknown_ceiling_setting(people_table, errors) if "people" in raw else Tier.RESTRICTED
+    # With [people] only a voice says who somebody is: [room] account is not used.
+    account = people.unknown if people is not None else str(room.get("account") or "").strip()
     if not account or account != account.lower() or len(account) > 128:
         errors.append("[room] account is required: the lowercase account name of this device's entry in the core's attested_accounts")
     name = str(room.get("name") or "").strip()
@@ -189,7 +220,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
-        ignore_apps=ignored, turn_detector=turn_detector, recording=recording, trust_wake=trust)
+        ignore_apps=ignored, turn_detector=turn_detector, recording=recording, trust_wake=trust, people=people,
+        unknown_ceiling=unknown_ceiling)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

@@ -2,7 +2,7 @@
 
 Reuses the in-process rig components from ``test_scenes.py``:
 - ``esphome_satellite.transport.EspTransport`` + ``ResetPolicy``
-- ``esphome_satellite.hearing.CeilingPicker``
+- ``onmysayso_client.hearing.CeilingPicker``
 - ``onmysayso_client.playback.PlaybackMode``
 - ``onmysayso_voice.transport.VoiceCore`` + ``WakeGate`` + ``TranscriptWakeDetector`` + ``EnergyVad``
 - ``onmysayso_voice.speakerid.introduce.Introductions`` + ``SavedVoices`` / ``VoicePicker``
@@ -46,12 +46,12 @@ from test_scenes import (
     utterance_pcm,
 )
 
-from esphome_satellite import people as sat_people
 from esphome_satellite.config import Config
-from esphome_satellite.hearing import CeilingPicker
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 from household.brain import HouseholdBrain
 from household.config import parse_config as parse_household_config
+from onmysayso_client import people as sat_people
+from onmysayso_client.hearing import CeilingPicker
 from onmysayso_client.playback import PlaybackMode
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.picker import SavedVoices
@@ -379,7 +379,8 @@ class EveningRig:
                 )
             else:
                 picker = SavedVoices(self.cfg.people.profiles, self.cfg.people.accounts, self.cfg.people.unknown, maker)
-            picker = CeilingPicker(picker, self.cfg, playback_mode=lambda: self.playback.mode)
+            picker = CeilingPicker(picker, self.cfg.people, private=self.cfg.private, unknown_ceiling=self.cfg.unknown_ceiling,
+                                   ignore_unknown=self.cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode)
         self.picker = picker
         self.brain_for_core = brain_for_core
 

@@ -24,7 +24,7 @@ from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, Wy
 from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
-from esphome_satellite.people import introductions, learn_voice, load_picker, who
+from onmysayso_client.people import introductions, learn_voice, load_picker, who
 from esphome_satellite.replay import load_requests, load_runs, replay
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
 

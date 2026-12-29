@@ -12,10 +12,10 @@ from core_fixture import CoreProcess, sha256_hex
 from espfakes import ACCOUNT, Brain, FakeDevice, Stt, Tts, config, noise, until
 from test_session import running
 
-from esphome_satellite import people
+from onmysayso_client import people
 from esphome_satellite.__main__ import check, main
-from esphome_satellite.config import People
-from esphome_satellite.hearing import CeilingPicker, Recorder, RecordingPicker
+from onmysayso_client.people import People
+from onmysayso_client.hearing import CeilingPicker, Recorder, RecordingPicker
 from esphome_satellite.session import Session
 from esphome_satellite.transport import Phase
 from onmysayso_client.settings import ConfigError
@@ -132,7 +132,8 @@ async def test_each_turn_is_given_what_its_voice_and_its_role_allow(tmp_path):
             return self.account
 
     says = Says()
-    picker = CeilingPicker(says, cfg)
+    assert cfg.people is not None
+    picker = CeilingPicker(says, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
     store = ProfileStore()
     for role, ceiling in ((Role.ADULT, Tier.ADULT), (Role.CHILD, Tier.RESTRICTED)):  # learnt again while it runs
         store.enroll("alex", role, [np.eye(8)[0]])
@@ -666,7 +667,9 @@ async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path,
         async def pick(self, pcm):
             return ALEX
 
-    picker = CeilingPicker(Says(), cfg, playback_mode=lambda: "careful" if plays else "off")
+    assert cfg.people is not None
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful" if plays else "off")
     await picker.pick(b"")
     assert (picker.ceiling, picker.drop) == (ceiling, drop)
 
@@ -704,7 +707,9 @@ async def test_while_something_plays_a_childs_rights_are_never_widened(tmp_path)
         async def pick(self, pcm):
             return KID
 
-    picker = CeilingPicker(Says(), cfg, playback_mode=lambda: "careful")
+    assert cfg.people is not None
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -718,7 +723,9 @@ async def test_while_something_plays_a_voice_joined_from_several_does_not_count(
         async def pick(self, pcm):
             return ALEX
 
-    picker = CeilingPicker(Joined(), cfg, playback_mode=lambda: "careful")
+    assert cfg.people is not None
+    picker = CeilingPicker(Joined(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful")
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -754,7 +761,8 @@ async def test_in_a_shared_room_a_turn_carried_over_keeps_the_rights_only_if_it_
             return ALEX
 
     Says.alike = alike
-    picker = CeilingPicker(Says(), cfg)
+    assert cfg.people is not None
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
     await picker.pick(b"")
     assert picker.ceiling == ceiling
 
@@ -780,6 +788,7 @@ async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow
         async def pick(self, pcm):
             return "kitchen-robin"
 
-    picker = CeilingPicker(Says(), cfg)
+    assert cfg.people is not None
+    picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling)
     await picker.pick(b"")
     assert picker.ceiling == Tier.ADULT

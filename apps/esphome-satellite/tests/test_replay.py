@@ -6,8 +6,8 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pytest
-from esphome_satellite import people
-from esphome_satellite.hearing import Recorder
+from onmysayso_client import people
+from onmysayso_client.hearing import Recorder
 from esphome_satellite.replay import Run, load_requests, load_runs, replay
 from espfakes import FakeDevice, Stt, Tts, config, noise, until
 from onmysayso_client.settings import ConfigError
