@@ -1,0 +1,1643 @@
+"""Whole-conversation scene tests driving the REAL pieces together:
+- ``esphome_satellite.transport.EspTransport`` + ``ResetPolicy``
+- ``esphome_satellite.hearing.CeilingPicker``
+- ``onmysayso_client.playback.PlaybackMode``
+- ``onmysayso_voice.transport.VoiceCore`` + ``WakeGate`` + ``TranscriptWakeDetector`` + ``EnergyVad``
+- ``onmysayso_voice.speakerid.introduce.Introductions`` + ``VoicePicker`` / ``SavedVoices``
+- ``core-py`` ``household.brain.HouseholdBrain`` + ``PersistentTimerScheduler``
+
+Faked (no sockets): the ESPHome device (reusing ``espfakes.FakeDevice`` with an in-memory
+``AudioServer`` because sandboxed runs block loopback ``connect()``), STT (``espfakes.Stt``),
+the voice embedder (deterministic tone-keyed vectors), the chat model (``ScriptedLLM``), the
+hosted and local decision models (separate ``SceneNoulClient`` instances), and the satellite-to-core
+client (``HouseholdBridge`` stands in for ``onmysayso_client.core_brain.CoreBrain`` in process; only
+``_limit_for`` is imported, so ``CoreBrain``'s websocket framing, account rejection, session guard,
+and limit forwarding are not exercised here).
+
+Where the current code does the wrong thing for a person at home, the scene is NOT weakened
+or skipped; it is marked ``xfail(strict=True)`` with a one-line user-experience reason.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from aioesphomeapi import MediaPlayerEntityState, MediaPlayerState, SwitchState
+from espfakes import FakeDevice, Stt, Tts, config, until
+
+from esphome_satellite import people as sat_people
+from esphome_satellite.audio_server import Clip
+from esphome_satellite.config import Config
+from esphome_satellite.hearing import CeilingPicker
+from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
+from onmysayso_client.core_brain import _limit_for
+from onmysayso_client.playback import PlaybackMode
+from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.introduce import Introductions
+from onmysayso_voice.speakerid.picker import KnownBy
+from onmysayso_voice.speakerid.policy import ProfileStore, Role
+from onmysayso_voice.transport import BargeIn, EnergyVad, TranscriptWakeDetector, VoiceCore, WakeGate
+
+CORE_DIR = Path(__file__).resolve().parents[3] / "core-py"
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+
+from household.brain import HouseholdBrain  # noqa: E402
+from household.config import parse_config as parse_household_config  # noqa: E402
+
+# Made-up household names and accounts.
+MAYA = "kitchen-maya"
+ROBIN = "kitchen-robin"
+PIP = "kitchen-pip"
+UNKNOWN = "kitchen-unknown"
+SAT_ID = "kitchen-voice"
+SAT_TOKEN = "scene-token-not-a-secret"
+ROOM = "kitchen"
+SAMPLE_RATE = 16000
+
+# Voice carrier frequencies (Hz) survive VAD silence trimming and chunking.
+_VOICE_HZ: dict[str, float] = {"maya": 250.0, "robin": 550.0, "pip": 850.0, "stranger": 1150.0}
+_VOICE_VEC: dict[str, np.ndarray] = {
+    "maya": np.eye(8, dtype=np.float32)[0],
+    "robin": np.eye(8, dtype=np.float32)[1],
+    "pip": np.eye(8, dtype=np.float32)[2],
+    "stranger": np.eye(8, dtype=np.float32)[3],
+}
+
+
+def utterance_pcm(who: str, seconds: float = 0.9, *, level: float = 0.25) -> bytes:
+    """Speech-like PCM carrying a faint tone identifying ``who`` for ``SceneEmbedder``."""
+    n = int(seconds * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    carrier = 0.18 * np.sin(2 * np.pi * _VOICE_HZ[who] * t)
+    bed = np.random.default_rng(7).uniform(-1, 1, n).astype(np.float32) * level
+    return (np.clip(carrier + bed, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+
+class SceneEmbedder:
+    """Deterministic voice embedder keyed by the dominant carrier bin of ``utterance_pcm``."""
+
+    def __init__(self) -> None:
+        self.overrides: dict[str, np.ndarray] = {}
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if len(x) < 160:
+            return np.zeros(8, dtype=np.float32)
+        spec = np.abs(np.fft.rfft(x.astype(np.float32)))
+        freqs = np.fft.rfftfreq(len(x), d=1.0 / SAMPLE_RATE)
+        best = min(_VOICE_HZ, key=lambda name: abs(float(freqs[int(np.argmax(spec[1:] + 1e-12)) + 1]) - _VOICE_HZ[name]))
+        # Measure energy specifically near each known carrier to avoid broadband noise bias.
+        energies = {
+            name: float(spec[(np.abs(freqs - hz) < 20.0)].max(initial=0.0))
+            for name, hz in _VOICE_HZ.items()
+        }
+        best = max(energies, key=lambda name: energies[name])
+        return self.overrides.get(best, _VOICE_VEC[best]).copy()
+
+
+def _score_vector(base: str, other: str, cosine_to_base: float) -> np.ndarray:
+    """Unit vector with exact cosine similarity ``cosine_to_base`` to ``base`` and the rest on ``other``."""
+    c = float(np.clip(cosine_to_base, -1.0, 1.0))
+    return (c * _VOICE_VEC[base] + np.sqrt(max(0.0, 1.0 - c * c)) * _VOICE_VEC[other]).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------- in-memory audio + device
+
+
+class InMemoryAudioServer:
+    """Replaces ``AudioServer``'s TCP socket with direct in-memory clip streaming."""
+
+    def __init__(self) -> None:
+        self._clip: Clip | None = None
+        self.where = "in-memory"
+
+    def offer(self, clip: Clip) -> str:
+        self._clip = clip
+        return f"http://in-memory{clip.path}"
+
+    def take(self, url: str) -> Clip | None:
+        clip = self._clip
+        path = url.removeprefix("http://in-memory")
+        if clip is None or clip.path != path or clip.fetched_at is not None:
+            return None
+        return clip
+
+    def cut(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        self._clip = None
+
+
+class SceneDevice(FakeDevice):
+    """Reuses ``FakeDevice``'s firmware state machine without opening loopback sockets."""
+
+    def __init__(self, server: InMemoryAudioServer, *, speed: float = 40.0, wake_words: list[str] | None = None) -> None:
+        super().__init__(speed=speed)
+        self._server = server
+        self._handler: Any = None
+        self._announcing = False
+        self._usual_words = list(wake_words or ["okay_nabu"])
+        self.words = list(self._usual_words)
+        self.up = False
+        self.muted = False
+        self.wants_flac = False
+        self.can_listen_while_playing = True
+        self._ids = {"Okay Nabu": "okay_nabu", "Hey Jarvis": "hey_jarvis"}
+        self.wake_word_changes: list[list[str]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _track(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def run(self, handler: Any) -> None:
+        self._handler = handler
+
+        def state(s: Any) -> None:
+            if isinstance(s, SwitchState) and s.key == 2 and s.state != self.muted:
+                self.muted = s.state
+                handler.on_mute()
+            elif isinstance(s, MediaPlayerEntityState) and s.key == 1:
+                was, self._announcing = self._announcing, s.state is MediaPlayerState.ANNOUNCING
+                if was and not self._announcing:
+                    self._track(handler.on_player_quiet())
+
+        async def start(_conv: str, _flags: int, _settings: Any, wake_word: str | None) -> int | None:
+            mapped = None if wake_word is None else self._ids.get(wake_word, wake_word)
+            if await handler.on_start(mapped) is False:
+                return None
+            return 0
+
+        async def audio(data: bytes, _second: bytes | None = None) -> None:
+            await handler.on_audio(data)
+
+        async def finished(_msg: Any) -> None:
+            await handler.on_played()
+
+        self.subscribe_states(state)
+        self.subscribe_voice_assistant(
+            handle_start=start, handle_stop=handler.on_stop, handle_audio=audio, handle_announcement_finished=finished
+        )
+        self.up = True
+        handler.on_state(None)
+        await asyncio.Event().wait()
+
+    def event(self, kind: Any, **data: str) -> None:
+        self.send_voice_assistant_event(kind, data or None)
+
+    def announce(self, url: str, *, then_listen: bool) -> None:
+        self._track(self.send_voice_assistant_announcement_await_response(url, 600.0, "…", start_conversation=then_listen))
+
+    def play(self, url: str) -> None:
+        self.media_player_command(1, media_url=url, announcement=True)
+
+    def stop_playing(self) -> None:
+        self.media_player_command(1, command=None, announcement=True)
+
+    async def wake_words_on(self, on: bool) -> None:
+        wanted = list(self._usual_words) if on else []
+        if self.words != wanted:
+            self.words = wanted
+            self.wake_word_changes.append(wanted)
+
+    async def hear(self, pcm: bytes, pace_s: float = 0.0002) -> None:
+        await super().hear(pcm, pace_s=pace_s)
+
+    async def _fetch(self, url: str) -> None:
+        clip = self._server.take(url)
+        if clip is None:
+            return
+        clip.fetched_at = time.monotonic()
+        buf = bytearray()
+        async for pcm in clip.chunks():
+            buf += pcm
+            await asyncio.sleep(len(pcm) / (2 * clip.rate) / self.speed)
+        self.heard.append(bytes(buf))
+
+
+# ---------------------------------------------------------------------------- fake models + bridge
+
+
+class ScriptedLLM:
+    """Fake OpenAI-compatible chat model matching ``FakeLLM.chat``'s interface."""
+
+    def __init__(self, handler: Callable[[str, list[dict[str, Any]], bool], Any] | None = None) -> None:
+        self._handler = handler
+        self.calls: list[list[dict[str, Any]]] = []
+        self.user_texts: list[str] = []
+        self.tool_results: list[str] = []
+
+    def chat(self, messages: list[dict[str, Any]], tools: Any, *, cancel: Any = None, **_: Any) -> Any:
+        self.calls.append(messages)
+        after_tool = bool(messages) and messages[-1].get("role") == "tool"
+        user = next((str(msg.get("content", "")) for msg in reversed(messages) if msg.get("role") == "user"), "")
+        if after_tool:
+            self.tool_results.append(str(messages[-1].get("content", "")))
+        else:
+            self.user_texts.append(user)
+        if self._handler is not None:
+            yield from self._handler(user, messages, after_tool)
+            return
+        yield ("text", "It is three o'clock.")
+
+
+class ExpectedSceneFailure(AssertionError):
+    """Base for assertion errors tied to a specific documented strict xfail."""
+
+
+class _IntroMicClosed(ExpectedSceneFailure):
+    pass
+
+
+class _QuestionMicClosed(ExpectedSceneFailure):
+    pass
+
+
+class _QuestionAnswerDropped(ExpectedSceneFailure):
+    pass
+
+
+class _TimerMicNotOpened(ExpectedSceneFailure):
+    pass
+
+
+class _ChatterNotDropped(ExpectedSceneFailure):
+    pass
+
+
+class _StaleWindowOpen(ExpectedSceneFailure):
+    pass
+
+
+class _ShortStrangerAnswered(ExpectedSceneFailure):
+    pass
+
+
+class _TvQuestionMicClosed(ExpectedSceneFailure):
+    pass
+
+
+async def check_no_leaked_threads(threads_before: set[int | None], context: str) -> None:
+    """Assert no memory-writer or other unexpected threads outlive shutdown."""
+    # memory-writer must already be stopped synchronously by HouseholdBrain.shutdown().
+    writers = [t.name for t in threading.enumerate() if t.ident not in threads_before and t.name == "memory-writer"]
+    assert not writers, f"memory-writer thread(s) left alive after shutdown ({context}): {writers}"
+    # Short-lived daemon threads (e.g. addressed-log / skill-router) may still be finishing a sleep.
+    deadline = time.monotonic() + 1.0
+    while True:
+        leaked = [
+            t.name for t in threading.enumerate()
+            if t.ident not in threads_before and not t.name.startswith("asyncio_")
+        ]
+        if not leaked or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.02)
+    assert not leaked, f"thread(s) left alive after {context}: {leaked}"
+
+
+class SceneNoulClient:
+    """Fake decision model returning configurable addressed probability per utterance."""
+
+    def __init__(self, score: float | Callable[[str, str], float] = 0.9, *, delay_s: float = 0.0) -> None:
+        self._score = score
+        self.delay_s = delay_s
+        self._release = threading.Event()
+        self.calls: list[dict[str, Any]] = []
+
+    def release(self) -> None:
+        """Wake any in-flight simulated delay so background log threads exit promptly at teardown."""
+        self._release.set()
+
+    def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        payload = json.loads(state)
+        self.calls.append(payload)
+        if self.delay_s:
+            self._release.wait(self.delay_s)
+        s = self._score(payload["utterance"], payload["source"]) if callable(self._score) else self._score
+        return {"addressed": float(s)}, None, 1.0
+
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        return {k: (0.99 if k == "none" else 0.01) for k in options}, None, 1.0
+
+
+class _BridgeConn:
+    """In-process stand-in for a gateway WebSocket connection feeding ``notify`` back to ``VoiceCore``."""
+
+    def __init__(self, account: str, on_notify: Callable[[str, m.Notify], None]) -> None:
+        self.account = account
+        self.room = ROOM
+        self.busy = False
+        self.smoke = False
+        self.sent: list[Any] = []
+        self._on_notify = on_notify
+
+    async def send_msg(self, msg: Any) -> None:
+        self.sent.append(msg)
+        if isinstance(msg, m.Notify):
+            self._on_notify(self.account, msg)
+
+    async def error(self, code: str, msg: str, turn_id: str | None = None) -> None:
+        self.sent.append((code, msg, turn_id))
+
+
+class HouseholdBridge:
+    """In-process adapter presenting the real ``HouseholdBrain`` with ``CoreBrain``'s interface."""
+
+    accepts_check = True
+    accepts_voice_context = True
+    accepts_known_by = True
+    accepts_turn_source = True
+    knows_voice_sessions = True
+
+    def __init__(self, hh_brain: HouseholdBrain, hh_dev: Any) -> None:
+        self.brain = hh_brain
+        self.hh_dev = hh_dev
+        self._conns: dict[str, _BridgeConn] = {}
+        self._identified: set[str] = set()
+        self._notify_sink: Callable[[str, str, str, str | None, int | None], None] | None = None
+        self._seen_notify: set[str] = set()
+        self._turn_seq = 0
+        self._ignored: dict[str, bool] = {}
+        self._verbatim: dict[str, bool] = {}
+        self._closed = False
+        self.turns: list[dict[str, Any]] = []
+
+    def set_notify_sink(self, sink: Callable[[str, str, str, str | None, int | None], None] | None) -> None:
+        self._notify_sink = sink
+
+    def _deliver_notify(self, account: str, msg: m.Notify) -> None:
+        if msg.notify_id in self._seen_notify or self._notify_sink is None:
+            return
+        self._seen_notify.add(msg.notify_id)
+        self._notify_sink(account, msg.kind, msg.text, msg.label, msg.duration_s)
+
+    async def ensure_conn(self, account: str) -> _BridgeConn:
+        key = account.strip().lower()
+        conn = self._conns.get(key)
+        if conn is None:
+            conn = _BridgeConn(key, self._deliver_notify)
+            self._conns[key] = conn
+            await self.brain.on_connect(self.hh_dev, conn)
+        if key not in self._identified:
+            await self.brain.on_speaker_message(self.hh_dev, conn, m.SpeakerIdentify(account=key, method="account"))
+            self._identified.add(key)
+        return conn
+
+    def take_ignored(self, identity: str) -> bool:
+        return self._ignored.pop(identity.strip().lower(), False)
+
+    def take_verbatim(self, identity: str) -> bool:
+        return self._verbatim.pop(identity.strip().lower(), False)
+
+    def take_listening_mode(self, identity: str) -> str | None:
+        return None
+
+    async def reply(
+        self,
+        text: str,
+        history: list[dict[str, str]],
+        access: Any,
+        *,
+        check: Any = None,
+        listening_mode: str | None = None,
+        reply_max_words: int | None = None,
+        turn_source: str | None = None,
+        known_by: KnownBy | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        on_interim: Callable[[str], None] | None = None,
+    ) -> str:
+        del history, on_interim
+        acct = (access.person or "").strip().lower()
+        conn = await self.ensure_conn(acct)
+        self._turn_seq += 1
+        turn_id = f"t-{self._turn_seq}"
+        limit = _limit_for(access)
+        speaker = m.TurnSpeaker(
+            account=acct,
+            check=m.InlineSpeakerCheck(score=check.score, mixed=bool(check.mixed)) if check is not None else None,
+            voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None, saved=known_by.saved)
+            if known_by is not None
+            else None,
+        )
+        await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)
+        parts: list[str] = []
+        async for delta in self.brain.reply(
+            conn=conn,
+            device=self.hh_dev,
+            turn_id=turn_id,
+            text=text,
+            mode="normal",
+            guest=False,
+            child=False,
+            speaker=speaker,
+            privacy_hint=limit,
+            listening_mode=listening_mode,
+            reply_max_words=reply_max_words,
+            turn_source=turn_source,
+        ):
+            parts.append(delta)
+            if on_delta is not None:
+                on_delta(delta)
+        ignored = self.brain.take_ignored(acct, turn_id)
+        verbatim = self.brain.take_verbatim(acct, turn_id)
+        self._ignored[acct] = ignored
+        self._verbatim[acct] = verbatim
+        self.turns.append({
+            "turn_id": turn_id,
+            "account": acct,
+            "text": text,
+            "turn_source": turn_source,
+            "known_by": known_by.how if known_by else None,
+            "limit": limit,
+            "ignored": ignored,
+            "reply": "".join(parts),
+        })
+        await self.brain.on_turn_done(self.hh_dev, conn)
+        return "".join(parts)
+
+    async def game_timeout(self, identity: str) -> str:
+        acct = identity.strip().lower()
+        conn = self._conns.get(acct)
+        if conn is None:
+            return ""
+        self._turn_seq += 1
+        turn_id = f"gt-{self._turn_seq}"
+        await self.brain.on_turn_start(self.hh_dev, conn, turn_id, m.TurnSpeaker(account=acct))
+        return await self.brain.game_timeout(
+            conn=conn,
+            device=self.hh_dev,
+            turn_id=turn_id,
+            mode="normal",
+            guest=False,
+            child=False,
+            speaker=m.TurnSpeaker(account=acct),
+        )
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for conn in list(self._conns.values()):
+            self.brain.on_disconnect(self.hh_dev, conn)
+        self._conns.clear()
+        await self.brain.shutdown()
+
+
+# ---------------------------------------------------------------------------- scene rig & runner
+
+
+@dataclass(frozen=True)
+class Step:
+    """One step in a conversation scene."""
+
+    who: str
+    text: str
+    wake: bool | str | None = False  # False: follow-up (no wake); True: wake word; None: button; str: phrase
+    seconds: float = 0.9
+    score: float | None = None  # optional cosine match against ``maya``
+    score_other: str = "stranger"
+    wait_after: str = "auto"  # "auto" | "idle" | "listening" | "none"
+
+
+class SceneRig:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        cfg: Config,
+        hh_brain: HouseholdBrain,
+        hh_dev: Any,
+        llm: ScriptedLLM,
+        hosted_noul: SceneNoulClient,
+        local_noul: SceneNoulClient | None,
+        stt: Stt,
+        tts: Tts,
+        embed: SceneEmbedder,
+        profiles: Path,
+        clock: Callable[[], float] = time.monotonic,
+        game_timeout_s: float = 8.0,
+        threads_before: set[int | None] | None = None,
+    ) -> None:
+        self._threads_before = (
+            set(threads_before) if threads_before is not None else {t.ident for t in threading.enumerate()}
+        )
+        self.tmp_path = tmp_path
+        self.cfg = cfg
+        self.hh_brain = hh_brain
+        self.llm = llm
+        self.hosted_noul = hosted_noul
+        self.local_noul = local_noul
+        self.stt = stt
+        self.tts = tts
+        self.embed = embed
+        self.profiles = profiles
+        self._clock = clock
+        self.playback = PlaybackMode(cfg.playback, clock=clock)
+        self.server = InMemoryAudioServer()
+        self.dev = SceneDevice(self.server, speed=40.0, wake_words=list(cfg.wake_words) or ["okay_nabu"])
+        self.gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+        self.bridge = HouseholdBridge(hh_brain, hh_dev)
+        self.transport = EspTransport(
+            cfg.speakers(), self.dev, self.server, self.gate, EnergyVad(),  # type: ignore[arg-type]
+            listen_s=cfg.listen_s, wake_words=cfg.wake_words,
+            conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in,
+        )
+        self.transport.playback_mode = lambda: self.playback.mode
+        picker: Any = None
+        brain_for_core: Any = self.bridge
+        if cfg.people is not None:
+            if cfg.people.newcomers or cfg.people.still_learning:
+                maker = sat_people._maker(cfg.people, embed, self.bridge, clock)
+                picker = brain_for_core = Introductions(
+                    self.bridge, embed, cfg.people.profiles, cfg.people.accounts, cfg.people.newcomers,
+                    cfg.people.unknown, maker, clock=clock, children=cfg.people.children,
+                    still_learning=cfg.people.still_learning, private_phrases=cfg.people.private_phrases,
+                )
+            else:
+                maker = sat_people._maker(cfg.people, embed, self.bridge, clock)
+                from onmysayso_voice.speakerid.picker import SavedVoices
+                picker = SavedVoices(cfg.people.profiles, cfg.people.accounts, cfg.people.unknown, maker)
+            picker = CeilingPicker(picker, cfg, playback_mode=lambda: self.playback.mode)
+        self.picker = picker
+        self.brain_for_core = brain_for_core
+        policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
+        policy.transport = self.transport
+        self.core = VoiceCore(
+            transcriber=stt,
+            synthesizer=tts,
+            brain=brain_for_core,
+            policy=policy,
+            vad_factory=EnergyVad,
+            keep_history=False,
+            guard_s=0.0,
+            wake_gate=self.gate,
+            person_picker=picker,
+            barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
+            barge_pause=False,
+            reply_target_words=cfg.target_words,
+            reply_detail_words=cfg.detail_words,
+            stream_first_sentence=cfg.stream_first_sentence,
+            unfinished_wait_s=cfg.unfinished_wait_s,
+            game_timeout_s=game_timeout_s,
+            on_event=self._event,
+        )
+        self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
+        self.transport.more_to_hear = self.core.has_more_to_hear
+        self.transport.on_abandon = self.core.abandon
+        self.transport.on_mic_closed = self.core.microphone_closed
+        self._task: asyncio.Task[None] | None = None
+        self._playing = False
+        self._linger_handle: asyncio.TimerHandle | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _event(self, event: str, detail: str) -> None:
+        if event == "turn":
+            if detail == "start":
+                self.transport.turn_started()
+            else:
+                self.transport.outcome = detail
+                self.transport.turn_ended()
+        elif event == "person":
+            self.transport.talking_with(detail)
+        elif event == "holding":
+            self.transport.holding = detail == "start"
+        elif event == "speech" and detail == "end":
+            self.transport.announced = None
+        elif event == "overlap":
+            self.transport.heard_over(detail)
+        elif event == "announce":
+            self.transport.announcing_for(detail)
+
+    def playback_heard(self, on: bool) -> None:
+        """Matches ``Session._playback_heard``."""
+        was = self._playing
+        self._playing = on
+        self.playback.heard(on)
+        self.transport.playback_began()
+        follow = asyncio.create_task(self.transport.follow_playback())
+        self._bg_tasks.add(follow)
+        follow.add_done_callback(self._bg_tasks.discard)
+        if on and self._linger_handle is not None:
+            self._linger_handle.cancel()
+        if was and not on:
+            self._linger_handle = asyncio.get_running_loop().call_later(
+                self.cfg.playback.linger_s + 0.05, lambda: asyncio.create_task(self.transport.follow_playback())
+            )
+
+    async def start(self) -> None:
+        for acct in (MAYA, ROBIN, PIP, UNKNOWN):
+            await self.bridge.ensure_conn(acct)
+        self._task = asyncio.create_task(self.core.run(self.transport))
+        await until(lambda: self.transport.problem is None, 5.0)
+
+    async def stop(self) -> None:
+        if self._linger_handle is not None:
+            self._linger_handle.cancel()
+        self.transport.hang_up()
+        if self._task is not None:
+            await asyncio.wait_for(self._task, 5.0)
+        await self.bridge.close()
+        if sys.exc_info()[0] is None:
+            await check_no_leaked_threads(self._threads_before, "SceneRig.stop()")
+
+    async def speak(self, step: Step) -> None:
+        if step.score is not None:
+            self.embed.overrides[step.who] = _score_vector("maya", step.score_other, step.score)
+        else:
+            self.embed.overrides.pop(step.who, None)
+        if step.wake is not False:
+            phrase = "Okay Nabu" if step.wake is True else step.wake
+            await self.dev.wake(phrase)
+        if step.text:
+            if step.wake is not False and self.dev.state != "STREAMING_MICROPHONE":
+                return  # wake was refused (e.g. button mode while TV plays)
+            await self.dev.say(utterance_pcm(step.who, step.seconds))
+
+
+def make_rig(
+    tmp_path: Path,
+    *,
+    stt_texts: list[str],
+    llm_handler: Callable[[str, list[dict[str, Any]], bool], Any] | None = None,
+    addressed: str = "off",
+    decision_score: float | Callable[[str, str], float] = 0.9,
+    decision_delay_s: float = 0.0,
+    local_decision: bool = False,
+    conversation_max_s: float = 300.0,
+    listen_s: float = 0.8,
+    barge_in: bool = False,
+    room_kind: str = "private",
+    newcomers: dict[str, str] | None = None,
+    children: tuple[str, ...] = (),
+    enroll_pip: bool = False,
+    while_playing: dict[str, Any] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    game_timeout_s: float = 0.0,
+) -> SceneRig:
+    profiles = tmp_path / "voices.npz"
+    store = ProfileStore()
+    store.enroll("maya", Role.ADULT, [_VOICE_VEC["maya"]])
+    accounts = {"maya": MAYA}
+    if enroll_pip:
+        store.enroll("pip", Role.CHILD, [_VOICE_VEC["pip"]])
+        accounts["pip"] = PIP
+    store.save(profiles)
+
+    people_cfg: dict[str, Any] = {
+        "profiles": str(profiles),
+        "unknown": UNKNOWN,
+        "accounts": accounts,
+    }
+    if newcomers is not None:
+        people_cfg["newcomers"] = newcomers
+    if children:
+        people_cfg["children"] = list(children)
+
+    sections: dict[str, Any] = {
+        "room": {"name": ROOM, "kind": room_kind, "account": MAYA},
+        "listening": {"listen_s": listen_s, "conversation_max_s": conversation_max_s, "barge_in": barge_in},
+        "people": people_cfg,
+    }
+    if while_playing is not None:
+        sections["while_playing"] = while_playing
+    cfg = config(**sections)
+
+    hh_raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "hh_state"),
+        "devices": [
+            {
+                "device_id": SAT_ID,
+                "token_sha256": hashlib.sha256(SAT_TOKEN.encode()).hexdigest(),
+                "user": None,
+                "ceiling": "unknown",
+                "gateway": True,
+                "attested_accounts": {
+                    MAYA: {"person": "Maya", "ceiling": "adult"},
+                    ROBIN: {"person": "Robin", "ceiling": "adult"},
+                    PIP: {"person": "Pip", "ceiling": "child"},
+                    UNKNOWN: {"person": "Unknown", "ceiling": "unknown"},
+                },
+            }
+        ],
+        "llm": {"url": "http://127.0.0.1:9999", "model": "local-m", "private_capable": True},
+        "ha": {"url": "http://127.0.0.1:9998", "dry_run": True},
+        "decisions": {"router": "gemini-decision-2", "addressed": addressed},
+    }
+    threads_before = {t.ident for t in threading.enumerate()}
+    hh_cfg = parse_household_config(hh_raw)
+    hosted_noul = SceneNoulClient(decision_score, delay_s=decision_delay_s)
+    local_noul = SceneNoulClient(decision_score, delay_s=decision_delay_s) if local_decision else None
+    hh_brain = HouseholdBrain(hh_cfg, decision_client=hosted_noul, local_decision_client=local_noul)
+    llm = ScriptedLLM(llm_handler)
+    hh_brain._local_llm = llm  # type: ignore[assignment]
+    hh_brain._hosted_llm = None
+    hh_dev = hh_cfg.web_devices()[SAT_ID]
+
+    return SceneRig(
+        tmp_path,
+        cfg=cfg,
+        hh_brain=hh_brain,
+        hh_dev=hh_dev,
+        llm=llm,
+        hosted_noul=hosted_noul,
+        local_noul=local_noul,
+        stt=Stt(*stt_texts),
+        tts=Tts(seconds=0.12),
+        embed=SceneEmbedder(),
+        profiles=profiles,
+        clock=clock,
+        game_timeout_s=game_timeout_s,
+        threads_before=threads_before,
+    )
+
+
+async def wait_listening(rig: SceneRig, *, after_runs: int = 0, within_s: float = 4.0) -> None:
+    await until(lambda: rig.dev.state == "STREAMING_MICROPHONE" and rig.dev.runs > after_runs, within_s)
+
+
+async def wait_idle(rig: SceneRig, within_s: float = 4.0) -> None:
+    await until(lambda: rig.dev.state == "IDLE" and rig.transport.phase is Phase.IDLE, within_s)
+
+
+# ============================================================================
+# Scene (a): an adult introduces a newcomer; every question gets its answer heard
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("conversation_max_s", "barge_in", "addressed", "child"),
+    [
+        (300.0, False, "off", False),
+        (300.0, True, "off", False),
+        (300.0, False, "on", False),
+        (300.0, False, "off", True),
+        pytest.param(
+            0.05, False, "off", False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_IntroMicClosed,
+                reason="With a tiny conversation_max_s, the microphone closes mid-introduction and the newcomer's yes and answers are never heard.",
+            ),
+        ),
+        pytest.param(
+            0.05, True, "off", False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_IntroMicClosed,
+                reason="With barge_in and a tiny conversation_max_s, the microphone closes right after the first introduction prompt.",
+            ),
+        ),
+    ],
+)
+async def test_scene_a_adult_introduces_newcomer_every_question_heard(
+    tmp_path: Path, conversation_max_s: float, barge_in: bool, addressed: str, child: bool,
+) -> None:
+    answers = ["I went for a walk in the park.", "I really love vegetable soup.", "We visited the mountains last spring.",
+               "I enjoy jazz music and short stories.", "I loved riding bikes as a kid."]
+    consent_who = "maya" if child else "robin"
+    texts = ["Meet Robin.", "Yes.", *answers, "What time is it?"]
+    rig = make_rig(
+        tmp_path,
+        stt_texts=texts,
+        addressed=addressed,
+        decision_score=0.05,
+        conversation_max_s=conversation_max_s,
+        listen_s=1.0,
+        barge_in=barge_in,
+        newcomers={"robin": ROBIN},
+        children=("robin",) if child else (),
+    )
+    await rig.start()
+    try:
+        # 1. Maya wakes and introduces Robin.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "Meet Robin.", wake=True, seconds=2.0))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert "Robin" in rig.tts.said[0]
+        try:
+            await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+        except AssertionError as e:
+            raise _IntroMicClosed(f"mic closed after intro prompt: {e}") from e
+
+        # 2. Consent yes (without wake word).
+        runs_before = rig.dev.runs
+        said_before = len(rig.tts.said)
+        await rig.speak(Step(consent_who, "Yes.", wake=False, seconds=2.0))
+        await until(lambda: len(rig.tts.said) == said_before + 1, 4.0)
+        try:
+            await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+        except AssertionError as e:
+            raise _IntroMicClosed(f"mic closed after consent prompt: {e}") from e
+
+        # 3. Every question in the flow gets its answer heard without needing a wake word.
+        for answer in answers:
+            runs_before = rig.dev.runs
+            said_before = len(rig.tts.said)
+            await rig.speak(Step("robin", answer, wake=False, seconds=6.5))
+            await until(lambda n=said_before + 1: len(rig.tts.said) >= n, 5.0)
+            if "I know your voice now" in rig.tts.said[-1]:
+                break
+            try:
+                await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+            except AssertionError as e:
+                raise _IntroMicClosed(f"mic closed after an introduction question: {e}") from e
+
+        store = ProfileStore.load(rig.profiles)
+        assert "robin" in store.roles
+        assert store.roles["robin"] is (Role.CHILD if child else Role.ADULT)
+
+        # 4. Robin's follow-up question reaches the household core as Robin.
+        try:
+            await wait_listening(rig, after_runs=0)
+        except AssertionError as e:
+            raise _IntroMicClosed(f"mic closed before the follow-up: {e}") from e
+        await rig.speak(Step("robin", "What time is it?", wake=False, seconds=2.0))
+        await until(lambda: len(rig.bridge.turns) == 1, 4.0)
+        assert rig.bridge.turns[0]["account"] == ROBIN
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (b): assistant asks a question and the answer is heard and acted on
+# ============================================================================
+
+
+def _assistant_saw(messages: list[dict[str, Any]], phrase: str) -> bool:
+    return any(
+        (msg.get("role") == "assistant" and phrase in str(msg.get("content", "")))
+        or (msg.get("role") == "system" and f"You: {phrase}" in str(msg.get("content", "")))
+        for msg in messages
+    )
+
+
+def _question_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+    if after_tool:
+        yield ("text", "Turned on the office light.")
+    elif "turn on the office light" in user.lower():
+        yield ("text", "Should I turn the office light on?")
+    elif "turn a light on" in user.lower():
+        yield ("text", "Which light, the office or the hallway?")
+    elif user.strip().lower() == "yes":
+        if _assistant_saw(messages, "Should I turn the office light on?"):
+            yield ("tool_calls", [{"id": "q1", "name": "office_light", "args": {"on": True}}])
+        else:
+            yield ("text", "MISSING-QUESTION")
+    elif "office" in user.lower():
+        if _assistant_saw(messages, "Which light, the office or the hallway?"):
+            yield ("tool_calls", [{"id": "q2", "name": "office_light", "args": {"on": True}}])
+        else:
+            yield ("text", "MISSING-QUESTION")
+    else:
+        yield ("text", "UNEXPECTED-REPLY")
+
+
+@pytest.mark.parametrize(
+    ("addressed", "score", "conversation_max_s", "barge_in", "prompt", "answer", "expect_reply"),
+    [
+        ("off", 0.01, 300.0, False, "turn on the office light", "yes", "Turned on the office light."),
+        ("log", 0.01, 300.0, False, "turn on the office light", "yes", "Turned on the office light."),
+        ("on", 0.01, 300.0, False, "turn on the office light", "yes", "Turned on the office light."),
+        ("on", 0.10, 300.0, False, "turn a light on", "the office one", "Turned on the office light."),
+        ("on", 0.10, 300.0, True, "turn a light on", "the office one", "Turned on the office light."),
+        pytest.param(
+            "on", 0.01, 300.0, False, "turn a light on", "the office one", "Turned on the office light.",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_QuestionAnswerDropped,
+                reason="When the decision model gives a very low score (<0.05) to a non-yes/no answer after a question, the answer is dropped.",
+            ),
+        ),
+        pytest.param(
+            "off", 0.90, 0.01, False, "turn a light on", "the office one", "Turned on the office light.",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_QuestionMicClosed,
+                reason="With a tiny conversation_max_s, the microphone closes right after asking a question so the answer is never heard.",
+            ),
+        ),
+    ],
+)
+async def test_scene_b_assistant_asks_question_answer_heard_and_acted_on(
+    tmp_path: Path, addressed: str, score: float, conversation_max_s: float, barge_in: bool,
+    prompt: str, answer: str, expect_reply: str,
+) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else score
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=[prompt, answer],
+        llm_handler=_question_llm,
+        addressed=addressed,
+        decision_score=scorer,
+        conversation_max_s=conversation_max_s,
+        listen_s=0.9,
+        barge_in=barge_in,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", prompt, wake=True, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.tts.said[0].endswith("?")
+        try:
+            await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+        except AssertionError as e:
+            raise _QuestionMicClosed(f"mic closed after question: {e}") from e
+
+        await rig.speak(Step("maya", answer, wake=False, seconds=1.2))
+        try:
+            await until(lambda: len(rig.tts.said) == 2, 4.0)
+        except AssertionError as e:
+            raise _QuestionAnswerDropped(f"answer after question received no reply: {e}") from e
+        assert expect_reply in rig.tts.said[1]
+        assert len(rig.llm.user_texts) == 2
+        assert rig.llm.user_texts[1] == answer
+        assert _assistant_saw(rig.llm.calls[1], rig.tts.said[0]), "previous question did not reach the model"
+        assert any("office light" in r.lower() for r in rig.llm.tool_results), "no office_light tool result returned"
+        assert rig.hh_brain._ha.calls == [
+            {
+                "method": "POST",
+                "path": "/api/services/light/turn_on",
+                "body": {"entity_id": "light.office_lamp"},
+                "dry_run": True,
+            }
+        ]
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (c): a timer rings and "stop" works
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("addressed", "barge_in", "conversation_max_s", "while_playing"),
+    [
+        ("off", False, 300.0, None),
+        ("on", False, 300.0, None),
+        ("log", False, 300.0, None),
+        ("on", True, 300.0, None),
+        ("off", False, 0.05, None),
+        pytest.param(
+            "off", False, 300.0, {"sources": ["media_player.den"], "behavior": "careful"},
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_TimerMicNotOpened,
+                reason="When the TV is playing, a ringing timer never opens the microphone so saying 'stop' is not heard.",
+            ),
+        ),
+        pytest.param(
+            "off", False, 300.0, {"sources": ["media_player.den"], "behavior": "button"},
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_TimerMicNotOpened,
+                reason="In button mode while the TV is playing, a ringing timer never opens the microphone for 'stop'.",
+            ),
+        ),
+    ],
+)
+async def test_scene_c_timer_rings_and_stop_works(
+    tmp_path: Path, addressed: str, barge_in: bool, conversation_max_s: float, while_playing: dict[str, Any] | None,
+) -> None:
+    def timer_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        if not after_tool and "timer" in user.lower():
+            yield ("tool_calls", [{"id": "c1", "name": "set_timer", "args": {"seconds": 1, "label": "tea"}}])
+        elif after_tool:
+            yield ("text", "Timer set for one second.")
+        else:
+            yield ("text", "MODEL-REPLY")
+
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.01
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["set a tea timer", "stop"],
+        llm_handler=timer_llm,
+        addressed=addressed,
+        decision_score=scorer,
+        conversation_max_s=conversation_max_s,
+        listen_s=0.9,
+        barge_in=barge_in,
+        while_playing=while_playing,
+    )
+    await rig.start()
+    try:
+        # 1. Maya sets a real 1-second timer through HouseholdBrain's set_timer tool.
+        await rig.speak(Step("maya", "set a tea timer", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) >= 1 and "Timer set" in rig.tts.said[0], 4.0)
+        if conversation_max_s < 0.1:
+            await wait_idle(rig, 4.0)
+        # Ensure we are asleep and Maya's old wake window is closed before the timer rings.
+        await rig.dev.button()
+        await wait_idle(rig, 4.0)
+        rig.gate.close_window(MAYA)
+        assert not rig.gate.window_open(MAYA)
+
+        # Observe whether VoiceCore._announce_once opens Maya's window (distinct from EspTransport.on_start/_listen).
+        in_transport = 0
+        ring_window_opened = False
+        orig_on_start = rig.transport.on_start
+        orig_listen = rig.transport._listen
+        orig_open_window = rig.gate.open_window
+
+        async def wrapped_on_start(wake_word: str | None) -> bool | None:
+            nonlocal in_transport
+            in_transport += 1
+            try:
+                return await orig_on_start(wake_word)
+            finally:
+                in_transport -= 1
+
+        def wrapped_listen(seconds: float) -> None:
+            nonlocal in_transport
+            in_transport += 1
+            try:
+                orig_listen(seconds)
+            finally:
+                in_transport -= 1
+
+        def wrapped_open_window(identity: str, seconds: float) -> None:
+            nonlocal ring_window_opened
+            if not in_transport and identity == MAYA and seconds > 0:
+                ring_window_opened = True
+            orig_open_window(identity, seconds)
+
+        rig.transport.on_start = wrapped_on_start  # type: ignore[method-assign]
+        rig.transport._listen = wrapped_listen  # type: ignore[method-assign]
+        rig.gate.open_window = wrapped_open_window  # type: ignore[method-assign]
+
+        if while_playing is not None:
+            rig.playback_heard(True)
+
+        # 2. Wait for the real PersistentTimerScheduler to ring through HouseholdBridge -> VoiceCore -> EspTransport.
+        # Because kitchen-unknown is on the device roster, VoiceCore strips the private label ("A timer is done.").
+        await until(lambda: any("timer is done" in s.lower() for s in rig.tts.said), 4.0)
+        try:
+            await wait_listening(rig, after_runs=0, within_s=2.0)
+        except AssertionError as e:
+            raise _TimerMicNotOpened(f"ringing timer did not open mic: {e}") from e
+        await until(lambda: ring_window_opened, 1.0)
+
+        # 3. Say "stop" without a wake word: WakeGate must close the window without calling the model.
+        said_before = len(rig.tts.said)
+        await rig.speak(Step("maya", "stop", wake=False, seconds=0.7))
+        await until(lambda: len(rig.tts.said) >= said_before + 1, 3.0)
+        await wait_idle(rig, 3.0)
+        assert rig.tts.said[-1] == "Okay."
+        assert rig.llm.user_texts == ["set a tea timer"]
+        assert rig.gate.counts["closed_by_request"] == 1
+        assert not rig.gate.window_open(MAYA)
+        assert not any("timer is done" in s.lower() for s in rig.tts.said[said_before:])
+    finally:
+        await rig.stop()
+
+
+async def test_scene_c_timer_ringing_lets_snooze_through_addressed_gate(tmp_path: Path) -> None:
+    """While a timer is marked ringing, a non-closer utterance like 'snooze' bypasses addressed='on'."""
+    def timer_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        if not after_tool and "timer" in user.lower():
+            yield ("tool_calls", [{"id": "c1", "name": "set_timer", "args": {"seconds": 1, "label": "tea"}}])
+        elif after_tool:
+            yield ("text", "Timer set for one second.")
+        elif "snooze" in user.lower():
+            yield ("text", "Snoozed.")
+        else:
+            yield ("text", "MODEL-REPLY")
+
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.01
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["set a tea timer", "snooze"],
+        llm_handler=timer_llm,
+        addressed="on",
+        decision_score=scorer,
+        listen_s=0.9,
+    )
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "set a tea timer", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) >= 1 and "Timer set" in rig.tts.said[0], 4.0)
+        await rig.dev.button()
+        await wait_idle(rig, 4.0)
+        rig.gate.close_window(MAYA)
+
+        await until(lambda: any("timer is done" in s.lower() for s in rig.tts.said), 4.0)
+        try:
+            await wait_listening(rig, after_runs=0, within_s=2.0)
+        except AssertionError as e:
+            raise _TimerMicNotOpened(f"ringing timer did not open mic: {e}") from e
+
+        said_before = len(rig.tts.said)
+        await rig.speak(Step("maya", "snooze", wake=False, seconds=0.9))
+        await until(lambda: len(rig.tts.said) >= said_before + 1, 3.0)
+        assert rig.tts.said[-1] == "Snoozed."
+        assert rig.llm.user_texts == ["set a tea timer", "snooze"]
+        assert rig.bridge.turns[-1]["ignored"] is False
+    finally:
+        await rig.stop()
+
+
+async def test_scene_c_stop_exemption_lets_quit_through_addressed_gate(tmp_path: Path) -> None:
+    """An is_stop phrase not covered by is_closer or never_drop ('quit') bypasses addressed='on' even when not ringing."""
+    def stop_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        yield ("text", "Stopping now.")
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["quit"],
+        llm_handler=stop_llm,
+        addressed="on",
+        decision_score=0.01,
+        listen_s=0.9,
+    )
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "quit", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.tts.said[0] == "Stopping now."
+        assert rig.llm.user_texts == ["quit"]
+        assert rig.bridge.turns[-1]["ignored"] is False
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (d): unknown voice and room chatter in follow-up, addressed off/log/on
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("speaker", "barge_in", "addressed", "local_decision"),
+    [
+        ("maya", False, "off", False),
+        ("maya", False, "log", False),
+        ("maya", False, "on", False),
+        ("maya", True, "off", False),
+        ("maya", True, "log", False),
+        ("maya", True, "on", False),
+        ("stranger", False, "off", False),
+        ("stranger", False, "log", False),
+        ("stranger", False, "on", True),
+        ("stranger", True, "on", True),
+        pytest.param(
+            "stranger", False, "on", False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_ChatterNotDropped,
+                reason="With no local decision model, addressed='on' never checks unknown voices (hosted call is blocked), so room chatter is answered and keeps the mic open.",
+            ),
+        ),
+        pytest.param(
+            "stranger", True, "on", False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_ChatterNotDropped,
+                reason="With barge_in and no local decision model, addressed='on' still answers unknown-voice room chatter and keeps listening.",
+            ),
+        ),
+    ],
+)
+async def test_scene_d_chatter_and_unknown_voice_in_followup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, speaker: str, barge_in: bool, addressed: str, local_decision: bool,
+) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.05  # < followup (0.30), >= wake (0.05)
+
+    delay_s = 1.6 if addressed == "log" else 0.0
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "pass the salt please"],
+        addressed=addressed,
+        decision_score=scorer,
+        decision_delay_s=delay_s,
+        local_decision=local_decision,
+        listen_s=0.9,
+        barge_in=barge_in,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+
+        t0 = time.monotonic()
+        with caplog.at_level(logging.INFO):
+            # Longer than judge_s (2.5 s) so an unknown voice is judged instead of inheriting Maya's session.
+            await rig.speak(Step(speaker, "pass the salt please", wake=False, seconds=2.8 if speaker == "stranger" else 1.5))
+            if addressed == "on":
+                if speaker == "stranger":
+                    assert not any("pass the salt" in c["utterance"] for c in rig.hosted_noul.calls), (
+                        "unknown-voice utterance reached the hosted decision client"
+                    )
+                try:
+                    await wait_idle(rig, 4.0)
+                except AssertionError as e:
+                    raise _ChatterNotDropped(f"mic stayed open after chatter: {e}") from e
+                if len(rig.llm.user_texts) != 1:
+                    raise _ChatterNotDropped(f"chatter should have been dropped, got {rig.llm.user_texts!r}")
+                assert len(rig.tts.said) == 1, "nothing should be spoken for dropped chatter"
+                assert not rig.gate.window_open(UNKNOWN if speaker == "stranger" else MAYA)
+            else:
+                await until(lambda: len(rig.tts.said) == 2, 4.0)
+                elapsed = time.monotonic() - t0
+                assert rig.llm.user_texts == ["what time is it", "pass the salt please"]
+                if speaker == "stranger":
+                    # Must never inherit Maya's adult rights.
+                    assert rig.bridge.turns[-1]["account"] == UNKNOWN
+                    assert rig.bridge.turns[-1]["limit"] == "restricted"
+                else:
+                    assert rig.bridge.turns[-1]["account"] == MAYA
+                if addressed == "log":
+                    # Record-only mode must not block on the decision model (delay_s=1.6 > bound=1.1).
+                    assert elapsed < 1.1, f"log mode blocked reply for {elapsed:.2f}s (decision delay={delay_s}s)"
+            if addressed in ("on", "log"):
+                if speaker == "stranger":
+                    assert not any("pass the salt" in c["utterance"] for c in rig.hosted_noul.calls), (
+                        "unknown-voice utterance reached the hosted decision client"
+                    )
+                    if local_decision:
+                        assert rig.local_noul is not None
+                        assert any("pass the salt" in c["utterance"] for c in rig.local_noul.calls)
+                else:
+                    assert any("pass the salt" in c["utterance"] for c in rig.hosted_noul.calls)
+    finally:
+        rig.hosted_noul.release()
+        if rig.local_noul is not None:
+            rig.local_noul.release()
+        await rig.stop()
+
+
+@pytest.mark.parametrize(
+    ("speaker", "seconds", "stale_account"),
+    [
+        pytest.param(
+            "maya", 1.5, UNKNOWN,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_StaleWindowOpen,
+                reason="After addressed='on' drops Maya's chatter in follow-up, WakeGate still keeps the device's 'unknown' wake window open.",
+            ),
+        ),
+        pytest.param(
+            "stranger", 2.8, MAYA,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_StaleWindowOpen,
+                reason="After addressed='on' drops a stranger's chatter in Maya's follow-up, WakeGate still keeps Maya's wake window open.",
+            ),
+        ),
+    ],
+)
+async def test_scene_d_addressed_on_closes_previous_wake_window_too(
+    tmp_path: Path, speaker: str, seconds: float, stale_account: str,
+) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.95 if src == "wake" else 0.05
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "pass the salt please"],
+        addressed="on",
+        decision_score=scorer,
+        local_decision=True,
+        listen_s=0.9,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step(speaker, "pass the salt please", wake=False, seconds=seconds))
+        await wait_idle(rig, 4.0)
+        if speaker == "stranger":
+            assert not any("pass the salt" in c["utterance"] for c in rig.hosted_noul.calls)
+            assert rig.local_noul is not None
+            assert any("pass the salt" in c["utterance"] for c in rig.local_noul.calls)
+        if rig.gate.window_open(stale_account):
+            raise _StaleWindowOpen(f"stale wake window left open for {stale_account}")
+    finally:
+        await rig.stop()
+
+
+async def test_scene_d_short_unknown_voice_after_adult_in_shared_vs_private_room(tmp_path: Path) -> None:
+    """In a shared room, a short unclear voice after Maya keeps Maya's account only at restricted rights."""
+    results: dict[str, tuple[str, str | None]] = {}
+    for kind in ("private", "shared"):
+        sub = tmp_path / kind
+        sub.mkdir()
+        rig = make_rig(
+            sub,
+            stt_texts=["what time is it", "turn on the lamp"],
+            addressed="off",
+            room_kind=kind,
+            enroll_pip=True,
+            listen_s=0.9,
+        )
+        await rig.start()
+        try:
+            runs_before = rig.dev.runs
+            await rig.speak(Step("maya", "what time is it", wake=True, seconds=2.0))
+            await until(lambda r=rig: len(r.tts.said) == 1, 4.0)
+            await wait_listening(rig, after_runs=runs_before)
+            # Short utterance sounding only faintly like Maya (0.18 > stay_threshold 0.15, < threshold 0.4).
+            await rig.speak(Step("stranger", "turn on the lamp", wake=False, seconds=0.6, score=0.18, score_other="stranger"))
+            await until(lambda r=rig: len(r.tts.said) == 2, 4.0)
+            last = rig.bridge.turns[-1]
+            results[kind] = (last["account"], last["limit"])
+        finally:
+            await rig.stop()
+
+    assert results["private"] == (MAYA, None)
+    assert results["shared"][1] == "restricted"
+
+
+# ============================================================================
+# Scene (e): wake then silence
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("wake", "barge_in", "addressed", "while_playing"),
+    [
+        (True, False, "off", None),
+        (None, False, "off", None),
+        (True, True, "off", None),
+        (True, False, "on", None),
+        (True, False, "off", {"sources": ["media_player.den"], "behavior": "careful"}),
+        (None, False, "off", {"sources": ["media_player.den"], "behavior": "button"}),
+    ],
+)
+async def test_scene_e_wake_then_silence(
+    tmp_path: Path, wake: bool | None, barge_in: bool, addressed: str, while_playing: dict[str, Any] | None,
+) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=[],
+        addressed=addressed,
+        listen_s=0.35,
+        barge_in=barge_in,
+        while_playing=while_playing,
+    )
+    await rig.start()
+    try:
+        if while_playing is not None:
+            rig.playback_heard(True)
+        await rig.speak(Step("maya", "", wake=wake))
+        assert rig.dev.state == "STREAMING_MICROPHONE"
+        await wait_idle(rig, 2.5)
+        assert rig.llm.calls == []
+        assert rig.tts.said == []
+        assert rig.dev.urls == []
+    finally:
+        await rig.stop()
+
+
+async def test_scene_e_wake_then_empty_noise_goes_back_to_sleep(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, stt_texts=[""], listen_s=0.45)
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "um", wake=True, seconds=0.5))
+        await wait_idle(rig, 2.5)
+        assert rig.llm.calls == []
+        assert rig.tts.said == []
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.parametrize("conversation_max_s", [300.0, 0.05])
+async def test_scene_e_introduction_then_silence_prompts_again_and_listens(
+    tmp_path: Path, conversation_max_s: float,
+) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["Meet Robin."],
+        newcomers={"robin": ROBIN},
+        listen_s=0.4,
+        conversation_max_s=conversation_max_s,
+        game_timeout_s=0.25,
+    )
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "Meet Robin.", wake=True, seconds=2.0))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert "Robin" in rig.tts.said[0]
+        # Robin stays silent: Introductions.game_timeout reminds them and listens again.
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert "are you there" in rig.tts.said[1].lower()
+        await wait_listening(rig, after_runs=0, within_s=2.0)
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (f): TV playing (while_playing)
+# ============================================================================
+
+
+@pytest.mark.parametrize("ignore_unknown", [True, False])
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_scene_f_tv_playing_careful_mode(
+    tmp_path: Path, ignore_unknown: bool, barge_in: bool,
+) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["turn on the office light", "what time is it"],
+        barge_in=barge_in,
+        listen_s=0.7,
+        while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": ignore_unknown},
+    )
+    await rig.start()
+    try:
+        rig.playback_heard(True)
+
+        # 1. Unknown voice wakes while TV plays.
+        await rig.speak(Step("stranger", "turn on the office light", wake=True, seconds=1.6))
+        if ignore_unknown:
+            await wait_idle(rig, 3.0)
+            assert rig.llm.user_texts == []
+            assert rig.tts.said == []
+        else:
+            await until(lambda: len(rig.tts.said) == 1, 4.0)
+            await wait_idle(rig, 3.0)
+            assert rig.bridge.turns[-1]["account"] == UNKNOWN
+            assert rig.bridge.turns[-1]["limit"] == "restricted"
+
+        # 2. Known adult wakes while TV plays: answered, NO follow-up listening.
+        runs_before = rig.dev.runs
+        said_before = len(rig.tts.said)
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.6))
+        await until(lambda: len(rig.tts.said) == said_before + 1, 4.0)
+        await wait_idle(rig, 3.0)
+        assert rig.dev.runs == runs_before + 1
+        assert rig.bridge.turns[-1]["account"] == MAYA
+        assert rig.bridge.turns[-1]["limit"] is None
+    finally:
+        await rig.stop()
+
+
+async def test_scene_f_tv_playing_button_mode_blocks_wake_allows_button(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "turn on the office light"],
+        listen_s=0.7,
+        while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.1},
+    )
+    await rig.start()
+    try:
+        rig.playback_heard(True)
+        await until(lambda: rig.dev.words == [], 2.0)
+
+        # Wake word is refused while TV plays in button mode.
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
+        assert rig.dev.state == "IDLE"
+        assert rig.llm.user_texts == []
+
+        # Button press works for Maya, with no follow-up listening after.
+        await rig.speak(Step("maya", "what time is it", wake=None, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_idle(rig, 3.0)
+
+        # Button press from unknown voice (> judge_s) is dropped (ignore_unknown defaults True with [people]).
+        await rig.speak(Step("stranger", "turn on the office light", wake=None, seconds=2.8))
+        await wait_idle(rig, 3.0)
+        assert len(rig.tts.said) == 1
+
+        # After TV stops and linger passes, wake words return and follow-up works again.
+        rig.playback_heard(False)
+        await asyncio.sleep(0.2)
+        await until(lambda: rig.dev.words == ["okay_nabu"], 2.0)
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=_ShortStrangerAnswered,
+    reason="With while_playing and ignore_unknown=True, a short (1.5 s) stranger with 0.00 voice match right after an adult is still answered under the adult's account at restricted rights instead of being ignored.",
+)
+async def test_scene_f_tv_playing_short_stranger_after_adult_is_ignored(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it", "turn on the office light"],
+        listen_s=0.7,
+        while_playing={"sources": ["media_player.den"], "behavior": "button", "linger_s": 0.1},
+    )
+    await rig.start()
+    try:
+        rig.playback_heard(True)
+        await rig.speak(Step("maya", "what time is it", wake=None, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_idle(rig, 3.0)
+
+        await rig.speak(Step("stranger", "turn on the office light", wake=None, seconds=1.5))
+        await wait_idle(rig, 3.0)
+        if len(rig.tts.said) != 1:
+            raise _ShortStrangerAnswered(f"short stranger was answered: {rig.tts.said!r}")
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_scene_f_tv_starts_during_open_followup_closes_mic(tmp_path: Path, barge_in: bool) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["what time is it"],
+        barge_in=barge_in,
+        listen_s=3.0,
+        while_playing={"sources": ["media_player.den"], "behavior": "careful"},
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=0 if barge_in else runs_before)
+
+        rig.playback_heard(True)
+        await wait_idle(rig, 2.0)
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=_TvQuestionMicClosed,
+    reason="While the TV is playing, the microphone closes after the assistant asks a question so the user's answer is not heard.",
+)
+async def test_scene_f_tv_playing_question_still_hears_answer(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["turn a light on", "the office one"],
+        llm_handler=_question_llm,
+        listen_s=0.9,
+        while_playing={"sources": ["media_player.den"], "behavior": "careful"},
+    )
+    await rig.start()
+    try:
+        rig.playback_heard(True)
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "turn a light on", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.tts.said[0].endswith("?")
+        try:
+            await wait_listening(rig, after_runs=runs_before, within_s=1.0)
+        except AssertionError as e:
+            raise _TvQuestionMicClosed(f"mic closed after question while TV playing: {e}") from e
+        await rig.speak(Step("maya", "the office one", wake=False, seconds=1.2))
+        await until(lambda: len(rig.tts.said) == 2, 3.0)
+    finally:
+        await rig.stop()
+
+
+async def test_scene_f_tv_playing_with_addressed_on(tmp_path: Path) -> None:
+    def scorer(text: str, src: str) -> float:
+        return 0.01 if "chatter" in text else 0.95
+
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["random TV chatter", "what time is it"],
+        addressed="on",
+        decision_score=scorer,
+        listen_s=0.8,
+        while_playing={"sources": ["media_player.den"], "behavior": "careful"},
+    )
+    await rig.start()
+    try:
+        rig.playback_heard(True)
+        # Chatter matching wake word with score < 0.05 is dropped.
+        await rig.speak(Step("maya", "random TV chatter", wake=True, seconds=1.5))
+        await wait_idle(rig, 3.0)
+        assert rig.llm.user_texts == []
+
+        # Real question is answered, and no follow-up opens.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "what time is it", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_idle(rig, 3.0)
+        assert rig.dev.runs == runs_before + 1
+    finally:
+        await rig.stop()
