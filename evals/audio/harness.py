@@ -13,15 +13,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import inspect
 import json
 import math
+import random
 import re
 import statistics
 import sys
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+import threading
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -47,6 +53,7 @@ from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, SLOW_CALL_T
 from onmysayso_voice.transport.types import SAMPLE_RATE
 from onmysayso_voice.transport.wake_gate import TranscriptWakeDetector
 from onmysayso_voice.turn_config import TurnDetectorError, TurnDetectorSettings, build_segmenter_factory
+from onmysayso_voice.turn_detector import TurnSignal
 from onmysayso_voice.voxturn import VOXTURN_LICENSE
 
 DEFAULT_SNRS: tuple[float | None, ...] = (None, 20.0, 10.0, 5.0, 0.0)
@@ -57,6 +64,14 @@ DEFAULT_TAIL_S = 10.0
 EARLY_TOL_MS = 150.0
 LATE_TOL_MS = 300.0
 TV_SPEECH_OVER_MUSIC_DB = 6.0
+USUAL_WAIT_MS = 600.0  # what people wait for after their last word when nothing else is audible
+SMART_TURN_LICENSE = "BSD-2-Clause"
+SMART_TURN_DEFAULT_STOP_SECS = 0.2
+SMART_TURN_DEFAULT_MIN_VOLUME = 0.0
+SMART_TURN_DEFAULT_REQUERY_MS = 250
+SMART_TURN_MAX_SILENCE_S = 3.0
+SMART_TURN_SWEEP_STOP_SECS: tuple[float, ...] = (0.2, 0.4, 0.6, 0.8)
+SMART_TURN_SWEEP_MIN_VOLUMES: tuple[float, ...] = (0.0, 0.01, 0.03)
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 TurnCut = Literal["early", "on_time", "late", "never"]
@@ -139,6 +154,168 @@ class EvalResult:
     false_wakes_room: FalseWakeStats | None
     noise_kind: str = "single"
     tail_s: float = DEFAULT_TAIL_S
+    min_volume: float | None = None  # with stop_secs: without them two result files cannot be told apart
+    stop_secs: float | None = None
+
+
+class _SmartTurnAnalyzer(Protocol):
+    def set_sample_rate(self, sample_rate: int) -> None: ...
+    def append_audio(self, buffer: bytes, is_speech: bool) -> Any: ...
+    def analyze_end_of_turn(self) -> Any: ...
+    def clear(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class SweepRow:
+    """Aggregate metrics for one ``(stop_secs, min_volume)`` setting on one split."""
+
+    stop_secs: float
+    min_volume: float
+    split: Literal["choose", "report"]
+    chosen: bool
+    clips: int
+    wake_detected: int
+    wake_rate: float
+    early_cuts: int
+    on_time_cuts: int
+    late_cuts: int
+    late_median_delay_s: float | None
+    never_cuts: int
+    comparable: bool
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    """Aggregate output of a held-out ``smart_turn`` parameter sweep."""
+
+    seed: int
+    split_seed: int
+    tail_s: float
+    early_tol_ms: float
+    late_tol_ms: float
+    noise_kind: str
+    snrs: list[float | None]
+    choose_clips: int
+    report_clips: int
+    chosen_stop_secs: float
+    chosen_min_volume: float
+    common_woken_choose: int
+    rows: list[SweepRow]
+
+
+def _validate_smart_turn_options(stop_secs: float, min_volume: float) -> None:
+    if isinstance(stop_secs, bool) or not math.isfinite(stop_secs) or stop_secs < 0.0:
+        raise ValueError(f"--stop-secs must be a finite number >= 0, got {stop_secs!r}")
+    if isinstance(min_volume, bool) or not math.isfinite(min_volume) or not (0.0 <= min_volume <= 1.0):
+        raise ValueError(f"--min-volume must be a finite number in [0, 1], got {min_volume!r}")
+
+
+class _MinVolumeVad:
+    """Apply a normalized float RMS floor to ``Segmenter``'s VAD (leaves ``MicGate`` untouched)."""
+
+    def __init__(self, inner: VoiceActivity, min_volume: float) -> None:
+        self._inner = inner
+        self._min_volume = min_volume
+
+    def is_speech(self, frame: bytes) -> bool:
+        if not self._inner.is_speech(frame):
+            return False
+        samples = np.frombuffer(frame[: len(frame) // 2 * 2], dtype="<i2").astype(np.float32) / np.float32(32768.0)
+        return samples.size > 0 and rms(samples) >= self._min_volume
+
+
+def load_smart_turn_analyzer(*, stop_secs: float, model_path: Path | None = None) -> tuple[_SmartTurnAnalyzer, Any]:
+    """Lazily import Pipecat's CPU-ONNX ``LocalSmartTurnAnalyzerV3`` (BSD-2-Clause; no downloads)."""
+    _validate_smart_turn_options(stop_secs, 0.0)
+    try:
+        from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState  # type: ignore[import-not-found]
+        from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams  # type: ignore[import-not-found]
+        from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ModelMissingError(
+            f"smart_turn requires the optional pipecat-ai package ({SMART_TURN_LICENSE}, CPU ONNX, no torch): {exc}"
+        ) from exc
+    kwargs: dict[str, Any] = {"params": SmartTurnParams(stop_secs=max(SMART_TURN_MAX_SILENCE_S, stop_secs))}
+    if model_path is not None:
+        resolved = model_path.expanduser()
+        if not resolved.is_file():
+            raise ModelMissingError(f"smart_turn model file not found at {resolved}")
+        kwargs["smart_turn_model_path"] = str(resolved)
+    try:
+        analyzer = LocalSmartTurnAnalyzerV3(**kwargs)
+    except (FileNotFoundError, ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise ModelMissingError(f"smart_turn analyzer failed to load: {exc}") from exc
+    analyzer.set_sample_rate(SAMPLE_RATE)
+    return analyzer, EndOfTurnState.COMPLETE
+
+
+async def _finish(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
+
+
+class SmartTurnDetector:
+    """``StreamingTurnDetector`` adapter around Pipecat's ``LocalSmartTurnAnalyzerV3`` (``is_slow = True``)."""
+
+    name = "smart_turn"
+    capabilities = frozenset({"end_of_turn"})
+    needs_utterance = False
+    is_slow = True
+
+    def __init__(
+        self,
+        analyzer: _SmartTurnAnalyzer,
+        *,
+        complete_state: Any,
+        stop_secs: float = SMART_TURN_DEFAULT_STOP_SECS,
+        requery_ms: int = SMART_TURN_DEFAULT_REQUERY_MS,
+        model_lock: threading.Lock | None = None,
+    ) -> None:
+        _validate_smart_turn_options(stop_secs, 0.0)
+        if isinstance(requery_ms, bool) or requery_ms < 0:
+            raise ValueError(f"requery_ms must be a non-negative int, got {requery_ms!r}")
+        self._analyzer, self._complete_state = analyzer, complete_state
+        self._stop_ms, self._requery_ms = round(stop_secs * 1000.0), requery_ms
+        self._lock: contextlib.AbstractContextManager[Any] = model_lock if model_lock is not None else contextlib.nullcontext()
+        self._last_query_silence_ms: int | None = None
+        self._cached = TurnSignal(end_of_turn=0.0)
+        self._runner = ThreadPoolExecutor(1, thread_name_prefix="smart-turn")
+
+    def reset(self) -> None:
+        with self._lock:
+            self._analyzer.clear()
+        self._last_query_silence_ms, self._cached = None, TurnSignal(end_of_turn=0.0)
+
+    def push_frame(self, frame: bytes, *, is_speech: bool, silence_ms: int, utterance: bytes = b"") -> TurnSignal:
+        del utterance
+        if isinstance(silence_ms, bool) or silence_ms < 0:
+            raise ValueError(f"silence_ms must be a non-negative int, got {silence_ms!r}")
+        with self._lock:
+            state = self._analyzer.append_audio(frame, is_speech=is_speech)
+        if is_speech or silence_ms == 0:
+            self._last_query_silence_ms, self._cached = None, TurnSignal(end_of_turn=0.0)
+            return self._cached
+        if state == self._complete_state:
+            self._cached = TurnSignal(end_of_turn=1.0)
+            return self._cached
+        if silence_ms < self._stop_ms:
+            self._last_query_silence_ms, self._cached = None, TurnSignal(end_of_turn=0.0)
+            return self._cached
+        if (
+            self._last_query_silence_ms is not None
+            and silence_ms >= self._last_query_silence_ms
+            and silence_ms - self._last_query_silence_ms < self._requery_ms
+        ):
+            return TurnSignal(end_of_turn=self._cached.end_of_turn, will_continue=self._cached.will_continue)
+        started = time.perf_counter()
+        with self._lock:
+            raw = self._analyzer.analyze_end_of_turn()
+            if inspect.isawaitable(raw):  # Pipecat 1.19 answers with a coroutine; the caller may be inside a running loop
+                raw = self._runner.submit(asyncio.run, _finish(raw)).result()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        complete = (raw[0] if isinstance(raw, tuple) else raw) == self._complete_state
+        self._last_query_silence_ms = silence_ms
+        self._cached = TurnSignal(end_of_turn=1.0 if complete else 0.0, will_continue=0.0 if complete else 1.0, elapsed_ms=elapsed_ms)
+        return self._cached
 
 
 def _satellite_config(
@@ -183,30 +360,54 @@ def load_models(
     hang_ms: int = 600,
     min_ms: int = 240,
     max_s: float = 30.0,
+    stop_secs: float = SMART_TURN_DEFAULT_STOP_SECS,
+    min_volume: float = SMART_TURN_DEFAULT_MIN_VOLUME,
+    smart_turn_model_path: Path | None = None,
+    smart_turn_factory: Callable[[], tuple[_SmartTurnAnalyzer, Any]] | None = None,
 ) -> Models:
     """Load local-satellite's real wake spotter, Silero VAD, and segmenter factory without downloading."""
+    _validate_smart_turn_options(stop_secs, min_volume)
     try:
         cfg = _satellite_config(
             models_dir=models_dir.expanduser(),
             phrases=phrases,
             wake_score=wake_score,
             wake_threshold=wake_threshold,
-            turn_detector=turn_detector,
+            turn_detector="silence" if turn_detector == "smart_turn" else turn_detector,
             voxturn_model_dir=voxturn_model_dir.expanduser() if voxturn_model_dir is not None else None,
         )
         vad_path = silero_model(cfg)
         probe_spotter = build_spotter(cfg)
         if probe_spotter is None:
             raise ModelMissingError("acoustic wake detector is disabled")
-        seg_base = build_segmenter_factory(
-            TurnDetectorSettings(
-                detector=cfg.turn_detector.detector,
-                voxturn_model_dir=cfg.turn_detector.voxturn_model_dir,
-                eot_threshold=cfg.turn_detector.eot_threshold,
-                min_silence_ms=cfg.turn_detector.min_silence_ms,
-            ),
-            preload=True,
-        )
+        if turn_detector == "smart_turn":
+            analyzer, complete_state = (
+                smart_turn_factory()
+                if smart_turn_factory is not None
+                else load_smart_turn_analyzer(stop_secs=stop_secs, model_path=smart_turn_model_path)
+            )
+            st_lock, eff_hang_ms = threading.Lock(), max(hang_ms, round(stop_secs * 1000.0))
+
+            def _smart_seg(vad: VoiceActivity) -> Segmenter:
+                return Segmenter(
+                    vad, hang_ms=eff_hang_ms, min_ms=min_ms, max_s=max_s,
+                    turn_detector_factory=lambda: SmartTurnDetector(
+                        analyzer, complete_state=complete_state, stop_secs=stop_secs, model_lock=st_lock,
+                    ),
+                )
+
+            seg_inner: Callable[[VoiceActivity], Segmenter] = _smart_seg
+        else:
+            seg_base = build_segmenter_factory(
+                TurnDetectorSettings(
+                    detector=cfg.turn_detector.detector,
+                    voxturn_model_dir=cfg.turn_detector.voxturn_model_dir,
+                    eot_threshold=cfg.turn_detector.eot_threshold,
+                    min_silence_ms=cfg.turn_detector.min_silence_ms,
+                ),
+                preload=True,
+            )
+            seg_inner = lambda vad: seg_base(vad, hang_ms=hang_ms, min_ms=min_ms, max_s=max_s)
     except (ConfigError, TurnDetectorError, FileNotFoundError, ImportError) as exc:
         raise ModelMissingError(str(exc)) from exc
 
@@ -219,10 +420,11 @@ def load_models(
     def _vad_factory() -> VoiceActivity:
         return SileroFrames(vad_path)
 
-    def _seg_factory(vad: VoiceActivity) -> Segmenter:
-        return seg_base(vad, hang_ms=hang_ms, min_ms=min_ms, max_s=max_s)
+    def _segmenter_factory(vad: VoiceActivity) -> Segmenter:
+        """The same loudness floor for every detector, or the comparison would be about the floor."""
+        return seg_inner(_MinVolumeVad(vad, min_volume) if min_volume > 0.0 else vad)
 
-    return Models(spotter_factory=_spotter_factory, vad_factory=_vad_factory, segmenter_factory=_seg_factory)
+    return Models(spotter_factory=_spotter_factory, vad_factory=_vad_factory, segmenter_factory=_segmenter_factory)
 
 
 def _safe_child_path(root: Path, rel: str) -> Path:
@@ -388,18 +590,20 @@ def classify_turn_cut(
     cut_speech_end_ms: float | None,
     true_end_ms: float,
     *,
+    waited_ms: float | None = None,
     early_tol_ms: float = EARLY_TOL_MS,
     late_tol_ms: float = LATE_TOL_MS,
 ) -> TurnCut:
-    """Classify where the segmenter ended speech compared with ``true_end_ms``."""
+    """Early by the last speech that was kept; late by the clock, from the last word to the moment the turn ended.
+
+    ``waited_ms`` is that whole wait. A detector that decides after 0.2 s of silence must not look as slow as one that waits 0.6 s.
+    """
     if cut_speech_end_ms is None:
         return "never"
-    delta = cut_speech_end_ms - true_end_ms
-    if delta < -early_tol_ms:
+    if cut_speech_end_ms - true_end_ms < -early_tol_ms:
         return "early"
-    if delta > late_tol_ms:
-        return "late"
-    return "on_time"
+    waited = waited_ms if waited_ms is not None else cut_speech_end_ms - true_end_ms + USUAL_WAIT_MS
+    return "late" if waited > USUAL_WAIT_MS + late_tol_ms else "on_time"
 
 
 def false_wakes_per_hour(wakes: int, duration_s: float) -> float | None:
@@ -494,6 +698,7 @@ def _run_one_utterance(
         n_frames = len(mixed_pcm) // FRAME_BYTES
         emitted_utt: bytes | None = None
         cut_speech_end_ms: float | None = None
+        waited_ms: float | None = None
         for frame_idx in range(n_frames):
             now = (frame_idx + 1) * step_s
             chunk = mixed_pcm[frame_idx * FRAME_BYTES : (frame_idx + 1) * FRAME_BYTES]
@@ -508,6 +713,7 @@ def _run_one_utterance(
                     emitted_utt = utts[0]
                     end_sil_ms = seg.end_silence_ms[0] if seg.end_silence_ms else 0
                     cut_speech_end_ms = (src_idx + 1) * FRAME_MS - end_sil_ms
+                    waited_ms = (frame_idx + 1) * FRAME_MS - true_end_ms
                     break
                 if worker is not None:
                     # Drive slow turn detectors deterministically so each frame's inference finishes
@@ -522,10 +728,10 @@ def _run_one_utterance(
         wake_detected = gate.wakes > 0
         if not wake_detected:
             return False, "never", None, None
-        delay_s = (cut_speech_end_ms - true_end_ms) / 1000.0 if cut_speech_end_ms is not None else None
+        delay_s = waited_ms / 1000.0 if waited_ms is not None else None
         return (
             True,
-            classify_turn_cut(cut_speech_end_ms, true_end_ms, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms),
+            classify_turn_cut(cut_speech_end_ms, true_end_ms, waited_ms=waited_ms, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms),
             delay_s,
             emitted_utt,
         )
@@ -688,7 +894,7 @@ def format_markdown(result: EvalResult) -> str:
         "Wake",
         "Early",
         "On time",
-        "Late (median delay)",
+        "Late (median wait after the last word)",
         f"Not within {result.tail_s:g} s",
         "No-wake",
         "Scaled",
@@ -738,6 +944,188 @@ def format_markdown(result: EvalResult) -> str:
     return "\n".join(lines)
 
 
+def split_utterances(
+    utterances: Sequence[CleanUtterance],
+    *,
+    seed: int = 0,
+) -> tuple[list[CleanUtterance], list[CleanUtterance]]:
+    """Deterministically split ``utterances`` into disjoint ``(choose_half, report_half)``."""
+    if len(utterances) < 2:
+        raise ValueError("--sweep requires at least 2 clean utterances to split into choose and report halves")
+    order = list(range(len(utterances)))
+    random.Random(seed).shuffle(order)
+    mid = len(order) // 2
+    choose = [utterances[i] for i in sorted(order[:mid])]
+    report = [utterances[i] for i in sorted(order[mid:])]
+    return choose, report
+
+
+def _tally_outcomes(
+    outcomes: dict[tuple[float | None, str], tuple[TurnCut, float | None]],
+    keys: set[tuple[float | None, str]] | None = None,
+) -> tuple[dict[TurnCut, int], list[float]]:
+    cuts: dict[TurnCut, int] = {"early": 0, "on_time": 0, "late": 0, "never": 0}
+    delays: list[float] = []
+    for key, (cut, delay_s) in outcomes.items():
+        if keys is not None and key not in keys:
+            continue
+        cuts[cut] += 1
+        if cut == "late" and delay_s is not None:
+            delays.append(delay_s)
+    return cuts, delays
+
+
+def _build_sweep_row(
+    stop_secs: float,
+    min_volume: float,
+    split: Literal["choose", "report"],
+    outcomes: dict[tuple[float | None, str], tuple[TurnCut, float | None]],
+    total: int,
+    *,
+    chosen: bool,
+    comparable: bool,
+) -> SweepRow:
+    cuts, delays = _tally_outcomes(outcomes)
+    return SweepRow(
+        stop_secs=stop_secs, min_volume=min_volume, split=split, chosen=chosen,
+        clips=total, wake_detected=len(outcomes), wake_rate=len(outcomes) / total,
+        early_cuts=cuts["early"], on_time_cuts=cuts["on_time"], late_cuts=cuts["late"],
+        late_median_delay_s=float(statistics.median(delays)) if delays else None,
+        never_cuts=cuts["never"], comparable=comparable,
+    )
+
+
+def _sweep_rank(
+    stop_secs: float,
+    min_volume: float,
+    outcomes: dict[tuple[float | None, str], tuple[TurnCut, float | None]],
+    common_keys: set[tuple[float | None, str]],
+) -> tuple[int, int, int, int, float, float, float]:
+    cuts, delays = _tally_outcomes(outcomes, common_keys if common_keys else None)
+    med = float(statistics.median(delays)) if delays else 0.0
+    return (-cuts["on_time"], cuts["early"], cuts["never"], cuts["late"], med, stop_secs, min_volume)
+
+
+def _eval_sweep_point(
+    utterances: Sequence[CleanUtterance],
+    noise_clips: Sequence[np.ndarray],
+    models: Models,
+    *,
+    snrs: Sequence[float | None],
+    level_drop_db: float,
+    seed: int,
+    on_clip: ClipMode,
+    early_tol_ms: float,
+    late_tol_ms: float,
+    tail_s: float,
+) -> tuple[dict[tuple[float | None, str], tuple[TurnCut, float | None]], int]:
+    lead_pad = np.zeros(SAMPLE_RATE * LEAD_PAD_MS // 1000, dtype=np.float32)
+    tail_pad = np.zeros(int(round(SAMPLE_RATE * tail_s)), dtype=np.float32)
+    outcomes: dict[tuple[float | None, str], tuple[TurnCut, float | None]] = {}
+    total = 0
+    for snr_db in snrs:
+        for utt_idx, utt in enumerate(utterances):
+            total += 1
+            padded = np.concatenate([lead_pad, utt.samples, tail_pad])
+            mask = speech_active_mask(padded)
+            item_seed = seed * 1_000_003 + utt_idx
+            mix = mix_at_snr(
+                padded, noise_clips[item_seed % len(noise_clips)] if snr_db is not None else None,
+                snr_db=snr_db, seed=item_seed, level_drop_db=level_drop_db, on_clip=on_clip, active_mask=mask,
+            )
+            wake_ok, cut, delay_s, _ = _run_one_utterance(
+                float_to_pcm16(mix.mixed), active_end_ms(mask), models, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms,
+            )
+            if wake_ok:
+                outcomes[(snr_db, utt.id)] = (cut, delay_s)
+    return outcomes, total
+
+
+def run_smart_turn_sweep(
+    utterances: Sequence[CleanUtterance],
+    noise_clips: Sequence[np.ndarray],
+    models_factory: Callable[[float, float], Models],
+    *,
+    stop_secs_values: Sequence[float] = SMART_TURN_SWEEP_STOP_SECS,
+    min_volume_values: Sequence[float] = SMART_TURN_SWEEP_MIN_VOLUMES,
+    snrs: Sequence[float | None] = DEFAULT_SNRS,
+    level_drop_db: float = 0.0,
+    seed: int = 0,
+    split_seed: int = 0,
+    on_clip: ClipMode = "error",
+    early_tol_ms: float = EARLY_TOL_MS,
+    late_tol_ms: float = LATE_TOL_MS,
+    noise_kind: str = "single",
+    tail_s: float = DEFAULT_TAIL_S,
+) -> SweepResult:
+    """Sweep ``smart_turn`` on one half of clips (``split_seed``) and report the winner on the other half."""
+    if not noise_clips or not snrs or not stop_secs_values or not min_volume_values:
+        raise ValueError("noise_clips, snrs, and sweep parameter lists must not be empty")
+    if not math.isfinite(tail_s) or tail_s <= 0.0:
+        raise ValueError("--tail-s must be a positive finite number")
+    for s_val in stop_secs_values:
+        _validate_smart_turn_options(s_val, 0.0)
+    for v_val in min_volume_values:
+        _validate_smart_turn_options(0.0, v_val)
+
+    choose_half, report_half = split_utterances(utterances, seed=split_seed)
+    raw = [
+        (s_val, v_val, *_eval_sweep_point(
+            choose_half, noise_clips, models_factory(s_val, v_val),
+            snrs=snrs, level_drop_db=level_drop_db, seed=seed, on_clip=on_clip,
+            early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms, tail_s=tail_s,
+        ))
+        for s_val in stop_secs_values for v_val in min_volume_values
+    ]
+    common_woken = set.intersection(*(set(outcomes) for _, _, outcomes, _ in raw))
+    win_s, win_v, _, _ = min(raw, key=lambda e: _sweep_rank(e[0], e[1], e[2], common_woken))
+    choose_rows = [
+        _build_sweep_row(
+            s_val, v_val, "choose", outcomes, total,
+            chosen=(s_val == win_s and v_val == win_v),
+            comparable=bool(common_woken) and set(outcomes) == common_woken,
+        )
+        for s_val, v_val, outcomes, total in raw
+    ]
+    rep_outcomes, rep_total = _eval_sweep_point(
+        report_half, noise_clips, models_factory(win_s, win_v),
+        snrs=snrs, level_drop_db=level_drop_db, seed=seed, on_clip=on_clip,
+        early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms, tail_s=tail_s,
+    )
+    report_row = _build_sweep_row(win_s, win_v, "report", rep_outcomes, rep_total, chosen=True, comparable=bool(rep_outcomes))
+    return SweepResult(
+        seed=seed, split_seed=split_seed, tail_s=tail_s, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms,
+        noise_kind=noise_kind, snrs=list(snrs), choose_clips=len(choose_half), report_clips=len(report_half),
+        chosen_stop_secs=win_s, chosen_min_volume=win_v, common_woken_choose=len(common_woken),
+        rows=[*choose_rows, report_row],
+    )
+
+
+def format_sweep_markdown(result: SweepResult) -> str:
+    """Format a ``smart_turn`` sweep as one Markdown table with comparability notes."""
+    headers = ["Setting", "Split", "Early", "On time", "Late (median wait after the last word)", f"Not within {result.tail_s:g} s", "Wakes heard", "Comparable"]
+    lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+    for r in result.rows:
+        setting = f"stop_secs={r.stop_secs:g}, min_volume={r.min_volume:g}" + (" (chosen)" if r.chosen else "")
+        late_cell = f"{r.late_cuts} ({r.late_median_delay_s:.2f} s)" if r.late_cuts > 0 and r.late_median_delay_s is not None else str(r.late_cuts)
+        cmp_cell = "held-out" if r.split == "report" else ("yes" if r.comparable else "no")
+        lines.append("| " + " | ".join([
+            setting, r.split, str(r.early_cuts), str(r.on_time_cuts), late_cell, str(r.never_cuts),
+            f"{r.wake_detected}/{r.clips} ({r.wake_rate * 100:.0f}%)", cmp_cell,
+        ]) + " |")
+    choose_rows = [r for r in result.rows if r.split == "choose"]
+    same_count = sum(1 for r in choose_rows if r.comparable)
+    lines.extend([
+        "",
+        f"Noise: {result.noise_kind}; split_seed={result.split_seed}; choose={result.choose_clips} clips, report={result.report_clips} clips",
+        f"Comparable rows: only woken clips count, and rows are directly comparable only when they share the exact "
+        f"same woken clips ({same_count}/{len(choose_rows)} choose rows share all {result.common_woken_choose} common "
+        f"woken clip-condition pairs; winner ranked on those common pairs; report row uses the held-out half with "
+        f"stop_secs={result.chosen_stop_secs:g}, min_volume={result.chosen_min_volume:g}).",
+    ])
+    return "\n".join(lines)
+
+
 def _parse_snr_arg(raw: Sequence[str]) -> tuple[float | None, ...]:
     out: list[float | None] = []
     for token in raw:
@@ -778,58 +1166,146 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--early-tol-ms", type=float, default=EARLY_TOL_MS, help=f"early-cut tolerance in ms (default: {EARLY_TOL_MS:g})")
     ap.add_argument("--late-tol-ms", type=float, default=LATE_TOL_MS, help=f"late-cut tolerance in ms (default: {LATE_TOL_MS:g})")
     ap.add_argument("--tail-s", type=float, default=DEFAULT_TAIL_S, help=f"seconds of background after the request (default: {DEFAULT_TAIL_S:g})")
-    ap.add_argument("--turn-detector", choices=("silence", "voxturn"), default="silence", help=f"turn detector (voxturn is {VOXTURN_LICENSE})")
+    ap.add_argument("--turn-detector", choices=("silence", "voxturn", "smart_turn"), default="silence", help=f"turn detector (voxturn is {VOXTURN_LICENSE}; smart_turn is {SMART_TURN_LICENSE} CPU ONNX)")
     ap.add_argument("--voxturn-model-dir", type=Path, default=None, help=f"local VoxTurn weights dir ({VOXTURN_LICENSE}; never downloaded)")
+    ap.add_argument("--stop-secs", type=float, default=SMART_TURN_DEFAULT_STOP_SECS, help=f"smart_turn silence wait in seconds before querying (default: {SMART_TURN_DEFAULT_STOP_SECS:g})")
+    ap.add_argument("--min-volume", type=float, default=SMART_TURN_DEFAULT_MIN_VOLUME, help="VAD loudness floor of the segmenter, for every turn detector, in [0, 1] (default: 0; leaves MicGate unchanged)")
+    ap.add_argument("--smart-turn-model-path", type=Path, default=None, help="optional local ONNX file for smart_turn (defaults to pipecat-ai's bundled weights)")
+    ap.add_argument("--sweep", action="store_true", help="sweep smart_turn over stop_secs and min_volume (choose on one half, report on the other)")
+    ap.add_argument("--sweep-stop-secs", nargs="+", type=float, default=list(SMART_TURN_SWEEP_STOP_SECS), help="stop_secs values for --sweep (default: 0.2 0.4 0.6 0.8)")
+    ap.add_argument("--sweep-min-volume", nargs="+", type=float, default=list(SMART_TURN_SWEEP_MIN_VOLUMES), help="min_volume RMS values for --sweep (default: 0 0.01 0.03)")
+    ap.add_argument("--split-seed", type=int, default=0, help="fixed seed for the choose/report half split in --sweep (default: 0)")
     ap.add_argument("--output-json", type=Path, default=None, help="path to write aggregate JSON report")
     ap.add_argument("--output-md", type=Path, default=None, help="path to write aggregate Markdown table")
     return ap
 
 
-def main(argv: list[str] | None = None, *, models: Models | None = None, transcriber: Any | None = None) -> int:
+def _make_smart_turn_models_factory(
+    *,
+    models_dir: Path,
+    phrases: tuple[str, ...],
+    wake_score: float,
+    wake_threshold: float,
+    smart_turn_model_path: Path | None,
+    hang_ms: int,
+    min_ms: int,
+    max_s: float,
+) -> Callable[[float, float], Models]:
+    analyzer_cache: dict[float, tuple[_SmartTurnAnalyzer, Any]] = {}
+
+    def _get_analyzer(stop_secs: float) -> tuple[_SmartTurnAnalyzer, Any]:
+        key = max(SMART_TURN_MAX_SILENCE_S, stop_secs)
+        if key not in analyzer_cache:
+            analyzer_cache[key] = load_smart_turn_analyzer(stop_secs=stop_secs, model_path=smart_turn_model_path)
+        return analyzer_cache[key]
+
+    return lambda stop_secs, min_volume: load_models(
+        models_dir=models_dir,
+        phrases=phrases,
+        wake_score=wake_score,
+        wake_threshold=wake_threshold,
+        turn_detector="smart_turn",
+        hang_ms=hang_ms,
+        min_ms=min_ms,
+        max_s=max_s,
+        stop_secs=stop_secs,
+        min_volume=min_volume,
+        smart_turn_model_path=smart_turn_model_path,
+        smart_turn_factory=lambda s=stop_secs: _get_analyzer(s),
+    )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    models: Models | None = None,
+    transcriber: Any | None = None,
+    sweep_models_factory: Callable[[float, float], Models] | None = None,
+) -> int:
     args = _build_parser().parse_args(argv)
     try:
         snrs = _parse_snr_arg(args.snr)
         phrases = tuple(p.strip().lower() for p in args.phrases if p.strip())
         if not phrases:
             raise ValueError("--phrases must contain at least one non-empty phrase")
-        if args.stt is not None and transcriber is None:
-            host, port = parse_host_port(args.stt, "--stt")
-            transcriber = WyomingTranscriber(host, port, language=args.stt_language)
-        if models is None:
-            models = load_models(
+        if args.sweep:
+            if args.turn_detector != "smart_turn":
+                raise ValueError("--sweep is only supported with --turn-detector smart_turn")
+            if args.min_volume != SMART_TURN_DEFAULT_MIN_VOLUME or args.stop_secs != SMART_TURN_DEFAULT_STOP_SECS:
+                raise ValueError("--sweep chooses these itself: use --sweep-min-volume and --sweep-stop-secs")
+            utterances = load_clean_utterances(args.clean_dir)
+            noise_clips, noise_kind = _resolve_noise_clips(args.noise_dir, mix_mode=args.mix, seed=args.seed)
+            factory = sweep_models_factory or _make_smart_turn_models_factory(
                 models_dir=args.models_dir,
                 phrases=phrases,
                 wake_score=args.wake_score,
                 wake_threshold=args.wake_threshold,
-                turn_detector=args.turn_detector,
-                voxturn_model_dir=args.voxturn_model_dir,
+                smart_turn_model_path=args.smart_turn_model_path,
                 hang_ms=args.hang_ms,
                 min_ms=args.min_ms,
                 max_s=args.max_s,
             )
-        utterances = load_clean_utterances(args.clean_dir)
-        noise_clips, noise_kind = _resolve_noise_clips(args.noise_dir, mix_mode=args.mix, seed=args.seed)
-        room_clips = load_wav_dir(args.room_dir, "room_dir") if args.room_dir is not None else None
-        result = asyncio.run(
-            evaluate_conditions(
+            payload: Any = run_smart_turn_sweep(
                 utterances,
                 noise_clips,
-                models,
+                factory,
+                stop_secs_values=args.sweep_stop_secs,
+                min_volume_values=args.sweep_min_volume,
                 snrs=snrs,
                 level_drop_db=args.level_drop_db,
                 seed=args.seed,
+                split_seed=args.split_seed,
                 on_clip=args.on_clip,
-                room_clips=room_clips,
-                hang_ms=args.hang_ms,
                 early_tol_ms=args.early_tol_ms,
                 late_tol_ms=args.late_tol_ms,
-                transcriber=transcriber,
-                phrases=phrases,
-                turn_detector=args.turn_detector,
                 noise_kind=noise_kind,
                 tail_s=args.tail_s,
             )
-        )
+            md = format_sweep_markdown(payload)
+        else:
+            if args.stt is not None and transcriber is None:
+                host, port = parse_host_port(args.stt, "--stt")
+                transcriber = WyomingTranscriber(host, port, language=args.stt_language)
+            if models is None:
+                models = load_models(
+                    models_dir=args.models_dir,
+                    phrases=phrases,
+                    wake_score=args.wake_score,
+                    wake_threshold=args.wake_threshold,
+                    turn_detector=args.turn_detector,
+                    voxturn_model_dir=args.voxturn_model_dir,
+                    hang_ms=args.hang_ms,
+                    min_ms=args.min_ms,
+                    max_s=args.max_s,
+                    stop_secs=args.stop_secs,
+                    min_volume=args.min_volume,
+                    smart_turn_model_path=args.smart_turn_model_path,
+                )
+            utterances = load_clean_utterances(args.clean_dir)
+            noise_clips, noise_kind = _resolve_noise_clips(args.noise_dir, mix_mode=args.mix, seed=args.seed)
+            room_clips = load_wav_dir(args.room_dir, "room_dir") if args.room_dir is not None else None
+            payload = asyncio.run(
+                evaluate_conditions(
+                    utterances,
+                    noise_clips,
+                    models,
+                    snrs=snrs,
+                    level_drop_db=args.level_drop_db,
+                    seed=args.seed,
+                    on_clip=args.on_clip,
+                    room_clips=room_clips,
+                    hang_ms=args.hang_ms,
+                    early_tol_ms=args.early_tol_ms,
+                    late_tol_ms=args.late_tol_ms,
+                    transcriber=transcriber,
+                    phrases=phrases,
+                    turn_detector=args.turn_detector,
+                    noise_kind=noise_kind,
+                    tail_s=args.tail_s,
+                )
+            )
+            payload = replace(payload, min_volume=args.min_volume, stop_secs=args.stop_secs if args.turn_detector == "smart_turn" else None)
+            md = format_markdown(payload)
     except (ModelMissingError, DetectorFailedError) as exc:
         print(f"error: required local model missing: {exc} (no downloads are performed)", file=sys.stderr)
         return 2
@@ -837,7 +1313,6 @@ def main(argv: list[str] | None = None, *, models: Models | None = None, transcr
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    md = format_markdown(result)
     print(md)
     if args.output_md is not None:
         try:
@@ -847,7 +1322,7 @@ def main(argv: list[str] | None = None, *, models: Models | None = None, transcr
             return 1
     if args.output_json is not None:
         try:
-            args.output_json.expanduser().write_text(json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8")
+            args.output_json.expanduser().write_text(json.dumps(asdict(payload), indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from dataclasses import asdict
@@ -970,7 +971,7 @@ def test_tail_s_extends_background_and_reports_late_median_and_header(
     assert json.loads(out_json.read_text(encoding="utf-8"))["tail_s"] == 10.0
 
     # Custom --tail-s 5 with a VAD that stays active for 3.0 s after speech end (past old 2 s tail):
-    # should be classified as "late" (NOT "not within 5 s") with median delay ~3.0 s!
+    # "late" (NOT "not within 5 s"); the person waits those 3.0 s and the 0.6 s of silence.
     class _LateVad:
         def __init__(self, hold_frames: int) -> None:
             self._energy = EnergyVad(rms=1500.0)
@@ -1005,7 +1006,7 @@ def test_tail_s_extends_background_and_reports_late_median_and_header(
     assert cond.late_cuts == 1
     assert cond.never_cuts == 0
     assert cond.late_median_delay_s is not None
-    assert cond.late_median_delay_s == pytest.approx(3.0, abs=0.1)
+    assert cond.late_median_delay_s == pytest.approx(3.6, abs=0.1)
     md_late = harness.format_markdown(res_late)
     assert "Not within 5 s" in md_late
     assert f"{cond.late_median_delay_s:.2f} s" in md_late
@@ -1031,3 +1032,383 @@ def test_tail_s_extends_background_and_reports_late_median_and_header(
     )
     assert rc_bad_tail == 1
     assert "--tail-s" in capsys.readouterr().err
+
+
+# -- 11. SmartTurn v3 (optional Pipecat dep), min_volume, split, and sweep -----------------------------------------
+
+
+class _FakeSmartTurnState:
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+
+
+class _FakeSmartTurnAnalyzer:
+    """Fake Pipecat LocalSmartTurnAnalyzerV3 whose decision depends on audio history and pause count."""
+
+    def __init__(self, *, complete_on_call: int = 1, max_silence_ms: int = 3000, fail: bool = False) -> None:
+        self._complete_on_call = complete_on_call
+        self._max_silence_ms = max_silence_ms
+        self._fail = fail
+        self.sample_rate: int | None = None
+        self.calls = 0
+        self.clears = 0
+        self._silence_ms = 0
+        self._saw_speech = False
+
+    def set_sample_rate(self, sample_rate: int) -> None:
+        self.sample_rate = sample_rate
+
+    def append_audio(self, buffer: bytes, is_speech: bool) -> str:
+        if self._fail:
+            raise RuntimeError("boom")
+        frame_ms = (len(buffer) // 2) * 1000 // SAMPLE_RATE
+        if is_speech:
+            self._saw_speech = True
+            self._silence_ms = 0
+            return _FakeSmartTurnState.INCOMPLETE
+        if self._saw_speech:
+            self._silence_ms += frame_ms
+            if self._silence_ms >= self._max_silence_ms:
+                return _FakeSmartTurnState.COMPLETE
+        return _FakeSmartTurnState.INCOMPLETE
+
+    def analyze_end_of_turn(self) -> tuple[str, dict[str, float]]:
+        self.calls += 1
+        state = _FakeSmartTurnState.COMPLETE if self.calls >= self._complete_on_call else _FakeSmartTurnState.INCOMPLETE
+        return state, {"latency_ms": 1.0}
+
+    def clear(self) -> None:
+        self.clears += 1
+        self.calls = 0
+        self._silence_ms = 0
+        self._saw_speech = False
+
+
+def test_smart_turn_missing_optional_dep_gives_clear_message(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def block_pipecat(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "pipecat" or name.startswith("pipecat."):
+            raise ImportError("No module named 'pipecat'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_pipecat)
+    with pytest.raises(harness.ModelMissingError, match="pipecat-ai"):
+        harness.load_smart_turn_analyzer(stop_secs=0.2)
+
+    # Through CLI: exits 2 and reports the missing optional dependency clearly.
+    silero_path = tmp_path / "models" / "silero-vad" / "silero_vad.onnx"
+    silero_path.parent.mkdir(parents=True)
+    silero_path.write_bytes(b"fake")
+    clean_dir = tmp_path / "clean"
+    noise_dir = tmp_path / "noise"
+    mix.write_wav_16k(clean_dir / "u1.wav", np.concatenate([_tone(0.15, amp=0.5), _tone(0.4, amp=0.2)]))
+    (clean_dir / generate.MANIFEST_NAME).write_text(json.dumps({"file": "u1.wav", "text": "hey librarian hi"}) + "\n", encoding="utf-8")
+    mix.write_wav_16k(noise_dir / "n.wav", _noise(2.0, amp=0.05))
+    monkeypatch.setattr(sat_session, "KwsWake", lambda **_kw: _EnergySpotter())
+    monkeypatch.setattr(sat_session, "StreamVad", lambda **_kw: object())
+
+    rc = harness.main(
+        ["--clean-dir", str(clean_dir), "--noise-dir", str(noise_dir), "--models-dir", str(tmp_path / "models"), "--turn-detector", "smart_turn"]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "pipecat-ai" in err
+    assert "BSD-2-Clause" in err
+    assert "no downloads" in err.lower()
+
+
+def test_smart_turn_stop_secs_hold_and_validation() -> None:
+    for bad_stop in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="--stop-secs"):
+            harness._validate_smart_turn_options(bad_stop, 0.0)
+    for bad_vol in (-0.01, 1.01, float("nan"), float("inf"), False):
+        with pytest.raises(ValueError, match="--min-volume"):
+            harness._validate_smart_turn_options(0.2, bad_vol)
+
+    def make_models(stop_secs: float, *, complete_on_call: int = 1, max_silence_ms: int = 3000, fail: bool = False) -> harness.Models:
+        return harness.Models(
+            spotter_factory=lambda: _EnergySpotter(threshold=0.35),
+            vad_factory=lambda: EnergyVad(rms=1500.0),
+            segmenter_factory=lambda vad: Segmenter(
+                vad,
+                hang_ms=max(600, round(stop_secs * 1000.0)),
+                min_ms=240,
+                max_s=30.0,
+                turn_detector_factory=lambda: harness.SmartTurnDetector(
+                    _FakeSmartTurnAnalyzer(complete_on_call=complete_on_call, max_silence_ms=max_silence_ms, fail=fail),
+                    complete_state=_FakeSmartTurnState.COMPLETE,
+                    stop_secs=stop_secs,
+                ),
+            ),
+        )
+
+    lead = np.zeros(SAMPLE_RATE * harness.LEAD_PAD_MS // 1000, dtype=np.float32)
+    tail = np.zeros(SAMPLE_RATE * 5, dtype=np.float32)
+    # Internal 650 ms pause: stop_secs=0.2 cuts early; stop_secs=0.8 holds and finishes on time.
+    paused = np.concatenate([_tone(0.15, amp=0.6), _tone(0.3, amp=0.2), np.zeros(int(SAMPLE_RATE * 0.65), dtype=np.float32), _tone(0.4, amp=0.2)])
+    clean_paused = np.concatenate([lead, paused, tail])
+    end_paused = mix.active_end_ms(mix.speech_active_mask(clean_paused))
+    pcm_paused = mix.float_to_pcm16(clean_paused)
+
+    assert harness._run_one_utterance(pcm_paused, end_paused, make_models(0.2), early_tol_ms=150.0, late_tol_ms=300.0)[:2] == (True, "early")
+    assert harness._run_one_utterance(pcm_paused, end_paused, make_models(0.8), early_tol_ms=150.0, late_tol_ms=300.0)[:2] == (True, "on_time")
+
+    # Analyzer returning INCOMPLETE holds past hang_ms=600 until append_audio hits max_silence_ms (2400 ms).
+    normal = np.concatenate([_tone(0.15, amp=0.6), _tone(0.5, amp=0.2)])
+    clean_norm = np.concatenate([lead, normal, tail])
+    end_norm = mix.active_end_ms(mix.speech_active_mask(clean_norm))
+    pcm_norm = mix.float_to_pcm16(clean_norm)
+    woke, cut, delay_s, _ = harness._run_one_utterance(
+        pcm_norm, end_norm, make_models(0.2, complete_on_call=999, max_silence_ms=2400), early_tol_ms=150.0, late_tol_ms=300.0
+    )
+    assert (woke, cut) == (True, "late")  # the person has waited 2.4 s, whatever the detector was waiting for
+    assert delay_s == pytest.approx(2.4, abs=0.1)
+    _, cut, delay_s, _ = harness._run_one_utterance(
+        pcm_norm, end_norm, make_models(0.2, complete_on_call=2, max_silence_ms=9000), early_tol_ms=150.0, late_tol_ms=300.0
+    )
+    assert cut == "on_time" and delay_s == pytest.approx(0.45, abs=0.1)  # asked at 0.2 s, and once more 0.25 s later
+
+    # Broken analyzer fails fast with DetectorFailedError instead of silently falling back to silence.
+    with pytest.raises(harness.DetectorFailedError):
+        harness._run_one_utterance(pcm_norm, end_norm, make_models(0.2, fail=True), early_tol_ms=150.0, late_tol_ms=300.0)
+    assert _slow_worker_threads() == []
+
+
+def test_min_volume_vad_filters_just_under_and_passes_above_limit() -> None:
+    class _AlwaysSpeech:
+        def is_speech(self, frame: bytes) -> bool:
+            del frame
+            return True
+
+    gated = harness._MinVolumeVad(_AlwaysSpeech(), 0.1)
+    # Sine wave RMS = amp / sqrt(2): amp=0.139 -> rms~0.098 (< 0.1); amp=0.143 -> rms~0.101 (>= 0.1).
+    assert gated.is_speech(mix.float_to_pcm16(_tone(0.03, amp=0.139))) is False
+    assert gated.is_speech(mix.float_to_pcm16(_tone(0.03, amp=0.143))) is True
+
+
+def test_the_loudness_floor_holds_for_every_detector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _AlwaysSpeech:
+        def is_speech(self, frame: bytes) -> bool:
+            del frame
+            return True
+
+    monkeypatch.setattr(harness, "silero_model", lambda _cfg: tmp_path / "vad.onnx")
+    monkeypatch.setattr(harness, "build_spotter", lambda _cfg: object())
+    monkeypatch.setattr(harness, "build_segmenter_factory", lambda *_a, **_k: lambda vad, **kw: Segmenter(vad, **kw))
+    quiet, loud = (mix.float_to_pcm16(_tone(FRAME_MS / 1000.0, amp=a)) for a in (0.005, 0.5))
+
+    class _NeverDone:
+        def append_audio(self, _frame: bytes, *, is_speech: bool) -> str:
+            del is_speech
+            return "incomplete"
+
+        def analyze_end_of_turn(self) -> str:
+            return "incomplete"
+
+        def clear(self) -> None:
+            return None
+
+    for detector in ("silence", "voxturn", "smart_turn"):
+        for floor, ends in ((0.0, 0), (0.01, 1)):
+            models = harness.load_models(
+                models_dir=tmp_path, phrases=("okay say so",), wake_score=1.0, wake_threshold=0.2, turn_detector=detector,
+                min_volume=floor, voxturn_model_dir=tmp_path, smart_turn_factory=lambda: (_NeverDone(), "complete"),
+            )
+            seg = models.segmenter_factory(_AlwaysSpeech())
+            cuts = [c for f in (*[loud] * 20, *[quiet] * 200) for c in seg.push(f)]
+            assert len(cuts) == ends, (detector, floor)
+
+
+def test_late_is_what_the_person_waits_and_not_what_the_detector_waited() -> None:
+    kw: dict[str, float] = {"early_tol_ms": 150.0, "late_tol_ms": 300.0}
+    # The last speech was heard 500 ms too late. After 0.24 s of silence that is a wait of 740 ms, after 0.6 s one of 1100 ms.
+    assert harness.classify_turn_cut(5500.0, 5000.0, waited_ms=740.0, **kw) == "on_time"
+    assert harness.classify_turn_cut(5500.0, 5000.0, waited_ms=1100.0, **kw) == "late"
+    assert harness.classify_turn_cut(5000.0, 5000.0, waited_ms=900.0, **kw) == "on_time"
+    assert harness.classify_turn_cut(5000.0, 5000.0, waited_ms=901.0, **kw) == "late"
+    assert harness.classify_turn_cut(4800.0, 5000.0, waited_ms=100.0, **kw) == "early"
+
+
+def test_the_sweep_chooses_on_one_half_and_reports_on_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[set[str]] = []
+
+    def point(utts: Any, *_a: Any, **_k: Any) -> Any:
+        seen.append({u.id for u in utts})
+        return {(None, u.id): ("on_time", 0.5) for u in utts}, len(utts)
+
+    monkeypatch.setattr(harness, "_eval_sweep_point", point)
+    utts = [harness.CleanUtterance(id=f"u{i}", samples=_tone(0.1, amp=0.1), expected_text="x") for i in range(6)]
+    harness.run_smart_turn_sweep(utts, [_noise(1.0, amp=0.1, seed=1)], lambda _s, _v: _fake_models(), stop_secs_values=(0.2, 0.4), min_volume_values=(0.0,), snrs=(None,))
+    assert seen[0] == seen[1] and len(seen) == 3
+    assert not seen[0] & seen[2] and seen[0] | seen[2] == {u.id for u in utts}
+
+
+def test_the_command_line_hands_on_its_settings_and_the_report_names_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    mix.write_wav_16k(tmp_path / "c" / "u1.wav", np.concatenate([_tone(0.15, amp=0.5), _tone(0.4, amp=0.2)]))
+    (tmp_path / "c" / generate.MANIFEST_NAME).write_text(json.dumps({"file": "u1.wav", "text": "hey librarian hi"}) + "\n", encoding="utf-8")
+    mix.write_wav_16k(tmp_path / "n" / "n.wav", _noise(2.0, amp=0.05, seed=3))
+    got: dict[str, Any] = {}
+    monkeypatch.setattr(harness, "load_models", lambda **kw: got.update(kw) or _fake_models())
+    base = ["--clean-dir", str(tmp_path / "c"), "--noise-dir", str(tmp_path / "n"), "--snr", "clean", "--turn-detector", "smart_turn"]
+    out = tmp_path / "r.json"
+    assert harness.main([*base, "--stop-secs", "0.4", "--min-volume", "0.02", "--output-json", str(out)]) == 0
+    assert (got["stop_secs"], got["min_volume"]) == (0.4, 0.02)
+    rep = json.loads(out.read_text(encoding="utf-8"))
+    assert (rep["stop_secs"], rep["min_volume"]) == (0.4, 0.02)
+    capsys.readouterr()
+    assert harness.main([*base, "--sweep", "--min-volume", "0.02"]) == 1
+    assert "--sweep-min-volume" in capsys.readouterr().err
+
+
+def test_a_missing_smart_turn_model_file_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    for name, attrs in {
+        "pipecat": {}, "pipecat.audio": {}, "pipecat.audio.turn": {}, "pipecat.audio.turn.smart_turn": {},
+        "pipecat.audio.turn.base_turn_analyzer": {"EndOfTurnState": _FakeSmartTurnState},
+        "pipecat.audio.turn.smart_turn.base_smart_turn": {"SmartTurnParams": lambda **kw: kw},
+        "pipecat.audio.turn.smart_turn.local_smart_turn_v3": {"LocalSmartTurnAnalyzerV3": lambda **_kw: _FakeSmartTurnAnalyzer()},
+    }.items():
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+    with pytest.raises(harness.ModelMissingError, match="nowhere.onnx"):
+        harness.load_smart_turn_analyzer(stop_secs=0.2, model_path=tmp_path / "nowhere.onnx")
+
+
+def test_split_utterances_is_disjoint_complete_and_deterministic() -> None:
+    utts = [harness.CleanUtterance(id=f"utt_{i:05d}", samples=_tone(0.2, amp=0.2), expected_text="hey librarian hi") for i in range(1, 8)]
+    c1, r1 = harness.split_utterances(utts, seed=42)
+    c2, r2 = harness.split_utterances(utts, seed=42)
+    c3, r3 = harness.split_utterances(utts, seed=99)
+
+    assert [u.id for u in c1] == [u.id for u in c2]
+    assert [u.id for u in r1] == [u.id for u in r2]
+    assert {u.id for u in c1}.isdisjoint({u.id for u in r1})
+    assert {u.id for u in c1} | {u.id for u in r1} == {u.id for u in utts}
+    assert abs(len(c1) - len(r1)) <= 1
+    assert ([u.id for u in c1], [u.id for u in r1]) != ([u.id for u in c3], [u.id for u in r3])
+
+    with pytest.raises(ValueError, match="at least 2"):
+        harness.split_utterances(utts[:1], seed=0)
+
+
+def test_sweep_counts_pooled_median_honest_split_and_comparability(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 4 utterances: 2 have a 650 ms internal pause (favour stop_secs=0.8), 2 are normal.
+    normal_body = np.concatenate([_tone(0.15, amp=0.6), _tone(0.4, amp=0.2)])
+    paused_body = np.concatenate([_tone(0.15, amp=0.6), _tone(0.3, amp=0.2), np.zeros(int(SAMPLE_RATE * 0.65), dtype=np.float32), _tone(0.4, amp=0.2)])
+    utts = [
+        harness.CleanUtterance(id="utt_00001", samples=paused_body, expected_text="hey librarian one"),
+        harness.CleanUtterance(id="utt_00002", samples=paused_body, expected_text="hey librarian two"),
+        harness.CleanUtterance(id="utt_00003", samples=normal_body, expected_text="hey librarian three"),
+        harness.CleanUtterance(id="utt_00004", samples=normal_body, expected_text="hey librarian four"),
+    ]
+    noise = [_noise(2.0, amp=0.02, seed=7)]
+    calls: list[tuple[float, float]] = []
+
+    def fake_factory(stop_secs: float, min_volume: float) -> harness.Models:
+        calls.append((stop_secs, min_volume))
+        return harness.Models(
+            spotter_factory=lambda: _EnergySpotter(threshold=0.35),
+            vad_factory=lambda: EnergyVad(rms=1500.0),
+            segmenter_factory=lambda vad: Segmenter(
+                vad,
+                hang_ms=max(600, round(stop_secs * 1000.0)),
+                min_ms=240,
+                max_s=30.0,
+                turn_detector_factory=lambda: harness.SmartTurnDetector(
+                    _FakeSmartTurnAnalyzer(),
+                    complete_state=_FakeSmartTurnState.COMPLETE,
+                    stop_secs=stop_secs,
+                ),
+            ),
+        )
+
+    res = harness.run_smart_turn_sweep(
+        utts, noise, fake_factory,
+        stop_secs_values=(0.2, 0.8), min_volume_values=(0.0,), snrs=(None,), split_seed=3, tail_s=10.0,
+    )
+    # 2 choose configs + exactly 1 report call for the winner (never peeks at the losing config on report half).
+    assert len(calls) == 3
+    assert calls[2] == (res.chosen_stop_secs, res.chosen_min_volume)
+    choose_rows = [r for r in res.rows if r.split == "choose"]
+    report_rows = [r for r in res.rows if r.split == "report"]
+    assert len(choose_rows) == 2 and len(report_rows) == 1
+    assert all(r.comparable for r in choose_rows)
+    assert res.chosen_stop_secs == 0.8
+    assert report_rows[0].early_cuts == 0
+
+    # Verify pooled median (not median of medians) and comparability flag when woken sets differ.
+    outcomes_a = {(None, "utt_00001"): ("late", 0.5), (None, "utt_00002"): ("late", 0.5), (20.0, "utt_00001"): ("late", 3.0)}
+    row_a = harness._build_sweep_row(0.2, 0.0, "choose", outcomes_a, 4, chosen=False, comparable=True)
+    assert row_a.late_cuts == 3
+    assert row_a.late_median_delay_s == pytest.approx(0.5)
+
+    def diverging_factory(stop_secs: float, min_volume: float) -> harness.Models:
+        thr = 0.35 if stop_secs == 0.2 else 0.99  # 0.8 hears zero wakes -> not comparable
+        return harness.Models(
+            spotter_factory=lambda t=thr: _EnergySpotter(threshold=t),
+            vad_factory=lambda: EnergyVad(rms=1500.0),
+            segmenter_factory=lambda vad: Segmenter(vad, hang_ms=600, min_ms=240, max_s=30.0),
+        )
+
+    div_res = harness.run_smart_turn_sweep(
+        utts, noise, diverging_factory,
+        stop_secs_values=(0.2, 0.8), min_volume_values=(0.0,), snrs=(None,), split_seed=3, tail_s=10.0,
+    )
+    div_choose = [r for r in div_res.rows if r.split == "choose"]
+    assert all(not r.comparable for r in div_choose)
+    assert div_res.common_woken_choose == 0
+
+    # CLI --sweep prints one Markdown table and rejects non-smart_turn detectors.
+    clean_dir = tmp_path / "clean"
+    noise_dir = tmp_path / "noise"
+    manifest_lines = []
+    for idx, u in enumerate(utts, start=1):
+        fname = f"u{idx}.wav"
+        mix.write_wav_16k(clean_dir / fname, u.samples)
+        manifest_lines.append(json.dumps({"file": fname, "text": u.expected_text}))
+    (clean_dir / generate.MANIFEST_NAME).write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    mix.write_wav_16k(noise_dir / "n.wav", noise[0])
+    out_json = tmp_path / "sweep.json"
+
+    rc = harness.main(
+        [
+            "--clean-dir", str(clean_dir), "--noise-dir", str(noise_dir),
+            "--turn-detector", "smart_turn", "--sweep",
+            "--sweep-stop-secs", "0.2", "0.8", "--sweep-min-volume", "0.0",
+            "--snr", "clean", "--split-seed", "3", "--output-json", str(out_json),
+        ],
+        sweep_models_factory=fake_factory,
+    )
+    assert rc == 0
+    md = capsys.readouterr().out
+    for col in ("Setting", "Split", "Early", "On time", "Late (median wait after the last word)", "Not within 10 s", "Wakes heard", "Comparable"):
+        assert col in md
+    assert "held-out" in md
+    assert json.loads(out_json.read_text(encoding="utf-8"))["chosen_stop_secs"] == 0.8
+
+    rc_bad = harness.main(
+        ["--clean-dir", str(clean_dir), "--noise-dir", str(noise_dir), "--turn-detector", "silence", "--sweep"],
+        sweep_models_factory=fake_factory,
+    )
+    assert rc_bad == 1
+    assert "--sweep" in capsys.readouterr().err
+
+
+def test_smart_turn_understands_an_analyzer_that_answers_with_a_coroutine() -> None:
+    """Pipecat 1.19 does; taken as it is, a coroutine never equals COMPLETE and every request would look unfinished."""
+    class Later(_FakeSmartTurnAnalyzer):
+        async def analyze_end_of_turn(self) -> tuple[str, dict[str, float]]:  # type: ignore[override]
+            return _FakeSmartTurnState.COMPLETE, {}
+
+    async def inside_a_running_loop() -> float:
+        det = harness.SmartTurnDetector(Later(), complete_state=_FakeSmartTurnState.COMPLETE, stop_secs=0.2)
+        frame = b"\x00\x00" * 480
+        det.push_frame(frame, is_speech=True, silence_ms=0)
+        return det.push_frame(frame, is_speech=False, silence_ms=210).end_of_turn
+
+    assert asyncio.run(inside_a_running_loop()) == 1.0
