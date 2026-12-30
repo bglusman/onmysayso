@@ -1305,5 +1305,240 @@ def test_what_is_nearly_it_still_plays(query: str, results: dict[str, Any]) -> N
     assert played(ha) == ["x://m"]
 
 
+# ------------------------------------------------------------------------------------------- known_for hint
+
+def ma_track(name: str, artists: tuple[str, ...], album: str = "", version: str = "", uri: str = "",
+             *, explicit: bool = False, favorite: bool = False) -> dict[str, Any]:
+    """Made-up Music Assistant track hit in the shape of a real search result."""
+    return {
+        "album": {"name": album, "uri": f"library://album/{album or name}"},
+        "artists": [{"name": a, "uri": f"library://artist/{a}"} for a in artists],
+        "explicit": explicit,
+        "favorite": favorite,
+        "image": None,
+        "media_type": "track",
+        "name": name,
+        "uri": uri or "x://" + "-".join([name, *artists, version]).replace(" ", "_"),
+        "version": version,
+    }
+
+
+class MultiSearchHA(FakeHA):
+    """Records every Music Assistant search and serves a separate response when ``artist`` is given."""
+
+    def __init__(self, first: dict[str, list[dict[str, Any]]],
+                 by_artist: dict[str, list[dict[str, Any]]] | HaError | None = None) -> None:
+        super().__init__(ma_catalog=first)
+        self.by_artist = by_artist
+        self.searches: list[dict[str, Any]] = []
+
+    def _ma_search(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.searches.append(body)
+        if body.get("artist"):
+            if isinstance(self.by_artist, HaError):
+                raise self.by_artist
+            return {"changed_states": [], "service_response": self.by_artist or {}}
+        return {"changed_states": [], "service_response": self.ma_catalog}
+
+
+def _rich_girl_catalog() -> dict[str, list[dict[str, Any]]]:
+    return {"tracks": [
+        ma_track("Rich Girl", ("Disturbed",), "Immortalized", uri="x://disturbed"),
+        ma_track("Down with the Sickness", ("Disturbed",), "The Sickness"),
+        ma_track("Stricken", ("Disturbed",), "Ten Thousand Fists"),
+        ma_track("The Light", ("Disturbed",), "Immortalized"),
+        ma_track("Rich Girl", ("Hall & Oates",), "Sounds of Silence", uri="x://sg"),
+    ]}
+
+
+def test_known_for_prefers_hinted_recording_and_never_says_known_for(caplog: pytest.LogCaptureFixture) -> None:
+    ha = MultiSearchHA(_rich_girl_catalog())
+    t, _ = tool(ha)
+    with caplog.at_level("DEBUG"):
+        out = t.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": "Hall & Oates"})
+    assert played(ha) == ["x://sg"]
+    assert len(ha.searches) == 1
+    assert "Hall & Oates" in out
+    assert "known for" not in out.lower() and "known_for" not in out.lower()
+    assert "known for" not in caplog.text.lower() and "known_for" not in caplog.text.lower()
+    if isinstance(out, Heard):
+        assert "oates" not in out.accounts_for
+
+
+@pytest.mark.parametrize("hint", ["Jeff Buckley", "Leonard Cohen", "Rufus Wainwright"])
+def test_known_for_hallelujah_picks_well_known_version_over_obscure_library_tracks(hint: str) -> None:
+    catalog = {"tracks": [
+        ma_track("Hallelujah", ("Echo Collective",), "Home Demo", uri="x://obscure-1"),
+        ma_track("Hallelujah", ("Nightfall Trio",), "Basement Tape", uri="x://obscure-2"),
+        ma_track("Hallelujah", ("Jeff Buckley",), "Grace", uri="x://Jeff_Buckley"),
+        ma_track("Hallelujah", ("Leonard Cohen",), "Various Positions", uri="x://Leonard_Cohen"),
+        ma_track("Hallelujah", ("Rufus Wainwright",), "Shrek", uri="x://Rufus_Wainwright"),
+    ]}
+    ha = MultiSearchHA(catalog)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Hallelujah", "known_for": hint})
+    assert played(ha) == ["x://" + hint.replace(" ", "_")]
+    assert len(ha.searches) == 1
+
+
+def test_known_for_hurt_beats_other_artist_and_same_named_band() -> None:
+    catalog = {
+        "artists": [ma_hit("Hurt", uri="x://hurt-band")],
+        "albums": [ma_hit("Vol. 1", ("Hurt",))],
+        "tracks": [
+            ma_track("Hurt", ("Nine Inch Nails",), "The Downward Spiral", uri="x://nin"),
+            ma_track("Hurt", ("Johnny Cash",), "American IV", uri="x://cash"),
+        ],
+    }
+    ha = MultiSearchHA(catalog)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Hurt", "known_for": "Johnny Cash"})
+    assert played(ha) == ["x://cash"]
+
+
+def test_known_for_wrong_hint_keeps_todays_choice_without_failing() -> None:
+    base_ha = MultiSearchHA(_rich_girl_catalog())
+    base_t, _ = tool(base_ha)
+    base_out = base_t.run({"action": "play", "kind": "music", "query": "Rich Girl"})
+    # Even if the second search returns an unrelated track or fails, the fallback is exactly today's choice.
+    for second in ({"tracks": [ma_track("Silent Night", ("Nonexistent Orchestra",), uri="x://unrelated")]},
+                   HaError("http 500", "down")):
+        ha = MultiSearchHA(_rich_girl_catalog(), by_artist=second)
+        t, _ = tool(ha)
+        out = t.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": "Nonexistent Orchestra"})
+        assert played(ha) == played(base_ha) == ["x://disturbed"]
+        assert out == base_out and isinstance(out, Changed)
+        assert len(ha.searches) == 2 and ha.searches[1]["artist"] == "Nonexistent Orchestra"
+
+
+@pytest.mark.parametrize("hint", ["Hall and Oates", "Hall & Oats", "hall AND oates"])
+def test_known_for_matches_alternate_artist_spelling(hint: str) -> None:
+    ha = MultiSearchHA(_rich_girl_catalog())
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": hint})
+    assert played(ha) == ["x://sg"]
+    assert len(ha.searches) == 1
+
+
+def test_known_for_is_ignored_when_user_names_artist_or_origin() -> None:
+    catalog = _rich_girl_catalog()
+    for args in (
+        {"action": "play", "kind": "music", "query": "Rich Girl", "from": "Disturbed", "known_for": "Hall & Oates"},
+        {"action": "play", "kind": "music", "query": "Rich Girl by Disturbed", "known_for": "Hall & Oates"},
+    ):
+        ha = MultiSearchHA(catalog)
+        t, _ = tool(ha)
+        t.run(args)
+        assert played(ha) == ["x://disturbed"]
+        assert len(ha.searches) == 1
+
+
+@pytest.mark.parametrize(("ask_word", "version"), [("live", "Live"), ("acoustic", "Acoustic"),
+                                                   ("instrumental", "Instrumental"), ("cover", "Cover")])
+def test_known_for_still_plays_requested_other_version(ask_word: str, version: str) -> None:
+    catalog = {"tracks": [
+        ma_track("Rich Girl", ("Disturbed",), "Live Album", version=version, uri="x://other"),
+        ma_track("Rich Girl", ("Hall & Oates",), "Sounds of Silence", uri="x://sg"),
+    ]}
+    ha = MultiSearchHA(catalog)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": f"Rich Girl {ask_word}", "known_for": "Hall & Oates"})
+    assert played(ha) == ["x://other"]
+    assert len(ha.searches) == 1
+
+
+def test_known_for_skips_live_and_acoustic_versions_when_ordinary_exists() -> None:
+    catalog = {"tracks": [
+        ma_track("Rich Girl", ("Hall & Oates",), "Live 1969", version="Live", uri="x://sg-live"),
+        ma_track("Rich Girl", ("Hall & Oates",), "Unplugged", version="Acoustic", uri="x://sg-acoustic"),
+        ma_track("Rich Girl", ("Disturbed",), "Immortalized", uri="x://disturbed"),
+        ma_track("Rich Girl", ("Hall & Oates",), "Sounds of Silence", uri="x://sg-studio"),
+    ]}
+    ha = MultiSearchHA(catalog)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": "Hall & Oates"})
+    assert played(ha) == ["x://sg-studio"]
+
+
+def test_known_for_second_search_only_when_first_ten_hold_title_only_by_others() -> None:
+    ten_others = {"tracks": [ma_track("Rich Girl", (f"Cover Band {i}",), uri=f"x://c{i}") for i in range(10)]}
+    second = {"tracks": [
+        ma_track("Rich Girl", ("Hall & Oates",), "Live", version="Live", uri="x://sg-live"),
+        ma_track("Rich Girl", ("Hall & Oates",), "Sounds of Silence", uri="x://sg"),
+    ]}
+    ha = MultiSearchHA(ten_others, by_artist=second)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": "Hall & Oates"})
+    assert played(ha) == ["x://sg"]
+    assert len(ha.searches) == 2 and ha.searches[1]["artist"] == "Hall & Oates"
+
+    # No exact title hit at all in the first search: no second search.
+    unrelated = {"tracks": [ma_track("Totally Different Song", ("Other Band",), uri="x://other")]}
+    ha2 = MultiSearchHA(unrelated, by_artist=second)
+    t2, _ = tool(ha2)
+    t2.run({"action": "play", "kind": "music", "query": "Rich Girl", "known_for": "Hall & Oates"})
+    assert len(ha2.searches) == 1 and played(ha2) == []
+
+
+@pytest.mark.parametrize("mtype", ["album", "playlist", "radio", "artist"])
+def test_known_for_is_never_used_for_non_tracks(mtype: str) -> None:
+    catalog = {
+        "tracks": [ma_track("Rich Girl", ("Disturbed",), uri="x://disturbed")],
+        "albums": [ma_hit("Rich Girl", ("Disturbed",), uri="x://album-d"),
+                   ma_hit("Rich Girl", ("Hall & Oates",), uri="x://album-sg")],
+        "playlists": [ma_hit("Rich Girl", ("Disturbed",), uri="x://pl-d"),
+                      ma_hit("Rich Girl", ("Hall & Oates",), uri="x://pl-sg")],
+        "radio": [ma_hit("Rich Girl", ("Disturbed",), uri="x://rad-d")],
+        "artists": [ma_hit("Rich Girl", uri="x://art-d")],
+    }
+    ha = MultiSearchHA(catalog, by_artist={"tracks": [ma_track("Rich Girl", ("Hall & Oates",), uri="x://sg")]})
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "Rich Girl", "media_type": mtype,
+           "known_for": "Hall & Oates"})
+    assert len(ha.searches) == 1
+    assert played(ha) != ["x://sg"] and played(ha) != ["x://album-sg"] and played(ha) != ["x://pl-sg"]
+
+
+def test_known_for_ignores_invalid_hint_and_is_only_in_music_assistant_schema() -> None:
+    ha = MultiSearchHA(_rich_girl_catalog())
+    t, _ = tool(ha)
+    out = t.run({"action": "play", "kind": "music", "query": "Rich Girl",
+                 "known_for": "https://example.com/not-an-artist"})
+    assert isinstance(out, Changed) and played(ha) == ["x://disturbed"] and len(ha.searches) == 1
+    ma_schema = MediaTool(FakeHA(), cfg(music_backend="music_assistant")).schema()["function"]
+    plex_schema = MediaTool(FakeHA(), cfg(music_backend="plex")).schema()["function"]
+    assert "known_for" in ma_schema["parameters"]["properties"] and "known_for" in ma_schema["description"]
+    assert "known_for" not in plex_schema["parameters"]["properties"] and "known_for" not in plex_schema["description"]
+
+
+def test_known_for_is_never_used_for_audiobooks() -> None:
+    t, ha, _ = abs_tool()
+    t.run({"action": "play", "kind": "audiobook", "query": "long walk", "known_for": "Hall & Oates"},
+          may_play_audiobooks=True)
+    assert ha.reads == []
+
+
+@pytest.mark.parametrize(("query", "hint"), [("Kiss", "Prince"), ("Bad Company", "Bad Company")])
+def test_known_for_never_turns_a_well_known_band_into_one_song(query: str, hint: str) -> None:
+    band = [ma_track(f"Song {n}", (query,), uri=f"x://band-{n}") for n in range(3)]
+    ha = MultiSearchHA({"artists": [ma_hit(query, uri="x://the-band")], "albums": [],
+                        "tracks": [ma_track(query, (hint,), uri="x://one-song"), *band]})
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": query, "known_for": hint})
+    assert played(ha) == ["x://the-band"]
+
+
+@pytest.mark.parametrize(("query", "hint", "songs"), [("Kiss", "Prince", 3), ("Bad Company", "Bad Company", 1)])
+def test_known_for_from_a_second_search_does_not_beat_the_band_either(query: str, hint: str, songs: int) -> None:
+    band = [ma_track(f"Song {n}", (query,), uri=f"x://band-{n}") for n in range(songs)]
+    first = {"artists": [ma_hit(query, uri="x://the-band")], "albums": [],
+             "tracks": [ma_track(query, ("Somebody Else",), uri="x://somebody"), *band]}
+    ha = MultiSearchHA(first, by_artist={"tracks": [ma_track(query, (hint,), uri="x://one-song")]})
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": query, "known_for": hint})
+    assert played(ha) == ["x://the-band"]
+    assert len(ha.searches) == (1 if hint == query else 2)
+
+
 def test_plain_stop_pause_pattern_is_shared_with_voice_library() -> None:
     assert _PLAIN is PLAIN_STOP_PAUSE

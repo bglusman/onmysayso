@@ -147,7 +147,7 @@ def _plain(text: str) -> str:
 # Words that say what kind of thing is wanted, or that people add to a title without meaning them as part of it.
 _FILLERS = frozenset("this is the a an and from by of in song track single album music soundtrack ost score original movie film show "
                      "series musical game version cast".split())
-_OTHER_VERSION = re.compile(r"\b(?:a ?cappella|acapella|cover|karaoke|instrumental|sing[- ]along|inspired by|tribute|remix|live|sped up|"
+_OTHER_VERSION = re.compile(r"\b(?:a ?cappella|acapella|acoustic|cover|karaoke|instrumental|sing[- ]along|inspired by|tribute|remix|live|sped up|"
                             r"slowed|nightcore|rock version|demo|made famous)\b", re.IGNORECASE)
 _ANYTHING = _FILLERS | frozenset("some any something anything songs tracks albums hits tunes stuff best top great greatest good "
                                    "more new newest latest recent old older early popular famous biggest classic classics favorite "
@@ -186,6 +186,7 @@ class _Hit:
     by: frozenset[str]  # its artists, one by one
     album: str
     other_version: bool
+    artists: frozenset[str] = frozenset()  # full artist names as compared (no split on "&")
 
     @property
     def self_titled(self) -> bool:
@@ -242,24 +243,40 @@ def _ma_hits(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
                 run="".join(key(about).split()),
                 by=frozenset(key(part) for n in whose for part in re.split(r"[,&;]", n) if key(part)),
                 album=key(str(album.get("name") or "")) if isinstance(album, dict) else "",
-                other_version=bool(_OTHER_VERSION.search(f"{name} {version}"))))
+                other_version=bool(_OTHER_VERSION.search(f"{name} {version}")),
+                artists=frozenset("".join(key(n).split()) for n in whose if key(n))))
     return hits
 
 
-def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str | None, origin: str = "") -> Found | None:
+def _by_artist(hit: _Hit, artist: str) -> bool:
+    return bool(artist) and any(_alike(artist, a) for a in hit.artists)
+
+
+def _artist_in_query(query: str, hits: list[_Hit]) -> bool:
+    return " by " in query.lower() and not any(key(h.found.name) == key(query) for h in hits if h.kind == "track")
+
+
+def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str | None, origin: str = "",
+             known_for: str = "") -> Found | None:
     """The hit that is meant. For nearly every title there is somebody unknown who is called exactly that, or has a single of that
     name, so an exact name alone does not decide: what counts is whether other songs and albums among the hits are by the same
     people. "Radiohead" is the band, "Let It Be" is not an artist, and "This Is What It Sounds Like" is the film song "What It
     Sounds Like". A title that only fits needs that; an exact one does not, when nothing better backed is there.
-    ``origin``, the film, album or artist it is from: only a hit that says so, or None."""
+    ``origin``, the film, album or artist it is from: only a hit that says so, or None. ``known_for``: hint only."""
     hits, wanted, source = _ma_hits(results, query, mtype), _bare(query), _bare(origin) - _FILLERS
+    asked_other = bool(_OTHER_VERSION.search(query))
+    hint_run = ("".join(key(known_for).split()) if mtype in (None, "track") and not source and not asked_other
+                and not _artist_in_query(query, hits) else "")
+
+    def is_hinted(hit: _Hit) -> bool:
+        return bool(hint_run) and hit.kind == "track" and hit.found.exact and not hit.other_version and _by_artist(hit, hint_run)
 
     def backing(hit: _Hit) -> int:
         others = (o for o in hits if o is not hit and o.kind in ("track", "album"))
         return min(_WELL_BACKED, sum(bool(o.by & hit.by) for o in others))
 
-    def order(hit: _Hit) -> tuple[bool, int, bool, int]:
-        return hit.other_version and not _OTHER_VERSION.search(query), -backing(hit), hit.kind != "track", hit.rank
+    def order(hit: _Hit) -> tuple[bool, bool, int, bool, int]:
+        return hit.other_version and not asked_other, not is_hinted(hit), -backing(hit), hit.kind != "track", hit.rank
 
     songs = [h for h in hits if h.kind in ("track", "album")]
     if source and source != wanted - _FILLERS:
@@ -298,7 +315,8 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
     fits = sorted((h for h in songs if h.found.exact or (
         h.fits(wanted) and (backing(h) == _WELL_BACKED or not exact) and not (listed and h.self_titled))), key=order)
     artist = next((h for h in exact if h.kind == "artist"), None)
-    if artist is not None and (not fits or backing(artist) >= max(1, backing(fits[0]))):
+    # A hint names one song; "Kiss" is still the band, when the other hits show how well known it is.
+    if artist is not None and (not fits or backing(artist) >= (_WELL_BACKED if is_hinted(fits[0]) else max(1, backing(fits[0])))):
         return artist.found
     best = next(iter(fits), None) or next(iter(exact), None)
     if best is None:  # "some songs by Adele", "the songs from Frozen", all of it in the query
@@ -403,19 +421,24 @@ def media_schema(config: MediaConfig) -> dict[str, Any]:
     books = ("kind=audiobook is for a book: use it when the user has been talking about audiobooks. suggest_audiobooks says "
              "which books there are (never say there are none without it). To pick one for the user, play kind=audiobook "
              "with pick=true. " if config.audiobooks else "")
+    hint = ("For a song named without an artist, film or album, set known_for to the artist of its best-known recording if you know one. "
+            if config.music_backend == "music_assistant" else "")
     return {"type": "function", "function": {
         "name": MEDIA_TOOL,
         "description": (
             "Play music or an audiobook on the house speakers, and control what is playing. action=play needs kind and "
             "query (an artist, album, song, playlist, or an audiobook title). Other actions: pause, resume, stop, next, "
             "previous, volume (level 0-100, or change=up/down), now_playing. room is optional (it defaults to the room "
-            f"the user is in). Rooms: {rooms}. {books}If it fails, tell the user the reason it gives. Say briefly what you did; never read out ids or URLs."),
+            f"the user is in). Rooms: {rooms}. {books}{hint}If it fails, tell the user the reason it gives. Say briefly what you did; never read out ids or URLs."),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": actions},
             "kind": {"type": "string", "enum": kinds},
             "query": {"type": "string", "description": "what to play, in the user's words"},
             **({"from": {"type": "string", "description": "music only: the film, show, game, album or artist it is from. Always give "
-                         "it when the user said one, and keep it out of query"}} if config.music_backend == "music_assistant" else {}),
+                         "it when the user said one, and keep it out of query"},
+                "known_for": {"type": "string", "description": "song only: for a song named without an artist, film or album, "
+                              "the artist of its best-known recording if you know one (a hint only)"}}
+               if config.music_backend == "music_assistant" else {}),
             "media_type": {"type": "string", "enum": list(MUSIC_TYPES),
                            "description": "music only: what the query names, when the user said (an album, a playlist)"},
             "item_id": {"type": "string", "description": "audiobook only: an id returned by an earlier ambiguous search"},
@@ -858,6 +881,9 @@ class MediaTool:
                                among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}")
         name = _ma_name(query) if not problem and self.config.music_backend == "music_assistant" else None
         origin = str(args.get("from") or "").strip() if self.config.music_backend == "music_assistant" else ""
+        raw_hint = args["known_for"].strip() if isinstance(args.get("known_for"), str) else ""
+        known_for = (raw_hint if self.config.music_backend == "music_assistant" and mtype in (None, "track") and not origin
+                     and not _OTHER_VERSION.search(f"{query} {said}") and music_name(raw_hint) is not None else "")
         if origin and (music_name(origin) is None or len(f"{query} {origin}".split()) > MOST_SENT):
             return Malformed("error: from must be just the name of a film, show, game, album or artist, and query just the title")
         if not problem and self.config.music_backend == "music_assistant":
@@ -871,7 +897,7 @@ class MediaTool:
                     problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
                                       f"the {room} speaker is not a Music Assistant player")
                 else:
-                    found, nearest = self._ma_find(entry_id, name, mtype, origin or "")
+                    found, nearest = self._ma_find(entry_id, name, mtype, origin or "", known_for)
             except HaError as e:
                 if not hits:
                     raise
@@ -907,17 +933,33 @@ class MediaTool:
             self._last_played[entity] = (found.uris, time.monotonic())
         return out
 
-    def _ma_find(self, entry_id: str, query: str, mtype: str | None, origin: str) -> tuple[Found | None, str]:
+    def _ma_find(self, entry_id: str, query: str, mtype: str | None, origin: str, known_for: str = "") -> tuple[Found | None, str]:
         """What is meant, or None and the first song that was found, to ask about: it knows songs by a line of their text."""
+        if key(known_for) == key(query):  # "Bad Company" by Bad Company: the name was said, not a song
+            known_for = ""
         results = self.ha.music_assistant_search(entry_id, f"{query} {origin}".strip(), media_type=mtype, limit=10)
-        found = _ma_pick(results, query, mtype, origin)
-        nearest = next((h.found.spoken for h in _ma_hits(results, query, mtype) if h.kind == "track"), "")
+        found = _ma_pick(results, query, mtype, origin, known_for=known_for)
+        hits = _ma_hits(results, query, mtype)
+        nearest = next((h.found.spoken for h in hits if h.kind == "track"), "")
         if origin:
             return found, nearest
         title, by, artist = query.rpartition(" by ")
         if (found is None or not found.exact) and by and title.strip() and artist.strip() and mtype in (None, "album", "track"):
             found = _ma_pick(self.ha.music_assistant_search(
                 entry_id, title.strip(), media_type=mtype, artist=artist.strip()), query, mtype) or found
+        elif known_for and mtype in (None, "track") and not _artist_in_query(query, hits):
+            tracks, want = [h for h in hits if h.kind == "track"], "".join(key(known_for).split())
+            if any(h.found.exact for h in tracks[:10]) and not any(h.found.exact and _by_artist(h, want) for h in tracks):
+                try:
+                    more = self.ha.music_assistant_search(entry_id, query, media_type="track", artist=known_for, limit=10)
+                except HaError as e:
+                    log.warning("music hint lookup failed: %s", _log_reason(e))
+                else:
+                    theirs = next((h.found.uris[0] for h in _ma_hits(more, query, "track")
+                                   if h.found.exact and not h.other_version and _by_artist(h, want)), None)
+                    song = [t for t in more.get("tracks") or () if str(t.get("uri") or "").strip() == theirs][:1]
+                    if song:  # chosen among all of them: a well-known band of that name stays the band
+                        found = _ma_pick({**results, "tracks": [*(results.get("tracks") or ()), *song]}, query, mtype, origin, known_for=known_for)
         return found, nearest
 
     def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str) -> str:

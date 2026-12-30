@@ -42,7 +42,8 @@ def skill_listing(text: str, available: Iterable[str], *, socratic_available: bo
 
 
 MEDIA_PROMPT = ("You can play music and audiobooks on the house speakers with the media tool: call it for any request to "
-                "play, pause, skip, change the volume of, or ask about what is playing. Confirm in a few words; never "
+                "play, pause, skip, change the volume of, or ask about what is playing. For a song named without an artist, "
+                "film or album, set known_for to the artist of its best-known recording if you know one. Confirm in a few words; never "
                 "read out ids or links. If it says something failed or isn't set up, say so with the reason it gives, in "
                 "plain words, never just that there was an error.")
 RECIPE_PROMPT = ("Recipes come ONLY from the recipe tool, never from your own knowledge: for any request for a recipe, "

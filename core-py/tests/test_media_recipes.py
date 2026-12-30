@@ -185,6 +185,7 @@ def test_a_recipe_turn_reads_through_the_real_dispatch_path(tmp_path):
 
 def test_prompt_and_skill_listing_mention_a_skill_only_when_it_is_offered():
     assert capability_prompt([]) == "" and "media tool" in capability_prompt([MEDIA_TOOL])
+    assert "known_for" in capability_prompt([MEDIA_TOOL])
     assert "recipe tool" in capability_prompt([RECIPE_TOOL]) and "media tool" not in capability_prompt([RECIPE_TOOL])
     said = skill_listing("what can you do", {MEDIA_TOOL, RECIPE_TOOL})
     assert said is not None and "music" in said and "recipes" in said
