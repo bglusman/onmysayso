@@ -6,15 +6,17 @@ include "ZoneIsolation.dfy"
 include "Glue.dfy"
 include "Reauth.dfy"
 include "ReauthVectors.dfy"
+include "PolicyDelegation.dfy"
 module VectorMain {
   import RV = ReauthVectors
   import PV = PolicyVectors
   import DM = Demotion
   import ZI = ZoneIsolation
   import SB = SandboxBudget
+  import PD = PolicyDelegation
 
   method Main() {
-    var all := PV.Vectors() + DM.Vectors() + ZI.Vectors() + SB.Vectors() + RV.Vectors(0);
+    var all := PV.Vectors() + DM.Vectors() + ZI.Vectors() + SB.Vectors() + RV.Vectors(0) + PD.Vectors();
     for i := 0 to |all| {
       print all[i], "\n";
     }

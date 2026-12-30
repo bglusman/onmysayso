@@ -26,6 +26,7 @@ KINDS = (
     "zone_route",
     "zone_read",
     "sandbox_budget",
+    "policy_delegation",
 )
 
 
