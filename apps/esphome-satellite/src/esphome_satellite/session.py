@@ -125,7 +125,17 @@ class Session:
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
+        self.transport.on_listen_start = self._listen_start
+        self.transport.on_listen_end = self._listen_end
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
+
+    def _listen_start(self, acct: str, src: str) -> None:
+        if callable(fn := getattr(self._brain, "listen_start", None)):
+            fn(acct, src)
+
+    def _listen_end(self) -> None:
+        if callable(fn := getattr(self._brain, "listen_end", None)):
+            fn()
 
     def _turn_source_for_picker(self) -> TurnSource:
         # Use the source captured when this turn started, so a later button press cannot reclassify an earlier turn.

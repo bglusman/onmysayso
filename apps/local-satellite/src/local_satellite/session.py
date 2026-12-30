@@ -164,7 +164,8 @@ class Session:
         self.wake_gate = WakeGate(detector, mode="always" if cfg.wake == "off" else "wake_word",
                                   idle_s=cfg.idle_s, switchable=False)  # only the config file decides
         self._talking: tuple[int, float] | None = None  # (phrases heard so far, when this conversation began)
-        self.gate = MicGate(spotter, vad_factory().is_speech, engaged=self.in_conversation, on_wake=self._woke)
+        self.gate = MicGate(spotter, vad_factory().is_speech, engaged=self.in_conversation,
+                            on_wake=self._woke, on_close=self._listen_closed)
         self._cancels = cfg.echo != "mute"
         gated = GatedPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=SETTLE_MS) if self._cancels else MuteWhilePlaying())
         self.transport = LocalTransport(speakers, backend, input_name=cfg.input, output_name=cfg.output, gate=self.gate,
@@ -201,6 +202,7 @@ class Session:
         self._mic_change = asyncio.Lock()
         self._turns = 0
         self._playing = False
+        self._listening = False
         self._device_problem: str | None = None
         self._core_problem = "connecting to the core" if hasattr(brain, "ensure_connected") else None
 
@@ -231,8 +233,30 @@ class Session:
         """A turn is being answered, or something is being said."""
         return self._playing or self._turns > 0
 
+    def _send_listen_start(self, source: str) -> None:
+        self._listening = True
+        if callable(fn := getattr(self._brain, "listen_start", None)):
+            fn(self.transport.speaker.identity, source)
+
+    def _send_listen_end(self) -> None:
+        self._listening = False
+        if callable(fn := getattr(self._brain, "listen_end", None)):
+            fn()
+
+    def _listen_on(self) -> None:
+        """Nothing is being answered or said: is this still a conversation, and does somebody speak in it already?"""
+        if self.wake_gate.mode != "always" and self.in_conversation():
+            self._send_listen_start("speech" if self.core.hears(self.transport.speaker.identity) else "followup")
+        else:
+            self._send_listen_end()
+
+    def _listen_closed(self) -> None:
+        if not self._turns and not self._playing:
+            self._send_listen_end()
+
     def _woke(self) -> None:
         self.transport.reset_ear()
+        self._send_listen_start("wake")
         if self.cfg.trust_wake:  # open the conversation now: the transcript need not repeat the phrase
             self._woken = time.monotonic()
             self.wake_gate.open_window(self.transport.speaker.identity, self.cfg.idle_s, woke=True)
@@ -255,8 +279,11 @@ class Session:
                         self.wake_gate.close_window(s.identity)
                     if not self._turns:
                         self.transport.reset_ear()
+                        self._send_listen_end()
                 elif not self._turns:
                     self.transport.sync_ear()
+                    if not self._playing:
+                        self._listen_on()
         elif event == "person":
             self.transport.talking_with(detail, active=self._turns == 1)
         elif event == "announce":
@@ -264,9 +291,17 @@ class Session:
                 self.transport.announcing_for(detail)
         elif event == "holding":  # the rest of a sentence may still come: the microphone stays open for it
             (self.gate.turn_started if detail == "start" else self.gate.turn_ended)()
+        elif event == "hearing":
+            if self._listening and not self._turns and not self._playing:
+                self._send_listen_start("speech" if detail == "start" else "followup")
         elif event == "speech":
             self._playing = detail == "start"
             self.gate.speech(self._playing)
+            if self._playing:
+                if self._listening:
+                    self._send_listen_start("speaking")
+            elif not self._turns:
+                self._listen_on()
             if not self._cancels:
                 if self._playing:
                     self.gate.block(Block.OWN_VOICE, OWN_VOICE_MAX_S)
@@ -322,6 +357,7 @@ class Session:
                 self.wake_gate.close_window(s.identity)
             self.transport.reset_ear()
             if self.muted or self.in_call:
+                self._send_listen_end()
                 self.core.microphone_closed()
             await self.transport.mute(self.muted or self.in_call)
         self._on_change()
@@ -394,6 +430,7 @@ class Session:
                 keepers.append(asyncio.create_task(self._yield_to_calls()))
             await self.core.run(self.transport)
         finally:
+            self._send_listen_end()
             for keeper in keepers:
                 keeper.cancel()
             await asyncio.gather(*keepers, return_exceptions=True)

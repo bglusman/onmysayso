@@ -59,6 +59,9 @@ class EspTransport(Transport):
         self.on_judged: Callable[[str], None] = lambda _: None
         self.on_abandon: Callable[[], None] = lambda: None
         self.on_mic_closed: Callable[[], None] = lambda: None
+        self.on_listen_start: Callable[[str, str], None] = lambda _acct, _src: None
+        self.on_listen_end: Callable[[], None] = lambda: None
+        self._listening = False
         self.recorder: Recorder | None = None
         self.mic_level = MicLevelLog(logger=log)
         self.playback_mode: Callable[[], str] = lambda: "off"  # "careful" or "button" while something this device hears plays
@@ -128,6 +131,7 @@ class EspTransport(Transport):
         if self.recorder is not None:
             self.recorder.close()
             self.recorder = None
+        self._emit_listen_end()
 
     def hang_up(self) -> None:
         if not self._over.is_set():
@@ -187,6 +191,8 @@ class EspTransport(Transport):
             if not self._turns and not self._going_on:
                 self._began = time.monotonic()
             self.device.announce(url, then_listen=go_on)
+        if self._listening:
+            self.on_listen_start(self._ear, "speaking")
         self._going_on = go_on
 
     def _go_on(self, *, after: bool = False) -> bool:
@@ -251,6 +257,10 @@ class EspTransport(Transport):
             return
         if not self._live:
             self._set(Phase.IDLE)
+            if not self._going_on and not self._turns:
+                self._emit_listen_end()
+            elif self._listening:
+                self.on_listen_start(self._ear, "followup")
             return
         if self._turns:
             self._set(Phase.THINKING)
@@ -278,7 +288,16 @@ class EspTransport(Transport):
         self._spoke = True  # its end is not put off by more speech
         self._set(Phase.LISTENING)
         self._until(HEAR_OUT_S)
+        self._emit_listen_start(self._ear, "speech")
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
+
+    def _emit_listen_start(self, acct: str, src: str) -> None:
+        self._listening = True
+        self.on_listen_start(acct, src)
+
+    def _emit_listen_end(self) -> None:
+        self._listening = False
+        self.on_listen_end()
 
     def _listen(self, seconds: float) -> None:
         """The run goes on: wait this long for somebody to speak. Whoever is speaking already is not interrupted."""
@@ -290,6 +309,7 @@ class EspTransport(Transport):
         self._set(Phase.LISTENING)
         self._until(seconds)
         self.device.event(Ev.VOICE_ASSISTANT_STT_START)
+        self._emit_listen_start(self._ear, "followup")
 
     async def follow_playback(self) -> None:
         """Button only while something plays: the wake words are switched off on the device itself, and back on after."""
@@ -333,6 +353,8 @@ class EspTransport(Transport):
         self._turns = max(0, self._turns - 1)
         if not self._turns:
             self._cancelled = False
+            if self.phase is Phase.IDLE and self._listening and not self._going_on:
+                self._emit_listen_end()  # all parts of the answer were said
             if self.phase is not Phase.THINKING:
                 return
             noise, left = self.outcome in (None, "empty", "echo"), self._heard_until - time.monotonic()
@@ -385,7 +407,9 @@ class EspTransport(Transport):
             log.info("playback mode: the follow-up listen granted before something played is refused")
             self._going_on = False
             self._clear_refusal()
+            self._emit_listen_end()
             return False
+        listen_src = "wake" if wake_word is not None else ("followup" if self._going_on else "button")
         if wake_word is not None or not self._going_on:
             self._began = time.monotonic()
             self._routing.speaker = self._by_word.get(wake_word or "", self.speakers[0])
@@ -396,6 +420,7 @@ class EspTransport(Transport):
             self._asked = wake_word is not None or not self._going_on
             self._pressed = self._asked and wake_word is None
         self._going_on, self._routing.identity = False, self.speaker.identity
+        self._emit_listen_start(self.speaker.identity, listen_src)
         # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
         self._live = self._barge_in and self.device.can_listen_while_playing and self.playback_mode() == "off"
         self._said = False
@@ -474,6 +499,7 @@ class EspTransport(Transport):
         self.problem = problem
         if problem is not None:
             self.on_mic_closed()
+            self._emit_listen_end()
             self._going_on = self._live = False
             self._forget()
             self.server.cut()
@@ -506,6 +532,7 @@ class EspTransport(Transport):
             self._speech = self._speech + 1 if self._vad.is_speech(data[i:i + FRAME_BYTES]) else 0
             if self._speech >= SPEECH_FRAMES:
                 self._spoke = True
+                self._emit_listen_start(self._ear, "speech")
                 self.device.event(Ev.VOICE_ASSISTANT_STT_VAD_START)
                 self._until(UTTERANCE_S)
                 return
@@ -535,6 +562,7 @@ class EspTransport(Transport):
         self._going_on = False
         self.device.event(Ev.VOICE_ASSISTANT_RUN_END)
         self._set(Phase.IDLE)
+        self._emit_listen_end()
 
     def _forget(self) -> None:
         """This stretch of audio is over: it must not run into the next one."""

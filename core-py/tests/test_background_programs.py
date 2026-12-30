@@ -835,7 +835,8 @@ def test_brain_pushes_program_state_only_to_owner_and_recomputes_on_event_loop(t
         async def send_msg(self, msg: Any) -> None:
             self.sent.append(msg)
 
-        async def send_stoppable(self, running: bool) -> None:
+        async def send_stoppable(self, running: bool, here: bool) -> None:
+            assert here is False
             await self.send_msg(m.ProgramState(running=running))
 
     cfg = parse_config({

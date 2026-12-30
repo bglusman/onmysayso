@@ -21,7 +21,8 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
@@ -43,7 +44,7 @@ from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.home import HOME_TOOL, HomeTool
-from onmysayso_tools.media import MEDIA_TOOL, MediaTool
+from onmysayso_tools.media import MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
@@ -86,7 +87,7 @@ from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skill_router import ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_routed_skill
 from onmysayso_voice.transport.reply_budget import is_continue
-from onmysayso_voice.transport.wake_gate import is_closer
+from onmysayso_voice.transport.wake_gate import is_closer, says_stop
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
 from household.socratic import (
@@ -153,6 +154,7 @@ class _AssistantAdapter:
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
         media: MediaTool | None = None,
+        quieter: Any = None,
         recipes: RecipeTool | None = None,
         recipe_cursors: RecipeCursors | None = None,
         recipe_key: RecipeKey | None = None,
@@ -191,6 +193,7 @@ class _AssistantAdapter:
         self.listening_mode = listening_mode  # what the voice call reports it is doing now (None: not a voice call)
         self.reply_max_words = reply_max_words  # a spoken reply's ceiling in words (None: no limit asked for)
         self.media = media
+        self.quieter = quieter  # what plays in this room, for a bare "stop"
         self.recipes = recipes
         self.recipe_cursors = recipe_cursors  # where this speaker is in a recipe the plain-request route read
         self.recipe_key = recipe_key if recipe_key is not None else RecipeKey("", "", "")
@@ -724,6 +727,25 @@ class HouseholdAgent(Agent):
                         turn_log.note_tool(HOME_TOOL)
                     yield reply
                     return
+            # Nothing above was there to be stopped: a plain "stop" is for what we play in this room.
+            here = getattr(self.assistant, "quieter", None)
+            stop_call = here.stop_here(getattr(self.assistant, "room", None)) if here is not None and says_stop(command) and not busy else None
+            if here is not None and stop_call is not None:
+                if getattr(self.assistant, "ringing", False) and getattr(self.assistant, "turn_source", None) != "wake":
+                    turn_log.route["tools"] = []
+                    yield "Okay."  # said to what just rang
+                    return
+                turn_log.note_tool(here.tool_name)
+                on_tool(True)
+                try:
+                    stopped = dispatch_tool(here.tool_name, stop_call, ctx, decision=decision, still_valid=still_valid, anybody=True)
+                finally:
+                    on_tool(False)
+                if getattr(self.assistant, "reply_max_words", None) is not None and isinstance(stopped, Heard):
+                    turn_log.heard_instead = str(stopped)
+                    return
+                yield say_stopped(stopped)
+                return
             # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
             if book_ask is not None:
                 book_out: list[str] = []
@@ -1390,15 +1412,24 @@ class HouseholdBrain:
         )
         self._home: HomeTool | None = HomeTool(self._ha) if cfg.ha.home_tool else None
         media_cfg = cfg.media
-        self._media: MediaTool | None = (
+        quieter = (
             # Starting playback can take a speaker several seconds: a longer wait than a light gets.
             MediaTool(replace(self._ha, timeout=min(12.0, max(1.0, cfg.turn_deadline_s * 0.6)), calls=[]), media_cfg.config,
                       AbsClient(media_cfg.audiobookshelf.url, media_cfg.audiobookshelf.token,
                                 media_cfg.audiobookshelf.library_id, via_curl=cfg.ha.via_curl)
                       if media_cfg.audiobookshelf is not None else None,
                       SpotifyClient(media_cfg.spotify.client_id, media_cfg.spotify.client_secret, media_cfg.spotify.market)
-                      if media_cfg.spotify is not None else None)
+                      if media_cfg.spotify is not None else None,
+                      quiet_state_path=cfg.state_dir / "quiet-players.json")
             if media_cfg is not None else None)
+        if quieter is not None:
+            quieter.on_change = self._notify_here
+            quieter.quiet_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.quiet_decision, facts))
+        self._media: MediaTool | None = quieter
+        self._quieter = quieter
+        self._quiet_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="quiet") if quieter is not None else None
+        )
         self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key, file=cfg.recipes.file) if cfg.recipes is not None else None
         self._recipe_cursors = RecipeCursors()
         self._mcp: McpHub | None = McpHub(cfg.mcp, cfg.state_dir) if cfg.mcp is not None else None
@@ -1600,8 +1631,9 @@ class HouseholdBrain:
         if self._home is not None and self._home_stop is None:
             self._home_stop = threading.Event()
             self._home_thread = self._home.start_refresh(self._cfg.ha.home_refresh_s, stop=self._home_stop)
-        if self._media is not None:  # a music backend that cannot work is an ERROR in the log now, not a surprise later
-            threading.Thread(target=self._media.check_music, daemon=True, name="music-check").start()
+        if self._quieter is not None:  # a music backend that cannot work is an ERROR in the log now, not a surprise later
+            threading.Thread(target=self._quieter.check_music, daemon=True, name="music-check").start()
+            self._in_quiet_pool(self._quieter.restore_stale)
 
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
@@ -1621,6 +1653,11 @@ class HouseholdBrain:
         return problems
 
     async def shutdown(self) -> None:
+        if self._quieter is not None:
+            self._quieter.close_timers()
+        pool, self._quiet_pool = self._quiet_pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         if self._background is not None:
             await asyncio.to_thread(self._background.shutdown)
         self.program_registry.cancel_all()
@@ -1758,6 +1795,8 @@ class HouseholdBrain:
                 router.clear_override(state.session_id)
         if state is not None:
             self.timers.cancel_all(device.device_id, owner=f"~unknown:{state.session_id}")
+        if state is not None and self._quieter is not None:
+            self._in_quiet_pool(self._quieter.disconnect, state.session_id)
         self.timers.unregister_connection(device.device_id, conn)
 
     def take_verbatim(self, account: str | None, turn_id: str) -> bool:
@@ -1775,8 +1814,42 @@ class HouseholdBrain:
     def take_turn_flags(self, account: str | None, turn_id: str) -> tuple[bool, bool]:
         return self._turn_flags.pop((account or "", turn_id), (False, False))
 
+    def _in_quiet_pool(self, work: Callable[..., None], *args: Any) -> None:
+        """Off the event loop, one after the other: a slow speaker holds up no turn."""
+        def logged() -> None:
+            try:
+                work(*args)
+            except Exception:
+                log.exception("quieting a speaker failed")
+
+        if self._quiet_pool is not None:  # else the core is ending: the next start puts back what is still quiet
+            self._quiet_pool.submit(logged)
+
+    async def on_listen_start(self, device: Device, conn: Any, source: str | None = None) -> None:
+        """Quiet the room's speaker if we started what is playing on it; never blocks the turn."""
+        if self._quieter is None:
+            return
+        room = getattr(conn, "room", None)
+        if not isinstance(room, str) or not room:
+            return
+        holder = self._conn_state(device, conn).session_id
+        self._quieter.heard_from(holder, source or "wake")
+        if source not in ("speaking", "followup"):  # an open microphone alone does not silence what was just asked for
+            self._in_quiet_pool(self._quieter.start_listening, holder, room, source or "wake")
+
+    async def on_listen_end(self, device: Device, conn: Any) -> None:
+        """Release this connection's quiet hold and restore the speaker if nobody else holds it."""
+        del device
+        state = self._sessions.get(id(conn))
+        if self._quieter is None or state is None:
+            return
+        self._quieter.heard_from(state.session_id, "end")
+        self._in_quiet_pool(self._quieter.end_listening, state.session_id)
+
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.get(id(conn))
+        if state is not None and self._quieter is not None:
+            self._quieter.turn(state.session_id)
         own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
         self.timers.schedule_deliver_due(device.device_id, owner=own)
 
@@ -1790,16 +1863,25 @@ class HouseholdBrain:
         owner = self._delivery_owner(device, state) or f"~unknown:{state.session_id}"
         return bool(self._background.of(owner, state.session_id))
 
+    def _plays_here(self, state: _ConnState) -> bool:
+        return self._quieter is not None and self._quieter.stop_here(getattr(state.conn, "room", None)) is not None
+
+    def _notify_here(self) -> None:
+        self._push_soon(lambda: self._push_stoppable(None, None))
+
     def _notify_stoppable(self, job: Any) -> None:
         """Tell affected connections when a background job starts or ends (thread-safe).
         Recomputes the flag on the event loop so queued updates cannot outlive a later end."""
+        owner, session = job.owner, job.session
+        self._push_soon(lambda: self._push_stoppable(owner, session))
+
+    def _push_soon(self, push: Callable[[], Coroutine[Any, Any, None]]) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
-        owner, session = job.owner, job.session
 
         def queue() -> None:
-            task = loop.create_task(self._push_stoppable(owner, session))
+            task = loop.create_task(push())
             self._push_tasks.add(task)
             task.add_done_callback(self._push_tasks.discard)
 
@@ -1808,21 +1890,20 @@ class HouseholdBrain:
         except RuntimeError:
             return
 
-    async def _push_stoppable(self, owner: str, session: str) -> None:
-        if self._background is None:
-            return
+    async def _push_stoppable(self, owner: str | None, session: str | None) -> None:
+        """``owner`` None: something began or ended in a room, which concerns everybody there."""
         for state in list(self._sessions.values()):
             if state.conn is None or state.device is None:
                 continue
             same_session = state.session_id == session
             same_owner = not state.smoke and self._delivery_owner(state.device, state) == owner
-            if not (same_session or same_owner):
+            if owner is not None and not (same_session or same_owner):
                 continue
             send = getattr(state.conn, "send_stoppable", None)
             if send is None:
                 continue
             try:
-                await send(self._is_stoppable(state.device, state))
+                await send(self._is_stoppable(state.device, state), self._plays_here(state))
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("stoppable state delivery failed device=%s", state.device.device_id)
 
@@ -1863,8 +1944,10 @@ class HouseholdBrain:
             if event is not None:
                 await conn.send_msg(event)
             send = getattr(conn, "send_stoppable", None)
-            if (event is None or event.reason != "identify_refused") and not state.smoke and send is not None and self._is_stoppable(device, state):
-                await send(True)
+            if (event is None or event.reason != "identify_refused") and not state.smoke and send is not None:
+                running, here = self._is_stoppable(device, state), self._plays_here(state)
+                if running or here:
+                    await send(running, here)
             return
         res = state.gateway.apply_check(msg.turn_id, msg.account, score=msg.score, mixed=msg.mixed)
         if res.error is not None:
@@ -1889,6 +1972,10 @@ class HouseholdBrain:
     ) -> None:
         """Register ``turn_id`` on a gateway connection and apply any inline speaker check."""
         state = self._conn_state(device, conn)
+        if self._quieter is not None:
+            room = getattr(conn, "room", None)  # the wake may have come by another account's connection of the same device
+            self._quieter.turn(state.session_id, [s.session_id for s in self._sessions.values() if s is state or (
+                s.device is not None and s.device.device_id == device.device_id and getattr(s.conn, "room", None) == room)])
         if state.gateway is None:
             return
         event = state.gateway.begin_turn(turn_id, speaker)
@@ -2160,6 +2247,7 @@ class HouseholdBrain:
             listening_mode=listening_mode if rec is not None and rec.gateway else None,
             reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
             media=self._media,
+            quieter=None if state.smoke else self._quieter,
             recipes=self._recipes,
             recipe_cursors=self._recipe_cursors,
             recipe_key=RecipeKey(device.device_id, acct or "-",

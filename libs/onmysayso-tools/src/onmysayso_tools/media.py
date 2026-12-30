@@ -19,14 +19,16 @@ import difflib
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal, Protocol
 
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
@@ -37,6 +39,14 @@ from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, mat
 log = logging.getLogger(__name__)
 
 MEDIA_TOOL = "media"
+LISTENING_DECISION = "listening_media"
+QUIET_TIMEOUT_S = 20.0
+HA_LAG_S = 2.0  # what a speaker reports may be this old
+OWN_COMMAND_S = 10.0  # a change this soon after our command was made by it
+RESTORE_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 3.0, 10.0)
+DEFAULT_MUSIC_DUCK_PCT = 25
+VOL_MATCH_TOL = 0.017  # a speaker cuts to whole percents, or has only some thirty steps
+RESUME_WITHIN_S = 600.0  # after this a paused book is not started again by itself
 MUSIC_BACKENDS: frozenset[str] = frozenset({"music_assistant", "plex", "spotify", "none"})
 MUSIC_TYPES: tuple[str, ...] = ("artist", "album", "track", "playlist", "radio")
 _MA_KEYS: dict[str, str] = {"artist": "artists", "album": "albums", "track": "tracks", "playlist": "playlists", "radio": "radio"}
@@ -78,6 +88,11 @@ def _ma_name(query: str) -> str | None:
     if by and music_name(title) and music_name(artist) and len(artist.split()) <= 4 and len(query.split()) <= MOST_SENT:
         return " ".join(query.split())
     return music_name(query)
+
+
+def say_stopped(out: str) -> str:
+    """What is said after a bare "stop"."""
+    return str(out) if isinstance(out, Changed) else f"Sorry, {out.said if isinstance(out, Failed) else 'I may not stop that for you'}."
 
 
 class BookOffer(str):
@@ -402,6 +417,128 @@ def media_schema(config: MediaConfig) -> dict[str, Any]:
             "required": ["action"]}}}
 
 
+@dataclass(frozen=True)
+class ListeningMediaFacts:
+    """Plain input facts for the ``listening_media`` policy decision."""
+
+    kind: Literal["audiobook", "music"]
+    room: str
+    source: str
+
+
+@dataclass(frozen=True)
+class ListeningMediaOutcome:
+    """Plain output of ``listening_media``: pause, duck music to ``percent`` of its volume, or do nothing."""
+
+    action: Literal["none", "pause", "volume"]
+    percent: int
+
+
+def decide_listening_media(facts: ListeningMediaFacts) -> ListeningMediaOutcome:
+    """Built-in default: pause an audiobook, turn music down to 25 percent of its current volume."""
+    if facts.kind == "audiobook":
+        return ListeningMediaOutcome(action="pause", percent=0)
+    return ListeningMediaOutcome(action="volume", percent=DEFAULT_MUSIC_DUCK_PCT)
+
+
+LISTENING_MEDIA_FALLBACK = ListeningMediaOutcome(action="none", percent=0)
+
+
+def _valid_vol(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return float(raw)
+
+
+def _near_vol(a: float | None, b: float | None, tol: float = VOL_MATCH_TOL) -> bool:
+    return a is not None and b is not None and abs(a - b) <= tol
+
+
+def _stored_content_id(val: Any) -> str | None:
+    if not isinstance(val, str) or not (text := val.strip()):
+        return None
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme in ("http", "https"):
+        return parts.path or None
+    return text
+
+
+def _stamp(raw: Any) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+
+
+def _raw_state(state: Mapping[str, Any]) -> str:
+    return str(state.get("state") or "").strip().lower()
+
+
+def _norm_attr(attrs: Mapping[str, Any], name: str) -> str:
+    return str(attrs.get(name) or "").strip().lower()
+
+
+def _name_matches(a: str, b: str) -> bool:
+    x, y = set(key(a).split()), set(key(b).split())
+    return bool(x and y) and (x <= y or y <= x)
+
+
+@dataclass
+class _Music:
+    uris: tuple[str, ...]
+    kind: str
+    title: str = ""
+    origin: dict[str, str] = field(default_factory=dict)  # the source, app and queue it plays from, once seen
+
+    def named_by(self, attrs: Mapping[str, Any]) -> bool:
+        """False when the speaker names something else than this. A list or a station may not be named at all: True."""
+        if any(now and self.origin.get(name, now) != now for name in _ORIGIN for now in (_norm_attr(attrs, name),)):
+            return False
+        if self.kind == "track":
+            title = str(attrs.get("media_title") or "").strip()
+            return attrs.get("media_content_id") in self.uris or not title or key(title) == key(self.title)
+        reported = str(attrs.get(_NAMED_IN.get(self.kind, "")) or "").strip()
+        return not reported or _name_matches(self.title, reported)
+
+
+_ORIGIN = ("source", "app_name", "active_queue", "queue_id")
+_NAMED_IN = {"artist": "media_artist", "album": "media_album_name", "playlist": "media_playlist"}
+
+
+@dataclass
+class _Quiet:
+    """A speaker that we turned down or paused while somebody speaks. ``volume`` and ``resume`` are what is owed to it."""
+    entity: str
+    volume: float | None = None  # to go back to
+    quiet_volume: float | None = None  # what we set instead
+    resume: bool = False  # it was playing, so it goes on
+    at: float = 0.0  # when we made it quiet
+    content_id: str | None = None
+    source: str = ""
+    app_name: str = ""
+    holders: set[str] = field(default_factory=set)  # who is listening; nobody: it is being put back
+    changed: bool = False  # somebody asked for something since, so it may be loud again
+
+    @property
+    def settled(self) -> bool:
+        return self.volume is None and not self.resume
+
+    def saved(self) -> dict[str, Any]:
+        return {k: v for k, v in vars(self).items() if k not in ("entity", "holders", "changed")}
+
+
+class _Timer(Protocol):
+    def cancel(self) -> None: ...
+
+
+def _later(seconds: float, then: Callable[[], None]) -> _Timer:
+    timer = threading.Timer(seconds, then)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 @dataclass
 class _Playing:
     item_id: str
@@ -437,8 +574,26 @@ class MediaTool:
     _checked: float = 0.0
     _books: dict[str, _Playing] = field(default_factory=dict)  # speaker entity -> the audiobook we started on it
     _last_played: dict[str, tuple[tuple[str, ...], float]] = field(default_factory=dict)  # speaker entity -> music we started, when
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _music: dict[str, _Music] = field(default_factory=dict)  # speaker entity -> music we started (all backends)
+    _started: dict[str, float] = field(default_factory=dict)  # speaker entity -> when we last started something on it
+    _own_at: dict[str, datetime] = field(default_factory=dict)  # speaker entity -> our last command
+    _reported_vol: dict[str, float] = field(default_factory=dict)  # speaker entity -> the volume it last reported
+    _set_vol: dict[str, tuple[float, float, frozenset[float]]] = field(default_factory=dict)  # -> what we set, when, what it replaced
+    _set_state: dict[str, tuple[str, float]] = field(default_factory=dict)  # speaker entity -> (state we last caused, when)
+    _crossing: dict[str, list[tuple[str | None, float | None]]] = field(default_factory=dict)  # while a restore runs: what a person asked for
+    _quiet: dict[str, _Quiet] = field(default_factory=dict)  # speaker entity -> quiet, or not yet put back
+    _plays: set[str] = field(default_factory=set)  # speaker entities that play something of ours, or would but for the quiet
+    _busy: set[tuple[str, str]] = field(default_factory=set)  # (holder, what goes on there): signs of life
+    _timers: dict[tuple[str, str], tuple[object, _Timer]] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)  # never held during a call to Home Assistant
+    _quiet_io_lock: threading.Lock = field(default_factory=threading.Lock)  # one quieting or restoring at a time; no turn takes it
     clock: Callable[[], datetime] = _now
+    monotonic: Callable[[], float] = time.monotonic
+    quiet_state_path: Path | None = None
+    quiet_timeout_s: float = QUIET_TIMEOUT_S
+    later: Callable[[float, Callable[[], None]], _Timer] = _later
+    on_change: Callable[[], None] = lambda: None  # something of ours began or ended somewhere; must return at once
+    quiet_policy: Callable[[ListeningMediaFacts], ListeningMediaOutcome] = decide_listening_media
 
     def schema(self) -> dict[str, Any]:
         return media_schema(self.config)
@@ -566,7 +721,18 @@ class MediaTool:
 
     def _state(self, entity: str) -> dict[str, Any]:
         st = self.ha.state(entity)
-        return st if isinstance(st, dict) else {}
+        out = st if isinstance(st, dict) else {}
+        with self._lock:
+            if (volume := _valid_vol(_attrs(out).get("volume_level"))) is not None:
+                self._reported_vol[entity] = volume
+            ours, quiet = self._ours_locked(entity, out), self._quiet.get(entity)
+            if entity in self._music and not ours and not self._just_commanded(entity, self.clock()):
+                del self._music[entity]  # somebody else plays there now
+            if quiet is not None and quiet.resume:
+                self._note_locked(entity, entity in self._plays and not external_input(out))
+            else:
+                self._note_locked(entity, ours and self._state_locked(entity, _raw_state(out)) in ("playing", "buffering"))
+        return out
 
     def _in_use_refusal(self, room: str) -> Failed:
         return Failed(f"refused: the {room} speaker is playing from a TV or line input, so I left it alone",
@@ -749,26 +915,34 @@ class MediaTool:
         self._save_book_position(entity, forget=True)
         if backend == "music_assistant":
             assert found is not None
-            self.ha.media_call("music_assistant/play_media", entity, {
-                "media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"})
+            self._command("music_assistant/play_media", entity, {
+                "media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"}, state="playing")
+            self._record_music(entity, found.uris, found.kind, found.name)
             return self._done(f"Playing {found.spoken} on the {room} speaker")
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
-                    self.ha.media_call("media_player/play_media", entity, {
-                        "media_content_type": "music", "media_content_id": uri, "enqueue": "add" if i else "replace"})
+                    self._command("media_player/play_media", entity, {
+                        "media_content_type": "music", "media_content_id": uri, "enqueue": "add" if i else "replace"}, state="playing")
                 except HaError as e:
                     if not i:
                         raise
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
+            self._record_music(entity, found.uris, found.kind, found.name)
             return self._done(f"Playing {found.spoken} on the {room} speaker")
         key = {"artist": "artist_name", "album": "album_name", "track": "track_name",
                "playlist": "playlist_name"}[mtype or "artist"]
-        self.ha.media_call("media_player/play_media", entity, {
+        self._command("media_player/play_media", entity, {
             "media_content_type": "music",
-            "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})})
+            "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})}, state="playing")
+        self._record_music(entity, (), mtype or "plex", query)
         return self._done(f"Asked for {query} on the {room} speaker")
+
+    def _record_music(self, entity: str, uris: tuple[str, ...], kind: str, title: str) -> None:
+        with self._lock:
+            self._music[entity] = _Music(uris, kind, title)
+            self._started[entity] = self.monotonic()
 
     # ------------------------------------------------------------------ audiobooks
     def _books_called(self, query: str, *, loose: bool) -> list[AbsBook]:
@@ -850,13 +1024,16 @@ class MediaTool:
             return self._done(f"Would play the audiobook {title or item_id} on the {room} speaker")
         self._save_book_position(entity, forget=True)
         pb = self.abs.start(item_id, title)
-        self.ha.media_call("media_player/play_media", entity, {
-            "media_content_type": "music", "media_content_id": pb.url})
+        self._command("media_player/play_media", entity, {
+            "media_content_type": "music", "media_content_id": pb.url}, state="playing")
         playing = f"Playing {pb.title or title} on the {room} speaker"
         seek_s = pb.offset_s if pb.offset_s >= 5 else 0.0
         book = _Playing(item_id, pb.track_start_s, pb.duration_s, pb.url, pb.track_duration_s, keep_s=seek_s)
         with self._lock:
             self._books[entity] = book
+            self._music.pop(entity, None)
+            self._last_played.pop(entity, None)
+            self._started[entity] = self.monotonic()
         if not seek_s:
             return self._done(playing)
         try:
@@ -921,20 +1098,23 @@ class MediaTool:
             or max(0.0, book.duration_s - book.track_start_s)
         return min(pos, track_s) if track_s > 0 else pos
 
-    def _simple(self, service: str, say: str, args: Mapping[str, Any], room: str, entity: str) -> str:
-        self.ha.media_call(f"media_player/{service}", entity)
+    def _simple(self, service: str, say: str, args: Mapping[str, Any], room: str, entity: str, state: str | None = None) -> str:
+        self._command(f"media_player/{service}", entity, state=state)
         return self._done(f"{say} in the {room}")
 
     def _pause(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         self._save_book_position(entity, forget=False)
-        return self._simple("media_pause", "Paused", args, room, entity)
+        return self._simple("media_pause", "Paused", args, room, entity, "paused")
 
     def _resume(self, args: Mapping[str, Any], room: str, entity: str) -> str:
-        return self._simple("media_play", "Resumed", args, room, entity)
+        return self._simple("media_play", "Resumed", args, room, entity, "playing")
 
     def _stop(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         self._save_book_position(entity, forget=True)
-        return self._simple("media_stop", "Stopped", args, room, entity)
+        out = self._simple("media_stop", "Stopped", args, room, entity, "idle")
+        with self._lock:
+            self._music.pop(entity, None)
+        return out
 
     def _next(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         self._save_book_position(entity, forget=True)  # skipping tracks breaks the saved offset: stop tracking this book
@@ -951,12 +1131,17 @@ class MediaTool:
             change = args.get("change")
             if change not in ("up", "down"):
                 return Malformed("error: give a level from 0 to 100, or change up or down")
-            cur = _attrs(self._state(entity)).get("volume_level")
-            if not isinstance(cur, (int, float)):
+            reported = _attrs(self._state(entity)).get("volume_level")
+            with self._lock:
+                cur, quiet = self._volume_locked(entity, reported), self._quiet.get(entity)
+                if quiet is not None and quiet.volume is not None and (cur is None or _near_vol(cur, quiet.quiet_volume)):
+                    cur = quiet.volume  # counted from what they heard before they spoke
+            if cur is None:
                 return Untried(f"error: the {room} speaker did not report its volume", "that speaker doesn't say how loud it is")
             level = cur * 100 + (self.config.volume_step if change == "up" else -self.config.volume_step)
         pct = int(max(0, min(cap, round(level))))
-        self.ha.media_call("media_player/volume_set", entity, {"volume_level": pct / 100})
+        target = pct / 100
+        self._command("media_player/volume_set", entity, {"volume_level": target}, volume=target)
         capped = " (the most I will set)" if level > cap else ""
         return self._done(f"Volume in the {room} is {pct} percent{capped}", heard=not capped)  # less than was asked for: told
 
@@ -966,6 +1151,437 @@ class MediaTool:
         state = str(st.get("state") or "unknown")
         if state not in ("playing", "paused", "buffering"):
             return f"Nothing is playing in the {room} (the speaker is {state})."
+        with self._lock:
+            quiet = self._quiet.get(entity)
+            if state == "paused" and quiet is not None and quiet.resume and quiet.holders:
+                state = "playing"  # only while they speak
         title, who = str(attrs.get("media_title") or "").strip(), str(attrs.get("media_artist") or "").strip()
         what = f"{title} by {who}" if title and who else title or "something I can't name"
         return f"The {room} speaker is {state}: {what}."
+
+    # ------------------------------------------------------------------ quiet while listening
+    quiet_decision: str = LISTENING_DECISION
+    tool_name: str = MEDIA_TOOL
+
+    def _quiet_entity(self, room: str | None) -> tuple[str, str] | None:
+        """Exact room lookup for listening quiet. Never falls back to ``default_room`` and ignores Matrix chat ids."""
+        if not isinstance(room, str) or not room.strip() or room.startswith(("!", "#")):
+            return None
+        name = _room_key(room)
+        if name not in self.config.speakers and name not in self.config.aliases:
+            name = re.sub(r" (?:speakers?|sound ?bar)$", "", name)
+        name = self.config.aliases.get(name, name)
+        entity = self.config.speakers.get(name)
+        return (name, entity) if entity is not None else None
+
+    def _command(self, service: str, entity: str, data: dict[str, Any] | None = None, *, state: str | None = None,
+                 volume: float | None = None) -> None:
+        """What a person asked for. ``state``, ``volume``: what it brings about. One whose answer never came counts as done."""
+        try:
+            self.ha.media_call(service, entity, data)
+        except HaError as e:
+            if e.unsure:
+                self._commanded(entity, state, volume)
+            raise
+        self._commanded(entity, state, volume)
+
+    def _commanded(self, entity: str, state: str | None, volume: float | None) -> None:
+        with self._lock:
+            if entity in self._crossing:
+                self._crossing[entity].append((state, volume))
+            self._did_locked(entity, state, volume)
+            if state is not None:
+                self._note_locked(entity, state == "playing")
+            quiet = self._quiet.get(entity)
+            if quiet is None:
+                return
+            quiet.changed = True
+            if volume is not None:
+                quiet.volume = volume if quiet.volume is not None else None
+            else:
+                quiet.resume = quiet.resume and state is None
+                quiet.content_id, quiet.source, quiet.app_name = None, "", ""  # something else may play now, and it is ours
+            if quiet.settled and not quiet.holders:
+                self._drop_locked(quiet)
+            self._persist_locked()
+            owed = state == "playing" and not quiet.holders and self._quiet.get(entity) is quiet
+        if owed:  # it was off when its volume was to go back, and plays now
+            self._restore_later(quiet, 0)
+
+    # -- what a bare "stop" is about
+    def _note_locked(self, entity: str, plays: bool) -> None:
+        if plays != (entity in self._plays):
+            (self._plays.add if plays else self._plays.discard)(entity)
+            self.on_change()
+
+    def stop_here(self, room: str | None) -> dict[str, Any] | None:
+        """The call that stops what we play in this room, also while it is quiet. None: nothing of ours plays there."""
+        resolved = self._quiet_entity(room)
+        with self._lock:
+            return {"action": "stop", "room": resolved[0]} if resolved is not None and resolved[1] in self._plays else None
+
+    # -- what the speaker is really doing: Home Assistant may still report what was there before our last command
+    def _did_locked(self, entity: str, state: str | None, volume: float | None) -> None:
+        now = self.monotonic()
+        self._own_at[entity] = self.clock()
+        if state is not None:
+            self._set_state[entity] = (state, now)
+        if volume is not None:
+            last = self._set_vol.get(entity)
+            replaced = {self._reported_vol[entity]} if entity in self._reported_vol else set()
+            if last is not None:
+                replaced |= {last[0]} | (last[2] if now - last[1] < HA_LAG_S else frozenset())
+            self._set_vol[entity] = (volume, now, frozenset(replaced))
+
+    def _volume_locked(self, entity: str, reported: Any) -> float | None:
+        volume, last = _valid_vol(reported), self._set_vol.get(entity)
+        if last is not None and self.monotonic() - last[1] < HA_LAG_S and (
+                volume is None or any(_near_vol(volume, v) for v in (last[0], *last[2]))):
+            return last[0]
+        return volume
+
+    def _state_locked(self, entity: str, reported: str) -> str:
+        last = self._set_state.get(entity)
+        return last[0] if last is not None and self.monotonic() - last[1] < HA_LAG_S else reported
+
+    # -- whether it is ours
+    def _just_commanded(self, entity: str, when: datetime) -> bool:
+        own = self._own_at.get(entity)
+        return own is not None and (when - own).total_seconds() < OWN_COMMAND_S
+
+    def _ours_locked(self, entity: str, state: Mapping[str, Any]) -> bool:
+        """The speaker plays what we started: it names nothing else, never stopped, and nobody else gave it a command."""
+        attrs, raw = _attrs(state), _raw_state(state)
+        book, music = self._books.get(entity), self._music.get(entity)
+        if (book is None and music is None) or external_input(dict(state)):
+            return False
+        started = self._started.get(entity)
+        if started is not None and self.monotonic() - started < HA_LAG_S:
+            return True
+        if book is not None and attrs.get("media_content_id"):
+            return _same_track(attrs.get("media_content_id"), book.url)
+        if raw in ("idle", "off", "standby") or (music is not None and not music.named_by(attrs)):
+            return False
+        changed = _stamp(state.get("last_changed")) if raw in ("playing", "buffering") else None
+        context = state.get("context")
+        by_somebody = isinstance(context, dict) and (context.get("user_id") or context.get("parent_id"))
+        commanded = _stamp(state.get("last_updated")) if by_somebody else None
+        if any(when is not None and not self._just_commanded(entity, when) for when in (changed, commanded)):
+            return False
+        if music is not None:
+            music.origin.update({n: v for n in _ORIGIN if (v := _norm_attr(attrs, n))})
+        return True
+
+    # -- timers
+    def _cancel_locked(self, what: str, whose: str) -> None:
+        if (timer := self._timers.pop((what, whose), None)) is not None:
+            timer[1].cancel()
+
+    def _after_locked(self, what: str, whose: str, seconds: float, then: Callable[[], None]) -> None:
+        self._cancel_locked(what, whose)
+        mine = object()
+
+        def fire() -> None:
+            with self._lock:
+                if self._timers.get((what, whose), (None,))[0] is not mine:
+                    return
+                del self._timers[what, whose]
+            then()
+
+        self._timers[what, whose] = mine, self.later(seconds, fire)
+
+    def _watch_locked(self, holder: str) -> None:
+        """Give the speaker back when nothing more is heard of this holder. A turn or a reply in progress is a sign of life."""
+        self._cancel_locked("holder", holder)
+        if any(holder in q.holders for q in self._quiet.values()) and not any(h == holder for h, _ in self._busy):
+            self._after_locked("holder", holder, self.quiet_timeout_s, lambda: self._timed_out(holder))
+
+    def _timed_out(self, holder: str) -> None:
+        log.info("nothing heard from a listener for %gs; restoring its speaker", self.quiet_timeout_s)
+        self.end_listening(holder)
+
+    # -- the file that lets the next start put back what this one could not
+    def _save_quiet_state(self, entries: dict[str, dict[str, Any]]) -> None:
+        path = self.quiet_state_path
+        if path is None:
+            return
+        try:
+            if not entries:
+                path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(entries, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("could not persist listening quiet state: %s", type(e).__name__)
+
+    def _persist_locked(self) -> None:
+        self._save_quiet_state({e: q.saved() for e, q in self._quiet.items() if not q.settled})
+
+    def _drop_locked(self, quiet: _Quiet) -> None:
+        if self._quiet.get(quiet.entity) is quiet:
+            del self._quiet[quiet.entity]
+        self._cancel_locked("restore", quiet.entity)
+        for holder in quiet.holders:
+            self._cancel_locked("holder", holder)
+        self._persist_locked()
+
+    def _hold_locked(self, quiet: _Quiet, holder: str) -> None:
+        self._cancel_locked("restore", quiet.entity)
+        quiet.holders.add(holder)
+        self._watch_locked(holder)
+
+    # -- what the core tells us
+    # ``heard_from`` and ``turn`` never wait for Home Assistant.
+    def heard_from(self, holder: str, source: str) -> None:
+        """What goes on at the microphone of this holder now. Somebody's speech and our own last as long as they last."""
+        with self._lock:
+            self._busy -= {(holder, "speech"), (holder, "speaking")}
+            if source in ("speech", "speaking"):
+                self._busy.add((holder, source))
+            self._watch_locked(holder)
+
+    def turn(self, by: str, holders: Iterable[str] = ()) -> None:
+        """A turn of ``by`` began, for all ``holders`` at its microphone; without any, it ended."""
+        with self._lock:
+            what = f"turn {by}"
+            had = {h for h, w in self._busy if w == what}
+            self._busy -= {(h, what) for h in had}
+            self._busy |= {(h, what) for h in holders}
+            for holder in had | set(holders):
+                self._watch_locked(holder)
+
+    def start_listening(self, holder: str, room: str | None, source: str = "wake") -> None:
+        """Quiet the room's speaker if we started what is playing on it. Failures are logged and never raise."""
+        resolved = self._quiet_entity(room)
+        if self.ha.dry_run or resolved is None:
+            return
+        with self._quiet_io_lock:
+            self._release(holder, keep=resolved[1])
+            self._make_quiet(holder, *resolved, source)
+
+    def end_listening(self, holder: str) -> None:
+        """This holder no longer listens: the speaker is put back unless somebody else in the room does."""
+        with self._quiet_io_lock:
+            self._release(holder)
+
+    def disconnect(self, holder: str) -> None:
+        self.turn(holder)
+        with self._lock:
+            self._busy = {(h, w) for h, w in self._busy if h != holder}
+        self.end_listening(holder)
+
+    def _quiet_choice(self, room: str, entity: str, source: str) -> ListeningMediaOutcome:
+        with self._lock:
+            kind: Literal["audiobook", "music"] | None = (
+                "audiobook" if entity in self._books else "music" if entity in self._music else None)
+        if kind is None:
+            return LISTENING_MEDIA_FALLBACK
+        choice = self.quiet_policy(ListeningMediaFacts(kind=kind, room=room, source=source))
+        if choice.action == "volume" and not 0 <= choice.percent <= 100:
+            log.warning("listening_media returned invalid percent=%r; leaving %s alone", choice.percent, room)
+            return LISTENING_MEDIA_FALLBACK
+        return choice
+
+    def _make_quiet(self, holder: str, room: str, entity: str, source: str) -> None:
+        with self._lock:
+            before = self._unexpired_locked(self._quiet.get(entity))
+            if before is not None and before.holders:
+                self._hold_locked(before, holder)
+                if not before.changed:
+                    return
+            if before is None and entity not in self._books and entity not in self._music:
+                return
+        choice = self._quiet_choice(room, entity, source)
+        try:
+            state = self._state(entity)
+        except (HaError, AllowlistError, OSError) as e:
+            log.warning("could not read speaker state to quiet %s: %s", room, type(e).__name__)
+            return
+        attrs = _attrs(state)
+        with self._lock:
+            now, volume = self._state_locked(entity, _raw_state(state)), self._volume_locked(entity, attrs.get("volume_level"))
+            before = self._quiet.get(entity)
+            if before is not None and ((before.resume and now == "paused") or (
+                    before.volume is not None and _near_vol(volume, before.quiet_volume))):
+                self._hold_locked(before, holder)  # still quiet
+                before.changed = False
+                return
+            if choice.action == "none" or now not in ("playing", "buffering") or not self._ours_locked(entity, state):
+                return
+            quiet = _Quiet(entity, content_id=_stored_content_id(attrs.get("media_content_id")),
+                           source=_norm_attr(attrs, "source"), app_name=_norm_attr(attrs, "app_name"),
+                           at=self.clock().timestamp(), holders=set(before.holders) if before is not None else set())
+            if choice.action == "pause":
+                quiet.resume = True
+            elif volume is None:
+                log.warning("could not turn down %s: the speaker did not report its volume", room)
+                return
+            else:
+                quiet.volume, quiet.quiet_volume = volume, max(0.01, round(volume * choice.percent / 100, 2))
+                if abs(quiet.quiet_volume - volume) < 0.005:
+                    return
+            self._quiet[entity] = quiet
+            self._hold_locked(quiet, holder)
+            self._persist_locked()  # before the call: a crash in between must not leave it quiet
+        try:
+            if quiet.resume:
+                self.ha.media_call("media_player/media_pause", entity)
+            else:
+                self.ha.media_call("media_player/volume_set", entity, {"volume_level": quiet.quiet_volume})
+        except Exception as e:  # noqa: BLE001 - whatever it was, the speaker may be quiet now
+            log.warning("could not quiet %s (%s): %s", room, choice.action, type(e).__name__)
+            if self._no_such_speaker(e):
+                with self._lock:
+                    self._drop_locked(quiet)
+                return
+        with self._lock:
+            asked_state = self._set_state[entity][0] if choice.action == "pause" and not quiet.resume else None
+            asked_volume = quiet.volume if quiet.volume != volume and choice.action == "volume" else None
+            self._did_locked(entity, "paused" if quiet.resume or asked_state == "playing" else None, quiet.quiet_volume)
+        # A person asked for something while ours was under way: which came last is not known, so theirs is sent again.
+        try:
+            if asked_state == "playing":
+                self.ha.media_call("media_player/media_play", entity)
+            elif asked_volume is not None:
+                self.ha.media_call("media_player/volume_set", entity, {"volume_level": asked_volume})
+            else:
+                return
+        except (HaError, AllowlistError, OSError) as e:
+            log.warning("could not repeat what was asked for: %s", type(e).__name__)
+            return
+        with self._lock:
+            self._did_locked(entity, asked_state, asked_volume)
+
+    def _release(self, holder: str, *, keep: str | None = None) -> None:
+        with self._lock:
+            quiet = next((q for q in self._quiet.values() if holder in q.holders and q.entity != keep), None)
+            if quiet is None:
+                return
+            quiet.holders.discard(holder)
+            self._cancel_locked("holder", holder)
+            if quiet.holders:
+                return
+            if quiet.settled:
+                self._drop_locked(quiet)
+                return
+        self._restore(quiet)
+
+    def _restore(self, quiet: _Quiet, tries: int = 0) -> None:
+        """Look at the speaker and give back what is owed. Until that worked, the entry and its file stay."""
+        entity, play, volume = quiet.entity, False, None
+        with self._lock:
+            if self._unexpired_locked(quiet) is None:
+                return
+            self._crossing[entity] = []
+        try:
+            state = self._state(entity)
+            if _raw_state(state) in ("", "unavailable", "unknown"):
+                raise HaError("the speaker is unavailable")
+            with self._lock:
+                play = (quiet.resume and self._state_locked(entity, _raw_state(state)) == "paused"
+                        and not self._taken_over(quiet, state))
+                if quiet.volume is not None:  # whoever plays there now: our quiet volume is not theirs
+                    now = self._volume_locked(entity, _attrs(state).get("volume_level"))
+                    if now is None:
+                        raise HaError("the speaker did not report its volume")
+                    volume = quiet.volume if _near_vol(now, quiet.quiet_volume) else None  # else somebody set it by hand
+            if play:
+                self.ha.media_call("media_player/media_play", entity)
+            if volume is not None:
+                self.ha.media_call("media_player/volume_set", entity, {"volume_level": volume})
+        except Exception as e:  # noqa: BLE001 - whatever it was, it is tried again
+            with self._lock:
+                self._crossing.pop(entity, None)
+            log.warning("could not restore a speaker: %s", type(e).__name__)
+            if not self._no_such_speaker(e):
+                self._restore_later(quiet, tries)
+                return
+        else:
+            self._repeat_asked(entity, "playing" if play else None, volume)
+        with self._lock:
+            self._drop_locked(quiet)
+
+    def _repeat_asked(self, entity: str, state: str | None, volume: float | None) -> None:
+        """The restore sent ``state`` and ``volume``. What a person asked for meanwhile may have come before it: that is sent again."""
+        with self._lock:
+            asked = self._crossing.pop(entity, [])
+            said_state = next((a for a, _ in reversed(asked) if a is not None), None) if state is not None else None
+            said_volume = next((v for _, v in reversed(asked) if v is not None), None) if volume is not None else None
+            if state is not None or volume is not None:
+                self._did_locked(entity, said_state or state, said_volume if said_volume is not None else volume)
+        try:
+            if said_state is not None and said_state != "playing":
+                self.ha.media_call("media_player/media_pause" if said_state == "paused" else "media_player/media_stop", entity)
+            if said_volume is not None:
+                self.ha.media_call("media_player/volume_set", entity, {"volume_level": said_volume})
+        except (HaError, AllowlistError, OSError) as e:
+            log.warning("could not repeat what was asked for: %s", type(e).__name__)
+
+    def _unexpired_locked(self, quiet: _Quiet | None) -> _Quiet | None:
+        """A book is not started again long after; the volume is owed for good. None when nothing is left."""
+        if quiet is not None and quiet.resume and self.clock().timestamp() - quiet.at > RESUME_WITHIN_S:
+            quiet.resume = False
+            self._note_locked(quiet.entity, False)
+            if quiet.settled:
+                self._drop_locked(quiet)
+                return None
+            self._persist_locked()
+        return quiet
+
+    @staticmethod
+    def _no_such_speaker(e: Exception) -> bool:
+        return isinstance(e, AllowlistError) or getattr(e, "status", None) == 404
+
+    @staticmethod
+    def _taken_over(quiet: _Quiet, state: Mapping[str, Any]) -> bool:
+        """The speaker is on another input, app or, for something paused, another track than the one we made quiet."""
+        attrs = _attrs(state)
+        for was, now in ((quiet.source, _norm_attr(attrs, "source")), (quiet.app_name, _norm_attr(attrs, "app_name"))):
+            if was and now and was != now:
+                return True
+        track = attrs.get("media_content_id")
+        return external_input(dict(state)) or bool(
+            quiet.resume and quiet.content_id and track and _stored_content_id(track) != quiet.content_id)
+
+    def _restore_later(self, quiet: _Quiet, tries: int) -> None:
+        def again() -> None:
+            with self._quiet_io_lock:
+                with self._lock:
+                    if self._quiet.get(quiet.entity) is not quiet or quiet.holders:
+                        return
+                self._restore(quiet, tries + 1)
+
+        if tries < len(RESTORE_RETRY_DELAYS_S):
+            with self._lock:
+                self._after_locked("restore", quiet.entity, RESTORE_RETRY_DELAYS_S[tries], again)
+
+    def restore_stale(self) -> None:
+        """At start: put back the speakers that were left quiet when the core last ended."""
+        path = self.quiet_state_path
+        if self.ha.dry_run or path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            left = [_Quiet(entity, _valid_vol(q["volume"]), _valid_vol(q["quiet_volume"]), q["resume"] is True, float(q["at"]),
+                           _stored_content_id(q["content_id"]), str(q["source"]), str(q["app_name"]))
+                    for entity, q in raw.items() if entity in self.config.speakers.values()]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("unreadable listening quiet state removed: %s", type(e).__name__)
+            path.unlink(missing_ok=True)
+            return
+        with self._quiet_io_lock:
+            with self._lock:
+                self._quiet.update({q.entity: q for q in left})
+                self._persist_locked()
+            for quiet in left:
+                self._restore(quiet)
+
+    def close_timers(self) -> None:
+        """The core ends. What is still quiet stays in the file for the next start."""
+        with self._lock:
+            for key_ in list(self._timers):
+                self._cancel_locked(*key_)

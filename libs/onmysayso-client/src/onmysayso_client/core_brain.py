@@ -114,6 +114,9 @@ class _CoreClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._turn_lock = asyncio.Lock()
+        self._listen_lock = asyncio.Lock()
+        self._listening = False
+        self.plays_here = False  # the core plays something in this room
         self._state_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._turn_q: asyncio.Queue[dict[str, Any] | None] | None = None
         self._active_turn_id: str | None = None
@@ -147,6 +150,7 @@ class _CoreClient:
         return self._last_turn_id
 
     async def close(self) -> None:
+        self._listening = self.plays_here = False
         ws = self._ws
         self._ws = None
         if ws is not None and not ws.closed:
@@ -346,6 +350,7 @@ class _CoreClient:
             running = data.get("running")
             if not isinstance(running, bool):
                 return False
+            self.plays_here = data.get("here") is True
             if self.last_flags is not None:
                 self.last_flags = (self.last_flags[0], running)
             if self._done_flags is not None:
@@ -592,6 +597,26 @@ class _CoreClient:
         except (aiohttp.ClientError, OSError, TimeoutError):
             await self.close()
 
+    async def send_listen_start(self, source: str = "wake") -> None:
+        async with self._listen_lock:
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                await asyncio.wait_for(ws.send_str(m.encode(m.ListenStart(source=source))), timeout=self._cfg.connect_timeout_s)
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+                log.warning("core listen.start failed acct=%s: %s", account_tag(self._account), type(exc).__name__)
+
+    async def send_listen_end(self) -> None:
+        async with self._listen_lock:
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                await asyncio.wait_for(ws.send_str(m.encode(m.ListenEnd())), timeout=self._cfg.connect_timeout_s)
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+                log.warning("core listen.end failed acct=%s: %s", account_tag(self._account), type(exc).__name__)
+
     async def send_check(self, turn_id: str, check: TurnCheck) -> None:
         ws = self._ws
         if ws is None or ws.closed:
@@ -652,6 +677,7 @@ class CoreBrain:
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
+        self._listen_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def sound_not_saved(self) -> bool:
@@ -732,6 +758,10 @@ class CoreBrain:
     def turn_flags(self, identity: str) -> tuple[bool, bool] | None:
         client = self._clients.get(identity.strip().lower())
         return client.last_flags if client is not None else (False, False)
+
+    def plays_here(self) -> bool:
+        """The core plays something in this room: a bare "stop" is about that, whoever says it."""
+        return any(c.plays_here for c in self._clients.values())
 
     def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
         return self._last_turns.get(identity.strip().lower())
@@ -823,6 +853,46 @@ class CoreBrain:
             await client.close()
             return ""
 
+    def _spawn_listen(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        task = loop.create_task(coro)
+        self._listen_tasks.add(task)
+        task.add_done_callback(self._listen_tasks.discard)
+
+    def listen_start(self, identity: str, source: str = "wake") -> None:
+        """Tell the core that this satellite started listening (fire-and-forget; never delays the wake)."""
+        if source in ("speaking", "speech", "followup"):
+            targets = [c for c in self._clients.values() if c._listening]
+            if targets:
+                for client in targets:
+                    self._spawn_listen(client.send_listen_start(source))
+                return
+            if source == "speaking":
+                return
+        key = identity.strip().lower()
+        client = self._clients.get(key)
+        if client is None or client._ws is None or client._ws.closed:
+            client = next((c for c in self._clients.values() if c._ws is not None and not c._ws.closed), None)
+        if client is None:
+            return
+        client._listening = True
+        self._spawn_listen(client.send_listen_start(source))
+
+    def listen_end(self, identity: str | None = None) -> None:
+        """Tell the core that listening ended on every client that started it."""
+        targets = [c for c in self._clients.values() if c._listening]
+        if not targets and identity is not None:
+            c = self._clients.get(identity.strip().lower())
+            if c is not None:
+                targets = [c]
+        for client in targets:
+            client._listening = False
+            self._spawn_listen(client.send_listen_end())
+
     async def late_check(self, turn_ref: tuple[str, str], check: TurnCheck) -> None:
         account_key, turn_id = turn_ref
         client = self._clients.get(account_key)
@@ -837,6 +907,11 @@ class CoreBrain:
             await client.close()
 
     async def close(self) -> None:
+        for task in list(self._listen_tasks):
+            task.cancel()
+        if self._listen_tasks:
+            await asyncio.gather(*list(self._listen_tasks), return_exceptions=True)
+            self._listen_tasks.clear()
         clients = list(self._clients.values())
         self._clients.clear()
         self._last_turns.clear()

@@ -64,10 +64,13 @@ class Block(enum.Enum):
 
 class MicGate:
     def __init__(self, spotter: WakeSpotter | None, is_speech: Callable[[bytes], bool], *, engaged: Callable[[], bool],
-                 on_wake: Callable[[], None] = lambda: None, clock: Callable[[], float] = time.monotonic) -> None:
+                 on_wake: Callable[[], None] = lambda: None, on_close: Callable[[], None] = lambda: None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         """``spotter`` None: no acoustic wake, the gate stands open (the core's transcript gate decides alone).
         ``engaged``: the core is in a conversation (its window is open, or it listens always)."""
-        self._spotter, self._is_speech, self._engaged, self._on_wake, self._clock = spotter, is_speech, engaged, on_wake, clock
+        self._spotter, self._is_speech, self._engaged, self._on_wake, self._on_close, self._clock = (
+            spotter, is_speech, engaged, on_wake, on_close, clock
+        )
         self._ring: deque[tuple[bytes, bool]] = deque(maxlen=int(max(LONG_PHRASE_S, *PHRASE_S.values()) * 1000) // FRAME_MS)
         self._carry = b""
         self._open = spotter is None
@@ -131,6 +134,7 @@ class MicGate:
         if self._spotter is not None and self._open:
             self._open = self._held = False
             self._forget()
+            self._on_close()
 
     def interrupt(self) -> None:
         """The microphone went away: whatever was being said ends here."""

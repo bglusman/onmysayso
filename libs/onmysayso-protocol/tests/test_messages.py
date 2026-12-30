@@ -36,6 +36,9 @@ def test_every_message_survives_encode_then_parse():
               m.SpeakerIdentify("@alice:example.org", "account", score=None),
               m.SpeakerCheck("t4", "@alice:example.org", score=0.12, mixed=False),
               m.SpeakerCheck("t5", "@alice:example.org", score=None, mixed=True),
+              m.ListenStart(), m.ListenStart("wake"), m.ListenStart("button"), m.ListenStart("followup"),
+              m.ListenStart("speaking"),
+              m.ListenEnd(),
               m.TurnEnd("t2"), m.TurnCancel(), m.TurnCancel("t2")]
     server = [m.HelloOk(1, "s1", "normal", False, False, user="Alice", limits={"max_text_chars": 2000}),
               m.HelloOk(1, "s2", "normal", True, False),
@@ -109,6 +112,10 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","check":{"score":2.0,"mixed":false}}}',
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","check":{"score":0.5,"mixed":1}}}',
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","speaker":{"account":"@a:b","account":"@c:d"}}',
+    '{"type":"listen.start","source":"invalid"}',
+    '{"type":"listen.start","source":123}',
+    '{"type":"listen.start","source":"wake","source":"button"}',
+    '{"type":"listen.end","x":1,"x":2}',
 ])
 def test_malformed_client_messages_are_rejected(raw):
     with pytest.raises(m.ProtocolError) as e:

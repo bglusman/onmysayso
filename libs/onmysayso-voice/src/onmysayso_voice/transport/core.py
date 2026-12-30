@@ -33,7 +33,7 @@ from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER,
                                                      early_sentence, is_continue, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
-from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, _closer_core
+from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, says_stop
 
 log = logging.getLogger("onmysayso_voice.transport")
 _CLOCK_DOMAIN = uuid.uuid4().hex  # one process lifetime, so restarts cannot be mixed in reports
@@ -50,6 +50,7 @@ BARGE_PAUSE_MAX_S = 3.0  # a reply that fell silent for somebody goes on after t
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
 REST_NOISES, REST_MAX_S = 3, 15.0  # it is not waited for longer than this, whatever noise there is
 REST_WINDOW_S = 2.0  # a conversation that ran out while a sentence waited for its rest stays open this long for it
+HEARING_MS = 150  # shorter than this it may be a knock
 STILL_RUNNING = "I stopped listening, but a program is still running."
 STILL_RUNNING_MANY = "I stopped listening, but programs are still running."
 MAX_JOINED_BYTES = 30 * 2 * SAMPLE_RATE  # halves of a sentence are joined up to about half a minute
@@ -487,6 +488,7 @@ class VoiceCore:
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
         # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is,
         # ("holding", "start" | "end") while what was said is transcribed and, if unfinished, waits for its rest,
+        # ("hearing", "start" | "end") while somebody speaks into an open microphone,
         # ("overlap", why) when it is decided whether speech over a reply stops it. Never any text.
         self._on_event = on_event
         self._rest_min_score = rest_min_score
@@ -546,6 +548,7 @@ class VoiceCore:
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
+        self._hears: set[str] = set()
         self._more_to_hear: dict[str, Callable[[], bool]] = {}  # by identity: is that speaker talking, or an utterance of theirs waiting?
         self._speakers: dict[str, Speaker] = {}  # lower-cased identity -> speaker, for who is in the call now
         self._transport: Transport | None = None
@@ -675,6 +678,10 @@ class VoiceCore:
         """Held by whatever is speaking."""
         return self._floor
 
+    def hears(self, identity: str) -> bool:
+        """``identity`` speaks into an open microphone right now."""
+        return identity.lower() in self._hears
+
     def has_more_to_hear(self, identity: str) -> bool:
         """``identity`` is talking, or has said something this call has not answered yet, after the turn being handled."""
         check = self._more_to_hear.get(identity.lower())
@@ -796,7 +803,15 @@ class VoiceCore:
         bg_tasks: set[asyncio.Task[None]] = set()
         worker = asyncio.create_task(self._work(transport, who, queue, bg_tasks))
 
-        in_speech = False  # the segmenter was in speech on the previous frame
+        in_speech = hears = False  # the segmenter was in speech on the previous frame; ... for long enough to be speech
+
+        def hearing(now: bool) -> None:
+            nonlocal hears
+            if now != hears:
+                hears = now
+                (self._hears.add if now else self._hears.discard)(who.identity.lower())
+                self._tell("hearing", "start" if now else "end")
+
         ov = _Overlap()
         checks: set[asyncio.Task[None]] = set()  # word checks running, beside the worker (it may be speaking the very reply)
         last_vet: asyncio.Task[None] | None = None
@@ -887,6 +902,7 @@ class VoiceCore:
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
                     seg.reset()
+                    hearing(False)
                     ov, voice.ms = _Overlap(), 0
                     continue
                 played_ms = self._played_ms(loop_now)
@@ -903,6 +919,7 @@ class VoiceCore:
                     if not in_speech and played_ms is not None:
                         ov.began = self._spoken
                 in_speech = seg.speaking
+                hearing(in_speech and (hears or seg.speech_ms >= HEARING_MS))
                 speech_ms = max([seg.speech_ms, *seg.finished_speech_ms])
                 cutting = played_ms is not None and self._policy.barge_in(
                     who, playing=True, speaking=seg.speaking or bool(done), speech_ms=speech_ms, played_ms=played_ms)
@@ -941,6 +958,7 @@ class VoiceCore:
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         finally:
+            hearing(False)
             if callable(close_seg := getattr(seg, "close", None)):
                 close_seg()
             for c in (waiting := [*checks, *([pause] if pause is not None else [])]):
@@ -1300,7 +1318,10 @@ class VoiceCore:
         known: KnownBy | None = None
         picked = False
         has_flags = getattr(self._brain, "turn_flags", None) is not None
-        maybe_stop = not engaged and self._gate.window_open(room_who.identity) and _closer_core(text) == "stop" and has_flags
+        # Something plays in this room: anybody may stop it, so it does not matter that a "stop" is too short to tell whose it is.
+        here = callable(plays := getattr(self._brain, "plays_here", None)) and bool(plays())
+        maybe_stop = not engaged and self._gate.window_open(room_who.identity) and says_stop(text) and (has_flags or here)
+        woke = self._gate.just_woke(room_who.identity)
 
         def flagged(identity: str) -> bool:
             return (got := self._turn_flags(identity)) is not None and any(got)
@@ -1314,7 +1335,7 @@ class VoiceCore:
             room_flagged or any(flagged(s.identity) for k, s in self._speakers.items() if k != room_who.identity.lower())
         )
         picked_who = room_who
-        if maybe_stop and self._person_picker is not None and any_flagged:
+        if maybe_stop and self._person_picker is not None and (any_flagged or here):
             picked_who, known, dropped = await self._pick_person(utt, text, defer=True)
             picked = True
             if dropped:
@@ -1345,6 +1366,8 @@ class VoiceCore:
             stop_core = True
         else:
             stop_core = False
+        if maybe_stop and here and not stop_core and not has_program(picked_who.identity):  # else it would end that program, unsure
+            stop_core = True
         verdict = self._gate.admit(room_who.identity, text, utt, engaged=engaged or stop_core)
         if verdict.action == "drop":
             if picked:
@@ -1428,7 +1451,7 @@ class VoiceCore:
             if self._reply_target is not None:
                 kwargs["reply_max_words"] = self._reply_detail if detail else self._reply_target
         if getattr(self._brain, "accepts_turn_source", False):  # a wake word, or follow-up listening with none
-            if not (engaged or held_go_on) and (src := getattr(transport, "turn_source", None) or verdict.kind) in ("wake", "followup"):
+            if not (engaged or held_go_on) and (src := getattr(transport, "turn_source", None) or ("wake" if stop_core and woke else verdict.kind)) in ("wake", "followup"):
                 kwargs["turn_source"] = src
         early: _EarlyReply | None = None
         stream = self._stream_first and getattr(self._brain, "accepts_stream", False)

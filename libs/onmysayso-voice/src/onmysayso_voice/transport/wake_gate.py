@@ -158,6 +158,11 @@ def is_closer(text: str) -> bool:
     return _closer_core(text) in _CLOSERS
 
 
+def says_stop(text: str) -> bool:
+    """A bare "stop", with a little politeness around it."""
+    return _closer_core(text) == "stop"
+
+
 Action = Literal["pass", "drop", "ack", "closed"]
 
 
@@ -194,6 +199,10 @@ class WakeGate:
 
     def window_open(self, identity: str) -> bool:
         return self._open_until.get(identity, 0.0) > self._clock()
+
+    def just_woke(self, identity: str) -> bool:
+        """What ``identity`` says next is the first thing after a bare wake word."""
+        return identity in self._after_bare_wake
 
     def set_mode(self, mode: str, *, identity: str | None = None) -> None:
         """Change the mode for the rest of this call. Going to ``wake_word`` counts as a wake by ``identity`` (the
@@ -263,7 +272,7 @@ class WakeGate:
         match = self._detector.detect(text, pcm)
         if match is not None:
             self.counts["wakes"] += 1
-            if match.command and is_closer(match.command) and _closer_core(match.command) != "stop":
+            if match.command and is_closer(match.command) and not says_stop(match.command):
                 # "Librarian, that's all": the phrase plus a goodbye ends the conversation. A bare "stop" after the
                 # phrase still goes to the core, where it stops a game or an answer.
                 self._open_until.pop(identity, None)

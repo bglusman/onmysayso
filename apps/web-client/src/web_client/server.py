@@ -190,8 +190,8 @@ class Connection:
         async with self.lock:
             await self._send({"type": "websocket.send", "text": m.encode(msg)})
 
-    async def send_stoppable(self, running: bool) -> None:
-        await self.send_msg(m.ProgramState(running=running))
+    async def send_stoppable(self, running: bool, here: bool) -> None:
+        await self.send_msg(m.ProgramState(running=running, here=here))
 
     async def send_bytes(self, data: bytes) -> None:
         async with self.lock:
@@ -340,6 +340,13 @@ class Connection:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             else:
                 await self.cfg.brain.on_speaker_message(self.device, self, msg)
+        elif isinstance(msg, (m.ListenStart, m.ListenEnd)):
+            if self.device is None or not self.device.gateway:
+                await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
+            elif isinstance(msg, m.ListenStart) and self.cfg.brain is not None and hasattr(self.cfg.brain, "on_listen_start"):
+                await self.cfg.brain.on_listen_start(self.device, self, msg.source)
+            elif isinstance(msg, m.ListenEnd) and self.cfg.brain is not None and hasattr(self.cfg.brain, "on_listen_end"):
+                await self.cfg.brain.on_listen_end(self.device, self)
         else:
             await self.error("bad_message", "hello is only valid once", turn_id=None)
 
@@ -413,6 +420,10 @@ class Connection:
         if turn.n_bytes == 0:
             await self.error("no_audio", "the turn had no audio", turn_id=turn.turn_id)
             await self.send_msg(m.ReplyDone(turn.turn_id, "error"))
+            if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_listen_end"):
+                await self.cfg.brain.on_listen_end(self.device, self)
+            if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_turn_done"):
+                await self.cfg.brain.on_turn_done(self.device, self)
             return
         self.start_reply(
             turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True, speaker=turn.speaker
@@ -571,13 +582,16 @@ class Connection:
             acct = speaker.account if speaker is not None else None
             tf = getattr(self.cfg.brain, "take_turn_flags", None)
             ga, pr = tf(acct, turn_id) if tf else (False, False)
+            is_ignored = bool(take_ignored and take_ignored(acct, turn_id))
             await self.send_msg(m.ReplyDone(
                 turn_id, "complete",
                 verbatim=True if verbatim and verbatim(acct, turn_id) else None,
                 routed=take_routed(acct, turn_id) if take_routed else None,
-                ignored=True if take_ignored and take_ignored(acct, turn_id) else None,
+                ignored=True if is_ignored else None,
                 game_active=bool(ga), program_running=bool(pr),
             ))
+            if is_ignored and hasattr(self.cfg.brain, "on_listen_end"):
+                await self.cfg.brain.on_listen_end(self.device, self)
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket

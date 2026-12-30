@@ -1650,3 +1650,47 @@ def test_engaged_stop_runs_admit_before_picker():
 
     run(drive(core, t, script))
 
+
+
+@pytest.mark.parametrize("flags,picked,forwards", [
+    ({}, TEEN, True),  # nothing runs for anybody: it is about what plays here
+    ({TEEN.identity: (False, True)}, GUEST, True),
+    ({TEEN.identity: (False, True), ADULT.identity: (False, True)}, GUEST, True),
+    ({TEEN.identity: (False, True), ADULT.identity: (False, True)}, TEEN, False),  # it would end a program of somebody we only guess
+])
+def test_a_stop_too_short_to_know_whose_it_is_still_stops_what_plays_in_the_room(flags, picked, forwards):
+    brain = _PerPersonFlagBrain(flags)
+    brain.plays_here = lambda: True
+    picker = _DetailedPicker(picked.identity, known_by=KnownBy("none", why="too_short"), certain=False, ceiling=Tier.RESTRICTED)
+    t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("okay stop"), synthesizer=tts, brain=brain, guard_s=0, wake_gate=gate, person_picker=picker)
+
+    async def script():
+        for s in (ADULT, TEEN, GUEST):
+            t.add_speaker(s)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        await speak(t, ADULT)
+        assert [text for _, text in brain.calls] == (["okay stop"] if forwards else [])
+        assert not gate.window_open(ADULT.identity)
+
+    run(drive(core, t, script))
+
+
+def test_it_says_when_somebody_speaks_and_when_they_have_finished():
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=StubSynthesizer(), brain=StubBrain("ok"), guard_s=0)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.05)
+        for piece in (*[pcm(20, 20)] * 10, *[pcm(20, 8000)] * 30, *[pcm(20, 20)] * 45):  # as a microphone gives it
+            t.feed(ADULT.identity, piece)
+        await asyncio.sleep(0.05)
+
+    run(drive(core, t, script))
+    assert [d for ev, d in events if ev == "hearing"] == ["start", "end"]
+    assert events.index(("hearing", "end")) < events.index(("turn", "start"))
+    assert not core.hears(ADULT.identity)

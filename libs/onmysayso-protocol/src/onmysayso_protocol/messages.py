@@ -31,6 +31,7 @@ SPEAKER_METHODS = ("account", "voice", "both")
 SPEAKER_STATES = ("identified", "unknown")
 LISTENING_MODES = ("wake_word", "always")
 TURN_SOURCES = ("wake", "followup")
+LISTEN_SOURCES = ("wake", "button", "followup", "speech", "speaking")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
@@ -304,6 +305,19 @@ class SpeakerCheck:
 
 
 @dataclass(frozen=True)
+class ListenStart:
+    """The satellite started listening (wake word, button press, or follow-up window). Carries nothing that was said."""
+    source: str | None = None
+    type: str = "listen.start"
+
+
+@dataclass(frozen=True)
+class ListenEnd:
+    """The satellite stopped listening for this turn or follow-up window. Carries nothing that was said."""
+    type: str = "listen.end"
+
+
+@dataclass(frozen=True)
 class TurnEnd:
     turn_id: str
     type: str = "turn.end"
@@ -419,8 +433,10 @@ class PlaybackState:
 
 @dataclass(frozen=True)
 class ProgramState:
-    """Whether a background program or learning mode is running for this connection (``program_running``)."""
+    """What a bare "stop" would be about: a background program or learning mode of this connection (``program_running``), and
+    ``here``: something that the core plays in this room, which is anybody's to stop."""
     running: bool
+    here: bool | None = None
     type: str = "program.state"
 
 
@@ -433,7 +449,7 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
                  | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | Error)
 
@@ -468,10 +484,12 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                            "method": _enum("method", SPEAKER_METHODS)}),
     "speaker.check": (SpeakerCheck, {"turn_id": _ident_check("turn_id"), "account": _account,
                                      "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
+    "listen.start": (ListenStart, {"source": _opt(_enum("source", LISTEN_SOURCES))}),
+    "listen.end": (ListenEnd, {}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "playback.state": (PlaybackState, {"on": _bool("on")}),
-    "program.state": (ProgramState, {"running": _bool("running")}),
+    "program.state": (ProgramState, {"running": _bool("running"), "here": _opt(_bool("here"))}),
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,

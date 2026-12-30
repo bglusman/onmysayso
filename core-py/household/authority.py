@@ -454,10 +454,12 @@ def dispatch_tool(
     decision: TurnDecision,
     still_valid: Callable[[], bool] = _always_valid,
     retry_on_miss: bool = True,
+    anybody: bool = False,
 ) -> str:
     """Run one call through the checks and see that its result says what happened: a refusal or an error of a call that is
-    there to change something is a ``Failed``, and one that only looks can fail to change nothing."""
-    out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss)
+    there to change something is a ``Failed``, and one that only looks can fail to change nothing.
+    ``anybody``: a "stop" for what plays in this room needs no rights: a word that short rarely tells whose voice it is."""
+    out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss, anybody=anybody)
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
         if isinstance(out, Failed):
@@ -480,6 +482,7 @@ def _checked_dispatch(
     decision: TurnDecision,
     still_valid: Callable[[], bool],
     retry_on_miss: bool = True,
+    anybody: bool = False,
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
@@ -507,7 +510,7 @@ def _checked_dispatch(
             return "refused: speaker identity was withdrawn"
         return listening.run(args)
     if name == MEDIA_TOOL:
-        if not decision.allows(cap_for_tool(name)):
+        if not decision.allows(cap_for_tool(name)) and not (anybody and args.get("action") == "stop"):
             return f"refused: {name} is not permitted for this turn"
         if decision.private_turn:
             return Failed("refused: speaker media is not available on a private or off-the-record turn",

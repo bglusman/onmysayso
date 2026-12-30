@@ -34,8 +34,9 @@ def test_every_spec_example_parses():
 def test_every_message_type_has_an_example():
     seen = {check(d, raw).type for d, raw in examples(SPEC.read_text())}
     wire = {c.__dataclass_fields__["type"].default for c in
-            (m.Hello, m.TurnStart, m.TurnEnd, m.TurnCancel, m.HelloOk, m.Mode, m.TranscriptPartial,
-             m.TranscriptFinal, m.ReplyText, m.ReplyAudio, m.ReplyDone, m.Notify, m.ListeningMode, m.Error)}
+            (m.Hello, m.TurnStart, m.TurnEnd, m.TurnCancel, m.ListenStart, m.ListenEnd, m.HelloOk, m.Mode,
+             m.TranscriptPartial, m.TranscriptFinal, m.ReplyText, m.ReplyAudio, m.ReplyDone, m.Notify,
+             m.ListeningMode, m.ProgramState, m.Error)}
     assert wire - seen == set()
 
 

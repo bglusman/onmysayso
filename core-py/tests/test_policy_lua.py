@@ -425,6 +425,12 @@ def test_startup_rejects_syntax_bytecode_missing_decide_and_bad_init(tmp_path: P
         build_household_config(hh_cfg)
 
 
+def _listening_media_facts() -> Any:
+    from onmysayso_tools.media import ListeningMediaFacts
+
+    return ListeningMediaFacts(kind="music", room="living room", source="wake")
+
+
 _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("turn_access", TurnAccessFacts(
         ceiling="shared", device_user=None, is_gateway=False, mode="normal", guest_hint=True,
@@ -464,6 +470,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
         save_requests=True, has_trace=True, history_all_storable=True, history_traceable_all=True,
     )),
     ("ask_first", AskFirstFacts(enabled=True, in_activity=False, wondering=True, asked_previously=False)),
+    ("listening_media", _listening_media_facts()),
 ]
 
 
@@ -480,7 +487,8 @@ def test_delegate_builtin_round_trips_null_fields_for_every_decision(
     decision_name: str, facts: Any, lua_src: str,
 ) -> None:
     dispatcher = _dispatcher(lua_src, decision=decision_name, delegates=("builtin",))
-    assert dispatcher.decide(decision_name, facts) == decide(decision_name, facts)  # type: ignore[arg-type]
+    expected = PolicyDispatcher().decide(decision_name, facts) if decision_name not in pe._SCHEMAS else decide(decision_name, facts)  # type: ignore[arg-type]
+    assert dispatcher.decide(decision_name, facts) == expected  # type: ignore[arg-type]
 
 
 def test_lua_null_outcome_field_survives_while_missing_required_field_fails_closed() -> None:
@@ -549,7 +557,7 @@ def test_omitting_any_nullable_outcome_field_fails_closed() -> None:
     sample_facts = {name: facts for name, facts in _ROUND_TRIP_CASES}
     checked = 0
     for name in sorted(DECISION_NAMES):
-        spec = pe._SCHEMAS[name]  # type: ignore[index]
+        spec = pe._ALL_SCHEMAS[name]
         nullable = [k for k, v in spec.out_fields.items() if v in ("bool?", "str?")]
         for field in nullable:
             checked += 1

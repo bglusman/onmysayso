@@ -13,7 +13,7 @@ from onmysayso_voice.speakerid.access import Cap, DeviceProfile
 
 from household.authority import ProfileName
 from household.decisions import (
-    AskFirstFacts, AskFirstResult, DecisionFacts, DecisionName, DecisionResult, DecisionResults, DecisionStatus,
+    AskFirstFacts, AskFirstResult, DecisionName, DecisionResult, DecisionStatus,
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
     ModelRouteOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome, decide, decide_model_route,
@@ -23,7 +23,7 @@ from household.decisions import (
 log = logging.getLogger(__name__)
 PlainDict = dict[str, Any]
 DelegateFn = Callable[[str, PlainDict | None], PlainDict]
-FieldSpec = Literal["bool", "bool?", "str", "str?", "caps"] | frozenset[str]
+FieldSpec = Literal["bool", "bool?", "int", "str", "str?", "caps"] | frozenset[str]
 
 _CAPS_BY_NAME: dict[str, Cap] = {c.name.lower(): c for c in Cap if c.name}
 _VOCABS: dict[str, frozenset[str]] = {
@@ -74,6 +74,7 @@ class _DecisionSchema:
     out_type: type[Any] | None
     out_fields: Mapping[str, FieldSpec]
     fallback: Callable[[Any], Any]
+    builtin: Callable[[Any], Any] | None = None
 
 
 def _field_spec(name: str, hint: Any) -> FieldSpec:
@@ -88,6 +89,8 @@ def _field_spec(name: str, hint: Any) -> FieldSpec:
         return "bool"
     if hint is int and name in ("caps", "speaker_caps"):
         return "caps"
+    if hint is int:
+        return "int"
     if hint is str:
         return _VOCABS.get(name, "str")
     raise TypeError(f"unsupported schema field {name}: {hint!r}")
@@ -165,6 +168,9 @@ def _decode(raw: PlainDict, schema: Mapping[str, FieldSpec], *, allow_missing_nu
         v = raw[k]
         if spec == "caps":
             v = _decode_caps(v)
+        elif spec == "int":
+            if type(v) is not int:
+                raise TypeError(f"{k} must be int")
         elif spec in ("bool", "str"):
             if type(v) is not (bool if spec == "bool" else str):
                 raise TypeError(f"{k} must be {spec}")
@@ -210,13 +216,28 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
 }
 
 
+def _register_extra_decisions() -> dict[str, _DecisionSchema]:
+    """Load tool-owned policy decisions generically so the core policy engine names no skill."""
+    from onmysayso_tools.tools import tool_decisions
+
+    out: dict[str, _DecisionSchema] = {}
+    for td in tool_decisions():
+        out[td.name] = _DecisionSchema(
+            td.facts_type, _fields_for(td.facts_type), td.out_type, _fields_for(td.out_type), td.fallback, builtin=td.builtin,
+        )
+    return out
+
+
+_ALL_SCHEMAS: dict[str, _DecisionSchema] = {**_SCHEMAS, **_register_extra_decisions()}
+
+
 def _encode_outcome(spec: _DecisionSchema, outcome: Any) -> PlainDict:
     return {"mode": outcome} if spec.out_type is None else _encode(outcome, spec.out_fields)
 
 
-def _validate_result(name: DecisionName, raw: Any) -> DecisionResult[Any]:
+def _validate_result(name: str, raw: Any) -> DecisionResult[Any]:
     """Shape, types and vocabularies only: which answers are allowed is the household's policy, not a ceiling set here."""
-    spec, plain = _SCHEMAS[name], _plain_map(raw)
+    spec, plain = _ALL_SCHEMAS[name], _plain_map(raw)
     status = plain.get("status", DecisionStatus.DECIDED.value)
     if type(status) is not str or status not in (DecisionStatus.DECIDED.value, DecisionStatus.NEEDS_CONFIRMATION.value):
         raise ValueError("invalid decision status")
@@ -257,15 +278,17 @@ class BuiltinPolicyEngine:
     def compile(self, source: str, *, name: str, limits: PolicyLimits) -> CompiledPolicy:
         del source, limits
         decision_name = cast(DecisionName, name)
-        spec = _SCHEMAS.get(decision_name)
+        spec = _ALL_SCHEMAS.get(decision_name)
         if spec is None:
             raise ValueError(f"unknown decision {name!r}")
 
         def _run(facts: PlainDict, delegate: DelegateFn) -> PlainDict:
             typed = spec.facts_type(**_decode(_plain_map(facts), spec.in_fields, allow_missing_nullable=True))
-            if decision_name == "model_route":
+            if spec.builtin is not None:
+                res: DecisionResult[Any] = DecisionResult(status=DecisionStatus.DECIDED, value=spec.builtin(typed))
+            elif decision_name == "model_route":
                 assert isinstance(typed, ModelRouteFacts)
-                res: DecisionResult[Any] = decide_model_route(
+                res = decide_model_route(
                     typed,
                     hosted_fn=lambda hf: _validate_result(
                         "hosted_allowed", delegate("hosted_allowed", _encode(hf, _SCHEMAS["hosted_allowed"].in_fields))
@@ -286,26 +309,26 @@ class _BuiltinError(BaseException):
         self.cause = cause
 
 
-DECISION_NAMES: frozenset[str] = frozenset(_SCHEMAS)
+DECISION_NAMES: frozenset[str] = frozenset(_ALL_SCHEMAS)
 
 
 def validate_policies(
     policies: Mapping[str, PolicySpec] | None,
     *,
     available_engines: Collection[str] = ("builtin",),
-) -> dict[DecisionName, PolicySpec]:
+) -> dict[str, PolicySpec]:
     """Validate decision names, engine availability, delegate targets, and delegation cycles."""
     raw = policies or {}
     if unknown := set(raw) - DECISION_NAMES:
         raise ValueError(f"unknown decision(s): {sorted(unknown)}")
     engines = set(available_engines) | {"builtin"}
-    resolved: dict[DecisionName, PolicySpec] = {name: raw.get(name, PolicySpec()) for name in _SCHEMAS}
+    resolved: dict[str, PolicySpec] = {name: raw.get(name, PolicySpec()) for name in _ALL_SCHEMAS}
     edges: dict[str, tuple[str, ...]] = {}
     for name, spec in resolved.items():
         if spec.engine not in engines:
             raise ValueError(f"unknown engine {spec.engine!r} for {name!r} (not available)")
         for target in spec.delegates:
-            if target != "builtin" and target not in _SCHEMAS:
+            if target != "builtin" and target not in _ALL_SCHEMAS:
                 raise ValueError(f"unknown delegate target {target!r} in {name!r}")
         if spec.engine == "builtin":
             edges[name] = ("hosted_allowed",) if name == "model_route" else ()
@@ -334,21 +357,24 @@ class PolicyDispatcher:
             for name, spec in self._policies.items() if spec.engine != "builtin"
         }
 
-    def _run_builtin(self, name: DecisionName, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
+    def _run_builtin(self, name: str, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
+        spec = _ALL_SCHEMAS[name]
+        if spec.builtin is not None:
+            return DecisionResult(status=DecisionStatus.DECIDED, value=spec.builtin(facts))
         if name == "model_route":
             assert isinstance(facts, ModelRouteFacts)
             return decide_model_route(
                 facts, hosted_fn=lambda hf: self._decide_checked("hosted_allowed", hf, depth=depth + 1, active=active | {name})
             )
-        return decide(name, facts)
+        return decide(cast(DecisionName, name), facts)
 
-    def _run_builtin_propagating(self, name: DecisionName, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
+    def _run_builtin_propagating(self, name: str, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
         try:
             return self._run_builtin(name, facts, depth=depth, active=active)
         except Exception as exc:
             raise _BuiltinError(exc) from exc
 
-    def _make_delegate(self, *, current: DecisionName, current_facts: Any, current_plain: PlainDict,
+    def _make_delegate(self, *, current: str, current_facts: Any, current_plain: PlainDict,
                        allowed: frozenset[str], depth: int, active: frozenset[str]) -> DelegateFn:
         def overridden(override: PlainDict, schema: Mapping[str, FieldSpec]) -> PlainDict:
             # Lua cannot hold nil in a table: a left-out nullable fact keeps its current value; `null` clears it.
@@ -364,17 +390,16 @@ class PolicyDispatcher:
                 raise ValueError(f"undeclared delegate target {target!r}")
             try:
                 if target == "builtin":
-                    typed = current_facts if override is None else _SCHEMAS[current].facts_type(
-                        **overridden(override, _SCHEMAS[current].in_fields))
+                    typed = current_facts if override is None else _ALL_SCHEMAS[current].facts_type(
+                        **overridden(override, _ALL_SCHEMAS[current].in_fields))
                     run = self._run_builtin_propagating if override is None else self._run_builtin
-                    return _encode_outcome(_SCHEMAS[current], unwrap_decision(run(current, typed, depth=depth, active=active)))
+                    return _encode_outcome(_ALL_SCHEMAS[current], unwrap_decision(run(current, typed, depth=depth, active=active)))
                 if target in active:
                     raise ValueError(f"delegation cycle involving {target!r}")
-                target_name = cast(DecisionName, target)
-                schema = _SCHEMAS[target_name]
+                schema = _ALL_SCHEMAS[target]
                 sub_typed = schema.facts_type(**(_decode(current_plain, schema.in_fields) if override is None
                                                  else overridden(override, schema.in_fields)))
-                res = self._decide_checked(target_name, sub_typed, depth=depth + 1, active=active | {target_name})
+                res = self._decide_checked(target, sub_typed, depth=depth + 1, active=active | {target})
             except _BuiltinError as exc:
                 if override is not None and isinstance(exc.cause, (ValueError, TypeError)):
                     raise exc.cause from exc
@@ -386,8 +411,8 @@ class PolicyDispatcher:
 
         return delegate
 
-    def _decide_checked(self, name: DecisionName, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
-        spec, policy_spec = _SCHEMAS[name], self._policies[name]
+    def _decide_checked(self, name: str, facts: Any, *, depth: int, active: frozenset[str]) -> DecisionResult[Any]:
+        spec, policy_spec = _ALL_SCHEMAS[name], self._policies[name]
         if policy_spec.engine == "builtin":
             if depth > 0:
                 return self._run_builtin_propagating(name, facts, depth=depth, active=active)
@@ -417,10 +442,12 @@ class PolicyDispatcher:
     def decide(self, name: Literal["memory_keep"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
     @overload
     def decide(self, name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
+    @overload
+    def decide(self, name: str, facts: Any) -> DecisionResult[Any]: ...
 
-    def decide(self, name: DecisionName, facts: DecisionFacts) -> DecisionResults:
+    def decide(self, name: str, facts: Any) -> DecisionResult[Any]:
         """Dispatch one named policy decision, failing closed on error or invalid non-builtin output."""
-        spec = _SCHEMAS.get(name)
+        spec = _ALL_SCHEMAS.get(name)
         if spec is None:
             raise ValueError(f"unknown decision {name!r}")
         if not isinstance(facts, spec.facts_type):

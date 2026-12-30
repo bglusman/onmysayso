@@ -17,6 +17,7 @@ never printed. The URL defaults to http://homeassistant.local:8123 (``HOME_ASSIS
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -254,6 +255,8 @@ class HaClient:
                           unsure=method == "POST" and e.code == 504, status=e.code) from e
         except (urllib.error.URLError, TimeoutError) as e:
             raise HaError(f"{method} {path}: {e}", _unreachable(e), unsure=method == "POST" and _slow(e)) from e
+        except (OSError, http.client.HTTPException, ValueError) as e:  # sent, and the answer was cut off or made no sense
+            raise HaError(f"{method} {path}: {type(e).__name__}", "Home Assistant's answer was cut off", unsure=method == "POST") from e
 
     def _curl(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
         """The same request through /usr/bin/curl. The URL, token and body go in a config on stdin, never in argv."""
@@ -266,7 +269,10 @@ class HaClient:
         if not 200 <= code < 300:
             raise HaError(f"{method} {path}: http {code}", http_reason("Home Assistant", code, out), unsure=method == "POST" and code == 504,
                           status=code)
-        return json.loads(out) if out.strip() else None
+        try:
+            return json.loads(out) if out.strip() else None
+        except ValueError as e:
+            raise HaError(f"{method} {path}: not JSON", "Home Assistant's answer was cut off", unsure=method == "POST") from e
 
     def state(self, entity_id: str) -> dict[str, Any]:
         """Read-only GET of one entity's state."""

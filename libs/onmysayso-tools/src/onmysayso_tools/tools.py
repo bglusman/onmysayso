@@ -446,6 +446,38 @@ def offered(private: bool, child: bool = False) -> list[Tool]:
     return [t for t in TOOLS if not ((private or child) and t.network)]
 
 
+@dataclass(frozen=True)
+class ToolDecision:
+    """A policy decision owned by a tool module, registered generically by the core policy engine."""
+
+    name: str
+    facts_type: type[Any]
+    out_type: type[Any]
+    builtin: Callable[[Any], Any]
+    fallback: Callable[[Any], Any]
+
+
+def tool_decisions() -> tuple[ToolDecision, ...]:
+    """Policy decisions defined by tools in this package."""
+    from onmysayso_tools.media import (
+        LISTENING_DECISION,
+        LISTENING_MEDIA_FALLBACK,
+        ListeningMediaFacts,
+        ListeningMediaOutcome,
+        decide_listening_media,
+    )
+
+    return (
+        ToolDecision(
+            name=LISTENING_DECISION,
+            facts_type=ListeningMediaFacts,
+            out_type=ListeningMediaOutcome,
+            builtin=decide_listening_media,
+            fallback=lambda _f: LISTENING_MEDIA_FALLBACK,
+        ),
+    )
+
+
 def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> str:
     """Run one tool call. Never raises: errors come back as text for the model to explain."""
     t = BY_NAME.get(name)
