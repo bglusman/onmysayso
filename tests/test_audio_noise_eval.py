@@ -212,7 +212,7 @@ def test_turn_cuts_through_real_mic_gate_and_segmenter() -> None:
         clean = np.concatenate([lead, body, tail])
         true_end_ms = mix.active_end_ms(mix.speech_active_mask(clean))
         audio = clean if extra_after_clean is None else clean + extra_after_clean
-        woke, cut, _ = harness._run_one_utterance(
+        woke, cut, _, _ = harness._run_one_utterance(
             mix.float_to_pcm16(audio), true_end_ms, models, early_tol_ms=150.0, late_tol_ms=300.0
         )
         return woke, cut
@@ -598,7 +598,7 @@ def test_slow_turn_detector_matches_live_paced_and_leaves_no_worker_threads() ->
     assert live_sil == 210  # answered at 180 ms, polled on next 30 ms frame (not 600 ms hang)
     assert _slow_worker_threads() == []
 
-    woke, cut, _ = harness._run_one_utterance(pcm, true_end_ms, models, early_tol_ms=150.0, late_tol_ms=300.0)
+    woke, cut, _, _ = harness._run_one_utterance(pcm, true_end_ms, models, early_tol_ms=150.0, late_tol_ms=300.0)
     assert (woke, cut) == (True, "on_time")
     assert recorded_end_sil == [live_sil]
     assert _slow_worker_threads() == []
@@ -841,3 +841,193 @@ def test_a_detector_slower_than_the_live_limit_stops_the_run() -> None:
     pcm = mix.float_to_pcm16(np.concatenate([body, tail]))
     with pytest.raises(harness.DetectorFailedError):
         harness._run_one_utterance(pcm, 650.0, models, early_tol_ms=150.0, late_tol_ms=300.0)
+
+
+# -- 9. Resampling overshoot scaling & TV noise mixing -------------------------------------------------------------
+
+
+def test_generate_scales_minor_overshoot_and_rejects_over_five_percent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # 1.0003 overshoot scales down to 0.99 and writes cleanly.
+    small = np.array([0.0, 1.0003, -0.5], dtype=np.float32)
+    scaled_small = generate.scale_minor_overshoot(small)
+    assert float(np.max(np.abs(scaled_small))) == pytest.approx(0.99, rel=1e-5)
+    mix.write_wav_16k(tmp_path / "small.wav", scaled_small)
+
+    # Just under 5% limit (1.049) also scales down to 0.99.
+    under = np.array([0.0, -1.049, 0.2], dtype=np.float32)
+    scaled_under = generate.scale_minor_overshoot(under)
+    assert float(np.max(np.abs(scaled_under))) == pytest.approx(0.99, rel=1e-5)
+
+    # Just past 5% limit (1.051) stays unscaled and raises ClippingError on write.
+    over = np.array([0.0, 1.051, -0.2], dtype=np.float32)
+    unchanged = generate.scale_minor_overshoot(over)
+    assert float(np.max(np.abs(unchanged))) == pytest.approx(1.051, rel=1e-5)
+    with pytest.raises(mix.ClippingError):
+        mix.float_to_pcm16(unchanged)
+
+    # End-to-end through _pcm_to_float_16k resampling path.
+    import soxr
+
+    monkeypatch.setattr(soxr, "resample", lambda _a, _sr_in, _sr_out: np.array([0.0, 1.0003, -0.3], dtype=np.float32))
+    pcm = mix.float_to_pcm16(_tone(0.1, amp=0.5))
+    out = generate._pcm_to_float_16k(pcm, rate=22050, width=2, channels=1)
+    assert float(np.max(np.abs(out))) == pytest.approx(0.99, rel=1e-5)
+
+
+def test_tv_mix_overlays_speech_6db_above_music_and_reports_noise_kind(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Orthogonal sine waves let us measure each component's exact RMS inside the mixed clip.
+    speech_bg = _tone(2.0, amp=0.3, hz=400.0)
+    music_bg = _tone(2.0, amp=0.4, hz=1000.0)
+    tv = harness.mix_tv_clip(speech_bg, music_bg, seed=3)
+
+    t = np.arange(tv.size, dtype=np.float64) / SAMPLE_RATE
+    # Phase-independent quadrature magnitude (slice_noise starts at a random offset).
+    sp_amp = float(np.hypot(np.mean(tv * np.sin(2.0 * np.pi * 400.0 * t)), np.mean(tv * np.cos(2.0 * np.pi * 400.0 * t))))
+    mu_amp = float(np.hypot(np.mean(tv * np.sin(2.0 * np.pi * 1000.0 * t)), np.mean(tv * np.cos(2.0 * np.pi * 1000.0 * t))))
+    diff_db = 20.0 * np.log10(sp_amp / mu_amp)
+    assert diff_db == pytest.approx(6.0, abs=0.05)
+
+    # CLI with --mix tv and labeled --noise-dir twice.
+    clean_dir = tmp_path / "clean"
+    sp_dir = tmp_path / "bg_speech"
+    mu_dir = tmp_path / "bg_music"
+    mix.write_wav_16k(clean_dir / "u1.wav", np.concatenate([_tone(0.15, amp=0.5), _tone(0.4, amp=0.2)]))
+    (clean_dir / generate.MANIFEST_NAME).write_text(
+        json.dumps({"file": "u1.wav", "text": "hey librarian hi"}) + "\n", encoding="utf-8"
+    )
+    mix.write_wav_16k(sp_dir / "sp.wav", speech_bg)
+    mix.write_wav_16k(mu_dir / "mu.wav", music_bg)
+    out_json = tmp_path / "tv.json"
+
+    rc_tv = harness.main(
+        [
+            "--clean-dir", str(clean_dir),
+            "--noise-dir", f"speech={sp_dir}",
+            "--noise-dir", f"music={mu_dir}",
+            "--mix", "tv",
+            "--snr", "clean", "10",
+            "--output-json", str(out_json),
+        ],
+        models=_fake_models(),
+    )
+    assert rc_tv == 0
+    md_tv = capsys.readouterr().out
+    data_tv = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "tv (speech +6 dB over music)" in md_tv
+    assert data_tv["noise_kind"] == "tv (speech +6 dB over music)"
+    assert str(sp_dir) not in md_tv and str(mu_dir) not in md_tv
+
+    # Existing single-folder --noise-dir still works and names the noise kind.
+    rc_single = harness.main(
+        ["--clean-dir", str(clean_dir), "--noise-dir", str(sp_dir), "--snr", "clean"],
+        models=_fake_models(),
+    )
+    assert rc_single == 0
+    assert "Noise: single" in capsys.readouterr().out
+
+    # Invalid combinations are rejected clearly.
+    rc_bad = harness.main(
+        ["--clean-dir", str(clean_dir), "--noise-dir", str(sp_dir), "--mix", "tv"],
+        models=_fake_models(),
+    )
+    assert rc_bad == 1
+    assert "--mix tv" in capsys.readouterr().err
+
+
+# -- 10. --tail-s background tail and median late delay ------------------------------------------------------------
+
+
+def test_tail_s_extends_background_and_reports_late_median_and_header(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_dir = tmp_path / "clean"
+    noise_dir = tmp_path / "noise"
+    utt_audio = np.concatenate([_tone(0.15, amp=0.5), _tone(0.4, amp=0.2)])
+    mix.write_wav_16k(clean_dir / "u1.wav", utt_audio)
+    (clean_dir / generate.MANIFEST_NAME).write_text(
+        json.dumps({"file": "u1.wav", "text": "hey librarian hi"}) + "\n", encoding="utf-8"
+    )
+    mix.write_wav_16k(noise_dir / "n.wav", _noise(2.0, amp=0.05, seed=11))
+
+    # Default --tail-s is 10; header names N explicitly.
+    out_json = tmp_path / "tail.json"
+    rc_default = harness.main(
+        [
+            "--clean-dir", str(clean_dir),
+            "--noise-dir", str(noise_dir),
+            "--snr", "clean",
+            "--output-json", str(out_json),
+        ],
+        models=_fake_models(),
+    )
+    assert rc_default == 0
+    md_default = capsys.readouterr().out
+    assert "Not within 10 s" in md_default
+    assert "On time" in md_default
+    assert "Late" in md_default
+    assert json.loads(out_json.read_text(encoding="utf-8"))["tail_s"] == 10.0
+
+    # Custom --tail-s 5 with a VAD that stays active for 3.0 s after speech end (past old 2 s tail):
+    # should be classified as "late" (NOT "not within 5 s") with median delay ~3.0 s!
+    class _LateVad:
+        def __init__(self, hold_frames: int) -> None:
+            self._energy = EnergyVad(rms=1500.0)
+            self._started = False
+            self._hold_left = hold_frames
+
+        def is_speech(self, pcm: bytes) -> bool:
+            if self._energy.is_speech(pcm):
+                self._started = True
+                return True
+            if self._started and self._hold_left > 0:
+                self._hold_left -= 1
+                return True
+            return False
+
+    late_models = harness.Models(
+        spotter_factory=lambda: _EnergySpotter(threshold=0.35),
+        vad_factory=lambda: _LateVad(hold_frames=100),  # 100 * 30 ms = 3.0 s extra speech-like noise
+        segmenter_factory=lambda vad: Segmenter(vad, hang_ms=600, min_ms=240, max_s=30.0),
+    )
+
+    res_late = asyncio.run(
+        harness.evaluate_conditions(
+            [harness.CleanUtterance(id="utt_00001", samples=utt_audio, expected_text="hey librarian hi")],
+            [_noise(2.0, amp=0.05, seed=11)],
+            late_models,
+            snrs=(None,),
+            tail_s=5.0,
+        )
+    )
+    cond = res_late.conditions[0]
+    assert cond.late_cuts == 1
+    assert cond.never_cuts == 0
+    assert cond.late_median_delay_s is not None
+    assert cond.late_median_delay_s == pytest.approx(3.0, abs=0.1)
+    md_late = harness.format_markdown(res_late)
+    assert "Not within 5 s" in md_late
+    assert f"{cond.late_median_delay_s:.2f} s" in md_late
+
+    # With tail_s=2.0 and 3.0 s of extra noise, it cannot finish within 2 s -> "not within 2 s" = 1.
+    res_short = asyncio.run(
+        harness.evaluate_conditions(
+            [harness.CleanUtterance(id="utt_00001", samples=utt_audio, expected_text="hey librarian hi")],
+            [_noise(2.0, amp=0.05, seed=11)],
+            late_models,
+            snrs=(None,),
+            tail_s=2.0,
+        )
+    )
+    assert res_short.conditions[0].never_cuts == 1
+    assert res_short.conditions[0].late_cuts == 0
+    assert "Not within 2 s" in harness.format_markdown(res_short)
+
+    # Invalid --tail-s is rejected clearly.
+    rc_bad_tail = harness.main(
+        ["--clean-dir", str(clean_dir), "--noise-dir", str(noise_dir), "--tail-s", "0"],
+        models=_fake_models(),
+    )
+    assert rc_bad_tail == 1
+    assert "--tail-s" in capsys.readouterr().err

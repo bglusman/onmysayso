@@ -30,6 +30,8 @@ from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer
 from onmysayso_voice.transport.types import SAMPLE_RATE
 
 DEFAULT_WAKE_PHRASE = "hey librarian"
+MAX_OVERSHOOT = 0.05
+RESAMPLE_TARGET_PEAK = 0.99
 # Made-up household commands only: no real names or household data.
 DEFAULT_COMMANDS: tuple[str, ...] = (
     "what time is it",
@@ -154,6 +156,16 @@ async def describe_tts(
     return [VoiceChoice(voice=None)]
 
 
+def scale_minor_overshoot(arr: np.ndarray) -> np.ndarray:
+    """Scale a small overshoot (up to 5% above full scale) down to 0.99; larger peaks stay errors."""
+    if arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if 1.0 < peak <= 1.0 + MAX_OVERSHOOT:
+        return (arr * np.float32(RESAMPLE_TARGET_PEAK / peak)).astype(np.float32)
+    return arr
+
+
 def _pcm_to_float_16k(pcm: bytes, *, rate: int, width: int, channels: int) -> np.ndarray:
     if width != 2:
         raise WyomingError(f"unsupported TTS sample width {width * 8}-bit (expected 16-bit)", retryable=False)
@@ -166,7 +178,7 @@ def _pcm_to_float_16k(pcm: bytes, *, rate: int, width: int, channels: int) -> np
     if rate != SAMPLE_RATE:
         import soxr
 
-        arr = soxr.resample(arr, rate, SAMPLE_RATE).astype(np.float32)
+        arr = scale_minor_overshoot(soxr.resample(arr, rate, SAMPLE_RATE).astype(np.float32))
     return arr
 
 

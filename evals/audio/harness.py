@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 import re
+import statistics
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -26,12 +27,15 @@ import numpy as np
 
 from evals.audio.generate import MANIFEST_NAME, parse_host_port
 from evals.audio.mix import (
+    HEADROOM,
     ClipMode,
     ClippingError,
     active_end_ms,
     float_to_pcm16,
     mix_at_snr,
     read_wav_16k,
+    rms,
+    slice_noise,
     speech_active_mask,
 )
 from local_satellite.config import Config, DEFAULT_MODELS, parse_config
@@ -49,11 +53,14 @@ DEFAULT_SNRS: tuple[float | None, ...] = (None, 20.0, 10.0, 5.0, 0.0)
 DEFAULT_PHRASES: tuple[str, ...] = ("librarian", "hey librarian")
 LEAD_PAD_MS = 300
 TAIL_PAD_MS = 2000
+DEFAULT_TAIL_S = 10.0
 EARLY_TOL_MS = 150.0
 LATE_TOL_MS = 300.0
+TV_SPEECH_OVER_MUSIC_DB = 6.0
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 TurnCut = Literal["early", "on_time", "late", "never"]
+NoiseMixMode = Literal["single", "tv"]
 
 
 class DetectorFailedError(RuntimeError):
@@ -113,6 +120,7 @@ class ConditionReport:
     words_checked: int | None
     words_matched: int | None
     word_match_rate: float | None
+    late_median_delay_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,8 @@ class EvalResult:
     conditions: list[ConditionReport]
     false_wakes_noise: FalseWakeStats
     false_wakes_room: FalseWakeStats | None
+    noise_kind: str = "single"
+    tail_s: float = DEFAULT_TAIL_S
 
 
 def _satellite_config(
@@ -269,6 +279,93 @@ def load_clean_utterances(clean_dir: Path) -> list[CleanUtterance]:
     return items
 
 
+def parse_noise_dir(raw: str) -> tuple[str | None, Path]:
+    """Parse ``PATH`` or ``LABEL=PATH`` for ``--noise-dir``."""
+    label, sep, path_s = raw.partition("=")
+    if sep and label and "/" not in label and "\\" not in label:
+        p = path_s.strip()
+        if not p:
+            raise ValueError(f"--noise-dir {raw!r} has an empty path")
+        return label.strip().lower(), Path(p)
+    return None, Path(raw)
+
+
+def mix_tv_clip(
+    speech_clip: np.ndarray,
+    music_clip: np.ndarray,
+    *,
+    speech_over_music_db: float = TV_SPEECH_OVER_MUSIC_DB,
+    seed: int = 0,
+    length: int | None = None,
+) -> np.ndarray:
+    """Overlay speech and music with speech ``speech_over_music_db`` dB above music (TV stand-in)."""
+    target_len = speech_clip.size if length is None else length
+    if target_len <= 0:
+        raise ValueError("TV noise clip length must be positive")
+    rng_s = np.random.default_rng(seed * 2 + 1)
+    rng_m = np.random.default_rng(seed * 2 + 2)
+    sp = slice_noise(speech_clip, target_len, rng_s).astype(np.float64)
+    mu = slice_noise(music_clip, target_len, rng_m).astype(np.float64)
+    s_rms = rms(sp)
+    m_rms = rms(mu)
+    if s_rms <= 0.0:
+        raise ValueError("TV speech background clip is silent")
+    if m_rms <= 0.0:
+        raise ValueError("TV music background clip is silent")
+    mu_gain = (s_rms / m_rms) * (10.0 ** (-speech_over_music_db / 20.0))
+    combined = sp + mu * mu_gain
+    peak = float(np.max(np.abs(combined)))
+    if peak > HEADROOM:
+        combined = combined * (HEADROOM / peak)
+    return combined.astype(np.float32)
+
+
+def build_tv_noise_clips(
+    speech_clips: Sequence[np.ndarray],
+    music_clips: Sequence[np.ndarray],
+    *,
+    speech_over_music_db: float = TV_SPEECH_OVER_MUSIC_DB,
+    seed: int = 0,
+) -> list[np.ndarray]:
+    """Pair speech and music clips deterministically into TV-like background clips."""
+    if not speech_clips:
+        raise ValueError("TV speech background clips must not be empty")
+    if not music_clips:
+        raise ValueError("TV music background clips must not be empty")
+    n = max(len(speech_clips), len(music_clips))
+    out: list[np.ndarray] = []
+    for i in range(n):
+        sp = speech_clips[i % len(speech_clips)]
+        mu = music_clips[i % len(music_clips)]
+        out.append(mix_tv_clip(sp, mu, speech_over_music_db=speech_over_music_db, seed=seed * 1_000_003 + i))
+    return out
+
+
+def _resolve_noise_clips(
+    raw_noise_dirs: Sequence[str],
+    *,
+    mix_mode: NoiseMixMode,
+    seed: int,
+) -> tuple[list[np.ndarray], str]:
+    parsed = [parse_noise_dir(raw) for raw in raw_noise_dirs]
+    if mix_mode == "single":
+        if len(parsed) != 1:
+            raise ValueError("pass exactly one --noise-dir (or use --mix tv with speech=DIR and music=DIR)")
+        label, path = parsed[0]
+        return load_wav_dir(path, "noise_dir"), (label or "single")
+    if len(parsed) != 2:
+        raise ValueError("--mix tv requires exactly two labeled --noise-dir flags: speech=DIR and music=DIR")
+    by_label: dict[str, Path] = {}
+    for label, path in parsed:
+        if label not in ("speech", "music") or label in by_label:
+            raise ValueError("--mix tv requires --noise-dir speech=DIR and --noise-dir music=DIR")
+        by_label[label] = path
+    speech_clips = load_wav_dir(by_label["speech"], "noise_dir(speech)")
+    music_clips = load_wav_dir(by_label["music"], "noise_dir(music)")
+    tv_clips = build_tv_noise_clips(speech_clips, music_clips, seed=seed)
+    return tv_clips, f"tv (speech +{TV_SPEECH_OVER_MUSIC_DB:g} dB over music)"
+
+
 def load_wav_dir(folder: Path, label: str) -> list[np.ndarray]:
     """Load all ``*.wav`` files directly under ``folder`` without exposing file names."""
     root = folder.expanduser()
@@ -381,7 +478,7 @@ def _run_one_utterance(
     *,
     early_tol_ms: float,
     late_tol_ms: float,
-) -> tuple[bool, TurnCut, bytes | None]:
+) -> tuple[bool, TurnCut, float | None, bytes | None]:
     now = 0.0
     step_s = FRAME_MS / 1000.0
     gate = MicGate(
@@ -424,8 +521,14 @@ def _run_one_utterance(
             raise DetectorFailedError("the turn detector failed or was too slow during the run, so no report is written")
         wake_detected = gate.wakes > 0
         if not wake_detected:
-            return False, "never", None
-        return True, classify_turn_cut(cut_speech_end_ms, true_end_ms, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms), emitted_utt
+            return False, "never", None, None
+        delay_s = (cut_speech_end_ms - true_end_ms) / 1000.0 if cut_speech_end_ms is not None else None
+        return (
+            True,
+            classify_turn_cut(cut_speech_end_ms, true_end_ms, early_tol_ms=early_tol_ms, late_tol_ms=late_tol_ms),
+            delay_s,
+            emitted_utt,
+        )
     finally:
         seg.close()
         if worker_thread is not None:
@@ -455,6 +558,8 @@ async def evaluate_conditions(
     transcriber: Any | None = None,
     phrases: tuple[str, ...] = DEFAULT_PHRASES,
     turn_detector: str = "silence",
+    noise_kind: str = "single",
+    tail_s: float = DEFAULT_TAIL_S,
 ) -> EvalResult:
     """Evaluate all SNR conditions plus false wakes on noise alone and optional room recordings."""
     if not utterances:
@@ -463,9 +568,11 @@ async def evaluate_conditions(
         raise ValueError("noise_clips must not be empty")
     if not snrs:
         raise ValueError("snrs must not be empty")
+    if not math.isfinite(tail_s) or tail_s <= 0.0:
+        raise ValueError("--tail-s must be a positive finite number")
 
     lead_pad = np.zeros(SAMPLE_RATE * LEAD_PAD_MS // 1000, dtype=np.float32)
-    tail_pad = np.zeros(SAMPLE_RATE * max(TAIL_PAD_MS, hang_ms + 1500) // 1000, dtype=np.float32)
+    tail_pad = np.zeros(int(round(SAMPLE_RATE * tail_s)), dtype=np.float32)
     wake_det = TranscriptWakeDetector(phrases)
 
     false_noise = count_false_wakes(noise_clips, models)
@@ -476,6 +583,7 @@ async def evaluate_conditions(
         woken = 0
         no_wake = 0
         cuts: dict[TurnCut, int] = {"early": 0, "on_time": 0, "late": 0, "never": 0}
+        late_delays_s: list[float] = []
         scaled_mixes = 0
         measured_snrs: list[float] = []
         words_checked = 0
@@ -503,7 +611,7 @@ async def evaluate_conditions(
                 measured_snrs.append(mix.measured_snr_db)
 
             mixed_pcm = float_to_pcm16(mix.mixed)
-            wake_ok, cut, emitted_utt = _run_one_utterance(
+            wake_ok, cut, delay_s, emitted_utt = _run_one_utterance(
                 mixed_pcm,
                 true_end_ms,
                 models,
@@ -513,6 +621,8 @@ async def evaluate_conditions(
             if wake_ok:
                 woken += 1
                 cuts[cut] += 1
+                if cut == "late" and delay_s is not None:
+                    late_delays_s.append(delay_s)
                 if transcriber is not None and emitted_utt is not None:
                     transcript = await transcriber.transcribe(emitted_utt)
                     words_checked += 1
@@ -546,6 +656,7 @@ async def evaluate_conditions(
                 words_checked=words_checked if transcriber is not None else None,
                 words_matched=words_matched if transcriber is not None else None,
                 word_match_rate=(words_matched / words_checked) if (transcriber is not None and words_checked > 0) else None,
+                late_median_delay_s=float(statistics.median(late_delays_s)) if late_delays_s else None,
             )
         )
 
@@ -560,6 +671,8 @@ async def evaluate_conditions(
         conditions=conditions,
         false_wakes_noise=false_noise,
         false_wakes_room=false_room,
+        noise_kind=noise_kind,
+        tail_s=tail_s,
     )
 
 
@@ -569,7 +682,17 @@ def _fmt_opt_rate(val: float | None) -> str:
 
 def format_markdown(result: EvalResult) -> str:
     """Format an aggregate Markdown table (no file names, no transcripts)."""
-    headers = ["Condition", "Clips", "Wake", "Early", "On-time", "Late", "Never", "No-wake", "Scaled"]
+    headers = [
+        "Condition",
+        "Clips",
+        "Wake",
+        "Early",
+        "On time",
+        "Late (median delay)",
+        f"Not within {result.tail_s:g} s",
+        "No-wake",
+        "Scaled",
+    ]
     if result.stt_enabled:
         headers.append("Words")
     lines = [
@@ -577,13 +700,18 @@ def format_markdown(result: EvalResult) -> str:
         "| " + " | ".join(["---"] * len(headers)) + " |",
     ]
     for c in result.conditions:
+        late_cell = (
+            f"{c.late_cuts} ({c.late_median_delay_s:.2f} s)"
+            if c.late_cuts > 0 and c.late_median_delay_s is not None
+            else str(c.late_cuts)
+        )
         row = [
             c.condition,
             str(c.clips),
             f"{c.wake_detected}/{c.clips} ({c.wake_rate * 100:.0f}%)",
             str(c.early_cuts),
             str(c.on_time_cuts),
-            str(c.late_cuts),
+            late_cell,
             str(c.never_cuts),
             str(c.no_wake),
             str(c.scaled_mixes),
@@ -596,6 +724,7 @@ def format_markdown(result: EvalResult) -> str:
         lines.append("| " + " | ".join(row) + " |")
     noise = result.false_wakes_noise
     lines.append("")
+    lines.append(f"Noise: {result.noise_kind}")
     lines.append(
         f"False wakes (noise alone): {noise.wakes} in {noise.duration_s:.1f}s "
         f"({_fmt_opt_rate(noise.wakes_per_hour)}/hr)"
@@ -630,7 +759,8 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--clean-dir", required=True, type=Path, help=f"folder of clean utterances + {MANIFEST_NAME}")
-    ap.add_argument("--noise-dir", required=True, type=Path, help="folder of background noise WAV files")
+    ap.add_argument("--noise-dir", action="append", required=True, help="noise WAV folder (PATH, or LABEL=PATH twice with --mix tv)")
+    ap.add_argument("--mix", choices=("single", "tv"), default="single", help="noise mixing mode: single folder or tv (speech +6 dB over music)")
     ap.add_argument("--room-dir", type=Path, default=None, help="optional folder of real room recordings (no assistant requests)")
     ap.add_argument("--models-dir", type=Path, default=Path(DEFAULT_MODELS), help=f"local models directory (default: {DEFAULT_MODELS})")
     ap.add_argument("--snr", nargs="+", default=["clean", "20", "10", "5", "0"], help="SNR values in dB or 'clean' (default: clean 20 10 5 0)")
@@ -647,6 +777,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-s", type=float, default=30.0, help="Segmenter max_s (default: 30.0)")
     ap.add_argument("--early-tol-ms", type=float, default=EARLY_TOL_MS, help=f"early-cut tolerance in ms (default: {EARLY_TOL_MS:g})")
     ap.add_argument("--late-tol-ms", type=float, default=LATE_TOL_MS, help=f"late-cut tolerance in ms (default: {LATE_TOL_MS:g})")
+    ap.add_argument("--tail-s", type=float, default=DEFAULT_TAIL_S, help=f"seconds of background after the request (default: {DEFAULT_TAIL_S:g})")
     ap.add_argument("--turn-detector", choices=("silence", "voxturn"), default="silence", help=f"turn detector (voxturn is {VOXTURN_LICENSE})")
     ap.add_argument("--voxturn-model-dir", type=Path, default=None, help=f"local VoxTurn weights dir ({VOXTURN_LICENSE}; never downloaded)")
     ap.add_argument("--output-json", type=Path, default=None, help="path to write aggregate JSON report")
@@ -677,7 +808,7 @@ def main(argv: list[str] | None = None, *, models: Models | None = None, transcr
                 max_s=args.max_s,
             )
         utterances = load_clean_utterances(args.clean_dir)
-        noise_clips = load_wav_dir(args.noise_dir, "noise_dir")
+        noise_clips, noise_kind = _resolve_noise_clips(args.noise_dir, mix_mode=args.mix, seed=args.seed)
         room_clips = load_wav_dir(args.room_dir, "room_dir") if args.room_dir is not None else None
         result = asyncio.run(
             evaluate_conditions(
@@ -695,6 +826,8 @@ def main(argv: list[str] | None = None, *, models: Models | None = None, transcr
                 transcriber=transcriber,
                 phrases=phrases,
                 turn_detector=args.turn_detector,
+                noise_kind=noise_kind,
+                tail_s=args.tail_s,
             )
         )
     except (ModelMissingError, DetectorFailedError) as exc:
