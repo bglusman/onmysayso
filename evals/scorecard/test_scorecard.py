@@ -27,6 +27,7 @@ from evals.scorecard.producers import (
     parse_junit,
     produce_all,
     produce_false_refusals,
+    produce_routing_accuracy,
     produce_scenes,
 )
 from evals.scorecard.schema import (
@@ -663,8 +664,17 @@ def test_produce_false_refusals_counts_skipped_and_produce_all_leaves_others_unm
 
     unmeasured = produce_all(
         date="2027-01-05", commit=HEAD,
-        only={"first_audio_s", "false_wake_per_hour", "missed_request_rate", "routing_accuracy", "hosted_only_share"},
+        only={"first_audio_s", "false_wake_per_hour", "missed_request_rate", "hosted_only_share"},
     )
-    assert len(unmeasured) == 5
+    assert len(unmeasured) == 4
     for r in unmeasured:
         assert r.value is None and r.n == 0 and r.method == "not-measured-v1"
+
+    routed = produce_all(date="2027-01-05", commit=HEAD, only={"routing_accuracy"})
+    assert len(routed) == 1
+    ra = routed[0]
+    assert ra.metric == "routing_accuracy" and ra.method == "router-gate-replay-v1"
+    assert ra.value is not None and ra.n > 0 and ra.cases_hash is not None
+    assert validate_result(ra.to_dict()).cases_hash == ra.cases_hash
+    direct = produce_routing_accuracy(date="2027-01-05", commit=HEAD)
+    assert direct == ra

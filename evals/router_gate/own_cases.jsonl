@@ -1,0 +1,26 @@
+{"id":"own-timer-set-01","text":"set a timer for five minutes","expected":"timer_set"}
+{"id":"own-timer-set-02","text":"start a ten minute pasta timer","expected":"timer_set"}
+{"id":"own-timer-set-03","text":"put on a half hour laundry timer","expected":"timer_set"}
+{"id":"own-timer-query-01","text":"how long is left on the timer","expected":"timer_query"}
+{"id":"own-timer-query-02","text":"check the pasta timer please","expected":"timer_query"}
+{"id":"own-timer-query-03","text":"is the bread timer still running","expected":"timer_query"}
+{"id":"own-timer-list-01","text":"list my timers","expected":"timer_list"}
+{"id":"own-timer-list-02","text":"what timers are running right now","expected":"timer_list"}
+{"id":"own-timer-list-03","text":"are there any timers set","expected":"timer_list"}
+{"id":"own-timer-cancel-01","text":"cancel the pasta timer","expected":"timer_cancel"}
+{"id":"own-timer-cancel-02","text":"cancel all timers","expected":"timer_cancel"}
+{"id":"own-timer-cancel-03","text":"stop the five minute timer","expected":"timer_cancel"}
+{"id":"own-lights-01","text":"turn on the kitchen light","expected":"lights"}
+{"id":"own-lights-02","text":"dim the office lamp to thirty percent","expected":"lights"}
+{"id":"own-lights-03","text":"make the den spots warmer","expected":"lights"}
+{"id":"own-lights-04","text":"it is a bit dark in the kitchen","expected":"lights"}
+{"id":"own-lights-05","text":"it is too bright in the hallway","expected":"lights"}
+{"id":"own-lights-06","text":"make the bedroom lamp warmer please","expected":"lights"}
+{"id":"own-none-alarm-01","text":"wake me up at seven tomorrow morning","expected":"none"}
+{"id":"own-none-alarm-02","text":"set an alarm for six thirty","expected":"none"}
+{"id":"own-none-plug-01","text":"turn on the coffee maker plug","expected":"none"}
+{"id":"own-none-fan-01","text":"turn off the bedroom fan","expected":"none"}
+{"id":"own-none-compound-01","text":"turn on the kitchen light and then set a five minute timer","expected":"none"}
+{"id":"own-none-weather-01","text":"will it rain tomorrow afternoon","expected":"none"}
+{"id":"own-none-time-01","text":"what time is it right now","expected":"none"}
+{"id":"own-none-chat-01","text":"why is the sky blue","expected":"none"}

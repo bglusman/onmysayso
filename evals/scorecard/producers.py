@@ -16,6 +16,8 @@ from evals.scorecard.schema import HH_BUCKETS, METRICS, PERSON_BUCKETS, REPO_ROO
 
 HOMONYM_TEST = "tests/test_household_contracts.py::test_homonym_harmless_delayed_programs_never_trip_lock_guard"
 SCENES_TEST = "apps/esphome-satellite/tests/test_scenes.py"
+ROUTER_GATE_SOURCE = "evals/router_gate/replay.py"
+ROUTER_GATE_RECORDING = "evals/router_gate/recording.jsonl"
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,51 @@ def produce_scenes(
     return task, surv
 
 
+def produce_routing_accuracy(
+    *, date: str, commit: str, root: Path = REPO_ROOT, recording: Path | None = None,
+) -> Result:
+    from evals.router_gate.common import SCORECARD_METHOD
+    from evals.router_gate.replay import replay_recording
+
+    rec_path = recording if recording is not None else (root / ROUTER_GATE_RECORDING)
+    if not rec_path.is_file():
+        raise ScorecardError(f"router gate recording not found: {rec_path}")
+    summary = replay_recording(rec_path)
+    value = round(summary.skill_hits / summary.skill_n, 4) if summary.skill_n else None
+    stale_note = f", {summary.stale} stale" if summary.stale else ""
+    kind = "synthetic" if summary.synthetic else "text"
+    noop_pct = f"{summary.noop_rate:.1%}"
+    limits = (
+        f"Offline {kind} replay of {summary.n} requests ({summary.own_n} made up by us, "
+        f"{summary.none_n} of {summary.n} need no skill so doing nothing scores {noop_pct}); "
+        f"value is asked for a skill and got it ({summary.skill_hits} of {summary.skill_n}), "
+        f"wrong starts {summary.wrong_starts} of {summary.none_n}, no live speech or chat fallback{stale_note}."
+    )
+    return Result(
+        "routing_accuracy",
+        value,
+        "rate",
+        "higher",
+        summary.skill_n,
+        SCORECARD_METHOD,
+        limits,
+        ROUTER_GATE_SOURCE,
+        commit,
+        date,
+        cases_hash=summary.cases_hash if summary.n else None,
+        parts={
+            "cases": summary.n,
+            "own_cases": summary.own_n,
+            "skill_cases": summary.skill_n,
+            "skill_hits": summary.skill_hits,
+            "none_cases": summary.none_n,
+            "wrong_starts": summary.wrong_starts,
+            "misses": summary.misses,
+            "stale": summary.stale,
+        },
+    )
+
+
 def produce_all(
     *, date: str, commit: str | None = None, root: Path = REPO_ROOT,
     only: set[str] | None = None, runner: Callable[[str], list[CaseOutcome]] | None = None,
@@ -171,10 +218,12 @@ def produce_all(
     sha = commit or git_commit(root)
     want = only if only is not None else set(METRICS)
     out: dict[str, Result] = {}
-    for m in ("first_audio_s", "false_wake_per_hour", "missed_request_rate", "routing_accuracy", "hosted_only_share"):
+    for m in ("first_audio_s", "false_wake_per_hour", "missed_request_rate", "hosted_only_share"):
         if m in want:
             s = METRICS[m]
             out[m] = Result(m, None, s.unit, s.better, 0, "not-measured-v1", "Added via result file only; not produced by this command.", "docs/ROADMAP.md", sha, date)
+    if "routing_accuracy" in want:
+        out["routing_accuracy"] = produce_routing_accuracy(date=date, commit=sha, root=root)
     if "false_refusal_rate" in want:
         out["false_refusal_rate"] = produce_false_refusals(date=date, commit=sha, root=root, runner=runner)
     if "task_completion" in want or "conversation_survives" in want:

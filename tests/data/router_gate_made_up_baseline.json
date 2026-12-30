@@ -1,0 +1,15 @@
+{
+  "n": 38,
+  "skill_n": 23,
+  "skill_hits": 23,
+  "none_n": 15,
+  "wrong_starts": 0,
+  "misses": 0,
+  "missed_skill_ids": [],
+  "wrong_start_ids": [],
+  "cases_hash": "6f09ef06fe74574e",
+  "recorded_at": "2026-12-30",
+  "model": "gemini-decision-2",
+  "synthetic": true,
+  "licence": "MASSIVE en-US v1.1 (Amazon Science), CC BY 4.0; only sampled utterances are copied into this repository."
+}

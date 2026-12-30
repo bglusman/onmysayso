@@ -46,6 +46,7 @@ def _bucket_part_names(buckets: tuple[str, ...]) -> frozenset[str]:
 
 
 _RATE_COUNT_PAIRS: dict[tuple[str, str | None], tuple[str, str]] = {
+    ("routing_accuracy", None): ("skill_hits", "skill_cases"),
     ("false_refusal_rate", None): ("false_refusals", "cases"),
     ("hosted_only_share", None): ("tasks_passed", "tasks_total"),
     ("missed_request_rate", "addressed_ignored"): ("addressed_ignored_count", "addressed_total"),
@@ -76,7 +77,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
     MetricSpec("first_audio_s", "Time to first audio", "s", "lower", "continuous", frozenset({"ci_low", "ci_high", "p95", "living_bedroom_s", "office_s", "living_bedroom_n", "office_n", "turns_approx"}), (), "add median, n, ci_low, ci_high"),
     MetricSpec("false_wake_per_hour", "False wakes", "per_hour", "lower", "per_hour", frozenset({"wake_wakes", "wake_s", "addressed_caught", "addressed_total", "addressed_cutoff"}), ("wake_stage",), "add wake-stage rate from room recordings"),
     MetricSpec("missed_request_rate", "Missed requests", "rate", "lower", "rate", frozenset({"missed_wake_clips", "missed_wake_count", "cut_off_count", "cut_off_total", "addressed_ignored_count", "addressed_total", "addressed_cutoff", "synthetic_noise_clips"}), ("missed_wake", "cut_off", "addressed_ignored"), "add one named stage rate"),
-    MetricSpec("routing_accuracy", "Routing accuracy", "rate", "higher", "rate", frozenset({"requests_per_model", "latency_s", "ci_low", "ci_high"}), (), "add result from MASSIVE/SLURP/HA/Fluent"),
+    MetricSpec("routing_accuracy", "Routing accuracy", "rate", "higher", "rate", frozenset({"requests_per_model", "latency_s", "ci_low", "ci_high", "cases", "correct", "own_cases", "skill_cases", "skill_hits", "none_cases", "wrong_starts", "misses", "stale"}), (), "python -m evals.scorecard produce --only routing_accuracy"),
     MetricSpec("false_refusal_rate", "False refusals", "rate", "lower", "rate", frozenset({"false_refusals", "cases", "skipped", "xfailed"}), (), "python -m evals.scorecard produce --only false_refusal_rate"),
     MetricSpec("task_completion", "Task completion", "rate", "higher", "rate", _SCENE_PARTS | _bucket_part_names(HH_BUCKETS), (), "python -m evals.scorecard produce --only task_completion"),
     MetricSpec("conversation_survives", "Conversation survives", "rate", "higher", "rate", _SCENE_PARTS | _bucket_part_names(PERSON_BUCKETS), (), "python -m evals.scorecard produce --only conversation_survives"),
