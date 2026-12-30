@@ -419,7 +419,8 @@ def device_wake_steps(
 
     Uses the firmware's integer cutoff (``int(cutoff * 255)``), 5-step sum
     strictly above ``int(cutoff * 255) * 5``, VAD active at the same step,
-    and 100 steps of the model below the cutoff (3 s) before the next wake (starting ready).
+    and 100 model steps below the cutoff before the next wake (starting ready):
+    the tool waits 3 s, longer than the firmware's pause of about 1 s, so two wakes within 3 s count as one here.
     """
     if len(sums) != len(vad):
         raise ValueError("sums and vad must have the same length")
