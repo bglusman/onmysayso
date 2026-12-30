@@ -736,6 +736,27 @@ class PersonStyle:
 
 
 @dataclass(frozen=True)
+class GatheringConfig:
+    """Validated optional gathering groundwork settings (off by default)."""
+
+    enabled: bool = False
+
+
+def _parse_gathering(raw: Any) -> GatheringConfig:
+    if raw is None:
+        return GatheringConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("gathering must be an object")
+    extra = set(raw) - {"enabled"}
+    if extra:
+        raise ValueError(f"unknown gathering config key(s): {sorted(extra)}")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("gathering.enabled must be boolean")
+    return GatheringConfig(enabled=enabled)
+
+
+@dataclass(frozen=True)
 class HouseholdConfig:
     """Validated top-level household configuration."""
 
@@ -759,6 +780,7 @@ class HouseholdConfig:
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
+    gathering: GatheringConfig = field(default_factory=GatheringConfig)
     media: MediaSettings | None = None  # speaker media tool; None = not offered
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
     mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
@@ -1120,6 +1142,7 @@ def parse_config(
     decisions = _parse_decisions(raw.get("decisions"), environ=env)
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
+    gathering = _parse_gathering(raw.get("gathering"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
     questions_judge = raw.get("questions_judge", "local")
@@ -1237,6 +1260,7 @@ def parse_config(
         decisions=decisions,
         policy=policy,
         debug=debug,
+        gathering=gathering,
     )
 
 

@@ -68,6 +68,7 @@ from household.decisions import (
     OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
 from household.forget import Asked, ForgetRequest, only_assumed
+from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
@@ -1689,6 +1690,18 @@ class HouseholdBrain:
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
         self._log_addressed_status(cfg)
+        self._gathering: GatheringService | None = None
+        if cfg.gathering.enabled:
+            self._gathering = GatheringService(
+                household_id=HouseholdId("local"),
+                peer_id=PeerId("local"),
+                room="core",
+                link=LocalLink().endpoint(PeerId("local")),
+                contacts=ContactList(),
+            )
+            log.info("gathering: on (no spoken skill wired yet)")
+        else:
+            log.info("gathering: off")
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}

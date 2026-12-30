@@ -132,6 +132,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "announce.media_player": open_(set_to_something, "Announcements are heard at {after}."), "announce.when_busy": N, "announce.media_interrupt": N, "announce.late_after_s": N,
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
+    "gathering": N, "gathering.enabled": more(on, "People in several rooms or homes may be joined in one session.", default=False, owner=True),
     "media": N, "media.speakers": N, "media.speakers.*": N, "media.default_room": N, "media.max_volume": N, "media.volume_step": N, "media.aliases": N, "media.aliases.*": N, "media.tv": N, "media.tv.*": N, "media.tv.*.player": N,
     "media.tv.*.input_sensor": N, "media.music": N, "media.music.backend": more(always, told=True), "media.music.plex_library": N, "media.music.market": N, "media.music.client_id_env": GOES, "media.music.client_secret_env": GOES,
     "media.audiobookshelf": N, "media.audiobookshelf.enabled": GOES, "media.audiobookshelf.url": GOES, "media.audiobookshelf.token_env": GOES, "media.audiobookshelf.library_id": N,
