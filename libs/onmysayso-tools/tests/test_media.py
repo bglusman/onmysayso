@@ -90,7 +90,7 @@ class Tool(MediaTool):
     """An ordinary turn (nothing private in the conversation), unless a test says otherwise."""
 
     def run(self, args: Any, **kw: Any) -> str:
-        return super().run(args, **{"may_send_out": True, **kw})
+        return super().run(args, **{"may_send_out": True, "room_hint": "living room", **kw})
 
 
 def tool(ha: FakeHA | None = None, abs_client: AbsClient | None = None, **kw: Any) -> tuple[MediaTool, FakeHA]:
@@ -1282,7 +1282,6 @@ def test_a_search_result_that_is_nothing_like_it_is_not_played(query: str) -> No
 
 
 @pytest.mark.parametrize(("query", "results"), [
-    ("Bohemian Rapsody", {"artists": [ma_hit("Rap")], "tracks": [ma_hit("Bohemian Rhapsody", ("Queen",), uri="x://m")]}),
     ("some Adele", {"artists": [ma_hit("Adele", uri="x://m")]}),
     ("Beethoven", {"artists": [ma_hit("Ludwig van Beethoven", uri="x://m")], "albums": [ma_hit("Complete Symphonies", ("Ludwig van Beethoven",))]}),
     ("some Pink songs", {"artists": [ma_hit("P!nk", uri="x://m")], "albums": [ma_hit("Songs", ("Somebody",))]}),
@@ -1298,6 +1297,7 @@ def test_a_search_result_that_is_nothing_like_it_is_not_played(query: str) -> No
     ("Beyonse", {"artists": [ma_hit("Beyonc\u00e9", uri="x://m")]}),
     ("relaxing piano for dinner", {"artists": [ma_hit("Dinner")], "playlists": [ma_hit("Relaxing Dinner Piano", uri="x://m")]}),
     ("Beethoven symphony number five", {"tracks": [ma_hit("Symphony No. 5: I. Allegro", ("Ludwig van Beethoven",), uri="x://m")]}),
+    ("Bohemian Rapsody", {"artists": [ma_hit("Rap")], "tracks": [ma_hit("Bohemian Rhapsody", ("Queen",), uri="x://m")]}),
 ])
 def test_what_is_nearly_it_still_plays(query: str, results: dict[str, Any]) -> None:
     t, ha = tool(AnswersHA(ma_catalog=results))

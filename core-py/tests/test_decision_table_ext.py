@@ -235,6 +235,10 @@ class _StubMedia:
         may_send_out: bool = False,
         said: str = "",
         about_books: bool = False,
+        followup_rooms: tuple[str, ...] = (),
+        last_room: str | None = None,
+        on_room: Any = None,
+        room_blocked: set[str] | None = None,
     ) -> str:
         self.last_flags = (may_play_audiobooks, may_send_out)
         return BookOffer("book-list") if self._return_book_offer else "ok-media"

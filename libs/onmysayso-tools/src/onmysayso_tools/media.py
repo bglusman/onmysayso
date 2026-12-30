@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -33,7 +33,7 @@ from typing import Any, Literal, Protocol
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
-from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Unsure, Untried
+from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
 from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE
 
@@ -41,6 +41,7 @@ log = logging.getLogger(__name__)
 
 MEDIA_TOOL = "media"
 LISTENING_DECISION = "listening_media"
+MEDIA_ROOM_DECISION = "media_room"
 QUIET_TIMEOUT_S = 20.0
 HA_LAG_S = 2.0  # what a speaker reports may be this old
 OWN_COMMAND_S = 10.0  # a change this soon after our command was made by it
@@ -428,8 +429,10 @@ def media_schema(config: MediaConfig) -> dict[str, Any]:
         "description": (
             "Play music or an audiobook on the house speakers, and control what is playing. action=play needs kind and "
             "query (an artist, album, song, playlist, or an audiobook title). Other actions: pause, resume, stop, next, "
-            "previous, volume (level 0-100, or change=up/down), now_playing. room is optional (it defaults to the room "
-            f"the user is in). Rooms: {rooms}. {books}{hint}If it fails, tell the user the reason it gives. Say briefly what you did; never read out ids or URLs."),
+            "previous, volume (level 0-100, or change=up/down), now_playing. Pass room only when the user named one; "
+            "otherwise leave it out (if this room has no speaker, the tool asks before playing elsewhere). "
+            f"Rooms: {rooms}. {books}{hint}If it fails, do not retry in another room; tell the user the reason it gives. "
+            "Say briefly what you did, naming the room when it is not the user's room; never read out ids or URLs."),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": actions},
             "kind": {"type": "string", "enum": kinds},
@@ -477,6 +480,83 @@ def decide_listening_media(facts: ListeningMediaFacts) -> ListeningMediaOutcome:
 
 
 LISTENING_MEDIA_FALLBACK = ListeningMediaOutcome(action="none", percent=0)
+
+
+@dataclass(frozen=True)
+class MediaRoomFacts:
+    """Facts for the ``media_room`` policy decision."""
+    room_known: bool
+    room_has_speaker: bool
+    has_default_room: bool
+    private_room: bool
+    action_kind: Literal["start", "control", "read"]
+    single_speaker: bool = False
+
+
+@dataclass(frozen=True)
+class MediaRoomOutcome:
+    """Outcome of ``media_room``: ask first, use the default room, or refuse."""
+    action: Literal["ask", "default_room", "refuse"]
+
+
+MEDIA_ROOM_FALLBACK = MediaRoomOutcome(action="refuse")
+
+
+def decide_media_room(facts: MediaRoomFacts) -> MediaRoomOutcome:
+    """Default: lone speaker with no known room uses default_room; no default refuses; else ask."""
+    if facts.room_has_speaker:
+        return MediaRoomOutcome(action="default_room")
+    if not facts.has_default_room:
+        return MEDIA_ROOM_FALLBACK
+    return MediaRoomOutcome(action="default_room" if not facts.room_known and facts.single_speaker else "ask")
+
+
+@dataclass(frozen=True)
+class MediaAction:
+    """Exact resolved play call ready to run on yes (no new search or word parsing)."""
+    room: str
+    entity: str
+    kind: Literal["music", "audiobook"] = "music"
+    title: str = ""
+    found: Found | None = None
+    item_id: str = ""
+    query: str = ""
+    media_type: str | None = None
+    needs_egress: bool = False
+
+
+class ConfirmAsk(Looked):
+    """Tool question carrying the exact action to run on yes."""
+    confirm: tuple[str, dict[str, Any]]
+
+    def __new__(cls, text: str, action: MediaAction) -> ConfirmAsk:
+        out = super().__new__(cls, text)
+        out.confirm = (MEDIA_ROOM_DECISION, {"_exact": action})
+        return out
+
+
+class _Followup(str):
+    asked_rooms: tuple[str, ...]
+
+    def __new__(cls, text: str, rooms: tuple[str, ...]) -> _Followup:
+        out = super().__new__(cls, text)
+        out.asked_rooms = rooms
+        return out
+
+
+_PLACE = re.compile(r"\b(?:(?:in|on|at)\s+the\s+([a-z0-9]+)|over\s+there)\b", re.I)
+
+
+_NO_PLACE = frozenset(("morning", "afternoon", "evening", "night", "meantime", "background", "speaker", "speakers"))
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def _has_name(said: str, name: str) -> bool:
+    toks, target = re.findall(r"[a-z0-9]+", (said or "").lower()), _compact(name)
+    return bool(target) and any("".join(toks[i:j]) == target for i in range(len(toks)) for j in range(i + 1, min(len(toks), i + 5) + 1))
 
 
 def _valid_vol(raw: Any) -> float | None:
@@ -611,6 +691,8 @@ class MediaTool:
     _last_played: dict[str, tuple[tuple[str, ...], float]] = field(default_factory=dict)  # speaker entity -> music we started, when
     _music: dict[str, _Music] = field(default_factory=dict)  # speaker entity -> music we started (all backends)
     _started: dict[str, float] = field(default_factory=dict)  # speaker entity -> when we last started something on it
+    _acted: dict[str, int] = field(default_factory=dict)  # speaker entity -> sequence of our last command on it
+    _act_seq: int = 0
     _own_at: dict[str, datetime] = field(default_factory=dict)  # speaker entity -> our last command
     _reported_vol: dict[str, float] = field(default_factory=dict)  # speaker entity -> the volume it last reported
     _set_vol: dict[str, tuple[float, float, frozenset[float]]] = field(default_factory=dict)  # -> what we set, when, what it replaced
@@ -629,6 +711,8 @@ class MediaTool:
     later: Callable[[float, Callable[[], None]], _Timer] = _later
     on_change: Callable[[], None] = lambda: None  # something of ours began or ended somewhere; must return at once
     quiet_policy: Callable[[ListeningMediaFacts], ListeningMediaOutcome] = decide_listening_media
+    room_policy: Callable[[MediaRoomFacts], MediaRoomOutcome] = decide_media_room
+    room_decision: str = MEDIA_ROOM_DECISION
 
     def schema(self) -> dict[str, Any]:
         return media_schema(self.config)
@@ -639,7 +723,9 @@ class MediaTool:
 
     # ------------------------------------------------------------------ entry point
     def run(self, args: Mapping[str, Any], *, room_hint: str | None = None, may_play_audiobooks: bool = False,
-            said: str = "", about_books: bool = False, may_send_out: bool = False) -> str:
+            said: str | None = None, about_books: bool = False, may_send_out: bool = False,
+            followup_rooms: Iterable[str] = (), last_room: str | None = None,
+            on_room: Callable[[str], None] | None = None, room_blocked: set[str] | None = None) -> str:
         """One call. Never raises; failures come back as text for the model to explain (no ids, no URLs, no tokens).
         ``may_play_audiobooks``: the turn is an identified adult's. The library and its saved place are the household's, so
         any other turn (a guest, a teen, nobody identified) cannot start or resume a book. Pausing or stopping a book an
@@ -648,41 +734,90 @@ class MediaTool:
         decide between a book and music of the same name, because a small model often picks the wrong ``kind``.
         ``may_send_out``: False once the conversation holds private content, or on a turn that may not use the web. Speakers, the book library and Plex are in the
         house and still work; a backend that searches a streaming provider is not asked."""
+        if isinstance(args, Mapping) and isinstance(exact := args.get("_exact"), MediaAction):
+            return self.execute(exact, may_play_audiobooks=may_play_audiobooks, may_send_out=may_send_out, on_room=on_room)
         action = args.get("action") if isinstance(args, Mapping) else None
         if action not in ACTIONS:
             return Malformed(f"error: action must be one of {list(ACTIONS)}")
+        if room_blocked is not None and action in room_blocked and not (isinstance(rm := args.get("room"), str) and rm.strip() and self._room_ok(rm, said or "", None)):
+            return Failed("refused: not starting in another room after a room error on this turn",
+                          "I didn't start it in another room")
         if not may_play_audiobooks and (action == "suggest_audiobooks" or (action == "play" and args.get("kind") == "audiobook")):
             return REFUSED_BOOK
         if action == "suggest_audiobooks":
             try:
-                return self.suggest_audiobooks()  # no speaker is involved, so an unknown room is no reason to fail
+                return self._tag_followup(self.suggest_audiobooks(), said)  # no speaker is involved, so an unknown room is no reason to fail
             except AbsError as e:
                 log.warning("media %s failed: %s (%s)", action, type(e).__name__, _log_reason(e))
                 return f"error: could not look at the audiobooks: {e.reason}. Tell the user that reason."
-        resolved = self._room(args.get("room"), room_hint)
+        resolved = self._room(args.get("room"), room_hint, action, said=said, followup_rooms=followup_rooms, last_room=last_room)
         if isinstance(resolved, str):
+            if room_blocked is not None:
+                room_blocked.add(action)
             return resolved
-        room, entity = resolved
+        room, entity, elsewhere, ask_where, guess_room, remember = resolved
+        said_text = said or ""
         try:
-            if action != "now_playing" and (refused := self._someone_elses(room, entity)) is not None:
+            if action != "now_playing" and (guess_room is None or guess_room == room) and (refused := self._someone_elses(room, entity)) is not None:
                 return refused
             if action == "play":
-                out = self._play(args, room, entity, may_books=may_play_audiobooks, said=said, about_books=about_books,
-                                 may_send_out=may_send_out)
-                if RESUMING in out and _AGAIN.search(said):  # "from the start", and it goes on from the saved place: told
+                out = self._play(args, room, entity, may_books=may_play_audiobooks, said=said_text, about_books=about_books,
+                                 may_send_out=may_send_out, elsewhere=elsewhere, room_ask=(ask_where, guess_room, said_text))
+                if room_blocked is not None and isinstance(out, ConfirmAsk):
+                    room_blocked.add(action)
+                if remember and isinstance(out, Changed) and on_room is not None:
+                    on_room(room)
+                if RESUMING in out and _AGAIN.search(said_text):  # "from the start", and it goes on from the saved place: told
                     return Changed(out)
-                return self._told(args, room, out)
+                return self._tag_followup(self._told(args, room, out), said)
             if action == "resume" and not may_play_audiobooks and self._holds_book(entity):
                 return REFUSED_BOOK
-            return self._told(args, room, getattr(self, f"_{action}")(args, room, entity))
+            out = getattr(self, f"_{action}")(args, room, entity)
+            if remember and not isinstance(out, Failed) and on_room is not None:
+                on_room(room)
+            return self._told(args, room, out)
         except (HaError, AllowlistError, AbsError, SpotifyError) as e:
-            why = getattr(e, "reason", "") or "that is not allowed"
-            log.warning("media %s failed: %s (%s)", action, type(e).__name__, _log_reason(e))
-            text = f"error: could not {action.replace('_', ' ')} in the {room}: {why}. Tell the user that reason."
-            if getattr(e, "unsure", False):
-                return Unsure(text, "I'm not sure whether it started playing" if action == "play" else "")
-            # The reason may quote the query, which the model may have taken from what this turn must not say aloud.
-            return Failed(text, name=str(args.get("query") or ""), named=f"that didn't work: {why}")
+            return self._failed(action, room, str(args.get("query") or ""), e)
+
+    def said_rooms(self, said: str | None) -> tuple[str, ...]:
+        return tuple(r for r in sorted(self.config.speakers) if any(_has_name(said or "", n) for n in (r, *(a for a, x in self.config.aliases.items() if x == r)))) if said else ()
+
+    def _tag_followup(self, out: str, said: str | None) -> str:
+        rooms = self.said_rooms(said)
+        if not rooms:
+            return out
+        if isinstance(out, BookOffer):
+            out.asked_rooms = rooms  # type: ignore[attr-defined]
+            return out
+        return _Followup(out, rooms) if "Ask the user which one" in out or "Who is yours by" in out else out
+
+    def execute(self, act: MediaAction, *, may_play_audiobooks: bool = False, may_send_out: bool = False,
+                on_room: Callable[[str], None] | None = None) -> str:
+        """Run one exact, already-resolved play action after the person agreed (no new search, no word parsing)."""
+        if act.kind == "audiobook" and not may_play_audiobooks:
+            return REFUSED_BOOK
+        if act.needs_egress and not may_send_out:
+            return REFUSED_SEARCH
+        try:
+            if (refused := self._someone_elses(act.room, act.entity)) is not None:
+                return refused
+            out = (NO_BOOKS if not (self.config.audiobooks and self.abs) else self._start_book(act.item_id, act.title, act.room, act.entity, elsewhere=True)) if act.kind == "audiobook" else self._play_music(act.query, act.media_type, act.found, act.room, act.entity, elsewhere=True)
+            if isinstance(out, Changed):
+                if act.kind == "music" and act.found is not None:
+                    self._last_played[act.entity] = (act.found.uris, time.monotonic())
+                if on_room is not None:
+                    on_room(act.room)
+            return out
+        except (HaError, AllowlistError, AbsError, SpotifyError) as e:
+            return self._failed("play", act.room, act.query or act.title, e)
+
+    def _failed(self, action: str, room: str, query: str, e: Exception) -> str:
+        why = getattr(e, "reason", "") or "that is not allowed"
+        log.warning("media %s failed: %s (%s)", action, type(e).__name__, _log_reason(e))
+        text = f"error: could not {action.replace('_', ' ')} in the {room}: {why}. Tell the user that reason."
+        if getattr(e, "unsure", False):
+            return Unsure(text, "I'm not sure whether it started playing" if action == "play" else "")
+        return Failed(text, name=query, named=f"that didn't work: {why}")
 
     # ------------------------------------------------------------------ is the music backend there?
     def check_music(self) -> str:
@@ -739,20 +874,147 @@ class MediaTool:
                       f"music isn't set up: {self.music_problem}") if self.music_problem else ""
 
     # ------------------------------------------------------------------ helpers
-    def _room(self, named: Any, hint: str | None) -> tuple[str, str] | str:
-        if isinstance(named, str) and named.strip():
-            key = _room_key(named)
-            if key not in self.config.speakers and key not in self.config.aliases:
-                key = re.sub(r" (?:speakers?|sound ?bar)$", "", key)  # "the Sonos speaker"
-            key = self.config.aliases.get(key, key)
-            if key not in self.config.speakers:
-                return Untried(f"error: no speaker called {named.strip()[:40]!r}; the rooms are {', '.join(sorted(self.config.speakers))}",
-                              "I don't know that speaker", among="I don't know the speaker for {n} of those")
-        else:
-            key = _room_key(hint or "")
-            if key not in self.config.speakers:
-                key = self.config.default_room
-        return key, self.config.speakers[key]
+    def _resolve_key(self, text: str) -> str:
+        name = _room_key(text)
+        if name not in self.config.speakers and name not in self.config.aliases:
+            name = re.sub(r" (?:speakers?|sound ?bar)$", "", name)  # "the Sonos speaker"
+        if (hit := self.config.aliases.get(name, name)) in self.config.speakers:
+            return hit
+        return {**{_compact(a): r for a, r in self.config.aliases.items()}, **{_compact(r): r for r in self.config.speakers}}.get(_compact(name), name)
+
+    def _said_room(self, said: str, named: str, resolved: str) -> bool:
+        return any(_has_name(said, n) for n in (resolved, _room_key(named), *(a for a, r in self.config.aliases.items() if r == resolved)))
+
+    def _no_speaker(self, named: str, resolved: str) -> Untried:
+        rooms = ", ".join(sorted(self.config.speakers))
+        return Untried(f"error: no speaker called {named.strip()[:40]!r}; the rooms are {rooms}",
+                       f"there's no speaker in the {resolved or named.strip()[:40]}. I can play in: {rooms}",
+                       among="there's no speaker in {n} of those rooms")
+
+    def _active_own_room(self) -> tuple[str, str] | None:
+        """Room where something we started plays or is paused (last acted on, if several)."""
+        with self._lock:
+            cands = sorted(((self._acted.get(e, 0), r, e) for r, e in self.config.speakers.items() if e in self._plays or e in self._books or e in self._music), reverse=True)
+        for _, room, ent in cands:
+            try:
+                st = self._state(ent)
+            except (HaError, AllowlistError):
+                continue
+            with self._lock:
+                if (self._ours_locked(ent, st) or ent in self._plays) and self._state_locked(ent, _raw_state(st)) in ("playing", "paused", "buffering"):
+                    return room, ent
+        return None
+
+    def _maybe_ask(self, act: MediaAction, ask: tuple[str | None, str | None, str]) -> str | None:
+        ask_where, guess_room, said = ask
+        if guess_room is not None:
+            tw = f" {' '.join(re.findall(r'[a-z0-9]+', (act.title or '').lower()))} "
+            if any(f" {' '.join(re.findall(r'[a-z0-9]+', m.group(0).lower()))} " not in tw for m in _PLACE.finditer(said)):
+                ent = self.config.speakers[guess_room]
+                return self._someone_elses(guess_room, ent) or ConfirmAsk(f"Shall I play {act.title or 'it'} in the {guess_room}?", replace(act, room=guess_room, entity=ent))
+            if guess_room != act.room and (refused := self._someone_elses(act.room, act.entity)) is not None:
+                return refused
+        return ConfirmAsk(f"{ask_where[0].upper()}{ask_where[1:]}. Shall I play {act.title or 'it'} in the {act.room}?", act) if ask_where is not None else None
+
+    def _room_ok(self, named: str, said: str, last_room: str | None) -> bool:
+        k = self._resolve_key(named)
+        return k in self.config.speakers and (self._said_room(said, named, k) or (last_room is not None and k == self._resolve_key(last_room)))
+
+    def _unknown_place(self, said: str, title: str = "") -> str | None:
+        tw = f" {' '.join(re.findall(r'[a-z0-9]+', title.lower()))} "
+        known = {_compact(n) for r in self.config.speakers for n in (r, *(a for a, x in self.config.aliases.items() if x == r))}
+        for m in _PLACE.finditer(said):
+            if f" {' '.join(re.findall(r'[a-z0-9]+', m.group(0).lower()))} " in tw:
+                continue
+            if (m.group(1) or "").lower() in _NO_PLACE or re.search(r"\b(?:turn|switch|put|leave|keep)\s+$", said[:m.start()], re.I):
+                continue
+            rest = re.findall(r"[a-z0-9]+", said[m.start(1):].lower()) if m.group(1) else []
+            if any("".join(rest[:k]) in known for k in range(1, min(len(rest), 4) + 1)):
+                continue
+            return f"{m.group(1)} room" if len(rest) > 1 and rest[1] == "room" else (m.group(1) or "")
+        return None
+
+    def _no_speaker_place(self, place: str) -> Untried:
+        rooms = ", ".join(sorted(self.config.speakers))
+        msg = f"there's no speaker in the {place}. I can play in: {rooms}" if place else f"I don't know which room you mean. I can play in: {rooms}"
+        return Untried(f"refused: {msg}.", msg)
+
+    def script_room(self, *, code: str | None = None, args: Mapping[str, Any] | None = None, room_hint: str | None = None,
+                    said: str = "", last_room: str | None = None, followup_rooms: Iterable[str] = ()) -> Failed | None:
+        """Refuse a program starting sound without a room (or in an unknown place) before any step runs, and at each call."""
+        if args is not None:
+            if args.get("action") != "play":
+                return None
+            res = self._room(args.get("room"), room_hint, "play", said=said, followup_rooms=followup_rooms, last_room=last_room)
+            if isinstance(res, str):
+                return res if isinstance(res, Failed) else Failed(res)
+            room, _ent, _away, ask_where, guess_room, _rem = res
+            if ask_where is not None:
+                return Failed(f"refused: {ask_where}. Say which room, for example the {room}.", f"{ask_where}. Say which room, for example the {room}")
+            if guess_room is not None:
+                query = str(args.get("query") or "")
+                if (place := self._unknown_place(said, query)) is not None:
+                    return self._no_speaker_place(place)
+                tw = f" {' '.join(re.findall(r'[a-z0-9]+', query.lower()))} "
+                if any((m.group(1) or "").lower() not in _NO_PLACE and f" {' '.join(re.findall(r'[a-z0-9]+', m.group(0).lower()))} " not in tw for m in _PLACE.finditer(said)):
+                    return Failed(f"refused: you didn't ask for the {guess_room}", f"I didn't start it in the {guess_room}")
+            return None
+        src = re.sub(r"--[^\n]*", "", code or "")
+        plays = [b for b in re.findall(r"""\bcall\s*\(\s*["']media["']\s*,\s*\{([^}]*)\}""", src) if re.search(r"""\baction\s*=\s*["']play["']""", b)]
+        if not plays or self.said_rooms(said):
+            return None
+        for b in plays:
+            qm = re.search(r"""\bquery\s*=\s*["']([^"']+)["']""", b)
+            rm_lit = re.search(r"""\broom\s*=\s*["']([^"']+)["']""", b)
+            if rm_lit is not None and room_hint and self._resolve_key(rm_lit.group(1)) == self._resolve_key(room_hint):
+                continue  # the room the person is in
+            if qm is not None and rm_lit is not None and (place := self._unknown_place(said, qm.group(1))) is not None:
+                return self._no_speaker_place(place)
+        if not any((rm := re.search(r"""\broom\s*=\s*([^,}\s][^,}]*)""", b)) is None or rm.group(1).strip() in ("nil", '""', "''") for b in plays):
+            return None
+        res = self._room(None, room_hint, "play")
+        if isinstance(res, str):
+            return res if isinstance(res, Failed) else Failed(res)
+        return Failed(f"refused: {res[3]}. Say which room, for example the {res[0]}.", f"{res[3]}. Say which room, for example the {res[0]}") if res[3] is not None else None
+
+    def _room(self, named: Any, hint: str | None, action: str, *, said: str | None = None,
+              followup_rooms: Iterable[str] = (), last_room: str | None = None) -> tuple[str, str, bool, str | None, str | None, bool] | str:
+        raw_hint = hint.strip() if isinstance(hint, str) else ""
+        room_known = bool(raw_hint) and not raw_hint.startswith(("!", "#"))
+        hint_key = self._resolve_key(raw_hint) if room_known else ""
+        own_has = room_known and hint_key in self.config.speakers
+        named_str = named.strip() if isinstance(named, str) and named.strip() else ""
+        key_ = self._resolve_key(named_str) if named_str else ""
+        own_room, person_named = bool(key_) and room_known and key_ == hint_key, bool(named_str) and (said is None or self._said_room(said, named_str, key_))
+        sp, default = self.config.speakers, self.config.default_room
+        def _away(r: str) -> bool:
+            return (room_known and hint_key != r) or (not room_known and len(sp) > 1)
+        if action != "play":
+            if named_str and not (own_room and not own_has and not person_named):
+                return (key_, sp[key_], _away(key_), None, None, person_named or (own_has and key_ == hint_key)) if key_ in sp else self._no_speaker(named_str, key_)
+            if own_has:
+                return hint_key, sp[hint_key], False, None, None, True
+            if (active := self._active_own_room()) is not None:
+                return active[0], active[1], True, None, None, self._said_room(said or "", active[0], active[0])
+            return default, sp[default], _away(default), None, None, self._said_room(said or "", default, default)
+        guess: str | None = None
+        if named_str:
+            if person_named or own_room or (last_room is not None and key_ == self._resolve_key(last_room)) or key_ in frozenset(followup_rooms):
+                if key_ in sp:
+                    return key_, sp[key_], _away(key_), None, None, True
+                if person_named:
+                    return self._no_speaker(named_str, key_)
+            else:
+                guess = key_ if key_ in sp else (default if default in sp else None)
+        if own_has:
+            return hint_key, sp[hint_key], False, None, guess, True
+        choice = self.room_policy(MediaRoomFacts(room_known, False, default in sp, False, "start", len(sp) == 1))
+        if choice.action == "default_room" and default in sp:
+            return default, sp[default], _away(default), None, guess, False
+        where = f"there's no speaker in the {hint_key}" if room_known else "I don't know which room you're in"
+        if choice.action == "refuse" or default not in sp:
+            return Untried(f"refused: {where}", f"I can't do that because {where}")
+        return default, sp[default], True, where, guess, False
 
     def _state(self, entity: str) -> dict[str, Any]:
         st = self.ha.state(entity)
@@ -836,12 +1098,12 @@ class MediaTool:
 
     # ------------------------------------------------------------------ actions
     def _play(self, args: Mapping[str, Any], room: str, entity: str, *, may_books: bool, said: str, about_books: bool,
-              may_send_out: bool) -> str:
+              may_send_out: bool, elsewhere: bool = False, room_ask: tuple[str | None, str | None, str] = (None, None, "")) -> str:
         kind, query = args.get("kind"), str(args.get("query") or "").strip()[:200]
         item_id = str(args.get("item_id") or "").strip()
         books = self.config.audiobooks and self.abs is not None and may_books
         if kind == "audiobook":
-            return self._play_audiobook(query, item_id, args.get("pick") is True, room, entity)
+            return self._play_audiobook(query, item_id, args.get("pick") is True, room, entity, elsewhere=elsewhere, room_ask=room_ask)
         if kind not in (None, "", "music"):
             return Malformed("error: kind must be music" + (" or audiobook" if self.config.audiobooks else ""))
         if not query:
@@ -856,7 +1118,7 @@ class MediaTool:
         if books and (asked_book or not asked_music):
             hits = self._books_called(query, loose=asked_book or about_books)
             if hits and (asked_book or about_books):
-                return self._start_one_of(hits, query, room, entity)
+                return self._start_one_of(hits, query, room, entity, elsewhere=elsewhere, room_ask=room_ask)
         mtype = args.get("media_type") if args.get("media_type") in MUSIC_TYPES else None
         if not may_send_out and self.config.music_backend in ("spotify", "music_assistant"):
             problem = REFUSED_SEARCH  # before the set-up check, which would itself ask Spotify
@@ -914,11 +1176,13 @@ class MediaTool:
         if hits:
             title = spoken_title(hits[0].title)
             if problem or (self.config.music_backend in ("spotify", "music_assistant") and (found is None or not found.exact)):
-                return self._start_one_of(hits, query, room, entity)
+                return self._start_one_of(hits, query, room, entity, elsewhere=elsewhere, room_ask=room_ask)
             other = f"the music ({found.spoken})" if found is not None else "music of that name"
             return f"There is an audiobook called {title} and {other}. Ask the user which one, then call again with that kind."
         if problem:
             return problem
+        if self.config.music_backend == "plex" and mtype == "radio":
+            return Untried("error: the Plex backend cannot play radio; ask for an artist, album, track or playlist")
         if found is not None and self.config.music_backend == "music_assistant" and not _AGAIN.search(said):
             before = self._last_played.get(entity)
             now = self._state(entity)
@@ -928,7 +1192,11 @@ class MediaTool:
                 return Failed(f"refused: {found.spoken} is playing already, so it is probably not the one they mean. Nothing was changed. "
                               "Ask who it is by, or what film or album it is from, then call again with from.",
                               f"that is the one playing now, {found.spoken}. Who is yours by, or what is it from")
-        out = self._play_music(query, mtype, found, room, entity)
+        act = MediaAction(room, entity, kind="music", title=found.spoken if found is not None else query, found=found,
+                          query=query, media_type=mtype, needs_egress=self.config.music_backend in ("spotify", "music_assistant"))
+        if (asked := self._maybe_ask(act, room_ask)) is not None:
+            return asked
+        out = self._play_music(query, mtype, found, room, entity, elsewhere=elsewhere)
         if found is not None and isinstance(out, Changed):
             self._last_played[entity] = (found.uris, time.monotonic())
         return out
@@ -962,7 +1230,8 @@ class MediaTool:
                         found = _ma_pick({**results, "tracks": [*(results.get("tracks") or ()), *song]}, query, mtype, origin, known_for=known_for)
         return found, nearest
 
-    def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str) -> str:
+    def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str, *,
+                    elsewhere: bool = False) -> str:
         backend = self.config.music_backend
         if backend == "plex" and mtype == "radio":
             return Untried("error: the Plex backend cannot play radio; ask for an artist, album, track or playlist")
@@ -972,7 +1241,7 @@ class MediaTool:
             self._command("music_assistant/play_media", entity, {
                 "media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"}, state="playing")
             self._record_music(entity, found.uris, found.kind, found.name)
-            return self._done(f"Playing {found.spoken} on the {room} speaker")
+            return self._done(f"Playing {found.spoken} on the {room} speaker", heard=not elsewhere)
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
@@ -984,14 +1253,14 @@ class MediaTool:
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
             self._record_music(entity, found.uris, found.kind, found.name)
-            return self._done(f"Playing {found.spoken} on the {room} speaker")
+            return self._done(f"Playing {found.spoken} on the {room} speaker", heard=not elsewhere)
         key = {"artist": "artist_name", "album": "album_name", "track": "track_name",
                "playlist": "playlist_name"}[mtype or "artist"]
         self._command("media_player/play_media", entity, {
             "media_content_type": "music",
             "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})}, state="playing")
         self._record_music(entity, (), mtype or "plex", query)
-        return self._done(f"Asked for {query} on the {room} speaker")
+        return self._done(f"Asked for {query} on the {room} speaker", heard=not elsewhere)
 
     def _record_music(self, entity: str, uris: tuple[str, ...], kind: str, title: str) -> None:
         with self._lock:
@@ -1041,16 +1310,17 @@ class MediaTool:
         assert self.abs is not None
         return self.abs.in_progress(1) or self.abs.any_one(self.abs.recent(1)[1])
 
-    def _play_audiobook(self, query: str, item_id: str, pick: bool, room: str, entity: str) -> str:
+    def _play_audiobook(self, query: str, item_id: str, pick: bool, room: str, entity: str, *, elsewhere: bool = False,
+                        room_ask: tuple[str | None, str | None, str] = (None, None, "")) -> str:
         if not self.config.audiobooks or self.abs is None:
             return NO_BOOKS
         if item_id:
-            return self._start_book(item_id, query, room, entity)
+            return self._start_book(item_id, query, room, entity, elsewhere=elsewhere, room_ask=room_ask)
         if not query:
             if not pick:
                 return self.suggest_audiobooks()
             chosen = self._pick_one()
-            return self._start_one_of(chosen, "", room, entity) if chosen else EMPTY_LIBRARY
+            return self._start_one_of(chosen, "", room, entity, elsewhere=elsewhere, room_ask=room_ask) if chosen else EMPTY_LIBRARY
         hits = self._search_books(query)
         if not hits and (near := self.abs.search(query.rpartition(" by ")[0]) if " by " in query else []):
             return BookOffer("No book by that author, but there is this; ask if it is the one, then call again with kind=audiobook and "
@@ -1060,22 +1330,26 @@ class MediaTool:
             return Untried(f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are.",
                            "I didn't find that audiobook", among="I didn't find {n} of those audiobooks",
                            name=query, named=f"I didn't find {query} among the audiobooks")
-        return self._start_one_of(hits, query, room, entity)
+        return self._start_one_of(hits, query, room, entity, elsewhere=elsewhere, room_ask=room_ask)
 
-    def _start_one_of(self, hits: list[AbsBook], query: str, room: str, entity: str) -> str:
+    def _start_one_of(self, hits: list[AbsBook], query: str, room: str, entity: str, *, elsewhere: bool = False,
+                      room_ask: tuple[str | None, str | None, str] = (None, None, "")) -> str:
         exact = [h for h in hits if _is_called(h, query)]
         if len(hits) > 1 and len(exact) != 1:
             return BookOffer("Several audiobooks match; ask which one, then call again with kind=audiobook and its item_id: "
                              + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author} for h in hits[:3]]))
         chosen = exact[0] if exact else hits[0]
-        return self._start_book(chosen.item_id, spoken_title(chosen.title), room, entity)
+        return self._start_book(chosen.item_id, spoken_title(chosen.title), room, entity, elsewhere=elsewhere, room_ask=room_ask)
 
-    def _start_book(self, item_id: str, title: str, room: str, entity: str) -> str:
+    def _start_book(self, item_id: str, title: str, room: str, entity: str, *, elsewhere: bool = False,
+                    room_ask: tuple[str | None, str | None, str] = (None, None, "")) -> str:
         assert self.abs is not None
+        if (asked := self._maybe_ask(MediaAction(room, entity, kind="audiobook", title=title, item_id=item_id), room_ask)) is not None:
+            return asked
         if self.ha.dry_run:
             # Starting a session records the book as in progress on the real server: a dry run opens none and saves
             # nothing (the search above is a read).
-            return self._done(f"Would play the audiobook {title or item_id} on the {room} speaker")
+            return self._done(f"Would play the audiobook {title or item_id} on the {room} speaker", heard=not elsewhere)
         self._save_book_position(entity, forget=True)
         pb = self.abs.start(item_id, title)
         self._command("media_player/play_media", entity, {
@@ -1089,7 +1363,7 @@ class MediaTool:
             self._last_played.pop(entity, None)
             self._started[entity] = self.monotonic()
         if not seek_s:
-            return self._done(playing)
+            return self._done(playing, heard=not elsewhere)
         try:
             self.ha.media_call("media_player/media_seek", entity, {"seek_position": seek_s})
         except HaError as e:  # it plays all the same, only from an earlier place
@@ -1099,7 +1373,7 @@ class MediaTool:
                               "it's playing, but I'm not sure I skipped ahead to your place")
             return Failed(f"{playing}, but I could not skip ahead to your place.", "it's playing, but I couldn't skip ahead to your place")
         book.keep_s = 0.0
-        return self._done(f"{playing}, {RESUMING} {int(seek_s + pb.track_start_s) // 60} minutes")
+        return self._done(f"{playing}, {RESUMING} {int(seek_s + pb.track_start_s) // 60} minutes", heard=not elsewhere)
 
     def _save_book_position(self, entity: str, *, forget: bool) -> None:
         """Save where an audiobook we started on this speaker got to, so a later play resumes there. Best effort: a
@@ -1241,6 +1515,8 @@ class MediaTool:
 
     def _commanded(self, entity: str, state: str | None, volume: float | None) -> None:
         with self._lock:
+            self._act_seq += 1
+            self._acted[entity] = self._act_seq
             if entity in self._crossing:
                 self._crossing[entity].append((state, volume))
             self._did_locked(entity, state, volume)

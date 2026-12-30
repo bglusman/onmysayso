@@ -500,6 +500,10 @@ def dispatch_tool(
     ``anybody``: a "stop" or "pause" for what we play in this room needs no rights, and private talk does not forbid it: a word
     that short rarely tells whose voice it is, and nothing leaves the house."""
     out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss, anybody=anybody)
+    if (conf := getattr(out, "confirm", None)) is not None:
+        ctx.assistant.pending_offer = (conf[0], name, conf[1], str(out))
+    if asked := getattr(out, "asked_rooms", ()):
+        ctx.assistant.asked_rooms = asked
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
         if isinstance(out, Failed):
@@ -562,10 +566,14 @@ def _checked_dispatch(
         if media is None:
             return f"error: unknown tool {name!r}"
         out = media.run(args, room_hint=getattr(ctx.assistant, "room", None),
-                         may_play_audiobooks=decision.profile == ProfileName.ADULT and not decision.guest,
-                         # speakers and books are local; a music search is not
-                         may_send_out=not decision.holds_private and decision.allows(Cap.WEB_EGRESS),
-                         said=getattr(ctx.assistant, "said", ""), about_books=getattr(ctx.assistant, "about_books", False))
+                        may_play_audiobooks=decision.profile == ProfileName.ADULT and not decision.guest,
+                        may_send_out=not decision.holds_private and decision.allows(Cap.WEB_EGRESS),
+                        said=str(getattr(ctx.assistant, "said", "") or ""),
+                        about_books=getattr(ctx.assistant, "about_books", False),
+                        followup_rooms=getattr(ctx.assistant, "followup_rooms", ()),
+                        last_room=getattr(ctx.assistant, "last_speaker_room", None),
+                        on_room=lambda r: setattr(ctx.assistant, "speaker_room", r),
+                        room_blocked=getattr(ctx.assistant, "room_blocked", None))
         if isinstance(out, BookOffer):
             ctx.assistant.offered_books = True
         return out

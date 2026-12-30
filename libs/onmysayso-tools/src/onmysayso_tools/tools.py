@@ -460,21 +460,15 @@ class ToolDecision:
 def tool_decisions() -> tuple[ToolDecision, ...]:
     """Policy decisions defined by tools in this package."""
     from onmysayso_tools.media import (
-        LISTENING_DECISION,
-        LISTENING_MEDIA_FALLBACK,
-        ListeningMediaFacts,
-        ListeningMediaOutcome,
-        decide_listening_media,
+        LISTENING_DECISION, LISTENING_MEDIA_FALLBACK, MEDIA_ROOM_DECISION, MEDIA_ROOM_FALLBACK,
+        ListeningMediaFacts, ListeningMediaOutcome, MediaRoomFacts, MediaRoomOutcome,
+        decide_listening_media, decide_media_room,
     )
-
     return (
-        ToolDecision(
-            name=LISTENING_DECISION,
-            facts_type=ListeningMediaFacts,
-            out_type=ListeningMediaOutcome,
-            builtin=decide_listening_media,
-            fallback=lambda _f: LISTENING_MEDIA_FALLBACK,
-        ),
+        ToolDecision(LISTENING_DECISION, ListeningMediaFacts, ListeningMediaOutcome, decide_listening_media,
+                     lambda _f: LISTENING_MEDIA_FALLBACK),
+        ToolDecision(MEDIA_ROOM_DECISION, MediaRoomFacts, MediaRoomOutcome, decide_media_room,
+                     lambda _f: MEDIA_ROOM_FALLBACK),
     )
 
 

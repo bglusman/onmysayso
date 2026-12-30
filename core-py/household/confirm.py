@@ -6,7 +6,8 @@ a yes, so ``household.forget`` reads its answers itself.)"""
 from __future__ import annotations
 
 import re
-from typing import Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 
 ANSWER_S = 60.0  # for the yes
 
@@ -19,7 +20,33 @@ _REFUSAL = (r"(?:no|nope|nah|no way|not now|not yet|not that|absolutely not|defi
 _NO = re.compile(_LEAD + rf"{_REFUSAL}\b(?:\W+(?:{_REFUSAL}|{_IT}|do (?:it|that)|alone|as it is|then|please|thanks|thank you|sorry|ok|okay)\b)*\W*", re.I)
 _STARTS_YES = re.compile(_LEAD + r"(?:yes|yeah|yep|yup|sure)\b", re.I)
 
+_OFFER_LEAD = r"\W*(?:(?:oh|well|please|um|uh|hm+)\b\W*)*"
+_YES_HEAD = r"(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|play it|do it|do that|please do|that['’]s fine)"
+_YES_TAIL = r"(?:please|thanks|thank you|ok|okay|go ahead|play it|do it|do that|please do|that['’]s fine|do|there)"
+_OFFER_YES = re.compile(_OFFER_LEAD + _YES_HEAD + rf"\b(?:\W+{_YES_TAIL}\b)*\W*", re.I)
+_OFFER_NO = re.compile(_OFFER_LEAD + r"(?:no|nope|nah|cancel(?: that| it)?|never ?mind|nevermind|not now|no way|don't(?: bother)?|don’t(?: bother)?)\b(?:\W*(?:thanks|thank you|please|ok|okay)\b)*\W*", re.I)
+
 Answer = Literal["yes", "no", "yes and more"]
+
+
+@dataclass(frozen=True)
+class ConfirmKey:
+    """Account, device and memory zone that may answer a stored confirmation."""
+    device_id: str
+    zone: str | None
+    slot: str | None
+
+
+@dataclass(frozen=True)
+class ConfirmOffer:
+    """Stored yes/no question of the core's own: why, exact call, and the asking turn's decision."""
+    reason: str
+    tool: str
+    call: Any
+    question: str
+    key: ConfirmKey
+    until: float
+    asked_with: Any
 
 
 def read_answer(said: str) -> Answer | None:
@@ -30,3 +57,10 @@ def read_answer(said: str) -> Answer | None:
         if _NO.fullmatch(said):
             return "no"
     return "yes and more" if _STARTS_YES.match(said) else None
+
+
+def read_offer_answer(said: str) -> Literal["yes", "no"] | None:
+    """Whole-sentence yes or no only; everything else (stop, skip, 'yes, but ...') clears the offer."""
+    if said.rstrip().endswith("?"):
+        return None
+    return "yes" if _OFFER_YES.fullmatch(said) else "no" if _OFFER_NO.fullmatch(said) else None

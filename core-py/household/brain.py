@@ -66,7 +66,7 @@ from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, H
 from household.decisions import (
     MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
     OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
-from household.confirm import read_answer
+from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
@@ -175,8 +175,13 @@ class _AssistantAdapter:
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
         turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
+        pending_before: ConfirmOffer | None = None, followup_rooms: tuple[str, ...] = (), last_speaker_room: str | None = None,
     ) -> None:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
+        self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
+        self.pending_offer: tuple[str, str, Any, str] | None = None
+        self.asked_rooms: tuple[str, ...] = ()
+        self.last_speaker_room, self.speaker_room = last_speaker_room, None
         self.form_store, self.form_handons, self.form_key = form_store, form_handons, form_key
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
@@ -339,6 +344,7 @@ class _ConnState:
     delivery_account: str | None = None
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
+    pending_offer: ConfirmOffer | None = None
     asked_if_for_me: tuple[_HistoryKey, str, float] | None = None  # (key, original_sentence, expires_at) after "Was that for me?"
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
@@ -455,6 +461,8 @@ class HouseholdAgent(Agent):
         """``on_tool`` hears when a tool starts (True) and ends (False): other speech (a due timer) need not wait for a slow
         one, and a silent wait gets a line. ``deadline_s``: when the caller gives the turn up."""
         t0 = time.perf_counter()
+        if not getattr(self.assistant, "said", ""):
+            self.assistant.said = command
         no_store = decision.no_store
         guest = decision.guest
         child = decision.child
@@ -594,7 +602,7 @@ class HouseholdAgent(Agent):
                 last = next((e.text for e in reversed(self.memory.recent(Viewer(self.user, local=True, guest=guest)))
                              if e.kind == "assistant" and e.text), None)
             asked = self._open_q is not None or (last or prev_reply or "").rstrip().endswith("?")
-            if not (asked and (read_answer(command) is not None or is_continue(command))):
+            if not (asked and (read_answer(command) is not None or read_offer_answer(command) is not None or is_continue(command))):
                 src = "followup" if raw_src == "followup" else "wake"
                 # The assistant's own question may be answered in any words: as strict then as after a wake word.
                 thresh = addr_cfg[2] if src == "followup" and not asked else addr_cfg[1]
@@ -770,6 +778,28 @@ class HouseholdAgent(Agent):
                     turn_log.route["tools"], turn_log.must_hear = ["mcp"], True
                     yield reply
                     return
+            offer_before: ConfirmOffer | None = getattr(self.assistant, "pending_before", None)
+            if offer_before is not None and not decision.perhaps_the_tv and (ans := read_offer_answer(command)) is not None:
+                turn_log.route["tools"], turn_log.must_hear = [offer_before.tool], True
+                if time.monotonic() > offer_before.until:
+                    if ans == "yes":
+                        yield "That was a while ago, so I haven't done it. If you still want that, ask me again."
+                        return
+                elif ans == "no":
+                    yield "Okay, I won't do that."
+                    return
+                else:
+                    same_request = (decision.lowered and not decision.private_turn
+                                    and getattr(self.assistant, "turn_source", None) == "followup"
+                                    and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
+                    on_tool(True)
+                    try:
+                        out = dispatch_tool(offer_before.tool, offer_before.call, ctx,
+                                            decision=offer_before.asked_with if same_request else decision, still_valid=still_valid)
+                    finally:
+                        on_tool(False)
+                    yield str(out) if isinstance(out, (Changed, Looked)) else f"Sorry, {out.said if isinstance(out, Failed) else Failed.said}."
+                    return
 
             def note_devices(name: str, args: dict[str, Any], out: str) -> None:
                 """Keep which devices this turn acted on, for "it" in the next one."""
@@ -865,6 +895,8 @@ class HouseholdAgent(Agent):
                 if reply is not None:
                     if books not in (turn_log.route.get("tools") or ()):
                         turn_log.note_tool(books)
+                    if getattr(self.assistant, "pending_offer", None) is not None:
+                        turn_log.must_hear = True
                     if getattr(self.assistant, "reply_max_words", None) is not None and isinstance(book_out[-1], Heard):
                         turn_log.heard_instead = reply
                         return
@@ -1230,11 +1262,13 @@ class HouseholdAgent(Agent):
 
         def to_ask() -> bool:
             """The core has a question of its own to put: what the model says of that is not to be relied on."""
-            return forgetting is not None and forgetting.has_line or mcp is not None and mcp.has_line
+            return (forgetting is not None and forgetting.has_line or mcp is not None and mcp.has_line
+                    or getattr(self.assistant, "pending_offer", None) is not None)
 
         def only_asks(name: str) -> bool:
             """This tool did nothing in this turn but lead to that question."""
-            return name == "forget" or mcp is not None and mcp.asked is not None and name == mcp.asked.name
+            return (name == "forget" or mcp is not None and mcp.asked is not None and name == mcp.asked.name
+                    or (pend := getattr(self.assistant, "pending_offer", None)) is not None and name == pend[1])
 
         filler_done = told_started = False
         told_changed: list[Changed] = []
@@ -1445,6 +1479,10 @@ class HouseholdAgent(Agent):
                 turn_log.core_private_reply = True
             turn_log.must_hear = forgetting.put = True
             yield from out_loud(forgetting.line(after_words=bool(facts.spoken.strip())), first=True)
+        if (pend := getattr(self.assistant, "pending_offer", None)) is not None:
+            turn_log.must_hear = True
+            if pend[3] not in facts.spoken:
+                yield from out_loud(pend[3], first=True)
         turn_log.route["steps"] = step
         if not facts.spoken and not turn_log.heard_instead:
             yield "Sorry, I don't have an answer for that."
@@ -1578,6 +1616,7 @@ class HouseholdBrain:
         if quieter is not None:
             quieter.on_change = self._notify_here
             quieter.quiet_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.quiet_decision, facts))
+            quieter.room_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.room_decision, facts))
         self._media: MediaTool | None = quieter
         self._quieter = quieter
         self._quiet_pool: ThreadPoolExecutor | None = (
@@ -2415,6 +2454,9 @@ class HouseholdBrain:
         asked_before, state.asked_to_forget = state.asked_to_forget, None
         forgetting = ForgetRequest(asked_before[1] if asked_before is not None and asked_before[0] == history_key else None)
         change_before, state.asked_to_change = state.asked_to_change, None
+        confirm_key = ConfirmKey(device.device_id, zone_name, acct if (rec is not None and rec.gateway) else None)
+        pending_raw, state.pending_offer = state.pending_offer, None
+        pending_before = pending_raw if pending_raw is not None and pending_raw.key == confirm_key else None
         unsure_before, state.asked_if_for_me = state.asked_if_for_me, None
         unsure_declined = False
         if (
@@ -2478,6 +2520,9 @@ class HouseholdBrain:
                            and time.monotonic() - self._began_silently.get(device.device_id, -math.inf) < BEGAN_SILENTLY_S else self._cfg.decisions.addressed,
                            self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold, self._cfg.decisions.addressed_run),
             ringing=device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0,
+            pending_before=pending_before,
+            followup_rooms=() if read_offer_answer(text) == "no" or is_stop(text) else history.followup_rooms(),
+            last_speaker_room=history.last_speaker_room(),
         )
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
@@ -2486,7 +2531,8 @@ class HouseholdBrain:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
                 out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
-                out.programs = out.questions = out.listening = out.forgetting = out.mcp = None
+                out.programs = out.questions = out.listening = out.forgetting = out.mcp = out.pending_before = out.pending_offer = None
+                out.room_blocked = set()
                 return out
 
             def decide_now() -> TurnDecision | None:
@@ -2761,7 +2807,11 @@ class HouseholdBrain:
                 await asyncio.to_thread(worker.join, 0.15)
 
         # Commit dialogue state only after a completed turn, on the event loop.
+        if decision.perhaps_the_tv and pending_raw is not None and state.pending_offer is None:
+            state.pending_offer = pending_raw  # a television does not use up what a person was asked
         if outcome == "ignored":
+            if pending_raw is not None and state.pending_offer is None:
+                state.pending_offer = pending_raw  # ignored turn below cutoff clears nothing
             if still_valid():
                 self._ignored[(acct or "", turn_id)] = None
                 if len(self._ignored) > 64:
@@ -2819,6 +2869,9 @@ class HouseholdBrain:
             state.asked_to_forget = history_key, forgetting.asked
         if turn_mcp is not None and turn_mcp.put and turn_mcp.asked is not None and history_key is not None:
             state.asked_to_change = history_key, turn_mcp.asked
+        if assistant.pending_offer is not None:
+            reason, tool, call, question = assistant.pending_offer
+            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         completed = HistoryTurn(
@@ -2829,6 +2882,12 @@ class HouseholdBrain:
             no_store=no_store,
             guest=guest,
             offered_books=assistant.offered_books,
+            followup_rooms=assistant.asked_rooms or (
+                self._quieter.said_rooms(text)
+                if self._quieter is not None and reply_text.rstrip().endswith("?") and assistant.pending_offer is None
+                else ()
+            ),
+            speaker_room=assistant.speaker_room,
             devices=turn_log.devices,
             storable=mem_keep.may_log,
             refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,

@@ -305,6 +305,14 @@ def lowered(asked: TurnDecision, now: TurnDecision | None) -> TurnDecision | Non
     return replace(asked, access=replace(asked.access, caps=asked.access.caps & now.access.caps & ~Cap.LOCKS))
 
 
+def _room_refusal(ctx: ToolContext, *, code: str | None = None, args: dict[str, Any] | None = None) -> Failed | None:
+    q = getattr(ctx.assistant, "quieter", None)
+    return q.script_room(code=code, args=args, room_hint=getattr(ctx.assistant, "room", None),
+                         said=str(getattr(ctx.assistant, "said", "") or ""),
+                         last_room=getattr(ctx.assistant, "last_speaker_room", None),
+                         followup_rooms=getattr(ctx.assistant, "followup_rooms", ())) if q is not None and hasattr(q, "script_room") else None
+
+
 class CoreHostTools:
     """``HostTools`` implementation delegating every nested call through ``dispatch_tool``."""
 
@@ -369,13 +377,10 @@ class CoreHostTools:
         if name == HOME_TOOL:
             self.requests.add(str(args.get("request")))
         later = self._job.later if self._job is not None else None
-        out = self._call_later(name, args, later) if later is not None else dispatch_tool(
-            name,
-            args,
-            self._ctx,
-            decision=self._decision,
-            still_valid=self._still_valid,
-        )
+        q = getattr(self._ctx.assistant, "quieter", None)
+        refused = _room_refusal(self._ctx, args=args) if q is not None and name == getattr(q, "tool_name", None) else None
+        out = refused if refused is not None else (self._call_later(name, args, later) if later is not None else dispatch_tool(
+            name, args, self._ctx, decision=self._decision, still_valid=self._still_valid))
         if self._made is not None:
             self._made.append((name, args, out))
         if self._job is not None and self._job.later is not None and went_wrong(out):  # also a call that was running when the turn ended
@@ -461,6 +466,8 @@ class TurnPrograms:
         still_valid: Callable[[], bool] = _always_valid,
     ) -> str:
         """Run ``code`` with per-channel/per-turn cancellation; return the tool result string. ``Changed`` with ``STARTED``: it goes on."""
+        if (refused := _room_refusal(ctx, code=code)) is not None:
+            return refused
         if self.goes_on is not None and not decision.guest and not decision.private_turn:
             return self._run_or_go_on(code, self.goes_on, ctx=ctx, decision=decision, still_valid=still_valid)
         from onmysayso_programs.runner import run_program

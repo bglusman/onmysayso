@@ -347,7 +347,7 @@ class Switch(Home):
     (("call", "set_timer", {"seconds": 172800, "label": "bread"}), ("call", "set_timer", {"seconds": 300, "label": "eggs"}),
      "time the bread for two days and the eggs for five minutes", "Sorry, I can't set one of those timers. The timer is set."),
     (("call", "media", {"action": "play", "kind": "music", "query": "jazz", "room": "attic"}), ("call", "media", {"action": "now_playing"}),
-     "play some jazz in the attic", "Sorry, I don't know that speaker. It is done.")])
+     "play some jazz in the attic", "Sorry, there's no speaker in the attic. I can play in: living room. It is done.")])
 def test_a_different_call_makes_up_for_nothing(tmp_path: Path, first: Any, then: Any, command: str, told: str) -> None:
     assert talk(tmp_path, in_turn(first, then, "It is done."), command, ha=Switch(), library=Library())[0] == told
 

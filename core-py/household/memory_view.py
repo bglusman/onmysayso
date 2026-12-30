@@ -41,9 +41,11 @@ class HistoryTurn:
     no_store: bool
     guest: bool
     offered_books: bool = False  # it listed audiobooks to choose from
+    followup_rooms: tuple[str, ...] = ()  # rooms named by the person in a turn that asked a follow-up question
+    speaker_room: str | None = None  # speaker room acted on in this turn, for follow-up starts within FOLLOW_S
     devices: tuple[str, ...] | None = None  # the home devices it read or acted on; (): it did something else; None: neither
     storable: bool = False  # these words may be written to disk
-    at: float = field(default_factory=time.monotonic)
+    at: float = field(default_factory=lambda: time.monotonic())
     refused: bool = False  # a memory zone would not keep it, though who spoke might have
     private_turn: bool = False  # the speaker asked for private or off-the-record mode
     core_private_reply: bool = False  # the core read out something from a private record into the reply
@@ -85,6 +87,12 @@ class ConnectionHistory:
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
+
+    def followup_rooms(self) -> tuple[str, ...]:
+        return self._turns[-1].followup_rooms if self._turns and time.monotonic() - self._turns[-1].at <= 60.0 else ()
+
+    def last_speaker_room(self) -> str | None:
+        return next((t.speaker_room for t in reversed(self._turns) if time.monotonic() - t.at <= FOLLOW_S and t.speaker_room is not None), None)
 
     def last_devices(self, viewer: Viewer) -> tuple[tuple[str, ...], bool]:
         """The entity ids that a follow-up without a name is about, and whether the very last turn was about them. None once

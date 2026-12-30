@@ -434,6 +434,12 @@ def _listening_media_facts() -> Any:
     return ListeningMediaFacts(kind="music", room="living room", source="wake")
 
 
+def _media_room_facts() -> Any:
+    from onmysayso_tools.media import MediaRoomFacts
+
+    return MediaRoomFacts(room_known=True, room_has_speaker=False, has_default_room=True, private_room=False, action_kind="start", single_speaker=False)
+
+
 _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("turn_access", TurnAccessFacts(
         ceiling="shared", device_user=None, is_gateway=False, mode="normal", guest_hint=True,
@@ -483,6 +489,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     )),
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("listening_media", _listening_media_facts()),
+    ("media_room", _media_room_facts()),
 ]
 
 
