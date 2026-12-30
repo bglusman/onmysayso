@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import time
 import types
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -34,6 +35,15 @@ _VOCABS: dict[str, frozenset[str]] = {
 _ASK_FIRST_MODES = frozenset(("none", "ask", "explain"))
 _UNSURE_WAKE_MODES = frozenset(("ask", "silent", "answer"))
 _MAX_DEPTH, _MAX_NODES = 8, 256
+_TIMEOUT_WARN_INTERVAL_S = 60.0
+
+
+class PolicyTimeoutError(TimeoutError):
+    """Raised when a policy exceeds its processor-time or elapsed-time limit."""
+
+    def __init__(self, message: str, *, limit: Literal["cpu", "wall"]) -> None:
+        super().__init__(message)
+        self.limit = limit
 
 
 @dataclass(frozen=True)
@@ -44,9 +54,13 @@ class PolicyLimits:
     max_steps: int = 50_000
     max_memory_kb: int = 1024
     max_delegate_depth: int = 4
+    wall_ms: int = 500
 
     def __post_init__(self) -> None:
-        if self.timeout_ms <= 0 or self.max_steps <= 0 or self.max_memory_kb <= 0 or self.max_delegate_depth < 0:
+        if (
+            self.timeout_ms <= 0 or self.wall_ms <= 0
+            or self.max_steps <= 0 or self.max_memory_kb <= 0 or self.max_delegate_depth < 0
+        ):
             raise ValueError("policy limits must be positive (max_delegate_depth >= 0)")
 
 
@@ -352,6 +366,7 @@ class PolicyDispatcher:
         limits: PolicyLimits = PolicyLimits(),
     ) -> None:
         self._limits = limits
+        self._last_timeout_warn: dict[str, float] = {}
         self._engines: dict[str, PolicyEngine] = {**(engines or {}), "builtin": BuiltinPolicyEngine()}
         self._policies = validate_policies(policies, available_engines=self._engines)
         self._compiled: dict[str, CompiledPolicy] = {
@@ -424,6 +439,14 @@ class PolicyDispatcher:
             delegate = self._make_delegate(current=name, current_facts=facts, current_plain=plain_facts,
                                            allowed=frozenset(policy_spec.delegates), depth=depth, active=active)
             return _validate_result(name, self._compiled[name](plain_facts, delegate))
+        except TimeoutError as exc:
+            now = time.monotonic()
+            last = self._last_timeout_warn.get(name)
+            if last is None or now - last >= _TIMEOUT_WARN_INTERVAL_S:
+                self._last_timeout_warn[name] = now
+                limit = exc.limit if isinstance(exc, PolicyTimeoutError) else "timeout"
+                log.warning("policy decision=%s error=%s limit=%s", name, type(exc).__name__, limit)
+            return DecisionResult(status=DecisionStatus.DECIDED, value=spec.fallback(facts))
         except Exception as exc:  # noqa: BLE001 - fail closed on any policy engine error or bad result
             log.warning("policy decision=%s error=%s", name, type(exc).__name__)
             return DecisionResult(status=DecisionStatus.DECIDED, value=spec.fallback(facts))

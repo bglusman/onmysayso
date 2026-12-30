@@ -10,7 +10,9 @@ from typing import Any, cast
 
 from onmysayso_lua import LuaVM, create_vm, is_sequence_keys, load_lupa
 
-from household.policy_engine import CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, _BuiltinError
+from household.policy_engine import (
+    CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, PolicyTimeoutError, _BuiltinError,
+)
 
 _MAX_DEPTH, _MAX_NODES, _MAX_BYTES = 8, 256, 16_384
 
@@ -23,6 +25,8 @@ class PolicyStepLimitError(RuntimeError):
 class _DecisionBudget:
     clock: Callable[[], float]
     deadline: float
+    wall_clock: Callable[[], float]
+    wall_deadline: float
     max_steps: int
     steps_used: int = 0
 
@@ -30,7 +34,9 @@ class _DecisionBudget:
         if self.steps_used > self.max_steps:
             raise PolicyStepLimitError(f"policy {name!r} exceeded {self.max_steps} steps")
         if self.clock() > self.deadline:
-            raise TimeoutError(f"policy {name!r} timed out")
+            raise PolicyTimeoutError(f"policy {name!r} exceeded cpu limit", limit="cpu")
+        if self.wall_clock() > self.wall_deadline:
+            raise PolicyTimeoutError(f"policy {name!r} exceeded wall limit", limit="wall")
 
     def consume(self, steps: int, name: str) -> None:
         self.steps_used += steps
@@ -157,8 +163,21 @@ class LuaPolicyEngine:
 
     name: str = "lua"
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.thread_time,
+        wall_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._clock = clock
+        self._wall_clock = wall_clock
+
+    def _new_budget(self, limits: PolicyLimits) -> _DecisionBudget:
+        return _DecisionBudget(
+            clock=self._clock, deadline=self._clock() + limits.timeout_ms / 1000.0,
+            wall_clock=self._wall_clock, wall_deadline=self._wall_clock() + limits.wall_ms / 1000.0,
+            max_steps=limits.max_steps,
+        )
 
     def compile(self, source: str, *, name: str, limits: PolicyLimits) -> CompiledPolicy:
         if type(source) is not str:
@@ -168,9 +187,7 @@ class LuaPolicyEngine:
         def _no_delegate(_lua: Any, _target: Any, _override: Any) -> Any:
             raise ValueError("delegate cannot be called during policy initialization")
 
-        compile_budget = _DecisionBudget(
-            clock=self._clock, deadline=self._clock() + limits.timeout_ms / 1000.0, max_steps=limits.max_steps,
-        )
+        compile_budget = self._new_budget(limits)
         try:
             vm = _create_policy_vm(
                 source, name=name, limits=limits, budget=compile_budget, delegate_fn=_no_delegate,
@@ -187,9 +204,7 @@ class LuaPolicyEngine:
             active_budget = _CURRENT_BUDGET.get()
             token: Token[_DecisionBudget | None] | None = None
             if active_budget is None:
-                budget = _DecisionBudget(
-                    clock=self._clock, deadline=self._clock() + limits.timeout_ms / 1000.0, max_steps=limits.max_steps,
-                )
+                budget = self._new_budget(limits)
                 token = _CURRENT_BUDGET.set(budget)
             else:
                 budget = active_budget

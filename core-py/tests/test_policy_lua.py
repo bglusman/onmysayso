@@ -308,16 +308,16 @@ def test_limits_enforce_steps_time_memory_and_log_no_facts(caplog: pytest.LogCap
     with caplog.at_level(logging.WARNING, logger=pe.__name__):
         res_t = d_clock.decide("hosted_allowed", _guest_facts())
     assert res_t.value == HostedAllowedOutcome(allowed=False)
-    assert any("hosted_allowed" in r.message and "TimeoutError" in r.message for r in caplog.records)
+    assert any("hosted_allowed" in r.message and "TimeoutError" in r.message and "limit=cpu" in r.message for r in caplog.records)
 
     caplog.clear()
-    d_wall = _dispatcher(
+    d_cpu = _dispatcher(
         "function decide(facts) while true do end end",
         limits=PolicyLimits(max_steps=50_000_000, timeout_ms=2),
     )
     with caplog.at_level(logging.WARNING, logger=pe.__name__):
-        assert d_wall.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
-    assert any("hosted_allowed" in r.message and "TimeoutError" in r.message for r in caplog.records)
+        assert d_cpu.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
+    assert any("hosted_allowed" in r.message and "TimeoutError" in r.message and "limit=cpu" in r.message for r in caplog.records)
 
     # 3. Memory limit (then subsequent call in fresh VM still works)
     caplog.clear()
@@ -912,3 +912,171 @@ def test_a_missing_fact_is_nil_and_a_missing_delegate_result_is_null() -> None:
            'assert(f.limit == nil and f.limit ~= null); assert(r.person == null and r.person ~= nil); return r end')
     d = _dispatcher(src, decision="turn_access", delegates=("builtin",))
     assert d.decide("turn_access", facts).value == PolicyDispatcher().decide("turn_access", facts).value
+
+
+def test_elapsed_time_jump_keeps_answer_and_wall_backstop_falls_back(caplog: pytest.LogCaptureFixture) -> None:
+    loop_src = "function decide(facts) local s = 0; for i = 1, 500 do s = s + i end; return { allowed = true } end"
+    # Elapsed time jumps by 0.4 s while CPU time stays at 0.0: answer stays, nothing logged.
+    wall_jumps = iter([0.0, 0.0, 0.0, 0.4])
+    d_paused = _dispatcher(
+        loop_src,
+        limits=PolicyLimits(),
+        engine=LuaPolicyEngine(clock=lambda: 0.0, wall_clock=lambda: next(wall_jumps, 0.4)),
+    )
+    with caplog.at_level(logging.WARNING, logger=pe.__name__):
+        assert d_paused.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=True)
+    assert caplog.records == []
+
+    # Just under and just past timeout_ms (20 ms CPU time).
+    for cpu_jump, expected in ((0.019, True), (0.021, False)):
+        caplog.clear()
+        cpu_ticks = iter([0.0, 0.0, 0.0, cpu_jump])
+        d_cpu = _dispatcher(
+            loop_src,
+            limits=PolicyLimits(),
+            engine=LuaPolicyEngine(clock=lambda t=cpu_ticks, j=cpu_jump: next(t, j), wall_clock=lambda: 0.0),
+        )
+        with caplog.at_level(logging.WARNING, logger=pe.__name__):
+            assert d_cpu.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=expected)
+        if expected:
+            assert caplog.records == []
+        else:
+            assert any("hosted_allowed" in r.message and "limit=cpu" in r.message for r in caplog.records)
+            assert all("holds_private" not in r.message and "local_answer" not in r.message for r in caplog.records)
+
+    # Just under and just past wall_ms (500 ms elapsed time backstop).
+    for wall_jump, expected in ((0.499, True), (0.501, False)):
+        caplog.clear()
+        wall_ticks = iter([0.0, 0.0, 0.0, wall_jump])
+        d_wall = _dispatcher(
+            loop_src,
+            limits=PolicyLimits(),
+            engine=LuaPolicyEngine(clock=lambda: 0.0, wall_clock=lambda t=wall_ticks, j=wall_jump: next(t, j)),
+        )
+        with caplog.at_level(logging.WARNING, logger=pe.__name__):
+            assert d_wall.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=expected)
+        if expected:
+            assert caplog.records == []
+        else:
+            assert any("hosted_allowed" in r.message and "limit=wall" in r.message for r in caplog.records)
+            assert all("holds_private" not in r.message and "local_answer" not in r.message for r in caplog.records)
+
+    # The default clocks: elapsed time moves 30 ms at every look, more than timeout_ms (subprocess: the default binds after the patch).
+    probe = (
+        "import sys, time\n"
+        "now = [0.0]\n"
+        "def later():\n"
+        "    now[0] += 0.03\n"
+        "    return now[0]\n"
+        "time.monotonic = later\n"
+        "sys.path.insert(0, 'core-py')\n"
+        "from household.decisions import HostedAllowedFacts, HostedAllowedOutcome\n"
+        "from household.policy_engine import PolicyDispatcher, PolicyLimits, PolicySpec\n"
+        "from household.policy_lua import LuaPolicyEngine\n"
+        "d = PolicyDispatcher(engines={'lua': LuaPolicyEngine()}, "
+        "policies={'hosted_allowed': PolicySpec(engine='lua', source="
+        "'function decide(f) local s=0; for i=1,500 do s=s+i end; return {allowed=true} end')}, "
+        "limits=PolicyLimits())\n"
+        "res = d.decide('hosted_allowed', HostedAllowedFacts(caps=1, guest=True, holds_private=False))\n"
+        "assert res.value == HostedAllowedOutcome(allowed=True), res\n"
+        "endless = PolicyDispatcher(engines={'lua': LuaPolicyEngine(clock=lambda: 0.0)}, "
+        "policies={'hosted_allowed': PolicySpec(engine='lua', source='function decide(f) while true do end end')}, "
+        "limits=PolicyLimits(max_steps=10**9))\n"
+        "worked = time.thread_time()\n"
+        "res = endless.decide('hosted_allowed', HostedAllowedFacts(caps=1, guest=True, holds_private=False))\n"
+        "assert res.value == HostedAllowedOutcome(allowed=False), res\n"
+        "assert time.thread_time() - worked < 0.3, 'ended by processor time, not by elapsed time'\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    # Invalid wall_ms rejected.
+    with pytest.raises(ValueError):
+        PolicyLimits(wall_ms=0)
+    with pytest.raises(ValueError):
+        PolicyLimits(wall_ms=-5)
+
+
+def test_nested_delegation_shares_wall_clock_budget(caplog: pytest.LogCaptureFixture) -> None:
+    wall_ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 2.5, 2.5])
+    d = PolicyDispatcher(
+        engines={"lua": LuaPolicyEngine(clock=lambda: 0.0, wall_clock=lambda: next(wall_ticks, 2.5))},
+        policies={
+            "memory_reads": PolicySpec(
+                engine="lua",
+                source=(
+                    'function decide(f) local s=0; for i=1,200 do s=s+i end; '
+                    'delegate("hosted_allowed", {caps={},guest=true,holds_private=false}); '
+                    'return {allow_core_private_lookup=true, disallow_private_reads=false} end'
+                ),
+                delegates=("hosted_allowed",),
+            ),
+            "hosted_allowed": PolicySpec(
+                engine="lua",
+                source='function decide(f) local s=0; for i=1,200 do s=s+i end; return {allowed=true} end',
+            ),
+        },
+        limits=PolicyLimits(),
+    )
+    with caplog.at_level(logging.WARNING, logger=pe.__name__):
+        res = d.decide("memory_reads", MemoryReadsFacts(use_hosted=False, viewer_local=True))
+    assert res.value == MemoryReadsOutcome(allow_core_private_lookup=False, disallow_private_reads=True)
+    assert any("memory_reads" in r.message and "limit=wall" in r.message for r in caplog.records)
+
+
+def test_timeout_warning_logged_once_per_decision_and_minute(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(pe.time, "monotonic", lambda: now[0])
+
+    state = {"active": False, "n": 0}
+
+    def _timeout_clock() -> float:
+        if not state["active"]:
+            return 0.0
+        state["n"] += 1
+        return 0.0 if state["n"] <= 3 else 1.0
+
+    d = PolicyDispatcher(
+        engines={"lua": LuaPolicyEngine(clock=_timeout_clock, wall_clock=lambda: 0.0)},
+        policies={
+            "hosted_allowed": PolicySpec(
+                engine="lua",
+                source="function decide(f) local s=0; for i=1,500 do s=s+i end; return {allowed=true} end",
+            ),
+            "memory_reads": PolicySpec(
+                engine="lua",
+                source="function decide(f) local s=0; for i=1,500 do s=s+i end; return {allow_core_private_lookup=true, disallow_private_reads=false} end",
+            ),
+        },
+        limits=PolicyLimits(),
+    )
+    state["active"] = True
+    with caplog.at_level(logging.WARNING, logger=pe.__name__):
+        state["n"] = 0
+        assert d.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
+        state["n"] = 0
+        now[0] = 159.0
+        assert d.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
+        assert len(caplog.records) == 1
+        assert "hosted_allowed" in caplog.records[0].message and "limit=cpu" in caplog.records[0].message
+        assert "holds_private" not in caplog.records[0].message and "local_answer" not in caplog.records[0].message
+
+        # Different decision still logs its own warning inside the same minute.
+        state["n"] = 0
+        assert d.decide("memory_reads", MemoryReadsFacts(use_hosted=False, viewer_local=True)).value == MemoryReadsOutcome(
+            allow_core_private_lookup=False, disallow_private_reads=True,
+        )
+        assert len(caplog.records) == 2
+        assert "memory_reads" in caplog.records[1].message and "limit=cpu" in caplog.records[1].message
+
+        # After a full minute, hosted_allowed logs once more, then is suppressed again.
+        state["n"] = 0
+        now[0] = 160.0
+        assert d.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
+        state["n"] = 0
+        now[0] = 160.5
+        assert d.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
+        assert len(caplog.records) == 3
+        assert "hosted_allowed" in caplog.records[2].message and "limit=cpu" in caplog.records[2].message
