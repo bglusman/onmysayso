@@ -127,6 +127,8 @@ class Session:
         self.transport.on_mic_closed = self.core.microphone_closed
         self.transport.on_listen_start = self._listen_start
         self.transport.on_listen_end = self._listen_end
+        if callable(plays_here := getattr(self._brain, "plays_here", None)):
+            self.transport.plays_here = lambda: bool(plays_here())
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
 
     def _listen_start(self, acct: str, src: str) -> None:

@@ -15,6 +15,7 @@ import functools
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -44,7 +45,7 @@ from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.home import HOME_TOOL, HomeTool
-from onmysayso_tools.media import MEDIA_TOOL, MediaTool, say_stopped
+from onmysayso_tools.media import HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
@@ -87,7 +88,7 @@ from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skill_router import ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_routed_skill
 from onmysayso_voice.transport.reply_budget import is_continue
-from onmysayso_voice.transport.wake_gate import is_closer, says_stop
+from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
 from household.socratic import (
@@ -120,6 +121,7 @@ def _prompt_room_line(raw_room: object) -> str:
     return f"\n\nThis turn is from the {room_name}."
 
 log = logging.getLogger("core_py.brain")
+BEGAN_SILENTLY_S = 30.0  # longer than any follow-up window: what a satellite hears without a wake word may be the music itself
 
 
 def _always_valid() -> bool:
@@ -539,7 +541,9 @@ class HouseholdAgent(Agent):
                 and not busy
                 and not (forgetting is not None and forgetting._before is not None)
                 and not (mcp is not None and mcp.awaits)
-                and not never_drop(command) and not is_stop(command) and not is_closer(command)):
+                and not never_drop(command) and not is_stop(command) and not is_closer(command)
+                and not ((q := getattr(self.assistant, "quieter", None)) is not None
+                         and q.asked_here(getattr(self.assistant, "room", None), plain_words(command)) is not None)):
             prev_reply = next((e.text for e in reversed(self.memory.recent(viewer)) if e.kind == "assistant" and e.text and not e.no_store), None)
             # Whether we asked something is for the core to know, also when the router may not be shown what it was.
             with getattr(self.memory, "allow_core_private", nullcontext)():
@@ -727,20 +731,22 @@ class HouseholdAgent(Agent):
                         turn_log.note_tool(HOME_TOOL)
                     yield reply
                     return
-            # Nothing above was there to be stopped: a plain "stop" is for what we play in this room.
+            # Nothing above was there to be stopped: a plain "stop" or "pause" is for what we play in this room.
             here = getattr(self.assistant, "quieter", None)
-            stop_call = here.stop_here(getattr(self.assistant, "room", None)) if here is not None and says_stop(command) and not busy else None
+            stop_call = here.asked_here(getattr(self.assistant, "room", None), plain_words(command)) if here is not None and not busy else None
             if here is not None and stop_call is not None:
-                if getattr(self.assistant, "ringing", False) and getattr(self.assistant, "turn_source", None) != "wake":
+                if plain_words(command) in ("stop", "stop it", "stop that") and getattr(self.assistant, "ringing", False) and getattr(self.assistant, "turn_source", None) != "wake":
                     turn_log.route["tools"] = []
                     yield "Okay."  # said to what just rang
                     return
                 turn_log.note_tool(here.tool_name)
+                turn_log.running = (here.tool_name, stop_call)
                 on_tool(True)
                 try:
                     stopped = dispatch_tool(here.tool_name, stop_call, ctx, decision=decision, still_valid=still_valid, anybody=True)
                 finally:
                     on_tool(False)
+                    turn_log.running = None
                 if getattr(self.assistant, "reply_max_words", None) is not None and isinstance(stopped, Heard):
                     turn_log.heard_instead = str(stopped)
                     return
@@ -748,21 +754,23 @@ class HouseholdAgent(Agent):
                 return
             # "Play me an audiobook" and "pick one for me": the model said there were none without looking.
             if book_ask is not None:
-                book_out: list[str] = []
+                books, book_out = MEDIA_TOOL, list[str]()
 
                 def book_call(a: dict[str, Any]) -> str:
-                    turn_log.note_tool(MEDIA_TOOL)
-                    book_out.append(dispatch_tool(MEDIA_TOOL, a, ctx, decision=decision, still_valid=still_valid))
+                    turn_log.note_tool(books)
+                    book_out.append(dispatch_tool(books, a, ctx, decision=decision, still_valid=still_valid))
                     return book_out[-1]
 
+                turn_log.running = (books, {"action": "play"})
                 on_tool(True)
                 try:
                     reply = run_audiobook_ask(book_ask, book_call)
                 finally:
                     on_tool(False)
+                    turn_log.running = None
                 if reply is not None:
-                    if MEDIA_TOOL not in (turn_log.route.get("tools") or ()):
-                        turn_log.note_tool(MEDIA_TOOL)
+                    if books not in (turn_log.route.get("tools") or ()):
+                        turn_log.note_tool(books)
                     if getattr(self.assistant, "reply_max_words", None) is not None and isinstance(book_out[-1], Heard):
                         turn_log.heard_instead = reply
                         return
@@ -1242,8 +1250,8 @@ class HouseholdAgent(Agent):
                 if tail and not tail.isspace():
                     # A sentence is spoken once the space after it has arrived: send it now, not with the tool's result.
                     yield from out_loud(". " if tail.isalnum() else " ", first=False)
+                turn_log.running = (c["name"], c["args"])  # before it is said to run: how long to wait depends on it
                 on_tool(True)
-                turn_log.running = (c["name"], c["args"])
                 try:
                     out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
                 finally:
@@ -1370,6 +1378,7 @@ class HouseholdBrain:
                 if ann_mode != AnnounceMode.WS_ONLY and ann_cfg.targets.configured
                 else None
             )
+        self._began_silently: dict[str, float] = {}  # device -> when a turn there last ended in what is heard, without a word
         self._alerts: dict[str, float] = {}
         self.timers = PersistentTimerScheduler(
             cfg.state_dir / "timers.sqlite",
@@ -2263,7 +2272,10 @@ class HouseholdBrain:
             skills=self._skills,
             skill_router=self._skill_router,
             turn_source=turn_source if rec is not None and rec.gateway else None,
-            addressed_cfg=(self._cfg.decisions.addressed, self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold, self._cfg.decisions.addressed_run),
+            # Right after something began to play the microphone hears mostly that: singing and narrators are left out.
+            addressed_cfg=("on" if self._cfg.decisions.addressed == "log" and turn_source == "followup"
+                           and time.monotonic() - self._began_silently.get(device.device_id, -math.inf) < BEGAN_SILENTLY_S else self._cfg.decisions.addressed,
+                           self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold, self._cfg.decisions.addressed_run),
             ringing=device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0,
         )
         if turn_programs is not None and self._background is not None:
@@ -2374,7 +2386,8 @@ class HouseholdBrain:
             """When the wait line is to be said, on the loop's clock; None: not in this state."""
             if not silent or tool_since is None or (room_questions is not None and room_questions.active()):
                 return None
-            return tool_since if sleeping else tool_since + self._cfg.wait_line_after_s - tool_spent
+            tool = turn_log.running[0] if turn_log.running is not None else ""
+            return tool_since if sleeping else tool_since + max(self._cfg.wait_line_after_s, HEARD_AFTER_S.get(tool, 0.0)) - tool_spent
 
         def turn_visibility() -> str:
             return unwrap_decision(self._policy.decide("memory_visibility", MemoryVisibilityFacts(
@@ -2575,6 +2588,7 @@ class HouseholdBrain:
         # Unsaid, but the next words may be about it ("no, the other one"): kept as what the assistant did.
         reply_text = "".join(chunks)
         if turn_log.heard_instead:
+            self._began_silently[device.device_id] = time.monotonic()
             reply_text = f"{reply_text} ({turn_log.heard_instead} Not said aloud.)".strip()
         vis = turn_visibility()
         said_by = agent_user

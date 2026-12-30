@@ -1215,8 +1215,8 @@ def test_anybody_may_stop_what_plays_here_and_nothing_else(tmp_path: Path, ceili
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("action", ["play", "pause", "volume", "next"])
-def test_the_right_everybody_has_is_only_to_stop(action: str) -> None:
+@pytest.mark.parametrize("action", ["play", "resume", "volume", "next"])
+def test_the_right_everybody_has_is_only_to_stop_or_pause(action: str) -> None:
     from types import SimpleNamespace
 
     from household.authority import dispatch_tool
@@ -1225,7 +1225,8 @@ def test_the_right_everybody_has_is_only_to_stop(action: str) -> None:
     nobody = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False)
     ctx: Any = SimpleNamespace(assistant=SimpleNamespace())
     assert dispatch_tool("media", {"action": action}, ctx, decision=nobody, anybody=True).startswith("refused")
-    assert not dispatch_tool("media", {"action": "stop"}, ctx, decision=nobody, anybody=True).startswith("refused")
+    for at_hand in ("stop", "pause"):
+        assert not dispatch_tool("media", {"action": at_hand}, ctx, decision=nobody, anybody=True).startswith("refused")
 
 
 @SATELLITES
@@ -1247,7 +1248,7 @@ def test_a_bare_stop_with_nothing_of_ours_playing_is_the_goodbye_it_was(tmp_path
 
 
 @SATELLITES
-def test_what_was_just_asked_for_plays_on_until_somebody_speaks(tmp_path: Path, satellite: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_what_was_just_asked_for_plays_on_and_a_stop_in_that_moment_stops_it(tmp_path: Path, satellite: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async def _run() -> None:
         # "Pick an audiobook for me" needs no model.
         async with _House(tmp_path, satellite, "", "Librarian, pick an audiobook for me", "stop") as house:
@@ -1265,37 +1266,209 @@ def test_what_was_just_asked_for_plays_on_until_somebody_speaks(tmp_path: Path, 
             assert house.now[0] == "playing" and "media_pause" not in house.sent  # the microphone is open, and nobody speaks
             house.ha.states[BAR]["attributes"]["media_content_id"] = BOOK_URL
             await house.speak()
-            await _wait_for(lambda: "media_pause" in house.sent)
             await _wait_for(lambda: "media_stop" in house.sent)
-            assert house.sent.index("media_pause") < house.sent.index("media_stop")
+            assert "media_pause" not in house.sent  # what sounds like speech may be the book itself
             await house.over()
             assert house.now[0] == "idle"
 
     asyncio.run(_run())
 
 
-def test_after_a_silent_start_the_device_sleeps_and_a_wake_and_stop_ends_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("why", ["muted", "a television plays", "nothing of ours plays", "not meant for it"])
+def test_after_a_silent_turn_the_device_does_not_listen_on_when(tmp_path: Path, why: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async def _run() -> None:
-        async with _House(tmp_path, "esphome", "", "Librarian, pick an audiobook for me", "stop") as house:
+        async with _House(tmp_path, "esphome", "music", "stop" if why == "nothing of ours plays" else "pause") as house:
+            transport = house.session.transport
+            if why == "muted":
+                monkeypatch.setattr(transport, "device", _Muted(transport.device))
+            elif why == "a television plays":
+                transport.playback_mode = lambda: "careful"
+            elif why == "not meant for it":
+                monkeypatch.setattr(transport, "turn_ended", _ending_as(transport, "no_wake"))
+            house.media._note_locked = lambda *_: None if why != "nothing of ours plays" else type(house.media)._note_locked(house.media, *_)
+            await house.wake_and_speak()
+            await _wait_for(lambda: "media_stop" in house.sent or "media_pause" in house.sent)
+            await house.over()
+            await _wait_for(lambda: house.device.state == "IDLE")
+            assert house.device.runs == 1
+
+    asyncio.run(_run())
+
+
+class _Muted:
+    muted = True
+
+    def __init__(self, device: Any) -> None:
+        self._device = device
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._device, name)
+
+
+def _ending_as(transport: Any, outcome: str) -> Any:
+    ended = transport.turn_ended
+
+    def turn_ended() -> None:
+        transport.outcome = outcome
+        ended()
+
+    return turn_ended
+
+
+def test_a_narrator_in_that_moment_is_answered_once_at_most(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Found in review: each answer opened the microphone again, for five minutes."""
+
+    async def _run() -> None:
+        async with _House(tmp_path, "esphome", "", "Librarian, pick an audiobook for me", "He walked to the window.", "It was raining.") as house:
+            from onmysayso_tools.audiobookshelf import AbsBook
+
+            monkeypatch.setattr(house.media, "_pick_one", lambda: [AbsBook(item_id="b1", title="Test Book", author="A")])
+            await house.wake_and_speak()
+            await _wait_for(lambda: house.device.runs == 2 and house.device.state == "STREAMING_MICROPHONE")
+            await house.speak()
+            await _wait_for(lambda: bool(house.tts.said))
+            await house.over()
+            await _wait_for(lambda: house.device.state == "IDLE")
+            assert house.device.runs == 2 and len(house.tts.said) == 1
+
+    asyncio.run(_run())
+
+
+def test_a_noise_in_that_moment_does_not_end_it_and_a_timer_later_is_listened_to(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first notes of a song can be taken for speech without words."""
+
+    async def _run() -> None:
+        async with _House(tmp_path, "esphome", "", "Librarian, pick an audiobook for me", "", "stop") as house:
+            from onmysayso_tools.audiobookshelf import AbsBook
+
+            monkeypatch.setattr(house.media, "_pick_one", lambda: [AbsBook(item_id="b1", title="Test Book", author="A")])
+            house.session.transport._listen_s = 4.0  # as on the device: longer than the noise
+            await house.wake_and_speak()
+            await _wait_for(lambda: house.device.runs == 2 and house.device.state == "STREAMING_MICROPHONE")
+            await house.speak()
+            await _wait_for(lambda: house.device.runs == 3 and house.device.state == "STREAMING_MICROPHONE")
+            house.ha.states[BAR]["attributes"]["media_content_id"] = BOOK_URL
+            await house.speak()
+            await _wait_for(lambda: "media_stop" in house.sent)
+            await house.over()
+            await _wait_for(lambda: house.device.state == "IDLE")
+            assert house.session.transport._after_silence is False and house.session.transport._go_on()
+
+    asyncio.run(_run())
+
+
+def test_an_answer_in_two_parts_opens_the_microphone_no_more_than_one_in_one_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Between the parts the device is idle: that is not the end of the conversation (found in review)."""
+
+    async def _run() -> None:
+        async with _House(tmp_path, "esphome", "", "Librarian, pick an audiobook for me", "He walked to the window.", "It was raining.") as house:
+            from onmysayso_tools.audiobookshelf import AbsBook
+
+            monkeypatch.setattr(house.media, "_pick_one", lambda: [AbsBook(item_id="b1", title="Test Book", author="A")])
+            await house.wake_and_speak()
+            await _wait_for(lambda: house.device.runs == 2 and house.device.state == "STREAMING_MICROPHONE")
+            transport, played = house.session.transport, house.session.transport.play
+
+            async def in_two_parts(pcm: bytes, rate: int) -> None:
+                transport._turns += 1
+                await played(pcm, rate)
+                await transport.drain()
+                await asyncio.sleep(0.3)
+                transport._turns -= 1
+                await played(pcm, rate)
+
+            transport.play = in_two_parts
+            await house.speak()
+            await _wait_for(lambda: bool(house.tts.said))
+            await asyncio.sleep(2)
+            assert house.device.runs == 2 and len(house.tts.said) == 1
+
+    asyncio.run(_run())
+
+
+def test_stop_the_music_after_a_timer_rang_is_for_the_music(tmp_path: Path) -> None:
+    async def _run() -> None:
+        brain, app_cfg, ha, _ = await _make_brain(tmp_path)
+        assert brain._media is not None
+        _start_music(brain._media, ha)
+        brain._alerts["dev-1"] = time.monotonic()
+        pair = _InMemoryConnPair(app_cfg)
+        try:
+            await pair.hello_and_identify("dev-1", "living room")
+            await pair.send(m.TurnStart("t1", "text", text="stop the music", speaker=m.TurnSpeaker(ACCT_1), turn_source=None))
+            await pair.recv_until(lambda x: x["type"] == "reply.done")
+            assert ha.states[BAR]["state"] == "idle"
+        finally:
+            await pair.disconnect()
+            await brain.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(("source", "silent_before", "mode"), [("followup", True, "on"), ("followup", False, "log"), ("wake", True, "log")])
+def test_right_after_a_silent_start_what_is_not_meant_for_it_is_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, silent_before: bool, mode: str) -> None:
+    async def _run() -> None:
+        brain, app_cfg, ha, _ = await _make_brain(tmp_path, addressed="log")
+        assert brain._media is not None
+        _start_book(brain._media, ha)
+        if silent_before:
+            brain._began_silently["dev-1"] = time.monotonic()
+        seen: list[str] = []
+        import household.brain as brain_module
+        turn = brain_module.HouseholdAgent.run_turn
+
+        def run_turn(self: Any, *a: Any, **k: Any) -> Any:
+            seen.append(self.assistant.addressed_cfg[0])
+            return turn(self, *a, **k)
+
+        monkeypatch.setattr(brain_module.HouseholdAgent, "run_turn", run_turn)
+        pair = _InMemoryConnPair(app_cfg)
+        try:
+            await pair.hello_and_identify("dev-1", "living room")
+            await pair.send(m.TurnStart("t1", "text", text="stop", speaker=m.TurnSpeaker(ACCT_1), turn_source=source))
+            await pair.recv_until(lambda x: x["type"] == "reply.done")
+            assert seen == [mode]
+        finally:
+            await pair.disconnect()
+            await brain.shutdown()
+
+    asyncio.run(_run())
+
+
+@SATELLITES
+@pytest.mark.parametrize("then", ["stop", ""])
+def test_after_a_silent_start_the_microphone_stays_open_for_a_moment(tmp_path: Path, satellite: str, then: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The volume is mostly changed right after something began to play."""
+
+    async def _run() -> None:
+        async with _House(tmp_path, satellite, "", "Librarian, pick an audiobook for me", then) as house:
             from onmysayso_tools.audiobookshelf import AbsBook
 
             monkeypatch.setattr(house.media, "_pick_one", lambda: [AbsBook(item_id="b1", title="Test Book", author="A")])
             await house.wake_and_speak()
             await _wait_for(lambda: "play_media" in house.sent)
-            await house.over()
-            await _wait_for(lambda: house.device.state == "IDLE")
+            if satellite == "esphome":
+                await _wait_for(lambda: house.device.runs == 2 and house.device.state == "STREAMING_MICROPHONE")
+            else:
+                await _wait_for(lambda: not house.session.busy)
+            await asyncio.sleep(0.2)
             assert house.now[0] == "playing" and "media_pause" not in house.sent and house.tts.said == []
-            house.ha.states[BAR]["attributes"]["media_content_id"] = BOOK_URL
-            await house.wake_and_speak()
-            await _wait_for(lambda: "media_stop" in house.sent)
+            if then:
+                house.ha.states[BAR]["attributes"]["media_content_id"] = BOOK_URL
+                await house.speak()
+                await _wait_for(lambda: "media_stop" in house.sent)
             await house.over()
-            assert house.now[0] == "idle" and house.tts.said == []
+            assert house.now[0] == ("idle" if then else "playing") and house.tts.said == []
+            if satellite == "esphome":
+                await _wait_for(lambda: house.device.state == "IDLE")
+                assert house.device.runs == 2  # after "stop" nothing of ours plays, and nobody is waited for
 
     asyncio.run(_run())
 
 
 @pytest.mark.parametrize(("woke", "said", "state"), [(None, "Okay.", "playing"), ("wake", "Stopped in the living room.", "idle")])
-def test_a_stop_right_after_a_timer_rang_is_for_the_timer_unless_somebody_woke_it(tmp_path: Path, woke: Any, said: str, state: str) -> None:
+@pytest.mark.parametrize("word", ["stop", "stop it", "okay, stop that"])
+def test_a_stop_right_after_a_timer_rang_is_for_the_timer_unless_somebody_woke_it(tmp_path: Path, word: str, woke: Any, said: str, state: str) -> None:
     async def _run() -> None:
         brain, app_cfg, ha, _ = await _make_brain(tmp_path)
         assert brain._media is not None
@@ -1304,7 +1477,7 @@ def test_a_stop_right_after_a_timer_rang_is_for_the_timer_unless_somebody_woke_i
         pair = _InMemoryConnPair(app_cfg)
         try:
             await pair.hello_and_identify("dev-1", "living room")
-            await pair.send(m.TurnStart("t1", "text", text="stop", speaker=m.TurnSpeaker(ACCT_1), turn_source=woke))
+            await pair.send(m.TurnStart("t1", "text", text=word, speaker=m.TurnSpeaker(ACCT_1), turn_source=woke))
             got = await pair.recv_until(lambda x: x["type"] == "reply.done")
             assert "".join(x["delta"] for x in got if x["type"] == "reply.text") == said
             assert ha.states[BAR]["state"] == state
@@ -1383,7 +1556,13 @@ def test_a_long_request_and_a_turn_on_another_accounts_connection_keep_it_quiet(
     asyncio.run(_run())
 
 
-def test_a_stop_from_somebody_who_may_not_use_the_speakers_is_refused_aloud(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("said", "sent"), [
+    ("stop", ["media_stop"]), ("pause", ["media_pause"]), ("Pause the music, please.", ["media_pause"]), ("Okay, stop the book.", ["media_stop"]),
+    ("stop playing", ["media_stop"]), ("Stop, stop!", ["media_stop"]), ("Please stop", ["media_stop"]), ("Please pause the music.", ["media_pause"]), ("All right, stop", ["media_stop"]), ("Alright, pause", ["media_pause"]),
+    ("Okay, thank you, stop.", ["media_stop"]), ("play some jazz", []), ("next song", []), ("pause the music and turn on the lights", [])])
+def test_in_private_what_we_play_can_be_stopped_and_nothing_else(tmp_path: Path, said: str, sent: list[str]) -> None:
+    """"Stop" always works on music it started."""
+
     async def _run() -> None:
         brain, app_cfg, ha, _ = await _make_brain(tmp_path)
         assert brain._media is not None
@@ -1391,10 +1570,9 @@ def test_a_stop_from_somebody_who_may_not_use_the_speakers_is_refused_aloud(tmp_
         pair = _InMemoryConnPair(app_cfg)
         try:
             await pair.hello_and_identify("dev-1", "living room")
-            await pair.send(m.TurnStart("t1", "text", text="stop", privacy_hint="off_the_record", speaker=m.TurnSpeaker(ACCT_1)))
-            got = await pair.recv_until(lambda x: x["type"] == "reply.done")
-            assert "".join(x["delta"] for x in got if x["type"] == "reply.text").startswith("Sorry, I can't use the speakers")
-            assert ha.posts() == []
+            await pair.send(m.TurnStart("t1", "text", text=said, privacy_hint="off_the_record", speaker=m.TurnSpeaker(ACCT_1)))
+            await pair.recv_until(lambda x: x["type"] == "reply.done")
+            assert [p.rsplit("/", 1)[-1] for p, _ in ha.posts()] == sent
         finally:
             await pair.disconnect()
             await brain.shutdown()

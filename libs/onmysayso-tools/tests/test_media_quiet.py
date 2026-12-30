@@ -7,6 +7,7 @@ import copy
 import http.client
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,7 +15,7 @@ import pytest
 from onmysayso_tools.audiobookshelf import AbsClient, AbsPlayback
 from onmysayso_tools import ha as ha_module
 from onmysayso_tools.ha import HaClient, HaError
-from onmysayso_tools.media import QUIET_TIMEOUT_S, MediaConfig, MediaTool
+from onmysayso_tools.media import QUIET_TIMEOUT_S, MediaConfig, MediaTool, decide_listening_media
 
 BAR, HALL = "media_player.test_bar", "media_player.test_hall"
 BOOK = "http://abs.example/api/items/b1/file/1"
@@ -158,6 +159,10 @@ class Room:
     def wake(self, after: float = 0.0) -> None:
         self.tool.start_listening("c", "den", "wake")
         self.clock.wait(after)
+
+    def quiet_for_speech(self) -> None:
+        """A household whose policy wants it."""
+        self.tool.quiet_policy = lambda facts: decide_listening_media(replace(facts, source="wake"))
 
     def end(self, after: float = 0.0) -> None:
         self.tool.end_listening("c")
@@ -591,6 +596,7 @@ def test_a_turn_whose_connection_was_lost_holds_nothing(tmp_path):
 ])
 def test_what_is_loud_again_after_a_command_goes_quiet_when_somebody_speaks_on(tmp_path, playing, command, loud, quiet):
     room = Room(tmp_path, playing=playing)
+    room.quiet_for_speech()
     room.wake(1)
     room.say(**command)
     room.clock.wait(3)
@@ -600,6 +606,36 @@ def test_what_is_loud_again_after_a_command_goes_quiet_when_somebody_speaks_on(t
     assert room.player.now == quiet
     room.end(30)
     assert room.player.now == (loud[0], 0.5 if command is LOUDER else 0.4)
+
+
+@pytest.mark.parametrize(("playing", "ask"), [("artist", {"kind": "audiobook", "item_id": "b1"}), ("book", {"kind": "music", "query": "One", "media_type": "artist"})])
+def test_what_was_just_asked_for_is_loud_at_once_also_while_the_microphone_stays_open(tmp_path, playing, ask):
+    room = Room(tmp_path, playing=playing)
+    room.wake(3)
+    room.say("play", **ask)
+    room.clock.wait(3)
+    assert room.player.now == ("playing", 0.4)
+    room.tool.heard_from("c", "followup")
+    room.clock.wait(3)
+    room.end(30)
+    assert room.player.now == ("playing", 0.4)
+
+
+@pytest.mark.parametrize("playing", ["artist", "book"])
+def test_what_sounds_like_speech_changes_nothing_by_itself(tmp_path, playing):
+    """The first notes of a song can be taken for a person: that must not turn it down."""
+    room = Room(tmp_path, playing=playing)
+    room.tool.start_listening("c", "den", "speech")
+    room.clock.wait(3)
+    assert room.player.now == ("playing", 0.4) and room.player.sent == []
+    room.wake(3)  # called by its name it does, and speech then keeps it so
+    quiet = room.player.now
+    assert quiet != ("playing", 0.4)
+    room.tool.start_listening("c", "den", "speech")
+    room.clock.wait(3)
+    assert room.player.now == quiet
+    room.end(3)
+    assert room.player.now == ("playing", 0.4)
 
 
 @pytest.mark.parametrize("when", ["before_done", "while_sent"])
@@ -620,6 +656,7 @@ def test_a_new_book_asked_for_while_the_pause_is_under_way_plays(tmp_path, when)
 @pytest.mark.parametrize("when", ["before_done", "while_sent"])
 def test_a_volume_asked_for_while_the_quieting_is_under_way_counts(tmp_path, when):
     room = Room(tmp_path, playing="artist")
+    room.quiet_for_speech()
 
     def louder() -> None:
         setattr(room.player, when, lambda: None)

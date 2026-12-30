@@ -458,7 +458,8 @@ def dispatch_tool(
 ) -> str:
     """Run one call through the checks and see that its result says what happened: a refusal or an error of a call that is
     there to change something is a ``Failed``, and one that only looks can fail to change nothing.
-    ``anybody``: a "stop" for what plays in this room needs no rights: a word that short rarely tells whose voice it is."""
+    ``anybody``: a "stop" or "pause" for what we play in this room needs no rights, and private talk does not forbid it: a word
+    that short rarely tells whose voice it is, and nothing leaves the house."""
     out = _checked_dispatch(name, args, ctx, decision=decision, still_valid=still_valid, retry_on_miss=retry_on_miss, anybody=anybody)
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
@@ -510,9 +511,10 @@ def _checked_dispatch(
             return "refused: speaker identity was withdrawn"
         return listening.run(args)
     if name == MEDIA_TOOL:
-        if not decision.allows(cap_for_tool(name)) and not (anybody and args.get("action") == "stop"):
+        at_hand = anybody and args.get("action") in ("stop", "pause")
+        if not decision.allows(cap_for_tool(name)) and not at_hand:
             return f"refused: {name} is not permitted for this turn"
-        if decision.private_turn:
+        if decision.private_turn and not at_hand:
             return Failed("refused: speaker media is not available on a private or off-the-record turn",
                           "I can't use the speakers on a private or off-the-record turn")
         if not still_valid():

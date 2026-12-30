@@ -262,3 +262,22 @@ def test_a_look_up_keeps_its_own_filler_in_the_reply(tmp_path: Path, monkeypatch
             assert await call.say("what is new in the world", voice=True) == "Let me look that up. Here it is." and call.waits == []
 
     run(case())
+
+
+@pytest.mark.parametrize(("seconds", "waits"), [(2.0, 0), (5.0, 1)])
+def test_what_is_heard_when_it_works_gets_no_line_unless_it_takes_really_long(tmp_path: Path, seconds: float, waits: int) -> None:
+    """A line such as "Okay, working on that." before every song is one too many."""
+    class SlowSearch(HomeAssistant):
+        def _answer(self, method: str, path: str, body: Any) -> Any:
+            if "music_assistant/search" in path:
+                time.sleep(seconds)
+            return super()._answer(method, path, body)
+
+    async def case() -> None:
+        async with voice_call(tmp_path, model_for(("call", "media", {"action": "play", "query": "Heavy Water"}), result="Playing."),
+                              ha=SlowSearch(), music={"backend": "music_assistant"}, turn_deadline_s=20) as (call, ha, _llm):
+            await call.say("play Heavy Water", voice=True)
+            assert any("play_media" in path for _, path, _ in ha.seen)
+            assert len(call.waits) == waits
+
+    run(case())

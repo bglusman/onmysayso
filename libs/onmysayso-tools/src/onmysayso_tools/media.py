@@ -90,6 +90,14 @@ def _ma_name(query: str) -> str | None:
     return music_name(query)
 
 
+# A stop or a pause that can only be about what plays. Anything more in the sentence is for the model.
+_PLAIN = re.compile(r"(stop|pause)(?: (?:it|that|playing(?: it| that)?|(?:playing )?(?:the |this |my )?(?:music|song|track|book|audiobook|playback)))?")
+
+
+# What this tool does is heard when it works: "One moment" before it would only be in the way, unless it takes really long.
+HEARD_AFTER_S = {MEDIA_TOOL: 4.0}
+
+
 def say_stopped(out: str) -> str:
     """What is said after a bare "stop"."""
     return str(out) if isinstance(out, Changed) else f"Sorry, {out.said if isinstance(out, Failed) else 'I may not stop that for you'}."
@@ -435,7 +443,10 @@ class ListeningMediaOutcome:
 
 
 def decide_listening_media(facts: ListeningMediaFacts) -> ListeningMediaOutcome:
-    """Built-in default: pause an audiobook, turn music down to 25 percent of its current volume."""
+    """Built-in default: pause an audiobook, turn music down to 25 percent of its current volume; only for a wake word or the button.
+    In the moment of listening after something began, the microphone takes the music itself for speech."""
+    if facts.source == "speech":
+        return LISTENING_MEDIA_FALLBACK
     if facts.kind == "audiobook":
         return ListeningMediaOutcome(action="pause", percent=0)
     return ListeningMediaOutcome(action="volume", percent=DEFAULT_MUSIC_DUCK_PCT)
@@ -1204,8 +1215,10 @@ class MediaTool:
             if quiet.settled and not quiet.holders:
                 self._drop_locked(quiet)
             self._persist_locked()
-            owed = state == "playing" and not quiet.holders and self._quiet.get(entity) is quiet
-        if owed:  # it was off when its volume was to go back, and plays now
+            owed = state == "playing" and self._quiet.get(entity) is quiet
+            if owed:
+                quiet.holders.clear()
+        if owed:  # what was just asked for is to be heard, also while the microphone is still open
             self._restore_later(quiet, 0)
 
     # -- what a bare "stop" is about
@@ -1219,6 +1232,12 @@ class MediaTool:
         resolved = self._quiet_entity(room)
         with self._lock:
             return {"action": "stop", "room": resolved[0]} if resolved is not None and resolved[1] in self._plays else None
+
+    def asked_here(self, room: str | None, said: str) -> dict[str, Any] | None:
+        """The call for a plain "stop" or "pause (the music)" about what we play in this room; ``said`` is without politeness."""
+        plain = _PLAIN.fullmatch(said)
+        call = self.stop_here(room) if plain else None
+        return {**call, "action": plain[1]} if plain and call else None
 
     # -- what the speaker is really doing: Home Assistant may still report what was there before our last command
     def _did_locked(self, entity: str, state: str | None, volume: float | None) -> None:

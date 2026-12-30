@@ -93,6 +93,9 @@ class EspTransport(Transport):
         self.floor: asyncio.Lock | None = None  # held by whatever speaks
         self._heard_until, self._again = 0.0, False
         self.outcome: str | None = None  # how the last turn ended, as the voice loop names it
+        self.plays_here: Callable[[], bool] = lambda: False  # the core plays something in this room
+        # This run listens after a silent start, over the music itself; and: the next one will.
+        self._after_silence = self._opening = False
         self._reopening: asyncio.Task[None] | None = None
 
     @property
@@ -199,6 +202,8 @@ class EspTransport(Transport):
         """Listen again after this reply? Not after a goodbye, and not for ever: a television must not keep a conversation going."""
         if self.device.muted or self.playback_mode() != "off":
             return False  # muted, or while one plays: every request is asked for by the wake word or the button
+        if self._after_silence and not self._opening:
+            return False  # an answer to what may have been a singer or a narrator does not open it again
         if not self._turns and not after:
             return True  # the assistant spoke first: "stop" or "snooze" may follow
         return ((self._gate.mode == "always" or self._gate.window_open(self.speaker.identity))
@@ -296,7 +301,7 @@ class EspTransport(Transport):
         self.on_listen_start(acct, src)
 
     def _emit_listen_end(self) -> None:
-        self._listening = False
+        self._listening = self._after_silence = False  # over with all parts of an answer: a timer that rings later is listened to again
         self.on_listen_end()
 
     def _listen(self, seconds: float) -> None:
@@ -358,29 +363,37 @@ class EspTransport(Transport):
             if self.phase is not Phase.THINKING:
                 return
             noise, left = self.outcome in (None, "empty", "echo"), self._heard_until - time.monotonic()
+            # What was asked for is heard instead of an answer (music began): "louder" or "the other one" may follow as after one.
+            self._opening = not self._said and self.outcome == "no_reply" and self.plays_here()
+            answered = self._said or self._opening
             if self._live:
                 if self.device.muted or self.outcome == "window_closed":
                     self._end_run()
-                elif not (self._go_on(after=True) if self._said else noise and left > 0 and self.playback_mode() == "off"):
+                elif not (self._go_on(after=True) if answered else noise and left > 0 and self.playback_mode() == "off"):
                     if self._talking() and not self._grace and self.playback_mode() == "off":
                         self._hear_out()
                     else:
                         self._end_run()
                 else:
                     self._grace = self._grace and not self._said
-                    self._listen(self._listen_s if self._said else left)
+                    self._after_silence, self._opening = self._opening or (self._after_silence and not answered), False
+                    self._listen(self._listen_s if answered else left)
+            elif answered and self.floor is not None and self._go_on(after=True):
+                self._reopening = asyncio.create_task(self._listen_on(self.floor, again=False))
             else:  # nothing was said: not for us, or not understood
                 if self.floor is not None and noise and left > AGAIN_MIN_S and self.playback_mode() == "off":
                     self._reopening = asyncio.create_task(self._listen_on(self.floor))
                 else:
                     self._end_run()
 
-    async def _listen_on(self, floor: asyncio.Lock) -> None:
-        """A noise ended this run early. The device opens its microphone again only after a reply, so it gets a silent one."""
+    async def _listen_on(self, floor: asyncio.Lock, *, again: bool = True) -> None:
+        """The device opens its microphone again only after a reply, so it gets a silent one. ``again``: a noise ended this run early,
+        and it still waits for what it was woken for."""
         async with floor:
             if self.phase is not Phase.THINKING or self._turns:
                 return
-            self._again = True
+            self._again = again
+            self._opening = self._opening or self._after_silence  # a noise in that moment does not end it
             try:
                 await self.play(bytes(int(AGAIN_RATE * 0.1) * 2), AGAIN_RATE)
                 await self.drain()
@@ -419,6 +432,7 @@ class EspTransport(Transport):
         if not again:  # a microphone opened again after a noise is still waiting for what it was woken or pressed for
             self._asked = wake_word is not None or not self._going_on
             self._pressed = self._asked and wake_word is None
+        self._after_silence, self._opening = self._opening and self._going_on, False
         self._going_on, self._routing.identity = False, self.speaker.identity
         self._emit_listen_start(self.speaker.identity, listen_src)
         # While something plays, the microphone is never left open over a reply: it would take the TV for the next request.
@@ -556,6 +570,7 @@ class EspTransport(Transport):
             self._end_run()
 
     def _end_run(self) -> None:
+        self._opening = False
         if self._live:
             self._live = False
             self._forget()
