@@ -483,7 +483,9 @@ class VoiceCore:
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
                  stream_first_sentence: bool = False, unfinished_wait_s: float = 0.8, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
-                 barge_pause: bool = True, on_event: Callable[[str, str], None] | None = None) -> None:
+                 barge_pause: bool = True, on_event: Callable[[str, str], None] | None = None,
+                 clock: Callable[[], float] = time.perf_counter,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
         # ("announce", the account) before speaking outside a turn, ("person", the account) when the voice says whose turn it is,
@@ -491,6 +493,8 @@ class VoiceCore:
         # ("hearing", "start" | "end") while somebody speaks into an open microphone,
         # ("overlap", why) when it is decided whether speech over a reply stops it. Never any text.
         self._on_event = on_event
+        self._clock = clock
+        self._sleep = sleep
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
         self._person_picker = person_picker
@@ -866,7 +870,7 @@ class VoiceCore:
         def offer(utt: bytes, silence_ms: int, cutting: bool) -> None:
             """``cutting``: the utterance is long enough to cut the reply that is playing."""
             nonlocal last_vet
-            endpoint = time.perf_counter()
+            endpoint = self._clock()
             item = _Heard(utt, endpoint - silence_ms / 1000, endpoint, ov.replies if ov.began is not None else (),
                           abandoned=self._abandoned)
             waiting = last_vet if last_vet is not None and not last_vet.done() else None
@@ -1118,10 +1122,10 @@ class VoiceCore:
                 if not self._trails_off(who, item) or len(item.pcm) >= MAX_JOINED_BYTES:
                     return item
                 until = item.endpoint + self._unfinished_wait_s
-                while (queue.empty() and self._abandoned == dropped and self._mic_closed == closed  # noqa: ASYNC110 - speech dying away sets no event
-                       and (time.perf_counter() < until
-                            or (self.has_more_to_hear(who.identity) and time.perf_counter() < until + REST_MAX_S))):
-                    await asyncio.sleep(0.03)
+                while (queue.empty() and self._abandoned == dropped and self._mic_closed == closed
+                       and (self._clock() < until
+                            or (self.has_more_to_hear(who.identity) and self._clock() < until + REST_MAX_S))):
+                    await self._sleep(0.03)
                 if self._mic_closed != closed and queue.empty():
                     log.info("an unfinished sentence of %s was dropped: the microphone was closed", who.identity)
                     self._return_countdown(transport, who.identity, self._take_engaged(who.identity))
@@ -1159,12 +1163,12 @@ class VoiceCore:
         """Its transcript. A failure is kept for the turn, which reports it."""
         if item.text is not None or item.error is not None:
             return
-        began = time.perf_counter()
+        began = self._clock()
         try:
             item.text = (await self._stt.transcribe(item.pcm)).strip()
         except Exception as e:  # noqa: BLE001 - raised again by the turn
             item.error = e
-        item.read = (began, time.perf_counter())
+        item.read = (began, self._clock())
 
     def _trails_off(self, who: Speaker, item: _Heard) -> bool:
         text = item.text
@@ -1219,9 +1223,9 @@ class VoiceCore:
                     endpoint: float | None = None,
                     echo_of: Collection[_Spoken] = (), text: str | None = None,
                     read: tuple[float, float] | None = None, error: Exception | None = None) -> None:
-        origin = speech_end if speech_end is not None else time.perf_counter()
+        origin = speech_end if speech_end is not None else self._clock()
         marks = {"speech_end_estimate": 0.0, "vad_end": ((endpoint or origin) - origin) * 1000,
-                 "processing_start": (time.perf_counter() - origin) * 1000}
+                 "processing_start": (self._clock() - origin) * 1000}
         if read is not None:
             marks |= {"processing_start": (read[0] - origin) * 1000, "stt_start": (read[0] - origin) * 1000, "stt_end": (read[1] - origin) * 1000}
         outcome = "error"
@@ -1291,7 +1295,7 @@ class VoiceCore:
                          early_holder: list[_EarlyReply], heard_text: str | None = None) -> str:
 
         def mark(name: str) -> None:
-            marks[name] = (time.perf_counter() - origin) * 1000
+            marks[name] = (self._clock() - origin) * 1000
 
         check = await self._turn_checker.check(who, utt) if self._turn_checker is not None else None
         stt_pcm = check.pcm if check is not None else utt
