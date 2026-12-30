@@ -800,13 +800,14 @@ async def wait_idle(rig: SceneRig, within_s: float = 4.0) -> None:
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="couple", followup=True, person="adult")
 @pytest.mark.parametrize(
     ("conversation_max_s", "barge_in", "addressed", "child"),
     [
         (300.0, False, "off", False),
         (300.0, True, "off", False),
         (300.0, False, "on", False),
-        (300.0, False, "off", True),
+        pytest.param(300.0, False, "off", True, marks=pytest.mark.scorecard(person="child")),
         pytest.param(
             0.05, False, "off", False,
             marks=pytest.mark.xfail(
@@ -928,6 +929,7 @@ def _question_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -
         yield ("text", "UNEXPECTED-REPLY")
 
 
+@pytest.mark.scorecard(kind="solo", followup=True, person="adult")
 @pytest.mark.parametrize(
     ("addressed", "score", "conversation_max_s", "barge_in", "prompt", "answer", "expect_reply"),
     [
@@ -1009,6 +1011,7 @@ async def test_scene_b_assistant_asks_question_answer_heard_and_acted_on(
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize(
     ("addressed", "barge_in", "conversation_max_s", "while_playing"),
     [
@@ -1132,6 +1135,7 @@ async def test_scene_c_timer_rings_and_stop_works(
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=True, person="adult")
 async def test_scene_c_timer_ringing_lets_snooze_through_addressed_gate(tmp_path: Path) -> None:
     """While a timer is marked ringing, a non-closer utterance like 'snooze' bypasses addressed='on'."""
     def timer_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
@@ -1179,6 +1183,7 @@ async def test_scene_c_timer_ringing_lets_snooze_through_addressed_gate(tmp_path
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 async def test_scene_c_stop_exemption_lets_quit_through_addressed_gate(tmp_path: Path) -> None:
     """An is_stop phrase not covered by is_closer or never_drop ('quit') bypasses addressed='on' even when not ringing."""
     def stop_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
@@ -1208,15 +1213,16 @@ async def test_scene_c_stop_exemption_lets_quit_through_addressed_gate(tmp_path:
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
 @pytest.mark.parametrize(
     ("speaker", "barge_in", "addressed", "local_decision"),
     [
-        ("maya", False, "off", False),
-        ("maya", False, "log", False),
-        ("maya", False, "on", False),
-        ("maya", True, "off", False),
-        ("maya", True, "log", False),
-        ("maya", True, "on", False),
+        pytest.param("maya", False, "off", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
+        pytest.param("maya", False, "log", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
+        pytest.param("maya", False, "on", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
+        pytest.param("maya", True, "off", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
+        pytest.param("maya", True, "log", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
+        pytest.param("maya", True, "on", False, marks=pytest.mark.scorecard(kind="solo", person="adult")),
         ("stranger", False, "off", False),
         ("stranger", False, "log", False),
         ("stranger", False, "on", True),
@@ -1310,16 +1316,17 @@ async def test_scene_d_chatter_and_unknown_voice_in_followup(
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
 @pytest.mark.parametrize(
     ("speaker", "seconds", "stale_account"),
     [
         pytest.param(
             "maya", 1.5, UNKNOWN,
-            marks=pytest.mark.xfail(
+            marks=[pytest.mark.scorecard(kind="solo", person="adult"), pytest.mark.xfail(
                 strict=True,
                 raises=_StaleWindowOpen,
                 reason="After addressed='on' drops Maya's chatter in follow-up, WakeGate still keeps the device's 'unknown' wake window open.",
-            ),
+            )],
         ),
         pytest.param(
             "stranger", 2.8, MAYA,
@@ -1364,6 +1371,7 @@ async def test_scene_d_addressed_on_closes_previous_wake_window_too(
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="family", followup=False, person="unknown")
 async def test_scene_d_short_unknown_voice_after_adult_in_shared_vs_private_room(tmp_path: Path) -> None:
     """In a shared room, a short unclear voice after Maya keeps Maya's account only at restricted rights."""
     results: dict[str, tuple[str, str | None]] = {}
@@ -1401,6 +1409,7 @@ async def test_scene_d_short_unknown_voice_after_adult_in_shared_vs_private_room
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize(
     ("wake", "barge_in", "addressed", "while_playing"),
     [
@@ -1437,6 +1446,7 @@ async def test_scene_e_wake_then_silence(
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 async def test_scene_e_wake_then_empty_noise_goes_back_to_sleep(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, stt_texts=[""], listen_s=0.45)
     await rig.start()
@@ -1449,6 +1459,7 @@ async def test_scene_e_wake_then_empty_noise_goes_back_to_sleep(tmp_path: Path) 
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="couple", followup=True, person="adult")
 @pytest.mark.parametrize("conversation_max_s", [300.0, 0.05])
 async def test_scene_e_introduction_then_silence_prompts_again_and_listens(
     tmp_path: Path, conversation_max_s: float,
@@ -1479,6 +1490,7 @@ async def test_scene_e_introduction_then_silence_prompts_again_and_listens(
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
 @pytest.mark.parametrize("barge_in", [False, True])
 async def test_scene_f_tv_playing_careful_mode(
     tmp_path: Path, barge_in: bool,
@@ -1513,6 +1525,7 @@ async def test_scene_f_tv_playing_careful_mode(
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
 async def test_scene_f_tv_playing_button_mode_blocks_wake_allows_button(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,
@@ -1550,6 +1563,7 @@ async def test_scene_f_tv_playing_button_mode_blocks_wake_allows_button(tmp_path
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
 async def test_scene_f_tv_playing_short_stranger_after_adult_is_ignored(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,
@@ -1572,6 +1586,7 @@ async def test_scene_f_tv_playing_short_stranger_after_adult_is_ignored(tmp_path
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize("barge_in", [False, True])
 async def test_scene_f_tv_starts_during_open_followup_closes_mic(tmp_path: Path, barge_in: bool) -> None:
     rig = make_rig(
@@ -1594,6 +1609,7 @@ async def test_scene_f_tv_starts_during_open_followup_closes_mic(tmp_path: Path,
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=True, person="adult")
 @pytest.mark.xfail(
     strict=True,
     raises=_TvQuestionMicClosed,
@@ -1624,6 +1640,7 @@ async def test_scene_f_tv_playing_question_still_hears_answer(tmp_path: Path) ->
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 async def test_scene_f_tv_playing_with_addressed_on(tmp_path: Path) -> None:
     def scorer(text: str, src: str) -> float:
         return 0.01 if "chatter" in text else 0.95
@@ -1659,6 +1676,7 @@ async def test_scene_f_tv_playing_with_addressed_on(tmp_path: Path) -> None:
 # ============================================================================
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize("addressed", ["on", "log"])
 async def test_scene_g_ordinary_followup_is_judged_by_decision_model(tmp_path: Path, addressed: str) -> None:
     def scorer(text: str, src: str) -> float:
@@ -1691,6 +1709,7 @@ async def test_scene_g_ordinary_followup_is_judged_by_decision_model(tmp_path: P
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize("wake_for_stop", [False, True])
 async def test_scene_g_stop_after_reply_ends_conversation(tmp_path: Path, wake_for_stop: bool) -> None:
     def chat(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
@@ -1729,6 +1748,7 @@ async def test_scene_g_stop_after_reply_ends_conversation(tmp_path: Path, wake_f
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize("game_timeout_s", [8.0, 0.0])
 async def test_scene_g_stop_still_stops_active_game(tmp_path: Path, game_timeout_s: float) -> None:
     def game_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
@@ -1761,6 +1781,7 @@ async def test_scene_g_stop_still_stops_active_game(tmp_path: Path, game_timeout
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 async def test_scene_g_stop_still_stops_running_program_while_followup_still_judged(tmp_path: Path) -> None:
     def scorer(text: str, src: str) -> float:
         return 0.95 if src == "wake" else 0.05
@@ -1820,6 +1841,7 @@ async def test_scene_g_stop_still_stops_running_program_while_followup_still_jud
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 async def test_scene_g_stop_after_timer_set_and_ring_ends_conversation(tmp_path: Path) -> None:
     def timer_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
         del messages
@@ -1854,6 +1876,7 @@ async def test_scene_g_stop_after_timer_set_and_ring_ends_conversation(tmp_path:
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="solo", followup=True, person="adult")
 async def test_scene_g_game_countdown_and_engaged_answer_still_work(tmp_path: Path) -> None:
     def scorer(text: str, src: str) -> float:
         return 0.95 if src == "wake" else 0.01
@@ -1891,6 +1914,7 @@ async def test_scene_g_game_countdown_and_engaged_answer_still_work(tmp_path: Pa
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="couple", followup=False, person="adult")
 async def test_scene_g_two_player_game_countdown_scores_hesitation(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,
@@ -1919,6 +1943,7 @@ async def test_scene_g_two_player_game_countdown_scores_hesitation(tmp_path: Pat
         await rig.stop()
 
 
+@pytest.mark.scorecard(kind="couple", followup=False, person="adult")
 async def test_scene_g_two_player_game_paused_by_silence_clears_countdown_identity(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,

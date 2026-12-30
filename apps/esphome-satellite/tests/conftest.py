@@ -19,3 +19,16 @@ def pytest_pyfunc_call(pyfuncitem):
         asyncio.run(pyfuncitem.obj(**args))
         return True
     return None
+
+
+def pytest_collection_modifyitems(items):
+    """Forward ``@pytest.mark.scorecard(...)`` metadata into JUnit XML ``<properties>``."""
+    for item in items:
+        props = {}
+        # listchain() runs module -> class -> function; own_markers puts decorators before pytest.param marks.
+        for node in item.listchain():
+            for marker in node.own_markers:
+                if marker.name == "scorecard":
+                    props.update(marker.kwargs)
+        for key, value in props.items():
+            item.user_properties.append((f"scorecard_{key}", str(value)))
