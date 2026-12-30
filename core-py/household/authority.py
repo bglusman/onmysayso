@@ -162,6 +162,26 @@ class _HomeToolOffer:
     def offered_names(self) -> tuple[tuple[str, str], ...]:
         return tuple(self._home.target_screening_names(allow_locks=self._allow_locks, allow_people=self._allow_people))
 
+    def target_context(self) -> dict[str, Any]:
+        allow_locks, allow_people = self._allow_locks, self._allow_people
+        home = self._home
+
+        def _read_state(entity_id: str) -> dict[str, Any] | None:
+            return home.read_state_if_offered(entity_id, allow_locks=allow_locks, allow_people=allow_people)
+
+        def _refresh() -> tuple[tuple[tuple[str, str], ...], dict[str, Any]]:
+            """The names and this context again, once the home has listed its devices if it had not yet."""
+            if home.screen_names is None:
+                home.refresh()
+            return self.offered_names(), self.target_context()
+
+        return {
+            "refresh": _refresh,
+            "devices": tuple(home.offered_devices(allow_locks=allow_locks, allow_people=allow_people)),
+            "device_rooms": dict(home.device_rooms),
+            "read_state": _read_state,
+        }
+
 
 class _QuestionsOffer:
     name: str = "questions_game"
@@ -341,6 +361,20 @@ def target_offered_names(
         if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
             return offer.offered_names()
     return ()
+
+
+def target_context(
+    tool_name: str,
+    ctx: ToolContext,
+    *,
+    decision: TurnDecision,
+) -> dict[str, Any]:
+    """Gated per-turn target metadata for ``tool_name`` under ``decision``; empty when none."""
+    mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
+    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp):
+        if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
+            return offer.target_context()
+    return {}
 
 
 def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None = None) -> str | None:

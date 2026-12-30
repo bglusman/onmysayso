@@ -73,7 +73,7 @@ def test_a_bare_stop_or_a_closer_pauses_and_the_game_goes_on_where_it_was(tmp_pa
             assert await call.say(phrase) == "Paused."
             assert llm.seen == []  # at once: no model decides what "stop" means
             assert games.timeout(GAME_KEY, ALICE) == ""  # silence costs nothing now
-            assert await call.say("turn off the office lights.") == "Okay, office lights off."
+            assert await call.say("turn off the office lights.") == "Turned off the Office Lights."
             asked = len(llm.seen)
             assert await call.say("I like blue") == "An ordinary answer."
             assert len(llm.seen) == asked + 1  # the game's router is not asked about it first

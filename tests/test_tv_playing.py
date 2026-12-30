@@ -419,7 +419,7 @@ async def test_e2e_with_profiles_covers_wake_followup_button_recognized_confirm_
         # 2. Recognized voice (Maya) wakes while TV plays -> reaches HA.
         await dev.wake("Okay Nabu")
         await dev.say(voice_pcm("maya", 1.5))
-        await until(lambda: ha.converse_calls == ["turn off the den light"] and dev.state == "IDLE")
+        await until(lambda: [c.lower() for c in ha.converse_calls] == ["turn off the den light"] and dev.state == "IDLE")
         assert len(tts.said) == 1
 
         # 3. Button press + unrecognized voice -> answered.
@@ -432,7 +432,7 @@ async def test_e2e_with_profiles_covers_wake_followup_button_recognized_confirm_
         await dev.wake(None)
         await dev.say(voice_pcm("stranger", 2.8))
         await until(lambda: len(tts.said) == 3 and dev.state == "IDLE")
-        assert ha.converse_calls == ["turn off the den light"]
+        assert [c.lower() for c in ha.converse_calls] == ["turn off the den light"]
 
         # 5 & 6. Open confirmation + short unrecognized "yes" -> dropped, memory untouched.
         await dev.wake("Okay Nabu")
@@ -463,7 +463,7 @@ async def test_e2e_with_profiles_covers_wake_followup_button_recognized_confirm_
         await dev.say(voice_pcm("stranger", 1.5))
         await until(lambda: dev.state == "IDLE")
         await asyncio.sleep(0.05)
-        assert ha.converse_calls == ["turn off the den light"]
+        assert [c.lower() for c in ha.converse_calls] == ["turn off the den light"]
 
         # 10. After linger_s passes, playback mode is off and unknown voice is answered again.
         await asyncio.sleep(0.35)
@@ -551,7 +551,7 @@ async def test_e2e_without_profiles_button_mode_blocks_wake_answers_button_and_l
         await dev.say(voice_pcm("maya", 1.5))
         await until(lambda: len(tts.said) == 1 and dev.state == "IDLE")
         if room_kind == "private":
-            assert ha.converse_calls == ["turn off the den light"]
+            assert [c.lower() for c in ha.converse_calls] == ["turn off the den light"]
         else:
             assert ha.converse_calls == []
 

@@ -179,7 +179,7 @@ def test_no_line_while_a_game_is_on(tmp_path: Path) -> None:
 def test_the_plain_command_route_gets_the_line_too(tmp_path: Path) -> None:
     async def case() -> None:
         async with voice_call(tmp_path, model_for(), ha=slow_home(1.8)) as (call, _, llm):
-            assert await call.say("turn off the office lights", voice=True) == "Okay, office lights off."
+            assert await call.say("turn off the office lights", voice=True) == "Turned off the Office Lights."
             assert len(call.waits) == 1 and call.waits[0].strip() in LINES and llm.seen == []
 
     run(case())

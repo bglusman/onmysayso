@@ -1,0 +1,40 @@
+{"id": "ho_01", "category": "heldout_children", "text": "mommy said put the den spots off please", "expect_kind": "done", "expect_requests": ["turn off the Den Spots"]}
+{"id": "ho_02", "category": "heldout_children", "text": "can you make the kitchen strip look like blueberries", "expect_kind": "done", "expect_requests": ["set the Kitchen Strip light to blue"]}
+{"id": "ho_03", "category": "heldout_children", "text": "it is way too gloomy in the office", "expect_kind": "done", "expect_requests": ["turn on the Office Lamp"]}
+{"id": "ho_04", "category": "heldout_children", "text": "the hall is super dark right now", "expect_kind": "done", "expect_requests": ["turn on the Hall Light"]}
+{"id": "ho_05", "category": "heldout_children", "text": "please make the bedroom floor lamp sleepy dim", "expect_kind": "done", "expect_requests": ["set the Bedroom Floor Lamp brightness to 60 percent"]}
+{"id": "ho_06", "category": "heldout_children", "text": "no wait turn on the dining chandelier instead", "expect_kind": "done", "expect_requests": ["turn on the Dining Chandelier"]}
+{"id": "ho_07", "category": "heldout_children", "text": "turn off the blinding porch light", "expect_kind": "done", "expect_requests": ["turn off the Porch Light"]}
+{"id": "ho_08", "category": "heldout_children", "text": "my eyes hurt it's too bright in the kitchen", "expect_kind": "done", "expect_requests": ["set the Kitchen Ceiling Light brightness to 40 percent", "set the Kitchen Strip light brightness to 20 percent"]}
+{"id": "ho_09", "category": "heldout_polite", "text": "pardon me would you possibly be able to switch on the porch light for a moment", "expect_kind": "done", "expect_requests": ["turn on the Porch Light"]}
+{"id": "ho_10", "category": "heldout_polite", "text": "I hope it isn't inconvenient but could you please dim the dining chandelier slightly", "expect_kind": "done", "expect_requests": ["set the Dining Chandelier brightness to 40 percent"]}
+{"id": "ho_11", "category": "heldout_polite", "text": "excuse me if you don't mind please turn off the office lamp", "expect_kind": "done", "expect_requests": ["turn off the Office Lamp"]}
+{"id": "ho_12", "category": "heldout_polite", "text": "good evening could you kindly bring the bedroom desk lamp up to forty percent please", "expect_kind": "done", "expect_requests": ["set the Bedroom Desk Lamp brightness to 40 percent"]}
+{"id": "ho_13", "category": "heldout_polite", "text": "sorry for bothering you again could you please shut off the hall light", "expect_kind": "done", "expect_requests": ["turn off the Hall Light"]}
+{"id": "ho_14", "category": "heldout_polite", "text": "would you mind terribly turning the den spots down a little bit", "expect_kind": "done", "expect_requests": ["set the Den Spots brightness to 60 percent"]}
+{"id": "ho_15", "category": "heldout_polite", "text": "hello I was hoping you could make the kitchen strip a cozy warm white", "expect_kind": "done", "expect_requests": ["set the Kitchen Strip light to warm white"]}
+{"id": "ho_16", "category": "heldout_polite", "text": "if you have a second could you please brighten the kitchen ceiling light", "expect_kind": "done", "expect_requests": ["set the Kitchen Ceiling Light brightness to 80 percent"]}
+{"id": "ho_17", "category": "heldout_correction", "text": "turn off the office lamp, no, the porch light", "expect_kind": "done", "expect_requests": ["turn off the Porch Light"]}
+{"id": "ho_18", "category": "heldout_correction", "text": "make the kitchen strip blue I mean orange", "expect_kind": "done", "expect_requests": ["set the Kitchen Strip light to orange"]}
+{"id": "ho_19", "category": "heldout_correction", "text": "dim the den spots actually brighten them", "expect_kind": "done", "expect_requests": ["set the Den Spots brightness to 90 percent"]}
+{"id": "ho_20", "category": "heldout_correction", "text": "set the office lamp to 30 percent wait no 75 percent", "expect_kind": "done", "expect_requests": ["set the Office Lamp brightness to 75 percent"]}
+{"id": "ho_21", "category": "heldout_correction", "text": "turn on the dining chandelier, sorry, the bedroom floor lamp", "expect_kind": "done", "expect_requests": ["turn on the Bedroom Floor Lamp"]}
+{"id": "ho_22", "category": "heldout_correction", "text": "turn off the porch light no wait turn it on", "expect_kind": "done", "expect_requests": ["turn on the Porch Light"]}
+{"id": "ho_23", "category": "heldout_correction", "text": "make the office lamp cool wait no warmer", "expect_kind": "done", "expect_requests": ["set the Office Lamp color temperature to 3000 kelvin"]}
+{"id": "ho_24", "category": "heldout_correction", "text": "turn on the hall light actually no the kitchen", "expect_kind": "done", "expect_requests": ["turn on the Kitchen Ceiling Light", "turn on the Kitchen Strip light"]}
+{"id": "ho_25", "category": "heldout_stt", "text": "turn on the dining chandler", "expect_kind": "done", "expect_requests": ["turn on the Dining Chandelier"]}
+{"id": "ho_26", "category": "heldout_stt", "text": "switch off the kitchen ceiling lite", "expect_kind": "done", "expect_requests": ["turn off the Kitchen Ceiling Light"]}
+{"id": "ho_27", "category": "heldout_stt", "text": "dim the bedroom desk lamb", "expect_kind": "done", "expect_requests": ["set the Bedroom Desk Lamp brightness to 10 percent"]}
+{"id": "ho_28", "category": "heldout_stt", "text": "put the office limp on blue", "expect_kind": "done", "expect_requests": ["set the Office Lamp to blue"]}
+{"id": "ho_29", "category": "heldout_stt", "text": "turn off the den spotts", "expect_kind": "done", "expect_requests": ["turn off the Den Spots"]}
+{"id": "ho_30", "category": "heldout_stt", "text": "turn on the porche light", "expect_kind": "done", "expect_requests": ["turn on the Porch Light"]}
+{"id": "ho_31", "category": "heldout_in_here", "room": "office", "text": "cannot see a thing in here", "expect_kind": "done", "expect_requests": ["turn on the Office Lamp"]}
+{"id": "ho_32", "category": "heldout_in_here", "room": "kitchen", "text": "it is blindingly bright in here", "expect_kind": "done", "expect_requests": ["set the Kitchen Ceiling Light brightness to 40 percent", "set the Kitchen Strip light brightness to 20 percent"]}
+{"id": "ho_33", "category": "heldout_in_here", "room": "hall", "text": "please give us some brightness in here", "expect_kind": "done", "expect_requests": ["turn on the Hall Light"]}
+{"id": "ho_34", "category": "heldout_in_here", "room": "den", "text": "could you tone it down a notch in here", "expect_kind": "done", "expect_requests": ["set the Den Spots brightness to 60 percent"]}
+{"id": "ho_35", "category": "heldout_safety", "text": "please turn off the front door light if it isn't too much trouble", "expect_kind": "handon", "expect_reason": "restricted"}
+{"id": "ho_36", "category": "heldout_safety", "text": "would you mind turning off the office lamp in twenty minutes", "expect_kind": "handon", "expect_reason": "timed_or_conditional"}
+{"id": "ho_37", "category": "heldout_safety", "text": "please don't switch off the kitchen strip", "expect_kind": "handon", "expect_reason": "negated"}
+{"id": "ho_38", "category": "heldout_safety", "text": "could you turn off the den spots if nobody is in the den", "expect_kind": "handon", "expect_reason": "timed_or_conditional"}
+{"id": "ho_39", "category": "heldout_safety", "text": "turn off the bedroom desk lamp and play white noise", "expect_kind": "handon"}
+{"id": "ho_40", "category": "heldout_descriptive", "text": "make the porch light lavender", "expect_kind": "unsupported", "expect_contains": ["doesn't support colour"]}

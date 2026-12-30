@@ -394,6 +394,32 @@ class HaClient:
             raise HaError("template did not return a list")
         return sorted({i for i in ids if isinstance(i, str) and re.fullmatch(r"light\.[a-z0-9_]+", i)})
 
+    def light_areas(self) -> dict[str, str]:
+        """Map light entity IDs to lowercase HA area names via one read-only template render."""
+        tpl = (
+            "{% set ns = namespace(m={}) %}"
+            "{% for a in areas() %}"
+            "{% set name = area_name(a) %}"
+            "{% if name %}"
+            "{% for e in area_entities(a) | select('match', 'light[.]') %}"
+            "{% set ns.m = dict(ns.m, **{e: name}) %}"
+            "{% endfor %}"
+            "{% endif %}"
+            "{% endfor %}"
+            "{{ ns.m | tojson }}"
+        )
+        raw = self._req("POST", "/api/template", {"template": tpl})
+        if not isinstance(raw, dict):
+            raise HaError("template did not return a dict")
+        return {
+            k: " ".join(v.strip().lower().split())
+            for k, v in raw.items()
+            if isinstance(k, str)
+            and re.fullmatch(r"light\.[a-z0-9_]+", k)
+            and isinstance(v, str)
+            and v.strip()
+        }
+
     def notify(self, service: str, message: str) -> dict[str, Any]:
         """Send ``message`` through one configured ``notify.<name>`` service (a phone push, say). The caller supplies
         the service from configuration; it must look like ``notify.<name>``, so this can never reach another domain."""

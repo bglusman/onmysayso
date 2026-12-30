@@ -1,0 +1,1 @@
+"""Lights skill evaluation harness."""

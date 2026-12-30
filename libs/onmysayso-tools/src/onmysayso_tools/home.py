@@ -9,12 +9,12 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 from onmysayso_tools.ha import RESTRICTED_READ_DOMAINS, Device, HaClient
-from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure, Untried
+from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Partly, Unsure, Untried
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +166,25 @@ def _restricted_target_count(out: dict[str, Any]) -> int:
     return sum(1 for eid in targets if "." in eid and eid.split(".", 1)[0] in LOCK_DOMAINS)
 
 
+def _room_from_name(name: str, known_rooms: Iterable[str]) -> str | None:
+    """Second source for a light's room: match a unique known room phrase inside ``name``."""
+    name_toks = _tokens(name)
+    if not name_toks:
+        return None
+    matches: list[tuple[int, str]] = []
+    for room in known_rooms:
+        r_toks = _tokens(room)
+        if not r_toks or len(r_toks) > len(name_toks):
+            continue
+        if any(name_toks[i : i + len(r_toks)] == r_toks for i in range(len(name_toks) - len(r_toks) + 1)):
+            matches.append((len(r_toks), room))
+    if not matches:
+        return None
+    best_len = max(length for length, _ in matches)
+    winners = {room for length, room in matches if length == best_len}
+    return next(iter(winners)) if len(winners) == 1 else None
+
+
 class HomeTool:
     """Run free-text Home Assistant requests through the built-in conversation agent with lock/cover gating.
 
@@ -180,27 +199,53 @@ class HomeTool:
        The action may already have happened; layer 2 and HA's own Assist exposure settings are the prevention.
     """
 
-    def __init__(self, ha: HaClient) -> None:
+    def __init__(self, ha: HaClient, *, known_rooms: Iterable[str] = ()) -> None:
         self._ha = ha
         self._lock = threading.Lock()
         self.names: list[tuple[str, str]] = []
         self.devices: list[Device] = []
+        self._known_rooms: frozenset[str] = frozenset(
+            " ".join(r.strip().lower().split()) for r in known_rooms if isinstance(r, str) and r.strip()
+        )
+        self.device_rooms: dict[str, str] = {}
         self._readers = ThreadPoolExecutor(MAX_READ, thread_name_prefix="home-read")
         # Locks, covers, alarm, cameras, people: screened, never offered. None until Home Assistant has listed them.
         self.screen_names: list[tuple[str, str]] | None = None
 
     def refresh(self) -> int:
-        """Fetch exposed ``(friendly_name, domain)`` pairs (read-only). On failure, keep the previous list and return 0."""
+        """Fetch exposed ``(friendly_name, domain)`` pairs and light areas (read-only). On failure, keep previous list."""
         try:
             found = self._ha.exposed_devices(HOME_NAME_LIMIT)
             screen = self._ha.restricted_names()
         except Exception as e:  # noqa: BLE001 - startup/refresh stage, error type logged; the old list stays
             log.warning("home device list refresh failed: %s", type(e).__name__)
             return 0
+        ha_areas: dict[str, str] = {}
+        if hasattr(self._ha, "light_areas"):
+            try:
+                raw_areas = self._ha.light_areas()
+                if isinstance(raw_areas, Mapping):
+                    ha_areas = {
+                        k: " ".join(v.strip().lower().split())
+                        for k, v in raw_areas.items()
+                        if isinstance(k, str) and isinstance(v, str) and v.strip()
+                    }
+            except Exception as e:  # noqa: BLE001 - area lookup failure falls back to known room names
+                log.warning("home light areas refresh failed: %s", type(e).__name__)
+        known = self._known_rooms | frozenset(ha_areas.values())
+        light_rooms: dict[str, str] = {}
+        for dev in found:
+            if dev.domain != "light":
+                continue
+            if dev.entity_id in ha_areas:
+                light_rooms[dev.entity_id] = ha_areas[dev.entity_id]
+            elif known and (inferred := _room_from_name(dev.name, known)) is not None:
+                light_rooms[dev.entity_id] = inferred
         with self._lock:
             self.devices = found
             self.names = [(d.name, d.domain) for d in found]
             self.screen_names = list(screen)
+            self.device_rooms = light_rooms
         return len(found)
 
     def start_refresh(
@@ -262,6 +307,21 @@ class HomeTool:
             devices = list(self.devices)
         offered = set(self.offered_names(allow_locks=allow_locks, allow_people=allow_people))
         return [d for d in devices if (d.name, d.domain) in offered]
+
+    def offered_devices(self, *, allow_locks: bool, allow_people: bool = True) -> list[Device]:
+        """Offered ``Device`` objects permitted under ``allow_locks`` and ``allow_people``."""
+        return self._offered(allow_locks, allow_people)
+
+    def read_state_if_offered(self, entity_id: str, *, allow_locks: bool, allow_people: bool = True) -> dict[str, Any] | None:
+        """Read one entity's raw state dict only if it is currently offered under this turn's permissions."""
+        if not any(d.entity_id == entity_id for d in self._offered(allow_locks, allow_people)):
+            return None
+        try:
+            st = self._ha.state(entity_id)
+        except Exception as exc:  # noqa: BLE001 - unreadable state falls back to defaults without failing the turn
+            log.warning("home state read failed: %s", type(exc).__name__)
+            return None
+        return st if isinstance(st, dict) else None
 
     def find(self, text: str, *, last: Iterable[str] = (), allow_locks: bool, allow_people: bool) -> list[Device]:
         """The devices ``text`` is about: those it names in full, else those of a kind it names with a word of their own name
@@ -470,6 +530,6 @@ class HomeTool:
         if left := out.get("failed"):  # it did only a part, or none of it
             offered = {n for n, _ in self.offered_names(allow_locks=allow_locks, allow_people=allow_people)}
             which, rest = _spoken(left) if offered.issuperset(left) else "", ", but the rest did" if targets else ""
-            return Failed(f"failed: {which or 'something'} didn't change{rest}. {out['speech']}", f"{'part of ' if targets else ''}that didn't change{rest}",
-                          name=which, named=which and f"{which} didn't change{rest}")
+            return (Partly if targets else Failed)(f"failed: {which or 'something'} didn't change{rest}. {out['speech']}", f"{'part of ' if targets else ''}that didn't change{rest}",
+                                                   name=which, named=which and f"{which} didn't change{rest}")
         return Changed(said, name=name, named=name and f"{name} did change") if out.get("changed") else Looked(said)

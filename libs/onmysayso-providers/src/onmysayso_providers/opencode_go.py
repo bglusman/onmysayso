@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -124,21 +125,47 @@ def build_choice(model: str, state: str, instructions: str,
     Verified 2026-12-16 on gemini-decision-2: ``multiple_choice``, ``rubric`` and ``categorical``
     are rejected as unknown question types.
     """
-    return {"model": model, "state": state,
-            "questions": {"choice": {"type": "choice", "instructions": instructions,
-                                     "criteria": options}}}
+    return build_choose_many(model, state, {"choice": (instructions, options)})
+
+
+def build_choose_many(
+    model: str,
+    state: str,
+    questions: Mapping[str, tuple[str, Mapping[str, str]]],
+) -> dict[str, Any]:
+    """Multiple choice questions packed into one ``/systemone`` request."""
+    return {
+        "model": model,
+        "state": state,
+        "questions": {
+            k: {"type": "choice", "instructions": inst, "criteria": dict(opts)}
+            for k, (inst, opts) in questions.items()
+        },
+    }
 
 
 def parse_choice_answer(d: dict[str, Any], options: list[str]) -> dict[str, float]:
     """Per-option probabilities of the ``choice`` answer; every option must be present."""
-    a = (d.get("answers") or {}).get("choice") or {}
-    probs = a.get("probabilities")
-    if a.get("type") != "choice" or not isinstance(probs, dict):
-        raise OpenCodeGoError(f"systemone: missing choice answer: {str(a)[:100]}")
-    missing = [o for o in options if o not in probs]
-    if missing:
-        raise OpenCodeGoError(f"systemone: choice answer lacks options {missing}")
-    return {o: float(probs[o]) for o in options}
+    return parse_choose_many_answers(d, {"choice": ("", {o: "" for o in options})})["choice"]
+
+
+def parse_choose_many_answers(
+    d: dict[str, Any],
+    questions: Mapping[str, tuple[str, Mapping[str, str]]],
+) -> dict[str, dict[str, float]]:
+    """Per-option probabilities for each choice question; every question and option must be present."""
+    ans = d.get("answers") or {}
+    out: dict[str, dict[str, float]] = {}
+    for k, (_, opts) in questions.items():
+        a = ans.get(k) or {}
+        probs = a.get("probabilities")
+        if a.get("type") != "choice" or not isinstance(probs, dict):
+            raise OpenCodeGoError(f"systemone: missing choice answer {k}: {str(a)[:100]}")
+        missing = [o for o in opts if o not in probs]
+        if missing:
+            raise OpenCodeGoError(f"systemone: choice answer {k} lacks options {missing}")
+        out[k] = {o: float(probs[o]) for o in opts}
+    return out
 
 
 def build_chat(model: str, system: str, user: str, *, max_tokens: int = 600,
@@ -250,6 +277,19 @@ class OpenCodeGo:
         ms = (time.perf_counter() - t0) * 1000
         u = self._account(d)
         return parse_choice_answer(d, list(options)), u, ms
+
+    def choose_many(
+        self,
+        model: str,
+        state: str,
+        questions: Mapping[str, tuple[str, Mapping[str, str]]],
+    ) -> tuple[dict[str, dict[str, float]], Usage, float]:
+        """(per-question option probabilities, usage, latency_ms) in one ``/systemone`` call."""
+        t0 = time.perf_counter()
+        d = self._request("POST", "/systemone", build_choose_many(model, state, questions))
+        ms = (time.perf_counter() - t0) * 1000
+        u = self._account(d)
+        return parse_choose_many_answers(d, questions), u, ms
 
     def chat(self, model: str, system: str, user: str, *, max_tokens: int = 600,
              json_schema: dict[str, Any] | None = None) -> tuple[str, Usage, float]:

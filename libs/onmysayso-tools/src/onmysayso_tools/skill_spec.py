@@ -18,6 +18,7 @@ from onmysayso_tools.outcome import Failed
 from onmysayso_voice.speakerid.access import Cap
 
 if TYPE_CHECKING:
+    from onmysayso_tools.form import Form
     from onmysayso_tools.tools import ToolContext
 
 log = logging.getLogger(__name__)
@@ -121,6 +122,7 @@ class Skill:
         default=None, kw_only=True
     )
     choice: SkillChoice | None = field(default=None, kw_only=True)
+    form: Form | None = field(default=None, kw_only=True)
     retry_on_miss: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -149,6 +151,11 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: read_offered must be callable")
         if self.choice is not None and not isinstance(self.choice, SkillChoice):
             raise ValueError(f"skill {self.name!r}: choice must be a SkillChoice")
+        if self.form is not None:
+            from onmysayso_tools.form import Form
+
+            if not isinstance(self.form, Form):
+                raise ValueError(f"skill {self.name!r}: form must be a Form")
 
     def choice_text(self) -> str:
         """One-line description plus example phrases offered to the decision model."""

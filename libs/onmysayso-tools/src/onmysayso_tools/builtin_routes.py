@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from onmysayso_tools.light_routes import LIGHT_ROUTES, TARGET_PICKERS, make_light_routes
+from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 
+TARGET_PICKERS: tuple[str, ...] = ("model", "exact")
+
 BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "timers": TIMER_ROUTES,
-    "lights": LIGHT_ROUTES,
+    "lights": (LIGHTS_SKILL,),
 }
 
 BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
@@ -25,7 +27,7 @@ def load_builtin_routes(names: Sequence[str], *, target_picker: str = "model") -
         if name not in BUILTIN_ROUTE_GROUPS:
             raise ValueError(f"unknown decisions route group {name!r}; expected one of {BUILTIN_ROUTE_NAMES}")
         if name == "lights":
-            out.extend(LIGHT_ROUTES if target_picker == "model" else make_light_routes(target_picker=target_picker))
+            out.append(make_lights_skill(send_targets=(target_picker == "model")))
         else:
             out.extend(BUILTIN_ROUTE_GROUPS[name])
     return tuple(out)

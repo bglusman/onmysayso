@@ -201,7 +201,7 @@ def test_every_turn_records_whether_a_model_was_asked(tmp_path: Path, caplog: py
         {"via": "model", "tools": ["set_timer"]},
         {"via": "model", "tools": ["questions_game"]},
         {"via": "model", "tools": ["questions_game"]},
-        {"via": "direct", "tools": ["home_assistant"]},
+        {"via": "decision", "tools": ["home_assistant"], "skill": "lights"},
     ]
 
 
@@ -251,7 +251,7 @@ def test_a_light_can_be_switched_while_the_model_is_down(tmp_path: Path) -> None
     finally:
         ha.stop()
     assert llm.requests == []
-    assert [r["body"]["text"] for r in ha.conversation_requests] == ["turn on the kitchen light"]
+    assert [r["body"]["text"] for r in ha.conversation_requests] == ["turn on the Kitchen Light"]
 
 
 def test_private_turn_without_private_model_warns_and_withholds_private_memories() -> None:

@@ -561,7 +561,7 @@ def test_core_second_line_blocks_changes_and_confirmations_allows_questions_and_
                 account="living-pat", voice=m.SpeakerVoice("voice"),
                 playing=True, turn_source="wake",
             )
-            assert ha.converse_calls == ["turn off the den light", "turn off the bedroom light"]
+            assert [c.lower() for c in ha.converse_calls] == ["turn off the den light", "turn off the bedroom light"]
         finally:
             await brain.shutdown()
 

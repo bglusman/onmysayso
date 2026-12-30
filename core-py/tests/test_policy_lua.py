@@ -42,6 +42,7 @@ from household.decisions import (  # noqa: E402
     ModelRouteFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
+    UnsureWakeFacts,
     decide,
 )
 from household.policy_engine import DECISION_NAMES, PolicyDispatcher, PolicyLimits, PolicySpec  # noqa: E402
@@ -475,6 +476,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
         save_requests=True, has_trace=True, history_all_storable=True, history_traceable_all=True,
     )),
     ("ask_first", AskFirstFacts(enabled=True, in_activity=False, wondering=True, asked_previously=False)),
+    ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("listening_media", _listening_media_facts()),
 ]
 

@@ -35,7 +35,7 @@ CEILING: dict[str, int] = {
     "config.py": 102,
     "confirm.py": 4,
     "forget.py": 23,
-    "home_route.py": 20,
+    "home_route.py": 14,
     "listening.py": 1,
     "mcp_tools.py": 1,
     "media_route.py": 10,

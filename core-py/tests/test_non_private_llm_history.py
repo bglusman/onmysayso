@@ -208,7 +208,8 @@ def _build_house(
     if home_tool and brain._home is not None:
         kitchen = HomeDevice("Kitchen Light", "light", "light.kitchen")
         hallway = HomeDevice("Hallway Lamp", "light", "light.hallway")
-        brain._home.devices = [kitchen, hallway]
+        fan = HomeDevice("Kitchen Fan", "fan", "fan.kitchen")  # switched by the plain route, which needs no skill router
+        brain._home.devices = [kitchen, hallway, fan]
         brain._home.names = [(d.name, d.domain) for d in brain._home.devices]
         brain._home.screen_names = []
         brain._home.read = lambda devs: [f"{d.name} is on" for d in devs]
@@ -268,7 +269,7 @@ def test_adult_with_unrelated_private_memory_keeps_history_and_tools_on_non_priv
             try:
                 # An earlier private turn must stay hidden from the non-private LLM and must not taint ordinary turns.
                 await conn.say("remember private secret", account=ACCT_ADULT, hint="private")
-                await conn.say("turn on the kitchen light", account=ACCT_ADULT)
+                await conn.say("turn on the kitchen fan", account=ACCT_ADULT)
                 await conn.say("turn it off", account=ACCT_ADULT)
                 q_reply = await conn.say("did you mean the lamp?", account=ACCT_ADULT)
                 yes_reply = await conn.say("Yes.", account=ACCT_ADULT)
@@ -283,7 +284,7 @@ def test_adult_with_unrelated_private_memory_keeps_history_and_tools_on_non_priv
         assert "did you mean" in q_reply.lower()
         assert yes_reply == "Confirmed hallway lamp."
         assert recap == "You just said yes about the lamp."
-        assert ha_calls == ["turn on the kitchen light", "turn off the kitchen light"]
+        assert ha_calls == ["turn on the kitchen fan", "turn off the kitchen fan"]
 
         # Private records never reached the non-private LLM, and the earlier private turn never reached later turns.
         calls = _agent_calls(model)
@@ -338,7 +339,7 @@ def test_adult_private_forget_readout_under_allow_core_private_stays_private(tmp
             try:
                 r1 = await conn.say("please forget my clinic passcode", account=ACCT_ADULT)
                 r2 = await conn.say("no", account=ACCT_ADULT)
-                await conn.say("turn on the kitchen light", account=ACCT_ADULT)
+                await conn.say("turn on the kitchen fan", account=ACCT_ADULT)
                 await conn.say("turn it off", account=ACCT_ADULT)
                 turns = _history_turns(brain)
             finally:
@@ -351,7 +352,7 @@ def test_adult_private_forget_readout_under_allow_core_private_stays_private(tmp
 
         assert "shall i forget" in r1.lower() and "cobalt-9" in r1.lower()
         assert "kept" in r2.lower()
-        assert ha_calls == ["turn on the kitchen light", "turn off the kitchen light"]
+        assert ha_calls == ["turn on the kitchen fan", "turn off the kitchen fan"]
         assert bob_hits == []
         assert bob_kept == []
 

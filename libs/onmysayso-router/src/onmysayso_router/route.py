@@ -503,9 +503,11 @@ class OpenAIChoiceClient:
             raise ValueError("expected JSON object from local decision endpoint")
         return parsed, (time.perf_counter() - t0) * 1000
 
-    def _ask_schema(self, system: str, state: str, name: str, props: dict[str, Any]) -> tuple[dict[str, Any], float]:
+    def _ask_schema(
+        self, system: str, state: str, name: str, props: dict[str, Any], *, max_tokens: int = 100
+    ) -> tuple[dict[str, Any], float]:
         return self._post_json({
-            "model": self.model, "stream": False, "temperature": 0, "max_tokens": 100,
+            "model": self.model, "stream": False, "temperature": 0, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": state}],
             "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": {
                 "type": "object", "properties": props, "required": list(props)}}},
@@ -521,6 +523,29 @@ class OpenAIChoiceClient:
         if not isinstance(picked, str) or picked not in options:
             raise ValueError(f"invalid choice {picked!r}")
         return {k: (1.0 if k == picked else 0.0) for k in options}, None, ms
+
+    def choose_many(
+        self,
+        model: str,
+        state: str,
+        questions: Mapping[str, tuple[str, Mapping[str, str]]],
+    ) -> tuple[dict[str, dict[str, float]], None, float]:
+        """Answer multiple choice questions in one OpenAI-compatible JSON-schema call."""
+        del model
+        blocks = [
+            f"Question {k}: {inst}\n" + "\n".join(f"  - {o}: {desc}" for o, desc in opts.items())
+            for k, (inst, opts) in questions.items()
+        ]
+        system = "Answer every question as JSON mapping each question key to one of its option keys.\n" + "\n".join(blocks)
+        props = {k: {"type": "string", "enum": list(opts)} for k, (_, opts) in questions.items()}
+        parsed, ms = self._ask_schema(system, state, "choices", props, max_tokens=max(100, 24 * len(questions)))
+        out: dict[str, dict[str, float]] = {}
+        for k, (_, opts) in questions.items():
+            picked = parsed.get(k)
+            if not isinstance(picked, str) or picked not in opts:
+                raise ValueError(f"invalid choice for {k!r}: {picked!r}")
+            out[k] = {o: (1.0 if o == picked else 0.0) for o in opts}
+        return out, None, ms
 
     def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
         """OpenAI-compatible yes/no ``noul`` adapter matching ``OpenCodeGo.systemone``."""

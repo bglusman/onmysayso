@@ -205,7 +205,7 @@ def test_tool_cut_short_before_returning_is_still_recorded(monkeypatch: pytest.M
 def test_failed_plain_route_dispatch_is_kept_when_falling_through(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeHome:
         def offered_names(self, *, allow_locks: bool) -> list[tuple[str, str]]:
-            return [("kitchen light", "light")]
+            return [("kitchen fan", "fan")]
 
         def find(self, text: str, last: Any = (), *, allow_locks: bool, allow_people: bool) -> list[Any]:
             return []
@@ -233,7 +233,7 @@ def test_failed_plain_route_dispatch_is_kept_when_falling_through(monkeypatch: p
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn_log = _TurnLog()
     with pytest.raises(BrainError):
-        list(agent.run_turn("turn on the kitchen light", decision=decision, turn_id="t3", turn_log=turn_log, cancel=CancelHandle()))
+        list(agent.run_turn("turn on the kitchen fan", decision=decision, turn_id="t3", turn_log=turn_log, cancel=CancelHandle()))
     assert turn_log.how_answered() == {"via": "model", "tools": [HOME_TOOL]}
 
 

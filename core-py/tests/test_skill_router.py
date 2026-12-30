@@ -244,7 +244,7 @@ def test_chosen_skill_runs_with_zero_llm_requests_and_records_route(
     assert model == ROUTER_MODEL
     assert json.loads(state)["utterance"] == "roll two dice"
     assert "none" in options and "dice" in options
-    assert "more than one" in instructions
+    assert "Everything about" in instructions
     assert _routes(caplog) == [{"via": "decision", "skill": "dice", "tools": ["dice"]}]
 
 

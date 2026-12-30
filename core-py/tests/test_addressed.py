@@ -318,7 +318,7 @@ def test_wake_vs_followup_thresholds_and_boundaries(tmp_path: Path) -> None:
         assert len(llm.calls) == 1
         # Previous reply from t1 was passed to noul for t2.
         assert noul.calls[-1][1]["previous_reply"] == "Sure, done."
-        # Just under wake threshold (0.049 < 0.05) IS ignored.
+        # Under wake threshold (0.049 < 0.05) at default cutoff <= 0.15 leaves no unsure band above 0.15: silent.
         noul.score = 0.049
         assert await _say(brain, dev, conn, "coming honey", turn_id="t3", turn_source="wake") == []
         assert brain.take_ignored("@alice:example.org", "t3") is True
@@ -1142,5 +1142,199 @@ def test_log_mode_unaffected_by_addressed_run_parallel(tmp_path: Path, caplog: p
             release.set()
             rec = _wait_addressed_record(caplog)
         assert rec["addressed"] == {"p": 0.01, "src": "followup", "mode": "log", "ignored": False, "would_ignore": True}
+
+    asyncio.run(run())
+
+
+def test_a_clear_command_that_was_not_meant_for_it_is_never_carried_out(tmp_path: Path) -> None:
+    """What was not meant for the device must not make it act, however clear the command is."""
+    from evals.lights.fake_home import FakeHome
+    from household.skill_spec import SkillRegistry
+    from onmysayso_tools.builtin_routes import load_builtin_routes
+    from onmysayso_tools.home import HomeTool
+    from onmysayso_tools.outcome import Changed
+
+    class _LightHa:
+        def __init__(self, home: FakeHome) -> None:
+            self.home = home
+
+        def exposed_devices(self, limit: int = 150) -> list[Any]:
+            return list(self.home.offered_devices())[:limit]
+
+        def restricted_names(self) -> list[tuple[str, str]]:
+            return [(d.name, d.domain) for d in self.home.devices if d.domain in ("lock", "cover", "camera")]
+
+        def light_areas(self) -> dict[str, str]:
+            return dict(self.home.device_rooms)
+
+        def state(self, entity_id: str) -> dict[str, Any]:
+            return self.home.read_state(entity_id) or {}
+
+        def converse(self, text: str) -> dict[str, Any]:
+            out = self.home.dispatch({"request": text})
+            dev = self.home._find_by_request(text)
+            targets = [dev.entity_id] if dev is not None else []
+            return {"ok": isinstance(out, Changed), "changed": isinstance(out, Changed), "speech": "Done", "targets": targets}
+
+    class _LightAddrClient:
+        def __init__(self, score: float) -> None:
+            self.score = score
+            self.many_calls = 0
+
+        def systemone(self, _model: str, _state: str, _q: dict[str, str]) -> tuple[dict[str, float], None, float]:
+            return {"addressed": self.score}, None, 1.0
+
+        def choose(self, _model: str, _state: str, _inst: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+            target = "lights" if "lights" in options else "none"
+            others = max(1, len(options) - 1)
+            return {k: (0.97 if k == target else 0.03 / others) for k in options}, None, 1.0
+
+        def choose_many(
+            self,
+            _model: str,
+            _state: str,
+            questions: dict[str, tuple[str, dict[str, str]]],
+        ) -> tuple[dict[str, dict[str, float]], None, float]:
+            self.many_calls += 1
+            out: dict[str, dict[str, float]] = {}
+            for k, (inst, opts) in questions.items():
+                if k == "change_now":
+                    pick = "now"
+                elif k == "only_lights":
+                    pick = "only_lights"
+                elif k == "action":
+                    pick = "on"
+                elif k.startswith("target_"):
+                    pick = "on" if "Den Spots" in inst else "not_meant"
+                else:
+                    pick = "none"
+                others = max(1, len(opts) - 1)
+                out[k] = {o: (0.97 if o == pick else 0.03 / others) for o in opts}
+            return out, None, 1.0
+
+    async def run() -> None:
+        home = FakeHome()
+        client = _LightAddrClient(score=0.01)  # far below wake_threshold=0.30 AND below unsure band [0.15, 0.30)
+        reg = SkillRegistry(load_builtin_routes(("lights",)))
+        brain, llm, dev, conn = _make_parallel_brain(
+            tmp_path,
+            client,
+            reg,
+            addressed="on",
+            addressed_run="parallel",
+        )
+        brain._cfg = brain._cfg.__class__(**{
+            **brain._cfg.__dict__,
+            "decisions": brain._cfg.decisions.__class__(
+                **{**brain._cfg.decisions.__dict__, "addressed_wake_threshold": 0.30, "addressed_followup_threshold": 0.50}
+            ),
+        })
+        home_tool = HomeTool(_LightHa(home))  # type: ignore[arg-type]
+        home_tool.refresh()
+        brain._home = home_tool  # type: ignore[assignment]
+        await _identify(brain, dev, conn)
+
+        for n, (words, source) in enumerate((("turn off the office lamp", "wake"), ("den spots please", "wake"), ("turn off all the lights", "wake"),
+                                             ("turn off the office lamp", "followup"))):
+            assert await _say(brain, dev, conn, words, turn_id=f"wf-{n}", turn_source=source) == []
+            assert home.requests == [] and llm.calls == []
+            assert brain.take_ignored("@alice:example.org", f"wf-{n}") is True
+
+        client.score = 0.97  # meant for it: done, by code and by one question to the decision model
+        assert await _say(brain, dev, conn, "turn off the office lamp", turn_id="wf-8", turn_source="wake") == ["Turned off the Office Lamp."]
+        assert await _say(brain, dev, conn, "den spots please", turn_id="wf-9", turn_source="wake") == ["Turned on the Den Spots."]
+        assert home.requests == ["turn off the Office Lamp", "turn on the Den Spots"] and client.many_calls == 1 and llm.calls == []
+
+    asyncio.run(run())
+
+
+def test_unsure_wake_band_boundaries_and_lua_policy(tmp_path: Path) -> None:
+    from household.policy_engine import PolicyDispatcher, PolicySpec
+    from household.policy_lua import LuaPolicyEngine
+
+    async def run() -> None:
+        # Default cutoff 0.05 leaves no band above 0.15: p=0.0 and p=0.049 are silent.
+        noul_def = FakeNoulClient(0.0)
+        b_def, llm_def, d_def, c_def = _make_brain(
+            tmp_path / "def05",
+            noul=noul_def,
+            decisions={"router": "gemini-decision-2", "addressed": "on", "addressed_wake_threshold": 0.05},
+        )
+        await _identify(b_def, d_def, c_def)
+        assert await _say(b_def, d_def, c_def, "and now the weather with the anchor", turn_id="def-0", turn_source="wake") == []
+        assert b_def.take_ignored("@alice:example.org", "def-0") is True
+        assert llm_def.calls == []
+
+        # Band for wake_threshold=0.35 is [0.20, 0.35) (full 0.15 band above 0.15).
+        noul = FakeNoulClient(0.199)
+        brain, llm, dev, conn = _make_brain(
+            tmp_path / "default",
+            noul=noul,
+            decisions={"router": "gemini-decision-2", "addressed": "on", "addressed_wake_threshold": 0.35},
+        )
+        await _identify(brain, dev, conn)
+
+        # Just under band (0.199 < 0.20) -> silence!
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-1", turn_source="wake") == []
+        assert brain.take_ignored("@alice:example.org", "uw-1") is True
+
+        # Right at bottom of band (0.20) -> asks "Was that for me?"
+        noul.score = 0.20
+        assert await _say(brain, dev, conn, "what is the capital of Peru", turn_id="uw-2", turn_source="wake") == ["Was that for me?"]
+        assert brain.take_ignored("@alice:example.org", "uw-2") is False
+
+        # Answering "yes" runs the FIRST sentence ("what is the capital of Peru"), NOT just "yes"!
+        assert await _say(brain, dev, conn, "yes", turn_id="uw-2-yes", turn_source="followup") == ["Sure, done."]
+        assert len(llm.calls) == 1
+        last_user = [msg["content"] for msg in llm.calls[-1] if msg["role"] == "user"][-1]
+        assert "what is the capital of Peru" in last_user
+
+        # Just under cutoff (0.349) -> asks "Was that for me?", and "no" declines without calling LLM.
+        noul.score = 0.349
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-3", turn_source="wake") == ["Was that for me?"]
+        assert await _say(brain, dev, conn, "no", turn_id="uw-3-no", turn_source="followup") == ["Okay."]
+        assert len(llm.calls) == 1
+
+        # At cutoff (0.35) -> answers normally!
+        noul.score = 0.35
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-4", turn_source="wake") == ["Sure, done."]
+        assert len(llm.calls) == 2
+
+        # Cutoff 0.25 leaves [0.15, 0.25) above 0.15: 0.149 is silent, 0.15 asks.
+        noul25 = FakeNoulClient(0.149)
+        b25, _llm25, d25, c25 = _make_brain(
+            tmp_path / "t25",
+            noul=noul25,
+            decisions={"router": "gemini-decision-2", "addressed": "on", "addressed_wake_threshold": 0.25},
+        )
+        await _identify(b25, d25, c25)
+        assert await _say(b25, d25, c25, "coming honey", turn_id="t25-lo", turn_source="wake") == []
+        noul25.score = 0.15
+        assert await _say(b25, d25, c25, "coming honey", turn_id="t25-in", turn_source="wake") == ["Was that for me?"]
+
+        # Lua policy choosing "silent" -> silence inside band.
+        noul.score = 0.25
+        brain._policy = PolicyDispatcher(
+            engines={"lua": LuaPolicyEngine()},
+            policies={"unsure_wake": PolicySpec(engine="lua", source='function decide(f) return {mode="silent"} end')},
+        )
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-5", turn_source="wake") == []
+        assert brain.take_ignored("@alice:example.org", "uw-5") is True
+
+        # Lua policy choosing "answer" -> answers normally inside band.
+        brain._policy = PolicyDispatcher(
+            engines={"lua": LuaPolicyEngine()},
+            policies={"unsure_wake": PolicySpec(engine="lua", source='function decide(f) return {mode="answer"} end')},
+        )
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-6", turn_source="wake") == ["Sure, done."]
+        assert len(llm.calls) == 3
+
+        # Broken Lua policy -> fails closed to "silent".
+        brain._policy = PolicyDispatcher(
+            engines={"lua": LuaPolicyEngine()},
+            policies={"unsure_wake": PolicySpec(engine="lua", source='function decide(f) error("boom") end')},
+        )
+        assert await _say(brain, dev, conn, "coming honey", turn_id="uw-7", turn_source="wake") == []
+        assert brain.take_ignored("@alice:example.org", "uw-7") is True
 
     asyncio.run(run())

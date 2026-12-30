@@ -360,3 +360,46 @@ def test_openai_choice_client_parses_and_validates(monkeypatch):
     ))
     with pytest.raises(ValueError, match="invalid choice"):
         client.choose("ignored", "s", "i", {"timer_list": "list", "none": "else"})
+
+
+def test_openai_choice_client_choose_many_one_request(monkeypatch):
+    import io
+    import urllib.request
+    from onmysayso_router.route import OpenAIChoiceClient
+
+    seen = {"calls": 0}
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen["calls"] += 1
+        seen["body"] = json.loads(req.data.decode("utf-8"))
+        return _Resp(json.dumps({
+            "choices": [{"message": {"content": '{"change_now": "now", "t0": "yes", "t1": "no"}'}}]
+        }).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = OpenAIChoiceClient("http://127.0.0.1:18090/v1", "qwen-d", api_key="k1", timeout=1.5)
+    qs = {
+        "change_now": ("Now?", {"now": "Yes", "later": "Later", "none": "Unsure"}),
+        "t0": ("Include Office Lamp?", {"yes": "Yes", "no": "No", "none": "Unsure"}),
+        "t1": ("Include Hall Light?", {"yes": "Yes", "no": "No", "none": "Unsure"}),
+    }
+    probs, _, _ = client.choose_many("ignored", '{"utterance":"dim office"}', qs)
+    assert seen["calls"] == 1
+    schema = seen["body"]["response_format"]["json_schema"]["schema"]
+    assert set(schema["properties"]) == {"change_now", "t0", "t1"}
+    assert probs["change_now"] == {"now": 1.0, "later": 0.0, "none": 0.0}
+    assert probs["t0"] == {"yes": 1.0, "no": 0.0, "none": 0.0}
+    assert probs["t1"] == {"yes": 0.0, "no": 1.0, "none": 0.0}
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Resp(
+        json.dumps({"choices": [{"message": {"content": '{"change_now": "bogus", "t0": "yes", "t1": "no"}'}}]}).encode("utf-8")
+    ))
+    with pytest.raises(ValueError, match="invalid choice"):
+        client.choose_many("ignored", "s", qs)

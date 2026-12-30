@@ -45,6 +45,10 @@ class Failed(Outcome):
     among = "{n} of those didn't work"
 
 
+class Partly(Failed):
+    """Some of what the request reached changed and some did not."""
+
+
 class Untried(Failed):
     """Nothing was attempted: the request was understood, but it cannot be done here or nothing matches it."""
 

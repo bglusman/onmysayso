@@ -55,6 +55,8 @@ def ask(request: str, **kw: Any) -> tuple[Any, ...]:
 
 
 OFFICE = ask("turn off the office lights")
+# Lights have a skill of their own that needs no model, so what a model may say is tried with a device it does not take.
+FAN = ask("turn off the bedroom fan")
 TALKING = ("call", NO_ACTION, {})
 
 
@@ -87,9 +89,9 @@ def talk(tmp_path: Path, model: Any, *commands: str, ha: HomeAssistant | None = 
 CLAIMS = [
     ("why don't you turn off the office lights", "I've turned off the office lights."),  # F9
     ("is it possible to turn off the office lights", "Done, the office lights are off."),
-    ("kill the lights in the game room", "I've turned off the game room lights."),  # F10
-    ("kill the office lights", "I turned off the office lights a moment ago."),  # F11
-    ("kill the office lights", "All off."), ("it's too bright in the office", "The office is dark now."),  # F13
+    ("I was telling you to kill the lights in the game room", "I've turned off the game room lights."),  # F10
+    ("kill the bedroom fan", "I turned off the bedroom fan a moment ago."),  # F11
+    ("kill the bedroom fan", "All off."), ("it's too bright in the office", "The office is dark now."),  # F13
     ("lose the lights", "Consider it done."), ("play some jazz", "Playing some jazz."), ("movie time please", "Enjoy the film.")]
 
 
@@ -144,8 +146,8 @@ def test_a_model_that_cannot_be_made_to_choose_is_not_believed(tmp_path: Path, h
         if must_choose(body) and how == "breaks down":
             raise RuntimeError("tool_choice is not supported")
         return [("text", "Something else." if must_choose(body) else "All off.")]
-    said, asked, home = talk(tmp_path, model, "kill the office lights")
-    assert (said, asked, home.asked) == ("I haven't changed anything. The office lights are idle.", 2, [])
+    said, asked, home = talk(tmp_path, model, "kill the bedroom fan")
+    assert (said, asked, home.asked) == ("I haven't changed anything. The bedroom fan is idle.", 2, [])
     ours = [r.getMessage() for r in caplog.records if r.name == "core_py.brain"]
     assert any("did not choose" in t or "llm failed" in t for t in ours) and not any("All off" in t for t in ours)
 
@@ -158,7 +160,7 @@ def test_the_model_is_made_to_choose_once_among_the_turns_tools_and_no_action(tm
             return [("text", '{"asks": "change"}')]
         seen.append(body)
         return [("text", "It is nine, and all is off.")] if tool_results(body) else [("call", "get_time", {})] if must_choose(body) else [("text", "All off.")]
-    assert talk(tmp_path, model, "kill the office lights")[0] == "It is nine, and all is off."  # not asked again after a look
+    assert talk(tmp_path, model, "kill the bedroom fan")[0] == "It is nine, and all is off."  # not asked again after a look
     assert [must_choose(b) for b in seen] == [False, True, False]
     names = [{t["function"]["name"] for t in b["tools"]} for b in seen]
     assert names[1] - names[0] == {NO_ACTION} and names[0] == names[2] and "home_assistant" in names[1]
@@ -179,21 +181,21 @@ def test_a_look_is_no_action_so_a_claim_after_it_is_asked_about(tmp_path: Path) 
     said, asked, ha = talk(tmp_path / "m", model, "stop the music", library=Library())
     assert (said, asked) == ("I've stopped the music.", 4) and [b["entity_id"] for b in ha.posts("media_stop")] == [BAR]
     # Home Assistant took the request for a question: nothing was changed, whatever the call was for.
-    asks = model_for(ask("the office lights"), then="The office lights are off now.")
-    assert talk(tmp_path / "h", asks, "kill the office lights", ha=Home(looks="Office Lights is on"))[1] == 3
+    asks = model_for(ask("the bedroom fan"), then="The bedroom fan is off now.")
+    assert talk(tmp_path / "h", asks, "kill the bedroom fan", ha=Home(looks="Bedroom Fan is on"))[1] == 3
 
 
 def test_a_program_counts_for_the_calls_it_made(tmp_path: Path) -> None:
-    off = 'call("home_assistant", {request = "turn off the office lights"})'
+    off = 'call("home_assistant", {request = "turn off the bedroom fan"})'
     for name, lua, expected, asked, fails in (
             ("good", off + '\nprint("done")', "All off.", 2, ""), ("none", 'print("done")', "All off.", 3, ""),
-            ("bad", off + '\nprint("done")', "Sorry, that didn't work for the office lights.", 2, "office"),
-            ("half", off + '\nerror("boom")', "Sorry, that stopped before it was finished. The office lights did change.", 2, "")):
+            ("bad", off + '\nprint("done")', "Sorry, that didn't work for the bedroom fan.", 2, "fan"),
+            ("half", off + '\nerror("boom")', "Sorry, that stopped before it was finished. The bedroom fan did change.", 2, "")):
         model = model_for(("call", "run_program", {"code": lua}), then="All off.")
 
         def chooses(body: Any, model: Any = model) -> list[tuple[Any, ...]]:
             return [TALKING] if must_choose(body) else model(body)
-        assert talk(tmp_path / name, chooses, "kill the office lights", ha=Home(fails=fails), programs={})[:2] == (expected, asked), name
+        assert talk(tmp_path / name, chooses, "kill the bedroom fan", ha=Home(fails=fails), programs={})[:2] == (expected, asked), name
 
 
 # ------------------------------------------------------------------------------------------ a true success is spoken as it is
@@ -202,7 +204,7 @@ def test_a_program_counts_for_the_calls_it_made(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command,call,reply", [
     ("remember that the porch light is broken", ("call", "remember", {"fact": "the porch light is broken"}), "I've saved that."),  # F3
     ("set a ten minute timer for the kitchen fan", ("call", "set_timer", {"seconds": 600, "label": "fan"}), "I've set the fan timer for 10 minutes."),  # F6
-    ("kill the office lights", OFFICE, "I've put out the office lights and the moon.")])
+    ("kill the bedroom fan", FAN, "I've put out the bedroom fan and the moon.")])
 def test_after_a_success_the_models_words_are_not_touched(tmp_path: Path, command: str, call: Any, reply: str) -> None:
     assert talk(tmp_path, model_for("One moment.", call, then=reply), command)[:2] == ("One moment. " + reply, 2)
 
@@ -266,16 +268,16 @@ def in_turn(*steps: Any, choice: Any = TALKING) -> Any:
 
 @pytest.mark.parametrize("label", [{"change": False}, {"change": True}, {}])
 def test_what_the_model_calls_its_call_changes_nothing(tmp_path: Path, label: dict[str, bool]) -> None:  # F1
-    call = ask("turn off the office lights", **label)
-    said, asked, home = talk(tmp_path / "ok", in_turn(call, DONE, choice=call), "kill the office lights")
-    assert (said, asked, home.asked) == (DONE, 2, ["turn off the office lights"])  # sent once, never made to choose
-    said, _, _ = talk(tmp_path / "500", in_turn(call, DONE), "kill the office lights", ha=Home(fails="office"))
-    assert said == "Sorry, that didn't work for the office lights."
+    call = ask("turn off the bedroom fan", **label)
+    said, asked, home = talk(tmp_path / "ok", in_turn(call, DONE, choice=call), "kill the bedroom fan")
+    assert (said, asked, home.asked) == (DONE, 2, ["turn off the bedroom fan"])  # sent once, never made to choose
+    said, _, _ = talk(tmp_path / "500", in_turn(call, DONE), "kill the bedroom fan", ha=Home(fails="fan"))
+    assert said == "Sorry, that didn't work for the bedroom fan."
     late = Home()
     late.slow_s = 1.0
-    said, _, _ = talk(tmp_path / "late", in_turn(call, DONE), "kill the office lights", ha=late,
+    said, _, _ = talk(tmp_path / "late", in_turn(call, DONE), "kill the bedroom fan", ha=late,
                       before=lambda brain: setattr(brain._home._ha, "timeout", 0.3))
-    assert said == "Sorry, I didn't hear back about the office lights."
+    assert said == "Sorry, I didn't hear back about the bedroom fan."
 
 
 def test_the_home_tool_has_no_label_to_fill_in() -> None:  # F1
@@ -286,22 +288,22 @@ def test_an_unrelated_success_does_not_hide_a_failure(tmp_path: Path) -> None:  
     model = in_turn(("call", "cancel_timer", {"label": "pasta"}), ask("turn off the bedroom fan"), "I did both.")
     said, _, _ = talk(tmp_path / "timer", model, "cancel the pasta timer and turn off the bedroom fan")
     assert said == "Sorry, no timer called pasta was running. The bedroom fan did change."
-    model = in_turn(("call", "set_timer", {"seconds": 300}), "Done, the lights are off and your timer is set.")
-    said, _, _ = talk(tmp_path / "route", model, "turn off the office lights", ha=Home(fails="office"))
-    assert said == "Sorry, that didn't work for the office lights. The timer is set."
+    model = in_turn(("call", "set_timer", {"seconds": 300}), "Done, the fan is off and your timer is set.")
+    said, _, _ = talk(tmp_path / "route", model, "turn off the bedroom fan", ha=Home(fails="fan"))
+    assert said == "Sorry, that didn't work for the bedroom fan. The timer is set."
 
 
 def test_the_model_may_do_what_the_plain_switch_could_not(tmp_path: Path) -> None:  # F2
     class Once(Home):
         def _answer(self, method: str, path: str, body: Any) -> Any:
             return (500, "boom") if "conversation" in path and len(self.asked) == 1 else super()._answer(method, path, body)
-    assert talk(tmp_path / "again", in_turn(ask("turn off office lights"), DONE), "turn off the office lights", ha=Once())[0] == DONE
-    model = in_turn(ask("turn off the kitchen lights"), "The kitchen is dark.")
-    assert talk(tmp_path / "other", model, "turn off the kitchen lamp", ha=Misses("lamp"))[0] == "The kitchen is dark."
+    assert talk(tmp_path / "again", in_turn(ask("turn off bedroom fan"), DONE), "turn off the bedroom fan", ha=Once())[0] == DONE
+    model = in_turn(ask("turn off the fan"), "The bedroom is quiet.")
+    assert talk(tmp_path / "other", model, "turn off the bedroom", ha=Misses("bedroom"))[0] == "The bedroom is quiet."
     # A question only looks: the switch still did not happen.
-    model = in_turn(ask("is the porch light on"), "The porch light is off now.")
-    ha = Misses("turn off", looks="The porch light is on")
-    assert talk(tmp_path / "looks", model, "turn off the porch light", ha=ha)[0] == "Sorry, I didn't find that. The porch light is off now."
+    model = in_turn(ask("is the fan on"), "The fan is off now.")
+    ha = Misses("turn off", looks="The fan is on")
+    assert talk(tmp_path / "looks", model, "turn off the bedroom", ha=ha)[0] == "Sorry, I didn't find that. The fan is off now."
 
 
 @pytest.mark.parametrize("bad,better,answer", [
@@ -363,30 +365,34 @@ def test_part_of_a_request_that_failed_is_named(tmp_path: Path) -> None:  # F6
             return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Turned off the lights"}}, "data": {
                 "success": [{"type": "entity", "name": "Office Lights", "id": "light.office_spots"}],
                 "failed": [{"type": "entity", "name": "Kitchen Lights", "id": "light.kitchen"}]}}}
-    both = ask("turn off the office lights and the kitchen lights")
-    said, _, _ = talk(tmp_path / "model", in_turn(both, "All off."), "kill the office and kitchen lights", ha=Partly())
+    both = ask("turn off the bedroom fan and the kitchen lights")
+    said, _, _ = talk(tmp_path / "model", in_turn(both, "All off."), "kill the bedroom fan and the kitchen lights", ha=Partly())
     assert said == "Sorry, the kitchen lights didn't change, but the rest did."
-    said, _, _ = talk(tmp_path / "route", in_turn("All off."), "turn off the office lights", ha=Partly())
+    said, _, _ = talk(tmp_path / "route", in_turn("All off."), "turn off the bedroom fan", ha=Partly())
     assert said == "Sorry, part of that didn't change, but the rest did."  # nobody has named the kitchen in this turn
+    said, asked, _ = talk(tmp_path / "lights", in_turn("All off."), "turn off the office lights", ha=Partly())
+    assert (said, asked) == ("With the Office Lights, part of that didn't change, but the rest did.", 0)  # nor here
 
 
 def test_a_plain_switch_that_was_taken_for_a_question_is_not_called_done(tmp_path: Path) -> None:
-    said, _, _ = talk(tmp_path, in_turn("Which ones?"), "turn off the office lights", ha=Home(looks="Office Lights is on"))
+    said, _, _ = talk(tmp_path, in_turn("Which ones?"), "turn off the bedroom fan", ha=Home(looks="Bedroom Fan is on"))
     assert said == "Which ones?"
+    said, asked, _ = talk(tmp_path / "lights", in_turn("Which ones?"), "turn off the office lights", ha=Home(looks="Office Lights is on"))
+    assert (said, asked) == ("The Office Lights didn't change.", 0)  # the lights skill says so itself
 
 
 @pytest.mark.parametrize("words", ["Which lamp do you mean, the desk or the floor one?", "I've turned it off."])
 def test_after_a_miss_the_model_chooses_first_and_is_then_heard_behind_the_plain_fact(tmp_path: Path, words: str) -> None:
-    said, asked, _ = talk(tmp_path / "talks", in_turn(words), "turn off the reading lamp", ha=Misses("reading"))
-    assert (said, asked) == ("Sorry, I didn't find that. " + words, 2)  # "lamp" is no word of this home: the miss is enough
-    said, asked, home = talk(tmp_path / "acts", in_turn(words, DONE, choice=OFFICE), "turn off the reading light", ha=Misses("reading"))
+    said, asked, _ = talk(tmp_path / "talks", in_turn(words), "turn off the bedroom", ha=Misses("bedroom"))
+    assert (said, asked) == ("Sorry, I didn't find that. " + words, 2)
+    said, asked, home = talk(tmp_path / "acts", in_turn(words, DONE, choice=OFFICE), "turn off the bedroom", ha=Misses("bedroom"))
     assert (said, asked, home.asked[-1]) == (DONE, 3, "turn off the office lights")
 
 
 def test_the_choice_is_not_asked_for_when_only_the_last_step_is_left(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr(brain, "HouseholdAgent", functools.partial(brain.HouseholdAgent, max_steps=2))
-    assert talk(tmp_path, in_turn("All off.", choice=OFFICE), "kill the office lights")[1:2] == (1,)
-    said, asked, _ = talk(tmp_path / "miss", in_turn("Which one?", choice=OFFICE), "turn off the reading light", ha=Misses("reading"))
+    assert talk(tmp_path, in_turn("All off.", choice=OFFICE), "kill the bedroom fan")[1:2] == (1,)
+    said, asked, _ = talk(tmp_path / "miss", in_turn("Which one?", choice=OFFICE), "turn off the bedroom", ha=Misses("bedroom"))
     assert (said, asked) == ("Sorry, I didn't find that. Which one?", 1)
 
 

@@ -203,3 +203,46 @@ def test_choose_raises_on_response_without_choice(monkeypatch):
                         lambda req, timeout: _Resp(json.dumps(d).encode()))
     with pytest.raises(og.OpenCodeGoError):
         og.OpenCodeGo(key="k").choose("gemini-decision-2", "s", "Which?", {"timer": "t"})
+
+
+def test_choose_many_packs_all_questions_in_one_request_and_checks_billing(monkeypatch):
+    seen = {}
+    calls = 0
+    reply = {
+        "answers": {
+            "change_now": {"type": "choice", "probabilities": {"now": 0.95, "later": 0.03, "none": 0.02}},
+            "action": {"type": "choice", "probabilities": {"on": 0.91, "off": 0.06, "none": 0.03}},
+        },
+        "usage": {"input_tokens": 50, "output_tokens": 0, "cost": 0, "opencode": {"billing_source": "go", "list_cost": 0.0001}},
+    }
+
+    def fake(req, timeout):
+        nonlocal calls
+        calls += 1
+        seen["url"], seen["body"] = req.full_url, json.loads(req.data)
+        return _Resp(json.dumps(reply).encode())
+
+    monkeypatch.setattr(og.urllib.request, "urlopen", fake)
+    c = og.OpenCodeGo(key="test-key")
+    qs = {
+        "change_now": ("Now?", {"now": "Yes", "later": "Later", "none": "Unsure"}),
+        "action": ("Do?", {"on": "On", "off": "Off", "none": "Unsure"}),
+    }
+    probs, u, ms = c.choose_many("gemini-decision-2", '{"utterance":"hi"}', qs)
+    assert calls == 1
+    assert seen["url"] == og.GO_BASE + "/systemone"
+    assert set(seen["body"]["questions"]) == {"change_now", "action"}
+    assert probs["change_now"]["now"] == 0.95 and probs["action"]["on"] == 0.91
+    assert u.billing_source == "go" and ms >= 0
+
+    # Wrong billing stops immediately.
+    bad_bill = {**reply, "usage": {"cost": 0.01, "opencode": {"billing_source": "balance"}}}
+    monkeypatch.setattr(og.urllib.request, "urlopen", lambda req, timeout: _Resp(json.dumps(bad_bill).encode()))
+    with pytest.raises(og.BillingSourceError):
+        og.OpenCodeGo(key="k").choose_many("gemini-decision-2", "s", qs)
+
+    # Missing question or option raises OpenCodeGoError.
+    missing_q = {**reply, "answers": {"change_now": reply["answers"]["change_now"]}}
+    monkeypatch.setattr(og.urllib.request, "urlopen", lambda req, timeout: _Resp(json.dumps(missing_q).encode()))
+    with pytest.raises(og.OpenCodeGoError):
+        og.OpenCodeGo(key="k").choose_many("gemini-decision-2", "s", qs)

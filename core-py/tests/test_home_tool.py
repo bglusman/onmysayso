@@ -281,3 +281,38 @@ def test_private_and_otr_adult_turns_offer_home_assistant_and_disabled_home_tool
         assert out == f"error: unknown tool {HOME_TOOL!r}"
     finally:
         mem.close()
+
+
+def test_home_tool_refresh_builds_light_room_map_from_ha_areas_and_name_fallback() -> None:
+    class _AreasHA(_FakeHA):
+        def __init__(self, area_map: dict[str, str]) -> None:
+            super().__init__()
+            self._area_map = area_map
+
+        def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            self.requests.append((method, path, body))
+            if method == "GET" and path == "/api/states":
+                return [
+                    {"entity_id": "light.reading_lamp", "attributes": {"friendly_name": "Reading Lamp"}},
+                    {"entity_id": "light.kitchen_ceiling", "attributes": {"friendly_name": "Kitchen Ceiling Light"}},
+                    {"entity_id": "light.porch", "attributes": {"friendly_name": "Porch Light"}},
+                ]
+            if method == "POST" and path == "/api/template":
+                return dict(self._area_map)
+            return super()._req(method, path, body)
+
+    # Primary source: HA areas (even when the light's name does not contain the room name).
+    # Secondary source: name matching against known rooms (from HA areas + seed known_rooms).
+    ha = _AreasHA({"light.reading_lamp": "Bedroom"})
+    home = HomeTool(ha, known_rooms=("kitchen",))
+    home.refresh()
+    assert home.device_rooms == {
+        "light.reading_lamp": "bedroom",
+        "light.kitchen_ceiling": "kitchen",
+    }
+
+    # Empty HA areas + no known rooms -> empty map (never invents rooms).
+    ha_empty = _AreasHA({})
+    home_empty = HomeTool(ha_empty)
+    home_empty.refresh()
+    assert home_empty.device_rooms == {}

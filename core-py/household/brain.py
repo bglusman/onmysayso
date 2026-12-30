@@ -44,6 +44,7 @@ from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaCl
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.media import HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
@@ -63,7 +64,8 @@ from household.authority import (
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
-    MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts, decide, unwrap_decision)
+    MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
+    UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import read_answer
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
@@ -86,7 +88,8 @@ from household.questions import (
 )
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
-from household.skill_router import ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_routed_skill
+from household.skill_router import (
+    ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_routed_skill)
 from onmysayso_voice.transport.reply_budget import is_continue
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
@@ -169,9 +172,11 @@ class _AssistantAdapter:
         speaker_voice: m.SpeakerVoice | None = None,
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
+        form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
         turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
     ) -> None:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
+        self.form_store, self.form_handons, self.form_key = form_store, form_handons, form_key
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
@@ -215,6 +220,9 @@ NO_EMPTY_PROMISES = ("Never say that you will do something later, or go on doing
 ONE_LANGUAGE = ("Reply only in {language}. The household speaks only {language}, so words in another language are a mishearing: answer them "
                 "in {language}, or ask in {language} what they said. You may still say a foreign word when asked how to say it.")
 
+UNSURE_WAKE_BAND = 0.15
+UNSURE_WAKE_QUESTION = "Was that for me?"
+
 # After one of these, "it" is no longer the light of an earlier turn. The routes without a model run them too.
 _NOT_THE_HOME = frozenset({MEDIA_TOOL, "recipe", "questions_game", "set_listening_mode"})
 # Only names of tools that exist (or were offered on the turn) may appear in service or request logs (F1).
@@ -245,6 +253,7 @@ class _TurnLog:
     must_hear: bool = False  # the reply says that something failed: it is not cut to the word limit
     wait_line: str = ""  # said by the event loop while a tool ran, for the worker to tell the model
     addressed: dict[str, Any] | None = None
+    handon_reason: str | None = None
     heard_instead: str = ""  # nothing was said, because what was done is heard; this is what it was
     addr_lock: threading.Lock = field(default_factory=threading.Lock)
     addr_logged: bool = False
@@ -280,6 +289,8 @@ class _TurnLog:
         }
         if not self.model_asked and "skill" in self.route:
             out["skill"] = self.route["skill"]
+        if self.handon_reason:
+            out["reason"] = self.handon_reason
         return out
 
 
@@ -309,6 +320,7 @@ class _ConnState:
     delivery_account: str | None = None
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
+    asked_if_for_me: tuple[_HistoryKey, str, float] | None = None  # (key, original_sentence, expires_at) after "Was that for me?"
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -530,6 +542,7 @@ class HouseholdAgent(Agent):
             return home.find(text, last=last, allow_locks=decision.allows(Cap.LOCKS), allow_people=not (guest or child))
 
         last_ids, just_now = getattr(self.assistant, "last_devices", lambda viewer: ((), False))(viewer)
+        just_about = tuple(last_ids) if just_now else ()
         about = find(command, last_ids)
         it = about[0].name if just_now and len(last_ids) == len(about) == 1 and about[0].entity_id in last_ids else ""
         switch = (switch_directive(command, home.offered_names(allow_locks=False), it=it)
@@ -563,6 +576,8 @@ class HouseholdAgent(Agent):
                 thresh = addr_cfg[2] if src == "followup" and not asked else addr_cfg[1]
                 is_binary = bool(getattr(addr_router, "addressed_is_binary", lambda _d: False)(decision))
 
+                last_prob: list[float] = []
+
                 def _judge(*, sync: bool) -> dict[str, Any] | None:
                     addr_t0 = time.perf_counter()
                     prob = addr_router.addressed(command, turn_source=src, previous_reply=prev_reply, decision=decision,
@@ -571,6 +586,8 @@ class HouseholdAgent(Agent):
                     elapsed_ms = (time.perf_counter() - addr_t0) * 1000
                     if prob is None:
                         return None
+                    if sync:
+                        last_prob.append(prob)
                     drop = prob < thresh
                     verdict = {"p": round(prob, 4), "src": src, "mode": addr_cfg[0],
                                "ignored": addr_cfg[0] == "on" and drop and not is_binary, "would_ignore": drop,
@@ -608,10 +625,30 @@ class HouseholdAgent(Agent):
                             pending_route.abort()
                         raise
                     if verdict is not None and verdict["ignored"]:
-                        if pending_route is not None:
-                            pending_route.abort()
-                        turn_log.route["via"], turn_log.route["tools"] = "ignored", []
-                        return
+                        keep_turn = False
+                        if src == "wake":
+                            prob = last_prob[-1] if last_prob else float(verdict["p"])
+                            in_band = max(UNSURE_WAKE_BAND, thresh - UNSURE_WAKE_BAND) <= prob < thresh
+                            uw_facts = UnsureWakeFacts(in_band=in_band)
+                            uw = unwrap_decision(
+                                decision.dispatcher.decide("unsure_wake", uw_facts)
+                                if decision.dispatcher is not None else decide("unsure_wake", uw_facts)
+                            )
+                            if uw == "answer":
+                                verdict["ignored"] = False
+                                keep_turn = True
+                            elif uw == "ask":
+                                if pending_route is not None:
+                                    pending_route.abort()
+                                verdict["ignored"] = False
+                                turn_log.route["via"], turn_log.route["tools"] = "unsure_wake", []
+                                yield UNSURE_WAKE_QUESTION
+                                return
+                        if not keep_turn:
+                            if pending_route is not None:
+                                pending_route.abort()
+                            turn_log.route["via"], turn_log.route["tools"] = "ignored", []
+                            return
         try:
             if game is not None:
                 game.heard(command)
@@ -720,6 +757,32 @@ class HouseholdAgent(Agent):
                 elif turn_log.acted_on is None and name not in (HOME_TOOL, PROGRAM_TOOL) and may_change(name, args, skills=skills_reg) and not (mcp is not None and mcp.reads_only(name)):
                     turn_log.acted_on = ()
 
+            if not busy and not (review_notice and asked_review):
+                open_reply = run_open_form(
+                    command,
+                    registry=skills_reg,
+                    form_store=getattr(self.assistant, "form_store", None),
+                    form_handons=getattr(self.assistant, "form_handons", None),
+                    form_key=getattr(self.assistant, "form_key", None),
+                    room=getattr(self.assistant, "room", None),
+                    turn_source=getattr(self.assistant, "turn_source", None),
+                    is_stop_command=is_stop(command),
+                    ctx=ctx,
+                    decision=decision,
+                    mcp=mcp,
+                    still_valid=still_valid,
+                    cancel=cancel,
+                    on_tool=on_tool,
+                    turn_log=turn_log,
+                    remaining_s=t0 + deadline_s - time.perf_counter(),
+                    on_result=note_devices,
+                )
+                if cancel.is_set() or not still_valid():
+                    raise TurnCancelled("turn cancelled")
+                if open_reply is not None:
+                    yield open_reply
+                    return
+
             switch_out: list[tuple[dict[str, Any], str]] = []
             if switch is not None:
                 def switch_call(a: dict[str, Any]) -> str:
@@ -826,12 +889,58 @@ class HouseholdAgent(Agent):
                     remaining_s=t0 + deadline_s - time.perf_counter(),
                     on_result=note_devices,
                     prefetched=pending_route,
+                    form_store=getattr(self.assistant, "form_store", None),
+                    form_handons=getattr(self.assistant, "form_handons", None),
+                    form_key=getattr(self.assistant, "form_key", None),
+                    room=getattr(self.assistant, "room", None),
+                    just_about=just_about,
                 )
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
                     yield routed
                     return
+                if (
+                    home is not None
+                    and HOME_TOOL in names
+                    and not activity_on
+                    and turn_log.handon_reason in (None, "unknown_target")
+                ):
+                    fb_switch = switch_directive(
+                        command,
+                        home.offered_names(allow_locks=False),
+                        it=it,
+                        allow_any_device=True,
+                        blocked_names=(
+                            home.target_screening_names(allow_locks=False, allow_people=not (guest or child))
+                            if isinstance(home, HomeTool) else ()
+                        ),
+                    )
+                    if fb_switch is not None:
+                        fb_out: list[tuple[dict[str, Any], str]] = []
+
+                        def fb_call(a: dict[str, Any]) -> str:
+                            turn_log.note_tool(HOME_TOOL)
+                            fb_out.append((
+                                a,
+                                dispatch_tool(
+                                    HOME_TOOL, a, ctx, decision=decision,
+                                    still_valid=still_valid, retry_on_miss=False,
+                                ),
+                            ))
+                            return fb_out[-1][1]
+
+                        on_tool(True)
+                        try:
+                            reply = run_switch(fb_switch, fb_call)
+                        finally:
+                            on_tool(False)
+                        if reply is not None:
+                            note_devices(HOME_TOOL, *fb_out[-1])
+                            if HOME_TOOL not in (turn_log.route.get("tools") or ()):
+                                turn_log.note_tool(HOME_TOOL)
+                            yield reply
+                            return
         finally:
             if pending_route is not None:
                 pending_route.abort()
@@ -1332,6 +1441,8 @@ def _close_zone_resources(registry: ZoneRegistry, policies: dict[str, MemoryPoli
 class HouseholdBrain:
     """Real in-process brain hook plugged into ``web_client.server.Config.brain``."""
 
+    _device_rooms: Mapping[str, str] = {}  # from the seed file, read with the memory settings, before the home is set up
+
     def __init__(
         self,
         cfg: HouseholdConfig,
@@ -1426,7 +1537,9 @@ class HouseholdBrain:
             if cfg.hosted is not None and cfg.hosted.prefer
             else None
         )
-        self._home: HomeTool | None = HomeTool(self._ha) if cfg.ha.home_tool else None
+        self._home: HomeTool | None = (
+            HomeTool(self._ha, known_rooms=self._device_rooms.values()) if cfg.ha.home_tool else None
+        )
         media_cfg = cfg.media
         quieter = (
             # Starting playback can take a speaker several seconds: a longer wait than a light gets.
@@ -1468,6 +1581,8 @@ class HouseholdBrain:
             from onmysayso_providers.opencode_go import OpenCodeGo
             self._questions_judge = DecisionQuestionsJudge(OpenCodeGo(timeout=3, retries=0))
         self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
+        self._form_store = FormStore()
+        self._form_handons = HandOnCounter()
         self._skill_router: SkillRouter | None = None
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
@@ -1520,6 +1635,12 @@ class HouseholdBrain:
         if dec.router == "local" and local_client is None:
             raise ValueError("decisions.router='local' requires decisions.local (url and model)")
         if hosted_client is None and local_client is None:
+            if dec.routes:
+                merged = SkillRegistry(self._skills.all())
+                for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+                    if route.form is not None and route.name not in merged:
+                        merged.register(route)
+                self._skills = merged
             validate_skills(self._skills)
             self._router_smoke_tag = "router_none"
             log.warning("decision router: none (%s not routed); set OPENCODE_GO_API_KEY or configure decisions.local", routes_str)
@@ -1616,6 +1737,7 @@ class HouseholdBrain:
                 raise ValueError(f"failed to load seed file {str(seed_p)!r}: {type(exc).__name__}") from None
 
         device_rooms = device_room_map(seed_cfg) if seed_cfg is not None else None
+        self._device_rooms = dict(device_rooms or {})
         registry = ZoneRegistry.from_config(zones_cfg, roster, device_rooms=device_rooms)
         policies: dict[str, MemoryPolicy] = {}
         seed_report: SeedReport | None = None
@@ -2244,6 +2366,20 @@ class HouseholdBrain:
         asked_before, state.asked_to_forget = state.asked_to_forget, None
         forgetting = ForgetRequest(asked_before[1] if asked_before is not None and asked_before[0] == history_key else None)
         change_before, state.asked_to_change = state.asked_to_change, None
+        unsure_before, state.asked_if_for_me = state.asked_if_for_me, None
+        unsure_declined = False
+        if (
+            unsure_before is not None
+            and history_key is not None
+            and unsure_before[0] == history_key
+            and time.monotonic() < unsure_before[2]
+        ):
+            unsure_ans = read_answer(text)
+            if unsure_ans == "yes":
+                text = unsure_before[1]
+                turn_source = "engaged"
+            elif unsure_ans == "no":
+                unsure_declined = True
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
@@ -2284,6 +2420,9 @@ class HouseholdBrain:
             speaker_voice=voice,
             skills=self._skills,
             skill_router=self._skill_router,
+            form_store=self._form_store,
+            form_handons=self._form_handons,
+            form_key=FormKey(device.device_id, decision.person or acct or f"~unknown:{state.session_id}"),
             turn_source=turn_source if rec is not None and rec.gateway else None,
             # Right after something began to play the microphone hears mostly that: singing and narrators are left out.
             addressed_cfg=("on" if self._cfg.decisions.addressed == "log" and turn_source == "followup"
@@ -2352,6 +2491,11 @@ class HouseholdBrain:
 
 
         def _worker() -> None:
+            if unsure_declined:
+                turn_log.route["via"], turn_log.route["tools"] = "unsure_wake", []
+                _put(("delta", "Okay."))
+                _put(("done", None))
+                return
             gen = agent.run_turn(
                 text,
                 decision=decision,
@@ -2539,6 +2683,7 @@ class HouseholdBrain:
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
                                         tools=route["tools"], via=route["via"],
+                                        **({"reason": route["reason"]} if "reason" in route else {}),
                                         **({"addressed": addr_rec} if addr_rec is not None else {}),
                                         **({"playing": playing} if playing is not None else {}))
             state.active_program_keys.discard(prog_key)
@@ -2620,6 +2765,8 @@ class HouseholdBrain:
             state.asked_to_forget = history_key, forgetting.asked
         if turn_mcp is not None and turn_mcp.put and turn_mcp.asked is not None and history_key is not None:
             state.asked_to_change = history_key, turn_mcp.asked
+        if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
+            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         history.add(HistoryTurn(
             user_text=text,
             reply_text=kept(reply_text),

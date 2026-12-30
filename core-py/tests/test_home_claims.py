@@ -76,9 +76,10 @@ SET = '{"asks": "change", "request": "set the office light to %d%% brightness"}'
 
 
 @pytest.mark.parametrize("command,claim,level", [
-    ("Set the office light to 50%.", "The office light is already on, so there's nothing to do.", 50),
-    ("Set the office light to 10%.", "I can only turn it on or off.", 10),
-    ("Could you make the office a bit dimmer?", "It's already at 10 percent.", 40)])
+    # Put as questions: a plain "set the office light to 50%" is the lights skill's, which needs no model.
+    ("I was telling you to set the office light to 50%", "The office light is already on, so there's nothing to do.", 50),
+    ("I was telling you to set the office light to 10%", "I can only turn it on or off.", 10),
+    ("I was telling you to make the office a bit dimmer", "It's already at 10 percent.", 40)])
 @pytest.mark.parametrize("state", ["on", "off"])
 def test_a_change_the_model_only_talks_about_is_made(tmp_path: Path, command: str, claim: str, level: int, state: str) -> None:
     said, ha, _ = talk(tmp_path, bad_model({command: claim}, {command: SET % level}), command, ha=light(state, 80 if state == "on" else None))
@@ -94,7 +95,7 @@ def test_a_question_about_a_state_is_answered_from_the_house(tmp_path: Path, sta
     assert said == [truth] and ha.asked == []  # read from the states API, not asked in a sentence
 
 
-@pytest.mark.parametrize("command", ["Set the office light to 50%.", "Is the office light on?", "Could you make the office a bit dimmer?"])
+@pytest.mark.parametrize("command", ["I was telling you to set the office light to 50%", "Is the office light on?", "I was telling you to make the office a bit dimmer"])
 def test_a_model_that_manages_nothing_at_all_is_not_heard(tmp_path: Path, command: str) -> None:
     said, ha, _ = talk(tmp_path, bad_model({command: "It's already off, so there's nothing to do."}), command, ha=light("on", 80))
     assert said == ["I haven't changed anything. The office lights are on, at 80 percent brightness."] and ha.asked == []
@@ -108,7 +109,7 @@ def test_a_false_answer_is_not_saved_by_no_action(tmp_path: Path) -> None:
 
 
 def test_the_request_is_classified_once_in_a_turn(tmp_path: Path) -> None:
-    command = "Set the office light to 50%."
+    command = "I was telling you to set the office light to 50%"
     model = bad_model({command: "Done."}, {command: '{"asks": "change", "request": "is the office light on"}'})  # a question: it changes nothing
     said, ha, seen = talk(tmp_path, model, command, ha=light("on", 80))
     assert said == ["I haven't changed anything. The office lights are on, at 80 percent brightness."] and ha.asked == []
@@ -150,7 +151,7 @@ def test_a_slow_house_does_not_hold_the_turn_up(tmp_path: Path, monkeypatch: Any
 
 
 def test_the_request_made_for_the_model_is_only_about_the_devices_of_the_turn(tmp_path: Path) -> None:
-    command = "Set the office light to 50%."
+    command = "I was telling you to set the office light to 50%"
     for i, other in enumerate(("turn on the kitchen lights", "turn on the office lights and the kitchen lights", "turn on something", "unlock the front door",
                                "turn on the office light and open the sunroom shade")):
         said, ha, _ = talk(tmp_path / str(i), bad_model({command: "Done."}, {command: f'{{"asks": "change", "request": "{other}"}}'}), command, ha=light("on", 80))
@@ -172,7 +173,7 @@ def test_nor_does_it_do_at_once_what_was_asked_for_later(tmp_path: Path, later: 
     command = f"turn off the office light {later}"
     _, ha, _ = talk(tmp_path, bad_model({command: "I will."}, {command: '{"asks": "change", "request": "turn off the office light"}'}), command)
     assert ha.asked == [] and ha.devices[LIGHT][1] == "on"
-    _, ha, _ = talk(tmp_path / "now", bad_model({"make the office light at 50%": "It is."}, {"50": SET % 50}), "make the office light at 50%")
+    _, ha, _ = talk(tmp_path / "now", bad_model({"I was telling you to make the office light at 50%": "It is."}, {"50": SET % 50}), "I was telling you to make the office light at 50%")
     assert ha.asked == [json.loads(SET % 50)["request"]]
 
 
@@ -259,7 +260,7 @@ def test_the_issues_conversation_is_true_from_end_to_end(tmp_path: Path, classif
                 for claim in re.findall(r"office lights are (on|off)", said):
                     assert claim == now, command
                 if command == "Turn it on.":
-                    assert (said, now) == ("Okay, office lights on.", "on")  # without the model
+                    assert (said, now) == ("Turned on the Office Lights.", "on")  # without the model
                 elif i in after:
                     assert said == "Done." and (now, at and round(at / 2.55)) == after[i], command
                 else:
@@ -333,7 +334,8 @@ def test_a_turn_that_is_not_about_the_home_costs_nothing_also_after_one_that_was
     turns = ["thanks", "what time is it", "tell me a joke about cats", "who wrote that book"]
     said, ha, seen = talk(tmp_path, lambda body: [("text", "Fine.")], "turn on the office lights", *turns)
     assert said[1:] == ["Fine."] * 4 and [len(s) for s in seen] == [0, 1, 1, 1, 1]
-    assert [p for m, p, _ in ha.seen if m == "GET" and p.startswith("/api/states/")] == []
+    switched = next(i for i, (m, p, _) in enumerate(ha.seen) if m == "POST" and "conversation" in p)
+    assert ha.seen[switched + 1:] == []  # the light was read before it was switched; no later turn asked the house anything
     assert all("Read from the home" not in s[0]["messages"][0]["content"] for s in seen[1:])
 
 
@@ -341,13 +343,15 @@ def test_a_turn_that_is_not_about_the_home_costs_nothing_also_after_one_that_was
 
 
 def test_a_follow_up_is_about_the_last_device(tmp_path: Path) -> None:
-    lies = {"now 10%": "I can't do that.", "no it's not": "It is.", "is it still on": "No."}
+    lies = {"no it's not": "It is.", "is it still on": "No."}
     for i, (command, lie) in enumerate(lies.items()):
         said, _, seen = talk(tmp_path / str(i), bad_model(lies), "turn on the office lights", command)
         assert said[1] == "I haven't changed anything. The office lights are on, at 100 percent brightness.", (command, lie)
         assert "the office lights are on" in seen[1][0]["messages"][0]["content"]  # the model was told as well
     said, ha, seen = talk(tmp_path / "chain", bad_model(lies), "turn on the office lights", "is it still on", "turn it off", "turn them on")
-    assert said[2:] == ["Okay, office lights off.", "Okay, office lights on."] and seen[2:] == [[], []] and ha.devices[LIGHT][1] == "on"
+    assert said[2:] == ["Turned off the Office Lights.", "Turned on the Office Lights."] and seen[2:] == [[], []] and ha.devices[LIGHT][1] == "on"
+    said, ha, seen = talk(tmp_path / "level", bad_model({}), "turn on the office lights", "now 10%")
+    assert said[1] == "Set the Office Lights to 10 percent." and seen[1] == [] and round(ha.devices[LIGHT][2]["brightness"] / 2.55) == 10
 
 
 def test_it_is_no_longer_the_light_once_something_else_was_done(tmp_path: Path) -> None:
@@ -355,9 +359,9 @@ def test_it_is_no_longer_the_light_once_something_else_was_done(tmp_path: Path) 
         timer = "timer" in user_said(body) and not tool_results(body)
         return [("call", "set_timer", {"seconds": 60})] if timer else [("text", "Turning it off.")]
     said, ha, _ = talk(tmp_path, model, "turn on the office lights", "set a timer for a minute", "turn it off")
-    assert said[2] == "Turning it off." and ha.asked == ["turn on the office lights"]
+    assert said[2] == "Turning it off." and ha.asked == ["turn on the Office Lights"]
     said, ha, _ = talk(tmp_path / "later", model, "turn on the office lights", "good morning", "turn it off")
-    assert ha.asked == ["turn on the office lights"]  # not at once, with a turn in between: that is for the model
+    assert ha.asked == ["turn on the Office Lights"]  # not at once, with a turn in between: that is for the model
     assert said[2] == "I haven't changed anything. The office lights are on, at 100 percent brightness."
 
 
@@ -369,14 +373,14 @@ def test_nor_after_a_turn_that_names_the_light_and_does_something_else(tmp_path:
         timer = "minutes" in user_said(body) and not tool_results(body)
         return [("call", "set_timer", {"seconds": 600})] if timer else [("text", "Okay.")]
     said, ha, _ = talk(tmp_path, model, first, "remind me in 10 minutes about the office lights", "turn it off")
-    assert said[2] == "Okay." and "turn off the office lights" not in ha.asked and ha.devices[LIGHT][1] == "on"
+    assert said[2] == "Okay." and "turn off the office lights" not in [a.lower() for a in ha.asked] and ha.devices[LIGHT][1] == "on"
 
 
 def test_nor_after_an_audiobook_the_core_started_without_the_model(tmp_path: Path) -> None:
     wants_light = bad_model({"turn it off": "Okay."}, {"turn it off": '{"asks": "change", "request": "turn off the office light"}'})
     library = Library()
     said, ha, _ = talk(tmp_path, wants_light, "turn on the office lights", "play me an audiobook", "turn it off", library=library)
-    assert ha.asked == ["turn on the office lights"] and said[2] == "Okay."
+    assert ha.asked == ["turn on the Office Lights"] and said[2] == "Okay."
 
 
 def turn(devices: tuple[str, ...] | None, **kw: Any) -> HistoryTurn:
@@ -400,11 +404,11 @@ def test_how_long_and_for_whom_a_device_is_the_last_one() -> None:
 
 
 def test_it_needs_one_switchable_device() -> None:
-    devices = [("Office Lights", "light"), ("Hall Thermostat", "climate")]
-    for it, expected in (("Office Lights", "office lights"), ("", None), ("Hall Thermostat", None), ("Attic Lights", None)):
+    devices = [("Office Lights", "light"), ("Bedroom Fan", "fan"), ("Hall Thermostat", "climate")]
+    for it, expected in (("Bedroom Fan", "bedroom fan"), ("Office Lights", None), ("", None), ("Hall Thermostat", None), ("Attic Lights", None)):
         ask = switch_directive("turn it off", devices, it=it)
         assert (ask.target if ask else None) == expected
-    assert switch_directive("turn it off in an hour", devices, it="Office Lights") is None
+    assert switch_directive("turn it off in an hour", devices, it="Bedroom Fan") is None
 
 
 # ------------------------------------------------------------------------------------------ who may have a state read

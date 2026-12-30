@@ -1,7 +1,7 @@
 """Named policy-decision boundary over plain data.
 
 Owns ``turn_access``, ``hosted_allowed``, ``model_route``, ``memory_reads``, ``memory_visibility``, ``memory_start``,
-``memory_keep``, and ``ask_first``; later steps move the remaining decisions behind ``decide`` one at a time.
+``memory_keep``, ``ask_first``, and ``unsure_wake``; later steps move the remaining decisions behind ``decide`` one at a time.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ PLAYING_UNRECOGNIZED = "playing_unrecognized"  # a source plays here and nobody 
 T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
-    "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first",
+    "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "unsure_wake",
 ]
 
 
@@ -200,6 +200,7 @@ class MemoryKeepOutcome:
 
 
 AskFirstResult = Literal["none", "ask", "explain"]
+UnsureWakeResult = Literal["ask", "silent", "answer"]
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,12 @@ class AskFirstFacts:
     in_activity: bool
     wondering: bool
     asked_previously: bool
+
+
+@dataclass(frozen=True)
+class UnsureWakeFacts:
+    """Plain input facts for the ``unsure_wake`` decision."""
+    in_band: bool
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -550,12 +557,19 @@ def _decide_ask_first(facts: AskFirstFacts) -> DecisionResult[AskFirstResult]:
     return DecisionResult(status=DecisionStatus.DECIDED, value=res)
 
 
+def _decide_unsure_wake(facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]:
+    res: UnsureWakeResult = "ask" if facts.in_band else "silent"
+    return DecisionResult(status=DecisionStatus.DECIDED, value=res)
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
-                 | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts)
+                 | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
+                 | UnsureWakeFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
-                   | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult])
+                   | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
+                   | DecisionResult[UnsureWakeResult])
 
 
 @overload
@@ -580,6 +594,8 @@ def decide(name: Literal["memory_start"], facts: MemoryStartFacts) -> DecisionRe
 def decide(name: Literal["memory_keep"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
 @overload
 def decide(name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
+@overload
+def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -617,5 +633,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, AskFirstFacts):
                 raise TypeError(f"ask_first requires AskFirstFacts, got {type(facts).__name__}")
             return _decide_ask_first(facts)
+        case "unsure_wake":
+            if not isinstance(facts, UnsureWakeFacts):
+                raise TypeError(f"unsure_wake requires UnsureWakeFacts, got {type(facts).__name__}")
+            return _decide_unsure_wake(facts)
         case _:
             assert_never(name)

@@ -16,8 +16,8 @@ from household.decisions import (
     AskFirstFacts, AskFirstResult, DecisionName, DecisionResult, DecisionStatus,
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
-    ModelRouteOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome, decide, decide_model_route,
-    unwrap_decision,
+    ModelRouteOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome, UnsureWakeFacts, UnsureWakeResult,
+    decide, decide_model_route, unwrap_decision,
 )
 
 log = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ _VOCABS: dict[str, frozenset[str]] = {
     "private_warning_kind": frozenset(w.value for w in PrivateWarningKind),
 }
 _ASK_FIRST_MODES = frozenset(("none", "ask", "explain"))
+_UNSURE_WAKE_MODES = frozenset(("ask", "silent", "answer"))
 _MAX_DEPTH, _MAX_NODES = 8, 256
 
 
@@ -213,6 +214,7 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
                            lambda _: MemoryKeepOutcome(may_log=False, zone_refuses=True,
                                                        write_request_log=False, append_memory=False)),
     "ask_first": _schema(AskFirstFacts, None, lambda _: "none", {"mode": _ASK_FIRST_MODES}),
+    "unsure_wake": _schema(UnsureWakeFacts, None, lambda _: "silent", {"mode": _UNSURE_WAKE_MODES}),
 }
 
 
@@ -442,6 +444,8 @@ class PolicyDispatcher:
     def decide(self, name: Literal["memory_keep"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
     @overload
     def decide(self, name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
+    @overload
+    def decide(self, name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
     @overload
     def decide(self, name: str, facts: Any) -> DecisionResult[Any]: ...
 
