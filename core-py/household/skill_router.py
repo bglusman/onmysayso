@@ -765,6 +765,8 @@ def _execute_form_skill(
     if chosen.tool is not None:
         offered = target_offered_names(chosen.tool, ctx, decision=decision)
         extra = dict(target_context(chosen.tool, ctx, decision=decision))
+    elif isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
+        extra = dict(skill_extra.get(chosen.name, ())) if isinstance(skill_extra.get(chosen.name), Mapping) else {}
     extra["just_about"] = just_about
     if is_priv:
         extra["private_offer"] = True
@@ -774,6 +776,9 @@ def _execute_form_skill(
         extra["remaining_s"] = remaining_s
     if model_follows:
         extra["model_follows"] = True
+    if callable(env_fn := getattr(ctx.assistant, "alarm_env", None)) and isinstance(env_vals := env_fn(), Mapping):
+        for k, v in env_vals.items():
+            extra.setdefault(k, v)
     fctx = FormContext(key=key, offered=offered, room=room, extra=extra)
     decision_client: MultiChoiceClient | None = None
     if (
@@ -835,7 +840,7 @@ def _execute_form_skill(
     if outcome is None or cancel.is_set() or not still_valid():
         return False, None
     if isinstance(outcome, HandOn):
-        if not open_only and record_handon:
+        if not open_only and record_handon and outcome.mine:
             _note_handon_reason(turn_log, outcome.reason)
         return False, None
     if isinstance(outcome, Ask):

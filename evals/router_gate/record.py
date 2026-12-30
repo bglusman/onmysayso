@@ -23,7 +23,7 @@ from evals.router_gate.common import (
 from evals.router_gate.replay import load_recording, replay_recording
 import household.skill_router as _skill_router
 from household.skill_router import ROUTER_TIMEOUT_S, SkillRouter
-from household.skill_spec import NONE_OPTION, SkillRegistry
+from household.skill_spec import SkillRegistry
 from onmysayso_providers.opencode_go import (
     GO_BASE, USER_AGENT, BillingSourceError, MissingKey, OpenCodeGo, OpenCodeGoError,
     build_choice, parse_choice_answer, parse_usage,
@@ -56,7 +56,7 @@ def load_own_cases(path: Path) -> list[dict[str, Any]]:
 
 def sample_massive(
     massive_path: Path, *, seed: int = 42, per_served_intent: int = 25,
-    target_total: int = 400, own_count: int = 0, split: str = "test",
+    target_total: int = 500, own_count: int = 0, split: str = "test",
 ) -> list[dict[str, Any]]:
     """Deterministically sample MASSIVE utterances: up to ``per_served_intent`` per served intent, rest as ``'none'``."""
     if per_served_intent < 1 or target_total < 1:
@@ -81,9 +81,8 @@ def sample_massive(
     for intent in sorted(served):
         pool = sorted(by_intent.get(intent, ()))
         rng.shuffle(pool)
-        gold = gold_skill_for_intent(intent)
         for rec_id, utt in pool[:per_served_intent]:
-            chosen.append({"id": f"massive-{intent}-{rec_id}", "source": "massive", "intent": intent, "text": utt, "expected": gold})
+            chosen.append({"id": f"massive-{intent}-{rec_id}", "source": "massive", "intent": intent, "text": utt, "expected": gold_skill_for_intent(intent, utt)})
 
     none_needed = max(0, max(0, target_total - own_count) - len(chosen))
     if none_needed > 0:
@@ -100,7 +99,7 @@ def sample_massive(
                     break
                 if idx < len(pools[intent]):
                     rec_id, utt = pools[intent][idx]
-                    chosen.append({"id": f"massive-{intent}-{rec_id}", "source": "massive", "intent": intent, "text": utt, "expected": NONE_OPTION})
+                    chosen.append({"id": f"massive-{intent}-{rec_id}", "source": "massive", "intent": intent, "text": utt, "expected": gold_skill_for_intent(intent, utt)})
                     added += 1
                     if idx + 1 < len(pools[intent]):
                         next_round.append(intent)
@@ -306,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--no-baseline", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--per-intent", type=int, default=25)
-    ap.add_argument("--total", type=int, default=400)
+    ap.add_argument("--total", type=int, default=500)
     ap.add_argument("--split", choices=("train", "dev", "test", "all"), default="test")
     ap.add_argument("--backend", choices=("hosted", "local", "scripted"), default="hosted")
     ap.add_argument("--model", default=None)

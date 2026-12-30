@@ -98,6 +98,7 @@ PRIVACY = ("off_the_record", "private", "normal")
 
 HOUSEHOLD: dict[str, Kind] = {
     "version": N,
+    "timezone": N,
     "state_dir": open_(always, "What is remembered and written down is kept in another folder.", owner=True),
     "turn_deadline_s": N, "time_scale": N, "language": N, "wait_line_after_s": N,
     "devices.*.device_id": RIGHTS, "devices.*.token_sha256": more(set_to_something, "Another key opens {where}.", owner=True),
@@ -130,6 +131,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "announce": N, "announce.mode": open_(lambda b, a: a != "ws_only", "Timers may be announced through Home Assistant, where others hear them.", default="ws_then_ha"),
     "announce.notify": open_(set_to_something, "Announcements also go to {after}."), "announce.tts_engine": open_(set_to_something, "Announcements are spoken by {after}."),
     "announce.media_player": open_(set_to_something, "Announcements are heard at {after}."), "announce.when_busy": N, "announce.media_interrupt": N, "announce.late_after_s": N,
+    "announce.room_aliases": N, "announce.room_aliases.*": N,
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
     "gathering": N, "gathering.enabled": more(on, "People in several rooms or homes may be joined in one session.", default=False, owner=True),

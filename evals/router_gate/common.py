@@ -47,7 +47,7 @@ SCORECARD_METHOD = "router-gate-replay-v1"
 MASSIVE_INTENT_TO_SKILL: dict[str, str] = {
     "iot_hue_lighton": "lights", "iot_hue_lightoff": "lights", "iot_hue_lightdim": "lights",
     "iot_hue_lightup": "lights", "iot_hue_lightchange": "lights",
-    "alarm_set": NONE_OPTION, "alarm_query": NONE_OPTION, "alarm_remove": NONE_OPTION,
+    "alarm_set": "alarms", "alarm_query": "alarms", "alarm_remove": "alarms",
     "iot_wemo_on": NONE_OPTION, "iot_wemo_off": NONE_OPTION, "iot_coffee": NONE_OPTION, "iot_cleaning": NONE_OPTION,
     "datetime_query": NONE_OPTION, "datetime_convert": NONE_OPTION,
     "cooking_recipe": NONE_OPTION, "cooking_query": NONE_OPTION,
@@ -66,7 +66,7 @@ MASSIVE_INTENT_TO_SKILL: dict[str, str] = {
     "social_post": NONE_OPTION, "social_query": NONE_OPTION,
     "takeaway_order": NONE_OPTION, "takeaway_query": NONE_OPTION,
     "transport_query": NONE_OPTION, "transport_taxi": NONE_OPTION, "transport_ticket": NONE_OPTION, "transport_traffic": NONE_OPTION,
-    "weather_query": NONE_OPTION,
+    "weather_query": "weather_query",
 }
 
 
@@ -74,7 +74,9 @@ def served_massive_intents() -> tuple[str, ...]:
     return tuple(sorted(k for k, v in MASSIVE_INTENT_TO_SKILL.items() if v != NONE_OPTION))
 
 
-def gold_skill_for_intent(intent: str) -> str:
+def gold_skill_for_intent(intent: str, text: str = "") -> str:
+    if (intent.startswith("calendar_") or intent.startswith("alarm_")) and "remind" in text.lower():
+        return "reminders"  # MASSIVE has no kind of its own for them
     return MASSIVE_INTENT_TO_SKILL.get(intent, NONE_OPTION)
 
 

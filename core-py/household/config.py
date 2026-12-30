@@ -57,6 +57,7 @@ _ANNOUNCE_KEYS = frozenset({
     "when_busy",
     "media_interrupt",
     "late_after_s",
+    "room_aliases",
 })
 _PROGRAMS_KEYS = frozenset({
     "max_runtime_s",
@@ -317,6 +318,7 @@ class CoreAnnounceConfig:
     mode: AnnounceMode = AnnounceMode.WS_THEN_HA
     targets: AnnounceConfig = field(default_factory=AnnounceConfig)
     late_after_s: float = 30.0
+    room_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -785,6 +787,7 @@ class HouseholdConfig:
     recipes: RecipesConfig | None = None  # recipe tool; None = not offered
     mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
+    timezone: str | None = None  # IANA timezone for alarms and reminders; None = system local timezone
 
     def web_devices(self) -> dict[str, Device]:
         return {d.device_id: d.to_web_device() for d in self.devices}
@@ -862,10 +865,14 @@ def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:
         except ValueError:
             raise ValueError("announce.mode must be 'ws_only', 'ws_then_ha', or 'ha_only'") from None
     late_after_s = _non_negative_float(raw.get("late_after_s", 30.0), "announce.late_after_s")
+    raw_aliases = raw.get("room_aliases", {})
+    if not isinstance(raw_aliases, dict) or not all(isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip() for k, v in raw_aliases.items()):
+        raise ValueError("announce.room_aliases must map a spoken room alias to a room name")
+    room_aliases = {k.strip().lower(): v.strip().lower() for k, v in raw_aliases.items()}
     targets = AnnounceConfig.from_dict(raw)
     if mode != AnnounceMode.WS_ONLY and not ha.dry_run and not ha.token:
         raise ValueError("announce requires ha.token or ha.token_env when ha.dry_run is false")
-    return CoreAnnounceConfig(mode=mode, targets=targets, late_after_s=late_after_s)
+    return CoreAnnounceConfig(mode=mode, targets=targets, late_after_s=late_after_s, room_aliases=room_aliases)
 
 
 def _parse_programs(raw: Any, *, turn_deadline_s: float) -> ProgramsConfig | None:
@@ -1145,6 +1152,18 @@ def parse_config(
     gathering = _parse_gathering(raw.get("gathering"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
+    tz_raw = raw.get("timezone")
+    if tz_raw is not None:
+        if not isinstance(tz_raw, str) or not tz_raw.strip():
+            raise ValueError("timezone must be an IANA timezone name")
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(tz_raw.strip())
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"unknown timezone {tz_raw!r}") from exc
+        timezone: str | None = tz_raw.strip()
+    else:
+        timezone = None
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
         raise ValueError("questions_judge must be local or gemini-decision-2")
@@ -1260,6 +1279,7 @@ def parse_config(
         decisions=decisions,
         policy=policy,
         debug=debug,
+        timezone=timezone,
         gathering=gathering,
     )
 

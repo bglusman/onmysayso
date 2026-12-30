@@ -300,11 +300,16 @@ def test_a_timer_that_is_only_claimed_is_set_after_all(tmp_path: Path) -> None:
     assert said[0] == "Your timer is set." and any("Timer set for 5 minutes" in r for b in seen[0] for r in tool_results(b))
 
 
-@pytest.mark.parametrize("command", ["Set a timer for five minutes.", "Remind me in ten minutes.", "Cancel the timers."])
+@pytest.mark.parametrize("command", ["Set a timer for five minutes.", "Remind me when the wash is done.", "Cancel the timers."])
 def test_a_timer_no_tool_was_called_for_is_not_claimed(tmp_path: Path, command: str) -> None:
     said, _, _ = talk(tmp_path, bad_model({command: "Done, that's taken care of."}, {command: '{"asks": "change"}'}), command)
     assert said == ["I haven't changed anything. There are no timers running." if "timer" in command
                     else "Sorry, I haven't done or checked anything for that."]
+
+
+def test_a_reminder_for_a_time_is_set_without_the_model(tmp_path: Path) -> None:
+    said, _, seen = talk(tmp_path, bad_model({}, {}), "Remind me in ten minutes.", "What reminders do I have?")
+    assert said[0].startswith("Reminder at ") and said[1].startswith("You have 1 reminder: ") and seen[0] == []
 
 
 @pytest.mark.parametrize("command", ["Is the alarm armed?", "Did the smoke alarm go off?", "Did you remind Sam?"])

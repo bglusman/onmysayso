@@ -347,7 +347,11 @@ class _BridgeConn:
         self.busy = False
         self.smoke = False
         self.sent: list[Any] = []
+        self.stoppable = (False, False)  # as ``CoreBrain`` keeps the core's ``program.state``: (running, here)
         self._on_notify = on_notify
+
+    async def send_stoppable(self, running: bool, here: bool) -> None:
+        self.stoppable = (running, here)
 
     async def send_msg(self, msg: Any) -> None:
         self.sent.append(msg)
@@ -374,6 +378,7 @@ class HouseholdBridge:
         self._conns: dict[str, _BridgeConn] = {}
         self._identified: set[str] = set()
         self._notify_sink: Callable[[str, str, str, str | None, int | None], None] | None = None
+        self._household_sink: Callable[[str, str], None] | None = None
         self._seen_notify: set[str] = set()
         self._turn_seq = 0
         self._ignored: dict[str, bool] = {}
@@ -412,10 +417,16 @@ class HouseholdBridge:
     def set_notify_sink(self, sink: Callable[[str, str, str, str | None, int | None], None] | None) -> None:
         self._notify_sink = sink
 
+    def set_household_notify_sink(self, sink: Callable[[str, str], None] | None) -> None:
+        self._household_sink = sink
+
     def _deliver_notify(self, account: str, msg: m.Notify) -> None:
         if msg.notify_id in self._seen_notify or self._notify_sink is None:
             return
         self._seen_notify.add(msg.notify_id)
+        if msg.household and self._household_sink is not None:
+            self._household_sink(account, msg.text)
+            return
         self._notify_sink(account, msg.kind, msg.text, msg.label, msg.duration_s)
 
     async def ensure_conn(self, account: str) -> _BridgeConn:
@@ -438,6 +449,9 @@ class HouseholdBridge:
 
     def turn_flags(self, identity: str) -> tuple[bool, bool]:
         return self._turn_flags.get(identity.strip().lower(), (False, False))
+
+    def plays_here(self) -> bool:
+        return any(conn.stoppable[1] for conn in self._conns.values())
 
     def take_listening_mode(self, identity: str) -> str | None:
         return None
@@ -1225,6 +1239,61 @@ async def test_scene_c_timer_ringing_lets_snooze_through_addressed_gate(tmp_path
         assert rig.tts.said[-1] == "Snoozed."
         assert rig.llm.user_texts == ["set a tea timer", "snooze"]
         assert rig.bridge.turns[-1]["ignored"] is False
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.scorecard(kind="solo", followup=True, person="adult")
+async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question(tmp_path: Path) -> None:
+    """"5:30 AM or PM?", then dinner is announced from another room: "AM" without a wake word is still the answer."""
+    rig = make_rig(tmp_path, stt_texts=["set an alarm for 5:30", "a.m."], listen_s=0.9)
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "set an alarm for 5:30", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) == 1 and rig.tts.said[0].endswith("?"), 4.0)
+        await wait_listening(rig, within_s=2.0)
+        timers = rig.hh_brain.timers
+        conn = rig.bridge._conns[MAYA]
+        assert timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin")
+        await until(lambda: "Robin says: dinner is ready." in rig.tts.said, 4.0)
+        await wait_listening(rig, within_s=2.0)  # the question is still open, so the microphone is too
+        await rig.speak(Step("maya", "a.m.", wake=False, seconds=0.9))
+        await until(lambda: len(rig.tts.said) >= 3, 4.0)
+        assert rig.tts.said[2].startswith("Alarm for five thirty")
+        assert [r[0] for r in timers._db.execute("SELECT wall_time FROM timers").fetchall()] == ["05:30"]
+        assert rig.llm.user_texts == []
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
+@pytest.mark.parametrize("seconds", [0.9, 0.3], ids=["voice known", "too short for the voice check"])
+async def test_scene_c_an_alarm_rings_until_somebody_says_stop(tmp_path: Path, seconds: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """"Stop" without a wake word reaches the core while an alarm rings; kept at the microphone, it would ring again a minute later."""
+    monkeypatch.setattr("household.timers.ALARM_RING_INTERVAL_S", 1.5)
+    rig = make_rig(tmp_path, stt_texts=["set an alarm for 6:30 a.m.", "stop"], listen_s=0.9)
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "set an alarm for 6:30 a.m.", wake=True, seconds=1.0))
+        await until(lambda: len(rig.tts.said) >= 1 and "Alarm for six thirty" in rig.tts.said[0], 4.0)
+        await rig.dev.button()
+        await wait_idle(rig, 4.0)
+        rig.gate.close_window(MAYA)
+
+        timers = rig.hh_brain.timers
+        ((tid,),) = timers._db.execute("SELECT id FROM timers WHERE kind = 'alarm'").fetchall()
+        timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time(), tid))
+        timers._schedule_task(tid, time.time())
+        # A child of the house is on this device's roster, so the time it was set for is not read out.
+        await until(lambda: rig.tts.said.count("An alarm is ringing.") >= 2, 5.0)  # it rings again, and is heard again
+        await wait_listening(rig, after_runs=0, within_s=2.0)
+        await rig.speak(Step("maya", "stop", wake=False, seconds=seconds))
+        await until(lambda: "Alarm stopped." in rig.tts.said, 3.0)
+        assert not timers.is_ringing(SAT_ID)
+        rings = rig.tts.said.count("An alarm is ringing.")
+        await asyncio.sleep(2.0)
+        assert rig.tts.said.count("An alarm is ringing.") == rings
+        assert rig.llm.user_texts == []
     finally:
         await rig.stop()
 

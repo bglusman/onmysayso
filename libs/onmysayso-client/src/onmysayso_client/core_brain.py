@@ -130,6 +130,7 @@ class _CoreClient:
         self._limit: str | None = "restricted"  # until a turn says otherwise
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
         self.notify_sink: NotifySink | None = None  # where a ``notify`` frame goes (the voice core speaks it into the call)
+        self.household_notify_sink: Callable[[str, str], None] | None = None  # room-wide household announcements
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
@@ -421,21 +422,26 @@ class _CoreClient:
         """A server-initiated ``notify`` (a timer is due, an announcement): hand it to the voice core to speak. A frame
         that is malformed is refused like any other; a notify with nowhere to go is logged by id only and dropped."""
         kind, nid, text = data.get("kind"), data.get("notify_id"), data.get("text")
-        label, duration = data.get("label"), data.get("duration_s")
+        label, duration, household = data.get("label"), data.get("duration_s"), data.get("household")
         if (kind not in m.NOTIFY_KINDS or not isinstance(nid, str) or not isinstance(text, str) or not text.strip()
                 or not (label is None or isinstance(label, str))
-                or not (duration is None or (isinstance(duration, int) and not isinstance(duration, bool)))):
+                or not (duration is None or (isinstance(duration, int) and not isinstance(duration, bool)))
+                or not (household is None or isinstance(household, bool))):
             return False
         if nid in self._seen_notify:
             return True
         self._seen_notify = [*self._seen_notify, nid][-32:]
         sink = self.notify_sink
-        if sink is None:
+        room_sink = self.household_notify_sink if household else None
+        if sink is None and room_sink is None:
             log.warning("core notify id=%s acct=%s dropped: nothing to speak it", nid, account_tag(self._account))
             return True
         log.info("core notify id=%s kind=%s acct=%s", nid, kind, account_tag(self._account))
         try:
-            sink(self._account, str(kind), text, label, duration)
+            if room_sink is not None:
+                room_sink(self._account, text)
+            elif sink is not None:
+                sink(self._account, str(kind), text, label, duration)
         except Exception as exc:  # noqa: BLE001 - a failing announcement must not close the gateway connection
             log.warning("core notify id=%s sink failed: %s", nid, type(exc).__name__)
         return True
@@ -681,6 +687,7 @@ class CoreBrain:
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
+        self._household_notify_sink: Callable[[str, str], None] | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -731,6 +738,7 @@ class CoreBrain:
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink
+        client.household_notify_sink = self._household_notify_sink
         return client
 
     def set_notify_sink(self, sink: NotifySink | None) -> None:
@@ -738,6 +746,12 @@ class CoreBrain:
         self._notify_sink = sink
         for client in self._clients.values():
             client.notify_sink = sink
+
+    def set_household_notify_sink(self, sink: Callable[[str, str], None] | None) -> None:
+        """Where room-wide household announcements (``household: true``) go."""
+        self._household_notify_sink = sink
+        for client in self._clients.values():
+            client.household_notify_sink = sink
 
     def last_routed(self, identity: str) -> bool | None:
         """For smoke checks: whether the decision router handled the account's last completed turn."""

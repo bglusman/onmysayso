@@ -131,6 +131,16 @@ RULES: tuple[Rule, ...] = (
          (("Maya, ordinary", _start()), ("Off the record", _start(no_store=True)), ("A guest", _start(guest=True)))),
     Rule("memory_keep", "Is it kept in the end", "After the answer: what is really written down?", "What was allowed at the start, if the place where it is kept agrees.",
          (("An ordinary request", _keep()), ("The memory of this room keeps nothing", _keep(zone_can_store=False)))),
+    Rule("announce", "May this announcement go out", "Somebody asks to announce something to another room or everybody. Allow it?",
+         "Allows short announcements within the rate limit from known residents on non-private, non-TV turns; guests may only announce to the room they are in, and unknown or restricted-lowered voices are denied.",
+         (("An adult tells the office dinner is ready", {"speaker_profile": "adult", "speaker_guest": False, "speaker_lowered": False, "speaker_voice_known": True, "perhaps_the_tv": False, "private_turn": False, "asking_room": "kitchen", "target_room": "office", "target_is_asking_room": False, "target_scope": "room", "hour": 18, "minute": 30, "recent_count": 0, "text_chars": 15}),
+          ("A private turn tries to announce", {"speaker_profile": "adult", "speaker_guest": False, "speaker_lowered": False, "speaker_voice_known": True, "perhaps_the_tv": False, "private_turn": True, "asking_room": "kitchen", "target_room": "office", "target_is_asking_room": False, "target_scope": "room", "hour": 18, "minute": 30, "recent_count": 0, "text_chars": 15}),
+          ("A voice that may be the TV", {"speaker_profile": "unknown", "speaker_guest": False, "speaker_lowered": False, "speaker_voice_known": False, "perhaps_the_tv": True, "private_turn": False, "asking_room": "living room", "target_room": "office", "target_is_asking_room": False, "target_scope": "all", "hour": 21, "minute": 0, "recent_count": 0, "text_chars": 20}))),
+    Rule("remind_others", "May this person remind someone else", "Somebody asks to set a reminder for another person. Allow it?",
+         "Only an identified, non-lowered adult on a normal (non-private, non-TV) turn may remind someone else.",
+         (("An adult on a normal turn", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": False, "perhaps_the_tv": False}),
+          ("A child tries to remind someone else", {"profile": "child", "lowered": False, "guest": False, "child": True, "private_turn": False, "perhaps_the_tv": False}),
+          ("A private turn tries to remind someone else", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": True, "perhaps_the_tv": False}))),
 )
 BY_NAME = {r.name: r for r in RULES}
 # These decide who may do what, what is kept and which model hears it. A script for them is the owner's, on the page.

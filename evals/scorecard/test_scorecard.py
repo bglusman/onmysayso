@@ -582,10 +582,11 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
                 if isinstance(dec, ast.Call) and ast.unparse(dec.func) == "pytest.mark.scorecard":
                     found[node.name] = {kw.arg: ast.literal_eval(kw.value) for kw in dec.keywords if kw.arg}
     all_tests = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_scene_")]
-    assert set(found) == set(all_tests) and len(found) == 29
+    assert set(found) == set(all_tests) and len(found) == 31
     # Close/stop/silence/chatter-drop scenes must NOT be counted as conversation_survives.
     for non_fu in (
         "test_scene_c_timer_rings_and_stop_works",
+        "test_scene_c_an_alarm_rings_until_somebody_says_stop",
         "test_scene_c_stop_exemption_lets_quit_through_addressed_gate",
         "test_scene_d_chatter_and_unknown_voice_in_followup",
         "test_scene_d_addressed_on_closes_previous_wake_window_too",
@@ -604,6 +605,7 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
         "test_scene_a_adult_introduces_newcomer_every_question_heard",
         "test_scene_b_assistant_asks_question_answer_heard_and_acted_on",
         "test_scene_c_timer_ringing_lets_snooze_through_addressed_gate",
+        "test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question",
         "test_scene_e_introduction_then_silence_prompts_again_and_listens",
         "test_scene_f_tv_playing_question_still_hears_answer",
         "test_scene_g_game_countdown_and_engaged_answer_still_work",

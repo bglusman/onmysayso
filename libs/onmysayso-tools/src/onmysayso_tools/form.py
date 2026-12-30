@@ -223,9 +223,12 @@ class Ask:
 
 @dataclass(frozen=True)
 class HandOn:
-    """Form could not be completed here; always carries a reason code (never spoken words)."""
+    """Form could not be completed here; always carries a reason code (never spoken words).
+
+    ``mine=False``: the request was never about this skill, so the turn's log and what follows must not go by its reason."""
 
     reason: str
+    mine: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, str) or not self.reason.strip():

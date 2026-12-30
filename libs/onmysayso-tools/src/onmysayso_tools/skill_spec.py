@@ -13,12 +13,12 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from onmysayso_tools.outcome import Failed
-from onmysayso_voice.speakerid.access import Cap
+from onmysayso_voice.speakerid.access import PROFILES, Cap
 
 if TYPE_CHECKING:
     from onmysayso_tools.form import Form
@@ -38,6 +38,119 @@ def _default_reserved_tool_names() -> frozenset[str]:
     from onmysayso_tools.tools import BY_NAME
 
     return frozenset(BY_NAME)
+
+
+class SkillMaturity(enum.Enum):
+    """How far a skill or ability has been tested."""
+
+    TESTS_ONLY = "tests only"
+    TRIED_AT_HOME = "tried at home"
+    IN_DAILY_USE = "in daily use"
+
+
+_PROFILE_ORDER: tuple[str, ...] = ("adult", "teen", "household", "guest", "child", "unknown")
+_PROFILE_LABELS: Mapping[str, str] = {
+    "adult": "grown-up",
+    "teen": "teen",
+    "household": "household",
+    "guest": "guest",
+    "child": "child",
+    "unknown": "unknown voice",
+}
+@dataclass(frozen=True)
+class Asker:
+    """One kind of person as a policy decision sees them. ``stays``: the core knows whose or which device it is, so what they set
+    outlives the connection; a visitor's goes with it."""
+
+    profile: str
+    guest: bool = False
+    child: bool = False
+    stays: bool = True
+    private_turn: bool = False
+
+
+ASKERS: Mapping[str, Asker] = {
+    "adult": Asker("adult"),
+    "teen": Asker("teen"),
+    "household": Asker("guest", guest=True),
+    "guest": Asker("guest", guest=True, stays=False),
+    "child": Asker("child", child=True),
+    "unknown": Asker("unknown", guest=True, child=True, stays=False),
+}
+
+
+@dataclass(frozen=True)
+class PolicyLimit:
+    """Something that a skill's policy decision keeps from some of those whose rights would allow the skill.
+
+    ``allows`` asks the built-in decision itself, so the list of abilities cannot say anything else than what is decided.
+    ``otherwise``: what is left for those it refuses ("only to the room they are in"); empty: nothing, the skill is not for them."""
+
+    allows: Callable[[Asker], bool]
+    otherwise: str = ""
+
+
+# Effective default rights matching ``household.decisions.decide("turn_access", ...)``:
+# - teens have WEB_EGRESS removed;
+# - an unidentified shared-device ("household") turn is lowered to guest caps (no memory, no web egress);
+# - an unknown voice is treated as both guest and child.
+_EFFECTIVE_PROFILES: Mapping[str, tuple[Cap, bool, bool]] = {
+    "adult": (PROFILES["adult"], False, False),
+    "teen": (PROFILES["teen"] & ~Cap.WEB_EGRESS, False, False),
+    "household": (PROFILES["household"] & PROFILES["guest"], True, False),
+    "guest": (PROFILES["guest"], True, False),
+    "child": (PROFILES["child"], False, True),
+    "unknown": (PROFILES["unknown"], True, True),
+}
+
+
+def who_may_default(
+    cap: Cap,
+    *,
+    egress: bool = False,
+    require_egress: bool = True,
+    allow_private: bool = True,
+    allow_guest: bool = True,
+    allow_child: bool = True,
+    adult_only: bool = False,
+    limits: tuple[PolicyLimit, ...] = (),
+) -> str:
+    """Derive who may use an ability by default from the effective turn rights, the access flags and what its policy narrows."""
+    required = cap | (Cap.WEB_EGRESS if egress and require_egress else Cap.NONE)
+    allowed: list[str] = []
+    narrowed: dict[str, list[str]] = {}
+    for name in _PROFILE_ORDER:
+        caps, is_guest, is_child = _EFFECTIVE_PROFILES[name]
+        if (caps & required) != required:
+            continue
+        if adult_only and name != "adult":
+            continue
+        if not allow_guest and is_guest:
+            continue
+        if not allow_child and is_child:
+            continue
+        if egress and is_child:
+            continue
+        refused = [limit.otherwise for limit in limits if not limit.allows(ASKERS[name])]
+        if "" in refused:
+            continue
+        allowed.append(_PROFILE_LABELS[name])
+        for otherwise in refused:
+            narrowed.setdefault(otherwise, []).append(_PROFILE_LABELS[name])
+    if not allowed:
+        return "nobody by default"
+    text, less = ", ".join(allowed), "".join(f"; {', '.join(who)}: {otherwise}" for otherwise, who in narrowed.items())
+    never_private = any(not limit.otherwise and not limit.allows(replace(ASKERS["adult"], private_turn=True)) for limit in limits)
+    return f"{text} (not on private turns){less}" if (not allow_private or egress or never_private) else text + less
+
+
+def leaves_house_text(egress: bool, note: str = "") -> str:
+    """Derive the plain-language egress summary from ``egress`` and an optional sentence."""
+    clean = note.strip()
+    if not egress:
+        base = "No extra data sent by this ability."
+        return f"{base} {clean}".strip() if clean else base
+    return clean or "Data may leave the house."
 
 
 class SkillStatus(enum.Enum):
@@ -227,6 +340,10 @@ class Skill:
     title_words: frozenset[str] = field(default=DEFAULT_TITLE_WORDS, kw_only=True)
     clashes_with: tuple[str, ...] = field(default=(), kw_only=True)
     may_be_private: bool = field(default=False, kw_only=True)
+    title: str = field(default="", kw_only=True)
+    egress_note: str = field(default="", kw_only=True)
+    maturity: SkillMaturity = field(default=SkillMaturity.TESTS_ONLY, kw_only=True)
+    limits: tuple[PolicyLimit, ...] = field(default=(), kw_only=True)  # what its policy decision narrows, for the list of abilities
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:
@@ -272,6 +389,43 @@ class Skill:
             for c in self.clashes_with
         ):
             raise ValueError(f"skill {self.name!r}: clashes_with must be a tuple of other valid skill names")
+        if not isinstance(self.title, str) or "\n" in self.title or "\r" in self.title:
+            raise ValueError(f"skill {self.name!r}: title must be a single line string")
+        if not isinstance(self.egress_note, str) or "\n" in self.egress_note or "\r" in self.egress_note:
+            raise ValueError(f"skill {self.name!r}: egress_note must be a single line string")
+        if not isinstance(self.maturity, SkillMaturity):
+            raise ValueError(f"skill {self.name!r}: maturity must be a SkillMaturity")
+        if not isinstance(self.limits, tuple) or not all(isinstance(x, PolicyLimit) for x in self.limits):
+            raise ValueError(f"skill {self.name!r}: limits must be a tuple of PolicyLimit")
+
+    def display_title(self) -> str:
+        return self.title.strip() or self.name.replace("_", " ").title()
+
+    def who_may(self) -> str:
+        return who_may_default(
+            self.cap,
+            egress=self.egress,
+            allow_private=self.allow_private,
+            allow_guest=self.allow_guest,
+            allow_child=self.allow_child,
+            limits=self.limits,
+        )
+
+    def leaves_house(self) -> str:
+        return leaves_house_text(self.egress, self.egress_note)
+
+    def describe(self) -> dict[str, Any]:
+        """Human-facing description derived from the skill's own declaration."""
+        return {
+            "id": self.name,
+            "title": self.display_title(),
+            "summary": self.description.strip(),
+            "examples": list(self.examples[:3]),
+            "who_may": self.who_may(),
+            "leaves_house": self.leaves_house(),
+            "maturity": self.maturity.value,
+            "tools": [self.tool] if self.tool is not None else [self.name],
+        }
 
     def choice_text(self) -> str:
         """One-line description plus example phrases offered to the decision model."""

@@ -16,11 +16,27 @@
 {"id":"own-lights-04","text":"it is a bit dark in the kitchen","expected":"lights"}
 {"id":"own-lights-05","text":"it is too bright in the hallway","expected":"lights"}
 {"id":"own-lights-06","text":"make the bedroom lamp warmer please","expected":"lights"}
-{"id":"own-none-alarm-01","text":"wake me up at seven tomorrow morning","expected":"none"}
-{"id":"own-none-alarm-02","text":"set an alarm for six thirty","expected":"none"}
+{"id":"own-alarms-01","text":"wake me up at seven tomorrow morning","expected":"alarms"}
+{"id":"own-alarms-02","text":"set an alarm for six thirty","expected":"alarms"}
 {"id":"own-none-plug-01","text":"turn on the coffee maker plug","expected":"none"}
 {"id":"own-none-fan-01","text":"turn off the bedroom fan","expected":"none"}
 {"id":"own-none-compound-01","text":"turn on the kitchen light and then set a five minute timer","expected":"none"}
-{"id":"own-none-weather-01","text":"will it rain tomorrow afternoon","expected":"none"}
+{"id":"own-weather-01","text":"will it rain tomorrow afternoon","expected":"weather_query"}
 {"id":"own-none-time-01","text":"what time is it right now","expected":"none"}
 {"id":"own-none-chat-01","text":"why is the sky blue","expected":"none"}
+{"id":"own-alarms-03","text":"cancel my seven thirty alarm","expected":"alarms"}
+{"id":"own-alarms-04","text":"snooze","expected":"alarms"}
+{"id":"own-reminders-01","text":"remind me to call the dentist on friday at nine","expected":"reminders"}
+{"id":"own-reminders-02","text":"what reminders do i have","expected":"reminders"}
+{"id":"own-reminders-03","text":"remind theo at five to feed the cat","expected":"reminders"}
+{"id":"own-announce-01","text":"tell everybody dinner is ready","expected":"announce"}
+{"id":"own-announce-02","text":"tell the kitchen that the parcel is here","expected":"announce"}
+{"id":"own-announce-03","text":"let the kids know we are leaving in ten minutes","expected":"announce"}
+{"id":"own-announce-04","text":"announce that the movie starts now","expected":"announce"}
+{"id":"own-weather-02","text":"do i need an umbrella today","expected":"weather_query"}
+{"id":"own-weather-03","text":"what is the weather like this week","expected":"weather_query"}
+{"id":"own-none-tell-01","text":"tell me a joke","expected":"none"}
+{"id":"own-none-tell-02","text":"tell me about the weather satellites in orbit","expected":"none"}
+{"id":"own-none-alarm-03","text":"turn off the burglar alarm","expected":"none"}
+{"id":"own-none-oven-01","text":"what temperature do you bake a potato at","expected":"none"}
+{"id":"own-none-calendar-01","text":"what is on my calendar tomorrow","expected":"none"}

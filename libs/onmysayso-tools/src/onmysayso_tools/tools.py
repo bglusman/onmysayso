@@ -162,6 +162,24 @@ def _ha_state(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 def _weather(c: ToolContext, a: dict[str, Any]) -> str:
+    if any(a.get(k) for k in ("day", "place", "question")):
+        ha = getattr(getattr(c.assistant, "c", None), "ha", None)
+        if ha is not None:
+            from onmysayso_tools.ha import WEATHER_ENTITY
+            from onmysayso_tools.weather_skill import NO_PLACE_MESSAGE, format_weather_answer
+
+            try:
+                state = ha.state(WEATHER_ENTITY)
+            except Exception:  # noqa: BLE001 - reported as unconfigured/unavailable
+                return NO_PLACE_MESSAGE
+            return format_weather_answer(
+                state,
+                day=str(a.get("day") or "now"),
+                part=str(a.get("part") or ""),
+                place=str(a.get("place") or ""),
+                question=str(a.get("question") or ""),
+                can_web_search=not c.private and not c.child,
+            )
     return c.assistant._weather()
 
 
@@ -421,7 +439,8 @@ TOOLS: list[Tool] = [
          {"label": {"type": "string"}}, _cancel_timer, changes=True),
     Tool("office_light", "Turn the office light on or off. Other lights need home_assistant, if you have it.",
          {"on": {"type": "boolean"}}, _office_light, ("on",), changes=True),
-    Tool("weather", "Current weather at home.", {}, _weather),
+    Tool("weather", "Weather and forecast at home (supports day, place, umbrella or freeze questions).",
+         {"day": {"type": "string"}, "place": {"type": "string"}, "question": {"type": "string"}}, _weather),
     Tool("ha_state", "Read-only state of one Home Assistant entity, e.g. sensor.office_temperature.",
          {"entity_id": {"type": "string"}}, _ha_state, ("entity_id",)),
     Tool("web_search", "Search the web. Returns titles, URLs and snippets.",
@@ -459,16 +478,27 @@ class ToolDecision:
 
 def tool_decisions() -> tuple[ToolDecision, ...]:
     """Policy decisions defined by tools in this package."""
+    from onmysayso_tools.alarm_skills import (
+        REMIND_OTHERS_DECISION, REMIND_OTHERS_FALLBACK,
+        RemindOthersFacts, RemindOthersOutcome, decide_remind_others,
+    )
+    from onmysayso_tools.announce_skill import (
+        ANNOUNCE_DECISION, ANNOUNCE_FALLBACK, AnnounceFacts, AnnounceOutcome, decide_announce,
+    )
     from onmysayso_tools.media import (
         LISTENING_DECISION, LISTENING_MEDIA_FALLBACK, MEDIA_ROOM_DECISION, MEDIA_ROOM_FALLBACK,
         ListeningMediaFacts, ListeningMediaOutcome, MediaRoomFacts, MediaRoomOutcome,
         decide_listening_media, decide_media_room,
     )
     return (
+        ToolDecision(ANNOUNCE_DECISION, AnnounceFacts, AnnounceOutcome, decide_announce,
+                     lambda _f: ANNOUNCE_FALLBACK),
         ToolDecision(LISTENING_DECISION, ListeningMediaFacts, ListeningMediaOutcome, decide_listening_media,
                      lambda _f: LISTENING_MEDIA_FALLBACK),
         ToolDecision(MEDIA_ROOM_DECISION, MediaRoomFacts, MediaRoomOutcome, decide_media_room,
                      lambda _f: MEDIA_ROOM_FALLBACK),
+        ToolDecision(REMIND_OTHERS_DECISION, RemindOthersFacts, RemindOthersOutcome, decide_remind_others,
+                     lambda _f: REMIND_OTHERS_FALLBACK),
     )
 
 

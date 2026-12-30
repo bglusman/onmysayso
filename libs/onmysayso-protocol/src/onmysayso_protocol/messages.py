@@ -23,7 +23,7 @@ MODES = ("normal", "private", "off_the_record")  # least to most restrictive (sa
 # A gateway's own ceiling for the speaker, sent with the turn: it lowers what the server grants and never raises it.
 SPEAKER_LIMITS = ("teen", "restricted")
 HINTS = ("normal", "private", "off_the_record", "guest", *SPEAKER_LIMITS)  # "normal" asks for nothing
-NOTIFY_KINDS = ("timer", "announcement")
+NOTIFY_KINDS = ("timer", "announcement", "alarm", "reminder")
 DONE_REASONS = ("complete", "cancelled", "error")
 AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
@@ -407,6 +407,7 @@ class Notify:
     text: str
     label: str | None = None
     duration_s: int | None = None
+    household: bool | None = None  # True: room-wide household announcement (keep text intact; open no follow-up window)
     type: str = "notify"
 
 
@@ -512,7 +513,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                                "program_running": _opt(_bool("program_running"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
-                        "duration_s": _opt(_int("duration_s", 0, 10**7))}),
+                        "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household"))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
     "listening.mode": (ListeningMode, {"turn_id": _ident_check("turn_id"), "mode": _enum("mode", LISTENING_MODES)}),

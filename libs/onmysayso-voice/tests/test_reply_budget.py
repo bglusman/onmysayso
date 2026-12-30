@@ -575,6 +575,25 @@ def test_a_timer_label_is_scrubbed_for_a_listener_who_joined_after_the_roster_wa
     assert tts.said == ["A timer is done."]
 
 
+@pytest.mark.parametrize(("kind", "text", "least"), [
+    ("alarm", "Your 6:30 AM alarm is ringing.", "An alarm is ringing."),
+    ("reminder", "Reminder: buy the birthday present.", "You have a reminder."),
+])
+def test_beside_a_child_an_alarm_or_reminder_says_what_it_is_and_no_more(kind: str, text: str, least: str):
+    for roster, expected in (([ADULT], text), ([ADULT, None], least)):
+        brain = VoiceBrain("ok")
+        t, tts, core = build([], brain)
+        t.roster_of = roster
+
+        async def script(brain: VoiceBrain = brain):
+            await asyncio.sleep(0.05)
+            brain.sink("acct-adult", kind, text, None, None)
+            await asyncio.sleep(0.15)
+
+        asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+        assert [s.replace("six thirty", "6:30") for s in tts.said] == [expected]
+
+
 def test_the_offer_to_go_on_does_not_make_the_reply_a_question_for_the_echo_filter():
     """'Want me to go on?' is added to every cut reply; only a question the reply itself asks lets short speech through."""
     brain = VoiceBrain(LONG)

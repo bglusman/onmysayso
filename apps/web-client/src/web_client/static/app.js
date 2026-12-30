@@ -133,7 +133,7 @@ function connect() {
   ws.onopen = () => send({
     type: 'hello', protocol: PROTOCOL, device_id: st.pairing.deviceId, token: st.pairing.token,
     client_kind: 'web',
-    capabilities: { audio_in: ['pcm16le_16k'], audio_out: ['pcm16le'], notify: ['timer', 'announcement'] },
+    capabilities: { audio_in: ['pcm16le_16k'], audio_out: ['pcm16le'], notify: ['timer', 'announcement', 'alarm', 'reminder'] },
   });
   ws.onmessage = (ev) => (typeof ev.data === 'string' ? onJson(ev.data) : playPcm(ev.data));
   ws.onclose = (ev) => {

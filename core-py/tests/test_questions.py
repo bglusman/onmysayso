@@ -426,12 +426,14 @@ def test_natural_rules_acknowledgment_and_spoken_fault_label():
 
 
 def test_game_description_in_skill_listing():
-    from household.skills import skill_listing
+    from household.skills import MAX_SPOKEN_WORDS, skill_listing
 
-    description = skill_listing("What skills do you have?", ["get_time", "questions_game"])
+    short = skill_listing("What skills do you have?", ["get_time", "questions_game"])
+    assert short is not None and "Game of Questions" in short
+    assert len(short.split()) <= MAX_SPOKEN_WORDS
+    description = skill_listing("What games can we play?", ["questions_game"])
     assert "Tom Stoppard" in description and "Rosencrantz and Guildenstern Are Dead" in description
     assert "related questions" in description and "tennis" in description
-    assert "Game of Questions" in skill_listing("What games can we play?", ["questions_game"])
     assert "Game of Questions" not in skill_listing("List your skills", ["get_time"])
     assert skill_listing("What games can we play?", []) == "No games are available on this turn."
 

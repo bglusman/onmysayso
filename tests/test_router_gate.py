@@ -22,6 +22,7 @@ from evals.router_gate.common import (
     build_registry,
     default_decision,
     expected_request_hash,
+    gold_skill_for_intent,
     request_hash,
     served_massive_intents,
 )
@@ -58,7 +59,9 @@ def _made_up() -> Path:
     """The made-up answers, always as if given to today's wording: they test the code's decisions, not a model."""
     out = Path(tempfile.mkdtemp()) / "made_up.jsonl"
     meta, *rows = [json.loads(ln) for ln in MADE_UP_RECORDING.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    now = [{**row, "model": skill_router.ROUTER_MODEL, "request_hash": expected_request_hash(row["text"])} for row in rows]
+    names = [x.name for x in build_registry().all()]  # a skill added since then got no part of these made-up answers
+    now = [{**row, "model": skill_router.ROUTER_MODEL, "request_hash": expected_request_hash(row["text"]),
+            "probs": {**dict.fromkeys(names, 0.0), **row["probs"]} if row.get("probs") else row.get("probs")} for row in rows]
     out.write_text("\n".join(json.dumps(x) for x in ({**meta, "model": skill_router.ROUTER_MODEL}, *now)) + "\n", encoding="utf-8")
     return out
 
@@ -327,7 +330,7 @@ def test_sample_massive_seed_and_per_intent_cap(tmp_path: Path) -> None:
         rows.append({"id": f"off-{i}", "partition": "test", "intent": "iot_hue_lightoff", "utt": f"turn off room {i} light"})
     # Train-partition row must be excluded when split='test'.
     rows.append({"id": "tr-1", "partition": "train", "intent": "iot_hue_lighton", "utt": "turn on train light"})
-    for idx, intent in enumerate(("alarm_set", "iot_wemo_on", "weather_query", "play_music", "qa_factoid")):
+    for idx, intent in enumerate(("datetime_query", "iot_wemo_on", "transport_query", "play_music", "qa_factoid")):
         for j in range(10):
             rows.append({"id": f"n-{idx}-{j}", "partition": "test", "intent": intent, "utt": f"sample {intent} utterance {j}"})
     massive = tmp_path / "en-US.jsonl"
@@ -344,6 +347,14 @@ def test_sample_massive_seed_and_per_intent_cap(tmp_path: Path) -> None:
     assert sum(1 for r in s1 if r["expected"] == "lights") == 50
     assert sum(1 for r in s1 if r["expected"] == NONE_OPTION) == 20
     assert all(r["id"] != "massive-iot_hue_lighton-tr-1" for r in s1)
+
+
+def test_reminders_are_told_from_alarms_and_the_calendar() -> None:
+    assert gold_skill_for_intent("alarm_set", "wake me at seven") == "alarms"
+    assert gold_skill_for_intent("alarm_set", "Remind me to call at seven") == "reminders"
+    assert gold_skill_for_intent("calendar_set", "remind me about the dentist") == "reminders"
+    assert gold_skill_for_intent("calendar_set", "add the dentist to my calendar") == NONE_OPTION
+    assert gold_skill_for_intent("qa_factoid", "who said remind me") == NONE_OPTION
 
 
 def test_record_resumable_and_enforces_size_limit(tmp_path: Path) -> None:
@@ -376,7 +387,7 @@ def test_record_replay_cli_and_scorecard_producer(tmp_path: Path, capsys: pytest
     massive.write_text(
         "\n".join([
             json.dumps({"id": "1", "partition": "test", "intent": "iot_hue_lighton", "utt": "turn on the porch light"}),
-            json.dumps({"id": "2", "partition": "test", "intent": "weather_query", "utt": "is it sunny outside"}),
+            json.dumps({"id": "2", "partition": "test", "intent": "datetime_query", "utt": "what day is it"}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -595,22 +606,22 @@ def test_record_without_flags_refreshes_missing_and_stale_in_place(
 
 
 def test_honest_reporting_scorecard_and_readme() -> None:
-    """Fault 5 & 6: honest output, scorecard value is skill_hits/skill_n (n=117), README links licence & MASSIVE."""
+    """Fault 5 & 6: honest output, scorecard value is skill_hits/skill_n (n=233), README links licence & MASSIVE."""
     summary = replay_recording(DEFAULT_RECORDING)
     report = format_report(summary, load_baseline(DEFAULT_BASELINE))
-    assert "26" in report and "283" in report and "70.8%" in report
-    assert "asked for a skill and got it" in report and "107/117" in report and "91.5%" in report
-    assert "a skill started that should not" in report and "0/283" in report
+    assert "42" in report and "267" in report and "53.4%" in report
+    assert "asked for a skill and got it" in report and "210/233" in report and "90.1%" in report
+    assert "a skill started that should not" in report and "0/267" in report
 
     res = produce_routing_accuracy(date="2027-01-05", commit=git_commit())
-    assert res.n == 117
-    assert res.value == round(107 / 117, 4)
-    assert "26" in res.limits and "283" in res.limits and "70.8%" in res.limits
-    assert "107" in res.limits and "117" in res.limits and "0" in res.limits
+    assert res.n == 233
+    assert res.value == round(210 / 233, 4)
+    assert "42" in res.limits and "267" in res.limits and "53.4%" in res.limits
+    assert "210" in res.limits and "233" in res.limits and "0" in res.limits
     validate_result(res.to_dict())
 
     readme = (Path(__file__).resolve().parents[1] / "evals" / "router_gate" / "README.md").read_text(encoding="utf-8")
     assert "https://creativecommons.org/licenses/by/4.0/" in readme
     assert "https://github.com/alexa/massive" in readme
-    assert "26" in readme and "283" in readme and "70.8" in readme
-    assert "107" in readme and "117" in readme and "91.5" in readme and "0 of 283" in readme
+    assert "42" in readme and "267" in readme and "53.4" in readme
+    assert "210" in readme and "233" in readme and "90.1" in readme and "0 of 267" in readme

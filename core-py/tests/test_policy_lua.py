@@ -26,6 +26,7 @@ if str(CORE_PY) not in sys.path:
 
 import endpoint  # noqa: E402
 from household import policy_engine as pe  # noqa: E402
+from onmysayso_tools.alarm_skills import RemindOthersFacts  # noqa: E402
 from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
 from household.decisions import (  # noqa: E402
@@ -441,6 +442,16 @@ def _media_room_facts() -> Any:
     return MediaRoomFacts(room_known=True, room_has_speaker=False, has_default_room=True, private_room=False, action_kind="start", single_speaker=False)
 
 
+def _announce_facts() -> Any:
+    from onmysayso_tools.announce_skill import AnnounceFacts
+
+    return AnnounceFacts(
+        speaker_profile="adult", speaker_guest=False, speaker_lowered=False, speaker_voice_known=True,
+        perhaps_the_tv=False, private_turn=False, asking_room="kitchen", target_room="office",
+        target_is_asking_room=False, target_scope="room", hour=12, minute=0, recent_count=0, text_chars=16,
+    )
+
+
 _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("turn_access", TurnAccessFacts(
         ceiling="shared", device_user=None, is_gateway=False, mode="normal", guest_hint=True,
@@ -492,6 +503,8 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("skill_choice", SkillChoiceFacts(reasons={"alpha": "own", "beta": "catalogue"}, order=("beta", "alpha"))),
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
+    ("announce", _announce_facts()),
+    ("remind_others", RemindOthersFacts("adult", lowered=False, guest=False, child=False, private_turn=False, perhaps_the_tv=False)),
 ]
 
 

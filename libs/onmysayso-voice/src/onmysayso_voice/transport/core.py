@@ -40,6 +40,8 @@ _CLOCK_DOMAIN = uuid.uuid4().hex  # one process lifetime, so restarts cannot be 
 HISTORY_TURNS = 3  # turns (question and answer) kept per ACCOUNT for the life of the call (never shared between accounts)
 REST_TTL_S = 90.0  # the part of a long reply held back for "go on" is forgotten after this long
 NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a short window needs no wake phrase
+# What is said instead when somebody who is not an adult would hear it too: no label, and nothing about an errand.
+NOTIFY_LEAST = {"timer": "A timer is done.", "alarm": "An alarm is ringing.", "reminder": "You have a reminder."}
 # A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
 ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
@@ -219,6 +221,7 @@ class _Talk:
     cut = False
     paused = False  # it fell silent for somebody once already
     announcement = False  # a due timer, not an answer: ``hold_replies`` leaves it alone
+    household = False  # a room-wide household announcement: keep text intact, open no follow-up window, treat no '?' as asked
 
 
 @dataclass(eq=False)
@@ -715,6 +718,8 @@ class VoiceCore:
         self._transport = transport
         if callable(set_sink := getattr(self._brain, "set_notify_sink", None)):
             set_sink(self._on_notify)  # the core announces a due timer: speak it into this call
+        if callable(set_room := getattr(self._brain, "set_household_notify_sink", None)):
+            set_room(self._on_household_notify)
         self._tell("ready")
         try:
             async for stream in transport.streams():
@@ -725,6 +730,8 @@ class VoiceCore:
         finally:
             if callable(set_sink := getattr(self._brain, "set_notify_sink", None)):
                 set_sink(None)
+            if callable(set_room := getattr(self._brain, "set_household_notify_sink", None)):
+                set_room(None)
             self._transport = None
             timer = self._cancel_game_timer(force=True)
             if timer is not None:
@@ -1561,23 +1568,31 @@ class VoiceCore:
             self._arm_game_timer(transport, who.identity)
         return "heard" if heard else "cut"
 
-    def _on_notify(self, account: str, kind: str, text: str, label: str | None, duration_s: int | None) -> None:
+    def _on_household_notify(self, account: str, text: str) -> None:
+        self._on_notify(account, "announcement", text, None, None, household=True)
+
+    def _on_notify(self, account: str, kind: str, text: str, label: str | None, duration_s: int | None,
+                   *, household: bool = False) -> None:
         """The core announced something outside a turn (a timer is due): speak it into the call. Called from the
         brain's reader, so it only schedules; the floor lock queues it behind a reply that is playing."""
         transport = self._transport
         if transport is None:
             return
-        task = asyncio.create_task(self._announce(transport, account, kind, text))
+        task = asyncio.create_task(self._announce(transport, account, kind, text, household=household))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
-    async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str) -> str:
+    async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str,
+                                 *, household: bool = False) -> str:
         """The core leaves the label out for a guest, child or unknown owner. Anyone else in the call who is not an adult
         also hears it, so a label (a private errand) is not read out to them either, nor what came of something that was asked for
         earlier. Judged at the moment of speaking, from
         the call's roster when the transport has one (a listener who has published no microphone is still in the room), and
-        an unknown participant counts as not an adult."""
-        least = "A timer is done." if kind == "timer" else "Something you asked me for earlier has ended."
+        an unknown participant counts as not an adult. Household announcements (``household=True``) were already cleared
+        for the room by the core's policy and never carry private errands."""
+        if household:
+            return text
+        least = NOTIFY_LEAST.get(kind, "Something you asked me for earlier has ended.")
         try:
             roster = await transport.roster()
         except asyncio.CancelledError:
@@ -1593,10 +1608,10 @@ class VoiceCore:
             return least
         return text
 
-    async def _announce(self, transport: Transport, account: str, kind: str, text: str) -> None:
+    async def _announce(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False) -> None:
         for wait in (*ANNOUNCE_RETRY_S, None):
             try:
-                await self._announce_once(transport, account, kind, text)
+                await self._announce_once(transport, account, kind, text, household=household)
                 return
             except Exception as e:  # noqa: BLE001 - an announcement must not end the call
                 if wait is None:
@@ -1605,15 +1620,17 @@ class VoiceCore:
                 log.warning("announcement failed kind=%s: %s; trying again in %g s", kind, type(e).__name__, wait)
             await asyncio.sleep(wait)  # without the floor: the call goes on meanwhile
 
-    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str) -> None:
+    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False) -> None:
         talk = _Talk()
         talk.announcement = True
+        talk.household = household
         async with self._floor:
             # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
             owner = self._speakers.get(account.lower())
             self._tell("announce", account)
-            heard = await self._speak(transport, await self._announcement_text(transport, account, kind, text), talk=talk)
-        if heard and owner is not None:
+            spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
+            heard = await self._speak(transport, spoken_text, talk=talk)
+        if heard and owner is not None and not household:
             self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)
         log.info("announcement spoken kind=%s heard=%s", kind, heard)
 
@@ -1685,7 +1702,9 @@ class VoiceCore:
         source, reply = (whole(), plain_speech(reply)) if pieces is None else (pieces, "")
         self._spoken_question = None
         # the offer to go on is a question we add, not one asked
-        self._spoken = spoken = _Spoken(talk or _Talk(), echo_words(reply), "?" in reply.removesuffix(OFFER))
+        self._spoken = spoken = _Spoken(
+            talk or _Talk(), echo_words(reply), False if (talk is not None and talk.household) else ("?" in reply.removesuffix(OFFER)),
+        )
         self._playing = True
         self._tell("speech", "start")
         self._play_start, self._play_s = None, 0.0

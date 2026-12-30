@@ -26,6 +26,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Itera
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,10 @@ from onmysayso_programs.types import ClockFn, ProgramLimits, WaitFn
 from onmysayso_protocol import messages as m
 from onmysayso_tools.agent import FILLERS, Agent
 from onmysayso_tools.announce import Announcer
+from onmysayso_tools.alarm_skills import handle_ringing
+from onmysayso_tools.announce_skill import (
+    ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts, AnnounceOutcome, AnnounceRateLimiter, normalize_room,
+)
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
@@ -64,7 +69,7 @@ from household.authority import (
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
-    MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
+    LOWERED_TO_RESTRICTED, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
     OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
 from household.forget import Asked, ForgetRequest, only_assumed
@@ -140,6 +145,52 @@ class _AssistantComponents:
     child: bool
 
 
+@dataclass(frozen=True)
+class _BrainAnnounceHost:
+    """Thin per-turn adapter connecting ``announce_skill`` to the scheduler, Lua policy, and rate limiter."""
+
+    _scheduler: PersistentTimerScheduler
+    _policy: PolicyDispatcher
+    _limiter: AnnounceRateLimiter
+    _asking_conn: Any
+    asking_device_id: str
+    _asker_owner: str
+    asking_room: str | None
+    speaker_profile: str
+    speaker_guest: bool
+    speaker_lowered: bool
+    speaker_voice_known: bool
+    sender_name: str | None
+    rate_key: str
+    perhaps_the_tv: bool
+    private_turn: bool
+    room_aliases: Mapping[str, str]
+    known_rooms: frozenset[str]
+    known_people: frozenset[str]
+    child_people: frozenset[str]
+
+    def decide(self, facts: AnnounceFacts) -> AnnounceOutcome:
+        return unwrap_decision(self._policy.decide(ANNOUNCE_DECISION, facts))
+
+    def recent_count(self, person: str) -> int:
+        return self._limiter.recent_count(person)
+
+    def record(self, person: str) -> None:
+        self._limiter.record(person)
+
+    def connected_clients(self, *, include_self: bool) -> list[tuple[str, Any, str, tuple[str | None, ...]]]:
+        return self._scheduler.connected_voice_clients(exclude_conn=None if include_self else self._asking_conn)
+
+    def known_connected_rooms(self) -> frozenset[str]:
+        return self._scheduler.known_rooms()
+
+    def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> bool:
+        return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner)
+
+    def now(self) -> datetime:
+        return datetime.now()
+
+
 class _AssistantAdapter:
     """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools`` (``.timers``, ``.c.ha``, ``._weather``, ``.home``, ``.programs``)."""
 
@@ -181,7 +232,10 @@ class _AssistantAdapter:
         offer_timeout_s: float = DEFAULT_OFFER_TIMEOUT_S,
         turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
         pending_before: ConfirmOffer | None = None, followup_rooms: tuple[str, ...] = (), last_speaker_room: str | None = None,
+        announce_host: Any = None, skill_extra: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
+        self.announce_host = announce_host
+        self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
         self.pending_offer: tuple[str, str, Any, str] | None = None
@@ -218,6 +272,10 @@ class _AssistantAdapter:
         self.recipe_cursors = recipe_cursors  # where this speaker is in a recipe the plain-request route read
         self.recipe_key = recipe_key if recipe_key is not None else RecipeKey("", "", "")
         self.room = room  # the voice room this turn came from (the default speaker), None off a voice call
+
+    def alarm_env(self) -> dict[str, object]:
+        """What a skill about clock times may know: the time, who lives here, and whether something rang here a moment ago."""
+        return {**self.timers.alarm_env(), "just_rang": self.ringing}
 
     def _weather(self) -> str:
         try:
@@ -887,6 +945,11 @@ class HouseholdAgent(Agent):
                         turn_log.note_tool(HOME_TOOL)
                     yield reply
                     return
+            # An alarm first: whoever says it. A short "stop" beside music is never sure to be a voice we know, and it must end.
+            if (ring_reply := handle_ringing(self.assistant, command)) is not None:
+                turn_log.route["tools"] = []
+                yield ring_reply
+                return
             # Nothing above was there to be stopped: a plain "stop" or "pause" is for what we play in this room.
             here = getattr(self.assistant, "quieter", None)
             stop_call = here.asked_here(getattr(self.assistant, "room", None), plain_words(command)) if here is not None and not busy else None
@@ -1599,20 +1662,32 @@ class HouseholdBrain:
             )
         self._began_silently: dict[str, float] = {}  # device -> when a turn there last ended in what is heard, without a word
         self._alerts: dict[str, float] = {}
-        self.timers = PersistentTimerScheduler(
+        self.timers = self._sched = PersistentTimerScheduler(
             cfg.state_dir / "timers.sqlite",
             time_scale=cfg.time_scale,
             mode=ann_mode,
             announcer=announcer,
             late_after_s=late_after_s,
             on_alert=lambda dev: self._alerts.__setitem__(dev, time.monotonic()),
+            on_ringing=self._ringing_changed,
+            tz_name=cfg.timezone,
         )
+        self._known_people: dict[str, str] = {
+            p.lower(): p
+            for d in cfg.devices
+            for p in ([d.user] if d.user else []) + [a.person for a in d.attested_accounts.values() if a.person]
+        }
 
         request_dir = cfg.state_dir / DIR_NAME
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
+        self._announce_limiter = AnnounceRateLimiter()
+        if self.announce_ha_only:
+            log.warning("household announcements: disabled (announce mode is ha_only)")
+        else:
+            log.info("household announcements: on")
         llm_timeout = max(1.0, cfg.turn_deadline_s + 1.0)
         self._llm_private_capable = endpoint_is_private_capable(cfg.llm)
         if not self._llm_private_capable:
@@ -1658,6 +1733,10 @@ class HouseholdBrain:
             quieter.room_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.room_decision, facts))
         self._media: MediaTool | None = quieter
         self._quieter = quieter
+        self._room_aliases: dict[str, str] = {
+            **(dict(quieter.config.aliases) if quieter is not None else {}),
+            **(dict(ann_cfg.room_aliases) if ann_cfg is not None else {}),
+        }
         self._quiet_pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="quiet") if quieter is not None else None
         )
@@ -1728,6 +1807,13 @@ class HouseholdBrain:
 
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
+        if self.announce_ha_only:
+            if ANNOUNCE_SKILL.name in self._skills:
+                self._skills = SkillRegistry([s for s in self._skills.all() if s.name != ANNOUNCE_SKILL.name])
+        elif ANNOUNCE_SKILL.name in dec.routes and ANNOUNCE_SKILL.name not in self._skills:  # it needs no router
+            base = SkillRegistry(self._skills.all())
+            base.register(ANNOUNCE_SKILL)
+            self._skills = base
         routes_str = ", ".join(dec.routes) if dec.routes else "none"
         if dec.router == "off":
             validate_skills(self._skills)
@@ -1754,6 +1840,8 @@ class HouseholdBrain:
             if dec.routes:
                 merged = SkillRegistry(self._skills.all())
                 for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+                    if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
+                        continue
                     if route.form is not None and route.name not in merged:
                         merged.register(route)
                 self._skills = merged
@@ -1764,6 +1852,8 @@ class HouseholdBrain:
         if dec.routes:
             merged = SkillRegistry(self._skills.all())
             for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+                if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
+                    continue
                 if route.name not in merged:
                     merged.register(route)
             self._skills = merged
@@ -2019,13 +2109,14 @@ class HouseholdBrain:
                     state.delivery_owner = owner
             if rec is not None and not rec.gateway and rec.user is None:
                 state.delivery_owner = DEVICE_OWNER
-        # A connection also hears the timers its own unattested turns set, whoever else it delivers for (F10).
+        # A connection also hears what its own unattested turns set, whoever else it delivers for (F10).
         # A smoke-check connection only ever hears what its own session asked for.
         await self.timers.register_connection(
             device.device_id,
             conn,
             owner=(lambda: session_owner) if smoke else (lambda: (self._delivery_owner(device, state), session_owner)),
             smoke=smoke,
+            room=room if isinstance(room := getattr(conn, "room", None), str) else None,
         )
 
     async def any_playing(self, players: list[str]) -> bool | None:
@@ -2134,7 +2225,16 @@ class HouseholdBrain:
         return bool(self._background.of(owner, state.session_id))
 
     def _plays_here(self, state: _ConnState) -> bool:
-        return self._quieter is not None and self._quieter.stop_here(getattr(state.conn, "room", None)) is not None
+        room = getattr(state.conn, "room", None)
+        if isinstance(room, str) and room and self._sched.is_ringing(state.device_id, room=room):
+            return True  # like what plays here, an alarm is anybody's to stop
+        return self._quieter is not None and self._quieter.stop_here(room) is not None
+
+    def _ringing_changed(self, device_id: str) -> None:
+        """Voice clients keep a bare "stop" to themselves unless something here is to be stopped: tell them (thread-safe)."""
+        if not self._sched.is_ringing(device_id):
+            self._alerts.pop(device_id, None)  # the next "stop" is about something else
+        self._notify_here()
 
     def _notify_here(self) -> None:
         self._push_soon(lambda: self._push_stoppable(None, None))
@@ -2537,7 +2637,54 @@ class HouseholdBrain:
         # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
-        device_timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel)
+        def _may_remind_others() -> bool:
+            from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, RemindOthersFacts
+            facts = RemindOthersFacts(
+                profile=decision.profile.value, lowered=decision.lowered, guest=decision.guest,
+                child=decision.child, private_turn=decision.private_turn, perhaps_the_tv=decision.perhaps_the_tv,
+            )
+            return bool(unwrap_decision(self._policy.decide(REMIND_OTHERS_DECISION, facts)).allowed)
+
+        device_timers = DeviceTimers(
+            self._sched, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel,
+            known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room,
+        )
+        gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
+        asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
+        voice_known = (
+            (_voice_recognized(gw_slot, voice, guest_hint=guest_hint) and bool(decision.person))
+            if gw_slot is not None
+            else (not decision.guest and bool(decision.person) and decision.profile is not ProfileName.UNKNOWN)
+        )
+        known_rooms = frozenset(
+            normalize_room(r)
+            for r in (*self._device_rooms.values(), *self._sched.known_rooms(), *self._room_aliases.keys(), *self._room_aliases.values(),
+                      *(self._quieter.config.speakers.keys() if self._quieter is not None else ()))
+            if r
+        )
+        recs, roster_p = self._records.values(), (self._roster.people if self._roster is not None else ())
+        people_rows = [
+            *((str(p.id), p.profile == "child") for p in roster_p),
+            *((a.person, a.ceiling == "child") for r in recs for a in r.attested_accounts.values()),
+            *((r.user, r.ceiling == "child") for r in recs if not r.gateway and r.user),
+        ]
+        known_people = frozenset(n.strip().lower() for n, _ in people_rows if n and n.strip())
+        child_people = frozenset(n.strip().lower() for n, is_c in people_rows if is_c and n and n.strip())
+        asker_owner = (
+            f"~unknown:{state.session_id}"
+            if (state.smoke or guest or not state.delivery_owner)
+            else state.delivery_owner
+        )
+        announce_host = None if self.announce_ha_only else _BrainAnnounceHost(
+            _scheduler=self._sched, _policy=self._policy, _limiter=self._announce_limiter,
+            _asking_conn=conn, asking_device_id=device.device_id, _asker_owner=asker_owner, asking_room=asking_room,
+            speaker_profile=ProfileName.UNKNOWN.value if (decision.profile is ProfileName.UNKNOWN or decision.access.reason == LOWERED_TO_RESTRICTED) else decision.profile.value,
+            speaker_guest=decision.guest, speaker_lowered=decision.lowered, speaker_voice_known=voice_known,
+            sender_name=decision.person if voice_known else None,
+            rate_key=str(mem_person) if mem_person is not None else (decision.person or asker_owner),
+            perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
+            room_aliases=self._room_aliases, known_rooms=known_rooms, known_people=known_people, child_people=child_people,
+        )
         assistant = _AssistantAdapter(
             timers=device_timers,
             ha=self._ha,
@@ -2560,7 +2707,9 @@ class HouseholdBrain:
             recipe_cursors=self._recipe_cursors,
             recipe_key=RecipeKey(device.device_id, acct or "-",
                                  decision.profile.value + ("+guest" if decision.guest else "")),
-            room=conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None,
+            room=asking_room,
+            announce_host=announce_host,
+            skill_extra={"announce": {"room_aliases": self._room_aliases, "known_rooms": known_rooms, "known_people": known_people, "child_people": child_people}},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
@@ -2583,7 +2732,7 @@ class HouseholdBrain:
             addressed_cfg=("on" if self._cfg.decisions.addressed == "log" and turn_source == "followup"
                            and time.monotonic() - self._began_silently.get(device.device_id, -math.inf) < BEGAN_SILENTLY_S else self._cfg.decisions.addressed,
                            self._cfg.decisions.addressed_wake_threshold, self._cfg.decisions.addressed_followup_threshold, self._cfg.decisions.addressed_run),
-            ringing=device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0,
+            ringing=device_timers.has_ringing() or (device.device_id in self._alerts and (time.monotonic() - self._alerts[device.device_id]) < 60.0),
             pending_before=pending_before,
             followup_rooms=() if read_offer_answer(text) == "no" or is_stop(text) else history.followup_rooms(),
             last_speaker_room=history.last_speaker_room(),
