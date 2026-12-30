@@ -87,6 +87,8 @@ class FakeHA(HaClient):
             if self._fail_states is not None:
                 raise self._fail_states
             return self._states
+        if method == "POST" and path == "/api/template":
+            return {}
         if self._fail_converse is not None:
             raise self._fail_converse
         return next(self._replies)
@@ -207,7 +209,7 @@ def test_run_retries_once_on_name_miss_and_never_more_than_once(miss_reply: dict
     tool = HomeTool(ha)
     tool.refresh()
     out = tool.run({"request": "what is the thermostat set to?"}, allow_locks=False)
-    posts = [b["text"] for m, _, b in ha.requests if m == "POST" and b is not None]
+    posts = [b["text"] for m, p, b in ha.requests if m == "POST" and p == "/api/conversation/process" and b is not None]
     assert posts == ["what is the thermostat set to?", "what is the Hallway Thermostat set to?"]
     assert out == "done: It is 68"
 
@@ -216,7 +218,7 @@ def test_run_retries_once_on_name_miss_and_never_more_than_once(miss_reply: dict
     tool2 = HomeTool(ha2)
     tool2.refresh()
     out2 = tool2.run({"request": "what is the thermostat set to"}, allow_locks=False)
-    posts2 = [b["text"] for m, _, b in ha2.requests if m == "POST" and b is not None]
+    posts2 = [b["text"] for m, p, b in ha2.requests if m == "POST" and p == "/api/conversation/process" and b is not None]
     assert len(posts2) == 2
     assert out2.startswith("failed:")
 
@@ -440,7 +442,7 @@ def test_refresh_screens_restricted_names_it_never_offers() -> None:
         assert tool.run({"request": request}, allow_locks=False).startswith("refused"), request
     for request in ("where is Alex", "where is Sam's phone"):
         assert tool.run({"request": request}, allow_locks=False, allow_people=False).startswith("refused"), request
-    assert [r for r in ha.requests if r[0] == "POST"] == []
+    assert [r for r in ha.requests if r[0] == "POST" and r[1] != "/api/template"] == []
     assert not tool.run({"request": "turn on the Alex lamp"}, allow_locks=False, allow_people=False).startswith("refused")
     assert tool.run({"request": "is Alex near the lamp"}, allow_locks=False, allow_people=False).startswith("refused")
     both = {"request": "turn on the Alex lamp and find Alex"}
@@ -454,7 +456,7 @@ def test_nothing_restricted_is_forwarded_before_the_names_are_known() -> None:
     tool = HomeTool(ha)
     assert tool.refresh() == 0
     assert tool.run({"request": "is Alex home"}, allow_locks=False, allow_people=False).startswith("refused")
-    assert [r for r in ha.requests if r[0] == "POST"] == []
+    assert [r for r in ha.requests if r[0] == "POST" and r[1] != "/api/template"] == []
     ha._fail_states = None
     assert not tool.run({"request": "turn on the office light"}, allow_locks=False).startswith("refused")
 

@@ -12,7 +12,7 @@ from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
-from onmysayso_voice.transport.wake_gate import WakeMatch, is_closer
+from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE, WakeMatch, asks_stop_or_pause, is_closer
 
 ADULT = Speaker("acct-adult", Tier.ADULT)
 TEEN = Speaker("acct-teen", Tier.TEEN)
@@ -1694,3 +1694,134 @@ def test_it_says_when_somebody_speaks_and_when_they_have_finished():
     assert [d for ev, d in events if ev == "hearing"] == ["start", "end"]
     assert events.index(("hearing", "end")) < events.index(("turn", "start"))
     assert not core.hears(ADULT.identity)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("stop", True),
+    ("pause", True),
+    ("stop the music", True),
+    ("pause the music", True),
+    ("stop it", True),
+    ("stop playing", True),
+    ("please pause my audiobook!", True),
+    ("okay, stop the song, thanks", True),
+    ("stop the music and turn off the lights", False),
+    ("stop listening", False),
+    ("play music", False),
+])
+def test_asks_stop_or_pause_uses_shared_plain_pattern(text, expected):
+    assert asks_stop_or_pause(text) is expected
+    assert (PLAIN_STOP_PAUSE.pattern.startswith("(stop|pause)"))
+
+
+@pytest.mark.parametrize("phrase,forwards", [
+    ("stop the music", True),
+    ("pause the music", True),
+    ("stop it", True),
+    ("stop playing", True),
+    ("stop the music and turn off the lights", False),
+    ("turn off the lights", False),
+])
+def test_while_playing_plain_stop_or_pause_phrases_pass_for_anybody(phrase, forwards):
+    brain = _RecordingFlagBrain({})
+    brain.plays_here = lambda: True
+    picker = _DetailedPicker(GUEST.identity, known_by=KnownBy("none", why="not_alike"), certain=False,
+                             ceiling=Tier.RESTRICTED, drops=True)
+    t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber(phrase), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        for s in (ADULT, TEEN, GUEST):
+            t.add_speaker(s)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        await speak(t, ADULT)
+        assert [text for _, text in brain.calls] == ([phrase] if forwards else [])
+        if forwards:
+            assert brain.seen[0][1] == "unknown"
+        else:
+            assert ("turn", "no_wake") in events
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("here", [False, True])
+@pytest.mark.parametrize("known_by,picked,picker_too_short", [
+    (KnownBy("session", ""), ADULT, True),
+])
+def test_short_stop_while_playing_still_ends_single_running_program(here, known_by, picked, picker_too_short):
+    brain = _RecordingFlagBrain({ADULT.identity: (False, True)})
+    if here:
+        brain.plays_here = lambda: True
+    picker = _DetailedPicker(picked.identity, known_by=known_by, certain=False,
+                             ceiling=Tier.RESTRICTED, drops=True, too_short=picker_too_short)
+    t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        for s in (ADULT, TEEN, GUEST):
+            t.add_speaker(s)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert brain.calls == [(ADULT.identity, "stop")]
+        assert brain.seen[0][1] == "unknown"
+        assert picker.discards == 1 and picker.commits == 0
+        assert ADULT.identity not in core._rest
+        assert not gate.window_open(ADULT.identity)
+
+    run(drive(core, t, script))
+
+
+def test_short_stop_while_playing_with_two_programs_does_not_guess():
+    brain = _RecordingFlagBrain({ADULT.identity: (False, True), TEEN.identity: (False, True)})
+    picker = _DetailedPicker(GUEST.identity, known_by=KnownBy("none", "too_short"), certain=False,
+                             ceiling=Tier.RESTRICTED, drops=True)
+    t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+    events: list[tuple[str, str]] = []
+    core._on_event = lambda ev, detail: events.append((ev, detail))
+
+    async def script():
+        for s in (ADULT, TEEN, GUEST):
+            t.add_speaker(s)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
+        await speak(t, ADULT)
+        assert brain.calls == []
+        assert ADULT.identity not in core._rest
+        assert not gate.window_open(ADULT.identity)
+        assert ("turn", "no_wake") in events
+
+    run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("here", [False, True])
+def test_somebody_elses_short_stop_while_playing_does_not_end_the_program(here):
+    brain = _RecordingFlagBrain({ADULT.identity: (False, True)})
+    if here:
+        brain.plays_here = lambda: True
+    picker = _DetailedPicker(GUEST.identity, known_by=KnownBy("none", "too_short"), certain=False,
+                             ceiling=Tier.RESTRICTED, drops=True)
+    t, tts, gate = FakeTransport(), StubSynthesizer(), WakeGate(mode="wake_word", idle_s=30.0)
+    core = VoiceCore(transcriber=StubTranscriber("stop"), synthesizer=tts, brain=brain, guard_s=0,
+                     wake_gate=gate, person_picker=picker)
+
+    async def script():
+        for s in (ADULT, TEEN, GUEST):
+            t.add_speaker(s)
+        await asyncio.sleep(0.05)
+        gate.open_window(ADULT.identity, 30.0)
+        await speak(t, ADULT)
+        # With our own music on, the word goes on to stop the music, as an unknown voice; without it, nothing hears it.
+        assert len(brain.calls) == (1 if here else 0)
+        assert all(voice == "unknown" for _, voice, *_ in brain.seen)
+
+    run(drive(core, t, script))

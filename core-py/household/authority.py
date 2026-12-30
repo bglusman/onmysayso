@@ -79,6 +79,9 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
             speaker_person=None,
             speaker_ceiling="unknown",
             speaker_caps=0,
+            playing=False,
+            turn_source=None,
+            voice_recognized=False,
         ),
     )
     return to_turn_access(unwrap_decision(result))
@@ -355,6 +358,8 @@ def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None =
         return "refused: this skill is not available to guests"
     if not skill.allow_child and decision.child:
         return "refused: this skill is not available on a child turn"
+    if skill.changes and decision.perhaps_the_tv:  # whatever right it names: that voice changes nothing
+        return f"refused: {skill.name} is not permitted for this turn"
     required = skill.cap | TOOL_CAP.get(skill.name, Cap.NONE)
     if skill.tool is not None:
         required |= TOOL_CAP.get(skill.tool, Cap.LOCKS)

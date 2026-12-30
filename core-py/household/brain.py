@@ -319,6 +319,13 @@ class _ConnState:
     device: Device | None = None
 
 
+def _voice_recognized(slot: SlotView, voice: m.SpeakerVoice | None, *, guest_hint: bool) -> bool:
+    """True only when this turn's voice matched an enrolled profile for an identified slot."""
+    if guest_hint or slot.state is not SlotState.IDENTIFIED or voice is None or slot.ceiling == "unknown":
+        return False
+    return voice.how == "voice"
+
+
 def _speaker_limit(hint: str | None) -> str | None:
     return hint if hint in m.SPEAKER_LIMITS else None
 
@@ -2046,6 +2053,7 @@ class HouseholdBrain:
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
         turn_source: str | None = None,
+        playing: bool | None = None,
     ) -> AsyncIterator[str]:
         """Run one household turn in a worker thread, streaming deltas within ``turn_deadline_s``."""
         request_started = time.perf_counter()
@@ -2078,9 +2086,14 @@ class HouseholdBrain:
             def still_valid() -> bool:
                 return slot_valid() and (not acct or self._demotions.generation(device.device_id, acct) == generation)
             guest_hint = privacy_hint == "guest"
+            limit = _speaker_limit(privacy_hint)
+            voice = speaker.voice if speaker is not None else None
+            is_playing = playing is True
+            voice_ok = _voice_recognized(slot_view, voice, guest_hint=guest_hint)
             decision = decide_turn(
                 ceiling=ceiling, user=None, mode=mode, guest_hint=guest_hint, speaker=slot_view,
-                limit=_speaker_limit(privacy_hint), dispatcher=self._policy,
+                limit=limit, playing=is_playing, turn_source=turn_source, voice_recognized=voice_ok,
+                dispatcher=self._policy,
             )
             log.info(
                 "gateway turn=%s acct=%s basis=%s profile=%s",
@@ -2292,8 +2305,16 @@ class HouseholdBrain:
                 if not still_valid():
                     return None
                 slot = state.gateway.view_for(acct) if state.gateway is not None else None
-                return decide_turn(ceiling=ceiling, user=user if slot is None else None, mode="normal", guest_hint=guest_hint,
-                                   speaker=slot, limit=_speaker_limit(privacy_hint), dispatcher=self._policy)
+                limit = _speaker_limit(privacy_hint)
+                gw = slot is not None
+                return decide_turn(
+                    ceiling=ceiling, user=user if slot is None else None, mode="normal", guest_hint=guest_hint,
+                    speaker=slot, limit=limit,
+                    playing=playing is True if gw else False,
+                    turn_source=turn_source if gw else None,
+                    voice_recognized=_voice_recognized(slot, voice, guest_hint=guest_hint) if slot is not None else False,
+                    dispatcher=self._policy,
+                )
 
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
                                            asked=text, assistant=assistant_later, decide=decide_now)
@@ -2518,7 +2539,8 @@ class HouseholdBrain:
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
                                         tools=route["tools"], via=route["via"],
-                                        **({"addressed": addr_rec} if addr_rec is not None else {}))
+                                        **({"addressed": addr_rec} if addr_rec is not None else {}),
+                                        **({"playing": playing} if playing is not None else {}))
             state.active_program_keys.discard(prog_key)
             self.timers.set_waiting_on_tool(device.device_id, conn, waiting=False)
             # Cut short after "Turning it off." and before what became of it was heard: the next answer must know.

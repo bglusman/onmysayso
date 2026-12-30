@@ -41,7 +41,7 @@ _KEYS = {
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
                   "barge_in", "barge_in_ms", "barge_in_min_words",
                   "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
-    "while_playing": {"sources", "behavior", "linger_s", "ignore_unknown"},
+    "while_playing": None,  # checked by ``playback_settings``
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
 
@@ -168,8 +168,6 @@ def parse_config(raw: dict[str, Any]) -> Config:
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
     turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
     playback = playback_settings(t["while_playing"], errors, people="people" in raw)
-    if playback.ignore_unknown and "people" not in raw:
-        errors.append("[while_playing] ignore_unknown needs [people]: without it no voice is recognized")
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
         words[key] = number(reply, key, f"[reply] {key}", default, int, errors, positive=True)

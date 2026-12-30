@@ -33,7 +33,7 @@ from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER,
                                                      early_sentence, is_continue, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
-from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, says_stop
+from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, asks_stop_or_pause, says_stop
 
 log = logging.getLogger("onmysayso_voice.transport")
 _CLOCK_DOMAIN = uuid.uuid4().hex  # one process lifetime, so restarts cannot be mixed in reports
@@ -1335,20 +1335,32 @@ class VoiceCore:
             room_flagged or any(flagged(s.identity) for k, s in self._speakers.items() if k != room_who.identity.lower())
         )
         picked_who = room_who
+        sure = False
+        too_short = False
+        pick_finished = False
         if maybe_stop and self._person_picker is not None and (any_flagged or here):
             picked_who, known, dropped = await self._pick_person(utt, text, defer=True)
             picked = True
+            too_short = known is not None and (
+                (known.how == "none" and known.why == "too_short")
+                or (known.how == "session" and bool(getattr(self._person_picker, "too_short", False))
+                    and len(program_speakers) == 1 and picked_who.identity == program_speakers[0].identity)
+            )
             if dropped:
                 self._finish_pick(keep=False)
-                self._gate.close_window(room_who.identity)
-                self._rest.pop(room_who.identity, None)
-                return "no_wake"  # not answered, not stored: window closed and held rest dropped
-        sure = picked and judged_from_turn(self._person_picker, known)
-        too_short = picked and known is not None and (
-            (known.how == "none" and known.why == "too_short")
-            or (known.how == "session" and bool(getattr(self._person_picker, "too_short", False))
-                and len(program_speakers) == 1 and picked_who.identity == program_speakers[0].identity)
-        )
+                pick_finished = True
+                # Only a "stop" that counts as the speaker's own ends their program: any other may be a guest, or the television.
+                too_short = too_short and known is not None and known.how == "session"
+                if too_short and len(program_speakers) == 1:
+                    pass  # a short "stop" still ends the single running program, with restricted rights
+                elif not here:
+                    self._gate.close_window(room_who.identity)
+                    self._rest.pop(room_who.identity, None)
+                    return "no_wake"  # not answered, not stored: window closed and held rest dropped
+                else:
+                    picked_who, known = replace(room_who, ceiling=Tier.RESTRICTED), None
+            else:
+                sure = judged_from_turn(self._person_picker, known)
         forward_who = picked_who
         if not maybe_stop:
             stop_core = False
@@ -1400,13 +1412,16 @@ class VoiceCore:
             self._rest.pop(room_who.identity, None)
         text = verdict.text
         if picked:
-            self._finish_pick(keep=True)
+            if not pick_finished:
+                self._finish_pick(keep=True)
             who = forward_who
             self._hand_over(room_who, who)
         elif self._person_picker is not None:
             who, known, dropped = await self._pick_person(utt, text)
             if dropped:
-                return "no_wake"  # not answered, not stored: as talk that was not for the assistant
+                if not (here and asks_stop_or_pause(text)):
+                    return "no_wake"  # not answered, not stored: as talk that was not for the assistant
+                who, known = replace(room_who, ceiling=Tier.RESTRICTED), None
             self._hand_over(room_who, who)
         if stop_core:
             self._gate.close_window(room_who.identity)

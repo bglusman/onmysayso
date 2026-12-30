@@ -284,6 +284,7 @@ class TurnStart:
     listening_mode: str | None = None  # gateway voice clients: the mode the call is in now (``always`` | ``wake_word``)
     reply_max_words: int | None = None  # voice clients: the most words the reply may take to speak (a ceiling, never a goal)
     turn_source: str | None = None  # voice clients: ``wake`` (after wake word/button) | ``followup`` (open listen window)
+    playing: bool | None = None  # voice clients: True while a source of ``[while_playing]`` is playing, False when none
     type: str = "turn.start"
 
 
@@ -477,7 +478,8 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                "speaker": _opt(_speaker),
                                "listening_mode": _opt(_enum("listening_mode", LISTENING_MODES)),
                                "reply_max_words": _opt(_int("reply_max_words", 5, 2000)),
-                               "turn_source": _opt(_enum("turn_source", TURN_SOURCES))}),
+                               "turn_source": _opt(_enum("turn_source", TURN_SOURCES)),
+                               "playing": _opt(_bool("playing"))}),
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
     "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),

@@ -583,7 +583,7 @@ class SceneRig:
                 from onmysayso_voice.speakerid.picker import SavedVoices
                 picker = SavedVoices(cfg.people.profiles, cfg.people.accounts, cfg.people.unknown, maker)
             picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   playback_mode=lambda: self.playback.mode,
                                    turn_source=lambda: self.transport.turn_source)
         self.picker = picker
         self.brain_for_core = brain_for_core
@@ -1479,33 +1479,26 @@ async def test_scene_e_introduction_then_silence_prompts_again_and_listens(
 # ============================================================================
 
 
-@pytest.mark.parametrize("ignore_unknown", [True, False])
 @pytest.mark.parametrize("barge_in", [False, True])
 async def test_scene_f_tv_playing_careful_mode(
-    tmp_path: Path, ignore_unknown: bool, barge_in: bool,
+    tmp_path: Path, barge_in: bool,
 ) -> None:
     rig = make_rig(
         tmp_path,
         stt_texts=["turn on the office light", "what time is it"],
         barge_in=barge_in,
         listen_s=0.7,
-        while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": ignore_unknown},
+        while_playing={"sources": ["media_player.den"], "behavior": "careful"},
     )
     await rig.start()
     try:
         rig.playback_heard(True)
 
-        # 1. Unknown voice wakes while TV plays.
+        # 1. Unknown voice wakes while TV plays: always ignored.
         await rig.speak(Step("stranger", "turn on the office light", wake=True, seconds=1.6))
-        if ignore_unknown:
-            await wait_idle(rig, 3.0)
-            assert rig.llm.user_texts == []
-            assert rig.tts.said == []
-        else:
-            await until(lambda: len(rig.tts.said) == 1, 4.0)
-            await wait_idle(rig, 3.0)
-            assert rig.bridge.turns[-1]["account"] == UNKNOWN
-            assert rig.bridge.turns[-1]["limit"] == "restricted"
+        await wait_idle(rig, 3.0)
+        assert rig.llm.user_texts == []
+        assert rig.tts.said == []
 
         # 2. Known adult wakes while TV plays: answered, NO follow-up listening.
         runs_before = rig.dev.runs
@@ -1557,11 +1550,6 @@ async def test_scene_f_tv_playing_button_mode_blocks_wake_allows_button(tmp_path
         await rig.stop()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=_ShortStrangerAnswered,
-    reason="With while_playing and ignore_unknown=True, a short (1.5 s) stranger with 0.00 voice match right after an adult is still answered under the adult's account at restricted rights instead of being ignored.",
-)
 async def test_scene_f_tv_playing_short_stranger_after_adult_is_ignored(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,

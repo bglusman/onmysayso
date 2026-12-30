@@ -106,7 +106,6 @@ class EveningConfig:
     conversation_max_s: float = 300.0  # 0.05 | 300.0
     listen_s: float = 0.45  # 0.35 | 0.50
     while_playing: str = "off"  # "off" | "careful" | "button"
-    ignore_unknown: bool = True
     still_learning: bool = False
     enroll_pip: bool = False
     enroll_robin: bool = False
@@ -312,7 +311,6 @@ class EveningRig:
                 "sources": ["media_player.den"],
                 "behavior": ecfg.while_playing,
                 "linger_s": 0.1,
-                "ignore_unknown": ecfg.ignore_unknown,
             }
         self.cfg: Config = config(**sections)
 
@@ -380,7 +378,7 @@ class EveningRig:
             else:
                 picker = SavedVoices(self.cfg.people.profiles, self.cfg.people.accounts, self.cfg.people.unknown, maker)
             picker = CeilingPicker(picker, self.cfg.people, private=self.cfg.private, unknown_ceiling=self.cfg.unknown_ceiling,
-                                   ignore_unknown=self.cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   playback_mode=lambda: self.playback.mode,
                                    turn_source=lambda: self.transport.turn_source)
         self.picker = picker
         self.brain_for_core = brain_for_core
@@ -507,7 +505,6 @@ def generate_evening(seed: int, *, steps: int = DEFAULT_STEPS) -> Evening:
         conversation_max_s=rng.choice([0.05, 300.0, 300.0]),
         listen_s=rng.choice([0.35, 0.50]),
         while_playing=while_playing,
-        ignore_unknown=rng.choice([False, True]) if while_playing != "off" else True,
         still_learning=rng.choice([False, True]),
         enroll_pip=rng.choice([False, True]),
         enroll_robin=rng.choice([False, True]),
@@ -1212,16 +1209,7 @@ def _seed_list() -> list[int]:
 
 
 # Seeds whose failures match known strict xfails already documented in test_scenes.py.
-KNOWN_XFAIL_SEEDS: dict[int, tuple[str, str]] = {
-    4: (
-        "question_listens",
-        "Known test_scenes.py xfail (scene b): tiny conversation_max_s closes the mic right after asking a question.",
-    ),
-    5: (
-        "timer_stoppable",
-        "Known test_scenes.py xfail (scene c): while the TV plays in careful mode, a ringing timer never opens the mic for 'stop'.",
-    ),
-}
+KNOWN_XFAIL_SEEDS: dict[int, tuple[str, str]] = {}
 
 
 def _params() -> list[Any]:

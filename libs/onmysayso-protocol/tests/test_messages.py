@@ -272,3 +272,15 @@ def test_only_those_three_kinds_of_entity_may_be_watched():
         assert m.WATCHABLE.fullmatch(good)
     for bad in ("sensor.front_door_battery", "media_player.den/x", "media_player.den\n", "binary_sensor.x_playing_extra"):
         assert not m.WATCHABLE.fullmatch(bad)
+
+
+def test_turn_start_playing_round_trips_and_requires_bool():
+    for val in (True, False):
+        turn = m.TurnStart("t1", "text", text="turn off all the lights", playing=val)
+        assert m.parse_client(m.encode(turn)) == turn
+    omitted = m.parse_client('{"type":"turn.start","turn_id":"t1","input":"text","text":"hi"}')
+    assert omitted.playing is None
+    assert "playing" not in m.encode(omitted)
+    for bad in ('"yes"', '1', '0', '{}'):
+        with pytest.raises(m.ProtocolError):
+            m.parse_client(f'{{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","playing":{bad}}}')

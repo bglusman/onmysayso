@@ -194,7 +194,7 @@ class CeilingPicker:
     accepts_defer = True
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
-                 ignore_unknown: bool = False, playback_mode: Callable[[], str] = lambda: "off",
+                 playback_mode: Callable[[], str] = lambda: "off",
                  turn_source: Callable[[], TurnSource]) -> None:
         self._playback_mode = playback_mode
         self._turn_source = turn_source
@@ -203,7 +203,6 @@ class CeilingPicker:
         self._people = people
         self._private = private
         self._unknown_ceiling = unknown_ceiling
-        self._ignore_unknown = ignore_unknown
         self._roles: dict[str, Role] = {}
         self.ceiling: Tier | None = None
 
@@ -245,9 +244,8 @@ class CeilingPicker:
             judged = judged_from_turn(self._inner, known)
             if not (recognized and judged):  # never more than before: somebody known to be a child stays one
                 self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))
-                # Only a voice nobody is: somebody recognized a moment ago who says "pause" is still answered, with less.
                 # Only an explicit TurnSource.BUTTON is exempt (never WakeGate's "engaged" or a bare string/typo).
-                self.drop = self._ignore_unknown and not recognized and self._turn_source() is not TurnSource.BUTTON
+                self.drop = self._turn_source() is not TurnSource.BUTTON
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
         return account

@@ -35,6 +35,7 @@ from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
 from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
+from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ def _ma_name(query: str) -> str | None:
 
 
 # A stop or a pause that can only be about what plays. Anything more in the sentence is for the model.
-_PLAIN = re.compile(r"(stop|pause)(?: (?:it|that|playing(?: it| that)?|(?:playing )?(?:the |this |my )?(?:music|song|track|book|audiobook|playback)))?")
+_PLAIN = PLAIN_STOP_PAUSE
 
 
 # What this tool does is heard when it works: "One moment" before it would only be in the way, unless it takes really long.

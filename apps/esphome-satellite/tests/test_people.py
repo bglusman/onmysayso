@@ -651,17 +651,16 @@ async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_p
     assert brain.access[0].person == KID and brain.access[0].profile != "adult"
 
 
-@pytest.mark.parametrize(("how", "plays", "ignore", "ceiling", "drop"), [
-    ("session", False, False, Tier.ADULT, False),
-    ("session", True, False, Tier.RESTRICTED, False),
-    ("voice", True, True, Tier.ADULT, False),
-    ("session", True, True, Tier.RESTRICTED, False),
-    ("none", True, True, Tier.RESTRICTED, True),
-    ("none", False, True, Tier.RESTRICTED, False),
+@pytest.mark.parametrize(("how", "plays", "ceiling", "drop"), [
+    ("session", False, Tier.ADULT, False),
+    ("voice", True, Tier.ADULT, False),
+    ("session", True, Tier.RESTRICTED, True),
+    ("none", True, Tier.RESTRICTED, True),
+    ("none", False, Tier.RESTRICTED, False),
 ])
-async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path, how, plays, ignore, ceiling, drop):
+async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path, how, plays, ceiling, drop):
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
-                 while_playing={"sources": ["media_player.den"], "ignore_unknown": ignore})
+                 while_playing={"sources": ["media_player.den"]})
 
     class Says:
         known_by, certain = KnownBy(how), how == "voice"
@@ -671,15 +670,16 @@ async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path,
 
     assert cfg.people is not None
     picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful" if plays else "off",
+                           playback_mode=lambda: "careful" if plays else "off",
                            turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert (picker.ceiling, picker.drop) == (ceiling, drop)
 
 
-def test_ignoring_unknown_voices_needs_people():
-    with pytest.raises(ConfigError, match="ignore_unknown needs"):
-        config(while_playing={"sources": ["media_player.den"], "ignore_unknown": True})
+def test_ignore_unknown_is_refused_with_a_message_to_delete_the_line():
+    for extra in ({}, PEOPLE):
+        with pytest.raises(ConfigError, match="ignore_unknown.*delete"):
+            config(**extra, while_playing={"sources": ["media_player.den"], "behavior": "button", "ignore_unknown": True})
 
 
 async def test_a_dropped_turn_is_not_answered(tmp_path, monkeypatch):
@@ -690,7 +690,7 @@ async def test_a_dropped_turn_is_not_answered(tmp_path, monkeypatch):
     store.save(tmp_path / "v.npz")
     dev, brain = FakeDevice(), Brain()
     sections = {"people": PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")},
-                "while_playing": {"sources": ["media_player.den"], "ignore_unknown": True}}
+                "while_playing": {"sources": ["media_player.den"]}}
     async with running(dev, Stt("open it"), brain=brain, **sections) as s:
         s._playback_heard(True)
         await dev.wake()
@@ -705,13 +705,13 @@ async def test_a_dropped_turn_is_not_answered(tmp_path, monkeypatch):
     (TurnSource.BUTTON, False),
     (TurnSource.WAKE, True),
     (TurnSource.FOLLOWUP, True),
-    ("engaged", True),  # overloaded WakeGate value must NOT bypass ignore_unknown
+    ("engaged", True),  # overloaded WakeGate value must NOT bypass unrecognized-voice drop
     ("button", True),   # bare string (not TurnSource enum) fails closed
     ("buton", True),    # typo fails closed
 ])
-async def test_a_button_press_is_never_dropped_by_ignore_unknown_but_keeps_restricted_rights(tmp_path, mode, source, drop):
+async def test_a_button_press_is_never_dropped_while_playing_but_keeps_restricted_rights(tmp_path, mode, source, drop):
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
-                 while_playing={"sources": ["media_player.den"], "behavior": mode, "ignore_unknown": True})
+                 while_playing={"sources": ["media_player.den"], "behavior": mode})
 
     class Unknown:
         known_by, certain = KnownBy("none"), False
@@ -721,7 +721,7 @@ async def test_a_button_press_is_never_dropped_by_ignore_unknown_but_keeps_restr
 
     assert cfg.people is not None
     picker = CeilingPicker(Unknown(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: mode,
+                           playback_mode=lambda: mode,
                            turn_source=lambda: source)  # type: ignore[arg-type,return-value]
     await picker.pick(b"")
     assert picker.drop is drop
@@ -757,7 +757,7 @@ async def test_a_button_press_from_an_unknown_voice_is_answered_in_button_mode_w
     dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
     brain, tts = Brain(reply="It is noon."), Tts()
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz")},
-                 while_playing={"sources": ["media_player.den"], "behavior": "button", "ignore_unknown": True})
+                 while_playing={"sources": ["media_player.den"], "behavior": "button"})
 
     with caplog.at_level(logging.WARNING, logger="esphome_satellite.session"):
         s = sat_session.Session(cfg, stt=Stt("what time is it"), tts=tts, brain=brain,
@@ -793,7 +793,7 @@ async def test_follow_up_after_button_press_is_ordinary_again(tmp_path, monkeypa
     dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
     brain, tts = Brain(reply="It is noon."), Tts()
     cfg = config(people={"profiles": str(tmp_path / "v.npz"), "unknown": SOMEONE, "accounts": {"alex": ALEX}},
-                 while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": True},
+                 while_playing={"sources": ["media_player.den"], "behavior": "careful"},
                  listening={"listen_s": 2.0, "barge_in": barge_in})
     started_second = asyncio.Event()
     release_second = asyncio.Event()
@@ -849,7 +849,7 @@ async def test_tv_wake_turn_is_still_dropped_if_button_is_pressed_while_it_is_ju
     dev = SceneDevice(srv, speed=40.0, wake_words=["okay_nabu"])
     brain, tts = Brain(reply="It is noon."), Tts()
     cfg = config(people={"profiles": str(tmp_path / "v.npz"), "unknown": SOMEONE, "accounts": {"alex": ALEX}},
-                 while_playing={"sources": ["media_player.den"], "behavior": "careful", "ignore_unknown": True},
+                 while_playing={"sources": ["media_player.den"], "behavior": "careful"},
                  listening={"listen_s": 2.0})
     in_stt = asyncio.Event()
     release_stt = asyncio.Event()
@@ -899,7 +899,7 @@ async def test_while_something_plays_a_childs_rights_are_never_widened(tmp_path)
 
     assert cfg.people is not None
     picker = CeilingPicker(Says(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful",
+                           playback_mode=lambda: "careful",
                            turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
@@ -916,7 +916,7 @@ async def test_while_something_plays_a_voice_joined_from_several_does_not_count(
 
     assert cfg.people is not None
     picker = CeilingPicker(Joined(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful",
+                           playback_mode=lambda: "careful",
                            turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
@@ -931,7 +931,7 @@ async def test_while_something_plays_missing_known_by_fails_closed(tmp_path):
 
     assert cfg.people is not None
     picker = CeilingPicker(NoKnownBy(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                           ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: "careful", turn_source=lambda: TurnSource.WAKE)
+                           playback_mode=lambda: "careful", turn_source=lambda: TurnSource.WAKE)
     await picker.pick(b"")
     assert picker.ceiling == Tier.RESTRICTED
 
@@ -940,10 +940,15 @@ def test_the_recording_picker_passes_on_whether_the_voice_was_certain():
     assert RecordingPicker(Picker(ALEX), Recorder.__new__(Recorder)).certain is True
 
 
-def test_with_people_an_unrecognized_voice_is_ignored_while_something_plays_unless_the_file_says_not():
-    assert config(**PEOPLE, while_playing={"sources": ["media_player.den"]}).playback.ignore_unknown is True
-    off = config(**PEOPLE, while_playing={"sources": ["media_player.den"], "ignore_unknown": False})
-    assert off.playback.ignore_unknown is False
+def test_room_without_people_must_use_button_when_sources_set():
+    for kind in ("private", "shared"):
+        with pytest.raises(ConfigError, match="careful.*\\[people\\].*button"):
+            config(room={"kind": kind}, while_playing={"sources": ["media_player.den"]})
+        with pytest.raises(ConfigError, match="careful.*\\[people\\].*button"):
+            config(room={"kind": kind}, while_playing={"sources": ["media_player.den"], "behavior": "careful"})
+        with pytest.raises(ConfigError, match="off.*\\[people\\].*button"):
+            config(room={"kind": kind}, while_playing={"sources": ["media_player.den"], "behavior": "off"})
+        assert config(room={"kind": kind}, while_playing={"sources": ["media_player.den"], "behavior": "button"}).playback.behavior == "button"
 
 
 @pytest.mark.parametrize(("kind", "how", "nearest", "alike", "ceiling"), [

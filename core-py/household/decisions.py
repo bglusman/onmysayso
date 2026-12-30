@@ -22,6 +22,8 @@ from household.gateway import SlotState
 LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
+PLAYING_UNRECOGNIZED = "playing_unrecognized"  # a source plays here and nobody we know spoke: it may be the television
+
 T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
@@ -68,6 +70,9 @@ class TurnAccessFacts:
     speaker_person: str | None
     speaker_ceiling: str
     speaker_caps: int
+    playing: bool
+    turn_source: str | None
+    voice_recognized: bool
 
 
 class PrivateWarningKind(enum.StrEnum):
@@ -427,6 +432,15 @@ def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutc
             guest_hint=facts.guest_hint or facts.limit is not None,
         )
 
+    if facts.playing and facts.turn_source in ("wake", "followup") and not facts.voice_recognized:
+        access = TurnAccess(
+            profile=ProfileName.UNKNOWN.value,
+            caps=access.caps & Cap.LOCAL_ANSWER,
+            device_profile=DeviceProfile.CHILD,
+            basis=PLAYING_UNRECOGNIZED,
+            person=None,
+            reason=PLAYING_UNRECOGNIZED,
+        )
     outcome = TurnAccessOutcome(
         profile=access.profile,
         caps=access.caps.value,

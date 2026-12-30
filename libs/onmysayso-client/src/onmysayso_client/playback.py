@@ -22,10 +22,11 @@ class PlaybackSettings:
     sources: tuple[str, ...] = ()  # everything this device can hear: any one playing turns it on
     behavior: str = "careful"  # careful: no listening again, and only this very turn's voice counts. button: no wake words
     linger_s: float = LINGER_S
-    ignore_unknown: bool = False  # while on, a voice that is not recognized gets no answer (needs voice recognition)
 
 
 def playback_settings(section: dict[str, Any], errors: list[str], *, people: bool = False) -> PlaybackSettings:
+    if "ignore_unknown" in section:
+        errors.append("[while_playing] ignore_unknown was removed: delete the line (an unrecognized voice is always ignored while a source plays)")
     if unknown := sorted(set(section) - {"sources", "behavior", "linger_s", "ignore_unknown"}):
         errors.append(f"[while_playing] unknown setting(s): {', '.join(unknown)}")
     sources = section.get("sources", [])
@@ -40,15 +41,13 @@ def playback_settings(section: dict[str, Any], errors: list[str], *, people: boo
     if behavior not in MODES:
         errors.append(f"[while_playing] behavior must be one of {', '.join(MODES)}")
         behavior = "careful"
+    elif sources and not people and behavior != "button":
+        errors.append(f'[while_playing] behavior = "{behavior}" needs [people]: a room without voice profiles cannot tell a person from a television, so set behavior = "button"')
     linger = section.get("linger_s", LINGER_S)
     if isinstance(linger, bool) or not isinstance(linger, (int, float)) or not 0 <= linger <= 3600:
         errors.append("[while_playing] linger_s must be between 0 and 3600")
         linger = LINGER_S
-    ignore = section.get("ignore_unknown", people)  # on wherever voices are told apart, unless the file says not
-    if not isinstance(ignore, bool):
-        errors.append("[while_playing] ignore_unknown must be true or false")
-        ignore = people
-    return PlaybackSettings(tuple(sources), str(behavior), float(linger), ignore)
+    return PlaybackSettings(tuple(sources), str(behavior), float(linger))
 
 
 class PlaybackMode:
@@ -64,7 +63,10 @@ class PlaybackMode:
         self._on = on
 
     @property
+    def active(self) -> bool:
+        """Whether any source in ``sources`` is playing now (or within ``linger_s``), regardless of ``behavior``."""
+        return bool(self.settings.sources) and (self._on or self._clock() < self._until)
+
+    @property
     def mode(self) -> str:
-        if not self.settings.sources or not (self._on or self._clock() < self._until):
-            return "off"
-        return self.settings.behavior
+        return self.settings.behavior if self.active else "off"

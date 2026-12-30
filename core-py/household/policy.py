@@ -16,6 +16,7 @@ from onmysayso_voice.speakerid.access import Cap, TurnAccess
 
 from household.authority import ProfileName
 from household.decisions import (
+    PLAYING_UNRECOGNIZED,
     HostedAllowedFacts,
     TurnAccessFacts,
     apply_own_memory,
@@ -54,6 +55,11 @@ class TurnDecision:
     @property
     def profile(self) -> ProfileName:
         return ProfileName(self.access.profile)
+
+    @property
+    def perhaps_the_tv(self) -> bool:
+        """A source plays, and neither a button nor a known voice says that a person spoke."""
+        return self.access.reason == PLAYING_UNRECOGNIZED
 
     @property
     def lowered_adult(self) -> bool:
@@ -150,6 +156,9 @@ def decide_turn(
     memory_zone: str | None = None,
     speaker: SlotView | None = None,
     limit: str | None = None,
+    playing: bool = False,
+    turn_source: str | None = None,
+    voice_recognized: bool = False,
     dispatcher: PolicyDispatcher | None = None,
 ) -> TurnDecision:
     """Asks the ``turn_access`` decision and gives callers its answer as a ``TurnDecision``."""
@@ -165,6 +174,9 @@ def decide_turn(
             speaker_person=speaker.person,
             speaker_ceiling=speaker.ceiling,
             speaker_caps=speaker.caps.value,
+            playing=playing,
+            turn_source=turn_source,
+            voice_recognized=voice_recognized,
         )
     else:
         facts = TurnAccessFacts(
@@ -178,6 +190,9 @@ def decide_turn(
             speaker_person=None,
             speaker_ceiling="unknown",
             speaker_caps=0,
+            playing=playing,
+            turn_source=turn_source,
+            voice_recognized=voice_recognized,
         )
     outcome = unwrap_decision(
         dispatcher.decide("turn_access", facts) if dispatcher is not None else decide("turn_access", facts)

@@ -100,9 +100,10 @@ stream_first_sentence = true
 #                                       # constant PCM value is weak evidence that a TV is on: when every readable media_player
 #                                       # says paused, idle, standby or off, PCM alone does not turn playback mode on; a player
 #                                       # saying on, other formats and an unavailable player still do.
-# behavior = "careful"                  # "careful": no listening again after an answer, and only a voice judged from that very
-#                                       # request counts. "button": the wake words are switched off. "off": nothing changes.
+# behavior = "careful"                  # "careful" (needs [people]): no listening again after an answer, and only a voice
+#                                       # recognized from that very request is answered (a button press always works, and a
+#                                       # stop or pause of what the assistant itself plays still works for anybody).
+#                                       # "button": the wake words are switched off while a source plays (required when
+#                                       # sources is set without [people], because a room without voice profiles cannot tell
+#                                       # a person from a television). "off" (needs [people]): nothing changes.
 # linger_s = 120                        # stays on this long after playing stops (players report short stops between scenes)
-# ignore_unknown = true                 # while on, a voice that is not recognized gets no answer after a wake word (a button
-#                                       # press is always answered, at the rights of an unrecognized voice). On by default with
-#                                       # [people]; false lets a guest be answered after a wake word too

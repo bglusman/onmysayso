@@ -159,9 +159,20 @@ def is_closer(text: str) -> bool:
     return plain_words(text) in _CLOSERS
 
 
+# A stop or a pause that can only be about what plays. Anything more in the sentence is for the model.
+PLAIN_STOP_PAUSE = re.compile(
+    r"(stop|pause)(?: (?:it|that|playing(?: it| that)?|(?:playing )?(?:the |this |my )?(?:music|song|track|book|audiobook|playback)))?"
+)
+
+
 def says_stop(text: str) -> bool:
     """A bare "stop", with a little politeness around it."""
     return plain_words(text) == "stop"
+
+
+def asks_stop_or_pause(text: str) -> bool:
+    """A plain "stop" or "pause" (e.g. "stop the music", "pause it"), with a little politeness around it."""
+    return PLAIN_STOP_PAUSE.fullmatch(plain_words(text)) is not None
 
 
 Action = Literal["pass", "drop", "ack", "closed"]

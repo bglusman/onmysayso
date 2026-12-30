@@ -9,7 +9,8 @@ import pytest
 
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_media, http_reason
-from onmysayso_tools.media import REFUSED_BOOK, MediaConfig, MediaTool, TvSource, parse_tv
+from onmysayso_tools.media import _PLAIN, REFUSED_BOOK, MediaConfig, MediaTool, TvSource, parse_tv
+from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE
 from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Untried
 
 SOUNDBAR = "media_player.test_bar"
@@ -1302,3 +1303,7 @@ def test_what_is_nearly_it_still_plays(query: str, results: dict[str, Any]) -> N
     t, ha = tool(AnswersHA(ma_catalog=results))
     t.run({"action": "play", "query": query})
     assert played(ha) == ["x://m"]
+
+
+def test_plain_stop_pause_pattern_is_shared_with_voice_library() -> None:
+    assert _PLAIN is PLAIN_STOP_PAUSE

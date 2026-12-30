@@ -80,7 +80,8 @@ class Session:
         self._following: set[asyncio.Task[None]] = set()
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
-                                          watch=cfg.playback.sources, on_playback=self._playback_heard)
+                                          watch=cfg.playback.sources, on_playback=self._playback_heard,
+                                          is_playing=(lambda: self.playback.active) if cfg.playback.sources else None)
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
         gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
@@ -105,7 +106,7 @@ class Session:
             picker = RecordingPicker(picker, recorder)
         if picker is not None and cfg.people is not None:
             picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   ignore_unknown=cfg.playback.ignore_unknown, playback_mode=lambda: self.playback.mode,
+                                   playback_mode=lambda: self.playback.mode,
                                    turn_source=self._turn_source_for_picker)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport

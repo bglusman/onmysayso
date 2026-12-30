@@ -21,6 +21,7 @@ from esphome_satellite.replay import load_runs
 from esphome_satellite.session import Session, SileroFrames
 from esphome_satellite.transport import Phase
 from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport import EnergyVad
 from onmysayso_voice.transport.core import RECORDING_MAX_S
 from onmysayso_voice.transport.raw_audio import RETENTION_S
@@ -32,6 +33,8 @@ SPEECH = noise(0.6)
 async def running(dev: FakeDevice, stt: Stt, tts: Tts | None = None, brain: Brain | None = None, environ=None, loudspeaker=None, picker=None, **sections):
     if environ and "ONMYSAYSO_RAW_AUDIO_DIR" in environ:  # these setups have the household's consent
         sections.setdefault("recording", {"consent": True})
+    if picker is None and isinstance(sections.get("people"), dict) and sections["people"].get("profiles") == "/tmp/unused.npz":
+        picker = _Recognized()
     s = Session(config(**sections), environ=environ or {}, stt=stt, tts=tts or Tts(), brain=brain or Brain(), vad_factory=EnergyVad,
                 make_client=dev.client, retry_s=0.02, loudspeaker=loudspeaker, picker=picker)
     task = asyncio.create_task(s.run())
@@ -614,7 +617,18 @@ async def test_debug_audio_turned_off_still_expires_what_it_recorded(tmp_path):
     keeper.cancel()
 
 
-PLAYING = {"while_playing": {"sources": ["media_player.den"]}}
+class _Recognized:
+    known_by = KnownBy("voice")
+    certain = True
+
+    async def pick(self, pcm: bytes) -> str:
+        return ACCOUNT
+
+
+PLAYING = {
+    "people": {"profiles": "/tmp/unused.npz", "unknown": "den-someone", "accounts": {"pat": ACCOUNT}},
+    "while_playing": {"sources": ["media_player.den"]},
+}
 
 
 async def test_while_something_plays_it_does_not_listen_again_after_an_answer():
@@ -744,7 +758,8 @@ async def test_wake_words_somebody_switched_off_are_not_switched_on_and_a_wrong_
     dev = FakeDevice()
     dev.words = [] if not words else ["hey_jarvis"]
     before = list(dev.words)
-    async with running(dev, Stt(), wake_words=words, while_playing={"sources": ["media_player.den"], "behavior": behavior}) as s:
+    extra = {"people": PLAYING["people"]} if behavior == "careful" else {}
+    async with running(dev, Stt(), wake_words=words, while_playing={"sources": ["media_player.den"], "behavior": behavior}, **extra) as s:
         await asyncio.sleep(0.2)
         s._playback_heard(True)
         await asyncio.sleep(0.1)
@@ -1017,7 +1032,7 @@ async def test_check_reports_wake_words_off_and_audio_input_format_notes(monkeyp
     assert "PCM alone does not turn playback mode on" in out_both
     assert "wake words are off because of media_player.den, sensor.bar_audio_input_format" in out_both
 
-    cfg_only = config(while_playing={"sources": ["sensor.bar_audio_input_format"], "behavior": "careful"})
+    cfg_only = config(while_playing={"sources": ["sensor.bar_audio_input_format"], "behavior": "button"})
     await cli.check(cfg_only)
     out_only = capsys.readouterr().out
     assert "constant PCM value" in out_only and "weak evidence" in out_only
@@ -1352,9 +1367,10 @@ async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_foll
     monkeypatch.setattr(sat_session, "AudioServer", lambda loudspeaker=None: srv)
     dev = MuteAwareDevice(srv, speed=40.0, wake_words=["okay_nabu"])
     cfg = config(wake_words={"okay_nabu": ACCOUNT},
+                 people=PLAYING["people"],
                  while_playing={"sources": ["media_player.den"], "behavior": "careful", "linger_s": 5.0})
     s = sat_session.Session(cfg, stt=Stt("what time is it"), tts=Tts(seconds=0.5), brain=Brain(reply="Noon."),
-                            vad_factory=EnergyVad, stand_in=dev)
+                            picker=_Recognized(), vad_factory=EnergyVad, stand_in=dev)
     task = asyncio.create_task(s.run())
     await until(lambda: s.transport.problem is None)
     try:
@@ -1379,7 +1395,7 @@ async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_foll
         await asyncio.wait_for(task, 5)
 
     # Control: when NOT muted, a follow-up granted before playback began IS still refused once playback starts.
-    s2 = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
+    s2 = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), picker=_Recognized(), vad_factory=EnergyVad,
                  stand_in=type("D", (), {"muted": False, "up": True, "wants_flac": False, "can_listen_while_playing": False,
                                          "event": lambda *a, **kw: None, "wake_words_active": ["okay_nabu"]})())
     s2.transport._going_on = True

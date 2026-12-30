@@ -102,8 +102,9 @@ class _CoreClient:
         smoke: bool = False,
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
+        is_playing: Callable[[], bool] | None = None,
     ) -> None:
-        self._watch, self._on_playback = watch, on_playback
+        self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._cfg = cfg
         self._records_all = records_all
         self._smoke = smoke
@@ -488,10 +489,11 @@ class _CoreClient:
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
                                      saved=known_by.saved) if known_by is not None else None)
+            playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
                                       listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                      turn_source=turn_source, privacy_hint=self._limit)
+                                      turn_source=turn_source, privacy_hint=self._limit, playing=playing)
             self._done_verbatim = False
             self.last_verbatim = False
             self._done_flags = self.last_flags = (False, False)
@@ -657,6 +659,7 @@ class CoreBrain:
         smoke: bool = False,
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
+        is_playing: Callable[[], bool] | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -664,7 +667,7 @@ class CoreBrain:
         self._cfg = core_cfg
         self._records_all = records_all
         self._smoke = smoke
-        self._watch, self._on_playback = watch, on_playback
+        self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._token = token
         self._room = room
         self._session = session
@@ -715,6 +718,7 @@ class CoreBrain:
                 smoke=self._smoke,
                 watch=self._watch,
                 on_playback=self._on_playback,
+                is_playing=self._is_playing,
             )
             self._clients[account_key] = client
 
