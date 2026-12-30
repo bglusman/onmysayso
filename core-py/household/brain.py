@@ -65,7 +65,7 @@ from household.authority import (
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
     MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
-    UnsureWakeFacts, decide, unwrap_decision)
+    OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import read_answer
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
@@ -90,7 +90,7 @@ from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skill_router import (
     ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_routed_skill)
-from onmysayso_voice.transport.reply_budget import is_continue
+from onmysayso_voice.transport.reply_budget import is_continue, last_question, plain_question
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
@@ -125,6 +125,7 @@ def _prompt_room_line(raw_room: object) -> str:
 
 log = logging.getLogger("core_py.brain")
 BEGAN_SILENTLY_S = 30.0  # longer than any follow-up window: what a satellite hears without a wake word may be the music itself
+OPEN_QUESTION_S = 60.0  # how long after a question ends a follow-up answer on the same microphone may see it
 
 
 def _always_valid() -> bool:
@@ -304,6 +305,24 @@ class _HistoryKey:
 
 
 @dataclass(frozen=True)
+class _MicKey:
+    """One shared microphone (gateway device and room) for an open question across its connections."""
+    device_id: str
+    room: str | None
+
+@dataclass(frozen=True)
+class _OpenQuestion:
+    text: str
+    at: float
+    seen_by: EndpointKey | None
+    hosted_ok: bool
+    session_id: str
+    history_key: _HistoryKey | None
+    slot: str | None
+    asked_by_profile: str
+
+
+@dataclass(frozen=True)
 class _DialogKey:
     """A response style follows an attested speaker within one connection."""
 
@@ -411,15 +430,15 @@ def _holds_private(memory: Any, viewer: Viewer, command: str) -> bool:
 class HouseholdAgent(Agent):
     """``Agent`` subclass that enforces ``TurnAccess`` on routing/tools and propagates LLM failures."""
 
-    def __init__(self, hosted: Any | None, local: Any | None, memory: Any, assistant: Any,
-                 user: str = "household", max_steps: int = 4,
-                 *, guest: bool = False, local_is_private: bool) -> None:
+    def __init__(self, hosted: Any | None, local: Any | None, memory: Any, assistant: Any, user: str = "household",
+                 max_steps: int = 4, *, guest: bool = False, local_is_private: bool, open_question: _OpenQuestion | None = None) -> None:
         super().__init__(hosted=hosted, local=local, memory=memory, assistant=assistant,
                          user=user, max_steps=max_steps, guest=guest)
-        self.local_is_private = local_is_private
+        self.local_is_private, self._open_q = local_is_private, open_question
 
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
-        return super().system_prompt(viewer, command, t, hosted=hosted) + f"\n\n{ASK_FIRST_NOTE}"
+        return (super().system_prompt(viewer, command, t, hosted=hosted)
+                + (f"\n\nYour last words at this microphone, perhaps to somebody else:\nYou: {self._open_q.text}" if self._open_q else "") + f"\n\n{ASK_FIRST_NOTE}")
 
     def run_turn(
         self,
@@ -495,6 +514,10 @@ class HouseholdAgent(Agent):
         # Classify private context from what the model's viewer receives, never from withheld private records.
         holds_private = _holds_private(self.memory, viewer, command)
         order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
+        if self._open_q is not None and not (order and all(
+                (m is self.local and self.local_is_private) or self._open_q.hosted_ok
+                or ((ep := _endpoint_key(m)) is not None and self._open_q.seen_by == ep) for m in order)):
+            self._open_q = None
         endpoint = _endpoint_key(order[0]) if len(order) == 1 else None
         if not holds_private and not viewer.local and isinstance(self.memory, TurnMemoryView):
             turn_log.private_since = self.memory.repeats_private(viewer, endpoint)  # "yes" to a private question is about it too
@@ -564,12 +587,13 @@ class HouseholdAgent(Agent):
                 and not never_drop(command) and not is_stop(command) and not is_closer(command)
                 and not ((q := getattr(self.assistant, "quieter", None)) is not None
                          and q.asked_here(getattr(self.assistant, "room", None), plain_words(command)) is not None)):
-            prev_reply = next((e.text for e in reversed(self.memory.recent(viewer)) if e.kind == "assistant" and e.text and not e.no_store), None)
+            prev_reply = (self._open_q.text if self._open_q and (self._open_q.hosted_ok or not addr_router._backend_for(decision)[1])
+                          else next((e.text for e in reversed(self.memory.recent(viewer)) if e.kind == "assistant" and e.text and not e.no_store), None))
             # Whether we asked something is for the core to know, also when the router may not be shown what it was.
             with getattr(self.memory, "allow_core_private", nullcontext)():
                 last = next((e.text for e in reversed(self.memory.recent(Viewer(self.user, local=True, guest=guest)))
                              if e.kind == "assistant" and e.text), None)
-            asked = (last or prev_reply or "").rstrip().endswith("?")
+            asked = self._open_q is not None or (last or prev_reply or "").rstrip().endswith("?")
             if not (asked and (read_answer(command) is not None or is_continue(command))):
                 src = "followup" if raw_src == "followup" else "wake"
                 # The assistant's own question may be answered in any words: as strict then as after a wake word.
@@ -1179,7 +1203,7 @@ class HouseholdAgent(Agent):
         def what_is_asked(llm: Any) -> tuple[str | None, str]:
             """``ASKS``, put to the model of this turn, which has seen all of it already. None: no usable answer in time. And the
             request to the home, if it is about the devices of this turn and no other."""
-            before = [f"{e.kind}: {e.text}" for e in self.memory.recent(viewer)[-2:]]
+            before = [f"{e.kind}: {e.text}" for e in self.memory.recent(viewer)[-2:]] + ([f"assistant: {self._open_q.text}"] if self._open_q else [])
             asked_at = time.perf_counter()
             try:
                 turn_log.note_model_call()
@@ -1590,6 +1614,7 @@ class HouseholdBrain:
         self._program_clock: ClockFn | None = None
         self._program_wait_fn: WaitFn | None = None
         self._sessions: dict[int, _ConnState] = {}
+        self._open_question: dict[_MicKey, _OpenQuestion] = {}
         self._wait_lines = itertools.count()  # takes the wait lines in turn
         self._verbatim: dict[tuple[str, str], None] = {}  # turn ids whose reply a voice client must speak whole (game rulings, corrections), bounded
         self._smoke_routed: dict[tuple[str, str], bool] = {}  # smoke turn ids -> whether decision router handled the turn
@@ -1911,11 +1936,18 @@ class HouseholdBrain:
             return None
         return await asyncio.to_thread(self._ha.any_playing, players)
 
+    def _drop_open(self, device_id: str, conn: Any, session_id: str | None = None) -> None:
+        mk = _MicKey(device_id, room if isinstance(room := getattr(conn, "room", None), str) else None)
+        if session_id is None or ((oq := self._open_question.get(mk)) is not None and oq.session_id == session_id):
+            self._open_question.pop(mk, None)
+
     def on_disconnect(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.pop(id(conn), None)
         room = getattr(conn, "room", None)
         if state is not None and isinstance(room, str) and room and state.game_accounts:
             self.questions.end_for_disconnect((device.device_id, room), state.game_accounts)
+        if state is not None and not state.smoke:
+            self._drop_open(device.device_id, conn, state.session_id)
         if state is not None:
             for key in list(state.active_program_keys):
                 self.program_registry.cancel(key)
@@ -1965,10 +1997,11 @@ class HouseholdBrain:
 
     async def on_listen_start(self, device: Device, conn: Any, source: str | None = None) -> None:
         """Quiet the room's speaker if we started what is playing on it; never blocks the turn."""
-        if self._quieter is None:
-            return
         room = getattr(conn, "room", None)
-        if not isinstance(room, str) or not room:
+        state = self._sessions.get(id(conn))
+        if source in ("wake", "button") and (state is None or not state.smoke):
+            self._drop_open(device.device_id, conn)
+        if self._quieter is None or not isinstance(room, str) or not room:
             return
         holder = self._conn_state(device, conn).session_id
         self._quieter.heard_from(holder, source or "wake")
@@ -1977,8 +2010,9 @@ class HouseholdBrain:
 
     async def on_listen_end(self, device: Device, conn: Any) -> None:
         """Release this connection's quiet hold and restore the speaker if nobody else holds it."""
-        del device
         state = self._sessions.get(id(conn))
+        if state is None or not state.smoke:
+            self._drop_open(device.device_id, conn)
         if self._quieter is None or state is None:
             return
         self._quieter.heard_from(state.session_id, "end")
@@ -2175,6 +2209,7 @@ class HouseholdBrain:
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
         turn_source: str | None = None,
+        spoken_question: str | None = None,
         playing: bool | None = None,
     ) -> AsyncIterator[str]:
         """Run one household turn in a worker thread, streaming deltas within ``turn_deadline_s``."""
@@ -2307,6 +2342,21 @@ class HouseholdBrain:
             state.delivery_owner = timer_owner
             state.delivery_account = attested_acct if not guest else None
         voice = speaker.voice if speaker is not None and rec is not None and rec.gateway else None
+        conn_room = getattr(conn, "room", None)
+        mic_room = conn_room if isinstance(conn_room, str) else None
+        mic_key = _MicKey(device.device_id, mic_room) if rec is not None and rec.gateway and not state.smoke else None
+        open_question: _OpenQuestion | None = None
+        if mic_key is not None and (oq := self._open_question.get(mic_key)) is not None:
+            if (time.monotonic() - oq.at) > OPEN_QUESTION_S:
+                self._open_question.pop(mic_key, None)
+            elif (turn_source == "followup" and not decision.perhaps_the_tv and spoken_question and plain_question(spoken_question) == plain_question(oq.text)
+                  and (oq.session_id, oq.history_key) != (state.session_id, history_key) and unwrap_decision(
+                self._policy.decide("open_question", OpenQuestionFacts(
+                    turn_source=turn_source, speaker_profile=decision.access.profile, speaker_lowered=decision.lowered,
+                    speaker_guest=decision.guest, asked_by_profile=oq.asked_by_profile,
+                    same_account=acct is not None and acct == oq.slot, room=mic_room, within_window=True,
+                ))).allow):
+                open_question = oq
         memory_view = memory_for_turn(
             active_policy,
             history,
@@ -2339,7 +2389,6 @@ class HouseholdBrain:
             if self._program_limits is not None
             else None
         )
-        conn_room = getattr(conn, "room", None)
         if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
         grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
@@ -2465,6 +2514,7 @@ class HouseholdBrain:
             user=agent_user,
             guest=guest,
             local_is_private=self._llm_private_capable,
+            open_question=open_question,
         )
 
         loop = asyncio.get_running_loop()
@@ -2676,6 +2726,8 @@ class HouseholdBrain:
                 for key, past in state.histories.items():
                     if history_key is not None and key.slot == history_key.slot:
                         past.drop(forgetting.gone)
+            if outcome != "complete" and mic_key is not None:
+                self._open_question.pop(mic_key, None)
             zone_can_store = bool(memory_view.can_store(spoken_event())) if mem_start.storable else None
             mem_keep = decide_keep(zone_can_store=zone_can_store)
             # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
@@ -2760,6 +2812,8 @@ class HouseholdBrain:
         vis = turn_visibility()
         said_by = agent_user
         if not still_valid() or cancel.is_set():
+            if mic_key is not None:
+                self._open_question.pop(mic_key, None)
             return
         if forgetting.put and forgetting.asked is not None and history_key is not None:
             state.asked_to_forget = history_key, forgetting.asked
@@ -2767,7 +2821,7 @@ class HouseholdBrain:
             state.asked_to_change = history_key, turn_mcp.asked
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
-        history.add(HistoryTurn(
+        completed = HistoryTurn(
             user_text=text,
             reply_text=kept(reply_text),
             said_by=said_by,
@@ -2781,8 +2835,20 @@ class HouseholdBrain:
             private_turn=decision.private_turn,
             core_private_reply=turn_log.core_private_reply,
             seen_by=turn_log.seen_by,
+            at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
-        ))
+        )
+        history.add(completed)
+        if mic_key is not None:
+            if ((oq_text := last_question(reply_text)) and vis == "household" and not decision.holds_private
+                    and not turn_log.private_context and not turn_log.core_private_reply and not no_store and not guest
+                    and not forgetting.put and not forgetting.gone and not (turn_mcp is not None and (turn_mcp.put or turn_mcp.closed_by))  # not a server's words either
+                    and not play_open and turn_log.route.get("via") != "unsure_wake"):  # "Was that for me?" is for whoever it was asked
+                self._open_question[mic_key] = _OpenQuestion(
+                    oq_text, completed.at, turn_log.seen_by, decision.hosted_allowed and (agent._open_q is None or agent._open_q.hosted_ok),
+                    state.session_id, history_key, acct, decision.access.profile)
+            else:
+                self._open_question.pop(mic_key, None)
         if mem_keep.append_memory and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
             # Only a turn that nobody asked to keep private: what was said in private mode is private for its own words.
             asked_private = decision.private_turn or decision.keeps_to_self

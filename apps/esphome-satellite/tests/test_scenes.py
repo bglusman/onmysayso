@@ -365,6 +365,7 @@ class HouseholdBridge:
     accepts_voice_context = True
     accepts_known_by = True
     accepts_turn_source = True
+    accepts_spoken_question = True
     knows_voice_sessions = True
 
     def __init__(self, hh_brain: HouseholdBrain, hh_dev: Any) -> None:
@@ -378,8 +379,35 @@ class HouseholdBridge:
         self._ignored: dict[str, bool] = {}
         self._verbatim: dict[str, bool] = {}
         self._turn_flags: dict[str, tuple[bool, bool]] = {}
+        self._listen_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
         self.turns: list[dict[str, Any]] = []
+        self.listen_events: list[tuple[str, str | None]] = []
+
+    def _spawn_listen(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        task = loop.create_task(coro)
+        self._listen_tasks.add(task)
+        task.add_done_callback(self._listen_tasks.discard)
+
+    def _any_conn(self, identity: str | None = None) -> _BridgeConn | None:
+        if identity is not None and (conn := self._conns.get(identity.strip().lower())) is not None:
+            return conn
+        return next(iter(self._conns.values()), None)
+
+    def listen_start(self, identity: str, source: str = "wake") -> None:
+        self.listen_events.append(("start", source))
+        if (conn := self._any_conn(identity)) is not None:
+            self._spawn_listen(self.brain.on_listen_start(self.hh_dev, conn, source))
+
+    def listen_end(self) -> None:
+        self.listen_events.append(("end", None))
+        if (conn := self._any_conn()) is not None:
+            self._spawn_listen(self.brain.on_listen_end(self.hh_dev, conn))
 
     def set_notify_sink(self, sink: Callable[[str, str, str, str | None, int | None], None] | None) -> None:
         self._notify_sink = sink
@@ -424,11 +452,14 @@ class HouseholdBridge:
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
         turn_source: str | None = None,
+        spoken_question: str | None = None,
         known_by: KnownBy | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
     ) -> str:
         del history, on_interim
+        if self._listen_tasks:
+            await asyncio.gather(*list(self._listen_tasks), return_exceptions=True)
         acct = (access.person or "").strip().lower()
         conn = await self.ensure_conn(acct)
         self._turn_seq += 1
@@ -443,6 +474,7 @@ class HouseholdBridge:
         )
         await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)
         parts: list[str] = []
+        extra = {"spoken_question": spoken_question} if spoken_question is not None else {}
         async for delta in self.brain.reply(
             conn=conn,
             device=self.hh_dev,
@@ -456,6 +488,7 @@ class HouseholdBridge:
             listening_mode=listening_mode,
             reply_max_words=reply_max_words,
             turn_source=turn_source,
+            **extra,
         ):
             parts.append(delta)
             if on_delta is not None:
@@ -470,6 +503,7 @@ class HouseholdBridge:
             "account": acct,
             "text": text,
             "turn_source": turn_source,
+            "spoken_question": spoken_question,
             "known_by": known_by.how if known_by else None,
             "limit": limit,
             "ignored": ignored,
@@ -502,6 +536,11 @@ class HouseholdBridge:
         if self._closed:
             return
         self._closed = True
+        for task in list(self._listen_tasks):
+            task.cancel()
+        if self._listen_tasks:
+            await asyncio.gather(*list(self._listen_tasks), return_exceptions=True)
+            self._listen_tasks.clear()
         for conn in list(self._conns.values()):
             self.brain.on_disconnect(self.hh_dev, conn)
         self._conns.clear()
@@ -612,6 +651,8 @@ class SceneRig:
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
+        self.transport.on_listen_start = self.bridge.listen_start
+        self.transport.on_listen_end = self.bridge.listen_end
         self._task: asyncio.Task[None] | None = None
         self._playing = False
         self._linger_handle: asyncio.TimerHandle | None = None
@@ -697,6 +738,8 @@ def make_rig(
     newcomers: dict[str, str] | None = None,
     children: tuple[str, ...] = (),
     enroll_pip: bool = False,
+    enroll_robin: bool = False,
+    adult_caps: str | None = None,
     while_playing: dict[str, Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     game_timeout_s: float = 0.0,
@@ -708,6 +751,9 @@ def make_rig(
     store = ProfileStore()
     store.enroll("maya", Role.ADULT, [_VOICE_VEC["maya"]])
     accounts = {"maya": MAYA}
+    if enroll_robin:
+        store.enroll("robin", Role.ADULT, [_VOICE_VEC["robin"]])
+        accounts["robin"] = ROBIN
     if enroll_pip:
         store.enroll("pip", Role.CHILD, [_VOICE_VEC["pip"]])
         accounts["pip"] = PIP
@@ -746,7 +792,7 @@ def make_rig(
                 "ceiling": "unknown",
                 "gateway": True,
                 "attested_accounts": {
-                    MAYA: {"person": "Maya", "ceiling": "adult"},
+                    MAYA: {"person": "Maya", "ceiling": "adult", **({"caps": adult_caps} if adult_caps else {})},
                     ROBIN: {"person": "Robin", "ceiling": "adult"},
                     PIP: {"person": "Pip", "ceiling": "child"},
                     UNKNOWN: {"person": "Unknown", "ceiling": "unknown"},
@@ -1977,5 +2023,279 @@ async def test_scene_g_two_player_game_paused_by_silence_clears_countdown_identi
         await rig.speak(Step("maya", "pass the salt please", wake=False, seconds=0.8))
         await wait_idle(rig, 2.0)
         assert rig.llm.user_texts == []
+    finally:
+        await rig.stop()
+
+
+# ============================================================================
+# Scene (h): open question ("Did you mean Dashiell Hammett?" / "Yes.")
+# ============================================================================
+
+
+def _hammett_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+    if after_tool:
+        yield ("text", f"TOOL:{messages[-1].get('content', '')}")
+        return
+    low = user.strip().lower()
+    if "hammett" in low:
+        yield ("text", "Did you mean Dashiell Hammett?")
+    elif "maltese falcon" in low:
+        yield ("text", "Should I start at chapter one?")
+    elif "office light" in low:
+        yield ("text", "Should I turn the office light on?")
+    elif low.startswith("yes"):
+        if _assistant_saw(messages, "Should I start at chapter one?"):
+            yield ("text", "Starting chapter one.")
+        elif _assistant_saw(messages, "Did you mean Dashiell Hammett?"):
+            yield ("text", "Playing Dashiell Hammett.")
+        elif _assistant_saw(messages, "Should I turn the office light on?"):
+            yield ("tool_calls", [{"id": "l1", "name": "office_light", "args": {"on": True}}])
+        else:
+            yield ("text", "MISSING-QUESTION")
+    else:
+        yield ("text", f"ECHO:{user}")
+
+
+@pytest.mark.scorecard(kind="family", followup=True, person="adult")
+@pytest.mark.parametrize("room_kind", ["private", "shared"])
+@pytest.mark.parametrize(
+    ("who", "seconds", "score", "expect_restricted"),
+    [
+        ("maya", 1.2, None, False),           # recognized adult
+        ("maya", 0.5, 0.18, None),            # short doubtful adult (restricted in shared, adult in private)
+        ("robin", 1.4, None, False),          # another enrolled adult
+        pytest.param("pip", 1.4, None, True, marks=pytest.mark.scorecard(person="child")),             # enrolled child
+        pytest.param("stranger", 2.8, None, True, marks=pytest.mark.scorecard(person="unknown")),        # long unknown voice
+        pytest.param("stranger", 0.5, 0.0, None, marks=pytest.mark.scorecard(person="unknown")),         # short unknown voice (restricted in shared, carried in private)
+    ],
+)
+async def test_scene_h_open_question_yes_every_speaker_and_room(
+    tmp_path: Path, room_kind: str, who: str, seconds: float, score: float | None, expect_restricted: bool | None,
+) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["Play a book by Hammett", "Yes."],
+        llm_handler=_hammett_llm,
+        addressed="on",
+        decision_score=lambda _text, src: 0.95 if src == "wake" else 0.01,
+        local_decision=True,
+        room_kind=room_kind,
+        enroll_pip=True,
+        enroll_robin=True,
+        listen_s=0.9,
+    )
+
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert rig.tts.said[0] == "Did you mean Dashiell Hammett?"
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step(who, "Yes.", wake=False, seconds=seconds, score=score))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert rig.tts.said[1] == "Playing Dashiell Hammett."
+        assert rig.bridge.turns[-1]["turn_source"] == "followup"
+        want_restricted = (room_kind == "shared") if expect_restricted is None else expect_restricted
+        if want_restricted:
+            assert rig.bridge.turns[-1]["limit"] == "restricted"
+        else:
+            assert rig.bridge.turns[-1]["limit"] is None
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
+@pytest.mark.parametrize("room_kind", ["private", "shared"])
+async def test_scene_h_wake_word_or_expired_window_or_private_question_sees_nothing(
+    tmp_path: Path, room_kind: str,
+) -> None:
+    # 1. Wake word before "Yes." by stranger sees nothing.
+    sub1 = tmp_path / "wake"
+    sub1.mkdir()
+    rig = make_rig(
+        sub1,
+        stt_texts=["Play a book by Hammett", "Yes."],
+        llm_handler=_hammett_llm,
+        room_kind=room_kind,
+        listen_s=0.35,
+    )
+    await rig.start()
+    try:
+        await rig.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_idle(rig, 3.0)
+        await rig.speak(Step("stranger", "Yes.", wake=True, seconds=2.8))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert "MISSING-QUESTION" in rig.tts.said[1]
+        assert rig.bridge.turns[-1]["turn_source"] == "wake"
+    finally:
+        await rig.stop()
+
+    # 2. Button press after the listening window expired sees nothing.
+    sub2 = tmp_path / "button"
+    sub2.mkdir()
+    rig2 = make_rig(
+        sub2,
+        stt_texts=["Play a book by Hammett", "Yes."],
+        llm_handler=_hammett_llm,
+        room_kind=room_kind,
+        listen_s=0.35,
+    )
+    await rig2.start()
+    try:
+        await rig2.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: len(rig2.tts.said) == 1, 4.0)
+        await wait_idle(rig2, 3.0)
+        await rig2.speak(Step("stranger", "Yes.", wake=None, seconds=2.8))
+        await until(lambda: len(rig2.tts.said) == 2, 4.0)
+        assert "MISSING-QUESTION" in rig2.tts.said[1]
+        assert rig2.bridge.turns[-1]["turn_source"] is None
+    finally:
+        await rig2.stop()
+
+    # 3. Question with private record in Maya's memory sees nothing even in follow-up.
+    sub3 = tmp_path / "private"
+    sub3.mkdir()
+    rig3 = make_rig(
+        sub3,
+        stt_texts=["Play a book by Hammett", "Yes."],
+        llm_handler=_hammett_llm,
+        room_kind=room_kind,
+        adult_caps="all",
+        listen_s=0.9,
+    )
+    from household.memory_view import Event
+
+    assert rig3.hh_brain._memory_policy is not None
+    rig3.hh_brain._memory_policy.append(Event(
+        session_id="old", said_by="Maya", kind="remember", text="Private vault code is HAMMETT-77", visibility="person",
+    ))
+    rig3.hh_brain._memory_policy.flush()
+    await rig3.start()
+    try:
+        runs_before = rig3.dev.runs
+        await rig3.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: len(rig3.tts.said) == 1, 4.0)
+        await wait_listening(rig3, after_runs=runs_before)
+        await rig3.speak(Step("stranger", "Yes.", wake=False, seconds=2.8))
+        await until(lambda: len(rig3.tts.said) == 2, 4.0)
+        assert "MISSING-QUESTION" in rig3.tts.said[1]
+    finally:
+        await rig3.stop()
+
+
+@pytest.mark.scorecard(kind="guest", followup=False, person="unknown")
+async def test_scene_h_truncated_long_reply_and_barge_in_never_hand_over_unspoken_question(tmp_path: Path) -> None:
+    # 1. Long reply (>40 words) cut with "Want me to go on?" — its unsaid tail ends in a question.
+    unsaid_q = "Should I buy the red jacket?"
+    long_reply = " ".join(f"word{i}" for i in range(1, 65)) + f". {unsaid_q}"
+
+    def long_llm(user: str, messages: list[dict[str, Any]], after_tool: bool) -> Any:
+        del after_tool
+        low = user.strip().lower()
+        if "jacket" in low:
+            yield ("text", long_reply)
+        elif low.startswith("yes"):
+            yield ("text", "BOUGHT-RED" if unsaid_q in str(messages[0].get("content", "")) else "MISSING-QUESTION")
+        else:
+            yield ("text", f"ECHO:{user}")
+
+    sub1 = tmp_path / "trunc"
+    sub1.mkdir()
+    rig1 = make_rig(
+        sub1,
+        stt_texts=["Tell me about the jacket", "Yes, please."],
+        llm_handler=long_llm,
+        room_kind="shared",
+        listen_s=0.9,
+    )
+    await rig1.start()
+    try:
+        runs_before = rig1.dev.runs
+        await rig1.speak(Step("maya", "Tell me about the jacket", wake=True, seconds=1.5))
+        await until(lambda: len(rig1.tts.said) == 1, 4.0)
+        assert "Want me to go on?" in rig1.tts.said[0]
+        assert unsaid_q not in rig1.tts.said[0]
+        await wait_listening(rig1, after_runs=runs_before)
+
+        # Stranger answers in follow-up: satellite did NOT speak unsaid_q, so spoken_question is None.
+        await rig1.speak(Step("stranger", "Yes, please.", wake=False, seconds=2.8))
+        await until(lambda: len(rig1.tts.said) == 2, 4.0)
+        assert "MISSING-QUESTION" in rig1.tts.said[1]
+        assert rig1.bridge.turns[-1]["spoken_question"] is None
+    finally:
+        await rig1.stop()
+
+    # 2. Barge-in before the end of a spoken question: satellite sends no spoken_question.
+    sub2 = tmp_path / "barge"
+    sub2.mkdir()
+    rig2 = make_rig(
+        sub2,
+        stt_texts=["Play a book by Hammett", "Yes, play that one."],
+        llm_handler=_hammett_llm,
+        room_kind="shared",
+        barge_in=True,
+        listen_s=0.9,
+    )
+    rig2.tts = Tts(seconds=1.5)
+    rig2.core._tts = rig2.tts
+    rig2.dev.speed = 2.0
+    await rig2.start()
+    try:
+        await rig2.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: rig2.transport.phase is Phase.SPEAKING, 4.0)
+        await asyncio.sleep(0.1)
+        await rig2.core.interrupt()
+        await until(lambda: rig2.transport.phase is Phase.LISTENING, 4.0)
+        await rig2.speak(Step("stranger", "Yes, play that one.", wake=False, seconds=2.8))
+        await until(lambda: len(rig2.bridge.turns) >= 2, 4.0)
+        assert rig2.bridge.turns[-1]["spoken_question"] is None
+        assert "MISSING-QUESTION" in rig2.bridge.turns[-1]["reply"]
+    finally:
+        await rig2.stop()
+
+
+@pytest.mark.scorecard(kind="guest", followup=True, person="unknown")
+async def test_scene_h_lowered_answer_keeps_lowered_rights_and_two_questions_in_a_row(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        stt_texts=["Turn on the office light", "Yes.", "Play a book by Hammett", "Play The Maltese Falcon", "Yes."],
+        llm_handler=_hammett_llm,
+        room_kind="shared",
+        enroll_pip=True,
+        listen_s=0.9,
+    )
+    await rig.start()
+    try:
+        # 1. Stranger answers Maya's office-light question in follow-up: sees question, but office_light is refused.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "Turn on the office light", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("stranger", "Yes.", wake=False, seconds=2.8))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        assert "not allowed" in rig.tts.said[1].lower()
+        assert rig.hh_brain._ha.calls == []
+        await wait_idle(rig, 3.0)
+
+        # 2. Two questions in a row: stranger sees only the second question, never the first.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "Play a book by Hammett", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 3, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "Play The Maltese Falcon", wake=False, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 4, 4.0)
+        assert rig.tts.said[3] == "Should I start at chapter one?"
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("stranger", "Yes.", wake=False, seconds=2.8))
+        await until(lambda: len(rig.tts.said) == 5, 4.0)
+        assert rig.tts.said[4] == "Starting chapter one."
+        assert "Dashiell Hammett" not in rig.llm.calls[-1][0]["content"]
     finally:
         await rig.stop()

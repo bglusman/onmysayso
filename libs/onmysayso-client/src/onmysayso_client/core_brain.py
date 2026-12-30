@@ -448,7 +448,7 @@ class _CoreClient:
 
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
-                   turn_source: str | None = None,
+                   turn_source: str | None = None, spoken_question: str | None = None,
                    known_by: KnownBy | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None) -> str:
@@ -492,8 +492,8 @@ class _CoreClient:
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
-                                      listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                      turn_source=turn_source, privacy_hint=self._limit, playing=playing)
+                                      listening_mode=listening_mode, reply_max_words=reply_max_words, turn_source=turn_source,
+                                      spoken_question=spoken_question if turn_source == "followup" else None, privacy_hint=self._limit, playing=playing)
             self._done_verbatim = False
             self.last_verbatim = False
             self._done_flags = self.last_flags = (False, False)
@@ -645,6 +645,7 @@ class CoreBrain:
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
     accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
     accepts_turn_source = True  # reply() takes ``turn_source``: "wake" or "followup"
+    accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
 
@@ -779,7 +780,7 @@ class CoreBrain:
         check: TurnCheck | None = None,
         listening_mode: str | None = None,
         reply_max_words: int | None = None,
-        turn_source: str | None = None,
+        turn_source: str | None = None, spoken_question: str | None = None,
         known_by: KnownBy | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
@@ -797,8 +798,8 @@ class CoreBrain:
         client._listening_frame = None
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
-                                    turn_source=turn_source, known_by=known_by, limit=_limit_for(access),
-                                    on_delta=on_delta, on_interim=on_interim)
+                                    turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
+                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)

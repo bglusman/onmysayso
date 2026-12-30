@@ -197,8 +197,31 @@ def test_a_voice_turn_start_carries_the_listening_mode_and_word_limit_and_older_
     full = m.TurnStart("t1", "text", text="hi", speaker=m.TurnSpeaker("@a:x"), listening_mode="wake_word", reply_max_words=40)
     assert m.parse_client(m.encode(full)) == full
     older = m.parse_client(json.dumps({"type": "turn.start", "turn_id": "t2", "input": "text", "text": "hi"}))
-    assert older.listening_mode is None and older.reply_max_words is None
+    assert older.listening_mode is None and older.reply_max_words is None and older.spoken_question is None
     assert "listening_mode" not in m.encode(older)  # None is not on the wire
+    assert "spoken_question" not in m.encode(older)
+
+
+def test_spoken_question_round_trips_for_followup_and_enforces_limits():
+    at_limit = "a" * 199 + "?"
+    assert len(at_limit) == 200
+    for q in ("Did you mean Dashiell Hammett?", at_limit):
+        turn = m.TurnStart("t1", "text", text="Yes.", speaker=m.TurnSpeaker("@a:x"),
+                           turn_source="followup", spoken_question=q)
+        assert m.parse_client(m.encode(turn)) == turn
+    for bad in (
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "followup", "spoken_question": "a" * 200 + "?"},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "followup", "spoken_question": ""},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "followup", "spoken_question": "   "},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "followup", "spoken_question": "hi\nthere?"},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "followup", "spoken_question": 123},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "turn_source": "wake", "spoken_question": "Did you mean Hammett?"},
+        {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "Yes.", "spoken_question": "Did you mean Hammett?"},
+        {"type": "turn.start", "turn_id": "t1", "input": "game_timeout", "speaker": {"account": "@a:x"}, "spoken_question": "Ready?"},
+    ):
+        with pytest.raises(m.ProtocolError) as e:
+            m.parse_client(json.dumps(bad))
+        assert e.value.code == "bad_message"
 
 
 @pytest.mark.parametrize("field,value", [("listening_mode", "sometimes"), ("listening_mode", 1), ("reply_max_words", 0),

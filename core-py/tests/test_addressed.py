@@ -1282,6 +1282,7 @@ def test_unsure_wake_band_boundaries_and_lua_policy(tmp_path: Path) -> None:
         noul.score = 0.20
         assert await _say(brain, dev, conn, "what is the capital of Peru", turn_id="uw-2", turn_source="wake") == ["Was that for me?"]
         assert brain.take_ignored("@alice:example.org", "uw-2") is False
+        assert not brain._open_question  # it asks one person; whoever speaks next is not given that question
 
         # Answering "yes" runs the FIRST sentence ("what is the capital of Peru"), NOT just "yes"!
         assert await _say(brain, dev, conn, "yes", turn_id="uw-2-yes", turn_source="followup") == ["Sure, done."]

@@ -37,6 +37,8 @@ from household.decisions import (  # noqa: E402
     MemoryVisibilityOutcome,
     ModelRouteFacts,
     ModelRouteOutcome,
+    OpenQuestionFacts,
+    OpenQuestionOutcome,
     TurnAccessFacts,
     TurnAccessOutcome,
     UnsureWakeFacts,
@@ -99,6 +101,10 @@ def _sample_facts() -> dict[str, Any]:
             save_requests=True, has_trace=True, history_all_storable=True, history_traceable_all=True,
         ),
         "ask_first": AskFirstFacts(enabled=True, in_activity=False, wondering=True, asked_previously=False),
+        "open_question": OpenQuestionFacts(
+            turn_source="followup", speaker_profile="child", speaker_lowered=True, speaker_guest=False,
+            asked_by_profile="adult", same_account=True, room="kitchen", within_window=True,
+        ),
         "unsure_wake": UnsureWakeFacts(in_band=True),
     }
 
@@ -192,6 +198,7 @@ def test_startup_validation_rejects_bad_config_and_cycles() -> None:
     ("memory_start", MemoryStartOutcome(storable=False, keeps_all=False, start_trace=False)),
     ("memory_keep", MemoryKeepOutcome(may_log=False, zone_refuses=True, write_request_log=False, append_memory=False)),
     ("ask_first", "none"),
+    ("open_question", OpenQuestionOutcome(allow=False)),
     ("unsure_wake", "silent"),
 ])
 def test_every_decision_fails_closed_and_logs_only_decision_and_error_kind(
@@ -266,6 +273,8 @@ def test_fallbacks_are_most_restrictive_and_never_wider_than_builtin() -> None:
             assert not fb.may_log and fb.zone_refuses and not fb.write_request_log and not fb.append_memory
         elif name == "ask_first":
             assert fb == "none"
+        elif name == "open_question":
+            assert fb.allow is False
         elif name == "unsure_wake":
             assert fb == "silent"
 
@@ -291,6 +300,7 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     "memory_start": MemoryStartOutcome(storable=False, keeps_all=False, start_trace=False),
     "memory_keep": MemoryKeepOutcome(may_log=False, zone_refuses=True, write_request_log=False, append_memory=False),
     "ask_first": "none",
+    "open_question": OpenQuestionOutcome(allow=False),
     "unsure_wake": "silent",
 }
 
@@ -317,6 +327,7 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     ("model_route", {"use_hosted": False, "private_model_available": False, "viewer_local": False, "prompt_is_hosted": True, "private_warning_kind": "maybe"}),
     ("memory_visibility", {"visibility": "world"}),
     ("ask_first", {"mode": "shout"}),
+    ("open_question", {"allow": "yes"}),
     ("unsure_wake", {"mode": "shout"}),
 ])
 def test_bad_result_shapes_fail_closed(decision_name: str, bad_result: Any) -> None:

@@ -40,6 +40,7 @@ from household.decisions import (  # noqa: E402
     MemoryStartFacts,
     MemoryVisibilityFacts,
     ModelRouteFacts,
+    OpenQuestionFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
     UnsureWakeFacts,
@@ -476,6 +477,10 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
         save_requests=True, has_trace=True, history_all_storable=True, history_traceable_all=True,
     )),
     ("ask_first", AskFirstFacts(enabled=True, in_activity=False, wondering=True, asked_previously=False)),
+    ("open_question", OpenQuestionFacts(
+        turn_source="followup", speaker_profile="child", speaker_lowered=True, speaker_guest=False,
+        asked_by_profile="adult", same_account=True, room="kitchen", within_window=True,
+    )),
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("listening_media", _listening_media_facts()),
 ]

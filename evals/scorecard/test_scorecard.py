@@ -581,7 +581,7 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
                 if isinstance(dec, ast.Call) and ast.unparse(dec.func) == "pytest.mark.scorecard":
                     found[node.name] = {kw.arg: ast.literal_eval(kw.value) for kw in dec.keywords if kw.arg}
     all_tests = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_scene_")]
-    assert set(found) == set(all_tests) and len(found) == 25
+    assert set(found) == set(all_tests) and len(found) == 29
     # Close/stop/silence/chatter-drop scenes must NOT be counted as conversation_survives.
     for non_fu in (
         "test_scene_c_timer_rings_and_stop_works",
@@ -594,6 +594,8 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
         "test_scene_g_stop_after_timer_set_and_ring_ends_conversation",
         "test_scene_g_stop_still_stops_active_game",
         "test_scene_g_stop_still_stops_running_program_while_followup_still_judged",
+        "test_scene_h_wake_word_or_expired_window_or_private_question_sees_nothing",
+        "test_scene_h_truncated_long_reply_and_barge_in_never_hand_over_unspoken_question",
     ):
         assert found[non_fu]["followup"] is False, non_fu
     # Contextual follow-up scenes MUST be counted as conversation_survives.
@@ -604,6 +606,8 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
         "test_scene_e_introduction_then_silence_prompts_again_and_listens",
         "test_scene_f_tv_playing_question_still_hears_answer",
         "test_scene_g_game_countdown_and_engaged_answer_still_work",
+        "test_scene_h_open_question_yes_every_speaker_and_room",
+        "test_scene_h_lowered_answer_keeps_lowered_rights_and_two_questions_in_a_row",
     ):
         assert found[fu]["followup"] is True, fu
 

@@ -137,6 +137,19 @@ def _boundaries(text: str, pattern: re.Pattern[str]) -> list[tuple[int, int]]:
     return out
 
 
+def plain_question(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def last_question(text: str, *, max_chars: int = 200) -> str | None:
+    """The last sentence of ``text`` ending in '?', printable and within ``max_chars``, excluding ``OFFER``."""
+    if not (s := text.strip()).endswith("?"):
+        return None
+    ends = _boundaries(s, _SENTENCE_END)
+    q = s[max(ends[-2][0] if len(ends) >= 2 else 0, s.rfind("\n") + 1):].strip()
+    return q if len(q) <= max_chars and not any(ord(c) < 32 or ord(c) == 127 for c in q) and plain_question(q) not in ("", plain_question(OFFER)) else None
+
+
 def budget(text: str, target: int, absolute: int | None = None) -> Spoken:
     """Fit ``text`` to the limits. Unchanged when it is within the absolute max; otherwise cut at the last sentence
     boundary (preferring one under the target), else the last clause boundary, else at a word, always at or under the

@@ -163,12 +163,8 @@ class NoMemoryView:
         return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        if self._history is None:
-            return []
-        events = self._history.events(self._session, viewer)
-        if n is None:
-            return events
-        return events[-n:] if n > 0 else []
+        events = [] if self._history is None else self._history.events(self._session, viewer)
+        return events if n is None else (events[-n:] if n > 0 else [])
 
     def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5) -> list[Event]:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return []
@@ -273,9 +269,7 @@ class TurnMemoryView:
             events = self._history.events(self._session, self._viewer(viewer), endpoint=self.prompt_endpoint)
         else:
             events = self._history.events(self._session, self._viewer(viewer))
-        if n is None:
-            return events
-        return events[-n:] if n > 0 else []
+        return events if n is None else (events[-n:] if n > 0 else [])
 
     def search(self, query: str, viewer: Viewer, scope: str = "person", limit: int = 5, *, strict: bool = False) -> list[Event]:
         """``strict``: raises when something that should be searched is not."""

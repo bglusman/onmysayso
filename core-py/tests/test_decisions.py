@@ -10,7 +10,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from household.decisions import AskFirstFacts, DecisionResult, DecisionStatus, TurnAccessFacts, decide, unwrap_decision
+from household.decisions import (
+    AskFirstFacts, DecisionResult, DecisionStatus, OpenQuestionFacts, OpenQuestionOutcome,
+    TurnAccessFacts, decide, unwrap_decision,
+)
 
 
 def test_a_result_holds_a_value_exactly_when_it_is_decided():
@@ -26,7 +29,7 @@ def test_a_decision_that_asks_for_confirmation_is_not_taken_for_a_yes():
 
 
 def test_no_authority_input_has_a_default_that_could_stand_in_for_a_forgotten_one():
-    for cls in (TurnAccessFacts, AskFirstFacts):
+    for cls in (TurnAccessFacts, AskFirstFacts, OpenQuestionFacts):
         assert all(f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
                    for f in dataclasses.fields(cls))
 
@@ -54,3 +57,21 @@ def test_ask_first_decision_table(
         asked_previously=asked_previously,
     )
     assert unwrap_decision(decide("ask_first", facts)) == expected
+
+
+@pytest.mark.parametrize(
+    ("turn_source", "within_window", "expected"),
+    [
+        ("followup", True, True),
+        ("followup", False, False),
+        ("wake", True, False),
+        (None, True, False),
+        ("engaged", True, False),
+    ],
+)
+def test_open_question_decision_table(turn_source: str | None, within_window: bool, expected: bool) -> None:
+    facts = OpenQuestionFacts(
+        turn_source=turn_source, speaker_profile="child", speaker_lowered=True, speaker_guest=False,
+        asked_by_profile="adult", same_account=True, room="kitchen", within_window=within_window,
+    )
+    assert unwrap_decision(decide("open_question", facts)) == OpenQuestionOutcome(allow=expected)

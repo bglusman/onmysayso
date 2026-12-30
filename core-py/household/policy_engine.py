@@ -17,7 +17,8 @@ from household.decisions import (
     AskFirstFacts, AskFirstResult, DecisionName, DecisionResult, DecisionStatus,
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
-    ModelRouteOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome, UnsureWakeFacts, UnsureWakeResult,
+    ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome,
+    UnsureWakeFacts, UnsureWakeResult,
     decide, decide_model_route, unwrap_decision,
 )
 
@@ -228,6 +229,7 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
                            lambda _: MemoryKeepOutcome(may_log=False, zone_refuses=True,
                                                        write_request_log=False, append_memory=False)),
     "ask_first": _schema(AskFirstFacts, None, lambda _: "none", {"mode": _ASK_FIRST_MODES}),
+    "open_question": _schema(OpenQuestionFacts, OpenQuestionOutcome, lambda _: OpenQuestionOutcome(allow=False)),
     "unsure_wake": _schema(UnsureWakeFacts, None, lambda _: "silent", {"mode": _UNSURE_WAKE_MODES}),
 }
 
@@ -467,6 +469,8 @@ class PolicyDispatcher:
     def decide(self, name: Literal["memory_keep"], facts: MemoryKeepFacts) -> DecisionResult[MemoryKeepOutcome]: ...
     @overload
     def decide(self, name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[AskFirstResult]: ...
+    @overload
+    def decide(self, name: Literal["open_question"], facts: OpenQuestionFacts) -> DecisionResult[OpenQuestionOutcome]: ...
     @overload
     def decide(self, name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
     @overload

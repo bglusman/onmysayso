@@ -566,3 +566,37 @@ async def test_a_trusted_wake_never_takes_a_request_for_the_phrase(said):
         await until(lambda: len(r.stt.heard) == 1)
         await until(lambda: r.brain.asked == [said] or r.s.state_line().startswith("ASLEEP"), 8)
         assert "Yes?" not in r.tts.said
+
+
+async def test_local_satellite_sends_spoken_question_only_for_spoken_followup():
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    class TrackingBrain:
+        accepts_turn_source = True
+        accepts_spoken_question = True
+
+        def __init__(self, replies: list[str]) -> None:
+            self._replies = iter(replies)
+
+        async def reply(self, text, history, access, *, turn_source=None, spoken_question=None):
+            del history, access
+            seen.append((text, turn_source, spoken_question))
+            return next(self._replies, "Done.")
+
+    long_reply = " ".join(f"word{i}" for i in range(1, 55)) + ". Should I buy the red jacket?"
+    brain = TrackingBrain(["Got it. Did you mean Dashiell Hammett?", long_reply, "Done."])
+    cfg = config(listening={"idle_s": 5.0}, reply={"target_max_words": 20, "stream_first_sentence": False})
+    async with Running(FakeRoom(), cfg, brain=brain, stt=Stt("Librarian, play Hammett", "Yes.", "Sure, buy it.")) as r:
+        r.room.speak(wake_and())
+        await until(lambda: len(r.tts.said) == 1 and not r.s._playing, 8)
+        assert r.tts.said[0] == "Got it. Did you mean Dashiell Hammett?"
+        await asyncio.sleep(0.3)
+        r.room.speak(np.concatenate([noise(0.8, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: len(r.tts.said) == 2 and not r.s._playing, 8)
+        assert "Want me to go on?" in r.tts.said[1]
+        await asyncio.sleep(0.3)
+        r.room.speak(np.concatenate([noise(0.8, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+        await until(lambda: len(seen) == 3, 8)
+    assert seen[0] == ("play Hammett", "wake", None)
+    assert seen[1] == ("Yes.", "followup", "Did you mean Dashiell Hammett?")
+    assert seen[2] == ("Sure, buy it.", "followup", None)

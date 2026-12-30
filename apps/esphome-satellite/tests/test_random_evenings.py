@@ -408,6 +408,8 @@ class EveningRig:
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
+        self.transport.on_listen_start = self.bridge.listen_start
+        self.transport.on_listen_end = self.bridge.listen_end
         self._task: asyncio.Task[None] | None = None
         self._playing = False
         self._linger_handle: asyncio.TimerHandle | None = None

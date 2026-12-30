@@ -30,7 +30,7 @@ from onmysayso_voice.transport.careful_stt import CarefulTranscriber
 from onmysayso_voice.transport.child_training import ChildTraining
 from onmysayso_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudioCapture, prune_old_calls, recording_status
 from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
-                                                     early_sentence, is_continue, wants_detail)
+                                                     early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
 from onmysayso_voice.transport.wake_gate import LISTENING_MODES, WakeGate, asks_stop_or_pause, says_stop
@@ -543,6 +543,7 @@ class VoiceCore:
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
         self._abandoned = self._mic_closed = 0
+        self._spoken_question: str | None = None
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
         self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
@@ -1175,11 +1176,13 @@ class VoiceCore:
     def abandon(self) -> None:
         """The person called off what they were saying (a button): a request that has not become a turn yet is dropped."""
         self._abandoned += 1
+        self._spoken_question = None
         self._ack_owed.clear()
 
     def microphone_closed(self) -> None:
         """The rest of an unfinished sentence cannot come any more: it is dropped. What was said whole is still answered."""
         self._mic_closed += 1
+        self._spoken_question = None
         self._ack_owed.clear()
 
     async def _pay_ack(self, transport: Transport, who: Speaker, queue: asyncio.Queue[_Heard | None]) -> None:
@@ -1465,9 +1468,12 @@ class VoiceCore:
                 kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
             if self._reply_target is not None:
                 kwargs["reply_max_words"] = self._reply_detail if detail else self._reply_target
+        spoken_q, self._spoken_question = self._spoken_question, None
         if getattr(self._brain, "accepts_turn_source", False):  # a wake word, or follow-up listening with none
             if not (engaged or held_go_on) and (src := getattr(transport, "turn_source", None) or ("wake" if stop_core and woke else verdict.kind)) in ("wake", "followup"):
                 kwargs["turn_source"] = src
+                if src == "followup" and spoken_q is not None and getattr(self._brain, "accepts_spoken_question", False):
+                    kwargs["spoken_question"] = spoken_q
         early: _EarlyReply | None = None
         stream = self._stream_first and getattr(self._brain, "accepts_stream", False)
         interim = getattr(self._brain, "accepts_interim", False)
@@ -1518,6 +1524,7 @@ class VoiceCore:
                 if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
                     turn.reply = reply
         mark("playout_end")
+        self._spoken_question = last_question(plain_speech(reply)) if heard and who.identity not in self._rest else None
         if not stop_core:
             self._gate.touch(who.identity)
         if heard:
@@ -1544,6 +1551,7 @@ class VoiceCore:
         chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps)
         async with self._floor:
             heard = await self._speak(transport, chunk)
+        self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None
         self._gate.touch(who.identity)
         if heard:
             self._arm_game_timer(transport, who.identity)
@@ -1671,6 +1679,7 @@ class VoiceCore:
                 raise
 
         source, reply = (whole(), plain_speech(reply)) if pieces is None else (pieces, "")
+        self._spoken_question = None
         # the offer to go on is a question we add, not one asked
         self._spoken = spoken = _Spoken(talk or _Talk(), echo_words(reply), "?" in reply.removesuffix(OFFER))
         self._playing = True

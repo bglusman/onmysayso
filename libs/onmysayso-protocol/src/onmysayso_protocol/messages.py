@@ -50,6 +50,7 @@ LIMITS: dict[str, float] = {
     "max_control_per_s": 20,        # JSON messages per second after hello (burst of 2x)
     "max_audio_bytes_per_s": 96000,  # sustained upload; real time is 32000, so 3x covers bursts and catch-up
 }
+MAX_SPOKEN_QUESTION_CHARS = 200  # turn.start.spoken_question (only for a follow-up)
 
 _ID = re.compile(r"[A-Za-z0-9._-]{1,64}")  # used with fullmatch: "$" would accept a trailing newline
 
@@ -150,18 +151,17 @@ def _opt(check: Check) -> Check:
     return lambda v: None if v is None else check(v)
 
 
-def _account(v: Any) -> str:
-    if (not isinstance(v, str) or not 1 <= len(v) <= 128 or not v.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)):
-        raise _bad("account", "expected a printable string of 1-128 chars")
-    return v
+def _printable(name: str, limit: int) -> Check:
+    def check(v: Any) -> str:
+        if (not isinstance(v, str) or not 1 <= len(v) <= limit or not v.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)):
+            raise _bad(name, f"expected a printable string of 1-{limit} chars")
+        return v
+    return check
 
 
-def _room(v: Any) -> str:
-    if (not isinstance(v, str) or not 1 <= len(v) <= 128 or not v.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)):
-        raise _bad("room", "expected a printable string of 1-128 chars")
-    return v
+_account = _printable("account", 128)
+_room = _printable("room", 128)
 
 
 def _unit_float(name: str) -> Check:
@@ -284,6 +284,7 @@ class TurnStart:
     listening_mode: str | None = None  # gateway voice clients: the mode the call is in now (``always`` | ``wake_word``)
     reply_max_words: int | None = None  # voice clients: the most words the reply may take to speak (a ceiling, never a goal)
     turn_source: str | None = None  # voice clients: ``wake`` (after wake word/button) | ``followup`` (open listen window)
+    spoken_question: str | None = None  # voice clients: last question spoken to the end (only when turn_source == "followup")
     playing: bool | None = None  # voice clients: True while a source of ``[while_playing]`` is playing, False when none
     type: str = "turn.start"
 
@@ -479,6 +480,7 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                "listening_mode": _opt(_enum("listening_mode", LISTENING_MODES)),
                                "reply_max_words": _opt(_int("reply_max_words", 5, 2000)),
                                "turn_source": _opt(_enum("turn_source", TURN_SOURCES)),
+                               "spoken_question": _opt(_printable("spoken_question", MAX_SPOKEN_QUESTION_CHARS)),
                                "playing": _opt(_bool("playing"))}),
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
@@ -558,6 +560,8 @@ def parse_client(text: str | bytes) -> ClientMessage:
         raise _bad("text", "required and non-empty when input is 'text'")
     if isinstance(msg, TurnStart) and msg.input == "game_timeout" and msg.text is not None:
         raise _bad("text", "not permitted when input is 'game_timeout'")
+    if isinstance(msg, TurnStart) and msg.spoken_question is not None and msg.turn_source != "followup":
+        raise _bad("spoken_question", "only permitted when turn_source is 'followup'")
     return msg
 
 
