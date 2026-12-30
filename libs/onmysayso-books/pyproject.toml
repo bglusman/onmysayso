@@ -1,0 +1,25 @@
+[project]
+name = "onmysayso-books"
+version = "0.0.0"
+description = "Private EPUB-to-audiobook builder with exact text-to-time map over Wyoming TTS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "onmysayso-client",
+]
+
+[project.scripts]
+onmysayso-books = "onmysayso_books.books_cli:main"
+
+[tool.uv.sources]
+onmysayso-client = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

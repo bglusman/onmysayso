@@ -19,6 +19,7 @@ RUNNING = (*CORE_RUNNING, "apps/livekit-agent/src", "apps/esphome-satellite/src"
 NOT_RUNNING = {
     "onmysayso_bench.*": "evaluation tools",
     "onmysayso_infra.*": "setup and repair tools, run by hand",
+    "onmysayso_books.*": "a command run by hand; the reading skill will use it",
     "onmysayso_client.verify": "the smoke receipt, run by hand through `onmysayso verify`",
     "onmysayso_router.anyjev": "router experiment",
     "onmysayso_router.laya": "router experiment",

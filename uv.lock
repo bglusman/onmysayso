@@ -15,6 +15,7 @@ members = [
     "local-satellite",
     "mlx-stt-server",
     "onmysayso-bench",
+    "onmysayso-books",
     "onmysayso-client",
     "onmysayso-infra",
     "onmysayso-lua",
@@ -1779,6 +1780,25 @@ requires-dist = [
     { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
     { name = "onmysayso-router", editable = "libs/onmysayso-router" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-books"
+version = "0.0.0"
+source = { editable = "libs/onmysayso-books" }
+dependencies = [
+    { name = "onmysayso-client" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "onmysayso-client", editable = "libs/onmysayso-client" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
