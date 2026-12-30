@@ -7,11 +7,12 @@ Owns ``turn_access``, ``hosted_allowed``, ``model_route``, ``memory_reads``, ``m
 from __future__ import annotations
 
 import enum
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar, assert_never, overload
 
 from onmysayso_memory.memory import MODES
+from onmysayso_tools.skill_spec import OFFER_REASON_RANK
 from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
 from household.authority import ProfileName, parse_profile
@@ -28,6 +29,7 @@ T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
+    "skill_choice",
 ]
 
 
@@ -232,6 +234,18 @@ class OpenQuestionOutcome:
 class UnsureWakeFacts:
     """Plain input facts for the ``unsure_wake`` decision."""
     in_band: bool
+
+
+@dataclass(frozen=True)
+class SkillChoiceFacts:
+    """Plain input facts for ``skill_choice``: offer reasons only, never spoken words."""
+    reasons: Mapping[str, str]
+    order: tuple[str, ...]
+
+@dataclass(frozen=True)
+class SkillChoiceOutcome:
+    """Plain output of ``skill_choice``: one offered skill name, or ``"ask"``."""
+    choice: str
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -582,14 +596,32 @@ def _decide_unsure_wake(facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResu
     return DecisionResult(status=DecisionStatus.DECIDED, value=res)
 
 
+def _decide_skill_choice(facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]:
+    for reason in facts.reasons.values():
+        if reason not in OFFER_REASON_RANK:
+            raise ValueError(f"unknown offer reason {reason!r}")
+    if not facts.reasons:
+        return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome("ask"))
+    best = min(OFFER_REASON_RANK[r] for r in facts.reasons.values())
+    if best == OFFER_REASON_RANK["similar"]:
+        return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome("ask"))
+    top = [name for name, r in facts.reasons.items() if OFFER_REASON_RANK[r] == best]
+    if len(top) == 1:
+        return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome(top[0]))
+    ranked = [name for name in top if name in facts.order]
+    winner = min(ranked, key=facts.order.index) if ranked else "ask"
+    return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome(winner))
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
-                 | OpenQuestionFacts | UnsureWakeFacts)
+                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
-                   | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult])
+                   | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult]
+                   | DecisionResult[SkillChoiceOutcome])
 
 
 @overload
@@ -618,6 +650,8 @@ def decide(name: Literal["ask_first"], facts: AskFirstFacts) -> DecisionResult[A
 def decide(name: Literal["open_question"], facts: OpenQuestionFacts) -> DecisionResult[OpenQuestionOutcome]: ...
 @overload
 def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
+@overload
+def decide(name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -663,5 +697,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, UnsureWakeFacts):
                 raise TypeError(f"unsure_wake requires UnsureWakeFacts, got {type(facts).__name__}")
             return _decide_unsure_wake(facts)
+        case "skill_choice":
+            if not isinstance(facts, SkillChoiceFacts):
+                raise TypeError(f"skill_choice requires SkillChoiceFacts, got {type(facts).__name__}")
+            return _decide_skill_choice(facts)
         case _:
             assert_never(name)

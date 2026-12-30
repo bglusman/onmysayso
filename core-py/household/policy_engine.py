@@ -10,6 +10,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, Union, cast, get_args, get_origin, get_type_hints, overload
 
+from onmysayso_tools.skill_spec import OFFER_REASON_RANK
 from onmysayso_voice.speakerid.access import Cap, DeviceProfile
 
 from household.authority import ProfileName
@@ -17,7 +18,8 @@ from household.decisions import (
     AskFirstFacts, AskFirstResult, DecisionName, DecisionResult, DecisionStatus,
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
-    ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind, TurnAccessFacts, TurnAccessOutcome,
+    ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind,
+    SkillChoiceFacts, SkillChoiceOutcome, TurnAccessFacts, TurnAccessOutcome,
     UnsureWakeFacts, UnsureWakeResult,
     decide, decide_model_route, unwrap_decision,
 )
@@ -25,7 +27,8 @@ from household.decisions import (
 log = logging.getLogger(__name__)
 PlainDict = dict[str, Any]
 DelegateFn = Callable[[str, PlainDict | None], PlainDict]
-FieldSpec = Literal["bool", "bool?", "int", "str", "str?", "caps"] | frozenset[str]
+FieldSpec = Literal["bool", "bool?", "int", "str", "str?", "caps", "str_list", "reason_map"] | frozenset[str]
+_OFFER_REASONS = frozenset(OFFER_REASON_RANK)
 
 _CAPS_BY_NAME: dict[str, Cap] = {c.name.lower(): c for c in Cap if c.name}
 _VOCABS: dict[str, frozenset[str]] = {
@@ -101,6 +104,10 @@ def _field_spec(name: str, hint: Any) -> FieldSpec:
         args = [a for a in get_args(hint) if a is not type(None)]
         if len(args) == 1 and args[0] in (bool, str):
             return "bool?" if args[0] is bool else "str?"
+    if origin is tuple and get_args(hint) == (str, ...):
+        return "str_list"
+    if origin is Mapping and name == "reasons" and get_args(hint) == (str, str):
+        return "reason_map"
     if hint is bool:
         return "bool"
     if hint is int and name in ("caps", "speaker_caps"):
@@ -166,8 +173,8 @@ def _plain_map(raw: Any) -> PlainDict:
 def _encode(obj: Any, schema: Mapping[str, FieldSpec]) -> PlainDict:
     out: PlainDict = {}
     for f in dataclasses.fields(obj):
-        v: Any = getattr(obj, f.name)
-        out[f.name] = _encode_caps(v) if schema[f.name] == "caps" else v
+        v, spec = getattr(obj, f.name), schema[f.name]
+        out[f.name] = _encode_caps(v) if spec == "caps" else list(v) if spec == "str_list" else dict(v) if spec == "reason_map" else v
     return out
 
 
@@ -184,6 +191,20 @@ def _decode(raw: PlainDict, schema: Mapping[str, FieldSpec], *, allow_missing_nu
         v = raw[k]
         if spec == "caps":
             v = _decode_caps(v)
+        elif spec == "str_list":
+            if not isinstance(v, list) or not all(type(x) is str for x in cast(list[Any], v)):
+                raise TypeError(f"{k} must be a list of str")
+            v = tuple(cast(list[str], v))
+        elif spec == "reason_map":
+            if v == []:  # empty Lua table at depth > 0 decodes as []
+                v = {}
+            elif not isinstance(v, dict):
+                raise TypeError(f"{k} must be a map of str to offer reason")
+            else:
+                for rk, rv in cast(dict[Any, Any], v).items():
+                    if type(rk) is not str or type(rv) is not str or rv not in _OFFER_REASONS:
+                        raise ValueError(f"{k} entries must map str to closed offer reason")
+                v = dict(cast(dict[str, str], v))
         elif spec == "int":
             if type(v) is not int:
                 raise TypeError(f"{k} must be int")
@@ -231,6 +252,7 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
     "ask_first": _schema(AskFirstFacts, None, lambda _: "none", {"mode": _ASK_FIRST_MODES}),
     "open_question": _schema(OpenQuestionFacts, OpenQuestionOutcome, lambda _: OpenQuestionOutcome(allow=False)),
     "unsure_wake": _schema(UnsureWakeFacts, None, lambda _: "silent", {"mode": _UNSURE_WAKE_MODES}),
+    "skill_choice": _schema(SkillChoiceFacts, SkillChoiceOutcome, lambda _: SkillChoiceOutcome(choice="ask")),
 }
 
 
@@ -253,7 +275,7 @@ def _encode_outcome(spec: _DecisionSchema, outcome: Any) -> PlainDict:
     return {"mode": outcome} if spec.out_type is None else _encode(outcome, spec.out_fields)
 
 
-def _validate_result(name: str, raw: Any) -> DecisionResult[Any]:
+def _validate_result(name: str, raw: Any, *, facts: Any = None) -> DecisionResult[Any]:
     """Shape, types and vocabularies only: which answers are allowed is the household's policy, not a ceiling set here."""
     spec, plain = _ALL_SCHEMAS[name], _plain_map(raw)
     status = plain.get("status", DecisionStatus.DECIDED.value)
@@ -268,6 +290,13 @@ def _validate_result(name: str, raw: Any) -> DecisionResult[Any]:
         return DecisionResult(status=DecisionStatus.NEEDS_CONFIRMATION, value=None, confirmation_reason=reason)
     decoded = _decode({k: v for k, v in plain.items() if k != "status"}, spec.out_fields)
     value = decoded["mode"] if spec.out_type is None else spec.out_type(**decoded)
+    if name == "skill_choice" and isinstance(value, SkillChoiceOutcome):
+        if not value.choice or (
+            isinstance(facts, SkillChoiceFacts)
+            and value.choice != "ask"
+            and (value.choice not in facts.reasons or facts.reasons[value.choice] == "similar")
+        ):
+            raise ValueError("skill_choice may only pick an offered non-similar skill or 'ask'")
     return DecisionResult(status=DecisionStatus.DECIDED, value=value)
 
 
@@ -440,7 +469,7 @@ class PolicyDispatcher:
             plain_facts = _encode(facts, spec.in_fields)
             delegate = self._make_delegate(current=name, current_facts=facts, current_plain=plain_facts,
                                            allowed=frozenset(policy_spec.delegates), depth=depth, active=active)
-            return _validate_result(name, self._compiled[name](plain_facts, delegate))
+            return _validate_result(name, self._compiled[name](plain_facts, delegate), facts=facts)
         except TimeoutError as exc:
             now = time.monotonic()
             last = self._last_timeout_warn.get(name)
@@ -473,6 +502,8 @@ class PolicyDispatcher:
     def decide(self, name: Literal["open_question"], facts: OpenQuestionFacts) -> DecisionResult[OpenQuestionOutcome]: ...
     @overload
     def decide(self, name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
+    @overload
+    def decide(self, name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
     @overload
     def decide(self, name: str, facts: Any) -> DecisionResult[Any]: ...
 

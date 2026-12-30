@@ -368,10 +368,16 @@ class DebugConfig:
 
 
 _DEBUG_KEYS = frozenset({"save_requests", "keep_days", "save_everyone"})
-_DECISIONS_KEYS = frozenset({"router", "routes", "target_picker", "local", "addressed", "addressed_wake_threshold", "addressed_followup_threshold", "addressed_run"})
+_DECISIONS_KEYS = frozenset({
+    "router", "routes", "target_picker", "local", "addressed",
+    "addressed_wake_threshold", "addressed_followup_threshold", "addressed_run",
+    "skill_order", "skill_words", "offer_timeout_s",
+})
 _DECISION_ROUTERS = ("auto", "off", "gemini-decision-2", "local")
 _ADDRESSED_MODES = ("off", "log", "on")
 _ADDRESSED_RUN_MODES = ("parallel", "serial")
+_SKILL_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+DEFAULT_OFFER_TIMEOUT_S = 0.8
 DEFAULT_DECISION_ROUTES: tuple[str, ...] = BUILTIN_ROUTE_NAMES  # every built-in group
 
 
@@ -393,6 +399,9 @@ class DecisionsConfig:
     addressed_wake_threshold: float = 0.05
     addressed_followup_threshold: float = 0.30
     addressed_run: str = "parallel"
+    skill_order: tuple[str, ...] = ()
+    skill_words: Mapping[str, str] = field(default_factory=dict)
+    offer_timeout_s: float = DEFAULT_OFFER_TIMEOUT_S
 
     def __post_init__(self) -> None:
         if self.router not in _DECISION_ROUTERS:
@@ -407,6 +416,14 @@ class DecisionsConfig:
             raise ValueError(f"decisions.addressed_run must be one of {_ADDRESSED_RUN_MODES}")
         _unit_float(self.addressed_wake_threshold, "decisions.addressed_wake_threshold")
         _unit_float(self.addressed_followup_threshold, "decisions.addressed_followup_threshold")
+        if not isinstance(self.skill_order, tuple) or not all(isinstance(s, str) and _SKILL_NAME_RE.fullmatch(s) for s in self.skill_order):
+            raise ValueError("decisions.skill_order must contain valid skill names")
+        if not isinstance(self.skill_words, Mapping) or not all(
+            isinstance(w, str) and w.strip() and isinstance(s, str) and _SKILL_NAME_RE.fullmatch(s)
+            for w, s in self.skill_words.items()
+        ):
+            raise ValueError("decisions.skill_words must map non-empty phrases to valid skill names")
+        _positive_float(self.offer_timeout_s, "decisions.offer_timeout_s")
 
 
 def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig:
@@ -447,9 +464,22 @@ def _parse_decisions(raw: Any, *, environ: Mapping[str, str]) -> DecisionsConfig
         raise ValueError(f"decisions.addressed_run must be one of {_ADDRESSED_RUN_MODES}")
     wake_t = _unit_float(raw.get("addressed_wake_threshold", 0.05), "decisions.addressed_wake_threshold")
     followup_t = _unit_float(raw.get("addressed_followup_threshold", 0.30), "decisions.addressed_followup_threshold")
+    raw_order = raw.get("skill_order", ())
+    if not isinstance(raw_order, (list, tuple)) or not all(isinstance(s, str) and _SKILL_NAME_RE.fullmatch(s) for s in raw_order):
+        raise ValueError("decisions.skill_order must be a list of valid skill names")
+    skill_order = tuple(dict.fromkeys(raw_order))
+    raw_words = raw.get("skill_words", {})
+    if not isinstance(raw_words, dict) or not all(
+        isinstance(w, str) and w.strip() and isinstance(s, str) and _SKILL_NAME_RE.fullmatch(s)
+        for w, s in raw_words.items()
+    ):
+        raise ValueError("decisions.skill_words must map non-empty phrases to valid skill names")
+    skill_words = {w.strip().lower(): s for w, s in raw_words.items()}
+    offer_timeout_s = _positive_float(raw.get("offer_timeout_s", DEFAULT_OFFER_TIMEOUT_S), "decisions.offer_timeout_s")
     return DecisionsConfig(router=router, routes=routes, target_picker=target_picker, local=local,
                            addressed=addressed, addressed_wake_threshold=wake_t, addressed_followup_threshold=followup_t,
-                           addressed_run=addressed_run)
+                           addressed_run=addressed_run, skill_order=skill_order, skill_words=skill_words,
+                           offer_timeout_s=offer_timeout_s)
 
 
 def _parse_debug(raw: Any) -> DebugConfig:

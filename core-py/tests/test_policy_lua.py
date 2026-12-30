@@ -41,6 +41,7 @@ from household.decisions import (  # noqa: E402
     MemoryVisibilityFacts,
     ModelRouteFacts,
     OpenQuestionFacts,
+    SkillChoiceFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
     UnsureWakeFacts,
@@ -488,6 +489,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
         asked_by_profile="adult", same_account=True, room="kitchen", within_window=True,
     )),
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
+    ("skill_choice", SkillChoiceFacts(reasons={"alpha": "own", "beta": "catalogue"}, order=("beta", "alpha"))),
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
 ]

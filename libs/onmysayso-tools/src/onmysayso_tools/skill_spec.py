@@ -9,9 +9,12 @@ from __future__ import annotations
 import enum
 import logging
 import re
+import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from onmysayso_tools.outcome import Failed
@@ -43,6 +46,100 @@ class SkillStatus(enum.Enum):
     OK = "ok"
     REFUSED = "refused"
     FAILED = "failed"
+
+
+class OfferReason(enum.Enum):
+    """Closed strength order for dry-run offers, strongest first (no numeric score)."""
+    NAMED = "named"
+    IN_PROGRESS = "in_progress"
+    OWN = "own"
+    CATALOGUE = "catalogue"
+    SIMILAR = "similar"
+
+ROUTER_PICK_REASON = "router_pick"
+SILENT_REASON = "silent"
+OFFER_REASON_ORDER: tuple[OfferReason, ...] = tuple(OfferReason)
+DEFAULT_TITLE_WORDS: frozenset[str] = frozenset({"book", "song", "music", "story", "tale"})
+OFFER_REASON_RANK: Mapping[str, int] = MappingProxyType({
+    OfferReason.NAMED.value: 0,
+    OfferReason.IN_PROGRESS.value: 1,
+    OfferReason.OWN.value: 2,
+    ROUTER_PICK_REASON: 3,
+    OfferReason.CATALOGUE.value: 4,
+    SILENT_REASON: 4,
+    OfferReason.SIMILAR.value: 5,
+})
+
+@dataclass(frozen=True)
+class Offer:
+    """Dry-run offer returned by ``Skill.consider``; carries no numeric score."""
+    summary: str
+    reason: OfferReason
+    args: Mapping[str, Any]
+    missing: tuple[str, ...] = ()
+    private: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.summary, str) or not self.summary.strip() or "\n" in self.summary or "\r" in self.summary:
+            raise ValueError("Offer.summary must be a single non-empty line")
+        if not isinstance(self.reason, OfferReason) or not isinstance(self.args, Mapping) or not isinstance(self.private, bool):
+            raise ValueError("Offer requires OfferReason, mapping args, and boolean private")
+        if not isinstance(self.missing, tuple) or not all(isinstance(m, str) and m.strip() for m in self.missing):
+            raise ValueError("Offer.missing must be a tuple of non-empty field names")
+
+class DryRunViolation(PermissionError):
+    """Raised when a skill dry run attempts to act, speak, or write memory."""
+
+class _FrozenDryObj:
+    __slots__ = ()
+    def __setattr__(self, name: str, _v: Any) -> None:
+        raise DryRunViolation(f"dry run cannot mutate {name}")
+    def __delattr__(self, name: str) -> None:
+        raise DryRunViolation(f"dry run cannot delete {name}")
+
+class ReadOnlyMemory(_FrozenDryObj):
+    """Memory facade for dry runs: any write or mutation raises ``DryRunViolation``."""
+    __slots__ = ("_reader",)
+    def __init__(self, reader: Callable[[str], tuple[str, ...]] | None = None) -> None:
+        object.__setattr__(self, "_reader", reader)
+    def read(self, query: str) -> tuple[str, ...]:
+        reader = object.__getattribute__(self, "_reader")
+        return () if reader is None else tuple(reader(query))
+    def __getattr__(self, name: str) -> Any:
+        def _blocked(*_a: Any, **_kw: Any) -> Any:
+            raise DryRunViolation(f"dry run cannot call memory.{name}")
+        return _blocked
+
+class DryRunCancel(_FrozenDryObj):
+    """Read-only cancel view for ``Skill.consider``: exposes ``is_set()`` and ``wait()`` only."""
+    __slots__ = ("_event",)
+    def __init__(self, event: threading.Event | None = None) -> None:
+        object.__setattr__(self, "_event", event if event is not None else threading.Event())
+    def is_set(self) -> bool:
+        return bool(object.__getattribute__(self, "_event").is_set())
+    def wait(self, timeout: float | None = None) -> bool:
+        return bool(object.__getattribute__(self, "_event").wait(timeout))
+    def __getattr__(self, name: str) -> Any:
+        raise DryRunViolation(f"dry run cancel forbids {name}")
+
+class DryRunContext(_FrozenDryObj):
+    """Read-only context for ``Skill.consider``: no dispatcher, no writing memory, no speaker."""
+    __slots__ = ("user", "room", "shared_room", "private", "guest", "child", "memory", "extra", "deadline", "cancel")
+    def __init__(self, *, user: str = "", room: str | None = None, shared_room: bool = False,
+                 private: bool = False, guest: bool = False, child: bool = False,
+                 memory: ReadOnlyMemory | None = None, extra: Mapping[str, Any] | None = None,
+                 deadline: float | None = None, cancel: DryRunCancel | None = None) -> None:
+        for k, v in (("user", user), ("room", room), ("shared_room", shared_room), ("private", private),
+                     ("guest", guest), ("child", child), ("memory", memory or ReadOnlyMemory()),
+                     ("extra", MappingProxyType(dict(extra or {}))),
+                     ("deadline", deadline), ("cancel", cancel if cancel is not None else DryRunCancel())):
+            object.__setattr__(self, k, v)
+    def is_cancelled(self) -> bool:
+        return bool(self.cancel.is_set())
+    def remaining_s(self) -> float | None:
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+    def __getattr__(self, name: str) -> Any:
+        raise DryRunViolation(f"dry run context forbids {name}")
 
 
 @dataclass(frozen=True)
@@ -124,6 +221,12 @@ class Skill:
     choice: SkillChoice | None = field(default=None, kw_only=True)
     form: Form | None = field(default=None, kw_only=True)
     retry_on_miss: bool = field(default=True, kw_only=True)
+    consider: Callable[[str, DryRunContext], Offer | None] | None = field(default=None, kw_only=True)
+    undo_start: Callable[[Mapping[str, Any], ToolContext, SkillResult], Any] | None = field(default=None, kw_only=True)
+    kinds: tuple[str, ...] = field(default=(), kw_only=True)
+    title_words: frozenset[str] = field(default=DEFAULT_TITLE_WORDS, kw_only=True)
+    clashes_with: tuple[str, ...] = field(default=(), kw_only=True)
+    may_be_private: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:
@@ -137,7 +240,7 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: cap must be a Cap")
         if not isinstance(self.parameters, Mapping) or self.parameters.get("type") != "object":
             raise ValueError(f"skill {self.name!r}: parameters must be a JSON Schema object")
-        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss"):
+        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"skill {self.name!r}: {flag_name} must be boolean")
         if self.tool is not None:
@@ -156,6 +259,19 @@ class Skill:
 
             if not isinstance(self.form, Form):
                 raise ValueError(f"skill {self.name!r}: form must be a Form")
+        if self.consider is not None and not callable(self.consider):
+            raise ValueError(f"skill {self.name!r}: consider must be callable")
+        if self.undo_start is not None and not callable(self.undo_start):
+            raise ValueError(f"skill {self.name!r}: undo_start must be callable")
+        if not isinstance(self.kinds, tuple) or not all(isinstance(k, str) and k.strip() for k in self.kinds):
+            raise ValueError(f"skill {self.name!r}: kinds must be a tuple of non-empty strings")
+        if not isinstance(self.title_words, frozenset) or not all(isinstance(w, str) and w.strip() for w in self.title_words):
+            raise ValueError(f"skill {self.name!r}: title_words must be a frozenset of non-empty strings")
+        if not isinstance(self.clashes_with, tuple) or not all(
+            isinstance(c, str) and _NAME_RE.fullmatch(c) and c != NONE_OPTION and c != self.name
+            for c in self.clashes_with
+        ):
+            raise ValueError(f"skill {self.name!r}: clashes_with must be a tuple of other valid skill names")
 
     def choice_text(self) -> str:
         """One-line description plus example phrases offered to the decision model."""
@@ -275,6 +391,21 @@ def safe_resolve_choice(
         log.warning("skill %s choice.resolve failed: non-mapping result %s", skill.name, type(parsed).__name__)
         return None
     return parsed
+
+
+def safe_consider(skill: Skill, sentence: str, ctx: DryRunContext) -> Offer | None:
+    """Call ``skill.consider(sentence, ctx)``, logging only skill name and error type on failure (never words)."""
+    if skill.consider is None:
+        return None
+    try:
+        offer = skill.consider(sentence, ctx)
+    except Exception as exc:  # noqa: BLE001 - dry-run failure yields no offer
+        log.warning("skill %s consider failed: %s", skill.name, type(exc).__name__)
+        return None
+    if offer is not None and not isinstance(offer, Offer):
+        log.warning("skill %s consider failed: non-Offer result %s", skill.name, type(offer).__name__)
+        return None
+    return offer
 
 
 def safe_speak(skill: Skill, result: SkillResult) -> str:

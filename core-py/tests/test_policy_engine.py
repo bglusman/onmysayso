@@ -39,6 +39,8 @@ from household.decisions import (  # noqa: E402
     ModelRouteOutcome,
     OpenQuestionFacts,
     OpenQuestionOutcome,
+    SkillChoiceFacts,
+    SkillChoiceOutcome,
     TurnAccessFacts,
     TurnAccessOutcome,
     UnsureWakeFacts,
@@ -106,6 +108,7 @@ def _sample_facts() -> dict[str, Any]:
             asked_by_profile="adult", same_account=True, room="kitchen", within_window=True,
         ),
         "unsure_wake": UnsureWakeFacts(in_band=True),
+        "skill_choice": SkillChoiceFacts(reasons={"alpha": "in_progress", "beta": "catalogue"}, order=("beta", "alpha")),
     }
 
 
@@ -200,6 +203,7 @@ def test_startup_validation_rejects_bad_config_and_cycles() -> None:
     ("ask_first", "none"),
     ("open_question", OpenQuestionOutcome(allow=False)),
     ("unsure_wake", "silent"),
+    ("skill_choice", SkillChoiceOutcome(choice="ask")),
 ])
 def test_every_decision_fails_closed_and_logs_only_decision_and_error_kind(
     caplog: pytest.LogCaptureFixture, name: str, expected_fallback: Any,
@@ -277,6 +281,8 @@ def test_fallbacks_are_most_restrictive_and_never_wider_than_builtin() -> None:
             assert fb.allow is False
         elif name == "unsure_wake":
             assert fb == "silent"
+        elif name == "skill_choice":
+            assert fb == SkillChoiceOutcome(choice="ask")
 
 
 def _cyclic_dict() -> PlainDict:
@@ -302,6 +308,7 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     "ask_first": "none",
     "open_question": OpenQuestionOutcome(allow=False),
     "unsure_wake": "silent",
+    "skill_choice": SkillChoiceOutcome(choice="ask"),
 }
 
 
@@ -329,6 +336,8 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     ("ask_first", {"mode": "shout"}),
     ("open_question", {"allow": "yes"}),
     ("unsure_wake", {"mode": "shout"}),
+    ("skill_choice", {"choice": ""}),
+    ("skill_choice", {"choice": "unpermitted_skill"}),
 ])
 def test_bad_result_shapes_fail_closed(decision_name: str, bad_result: Any) -> None:
     dispatcher = PolicyDispatcher(

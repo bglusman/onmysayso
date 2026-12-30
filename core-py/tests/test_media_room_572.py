@@ -21,6 +21,7 @@ from onmysayso_protocol import messages as m
 from onmysayso_tools.audiobookshelf import AbsBook, AbsPlayback
 from onmysayso_tools.ha import HaClient
 from onmysayso_tools.media import MEDIA_ROOM_DECISION, MEDIA_TOOL, MediaRoomFacts, decide_media_room
+from onmysayso_voice.speakerid.access import Cap
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -31,6 +32,7 @@ from household.confirm import ANSWER_S  # noqa: E402
 from household.policy_engine import PolicyDispatcher, PolicySpec  # noqa: E402
 from household.policy_lua import default_policy_engines  # noqa: E402
 from household.programs import STARTED  # noqa: E402
+from household.skill_spec import Offer, OfferReason, Skill, SkillResult, SkillStatus  # noqa: E402
 
 LIVING = "media_player.living_room"
 KITCHEN = "media_player.kitchen"
@@ -1760,6 +1762,57 @@ def test_r4_the_persons_own_room_in_a_program_is_never_an_unknown_place(tmp_path
         try:
             await rig.identify(room="kitchen")
             assert STARTED in await rig.say("in the holidays, in two seconds, play Blue Horizon", room="kitchen")
+        finally:
+            await rig.close()
+
+    _run(case())
+
+
+class _PicksTheGroup(_FakeNoul):
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model, instructions
+        said = json.loads(state)["utterance"]
+        pick = next((k for k in options if k.startswith("group_")), "none") if said.startswith("listen") else "none"
+        return {k: (0.99 if k == pick else 0.001) for k in options}, None, 1.0
+
+
+@pytest.mark.parametrize(("private", "own_words", "answer"), [
+    (False, False, "yes"), (False, True, "yes"), (False, False, "no, the audiobook"), (True, False, "yes"),
+])
+def test_a_skill_that_only_asks_for_the_room_has_started_nothing(tmp_path: Path, private: bool, own_words: bool, answer: str) -> None:
+    """Two skills that overlap; the one that wins plays through the media tool, in a room without a speaker."""
+    ran: list[str] = []
+
+    async def case() -> None:
+        rig = _GatewayRig(tmp_path, lambda _msgs: [("text", "CHAT")], noul=_PicksTheGroup())
+        assert rig.brain._skills is not None
+        rig.brain._skills.register(Skill(
+            name="tunes", description="Play music", examples=("play {x}", "listen to {x}"),
+            read_args=lambda _s: {"action": "play", "query": "Blue Horizon"}, run=None, tool="media",
+            speak=lambda r: "Playing it." if own_words else str(r.value), cap=Cap.WEB_EGRESS, egress=True, changes=True,
+            allow_private=False, allow_guest=False, allow_child=False, kinds=("song",),
+            undo_start=lambda _a, _c, _r: ran.append("undo tunes"),
+            consider=lambda _s, _c: Offer("Blue Horizon", OfferReason.IN_PROGRESS, {"action": "play", "query": "Blue Horizon"}, private=private)))
+        rig.brain._skills.register(Skill(
+            name="spoken", description="Play audiobooks", examples=("play {x}", "listen to {x}"),
+            read_args=lambda _s: {}, run=lambda _a, _c: (ran.append("audiobook"), SkillResult(SkillStatus.OK, "Reading Blue Horizon."))[1],
+            speak=lambda r: str(r.value), cap=Cap.LOCAL_ANSWER, egress=False, changes=True,
+            allow_private=True, allow_guest=False, allow_child=False, kinds=("audiobook",),
+            consider=lambda _s, _c: Offer("Blue Horizon", OfferReason.OWN, {})))
+        await rig.brain.startup()
+        try:
+            await rig.identify(ALICE)
+            first = await rig.say("listen to Blue Horizon")
+            assert "Started" not in first and "Playing" not in first and rig.ha.posts == [] and ran == []
+            second = await rig.say(answer, turn_source="followup")
+            if private:  # the title is said to nobody: not now, and not by the reply to a "yes"
+                assert first == "I can't start the song here. Say which room."
+                assert rig.ha.posts == [] and "Blue Horizon" not in second
+            elif answer == "yes":
+                assert "Shall I play Blue Horizon" in first and "living room" in first
+                assert len([1 for path, _ in rig.ha.posts if "play" in path]) == 1
+            else:
+                assert ran == ["audiobook"] and rig.ha.posts == []  # and nothing was undone: nothing had started
         finally:
             await rig.close()
 

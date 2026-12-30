@@ -88,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
             problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
             for problem in problems:
                 print(f"PROBLEM {problem}", file=sys.stderr)
+            if cfg.brain is not None and (overlaps := cfg.brain.overlap_report()):
+                print(overlaps)
             print("configuration has problems" if problems else "configuration valid")
             return 1 if problems else 0
         finally:

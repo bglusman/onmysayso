@@ -88,8 +88,9 @@ from household.questions import (
 )
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
+from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, offer_tier, overlap_report
 from household.skill_router import (
-    ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_routed_skill)
+    ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_pending_offers, run_routed_skill)
 from onmysayso_voice.transport.reply_budget import is_continue, last_question, plain_question
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
@@ -174,6 +175,9 @@ class _AssistantAdapter:
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
+        offer_store: OfferStore | None = None, offer_key: OfferKey | None = None,
+        skill_order: tuple[str, ...] = (), skill_words: Mapping[str, str] | None = None,
+        offer_timeout_s: float = DEFAULT_OFFER_TIMEOUT_S,
         turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
         pending_before: ConfirmOffer | None = None, followup_rooms: tuple[str, ...] = (), last_speaker_room: str | None = None,
     ) -> None:
@@ -183,6 +187,8 @@ class _AssistantAdapter:
         self.asked_rooms: tuple[str, ...] = ()
         self.last_speaker_room, self.speaker_room = last_speaker_room, None
         self.form_store, self.form_handons, self.form_key = form_store, form_handons, form_key
+        self.offer_store, self.offer_key = offer_store, offer_key
+        self.skill_order, self.skill_words, self.offer_timeout_s = skill_order, skill_words or {}, offer_timeout_s
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
         self.forgetting = forgetting
@@ -476,14 +482,20 @@ class HouseholdAgent(Agent):
         recipe_ask = recipe_directive(command) if cursors is not None else None
         if cursors is not None and recipe_ask is None:
             cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
+        _offer_store: OfferStore | None = getattr(self.assistant, "offer_store", None)
+        _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
         # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
         asked = listening_directive(command)
         if asked is not None and getattr(self.assistant, "fixed_listening", False) and (game is None or not game.active()):
+            if _offer_store is not None and _offer_key is not None:
+                _offer_store.clear(_offer_key)
             turn_log.route["tools"] = []
             yield "I can't change that by voice here. How this device listens is set on the device itself."
             return
         if (listening is not None and asked is not None and may_set_listening(decision) and still_valid()
                 and not cancel.is_set() and (game is None or not game.active())):
+            if _offer_store is not None and _offer_key is not None:
+                _offer_store.clear(_offer_key)
             turn_log.route["tools"] = ["set_listening_mode"]
             yield spoken_result(asked, listening.run({"mode": asked}))
             return
@@ -584,17 +596,21 @@ class HouseholdAgent(Agent):
         ask = recipe_ask if recipes is not None else None
         explicit_game = is_game_ask(command)
         has_other = bool(self.assistant.timers.remaining()) if prog is not None and prog.running() else False
+        _pending_before = _offer_store.peek(_offer_key) if _offer_store is not None and _offer_key is not None else None
+        has_pending_offer = _pending_before is not None
+        _addr_exempt = (
+            getattr(self.assistant, "ringing", False)
+            or (forgetting is not None and forgetting._before is not None)
+            or (mcp is not None and mcp.awaits)
+            or never_drop(command) or is_stop(command) or is_closer(command)
+            or ((q := getattr(self.assistant, "quieter", None)) is not None
+                and q.asked_here(getattr(self.assistant, "room", None), plain_words(command)) is not None)
+        )
         pending_route: PendingRoute | None = None
         if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30, "parallel")))[0] in ("log", "on")
                 and (raw_src := getattr(self.assistant, "turn_source", None)) is not None and raw_src != "engaged"
                 and (addr_router := getattr(self.assistant, "skill_router", None)) is not None
-                and not getattr(self.assistant, "ringing", False)
-                and not busy
-                and not (forgetting is not None and forgetting._before is not None)
-                and not (mcp is not None and mcp.awaits)
-                and not never_drop(command) and not is_stop(command) and not is_closer(command)
-                and not ((q := getattr(self.assistant, "quieter", None)) is not None
-                         and q.asked_here(getattr(self.assistant, "room", None), plain_words(command)) is not None)):
+                and not busy and not _addr_exempt):
             prev_reply = (self._open_q.text if self._open_q and (self._open_q.hosted_ok or not addr_router._backend_for(decision)[1])
                           else next((e.text for e in reversed(self.memory.recent(viewer)) if e.kind == "assistant" and e.text and not e.no_store), None))
             # Whether we asked something is for the core to know, also when the router may not be shown what it was.
@@ -602,7 +618,7 @@ class HouseholdAgent(Agent):
                 last = next((e.text for e in reversed(self.memory.recent(Viewer(self.user, local=True, guest=guest)))
                              if e.kind == "assistant" and e.text), None)
             asked = self._open_q is not None or (last or prev_reply or "").rstrip().endswith("?")
-            if not (asked and (read_answer(command) is not None or read_offer_answer(command) is not None or is_continue(command))):
+            if has_pending_offer or not (asked and (read_answer(command) is not None or read_offer_answer(command) is not None or is_continue(command))):
                 src = "followup" if raw_src == "followup" else "wake"
                 # The assistant's own question may be answered in any words: as strict then as after a wake word.
                 thresh = addr_cfg[2] if src == "followup" and not asked else addr_cfg[1]
@@ -639,6 +655,7 @@ class HouseholdAgent(Agent):
                     md_blocks = mode_directive is not None and (has_mode or not mode_directive.generic or paused_activity)
                     prog_blocks = prog is not None and prog.running() and prog.would_stop(command, cautious=has_other)
                     can_spec = (addr_run == "parallel" and still_valid() and not cancel.is_set() and order and skills_reg is not None
+                                and not has_pending_offer
                                 and not md_blocks and not prog_blocks and listing is None and switch is None and book_ask is None
                                 and not (ask is not None and cursors is not None) and not explicit_game and not (review_notice and asked_review))
                     if can_spec:
@@ -658,7 +675,7 @@ class HouseholdAgent(Agent):
                         raise
                     if verdict is not None and verdict["ignored"]:
                         keep_turn = False
-                        if src == "wake":
+                        if src == "wake" and not has_pending_offer:
                             prob = last_prob[-1] if last_prob else float(verdict["p"])
                             in_band = max(UNSURE_WAKE_BAND, thresh - UNSURE_WAKE_BAND) <= prob < thresh
                             uw_facts = UnsureWakeFacts(in_band=in_band)
@@ -812,6 +829,20 @@ class HouseholdAgent(Agent):
                     turn_log.acted_on = ()
 
             if not busy and not (review_notice and asked_review):
+                offer_reply = run_pending_offers(
+                    command, registry=skills_reg, offer_store=getattr(self.assistant, "offer_store", None),
+                    offer_key=getattr(self.assistant, "offer_key", None), skill_words=getattr(self.assistant, "skill_words", {}),
+                    router=getattr(self.assistant, "skill_router", None), form_store=getattr(self.assistant, "form_store", None),
+                    form_handons=getattr(self.assistant, "form_handons", None), form_key=getattr(self.assistant, "form_key", None),
+                    room=getattr(self.assistant, "room", None), is_stop_command=_addr_exempt, ctx=ctx,
+                    decision=decision, mcp=mcp, still_valid=still_valid, cancel=cancel, on_tool=on_tool,
+                    turn_log=turn_log, remaining_s=t0 + deadline_s - time.perf_counter(), on_result=note_devices,
+                )
+                if cancel.is_set() or not still_valid():
+                    raise TurnCancelled("turn cancelled")
+                if offer_reply is not None:
+                    yield offer_reply
+                    return
                 open_reply = run_open_form(
                     command,
                     registry=skills_reg,
@@ -950,6 +981,11 @@ class HouseholdAgent(Agent):
                     form_key=getattr(self.assistant, "form_key", None),
                     room=getattr(self.assistant, "room", None),
                     just_about=just_about,
+                    offer_store=getattr(self.assistant, "offer_store", None),
+                    offer_key=getattr(self.assistant, "offer_key", None),
+                    skill_order=getattr(self.assistant, "skill_order", ()),
+                    skill_words=getattr(self.assistant, "skill_words", {}),
+                    offer_timeout_s=getattr(self.assistant, "offer_timeout_s", DEFAULT_OFFER_TIMEOUT_S),
                 )
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
@@ -1000,6 +1036,8 @@ class HouseholdAgent(Agent):
         finally:
             if pending_route is not None:
                 pending_route.abort()
+            if not decision.perhaps_the_tv and _pending_before is not None and _offer_store is not None and _offer_key is not None and _offer_store.peek(_offer_key) is _pending_before:
+                _offer_store.clear(_offer_key)
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
             invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
@@ -1646,6 +1684,7 @@ class HouseholdBrain:
         self._skills: SkillRegistry = skills if skills is not None else SkillRegistry()
         self._form_store = FormStore()
         self._form_handons = HandOnCounter()
+        self._offer_store = OfferStore()
         self._skill_router: SkillRouter | None = None
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
@@ -1837,6 +1876,10 @@ class HouseholdBrain:
             threading.Thread(target=self._quieter.check_music, daemon=True, name="music-check").start()
             self._in_quiet_pool(self._quieter.restore_stale)
 
+    def overlap_report(self) -> str:
+        """Plain-word summary of clashing skill groups; empty string when nothing clashes."""
+        return overlap_report(self._skills, order=self._cfg.decisions.skill_order)
+
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
         problems = [] if self._mcp is None else self._mcp.check()
@@ -1852,6 +1895,9 @@ class HouseholdBrain:
                     self._media.abs.recent(1)
                 except AbsError as e:
                     problems.append(f"media.audiobookshelf: {e.reason}")
+        for name in self._cfg.decisions.skill_order:
+            if name not in self._skills:
+                problems.append(f"decisions.skill_order: unknown skill {name!r}")
         return problems
 
     async def shutdown(self) -> None:
@@ -2514,6 +2560,11 @@ class HouseholdBrain:
             form_store=self._form_store,
             form_handons=self._form_handons,
             form_key=FormKey(device.device_id, decision.person or acct or f"~unknown:{state.session_id}"),
+            offer_store=self._offer_store,
+            offer_key=OfferKey(device.device_id, decision.person or acct or f"~unknown:{state.session_id}", offer_tier(decision)),
+            skill_order=self._cfg.decisions.skill_order,
+            skill_words=self._cfg.decisions.skill_words,
+            offer_timeout_s=self._cfg.decisions.offer_timeout_s,
             turn_source=turn_source if rec is not None and rec.gateway else None,
             # Right after something began to play the microphone hears mostly that: singing and narrators are left out.
             addressed_cfg=("on" if self._cfg.decisions.addressed == "log" and turn_source == "followup"

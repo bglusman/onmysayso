@@ -182,6 +182,7 @@ class OpenForm:
     asked_field: str | None = None
     options: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     expires_at: float = 0.0
+    private: bool = False
 
     def with_changes(
         self,
@@ -190,6 +191,7 @@ class OpenForm:
         asked_field: str | None = None,
         options: Mapping[str, Mapping[str, str]] | None = None,
         expires_at: float | None = None,
+        private: bool | None = None,
     ) -> OpenForm:
         """Return a copy with ``updates`` merged into ``values``."""
         merged = dict(self.values)
@@ -200,6 +202,7 @@ class OpenForm:
             asked_field=self.asked_field if asked_field is None else asked_field,
             options=self.options if options is None else options,
             expires_at=self.expires_at if expires_at is None else expires_at,
+            private=self.private if private is None else private,
         )
 
 
@@ -378,6 +381,7 @@ class FormStore:
             asked_field=open_form.asked_field,
             options={k: dict(v) for k, v in open_form.options.items()},
             expires_at=self._clock() + self._ttl_s,
+            private=open_form.private,
         )
         with self._lock:
             self._entries[key] = stored
@@ -736,9 +740,11 @@ def fill_form(
     if allow_ask and remaining:
         target_field = remaining[0]
         opts = live_options.get(target_field.name, {})
+        is_private = bool((existing.private if existing is not None else False) or ctx.extra.get("private_offer", False))
+        hide_title = is_private and bool(ctx.extra.get("shared_room", False))
         question = (
             form.question_for(target_field, opts, values)
-            if form.question_for is not None
+            if form.question_for is not None and not hide_title
             else target_field.question
         )
         open_form = OpenForm(
@@ -747,6 +753,7 @@ def fill_form(
             asked_field=target_field.name,
             options={k: dict(v) for k, v in live_options.items() if v},
             expires_at=clock() + OPEN_FORM_TTL_S,
+            private=is_private,
         )
         stored = store.put(ctx.key, open_form) if store is not None else open_form
         return Ask(question=question, form=stored)
