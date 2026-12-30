@@ -2831,6 +2831,9 @@ class HouseholdBrain:
             if mem_keep.write_request_log and self._request_log is not None and cancel.trace is not None and still_valid():
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
                                         person=agent_user, heard=text, reply="".join(chunks), outcome=outcome,
+                                        mode=decision.mode,
+                                        # What memory keeps for one person alone ("just for you") is private to them in the log as well.
+                                        private=decision.holds_private or decision.keeps_to_self or getattr(memory_view, "is_private", True),
                                         tools=route["tools"], via=route["via"],
                                         **({"reason": route["reason"]} if "reason" in route else {}),
                                         **({"addressed": addr_rec} if addr_rec is not None else {}),

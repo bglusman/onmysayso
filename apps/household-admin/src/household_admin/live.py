@@ -1,0 +1,366 @@
+"""What goes on now, as opposed to what is set: is everything reachable, what did it do lately, which devices are there.
+
+``Live`` is what the operations ask. ``RealLive`` answers from the outside, with the read-only probes of ``onmysayso_infra`` and the
+core's own record of requests: the core has no door for live questions yet. What it therefore cannot know or do is named in
+``gaps``, in words that the page shows in place of a button.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import tomllib
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from onmysayso_infra.probes import LocalProbes, Probes
+from onmysayso_tools.about import abouts
+from onmysayso_tools.ha import HaClient, HaError
+from onmysayso_tools.home import LOCK_DOMAINS
+from onmysayso_tools.skill_spec import Skill
+from onmysayso_voice.speakerid.policy import ProfileStore, changing
+
+from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
+from household_admin.store import Refused, Workspace, not_found, satellite_config
+from household_admin.words import host_of, satellite_name
+
+TIMEOUT_S = 2.0
+MOST_READ = 20_000_000  # bytes of the record that are read for one look
+PRIVATE = {"private": True, "satellite": "", "person": "", "heard": "", "reply": "", "did": "", "why": "", "skill": "", "outcome": "", "ms": None}
+GAPS = {
+    "now": "The core does not tell yet what a satellite is doing.",
+    "mute": "The core cannot mute a satellite yet. Use the switch or key on the satellite itself.",
+    "hide_device": "The core has no list of hidden devices yet. Stop sharing a device in Home Assistant, under Voice assistants.",
+    "forget_memory": "Memory cannot be cleared from here yet. Say “forget what I said about …” to the assistant.",
+    "restart": "Restart it on the computer where it runs, then press “I have restarted it”.",
+    "time_zone": "The core uses the time zone of its computer. The installer sets it.",
+}
+SENSITIVE_WHY = {
+    "lock": "A lock: needs the right to open locks.",
+    "cover": "Garage doors and blinds need the right to open locks.",
+    "alarm_control_panel": "Alarms are never offered.",
+    "camera": "Cameras are never offered.",
+    "person": "Where people are is never offered.",
+    "device_tracker": "Where people are is never offered.",
+}
+_WHY = {
+    "model": "The chat model worked out what to do.", "direct": "The core knew what to do by itself.",
+    "ignored": "It decided that this was not meant for it.", "unsure_wake": "It was not sure that this was meant for it.",
+}
+
+
+class Live(Protocol):
+    demo: bool
+
+    def gaps(self) -> dict[str, str]: ...
+    def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]: ...
+    def services(self) -> list[dict[str, Any]]: ...
+    def activity(self) -> tuple[list[dict[str, Any]], str]: ...
+    def delete_activity(self) -> int: ...
+    def devices(self) -> dict[str, Any]: ...
+    def look_for_devices(self) -> dict[str, Any]: ...
+    def show_device(self, entity: str, *, shown: bool) -> None: ...
+    def test(self, slot: str) -> dict[str, Any]: ...
+    def mute(self, device_id: str, *, muted: bool) -> None: ...
+    def stored(self) -> list[dict[str, Any]]: ...
+    def restart(self) -> bool: ...
+    def beat(self) -> str: ...
+    def voices(self) -> dict[str, list[str]]: ...
+    def forget_voice(self, device_id: str, voice: str) -> None: ...
+    def more_skills(self) -> tuple[Skill, ...]: ...
+
+
+def tool_titles() -> dict[str, tuple[str, str]]:
+    return {t: (a.name, a.title) for a in abouts() for t in a.tools}
+
+
+def device_view(name: str, entity: str, domain: str, *, offered: bool, shown: bool = True, room: str = "") -> dict[str, Any]:
+    return {"name": name, "entity": entity, "kind": domain, "room": room, "offered": offered, "shown": shown,
+            "sensitive": domain in SENSITIVE_WHY, "note": SENSITIVE_WHY.get(domain, "")}
+
+
+class RealLive:
+    demo = False
+
+    def __init__(self, ws: Workspace, *, core: tuple[str, int], probes: Probes | None = None, clock: Callable[[], float] = time.time) -> None:
+        self._ws, self._core, self._probes, self._clock = ws, core, probes or LocalProbes(), clock
+        self._devices: dict[str, Any] = {"known": False, "devices": [], "says": "Home Assistant has not been asked yet."}
+        self._services: tuple[float, str, list[dict[str, Any]]] = (0.0, "", [])
+
+    def gaps(self) -> dict[str, str]:
+        return dict(GAPS)
+
+    def beat(self) -> str:
+        return ""  # nothing here changes by itself without a file changing
+
+    # ---------------------------------------------------------------- satellites
+
+    def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """All that can be known from here is when a satellite last wrote something into the record of requests."""
+        last: dict[str, float] = {}
+        for turn in self._turns():
+            device = str(turn.get("device_id") or "")
+            last[device] = max(last.get(device, 0.0), _when(turn))
+        return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": ""} for i in ids}
+
+    def _voice_file(self, device_id: str) -> Path | None:
+        text = self._ws.current().draft.satellites.get(device_id)
+        try:
+            people = satellite_config(tomllib.loads(text)).people if text is not None else None
+        except ValueError:
+            return None
+        return people.profiles if people is not None and people.profiles.is_file() else None
+
+    def voices(self) -> dict[str, list[str]]:
+        """The names of the voices each satellite knows, for the voice files that are on this computer."""
+        out = {}
+        for device_id in self._ws.current().draft.satellites:
+            if (file := self._voice_file(device_id)) is not None:
+                try:
+                    out[device_id] = sorted(ProfileStore.load(file).roles)
+                except (OSError, ValueError, KeyError):
+                    continue
+        return out
+
+    def forget_voice(self, device_id: str, voice: str) -> None:
+        file = self._voice_file(device_id)
+        if file is None:
+            raise Refused("The voices of this satellite are kept on its own computer.", code="not_here",
+                          hint=f"Say \u201cforget {voice}\u201d to it, or use the command `forget` there.")
+        with changing(file) as store:
+            if voice not in store.roles:
+                raise not_found("saved voice of that name")
+            store.forget(voice)
+
+    def more_skills(self) -> tuple[Skill, ...]:
+        return ()
+
+    # ---------------------------------------------------------------- services
+
+    def _look(self, name: str, title: str, url: str, says_down: str, next_step: str, *, path: str = "") -> dict[str, Any]:
+        plain = urlsplit(url)._replace(query="", fragment="").geturl()  # a key in an address is a key too
+        got = self._probes.http_get(plain.rstrip("/") + path, TIMEOUT_S)
+        ok = got.status is not None and got.status < 500
+        return _service(name, title, "ok" if ok else "bad", f"{host_of(url)} answers." if ok else f"{says_down} ({got.reason or got.status}).", "" if ok else next_step)
+
+    def services(self) -> list[dict[str, Any]]:
+        now = self._ws.current()
+        if self._services[2] and self._services[1] == now.revision and self._clock() - self._services[0] < 15:
+            return self._services[2]
+        out = [self._core_service()]
+        if (cfg := now.cfg) is not None:
+            out += self._model_services(cfg)
+            if cfg.ha.dry_run and cfg.ha.token is None:
+                out.append(_service("home", "Home Assistant", "warn", "Not connected: practice mode, nothing is really switched.", "Set its address and key under Models and services."))
+            else:
+                out.append(self._look("home", "Home Assistant", cfg.ha.url, f"{host_of(cfg.ha.url)} does not answer", "Is Home Assistant running? Its address is under Models and services."))
+        out += self._speech_services(now.draft.satellites)
+        self._services = (self._clock(), now.revision, out)
+        return out
+
+    def _core_service(self) -> dict[str, Any]:
+        host, port = self._core
+        got = self._probes.tcp_connect(host, port, TIMEOUT_S)
+        return _service("core", "The assistant itself", "ok" if got.ok else "bad", "It is running." if got.ok else f"Nothing answers at {host}, port {port} ({got.reason}).",
+                        "" if got.ok else "Start the core on its computer, and read its log if it stops again.")
+
+    def _model_services(self, cfg: HouseholdConfig) -> list[dict[str, Any]]:
+        step = "Check the address under Models and services."
+        out = [self._look("chat", "Chat model", cfg.llm.base_url, f"{host_of(cfg.llm.url)} does not answer", step, path="/v1/models")]
+        if cfg.hosted is not None and cfg.hosted.prefer:
+            out.append(self._look("second", "Second chat model", cfg.hosted.base_url, f"{host_of(cfg.hosted.url)} does not answer", step, path="/v1/models"))
+        if cfg.decisions.local is not None:
+            out.append(self._look("decision", "Decision model", cfg.decisions.local.base_url, f"{host_of(cfg.decisions.local.url)} does not answer", step, path="/v1/models"))
+        return out
+
+    def _speech_services(self, satellites: dict[str, str]) -> list[dict[str, Any]]:
+        found: dict[tuple[str, str, int], None] = {}
+        for text in satellites.values():
+            try:
+                cfg = satellite_config(tomllib.loads(text))
+            except ValueError:
+                continue
+            found[("hearing", cfg.stt.host, cfg.stt.port)] = None
+            found[("speaking", cfg.tts.host, cfg.tts.port)] = None
+        out = []
+        for name, title in (("hearing", "Speech to text"), ("speaking", "Voice")):
+            places = [(h, p) for n, h, p in found if n == name]
+            bad = [f"{h}, port {p}" for h, p in places if not self._probes.tcp_connect(h, p, TIMEOUT_S).ok]
+            if places:
+                out.append(_service(name, title, "bad" if bad else "ok", f"Nothing answers at {'; '.join(bad)}." if bad else "It answers.",
+                                    "Start the speech server. A satellite may use an address that only works on its own computer." if bad else ""))
+        return out
+
+    def test(self, slot: str) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._services = (0.0, "", [])
+        found = next((s for s in self.services() if s["id"] == slot), None)
+        if found is None:
+            raise Refused("There is nothing set up to test here.", code="not_set_up")
+        return {"ok": found["state"] == "ok", "says": found["says"] + (" Whether its key is right shows with the first question." if found["state"] == "ok" and slot in ("chat", "second", "decision") else ""),
+                "ms": int((time.perf_counter() - started) * 1000)}
+
+    # ---------------------------------------------------------------- the record of requests
+
+    def _folder(self) -> Path | None:
+        cfg = self._ws.current().cfg
+        return cfg.state_dir.expanduser() / REQUEST_LOG_DIR if cfg is not None else None
+
+    def _turns(self) -> list[dict[str, Any]]:
+        folder, left, out = self._folder(), MOST_READ, list[dict[str, Any]]()
+        if folder is None or not folder.is_dir():
+            return out
+        for path in sorted(folder.glob("requests-????-??-??.jsonl"), reverse=True):
+            if left <= 0:
+                break
+            try:
+                size = path.stat().st_size
+                with path.open("rb") as f:
+                    f.seek(max(0, size - left))
+                    lines = f.read(left).splitlines()
+            except OSError:
+                continue
+            left -= size
+            for line in reversed(lines):
+                try:
+                    turn = json.loads(line)
+                except ValueError:
+                    continue  # the first line of a part that was cut
+                if isinstance(turn, dict):
+                    out.append(turn)
+        return out
+
+    def activity(self) -> tuple[list[dict[str, Any]], str]:
+        cfg = self._ws.config()
+        if not cfg.debug.save_requests:
+            says = "The record of requests is off, so there is nothing to show. You can switch it on under Privacy."
+            return [_shown(t) for t in self._turns()], says
+        return [_shown(t) for t in self._turns()], ""
+
+    def delete_activity(self) -> int:
+        folder, n = self._folder(), 0
+        for path in folder.glob("requests-????-??-??.jsonl") if folder is not None and folder.is_dir() else ():
+            path.unlink(missing_ok=True)
+            n += 1
+        return n
+
+    # ---------------------------------------------------------------- devices of the home
+
+    def devices(self) -> dict[str, Any]:
+        return self._devices
+
+    def look_for_devices(self) -> dict[str, Any]:
+        cfg = self._ws.config()
+        if not cfg.ha.token or cfg.ha.token == "not-visible-here":
+            raise Refused("Home Assistant cannot be asked from here: its key is not known to this app.", code="key_missing",
+                          hint="Set it under Models and services.")
+        draft = self._ws.current().draft
+        home = next((d for d in self._ws.destinations(draft.household, {}) if d.service == "home"), None)
+        if home is None or not all(self._ws.keys.allowed(k, home) for k in home.keys):
+            raise Refused(f"The key of Home Assistant was not typed for {home.host if home else 'this address'}, so it is not sent there.", code="key_unconfirmed",
+                          hint="Type it again under Models, or agree to the address there.")
+        client = HaClient(token=cfg.ha.token, url=cfg.ha.url, dry_run=True, via_curl=cfg.ha.via_curl, timeout=5.0)
+        try:
+            offered = client.exposed_devices()
+            locked = client.restricted_names()
+        except HaError as exc:
+            raise Refused(f"Home Assistant did not answer ({exc.reason or 'no reason given'}).", code="not_reachable") from None
+        rows = [device_view(d.name, d.entity_id, d.domain, offered=cfg.ha.home_tool) for d in offered]
+        have = {(r["name"], r["kind"]) for r in rows}
+        rows += [device_view(n, "", k, offered=k in LOCK_DOMAINS and cfg.ha.home_tool) for n, k in locked if (n, k) not in have]
+        self._devices = {"known": True, "devices": rows, "says": ""}
+        return self._devices
+
+    def show_device(self, entity: str, *, shown: bool) -> None:
+        raise Refused(GAPS["hide_device"], code="not_built")
+
+    def mute(self, device_id: str, *, muted: bool) -> None:
+        raise Refused(GAPS["mute"], code="not_built")
+
+    def restart(self) -> bool:
+        return False
+
+    # ---------------------------------------------------------------- what is kept
+
+    def stored(self) -> list[dict[str, Any]]:
+        cfg = self._ws.current().cfg
+        if cfg is None:
+            return []
+        state = cfg.state_dir.expanduser()
+
+        def size(*paths: Path) -> int:
+            total = 0
+            for p in paths:
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    continue
+            return total
+
+        log = state / REQUEST_LOG_DIR
+        return [
+            {"id": "memory", "title": "Memory", "says": "What people asked it to remember, and recent conversations. Kept until somebody says “forget that”.",
+             "bytes": size(state / "memory.sqlite", state / "memory.sqlite-wal"), "can_delete": False, "why_not": GAPS["forget_memory"]},
+            {"id": "timers", "title": "Timers", "says": "Running timers, so that a restart does not lose them. Gone when they ring.",
+             "bytes": size(state / "timers.sqlite"), "can_delete": False, "why_not": "Say “cancel all timers” to the assistant."},
+            {"id": "record", "title": "Record of requests", "bytes": size(*(log.glob("requests-*.jsonl") if log.is_dir() else ())), "can_delete": True, "why_not": "",
+             "says": f"What was said and answered, for finding mistakes. Deleted after {cfg.debug.keep_days} days." if cfg.debug.save_requests
+             else "Switched off. Nothing new is written down."},
+        ]
+
+
+def _service(name: str, title: str, state: str, says: str, next_step: str = "") -> dict[str, Any]:
+    return {"id": name, "title": title, "state": state, "says": says, "next": next_step}
+
+
+def _when(turn: dict[str, Any]) -> float:
+    try:
+        return datetime.fromisoformat(str(turn.get("ts"))).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _shown(turn: dict[str, Any]) -> dict[str, Any]:
+    """One request for the page. Only a turn that the core itself marked as not private is shown; an older record has no mark, so it
+    counts as private. Of a private one there is only the time."""
+    request_id = hashlib.sha256(f"{turn.get('session_id')}/{turn.get('turn_id')}".encode()).hexdigest()[:12]
+    base = {"id": request_id, "at": _when(turn)}
+    if turn.get("private") is not False or turn.get("mode") != "normal":
+        return {**base, **PRIVATE}
+    titles = tool_titles()
+    tools = [str(t) for t in turn.get("tools") or []]
+    calls = [c for c in turn.get("calls") or [] if isinstance(c, dict)]
+    ms = sum(c["total_ms"] for c in calls if isinstance(c.get("total_ms"), (int, float)))
+    via = str(turn.get("via") or "")
+    skill, did = next(((titles[t][0], titles[t][1]) for t in tools if t in titles), ("", "Answered" if turn.get("reply") else "Said nothing"))
+    reason = re.sub(r"[_-]", " ", str(turn.get("reason") or ""))
+    return {**base, "private": False, "satellite": str(turn.get("device_id") or ""), "person": str(turn.get("person") or ""), "heard": str(turn.get("heard") or ""),
+            "reply": str(turn.get("reply") or ""), "did": did, "skill": skill, "outcome": str(turn.get("outcome") or ""),
+            "why": _WHY.get(via, f"It chose the skill “{via}” at once." if via else "") + (f" ({reason})" if reason else ""), "ms": int(ms) if calls else None}
+
+
+def name_of(ws: Workspace, device_id: str) -> str:
+    return satellite_name(ws.current().draft.labels, device_id)
+
+
+def version() -> str:
+    """The commit this runs from, when it runs from a checkout."""
+    head = Path(__file__).resolve().parents[4] / ".git"
+    try:
+        if head.is_file():
+            head = Path(head.read_text().partition("gitdir: ")[2].strip())
+        ref = (head / "HEAD").read_text().strip()
+        if ref.startswith("ref: "):
+            name = ref[5:]
+            common = head / "commondir"
+            root = (head / common.read_text().strip()) if common.is_file() else head
+            ref = (root / name).read_text().strip()
+        return ref[:10]
+    except OSError:
+        return os.environ.get("ONMYSAYSO_COMMIT", "")[:10]

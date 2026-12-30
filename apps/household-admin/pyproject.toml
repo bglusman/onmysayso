@@ -1,0 +1,40 @@
+[project]
+name = "household-admin"
+version = "0.1.0"
+description = "One admin API for the household's settings, and the page that uses it"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "uvicorn>=0.40",
+    "esphome-satellite",
+    "local-satellite",
+    "onmysayso-client",
+    "onmysayso-infra",
+    "onmysayso-programs",
+    "onmysayso-tools",
+    "onmysayso-voice",
+    "web-client",
+]
+
+[tool.uv.sources]
+esphome-satellite = { workspace = true }
+local-satellite = { workspace = true }
+onmysayso-client = { workspace = true }
+onmysayso-infra = { workspace = true }
+onmysayso-programs = { workspace = true }
+onmysayso-tools = { workspace = true }
+onmysayso-voice = { workspace = true }
+web-client = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+household-admin = "household_admin.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

@@ -1,0 +1,88 @@
+/* The colours and letters of On My Say-So. One source: the marketing page uses the same names and values.
+   Their meaning is the same everywhere, and is always said in words or with a sign as well:
+   yes = allowed, works. no = refused, broken. some = partly, ask first. hush = private, quiet. */
+:root {
+  --ink: #17130f;
+  --paper: #fff;
+  --yes: #19c37d;
+  --no: #ff5436;
+  --some: #ffc928;
+  --hush: #8fb4ff;
+  --soft: #5d554d;
+  --big: "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", "Helvetica Neue", Impact, sans-serif;
+  --text: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+
+  /* For everyday use beside them. Text on a colour is always the dark ink, in light and dark. */
+  --on-colour: #17130f;
+  --rule: #17130f;
+  --hair: #ddd6cd;
+  --sunk: #f5f2ed;
+
+  /* How roomy it is. Every size of a screen comes from here, so that a denser look is another set of values and not another page. */
+  --size-title: clamp(42px, 11vw, 76px);
+  --size-lead: 19px;
+  --size-part: 34px;
+  --size-row: 30px;
+  --size-said: 26px;
+  --size-body: 17px;
+  --size-small: 15px;
+  --size-chip: 14px;
+  --size-menu: 22px;
+  --control: 46px;
+  --control-side: 20px;
+  --field: 48px;
+  --corner: 15px;
+  --gap: 18px;
+  --gap-part: 48px;
+  --pad-row: 24px;
+  --pad-line: 12px;
+  --pad-side: 44px;
+  --pad-band: 40px;
+  --bar: 216px;
+}
+
+/* The same screens for somebody who works with them: a slim line for the heading, rows that stand close. */
+:root[data-density="compact"] {
+  --size-title: 34px;
+  --size-lead: 15px;
+  --size-part: 20px;
+  --size-row: 18px;
+  --size-said: 15px;
+  --size-body: 15px;
+  --size-small: 13px;
+  --size-chip: 12.5px;
+  --size-menu: 17px;
+  --control: 32px;
+  --control-side: 12px;
+  --field: 34px;
+  --corner: 10px;
+  --gap: 10px;
+  --gap-part: 22px;
+  --pad-row: 7px;
+  --pad-line: 5px;
+  --pad-side: 24px;
+  --pad-band: 12px;
+  --bar: 168px;
+}
+/* A finger needs its 44 pixels, however dense the rest is. */
+@media (pointer: coarse) {
+  :root[data-density="compact"] { --control: 44px; --field: 44px; }
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #f7f2ea;
+    --paper: #17130f;
+    --soft: #b9aea2;
+    --rule: #f7f2ea;
+    --hair: #3d362f;
+    --sunk: #241f1a;
+  }
+}
+:root[data-theme="dark"] {
+  --ink: #f7f2ea;
+  --paper: #17130f;
+  --soft: #b9aea2;
+  --rule: #f7f2ea;
+  --hair: #3d362f;
+  --sunk: #241f1a;
+}

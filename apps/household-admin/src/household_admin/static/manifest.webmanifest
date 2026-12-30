@@ -1,0 +1,22 @@
+{
+  "name": "On My Say-So",
+  "short_name": "SaySo",
+  "description": "Look at and set up the voice assistant of your home.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#19c37d",
+  "icons": [
+    { "src": "/static/icons/icon.svg", "type": "image/svg+xml", "sizes": "any" },
+    { "src": "/static/icons/icon-192.png", "type": "image/png", "sizes": "192x192" },
+    { "src": "/static/icons/icon-512.png", "type": "image/png", "sizes": "512x512" },
+    { "src": "/static/icons/icon-maskable-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "People", "url": "/people" },
+    { "name": "Rooms", "url": "/rooms" },
+    { "name": "Activity", "url": "/activity" }
+  ]
+}

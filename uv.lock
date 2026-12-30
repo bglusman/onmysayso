@@ -11,6 +11,7 @@ members = [
     "esphome-satellite",
     "ha-chatterbox-tts",
     "ha-voice-shim",
+    "household-admin",
     "livekit-agent",
     "local-satellite",
     "mlx-stt-server",
@@ -781,6 +782,43 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/1c/6a/4339ce338aac94277456b0e9fd6dde4c5673fce39980c23c62847777b704/hf_xet-1.8.2-cp38-abi3-win_amd64.whl", hash = "sha256:314b8ad7f03acfa754cbe42f4e3776da9b5f5e53ee833a5de529ed098cceaaa2", size = 4147924, upload-time = "2026-12-08T15:25:54.716Z" },
     { url = "https://files.pythonhosted.org/packages/33/e6/e19427af0bb1ede1f4062c4a30868b97ef754228063d6c64a1bfaccd89af/hf_xet-1.8.2-cp38-abi3-win_arm64.whl", hash = "sha256:f0fda47ce4f11d968dfa6a89656fd46ca49309177578964136b32df517673219", size = 3981098, upload-time = "2026-12-08T15:25:56.171Z" },
 ]
+
+[[package]]
+name = "household-admin"
+version = "0.1.0"
+source = { editable = "apps/household-admin" }
+dependencies = [
+    { name = "esphome-satellite" },
+    { name = "local-satellite" },
+    { name = "onmysayso-client" },
+    { name = "onmysayso-infra" },
+    { name = "onmysayso-programs" },
+    { name = "onmysayso-tools" },
+    { name = "onmysayso-voice" },
+    { name = "uvicorn" },
+    { name = "web-client" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "esphome-satellite", editable = "apps/esphome-satellite" },
+    { name = "local-satellite", editable = "apps/local-satellite" },
+    { name = "onmysayso-client", editable = "libs/onmysayso-client" },
+    { name = "onmysayso-infra", editable = "libs/onmysayso-infra" },
+    { name = "onmysayso-programs", editable = "libs/onmysayso-programs" },
+    { name = "onmysayso-tools", editable = "libs/onmysayso-tools" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
+    { name = "uvicorn", specifier = ">=0.40" },
+    { name = "web-client", editable = "apps/web-client" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "httpcore2"

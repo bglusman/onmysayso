@@ -70,6 +70,19 @@ def test_a_voice_device_is_told_whether_requests_are_saved(tmp_path: Path, debug
     assert told == [bool(debug)]
 
 
+def test_a_private_turn_is_marked_so_that_a_viewer_can_leave_it_out(tmp_path: Path) -> None:
+    talk(tmp_path, ("Is the lamp glowing?", None), ("Is the secret lamp glowing?", "private"), debug=ON)
+    assert [(t["mode"], t["private"]) for t in saved(tmp_path)] == [("normal", False), ("private", True)]
+
+
+@pytest.mark.parametrize(("ceiling", "own", "private"), [("teen", False, True), ("child", True, True), ("adult", False, False)])
+def test_what_memory_keeps_for_one_person_alone_is_private_in_the_log(tmp_path: Path, ceiling: str, own: bool, private: bool) -> None:
+    """They are told "just for you" in an ordinary turn. A viewer that shows it to the household would break that."""
+    people = {"people": {"Kid": {"memory": True}}} if own else {}
+    talk(tmp_path, ("Is the lamp glowing?", None), debug=ON, accounts={rig.ALICE: {"person": "Kid", "ceiling": ceiling}}, **people)
+    assert [(t["mode"], t["private"]) for t in saved(tmp_path)] == [("normal", private)]
+
+
 def test_nothing_is_saved_unless_asked_for(tmp_path: Path) -> None:
     talk(tmp_path, ("Is the lamp glowing?", None))
     assert not (tmp_path / "state" / "request-log").exists()

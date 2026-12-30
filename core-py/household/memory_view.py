@@ -257,6 +257,11 @@ class TurnMemoryView:
         self._private = True
 
     @property
+    def is_private(self) -> bool:
+        """The turn, or the conversation it repeats, is private."""
+        return self._private
+
+    @property
     def name(self) -> str:
         return self._policy.name
 

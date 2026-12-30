@@ -1,0 +1,137 @@
+"""The named decisions of the core in plain words: what each is about, what the built-in rule does, ready-made other rules, and
+situations to try a script on. Which decisions exist, and what they may be asked and may answer, comes from the core;
+``tests/test_rules.py`` holds this list equal to it and runs every ready-made rule through the core."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+EVERYTHING = ["device_control", "hosted_audio", "hosted_models", "local_answer", "locks", "memory_read", "memory_write", "privacy_override", "purchases", "read_private_memory", "timers", "web_egress"]
+ADULT = [c for c in EVERYTHING if c not in ("hosted_audio", "locks", "purchases", "read_private_memory")]
+CHILD = ["local_answer", "timers"]
+
+
+@dataclass(frozen=True)
+class Choice:
+    """A rule to pick instead of the built-in one."""
+
+    id: str
+    title: str
+    what: str
+    script: str
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    title: str
+    question: str
+    builtin: str
+    situations: tuple[tuple[str, dict[str, Any]], ...]
+    choices: tuple[Choice, ...] = ()
+    everyday: bool = False  # worth showing first
+    delegates: tuple[str, ...] = field(default=("builtin",))
+
+
+def _access(**facts: Any) -> dict[str, Any]:
+    return {"ceiling": "unknown", "device_user": None, "is_gateway": True, "mode": "normal", "guest_hint": False, "limit": None, "speaker_state": "identified", "speaker_person": "Maya",
+            "speaker_ceiling": "adult", "speaker_caps": ADULT, "playing": False, "turn_source": "wake", "voice_recognized": True, **facts}
+
+
+def _route(**facts: Any) -> dict[str, Any]:
+    return {"caps": ADULT, "guest": False, "private_turn": False, "holds_private": False, "no_store": False, "own_private_reader": False, "prefer_hosted": True, "has_local": True,
+            "local_is_private": True, "unsure_whose": False, "zone_can_store": True, **facts}
+
+
+def _start(**facts: Any) -> dict[str, Any]:
+    return {"smoke": False, "no_store": False, "guest": False, "may_write_memory": True, "save_requests": True, "save_everyone": False, "history_all_storable": True,
+            "history_traceable_all": True, **facts}
+
+
+def _keep(**facts: Any) -> dict[str, Any]:
+    return {"storable": True, "keeps_all": False, "zone_can_store": True, "place_keeps": True, "save_requests": True, "has_trace": True, "history_all_storable": True,
+            "history_traceable_all": True, **facts}
+
+
+def _open(**facts: Any) -> dict[str, Any]:
+    return {"turn_source": "followup", "speaker_profile": "adult", "speaker_lowered": False, "speaker_guest": False, "asked_by_profile": "adult", "same_account": True, "room": "kitchen",
+            "within_window": True, **facts}
+
+
+def _room(**facts: Any) -> dict[str, Any]:
+    return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, **facts}
+
+
+RULES: tuple[Rule, ...] = (
+    Rule("unsure_wake", "Not sure it was meant", "It heard something like its name, and is not sure that it was meant. What now?",
+         "It asks “did you mean me?” when it is in doubt, and stays silent when it was most likely not meant.",
+         (("It is in doubt", {"in_band": True}), ("It was most likely not meant", {"in_band": False})),
+         (Choice("quiet", "Stay silent when in doubt", "Never asks back. Good with a television in the room; a real request may be missed.",
+                 'function decide(facts)\n    return { mode = "silent" }\nend\n'),
+          Choice("eager", "Answer when in doubt", "Rather answers once too often than misses you.",
+                 'function decide(facts)\n    if facts.in_band then\n        return { mode = "answer" }\n    end\n    return { mode = "silent" }\nend\n')), everyday=True),
+    Rule("listening_media", "Music while you speak", "Music or a book plays, and somebody says its name. What happens to the sound?",
+         "Music goes down to a quarter, a book is paused. Both come back afterwards.",
+         (("Music plays, somebody says its name", {"kind": "music", "room": "kitchen", "source": "wake"}), ("A book plays, somebody presses the button", {"kind": "audiobook", "room": "kitchen", "source": "button"}),
+          ("Music plays, the microphone hears speech", {"kind": "music", "room": "kitchen", "source": "speech"})),
+         (Choice("pause", "Pause everything", "Music stops too while it listens and speaks.",
+                 'function decide(facts)\n    if facts.source == "speech" then\n        return delegate("builtin", facts)\n    end\n    return { action = "pause", percent = 0 }\nend\n'),
+          Choice("half", "Music only down to half", "For quiet listeners with good microphones.",
+                 'function decide(facts)\n    if facts.kind == "music" and facts.source ~= "speech" then\n        return { action = "volume", percent = 50 }\n    end\n    return delegate("builtin", facts)\nend\n')),
+         everyday=True),
+    Rule("media_room", "Music without a room", "Somebody asks for music and names no room, and there is no speaker where they are.",
+         "It asks which room. If the house has one speaker only, it uses that.",
+         (("In the kitchen, which has a speaker", _room(room_has_speaker=True)), ("In the hall, which has none", _room()), ("No idea which room it is, and one speaker in the house", _room(room_known=False, single_speaker=True)),
+          ("In a private bedroom without a speaker", _room(private_room=True))),
+         (Choice("usual", "Use the usual room", "Never asks: the music starts in the usual room.",
+                 'function decide(facts)\n    if facts.has_default_room then\n        return { action = "default_room" }\n    end\n    return { action = "refuse" }\nend\n'),
+          Choice("here", "Only where you are", "Music never starts in another room.",
+                 'function decide(facts)\n    if facts.room_has_speaker or facts.action_kind ~= "start" then\n        return delegate("builtin", facts)\n    end\n    return { action = "refuse" }\nend\n')),
+         everyday=True),
+    Rule("ask_first", "Think first, then the answer", "Somebody who likes to be asked first wants to know something. Ask back, or explain?",
+         "For people who have it switched on, it asks what they think, and explains the second time.",
+         (("Theo wonders about something", {"enabled": True, "in_activity": False, "wondering": True, "asked_previously": False}), ("Theo was asked already", {"enabled": True, "in_activity": False, "wondering": True, "asked_previously": True}),
+          ("Maya, who does not want this", {"enabled": False, "in_activity": False, "wondering": True, "asked_previously": False})),
+         (Choice("never", "Always just explain", "Switches it off for everybody at once.", 'function decide(facts)\n    return { mode = "none" }\nend\n'),), everyday=True),
+    Rule("skill_choice", "When two skills fit", "A title could be a song and a book. Which skill gets it?",
+         "The strongest reason wins: you named the kind, you are in the middle of it, or it is in your own collection. Then your order of skills. Then it asks.",
+         (("A book you are reading, and a song of that name", {"reasons": {"reading": "in_progress", "music": "catalogue"}, "order": ["music", "reading"]}),
+          ("Two that fit equally well, with an order", {"reasons": {"reading": "own", "music": "own"}, "order": ["reading", "music"]}), ("Two that fit equally well, without one", {"reasons": {"reading": "own", "music": "own"}, "order": []})),
+         (Choice("ask", "Ask whenever two fit", "Never guesses between two.",
+                 'function decide(facts)\n    local fits, last = 0, nil\n    for name, reason in pairs(facts.reasons) do\n        if reason ~= "similar" then\n            fits, last = fits + 1, name\n        end\n    end\n    if fits == 1 then\n        return { choice = last }\n    end\n    return { choice = "ask" }\nend\n'),),
+         everyday=True),
+    Rule("open_question", "Who may answer its question", "It asked something aloud. Somebody else in the room answers. Does that count?",
+         "Yes, whoever answers right away at that microphone.",
+         (("The same person answers", _open()), ("A child answers for a parent", _open(speaker_profile="child", same_account=False)), ("Somebody answers much later", _open(within_window=False))),
+         (Choice("same", "Only whom it asked", "Somebody else has to ask again themselves.",
+                 'function decide(facts)\n    if not facts.same_account then\n        return { allow = false }\n    end\n    return delegate("builtin", facts)\nend\n'),
+          Choice("adults", "A child cannot answer for an adult", "Everybody else can.",
+                 'function decide(facts)\n    if facts.asked_by_profile == "adult" and facts.speaker_profile ~= "adult" then\n        return { allow = false }\n    end\n    return delegate("builtin", facts)\nend\n')),
+         everyday=True),
+    Rule("turn_access", "What this voice may do", "Before anything else: who is this, and what may they do now?",
+         "What you set under People. An unknown voice may ask questions and set timers. While something plays, a voice it does not know may only ask.",
+         (("Maya, an adult it knows", _access()), ("Theo, a child", _access(speaker_person="Theo", speaker_ceiling="child", speaker_caps=CHILD)), ("Somebody it does not know", _access(speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=[], voice_recognized=False)),
+          ("A voice it does not know, with a film on", _access(speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=[], playing=True, voice_recognized=False))),
+         (Choice("tv_silent", "With a film on, unknown voices get nothing", "Not even an answer.",
+                 'function decide(facts)\n    local r = delegate("builtin", facts)\n    if facts.playing and not facts.voice_recognized then\n        r.caps = {}\n    end\n    return r\nend\n'),)),
+    Rule("hosted_allowed", "May an online model see this", "Can the words of this request go to a model outside the house?",
+         "Only what a known adult says in an ordinary conversation, when nothing private is in it.",
+         (("Maya asks something ordinary", {"caps": ADULT, "guest": False, "holds_private": False}), ("Maya, in a private conversation", {"caps": ADULT, "guest": False, "holds_private": True}), ("Theo, a child", {"caps": CHILD, "guest": False, "holds_private": False}),
+          ("A guest", {"caps": CHILD, "guest": True, "holds_private": False})),
+         (Choice("never", "Nothing to online models", "The second chat model and an online decision model get nothing. The main chat model still answers, wherever it is.", 'function decide(facts)\n    return { allowed = false }\nend\n'),)),
+    Rule("model_route", "Which chat model answers", "Which of the two chat models gets this request, and is a warning needed?", "The second one, when it is on and may see the words. A private request without a private model gets a warning first.",
+         (("Maya, ordinary", _route()), ("Maya, private", _route(private_turn=True, holds_private=True)), ("Private, and no private model there", _route(private_turn=True, holds_private=True, local_is_private=False)))),
+    Rule("memory_reads", "What may be looked up in memory", "May private notes be read for this answer?", "Never for an online model, and only by the person themselves.",
+         (("An online model answers", {"use_hosted": True, "viewer_local": False}), ("A model at home answers their own request", {"use_hosted": False, "viewer_local": True}))),
+    Rule("memory_visibility", "Who will see what is remembered", "Is this kept for one person, or for the household?", "For the person alone when it was private or said by a teen or child, else for the household.",
+         (("An ordinary request", {"private_turn": False, "keeps_to_self": False, "private_context": False}), ("Said in private", {"private_turn": True, "keeps_to_self": False, "private_context": False}), ("A teen", {"private_turn": False, "keeps_to_self": True, "private_context": False})),
+         (Choice("own", "Always for the person alone", "Nobody hears what somebody else asked it to remember.", 'function decide(facts)\n    return { visibility = "person" }\nend\n'),)),
+    Rule("memory_start", "May this be kept at all", "Before a request is answered: can it be remembered or written down?", "Not when it is off the record, from a guest, or from somebody without that right.",
+         (("Maya, ordinary", _start()), ("Off the record", _start(no_store=True)), ("A guest", _start(guest=True)))),
+    Rule("memory_keep", "Is it kept in the end", "After the answer: what is really written down?", "What was allowed at the start, if the place where it is kept agrees.",
+         (("An ordinary request", _keep()), ("The memory of this room keeps nothing", _keep(zone_can_store=False)))),
+)
+BY_NAME = {r.name: r for r in RULES}
+# These decide who may do what, what is kept and which model hears it. A script for them is the owner's, on the page.
+OWNERS = tuple(r.name for r in RULES if not r.everyday)
