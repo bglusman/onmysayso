@@ -93,8 +93,9 @@ class _WsServerConn(SimConn):
         on_notify: Callable[[str, m.Notify], None],
         *,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
-        super().__init__(account, room, on_notify, in_house=in_house)
+        super().__init__(account, room, on_notify, in_house=in_house, satellite_kind=satellite_kind)
         self._ws = ws
 
     async def send_stoppable(self, running: bool, here: bool) -> None:
@@ -122,12 +123,14 @@ class InMemoryCoreServer:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = hh_dev
         self.room = room
         self._clock = clock
         self._in_house = in_house
+        self._satellite_kind = satellite_kind
         self.server_reachable = True
         self.ever_disconnected = False
         self.reconnect_count = 0
@@ -196,7 +199,7 @@ class InMemoryCoreServer:
         if mtype == "speaker.identify":
             acct = str(data.get("account", "")).strip().lower()
             if conn is None:
-                conn = _WsServerConn(ws, acct, self.room, self._on_notify, in_house=self._in_house)
+                conn = _WsServerConn(ws, acct, self.room, self._on_notify, in_house=self._in_house, satellite_kind=self._satellite_kind)
                 self._sockets[key] = (ws, conn, tasks)
                 await self.brain.on_connect(self.hh_dev, conn)
             msg = m.SpeakerIdentify(account=acct, score=data.get("score"), method=str(data.get("method", "account")))
@@ -323,12 +326,13 @@ class RealCoreBridge:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = hh_dev
         self.room = room
         self._clock = clock
-        self.server = InMemoryCoreServer(brain, hh_dev, room, clock=clock, in_house=in_house)
+        self.server = InMemoryCoreServer(brain, hh_dev, room, clock=clock, in_house=in_house, satellite_kind=satellite_kind)
         self._session = _InMemoryWsSession(self.server)
         cfg = CoreConfig(
             url="ws://127.0.0.1:8765/ws",
@@ -338,7 +342,7 @@ class RealCoreBridge:
             turn_timeout_s=10.0,
             heartbeat_s=30.0,
         )
-        self.core_brain = CoreBrain(cfg, "sim-token", room=room, in_house=in_house)
+        self.core_brain = CoreBrain(cfg, "sim-token", room=room, in_house=in_house, satellite_kind=satellite_kind)
         self.core_brain._session = self._session  # type: ignore[assignment]
         self.turns: list[TurnRecord] = self.server.turns
         self.announcements: list[tuple[str, str, str]] = self.server.announcements

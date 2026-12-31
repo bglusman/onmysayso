@@ -137,11 +137,13 @@ async def _run_async(
         bridge = RealCoreBridge(
             brain, hh_dev, scene.room, clock=clock,
             in_house=satellite in ("room_speaker", "computer"),
+            satellite_kind=satellite,
         )
     else:
         bridge = SimBridge(
             brain, hh_dev, scene.room, clock=clock,
             in_house=satellite in ("room_speaker", "computer"),
+            satellite_kind=satellite,
         )
     rec_dir: Path | None = None
     rec_on = False

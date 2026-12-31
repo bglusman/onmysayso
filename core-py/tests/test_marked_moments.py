@@ -82,9 +82,10 @@ class ScriptedNoul:
 
 
 class FakeConn:
-    def __init__(self, room: str = "kitchen", *, in_house: bool = True) -> None:
+    def __init__(self, room: str = "kitchen", *, in_house: bool = True, satellite_kind: str = "room_speaker") -> None:
         self.room = room
         self.in_house = in_house
+        self.satellite_kind = satellite_kind
         self.smoke = False
         self.busy = False
         self.caps: dict[str, Any] = {}
@@ -199,9 +200,17 @@ def _saved_moments(tmp_path: Path) -> list[dict[str, Any]]:
     return out
 
 
-async def _connect_and_identify(brain: HouseholdBrain, device_id: str, room: str = "kitchen", accounts: tuple[str, ...] = (ADULT_ACCT,)) -> tuple[Device, FakeConn]:
+async def _connect_and_identify(
+    brain: HouseholdBrain,
+    device_id: str,
+    room: str = "kitchen",
+    accounts: tuple[str, ...] = (ADULT_ACCT,),
+    *,
+    in_house: bool = True,
+    satellite_kind: str = "room_speaker",
+) -> tuple[Device, FakeConn]:
     dev = Device(device_id=device_id, shared=False, token_sha256=_tok(device_id))
-    conn = FakeConn(room=room)
+    conn = FakeConn(room=room, in_house=in_house, satellite_kind=satellite_kind)
     await brain.on_connect(dev, conn)
     for acct in accounts:
         await brain.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct, score=0.95, method="voice"))
@@ -348,7 +357,7 @@ def test_adult_and_teen_save_with_words_and_no_model_called(tmp_path: Path) -> N
     assert adult["person"] == "Pat" and adult["note"] == "you should have played the book"
     assert len(adult["turns"]) == 3  # last turn + up to two before it
     assert [t["heard"] for t in adult["turns"]] == ["first turn", "second turn", "wrong action here"]
-    assert all(set(t) == {"ts", "heard", "reply", "tools", "via", "outcome", "addressed", "mode"} for t in adult["turns"])
+    assert all(set(t) == {"ts", "heard", "reply", "tools", "via", "input", "outcome", "addressed", "mode", "voice_known"} for t in adult["turns"])
     assert teen["person"] == "Lee" and [t["heard"] for t in teen["turns"]] == ["first alpha", "second beta"]
     # Verify private folder/file modes.
     folder_mode = stat.S_IMODE((tmp_path / "state" / "marked-moments").lstat().st_mode)
@@ -584,6 +593,7 @@ def test_place_is_recorded_and_cross_place_does_not_match(tmp_path: Path) -> Non
             ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="sat-cabin", room="porch",
             person="Pat", mode="normal", heard="other place words", reply="ok", tools=(), via="direct",
             outcome="complete", addressed=None, tainted=False,
+            voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
         ))
         assert await _say(brain, dev, conn, "t3", "that was wrong") == NOTHING_TO_SAVE_REPLY
         await brain.shutdown()
@@ -632,27 +642,34 @@ def test_caps_and_30_day_expiry_and_symlink_safety(tmp_path: Path) -> None:
     scenes = tmp_path / "state" / "local-scenes"
     scenes.mkdir(mode=0o700, parents=True)
 
-    def push(heard: str) -> None:
+    def push(heard: str, *, place: str = "home", mode: str = "normal", guest: bool = False, voice_known: bool = True) -> None:
         mm.record(RecentTurn(
-            ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="d1", room="kitchen",
-            person="Pat", mode="normal", heard=heard, reply="ok", tools=(), via="direct",
+            ts=clk.now.isoformat(), at=clk.mono, place=place, device_id="d1", room="kitchen",
+            person="Pat", mode=mode, heard=heard, reply="ok", tools=(), via="direct",
             outcome="complete", addressed=None, tainted=False,
+            voice_known=voice_known, may_leave_house=True, satellite="room_speaker", turn_input="wake", guest=guest,
         ))
 
+    def _save() -> str | None:
+        return mm.save(
+            device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+            include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+        )
+
     push("first")
-    id1 = mm.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20)
+    id1 = _save()
     assert id1 is not None
     (scenes / f"{id1}.yaml").write_text("scene: 1\n")
 
     clk.advance(10)
     push("second")
-    id2 = mm.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20)
+    id2 = _save()
     assert id2 is not None
     assert len(list(mm.directory.glob("*.json"))) == 2  # at max_files=2
 
     clk.advance(10)
     push("third")
-    id3 = mm.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20)
+    id3 = _save()
     assert id3 is not None
     assert not (mm.directory / f"{id1}.json").exists()
     assert not (scenes / f"{id1}.yaml").exists()
@@ -675,8 +692,12 @@ def test_caps_and_30_day_expiry_and_symlink_safety(tmp_path: Path) -> None:
         ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="d1", room="kitchen",
         person="Pat", mode="normal", heard="hi", reply="ok", tools=(), via="direct",
         outcome="complete", addressed=None, tainted=False,
+        voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
     ))
-    pid = probe.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20)
+    pid = probe.save(
+        device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+        include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+    )
     assert pid is not None
     exact_size = (probe.directory / f"{pid}.json").stat().st_size
 
@@ -685,16 +706,24 @@ def test_caps_and_30_day_expiry_and_symlink_safety(tmp_path: Path) -> None:
         ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="d1", room="kitchen",
         person="Pat", mode="normal", heard="hi", reply="ok", tools=(), via="direct",
         outcome="complete", addressed=None, tainted=False,
+        voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
     ))
-    assert too_small.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20) is None
+    assert too_small.save(
+        device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+        include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+    ) is None
 
     just_fits = MarkedMoments(tmp_path / "tiny2", max_files=10, max_bytes=exact_size, now=lambda: clk.now, mono=lambda: clk.mono, code="abc1234")
     just_fits.record(RecentTurn(
         ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="d1", room="kitchen",
         person="Pat", mode="normal", heard="hi", reply="ok", tools=(), via="direct",
         outcome="complete", addressed=None, tainted=False,
+        voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
     ))
-    assert just_fits.save(device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="", include_words=True, daily_limit=20) is not None
+    assert just_fits.save(
+        device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+        include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+    ) is not None
 
 
 # ------------------------------------------------------------------ forget & admin delete_record
@@ -756,3 +785,246 @@ def test_admin_delete_record_removes_moments_and_scenes_only(tmp_path: Path) -> 
     assert [p.name for p in req_dir.iterdir()] == ["keep.txt"]
     assert [p.name for p in mm_dir.iterdir()] == ["keep.txt"]
     assert [p.name for p in sc_dir.iterdir()] == ["keep.txt"]
+
+
+# ------------------------------------------------------------------ round 2: P1/P2 & surviving mutants
+
+def test_stranger_words_on_pats_account_are_never_saved(tmp_path: Path) -> None:
+    async def go() -> None:
+        brain, _llm, _ = _wire_brain(tmp_path)
+        dev, conn = await _connect_and_identify(brain, "sat-kitchen")
+        # Unrecognized voice speaks on Pat's account.
+        await _say(brain, dev, conn, "t1", "stranger words", acct=ADULT_ACCT, voice_how="none")
+        # Pat (recognized) says "that was wrong" -> must NOT save stranger's words!
+        assert await _say(brain, dev, conn, "t2", "that was wrong", acct=ADULT_ACCT, voice_how="voice") == NOTHING_TO_SAVE_REPLY
+        await brain.shutdown()
+
+    asyncio.run(go())
+    assert _saved_moments(tmp_path) == []
+
+
+def test_context_loop_blocks_private_guest_other_place_and_unknown_voice(tmp_path: Path) -> None:
+    clk = Clock()
+    for label, bad_kwargs in (
+        ("private", {"mode": "private"}),
+        ("guest", {"guest": True}),
+        ("other_place", {"place": "cabin"}),
+        ("unknown_voice", {"voice_known": False}),
+    ):
+        mm = MarkedMoments(tmp_path / label, now=lambda: clk.now, mono=lambda: clk.mono, code="abc1234")
+        mm.record(RecentTurn(
+            ts=clk.now.isoformat(), at=clk.mono,
+            place=str(bad_kwargs.get("place", "home")),
+            device_id="d1", room="kitchen", person="Pat",
+            mode=str(bad_kwargs.get("mode", "normal")),
+            heard="excluded earlier", reply="ok", tools=(), via="direct",
+            outcome="complete", addressed=None, tainted=False,
+            voice_known=bool(bad_kwargs.get("voice_known", True)),
+            may_leave_house=True, satellite="room_speaker", turn_input="wake",
+            guest=bool(bad_kwargs.get("guest", False)),
+        ))
+        mm.record(RecentTurn(
+            ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="d1", room="kitchen",
+            person="Pat", mode="normal", heard="current turn", reply="ok", tools=(), via="direct",
+            outcome="complete", addressed=None, tainted=False,
+            voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
+        ))
+        mid = mm.save(
+            device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+            include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+        )
+        assert mid is not None, label
+        saved = json.loads((mm.directory / f"{mid}.json").read_text(encoding="utf-8"))
+        assert [t["heard"] for t in saved["turns"]] == ["current turn"], f"{label} leaked prior turn"
+
+
+def test_satellite_input_and_may_leave_house_recorded_from_policy(tmp_path: Path) -> None:
+    local_only = PolicySpec(
+        engine="lua",
+        source='function decide(f) return { use_hosted=false, private_model_available=true, viewer_local=true, prompt_is_hosted=false, private_warning_kind="none" } end',
+    )
+
+    async def go() -> None:
+        for sat, in_house, tsrc, want_inp in (
+            ("room_speaker", True, "wake", "wake"),
+            ("computer", True, "followup", "followup"),
+            ("matrix_call", False, None, "call"),
+            ("matrix_chat", False, None, "typed"),
+        ):
+            sdir = tmp_path / f"default-{sat}"
+            brain, _llm, _ = _wire_brain(sdir)
+            dev, conn = await _connect_and_identify(brain, "sat-kitchen", room="kitchen" if in_house else "!k:example.org", in_house=in_house, satellite_kind=sat)
+            vh = "none" if sat == "matrix_chat" else "voice"
+            # For matrix_chat, voice=None (typed chat has no voice).
+            speaker = m.TurnSpeaker(account=ADULT_ACCT, voice=None) if sat == "matrix_chat" else m.TurnSpeaker(account=ADULT_ACCT, voice=m.SpeakerVoice(how=vh, alike=True))
+            async for _ in brain.reply(conn=conn, device=dev, turn_id=f"t-{sat}", text=f"hello from {sat}", mode="normal", guest=False, child=False, speaker=speaker, turn_source=tsrc, playing=False):
+                pass
+            if sat == "matrix_chat":
+                parts = [str(c) async for c in brain.reply(conn=conn, device=dev, turn_id=f"m-{sat}", text="that was wrong", mode="normal", guest=False, child=False, speaker=speaker, turn_source=None, playing=False)]
+                assert "".join(parts) == NOTED_REPLY
+            else:
+                assert await _say(brain, dev, conn, f"m-{sat}", "that was wrong", turn_source="wake") == NOTED_REPLY
+            await brain.shutdown()
+            [newest] = _saved_moments(sdir)
+            assert newest["satellite"] == sat
+            assert newest["turns"][-1]["input"] == want_inp
+            assert newest["turns"][-1]["voice_known"] is True
+            assert newest["may_leave_house"] is True
+
+        # Custom Lua policy keeping everyone local -> adult moment records may_leave_house=False.
+        brain_l, _llm_l, _ = _wire_brain(tmp_path / "local", policy_specs={"model_route": local_only})
+        dev_l, conn_l = await _connect_and_identify(brain_l, "sat-kitchen")
+        await _say(brain_l, dev_l, conn_l, "tl1", "adult words")
+        assert await _say(brain_l, dev_l, conn_l, "ml1", "that was wrong") == NOTED_REPLY
+        await brain_l.shutdown()
+
+    asyncio.run(go())
+    [saved_local] = _saved_moments(tmp_path / "local")
+    assert saved_local["may_leave_house"] is False
+
+
+def test_followup_mark_passes_addressed_check_and_uncertain_saves_nothing(tmp_path: Path) -> None:
+    async def go() -> None:
+        # 1. Default mode ("log") with router returning low score -> refused!
+        noul_low = ScriptedNoul({"that's wrong": 0.05})
+        brain1, _llm1, _ = _wire_brain(
+            tmp_path / "low",
+            noul=noul_low,
+            decisions={"router": "local", "addressed": "log", "addressed_followup_threshold": 0.30, "local": {"url": "http://127.0.0.1:9999", "model": "m"}},
+        )
+        dev1, conn1 = await _connect_and_identify(brain1, "sat-kitchen")
+        await _say(brain1, dev1, conn1, "t1", "turn on the light", turn_source="wake")
+        assert await _say(brain1, dev1, conn1, "m1", "that's wrong, you should have called me", turn_source="followup") == NOTHING_TO_SAVE_REPLY
+        await brain1.shutdown()
+
+        # 2. Default mode ("log") with NO router (uncertain) -> refused!
+        brain2, _llm2, _ = _wire_brain(tmp_path / "norouter", decisions={"addressed": "log"})
+        dev2, conn2 = await _connect_and_identify(brain2, "sat-kitchen")
+        await _say(brain2, dev2, conn2, "t1", "turn on the light", turn_source="wake")
+        assert await _say(brain2, dev2, conn2, "m1", "that's wrong, you should have called me", turn_source="followup") == NOTHING_TO_SAVE_REPLY
+        await brain2.shutdown()
+
+        # 3. Default mode ("log") with router returning high score -> saved!
+        noul_high = ScriptedNoul({"that's wrong": 0.95})
+        brain3, _llm3, _ = _wire_brain(
+            tmp_path / "high",
+            noul=noul_high,
+            decisions={"router": "local", "addressed": "log", "addressed_followup_threshold": 0.30, "local": {"url": "http://127.0.0.1:9999", "model": "m"}},
+        )
+        dev3, conn3 = await _connect_and_identify(brain3, "sat-kitchen")
+        await _say(brain3, dev3, conn3, "t1", "turn on the light", turn_source="wake")
+        assert await _say(brain3, dev3, conn3, "m1", "that's wrong, you should have called me", turn_source="followup") == NOTED_REPLY
+        await brain3.shutdown()
+
+    asyncio.run(go())
+    assert _saved_moments(tmp_path / "low") == []
+    assert _saved_moments(tmp_path / "norouter") == []
+    assert len(_saved_moments(tmp_path / "high")) == 1
+
+
+def test_questions_game_appeal_beats_mark(tmp_path: Path) -> None:
+    async def go() -> None:
+        brain, _llm, _ = _wire_brain(tmp_path)
+        dev, conn = await _connect_and_identify(brain, "sat-kitchen", room="kitchen")
+        # Create an active game with a ruling against Pat so "that's wrong" is an appeal.
+        from household.questions import TennisScore, _Game, _Ruling
+
+        key = ("sat-kitchen", "kitchen")
+        game = _Game(players=[ADULT_ACCT], touched=brain.questions._clock(), turn=ADULT_ACCT, solo=True, phase="playing")
+        game.ruling = _Ruling(
+            player=ADULT_ACCT, previous="Why is the sky blue?", said="Because it is blue.",
+            fault="a statement", score=TennisScore(), used=set(), recent_moves=[], exchanges=0,
+        )
+        with brain.questions._lock:
+            brain.questions._games[key] = game
+        await _say(brain, dev, conn, "t1", "some previous line")
+        reply = await _say(brain, dev, conn, "a1", "that's wrong")
+        assert reply != NOTED_REPLY
+        assert reply != NOTHING_TO_SAVE_REPLY
+        await brain.shutdown()
+
+    asyncio.run(go())
+    assert _saved_moments(tmp_path) == []
+
+
+def test_forget_removes_note_only_moment_and_recent_ring_words(tmp_path: Path) -> None:
+    async def go() -> None:
+        brain, _llm, _ = _wire_brain(tmp_path)
+        dev, conn = await _connect_and_identify(brain, "sat-kitchen")
+        await _say(brain, dev, conn, "t1", "check the weather")
+        assert await _say(brain, dev, conn, "m1", "that was wrong, my dentist code is zephyr") == NOTED_REPLY
+        [saved] = _saved_moments(tmp_path)
+        scenes = tmp_path / "state" / "local-scenes"
+        scenes.mkdir(mode=0o700, parents=True)
+        (scenes / f"{saved['id']}.yaml").write_text("name: dentist\n")
+
+        # "zephyr" exists ONLY in the moment's note (never in memory).
+        ask_reply = await _say(brain, dev, conn, "f1", "forget what I said about zephyr")
+        assert "forget" in ask_reply.lower()
+        done_reply = await _say(brain, dev, conn, "f2", "yes")
+        assert "forgotten" in done_reply.lower()
+        assert not (tmp_path / "state" / "marked-moments" / f"{saved['id']}.json").exists()
+        assert not (scenes / f"{saved['id']}.yaml").exists()
+
+        # Mutant #9: forgetting drops matching turns from in-memory _recent ring so a later mark cannot re-save them.
+        await _say(brain, dev, conn, "t2", "my secret code is marigold")
+        ask2 = await _say(brain, dev, conn, "f3", "forget what I said about marigold")
+        assert "forget" in ask2.lower()
+        await _say(brain, dev, conn, "f4", "yes")
+        assert await _say(brain, dev, conn, "m2", "that was wrong") == NOTHING_TO_SAVE_REPLY
+
+        # Direct ring check: even when the deleted turn IS buf[-1], delete_matching drops it so save() returns None.
+        clk_r = Clock()
+        mm_r = MarkedMoments(tmp_path / "ring", now=lambda: clk_r.now, mono=lambda: clk_r.mono, code="abc1234")
+        mm_r.record(RecentTurn(
+            ts=clk_r.now.isoformat(), at=clk_r.mono, place="home", device_id="d1", room="kitchen",
+            person="Pat", mode="normal", heard="my token is orchid", reply="ok", tools=(), via="direct",
+            outcome="complete", addressed=None, tainted=False,
+            voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
+        ))
+        mm_r.delete_matching({"Pat"}, {"orchid"})
+        assert mm_r.save(
+            device_id="d1", place="home", room="kitchen", person="Pat", role="adult", note="",
+            include_words=True, daily_limit=20, satellite="room_speaker", may_leave_house=True,
+        ) is None
+        await brain.shutdown()
+
+    asyncio.run(go())
+    assert _saved_moments(tmp_path) == []
+
+
+def test_private_read_aloud_refusing_zone_and_smoke_device_blocked(tmp_path: Path) -> None:
+    async def go() -> None:
+        brain, _llm, clk = _wire_brain(tmp_path / "smoke")
+        dev = Device(device_id="sat-kitchen", shared=False, token_sha256=_tok("sat-kitchen"))
+        conn = FakeConn(room="kitchen")
+        conn.smoke = True
+        await brain.on_connect(dev, conn)
+        await brain.on_speaker_message(dev, conn, m.SpeakerIdentify(account=ADULT_ACCT, score=0.95, method="voice"))
+        await _say(brain, dev, conn, "s1", "smoke turn")
+        # Even if an eligible turn sits in the ring for this device, a smoke connection may never mark it.
+        brain._marked_moments.record(RecentTurn(
+            ts=clk.now.isoformat(), at=clk.mono, place="home", device_id="sat-kitchen", room="kitchen",
+            person="Pat", mode="normal", heard="seeded eligible turn", reply="ok", tools=(), via="direct",
+            outcome="complete", addressed=None, tainted=False,
+            voice_known=True, may_leave_house=True, satellite="room_speaker", turn_input="wake",
+        ))
+        assert await _say(brain, dev, conn, "s2", "that was wrong") == NOTHING_TO_SAVE_REPLY
+        await brain.shutdown()
+
+        # Private read aloud (core_private_reply=True) / refusing zone (zone_can_store=False) record tainted=True.
+        brain2, _llm2, _ = _wire_brain(tmp_path / "zone")
+        dev2, conn2 = await _connect_and_identify(brain2, "sat-kitchen")
+        # Force zone refusal via monkeypatch on memory policy.
+        orig_can_store = brain2._memory_policy.can_store  # type: ignore[union-attr]
+        brain2._memory_policy.can_store = lambda _ev: False  # type: ignore[union-attr,method-assign]
+        await _say(brain2, dev2, conn2, "z1", "refused zone words")
+        assert brain2._marked_moments._recent["sat-kitchen"][-1].tainted is True
+        assert brain2._marked_moments._recent["sat-kitchen"][-1].heard == ""
+        assert await _say(brain2, dev2, conn2, "z2", "that was wrong") == NOTHING_TO_SAVE_REPLY
+        brain2._memory_policy.can_store = orig_can_store  # type: ignore[union-attr,method-assign]
+        await brain2.shutdown()
+
+    asyncio.run(go())
+    assert _saved_moments(tmp_path / "smoke") == []
+    assert _saved_moments(tmp_path / "zone") == []

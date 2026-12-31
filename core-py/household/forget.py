@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
@@ -81,8 +81,17 @@ def closest(what: str, found: list[Event]) -> list[str]:
 class ForgetRequest:
     """One turn's part in it. ``before``: what the turn before asked about. ``asked``: what this one does, over all its calls."""
 
-    def __init__(self, before: Asked | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        before: Asked | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        find_extra: Callable[[str, str], list[str]] | None = None,
+        delete_extra: Callable[[str, Collection[str]], int] | None = None,
+    ) -> None:
         self._before, self._clock = before, clock
+        self._find_extra = find_extra
+        self._delete_extra = delete_extra
         self.asked: Asked | None = None
         self.touched_private = False
         self._named: tuple[str, ...] = ()  # what is read out
@@ -134,19 +143,22 @@ class ForgetRequest:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
-        if not texts:
+        extra = self._find_extra(ctx.user, what) if self._find_extra is not None else []
+        # Copies of what was just said, kept for a mark, go with what is found and are not counted. Alone (a mark's note) they are the find.
+        merged, silent = (texts, extra) if texts else (list(dict.fromkeys(extra)), [])
+        if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")
-        named = tuple(dict.fromkeys([*self._named, *texts]))
+        named = tuple(dict.fromkeys([*self._named, *merged]))
         if len(named) > MOST:
-            self._too_many = max(self._too_many, len(set(texts) - set(self._named)))
-            return Looked(f"Nothing is forgotten. {len(texts)} things match {what!r}, too many at once. The person is told so after your reply. Do not mention it.")
+            self._too_many = max(self._too_many, len(set(merged) - set(self._named)))
+            return Looked(f"Nothing is forgotten. {len(merged)} things match {what!r}, too many at once. The person is told so after your reply. Do not mention it.")
         self._named = named
         talk = [e.text for e in own if any(repeats(e.text, t) for t in named)]  # it goes too: it says the same
         before = self.asked.texts if self.asked is not None else ()
-        is_private = found_private or (self.asked is not None and self.asked.private)
+        is_private = found_private or (bool(extra) and not texts) or (self.asked is not None and self.asked.private)
         ask_local = (self.asked.local if self.asked is not None else False) or (local and is_private)
-        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk])), ask_local, self._clock() + ANSWER_S,
+        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk, *silent])), ask_local, self._clock() + ANSWER_S,
                            tuple(map(_short, named)), private=is_private)
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
@@ -186,6 +198,7 @@ class ForgetRequest:
         except Exception as e:  # noqa: BLE001 - said aloud and logged: a remote store may be down, with the local part done
             log.error("forgetting failed: %s", type(e).__name__)
             return "I couldn't forget all of that just now. Please ask me again later."
-        if not gone:
+        extra_gone = self._delete_extra(ctx.user, self.gone) if self._delete_extra is not None else 0
+        if not gone and not extra_gone:
             return "I couldn't forget that just now, so it is still there."
         return "Okay, I've forgotten that." if len(before.read_out) == 1 else f"Okay, I've forgotten those {len(before.read_out)} things."

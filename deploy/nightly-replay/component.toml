@@ -1,6 +1,7 @@
 # Component manifest (schema 2) for optional nightly local-scene replay.
 # Off unless the household explicitly adds [components.nightly-replay] to its site file.
-# Uses the in-process fake house only and never loads /etc/onmysayso/secrets.env.
+# Uses its own StateDirectory, dynamic user, and virtualenv, gets copies of only local-scenes/*.yaml,
+# and never loads /etc/onmysayso/secrets.env.
 schema = 2
 id = "nightly-replay"
 version = "1.0.0"
@@ -13,10 +14,25 @@ type = "path"
 default = "/opt/onmysayso"
 doc = "where the pinned source tree is unpacked"
 [[config]]
-key = "state_dir"
+key = "tools_dir"
+type = "path"
+default = "/opt/onmysayso-tools"
+doc = "directory holding the pinned uv and managed Python (created by core)"
+[[config]]
+key = "venv_dir"
+type = "path"
+default = "/opt/onmysayso-replay-venv"
+doc = "separate virtualenv holding simhouse replay packages (including pyyaml, numpy, and satellite packages)"
+[[config]]
+key = "source_state_dir"
 type = "path"
 default = "/var/lib/onmysayso"
-doc = "core StateDirectory holding local-scenes/ and replay-reports/"
+doc = "core StateDirectory; only local-scenes/<id>.yaml files are copied out by the root pre-start helper"
+[[config]]
+key = "state_dir"
+type = "path"
+default = "/var/lib/onmysayso-replay"
+doc = "nightly replay's own StateDirectory holding copied local-scenes/ and replay-reports/"
 [[config]]
 key = "on_calendar"
 type = "string"
@@ -35,11 +51,27 @@ default = "none"
 doc = "optional path to TOML config for --mode full, or none"
 
 [[install]]
+id = "venv"
+kind = "run"
+# livekit-agent pulls in livekit-agents (which requires pyyaml); all three satellites pull in numpy.
+argv = [["rm", "-rf", "--", "${venv_dir}"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "livekit-agent", "--package", "esphome-satellite", "--package", "local-satellite", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client", "--package", "onmysayso-books", "--package", "onmysayso-providers", "--package", "onmysayso-router"], ["sh", "-c", "sha256sum \"$1\" | awk '{print $1}' > \"$2\"", "sh", "${app_dir}/uv.lock", "${venv_dir}/.synced-lock"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$(sha256sum \"$3\" | awk '{print $1}')\" ]", "sh", "${venv_dir}/bin/python", "${venv_dir}/.synced-lock", "${app_dir}/uv.lock"]
+undo = ["rm", "-rf", "--", "${venv_dir}"]
+creates = ["${venv_dir}"]
+timeout = 1800
+[[install]]
+id = "sync-helper"
+kind = "file"
+path = "/usr/local/bin/onmysayso-replay-sync"
+mode = "0755"
+content_file = "sync-replay-scenes.py"
+[[install]]
 id = "service"
 kind = "file"
 path = "/etc/systemd/system/onmysayso-replay.service"
 mode = "0644"
 content_file = "onmysayso-replay.service.tmpl"
+after = ["venv", "sync-helper"]
 [[install]]
 id = "timer"
 kind = "unit"

@@ -57,7 +57,7 @@ SETTINGS_KEYS = frozenset({
     "recording", "use_people", "still_learning", "llm_delay_s", "stt_delay_s",
     "tts_delay_s", "turn_deadline_s", "time_scale", "bad_claim", "bad_claim_kind",
     "timeout_s", "allow_zero_turns", "echo_guard_s", "variation_seed", "variation_index",
-    "barge_in_min_words", "trust_wake_model", "addressed",
+    "barge_in_min_words", "trust_wake_model", "addressed", "may_leave_house",
 })
 PERSON_KEYS = frozenset({"name", "role", "voice", "known", "account", "newcomer", "voice_similarity"})
 HOUSE_KEYS = frozenset({"default_room", "lights", "players", "books", "tracks", "weather", "fail_targets"})

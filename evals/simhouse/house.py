@@ -372,6 +372,7 @@ class SimConn:
     busy: bool = False
     smoke: bool = False
     in_house: bool = True
+    satellite_kind: str | None = None
     sent: list[Any] = field(default_factory=list)
     stoppable: tuple[bool, bool] = (False, False)
 
@@ -423,12 +424,14 @@ class SimBridge:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = dev
         self.room = room
         self._clock = clock
         self._in_house = in_house
+        self._satellite_kind = satellite_kind
         self._conns: dict[str, SimConn] = {}
         self._identified: set[str] = set()
         self._notify_sink: Callable[[str, str, str, str | None, int | None], None] | None = None
@@ -501,7 +504,7 @@ class SimBridge:
         key = account.strip().lower()
         conn = self._conns.get(key)
         if conn is None:
-            conn = SimConn(key, self.room, self._deliver_notify, in_house=self._in_house)
+            conn = SimConn(key, self.room, self._deliver_notify, in_house=self._in_house, satellite_kind=self._satellite_kind)
             self._conns[key] = conn
             await self.brain.on_connect(self.hh_dev, conn)
         if key not in self._identified:
@@ -783,8 +786,10 @@ def build_sim_brain(
             }
         }
     addressed_cfg = scene.settings.get("addressed")
+    decisions_cfg: dict[str, Any] = {"router": "off"}
     if isinstance(addressed_cfg, dict):
-        raw_cfg["decisions"] = {"addressed": str(addressed_cfg.get("mode", "on"))}
+        decisions_cfg["addressed"] = str(addressed_cfg.get("mode", "on"))
+    raw_cfg["decisions"] = decisions_cfg
     cfg = parse_household_config(raw_cfg, environ={"SIM_ABS_TOKEN": "sim-abs-fake"})
     brain = HouseholdBrain(cfg)
     if isinstance(addressed_cfg, dict):

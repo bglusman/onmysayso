@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 
 DIR_NAME = "marked-moments"
 SCENES_DIR_NAME = "local-scenes"
+SATELLITE_KINDS = ("room_speaker", "computer", "matrix_call", "matrix_chat")
+INPUT_SOURCES = ("wake", "followup", "typed", "call")
 WINDOW_S = 180.0
 MAX_CONTEXT_TURNS = 3  # the marked turn plus up to two before it
 MAX_RECENT_PER_DEVICE = 8
@@ -196,6 +198,10 @@ class RecentTurn:
     outcome: str
     addressed: dict[str, Any] | None
     tainted: bool
+    voice_known: bool
+    may_leave_house: bool
+    satellite: str
+    turn_input: str
     guest: bool = False
 
     def as_dict(self, *, include_words: bool) -> dict[str, Any]:
@@ -205,9 +211,11 @@ class RecentTurn:
             "reply": self.reply if include_words else "",
             "tools": list(self.tools),
             "via": self.via,
+            "input": self.turn_input,
             "outcome": self.outcome,
             "addressed": dict(self.addressed) if isinstance(self.addressed, dict) else None,
             "mode": self.mode,
+            "voice_known": self.voice_known,
         }
 
 
@@ -383,6 +391,8 @@ class MarkedMoments:
         note: str,
         include_words: bool,
         daily_limit: int,
+        satellite: str,
+        may_leave_house: bool,
     ) -> str | None:
         """Save the most recent turn (plus up to two prior turns) at ``device_id``/``place``.
 
@@ -408,12 +418,12 @@ class MarkedMoments:
             if not buf:
                 return None
             target = buf[-1]
-            # Must be within 3 minutes, same place, not tainted/private/OTR, and owned by this speaker.
+            # Must be within 3 minutes, same place, not tainted/private/OTR, voice known, and owned by this speaker.
             if now_mono - target.at > self._window_s:
                 return None
             if target.place != place:
                 return None
-            if target.tainted or target.mode != "normal":
+            if target.tainted or target.mode != "normal" or not target.voice_known:
                 return None
             if who:
                 if target.person.strip().lower() != who:
@@ -432,6 +442,7 @@ class MarkedMoments:
                     or prev.person.strip().lower() != target.person.strip().lower()
                     or prev.tainted
                     or prev.guest
+                    or not prev.voice_known
                     or prev.mode != "normal"
                     or now_mono - prev.at > self._window_s
                 ):
@@ -439,6 +450,8 @@ class MarkedMoments:
                 selected.append(prev)
             selected.reverse()
 
+            sat_kind = target.satellite if target.satellite in SATELLITE_KINDS else satellite
+            can_leave = bool(may_leave_house and all(t.may_leave_house for t in selected))
             moment_id = secrets.token_hex(6)
             record = {
                 "version": 1,
@@ -447,8 +460,10 @@ class MarkedMoments:
                 "place": place,
                 "device_id": device_id,
                 "room": room,
+                "satellite": sat_kind,
                 "person": person,
                 "role": role,
+                "may_leave_house": can_leave,
                 "note": note if include_words else "",
                 "code": self._code,
                 "turns": [t.as_dict(include_words=include_words) for t in selected],
@@ -490,6 +505,49 @@ class MarkedMoments:
                 log.warning("marked moments: write failed (%s)", type(exc).__name__)
                 return None
             return moment_id
+
+    def find_matching(self, people: Collection[str], what: str) -> list[str]:
+        """Return matching texts (notes or utterances) from ``people``'s moments or recent turns."""
+        from onmysayso_memory.memory import fts_query, words
+
+        owners = {p.strip().lower() for p in people if isinstance(p, str) and p.strip()}
+        query_words = words(fts_query(what).replace('"', "").replace(" OR ", " "))
+        if not owners or not query_words:
+            return []
+        found: list[str] = []
+
+        def _hit(text: str) -> bool:
+            return bool(text) and bool(query_words & words(text))
+
+        with self._lock:
+            for buf in self._recent.values():
+                for t in buf:
+                    if t.person.strip().lower() in owners:
+                        if _hit(t.heard):
+                            found.append(t.heard)
+                        elif _hit(t.reply):
+                            found.append(t.reply)
+            for _path, _mid, _size, _dt, data in self._iter_files_locked():
+                if data is None:
+                    continue
+                owner = data.get("person")
+                if not isinstance(owner, str) or owner.strip().lower() not in owners:
+                    continue
+                note = str(data.get("note") or "")
+                if _hit(note):
+                    found.append(note)
+                turns = data.get("turns")
+                if isinstance(turns, list):
+                    for item in turns:
+                        if not isinstance(item, dict):
+                            continue
+                        heard = str(item.get("heard") or "")
+                        reply = str(item.get("reply") or "")
+                        if _hit(heard):
+                            found.append(heard)
+                        elif _hit(reply):
+                            found.append(reply)
+        return list(dict.fromkeys(found))
 
     def delete_matching(self, people: Collection[str], texts: Collection[str]) -> int:
         """Delete moments (and matching local scenes) belonging to ``people`` whose words match ``texts``."""

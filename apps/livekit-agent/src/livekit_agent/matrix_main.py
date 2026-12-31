@@ -109,7 +109,7 @@ def text_chats(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> TextChats 
     if cfg.brain != "core":
         return None
     token = secret(cfg.core.token_env) or ""  # build_core has already refused to start without it
-    return TextChats(client, mcfg.user_id, cfg.participants, lambda room: CoreBrain(cfg.core, token, room=room))
+    return TextChats(client, mcfg.user_id, cfg.participants, lambda room: CoreBrain(cfg.core, token, room=room, satellite_kind="matrix_chat"))
 
 
 async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient, path: str | None) -> int:

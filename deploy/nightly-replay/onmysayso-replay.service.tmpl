@@ -6,10 +6,13 @@ After=local-fs.target
 Type=oneshot
 WorkingDirectory=${app_dir}
 Environment=HOME=${state_dir}
-ExecStart=${app_dir}/.venv/bin/python -m evals.simhouse.moments run --state-dir ${state_dir} --mode ${mode} --config ${replay_config}
-# Hardening: no house secrets file loaded, read-only system, private /tmp, no new privileges.
+# Copy only local-scenes/<id>.yaml from core's private state dir into replay's own folder; never memory or request-log.
+ExecStartPre=+/usr/local/bin/onmysayso-replay-sync --source ${source_state_dir} --dest ${state_dir}
+ExecStart=${venv_dir}/bin/python -m evals.simhouse.moments run --state-dir ${state_dir} --mode ${mode} --config ${replay_config}
+# Hardening: own dynamic user and state dir (separate from core), no house secrets file, read-only system, private /tmp.
 DynamicUser=yes
-StateDirectory=onmysayso
+StateDirectory=onmysayso-replay
+StateDirectoryMode=0700
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

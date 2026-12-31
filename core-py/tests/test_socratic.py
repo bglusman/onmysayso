@@ -73,6 +73,9 @@ def test_explicit_learning_controls_take_precedence_over_games():
         def heard(self, text):
             pass
 
+        def is_appeal(self, text):
+            return False
+
         def run(self, args):
             assert args == {"action": "stop"}
             self.stopped = True
