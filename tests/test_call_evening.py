@@ -15,6 +15,7 @@ import heapq
 import itertools
 import json
 import tempfile
+import time
 import zipfile
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from pathlib import Path
@@ -77,7 +78,11 @@ class Clock:
         await done
 
     async def run(self, task: asyncio.Task[Any]) -> None:
+        # A real alarm (asyncio.wait_for) would be judged by this clock: on a machine started a few minutes ago it goes off at once.
+        give_up = time.monotonic() + 120
         while not task.done():
+            if time.monotonic() > give_up:
+                raise RuntimeError(f"got nowhere at {self.t:.1f}")
             for _ in range(40):
                 await self._breathe(0)
             while self._heap and self._heap[0][2].done():
@@ -416,7 +421,7 @@ async def _evening(folder: Path, wake: str, wake_word: str) -> tuple[list[tuple[
 
 def evening(wake: str = "SaySo", wake_word: str = "off") -> tuple[list[tuple[str, bool, str]], list[float]]:
     with tempfile.TemporaryDirectory() as folder:
-        return asyncio.run(asyncio.wait_for(_evening(Path(folder), wake, wake_word), 120))
+        return asyncio.run(_evening(Path(folder), wake, wake_word))
 
 
 def test_the_evening() -> None:
