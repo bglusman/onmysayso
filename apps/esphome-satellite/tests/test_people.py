@@ -502,8 +502,9 @@ async def test_stop_ends_an_introduction_at_the_device(tmp_path, monkeypatch):
 
 async def test_a_households_own_words_for_private_reach_the_running_device(tmp_path, monkeypatch):
     said = [(2, "Meet Robin."), (6, "Yes."), (6, "Between us, I was ill.")]
-    _, brain, _ = await talk(tmp_path, monkeypatch, said, private_phrases=["between us"])
+    tts, brain, _ = await talk(tmp_path, monkeypatch, said, private_phrases=["between us"])
     assert brain.asked == ["Between us, I was ill."]
+    assert tts.said[-1].startswith("Here is the answer. Robin, what did you do today?")  # one utterance: after it the device listens
 
 
 @pytest.mark.parametrize("recorded", [False, True])

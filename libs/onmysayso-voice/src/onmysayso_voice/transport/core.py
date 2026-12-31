@@ -1538,27 +1538,23 @@ class VoiceCore:
             if past is not None:
                 turn = _Turn(access.caps, text)
                 past.append(turn)
+            # In one utterance with the reply: after a second one a speaker would not listen, and the note may be a question.
+            said = f"{reply} {notice_text}" if notice_text else reply
             if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
-                heard = await early.finish(reply)
-                if heard and turn is not None:
-                    turn.reply = reply
-                if heard and notice_text:
-                    async with self._floor:
-                        notice_heard = await self._speak(transport, notice_text)
+                heard = await early.finish(said)
             else:
                 async with self._floor:
                     mark("tts_start")
-                    heard = await self._speak(transport, reply, first_audio=lambda: mark("tts_first_audio"),
+                    heard = await self._speak(transport, said, first_audio=lambda: mark("tts_first_audio"),
                                               first_queued=lambda: mark("tts_first_queued"))
-                    if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
-                        turn.reply = reply
-                    if heard and notice_text:
-                        notice_heard = await self._speak(transport, notice_text)
+            notice_heard = heard
+            if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
+                turn.reply = reply
         finally:
             if notice_text and not notice_heard and callable(restore_notice := getattr(self._brain, "restore_notice", None)):
                 restore_notice(who.identity, notice_text)
         mark("playout_end")
-        self._spoken_question = last_question(plain_speech(reply)) if heard and who.identity not in self._rest else None
+        self._spoken_question = last_question(plain_speech(notice_text or reply)) if heard and who.identity not in self._rest else None
         if not stop_core:
             self._gate.touch(who.identity)
         if heard:

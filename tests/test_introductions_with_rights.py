@@ -438,11 +438,11 @@ async def test_meeting_lowered_adult_note_spoken_once_after_reply_early_speech_o
     joined = " ".join(tts.said)
     assert joined.count("First sentence here.") == 1, f"reply repeated: {tts.said}"
     assert joined.count("Second sentence follows.") == 1, f"reply repeated: {tts.said}"
-    note_idxs = [i for i, s in enumerate(tts.said) if "i wasn't sure who said that, so i answered the way i would for a guest." in s.lower()]
-    reply_idxs = [i for i, s in enumerate(tts.said) if "First sentence here." in s or "Second sentence follows." in s]
-    assert len(note_idxs) == 1, f"note not spoken once: {tts.said}"
-    assert note_idxs[0] > max(reply_idxs), f"note spoken before reply: {tts.said}"
-    assert "kael" not in tts.said[note_idxs[0]].lower()
+    note = "i wasn't sure who said that, so i answered the way i would for a guest."
+    assert joined.lower().count(note) == 1, f"note not spoken once: {tts.said}"
+    assert joined.lower().index(note) > joined.index("Second sentence follows."), f"note spoken before reply: {tts.said}"
+    assert "Second sentence follows. While" in tts.said[-1], "one utterance: after a second one a speaker would not listen"
+    assert "kael" not in joined.lower()
 
     # Empty core reply still speaks the guest explanation once.
     tts.said.clear()
@@ -523,10 +523,7 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
 
     # 2. Newcomer asks a question before consenting: answered as guest, open question re-asked to Theo.
     said = await say_line(3, "What time is it?")
-    assert said == [
-        "It is ten o'clock.",
-        "Theo, if I may learn your voice, please say: yes, you can learn my voice.",
-    ]
+    assert said == ["It is ten o'clock. Theo, if I may learn your voice, please say: yes, you can learn my voice."]
     assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
     assert intro._meeting is not None and not intro._meeting.agreed
 
@@ -542,8 +539,8 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
     # 5. Adult remark in between (noisy, score 0.58 < KNOWN_WELL): answered as guest, note then re-ask to Theo.
     said = await say_line(1, "Turn off the oven.")
     assert said == [
-        "I cannot do that as a guest.",
         (
+            "I cannot do that as a guest. "
             "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest. "
             f"Theo, {QUESTIONS[1][0].lower()}{QUESTIONS[1][1:]}"
         ),
@@ -661,8 +658,7 @@ async def test_guest_note_dropped_when_cut_and_notice_waits_after_question_reply
     assert intro._pending_notice is not None and "ran out of time" in intro._pending_notice
     tts.said.clear()
     await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(0, 4.0), text="plain")
-    assert tts.said[0] == "Okay, done."
-    assert len(tts.said) == 2 and "ran out of time" in tts.said[1]
+    assert len(tts.said) == 1 and tts.said[0].startswith("Okay, done. I stopped") and "ran out of time" in tts.said[0]
     assert intro._pending_notice is None
 
 
