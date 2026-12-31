@@ -77,6 +77,20 @@ class FakeHA(HaClient):
             self.reads.append((path, data))
             return self._ma_search(data)
         self.posts.append((path, data))
+        entity_id = data.get("entity_id")
+        if isinstance(entity_id, str):
+            cur = self.states.get(entity_id)
+            cur_state = str((cur or {}).get("state") or "idle").strip().lower()
+            if cur_state not in ("unavailable", "unknown"):
+                if path == "/api/services/media_player/repeat_set" and "repeat" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})
+                    entry.setdefault("attributes", {})["repeat"] = data["repeat"]
+                elif path == "/api/services/media_player/shuffle_set" and "shuffle" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})
+                    entry.setdefault("attributes", {})["shuffle"] = data["shuffle"]
+                elif path == "/api/services/music_assistant/play_media" and "shuffle" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "playing", "attributes": {}})
+                    entry.setdefault("attributes", {})["shuffle"] = bool(data["shuffle"])
         return []
 
 
@@ -183,8 +197,8 @@ def test_artist_plain_vs_something_like_and_mode_cleanup_never_touches_manual_mo
     ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "one", "shuffle": True}}
     t.run({"action": "stop"}, said="stop")
     assert [p for p, _ in ha.posts] == [
-        "/api/services/media_player/shuffle_set",
         "/api/services/media_player/media_stop",
+        "/api/services/media_player/shuffle_set",
     ]
 
 
@@ -1946,3 +1960,266 @@ def test_known_for_from_a_second_search_does_not_beat_the_band_either(query: str
 
 def test_plain_stop_pause_pattern_is_shared_with_voice_library() -> None:
     assert _PLAIN is PLAIN_STOP_PAUSE
+
+
+# -- Review alike4 fixes & surviving rule tests ----------------------------------------------------------------------
+
+
+def test_p2_4_ordinary_ma_play_retains_unconfirmed_modes_on_failure(tmp_path) -> None:
+    """P2-4: ordinary album/playlist plays never pop unconfirmed playback modes after restore or state-read failure,
+    and a 200 OK restore whose state read still disagrees keeps the entry."""
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "albums": [_ma_item("album", "Kind of Blue", "library://album/9")],
+        "playlists": [_ma_item("playlist", "Workout", "library://playlist/5")],
+    }
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+
+    class FlakyHA(FakeHA):
+        fail_repeat = False
+        fail_state = False
+        ignore_repeat = False
+
+        def state(self, entity_id: str) -> dict[str, Any]:
+            if self.fail_state:
+                raise HaError("ha down", status=503)
+            return super().state(entity_id)
+
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "media_player/repeat_set":
+                if self.fail_repeat:
+                    raise HaError("repeat failed", status=500)
+                if self.ignore_repeat:
+                    self.posts.append((f"/api/services/{service}", {"entity_id": entity_id, **(data or {})}))
+                    return  # does not change state!
+            super().media_call(service, entity_id, data)
+
+    # 1. Artist -> album while repeat_set fails keeps repeat_prev="off" in memory and file; later stop restores it.
+    ha = FlakyHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    cfg_ = cfg()
+    t = Tool(ha, cfg_, quiet_state_path=state_file)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_repeat = True
+    t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    assert modes_file.exists()
+    ha.fail_repeat = False
+    ha.posts.clear()
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes and not modes_file.exists()
+    assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+
+    # 2. Artist -> album while state() fails keeps both repeat_prev and shuffle_prev.
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_state = True
+    t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+    assert SOUNDBAR in t._own_modes
+    assert t._own_modes[SOUNDBAR].repeat_prev == "off" and t._own_modes[SOUNDBAR].shuffle_prev is False
+    ha.fail_state = False
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes
+
+    # 3. Artist -> shuffled playlist while repeat_set fails keeps repeat_prev="off".
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_repeat = True
+    t.run({"action": "play", "kind": "music", "query": "Workout", "media_type": "playlist"}, said="shuffle my workout playlist")
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    ha.fail_repeat = False
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes
+
+    # 4. 200 OK restore whose state read still reports repeat="all" MUST keep the saved entry.
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.ignore_repeat = True
+    t._clear_own_modes(SOUNDBAR)
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    assert modes_file.exists()
+
+
+@pytest.mark.parametrize("bad_state", ["unavailable", "unknown"])
+def test_p2_5_unavailable_and_unknown_speaker_keep_modes_and_retry(tmp_path, bad_state: str) -> None:
+    """P2-5: unavailable/unknown at start sends no commands, keeps entry & file, and restores once speaker returns."""
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    cfg_ = cfg()
+    t1 = Tool(ha, cfg_, quiet_state_path=state_file)
+    t1.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert modes_file.exists()
+
+    state_reads = [0]
+    orig_state = ha.state
+
+    def count_state(entity_id: str) -> dict[str, Any]:
+        state_reads[0] += 1
+        return orig_state(entity_id)
+
+    ha.state = count_state
+    ha.states[SOUNDBAR] = {"state": bad_state, "attributes": {}}
+    ha.posts.clear()
+    t2 = Tool(ha, cfg_, quiet_state_path=state_file)
+    try:
+        t2.restore_stale()
+        assert ha.posts == [] and state_reads[0] == 1
+        assert SOUNDBAR in t2._own_modes and modes_file.exists()
+        assert ("modes", SOUNDBAR) in t2._timers
+        # Once speaker comes back idle with repeat="all", next cleanup restores and clears.
+        ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+        t2._clear_own_modes(SOUNDBAR)
+        assert SOUNDBAR not in t2._own_modes and not modes_file.exists()
+        assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+    finally:
+        t2.close_timers()
+
+
+def test_p3_crash_window_persists_modes_before_play_command(tmp_path) -> None:
+    """P3: modes file is already written before play_media runs."""
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    seen_during_play: list[bool] = []
+
+    class InspectHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media":
+                seen_during_play.append(modes_file.exists())
+            super().media_call(service, entity_id, data)
+
+    ha = InspectHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert seen_during_play == [True]
+
+
+def test_p3_unreadable_modes_dir_unknown_speaker_and_playing_recovery(tmp_path) -> None:
+    """Covers unreadable modes file, unlink failure (directory), unknown speaker entry, and restore-only-when-idle."""
+    import json
+
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    quiet_payload = {
+        SOUNDBAR: {"volume": 0.5, "quiet_volume": 0.1, "resume": False, "at": 0.0,
+                   "content_id": "", "source": "", "app_name": ""},
+    }
+    state_file.write_text(json.dumps(quiet_payload), encoding="utf-8")
+
+    # 1. Corrupt modes JSON is removed and quiet.json is still restored.
+    modes_file.write_text("{not json", encoding="utf-8")
+    ha = FakeHA()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"volume_level": 0.1}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    t.restore_stale()
+    assert not modes_file.exists()
+    assert any(p[0].endswith("volume_set") and p[1]["volume_level"] == 0.5 for p in ha.posts)
+
+    # 2. Directory at modes path (unlink raises OSError) still restores quiet.json without crashing.
+    modes_file.mkdir()
+    state_file.write_text(json.dumps(quiet_payload), encoding="utf-8")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"volume_level": 0.1}}
+    t2 = Tool(ha, cfg(), quiet_state_path=state_file)
+    t2.restore_stale()
+    assert any(p[0].endswith("volume_set") and p[1]["volume_level"] == 0.5 for p in ha.posts)
+    modes_file.rmdir()
+
+    # 3. Unknown speaker entry is ignored/dropped while configured speaker is restored.
+    modes_file.write_text(json.dumps({
+        "media_player.stranger": {"repeat_prev": "off", "shuffle_prev": False, "repeat_set": "all", "shuffle_set": True},
+        SOUNDBAR: {"repeat_prev": "off", "shuffle_prev": None, "repeat_set": "all", "shuffle_set": True},
+    }), encoding="utf-8")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all"}}
+    t3 = Tool(ha, cfg(), quiet_state_path=state_file)
+    t3.restore_stale()
+    assert all(p[1].get("entity_id") != "media_player.stranger" for p in ha.posts)
+    assert any(p[0].endswith("repeat_set") and p[1].get("entity_id") == SOUNDBAR for p in ha.posts)
+    assert "media_player.stranger" not in t3._own_modes
+
+    # 4. Speaker playing/buffering at start keeps modes untouched.
+    for active in ("playing", "buffering"):
+        modes_file.write_text(json.dumps({
+            SOUNDBAR: {"repeat_prev": "off", "shuffle_prev": None, "repeat_set": "all", "shuffle_set": True},
+        }), encoding="utf-8")
+        ha.posts.clear()
+        ha.states[SOUNDBAR] = {"state": active, "attributes": {"repeat": "all"}}
+        t4 = Tool(ha, cfg(), quiet_state_path=state_file)
+        t4.restore_stale()
+        assert ha.posts == [] and SOUNDBAR in t4._own_modes and modes_file.exists()
+
+
+def test_p3_stop_does_not_wait_for_slow_play() -> None:
+    """P3: stop sends media_stop immediately without blocking behind an in-flight play."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+
+    class SlowPlayHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+            super().media_call(service, entity_id, data)
+
+    ha = SlowPlayHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                                 said="only the Beatles")
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5), "stop waited for slow play"
+            release_play.set()
+            f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+    finally:
+        t.close_timers()
+
+
+def test_surviving_clear_own_modes_serializes_with_play_ma() -> None:
+    """Surviving rule: _clear_own_modes acquires the speaker lock so it does not interleave with _play_ma."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    events: list[str] = []
+
+    class TraceHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            events.append(f"call:{service}")
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=2.0)
+            super().media_call(service, entity_id, data)
+
+    ha = TraceHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+    t, _ = tool(ha)
+    from onmysayso_tools.media import _OwnModes
+    t._own_modes[SOUNDBAR] = _OwnModes(repeat_prev="off", shuffle_prev=False)
+    with ThreadPoolExecutor(2) as pool:
+        f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                             said="only the Beatles")
+        assert in_play.wait(timeout=2.0)
+        f_clear = pool.submit(t._clear_own_modes, SOUNDBAR)
+        threading.Event().wait(0.05)
+        # While play_media holds the lock, _clear_own_modes must not have posted repeat_set yet.
+        assert events == ["call:music_assistant/play_media"]
+        release_play.set()
+        f_play.result(timeout=3.0)
+        f_clear.result(timeout=3.0)
+    assert events.index("call:media_player/repeat_set") > events.index("call:music_assistant/play_media")

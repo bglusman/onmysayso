@@ -1352,53 +1352,124 @@ class MediaTool:
         except OSError as e:
             log.warning("could not persist playback mode state: %s", type(e).__name__)
 
-    def _clear_own_modes(self, entity: str) -> None:
-        """Restore only the repeat/shuffle that WE changed, never what a person set by hand.
-        Keep unsaved/failed restorations so a later cleanup can retry."""
-        with self._entity_lock(entity):
-            with self._lock:
-                mode = self._own_modes.get(entity)
-            if mode is None or (mode.repeat_prev is None and mode.shuffle_prev is None):
-                with self._lock:
-                    self._own_modes.pop(entity, None)
-                    self._persist_modes_locked()
+    @staticmethod
+    def _mode_state_missing(state: Mapping[str, Any]) -> bool:
+        return _raw_state(state) in ("unavailable", "unknown", "")
+
+    def _schedule_mode_retry(self, entity: str, tries: int) -> None:
+        if self.ha.dry_run or tries >= len(RESTORE_RETRY_DELAYS_S):
+            return
+
+        def again() -> None:
+            lock = self._entity_lock(entity)
+            if not lock.acquire(blocking=False):
+                self._schedule_mode_retry(entity, tries + 1)
                 return
             try:
-                attrs = _attrs(self._state(entity))
-            except (HaError, AllowlistError) as e:
-                log.warning("could not read state to restore playback modes: %s", _log_reason(e))
-                return
-            rem_repeat = mode.repeat_prev
-            if rem_repeat is not None:
-                if attrs.get("repeat") in (None, mode.repeat_set):
-                    try:
-                        self._command("media_player/repeat_set", entity, {"repeat": rem_repeat})
-                        rem_repeat = None
-                    except (HaError, AllowlistError) as e:
-                        log.warning("could not restore repeat: %s", _log_reason(e))
-                else:
-                    rem_repeat = None  # user changed repeat manually
-            rem_shuffle = mode.shuffle_prev
-            if rem_shuffle is not None:
-                if attrs.get("shuffle") in (None, mode.shuffle_set):
-                    try:
-                        self._command("media_player/shuffle_set", entity, {"shuffle": rem_shuffle})
-                        rem_shuffle = None
-                    except (HaError, AllowlistError) as e:
-                        log.warning("could not restore shuffle: %s", _log_reason(e))
-                else:
-                    rem_shuffle = None  # user changed shuffle manually
-            with self._lock:
-                if self._own_modes.get(entity) is not mode:
+                with self._lock:
+                    mode = self._own_modes.get(entity)
+                if mode is None:
                     return
-                if rem_repeat is None and rem_shuffle is None:
-                    self._own_modes.pop(entity, None)
-                else:
-                    self._own_modes[entity] = _OwnModes(
-                        repeat_prev=rem_repeat, shuffle_prev=rem_shuffle,
-                        repeat_set=mode.repeat_set, shuffle_set=mode.shuffle_set,
-                    )
+                try:
+                    state = self._state(entity)
+                except (HaError, AllowlistError) as e:
+                    log.warning("could not read state during mode retry: %s", _log_reason(e))
+                    self._schedule_mode_retry(entity, tries + 1)
+                    return
+                raw = _raw_state(state)
+                if raw in ("playing", "buffering"):
+                    return
+                if raw in ("unavailable", "unknown", ""):
+                    self._schedule_mode_retry(entity, tries + 1)
+                    return
+                self._restore_mode_subset_locked(entity)
+                with self._lock:
+                    still = entity in self._own_modes
+                if still:
+                    self._schedule_mode_retry(entity, tries + 1)
+            finally:
+                lock.release()
+
+        with self._lock:
+            self._after_locked("modes", entity, RESTORE_RETRY_DELAYS_S[tries], again)
+
+    def _restore_mode_subset_locked(self, entity: str, *, restore_repeat: bool = True,
+                                    restore_shuffle: bool = True) -> None:
+        """Restore only the repeat/shuffle that WE changed, never what a person set by hand.
+        Confirm by reading state afterwards; keep unconfirmed/unavailable entries to retry later."""
+        with self._lock:
+            mode = self._own_modes.get(entity)
+        if mode is None or (mode.repeat_prev is None and mode.shuffle_prev is None):
+            with self._lock:
+                self._own_modes.pop(entity, None)
                 self._persist_modes_locked()
+            return
+        try:
+            state = self._state(entity)
+        except (HaError, AllowlistError) as e:
+            log.warning("could not read state to restore playback modes: %s", _log_reason(e))
+            return
+        if self._mode_state_missing(state):
+            log.warning("speaker is %s; keeping saved playback modes to restore later", _raw_state(state) or "unknown")
+            return
+        attrs = _attrs(state)
+        rem_repeat = mode.repeat_prev
+        tried_repeat = False
+        if restore_repeat and rem_repeat is not None:
+            cur_rep = attrs.get("repeat")
+            if cur_rep == rem_repeat:
+                rem_repeat = None
+            elif cur_rep is not None and cur_rep != mode.repeat_set:
+                rem_repeat = None  # user changed repeat manually
+            else:
+                try:
+                    self._command("media_player/repeat_set", entity, {"repeat": rem_repeat})
+                    tried_repeat = True
+                except (HaError, AllowlistError) as e:
+                    log.warning("could not restore repeat: %s", _log_reason(e))
+        rem_shuffle = mode.shuffle_prev
+        tried_shuffle = False
+        if restore_shuffle and rem_shuffle is not None:
+            cur_shuf = attrs.get("shuffle")
+            if cur_shuf == rem_shuffle:
+                rem_shuffle = None
+            elif cur_shuf is not None and cur_shuf != mode.shuffle_set:
+                rem_shuffle = None  # user changed shuffle manually
+            else:
+                try:
+                    self._command("media_player/shuffle_set", entity, {"shuffle": rem_shuffle})
+                    tried_shuffle = True
+                except (HaError, AllowlistError) as e:
+                    log.warning("could not restore shuffle: %s", _log_reason(e))
+        if tried_repeat or tried_shuffle:
+            try:
+                after = self._state(entity)
+            except (HaError, AllowlistError) as e:
+                log.warning("could not confirm playback mode restore: %s", _log_reason(e))
+            else:
+                if self._mode_state_missing(after):
+                    log.warning("speaker became %s before playback mode restore was confirmed", _raw_state(after) or "unknown")
+                else:
+                    after_attrs = _attrs(after)
+                    if tried_repeat and after_attrs.get("repeat") == mode.repeat_prev:
+                        rem_repeat = None
+                    if tried_shuffle and after_attrs.get("shuffle") == mode.shuffle_prev:
+                        rem_shuffle = None
+        with self._lock:
+            if self._own_modes.get(entity) is not mode:
+                return
+            if rem_repeat is None and rem_shuffle is None:
+                self._own_modes.pop(entity, None)
+            else:
+                self._own_modes[entity] = _OwnModes(
+                    repeat_prev=rem_repeat, shuffle_prev=rem_shuffle,
+                    repeat_set=mode.repeat_set, shuffle_set=mode.shuffle_set,
+                )
+            self._persist_modes_locked()
+
+    def _clear_own_modes(self, entity: str) -> None:
+        with self._entity_lock(entity):
+            self._restore_mode_subset_locked(entity)
 
     def _play_ma(self, found: Found, room: str, entity: str, *, elsewhere: bool,
                  shuffle: bool, only: bool, radio_mode: bool | None, time_limit: str = "") -> str:
@@ -1416,7 +1487,9 @@ class MediaTool:
         prev_shuffle: bool | None = None
         prior: _OwnModes | None = None
         if not (want_shuffle or artist_only):
-            self._clear_own_modes(entity)
+            self._restore_mode_subset_locked(entity)
+            with self._lock:
+                prior = self._own_modes.get(entity)
         else:
             with self._lock:
                 prior = self._own_modes.get(entity)
@@ -1431,16 +1504,26 @@ class MediaTool:
                 prev_shuffle = prior.shuffle_prev
             elif isinstance(raw_shuf, bool):
                 prev_shuffle = raw_shuf
-            if not want_shuffle and prior is not None and prior.shuffle_prev is not None and raw_shuf in (None, prior.shuffle_set):
-                try:
-                    self._command("media_player/shuffle_set", entity, {"shuffle": prior.shuffle_prev})
-                except (HaError, AllowlistError) as e:
-                    log.warning("could not restore shuffle: %s", _log_reason(e))
-            if not artist_only and prior is not None and prior.repeat_prev is not None and raw_rep in (None, prior.repeat_set):
-                try:
-                    self._command("media_player/repeat_set", entity, {"repeat": prior.repeat_prev})
-                except (HaError, AllowlistError) as e:
-                    log.warning("could not restore repeat: %s", _log_reason(e))
+            if prior is not None and (not want_shuffle or not artist_only):
+                self._restore_mode_subset_locked(entity, restore_repeat=not artist_only, restore_shuffle=not want_shuffle)
+                with self._lock:
+                    prior = self._own_modes.get(entity)
+        # Persist intended changes before sending commands so a crash mid-play still leaves recovery state.
+        if want_shuffle or artist_only:
+            intended_repeat = (
+                (prev_repeat if prev_repeat is not None else "off")
+                if (artist_only and prev_repeat != "all")
+                else (prior.repeat_prev if prior is not None else None)
+            )
+            intended_shuffle = (
+                (prev_shuffle if prev_shuffle is not None else False)
+                if (want_shuffle and prev_shuffle is not True)
+                else (prior.shuffle_prev if prior is not None else None)
+            )
+            if intended_repeat is not None or intended_shuffle is not None:
+                with self._lock:
+                    self._own_modes[entity] = _OwnModes(repeat_prev=intended_repeat, shuffle_prev=intended_shuffle)
+                    self._persist_modes_locked()
         payload: dict[str, Any] = {"media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"}
         if effective_radio is not None:
             payload["radio_mode"] = effective_radio
@@ -1456,6 +1539,13 @@ class MediaTool:
             except HaError as e:
                 msg = str(e).lower()
                 if e.status != 400 and "extra keys" not in msg and "unexpected" not in msg:
+                    if not e.unsure and (want_shuffle or artist_only):
+                        with self._lock:
+                            if prior is None:
+                                self._own_modes.pop(entity, None)
+                            else:
+                                self._own_modes[entity] = prior
+                            self._persist_modes_locked()
                     raise
                 drop_radio = sent_radio and "radio_mode" in payload and "radio_mode" in msg and "shuffle" not in msg
                 drop_shuffle = sent_shuffle and "shuffle" in payload and "shuffle" in msg and "radio_mode" not in msg
@@ -1475,6 +1565,13 @@ class MediaTool:
                     caveats.append("I could not turn off similar music" if effective_radio is False
                                    else "I could not turn on similar music")
                     continue
+                if not e.unsure and (want_shuffle or artist_only):
+                    with self._lock:
+                        if prior is None:
+                            self._own_modes.pop(entity, None)
+                        else:
+                            self._own_modes[entity] = prior
+                        self._persist_modes_locked()
                 raise
         shuffle_ok = sent_shuffle
         shuffle_ours = sent_shuffle
@@ -1503,8 +1600,16 @@ class MediaTool:
                     caveats.append("I could not turn on repeat, so it may stop instead of starting over")
             except AllowlistError:
                 caveats.append("I could not turn on repeat, so it may stop instead of starting over")
-        rec_repeat = (prev_repeat if prev_repeat is not None else "off") if (repeat_ours and prev_repeat != "all") else None
-        rec_shuffle = (prev_shuffle if prev_shuffle is not None else False) if (shuffle_ours and prev_shuffle is not True) else None
+        rec_repeat = (
+            (prev_repeat if prev_repeat is not None else "off")
+            if (repeat_ours and prev_repeat != "all")
+            else (prior.repeat_prev if prior is not None else None)
+        )
+        rec_shuffle = (
+            (prev_shuffle if prev_shuffle is not None else False)
+            if (shuffle_ours and prev_shuffle is not True)
+            else (prior.shuffle_prev if prior is not None else None)
+        )
         with self._lock:
             if rec_repeat is not None or rec_shuffle is not None:
                 self._own_modes[entity] = _OwnModes(repeat_prev=rec_repeat, shuffle_prev=rec_shuffle)
@@ -1749,10 +1854,17 @@ class MediaTool:
 
     def _stop(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         self._save_book_position(entity, forget=True)
-        self._clear_own_modes(entity)
         out = self._simple("media_stop", "Stopped", args, room, entity, "idle")
         with self._lock:
             self._music.pop(entity, None)
+        lock = self._entity_lock(entity)
+        if lock.acquire(blocking=False):
+            try:
+                self._restore_mode_subset_locked(entity)
+            finally:
+                lock.release()
+        else:
+            self._schedule_mode_retry(entity, 0)
         return out
 
     def _next(self, args: Mapping[str, Any], room: str, entity: str) -> str:
@@ -2226,7 +2338,10 @@ class MediaTool:
                     loaded[entity] = _OwnModes(repeat_prev=rep, shuffle_prev=shuf, repeat_set=rep_set, shuffle_set=shuf_set)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("unreadable playback mode state removed: %s", type(e).__name__)
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as unlink_err:
+                log.warning("could not remove unreadable playback mode state: %s", type(unlink_err).__name__)
             return
         with self._lock:
             self._own_modes.update(loaded)
@@ -2236,9 +2351,18 @@ class MediaTool:
                 cur = _raw_state(self._state(entity))
             except (HaError, AllowlistError) as e:
                 log.warning("could not read state during mode recovery: %s", _log_reason(e))
+                self._schedule_mode_retry(entity, 0)
+                continue
+            if cur in ("unavailable", "unknown", ""):
+                log.warning("speaker is %s during mode recovery; keeping saved modes to retry", cur or "unknown")
+                self._schedule_mode_retry(entity, 0)
                 continue
             if cur not in ("playing", "buffering"):
                 self._clear_own_modes(entity)
+                with self._lock:
+                    still = entity in self._own_modes
+                if still:
+                    self._schedule_mode_retry(entity, 0)
 
     def restore_stale(self) -> None:
         """At start: put back the speakers that were left quiet or with changed playback modes when the core last ended."""

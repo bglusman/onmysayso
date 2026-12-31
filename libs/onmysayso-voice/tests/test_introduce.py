@@ -1088,9 +1088,9 @@ async def test_answers_matching_this_meeting_more_than_a_known_voice_never_reach
 
     assert "Hi Theo" in await say(1, "Meet Theo.")
     assert "Thank you" in await say(2, YES, 4.0)
-    # Picker classifies theo_ans as Kael!
-    assert await intro.pick(sound(3, 8.0), "I went hiking.") == "k-kael"
-    reply = await intro.reply("I went hiking.", [], Access("k-kael"))
+    # During an open introduction, 0.60 < KNOWN_WELL (0.65), so pick() itself lowers to unknown immediately.
+    assert await intro.pick(sound(3, 8.0), "I went hiking.") == "k-someone"
+    reply = await intro.reply("I went hiking.", [], Access("k-someone"))
     assert reply != "from the core"
     assert brain.asked == [] and brain.people == []
     # Kael really speaking and asking something of his own still reaches the core as Kael.
@@ -1267,9 +1267,15 @@ async def test_meeting_near_tie_stays_in_meeting_or_strips_rights_and_account(tm
     await intro.pick(sound(3, 4.0), "I went to the park.")
     out = await intro.reply("I went to the park.", [], Access("k-kael"))
     assert "close to Kael" in out and brain.asked == []
-    # Private phrase (falls through to core): tie goes on with nobody's account and lowest rights.
+    # Private phrase below KNOWN_WELL (0.55 < 0.65) gets nobody's account and unknown rights (simple P1 rule).
     from onmysayso_voice.speakerid.access import ALL, PROFILES, DeviceProfile, TurnAccess
-    await intro.pick(sound(3, 4.0), "Off the record, remember this.")
+    low_tie = np.array([0.55, 0.0, 0.50, 0.668, 0.0, 0.0, 0.0, 0.0])
+    low_tie = low_tie / np.linalg.norm(low_tie)
+    emb_low = _vec_embed({0: kael_v, 1: alex_v, 2: theo_yes, 3: low_tie})
+    intro._embed = emb_low
+    intro._voices._picker._embed = emb_low
+    picked = await intro.pick(sound(3, 4.0), "Off the record, remember this.")
+    assert picked == "k-someone"
     await intro.reply("Off the record, remember this.", [], TurnAccess("adult", ALL, DeviceProfile.SHARED, "voice_raise", "k-kael"))
     assert brain.people == ["k-someone"]
     assert brain.access[-1].profile == "unknown"
@@ -2007,3 +2013,538 @@ async def test_interrupted_notice_is_restored_until_playback_succeeds(tmp_path):
     await core._turn(t, Speaker("k-alex", Tier.ADULT), sound(0, 4.0), text="again")
     assert intro._pending_notice is None
     assert any("ran out of time" in s for s in tts.said)
+
+
+# -- Review alike4 fixes & surviving rule tests ----------------------------------------------------------------------
+
+
+@sync
+async def test_p1_meeting_simple_rule_across_all_reviewer_sequences(tmp_path):
+    """P1-1 + P2-6: from meeting open until over, only voice-alone >= KNOWN_WELL keeps a known account (open and private,
+    before yes, during child intro, after yes, poor turn, even with unknown_ceiling=adult). Clear adults below KNOWN_WELL
+    hear a short explanation without naming the adult."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+    from onmysayso_voice.transport.access import access_for
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo_yes = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    like_55 = _unit(np.array([0.55, 0.0, 0.835, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    poor_after_yes = _unit(np.array([0.50, 0.24, 0.832, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    adult_60 = _unit(np.array([0.60, 0.0, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    adult_65 = _unit(np.array([0.651, 0.0, np.sqrt(1.0 - 0.651**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: theo_yes, 2: like_55, 3: poor_after_yes, 4: adult_60, 5: adult_65})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo", "junior": "k-junior"}, children=("junior",))
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        children=people.children, clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+
+    async def turn(idx: int, text: str) -> tuple[str, Tier, str]:
+        acc = await cp.pick(sound(idx, 4.0), text=text)
+        assert cp.ceiling is not None
+        access = TurnAccess(
+            access_for(cp.ceiling, None).profile, access_for(cp.ceiling, None).caps,
+            DeviceProfile.SHARED, "voice_lower", acc,
+        )
+        out = await intro.reply(text, [], access)
+        return acc, cp.ceiling, out
+
+    # Open meeting for adult newcomer Theo.
+    await turn(0, "Meet Theo.")
+    # 1. Before yes, open question at 0.55 vs Kael -> unknown account and rights (even with unknown_ceiling=adult).
+    acc, ceil, _ = await turn(2, "What is on my calendar?")
+    assert (acc, ceil, brain.people[-1], brain.access[-1].profile, brain.access[-1].caps) == (
+        "k-someone", Tier.RESTRICTED, "k-someone", "unknown", PROFILES["unknown"],
+    )
+    # 2. Before yes, private phrase at 0.55 vs Kael -> unknown account and rights.
+    acc, ceil, _ = await turn(2, "Off the record, read my notes.")
+    assert (acc, ceil, brain.people[-1], brain.access[-1].profile, brain.access[-1].caps) == (
+        "k-someone", Tier.RESTRICTED, "k-someone", "unknown", PROFILES["unknown"],
+    )
+    # 3. After Theo's yes, one poor turn (0.24 vs own, 0.50 vs Kael) -> unknown (open and private).
+    assert "Thank you" in (await turn(1, YES))[2]
+    for line in ("What is on my calendar?", "Off the record, read my notes."):
+        before_n = len(brain.people)
+        acc, ceil, _ = await turn(3, line)
+        assert acc == "k-someone" and ceil == Tier.RESTRICTED
+        if len(brain.people) > before_n:
+            assert (brain.people[-1], brain.access[-1].profile, brain.access[-1].caps) == (
+                "k-someone", "unknown", PROFILES["unknown"],
+            )
+    # 4. Clear adult below KNOWN_WELL (0.60) loses rights and hears one short explanation (without naming Kael).
+    acc, ceil, out = await turn(4, "Turn off the oven.")
+    assert (acc, ceil, brain.people[-1], brain.access[-1].profile) == ("k-someone", Tier.RESTRICTED, "k-someone", "unknown")
+    assert "guest" in out.lower() and "kael" not in out.lower() and "from the core" in out
+    # 5. Clear adult at KNOWN_WELL (0.65) keeps adult account and rights with no explanation.
+    acc, ceil, out = await turn(5, "Turn off the oven.")
+    assert (acc, ceil, brain.people[-1]) == ("k-kael", Tier.ADULT, "k-kael")
+    assert out == "from the core" and Cap.MEMORY_READ in brain.access[-1].caps
+    # 6. Child introduction, after adult's yes (no sample kept): child at 0.55 vs Kael never gets Kael's account.
+    await turn(0, "Stop.")
+    await turn(0, "Meet Junior.")
+    await turn(0, "Yes, you can learn Junior's voice.")
+    before_calls = len(brain.people)
+    acc, ceil, _ = await turn(2, "I played with my dog today.")
+    assert acc == "k-someone" and ceil == Tier.RESTRICTED
+    if len(brain.people) > before_calls:
+        assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+
+
+@sync
+async def test_p1_meeting_not_certain_session_turn_stays_unknown(tmp_path):
+    """Surviving rule: during a meeting, a session (not certain) match stays unknown even if score >= KNOWN_WELL."""
+    from onmysayso_voice.speakerid.access import ALL, PROFILES, DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.policy import _unit
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    intro = Introductions(
+        brain, emb, path, {"kael": "k-kael"}, {"theo": "k-theo"}, "k-someone",
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    await intro.pick(sound(0, 4.0), "Meet Theo.")
+    await intro.reply("Meet Theo.", [], Access("k-kael"))
+
+    async def fake_session_pick(pcm, *, defer=False, fresh=False):
+        intro._voices.certain = False
+        intro._voices.score = 0.95
+        intro._voices.known_by = KnownBy("session", "", "kael", ("kael",))
+        return "k-kael"
+
+    intro._voices.pick = fake_session_pick
+    assert await intro.pick(sound(0, 4.0), "Turn off the oven.") == "k-someone"
+    assert intro.meeting_restricted is True and intro.certain is False
+    await intro.reply("Turn off the oven.", [], TurnAccess("adult", ALL, DeviceProfile.SHARED, "voice_raise", "k-kael"))
+    assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+    assert brain.access[-1].caps == PROFILES["unknown"]
+
+
+@sync
+async def test_p1_meeting_blocks_held_rest_and_listening_mode_in_voice_core(tmp_path):
+    """P1-1: VoiceCore checks the picker before held rest ('go on') and listening-mode changes."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import ALL
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.core import Speaker, VoiceCore
+    from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    like_55 = _unit(np.array([0.55, 0.0, 0.835, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: like_55})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    class ModeBrain(Brain):
+        want_mode: str | None = None
+
+        def take_listening_mode(self, _identity: str) -> str | None:
+            m, self.want_mode = self.want_mode, None
+            return m
+
+    brain = ModeBrain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo"})
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+    tts = StubSynthesizer()
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("go on", "keep listening"), synthesizer=tts,
+                     brain=intro, guard_s=0, game_timeout_s=0, person_picker=cp)
+    core._speakers = {"k-kael": Speaker("k-kael", Tier.ADULT), "k-someone": Speaker("k-someone", Tier.RESTRICTED)}
+    await intro.pick(sound(0, 4.0), "Meet Theo.")
+    await intro.reply("Meet Theo.", [], Access("k-kael"))
+    # Seed a held adult reply for Kael; newcomer at 0.55 saying "go on" must NOT hear it.
+    import time
+    core._rest["k-kael"] = ("Secret adult continuation.", time.monotonic() + 60.0, False, ALL)
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="go on")
+    assert all("Secret adult continuation." not in s for s in tts.said)
+    assert "k-kael" in core._rest
+    # Even if brain requests a listening mode change, VoiceCore refuses because who.ceiling is RESTRICTED.
+    mode_before = core._gate.mode
+    brain.want_mode = "always" if mode_before != "always" else "wake"
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="keep listening")
+    assert core._gate.mode == mode_before
+
+
+@sync
+async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, monkeypatch):
+    """P2-2: stopping while _learn runs sets cancel, waits, deletes if too late, and speaks truthfully."""
+    import threading
+    import onmysayso_voice.speakerid.introduce as intro_mod
+    from onmysayso_voice.speakerid.policy import _unit
+
+    alex_v = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo_v = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: alex_v, 1: theo_v})
+    path = tmp_path / "voices.npz"
+    base = ProfileStore()
+    base.enroll("alex", Role.ADULT, [alex_v, alex_v])
+    base.save(path)
+
+    def make_intro(brain=None):
+        return Introductions(
+            brain or Brain(), emb, path, {"alex": "k-alex"}, {"theo": "k-theo"}, "k-someone",
+            lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+            clock=lambda: 0.0,
+        )
+
+    # 1. Cancel turn while _learn is blocked before changing(), then say "Stop.".
+    intro = make_intro()
+    in_learn = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    real_learn = intro._learn
+    orig_save = ProfileStore.save
+    save_count = [0]
+
+    def count_save(self, p):
+        save_count[0] += 1
+        return orig_save(self, p)
+
+    monkeypatch.setattr(ProfileStore, "save", count_save)
+
+    def blocked_learn(name, clips, practice=False):
+        loop.call_soon_threadsafe(in_learn.set)
+        release.wait(timeout=5.0)
+        return real_learn(name, clips, practice=practice)
+
+    monkeypatch.setattr(intro, "_learn", blocked_learn)
+    await intro.pick(sound(0, 4.0), "Meet Theo.")
+    await intro.reply("Meet Theo.", [], Access("k-alex"))
+    intro._meeting.agreed = True
+    intro._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro._meeting.marks = [theo_v]
+    intro._meeting.turns = 4
+    turn = asyncio.create_task(intro.reply("Skip.", [], Access("k-someone")))
+    await asyncio.wait_for(in_learn.wait(), timeout=2.0)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    # Release after Stop triggers cancel flag inside _answer; file must never be written at all.
+    async def stop_then_release():
+        loop.call_later(0.05, release.set)
+        await intro.pick(sound(1, 4.0), "Stop.")
+        return await intro.reply("Stop.", [], Access("k-someone"))
+
+    stop_reply = await stop_then_release()
+    assert stop_reply == "Okay, I stopped. I saved nothing."
+    assert save_count[0] == 0
+    assert "theo" not in ProfileStore.load(path).roles
+    assert await intro.pick(sound(1, 4.0), "Hello.") == "k-someone"
+    monkeypatch.setattr(ProfileStore, "save", orig_save)
+
+    # 1b. Cancel arriving right after entering changing() (past the pre-lock check) must still skip enroll/save.
+    save_count[0] = 0
+    monkeypatch.setattr(ProfileStore, "save", count_save)
+    intro1b = make_intro()
+    orig_changing = intro_mod.changing
+    from contextlib import contextmanager
+
+    @contextmanager
+    def cancel_on_enter(p):
+        with orig_changing(p) as st:
+            intro1b._in_flight_learn["theo"].cancel.set()
+            yield st
+
+    monkeypatch.setattr(intro_mod, "changing", cancel_on_enter)
+    await intro1b.pick(sound(0, 4.0), "Meet Theo.")
+    await intro1b.reply("Meet Theo.", [], Access("k-alex"))
+    intro1b._meeting.agreed = True
+    intro1b._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro1b._meeting.marks = [theo_v]
+    intro1b._meeting.turns = 4
+    await intro1b.reply("Skip.", [], Access("k-someone"))
+    assert save_count[0] == 0 and "theo" not in ProfileStore.load(path).roles
+    monkeypatch.setattr(ProfileStore, "save", orig_save)
+    monkeypatch.setattr(intro_mod, "changing", orig_changing)
+
+    # 2. Forced late race: cancel.set() fires after store.enroll committed -> revert deletes theo.
+    intro2 = make_intro()
+    orig_changing = intro_mod.changing
+    committed_evt = asyncio.Event()
+    after_commit_release = threading.Event()
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def slow_commit_changing(p):
+        with orig_changing(p) as st:
+            yield st
+        loop.call_soon_threadsafe(committed_evt.set)
+        after_commit_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(intro_mod, "changing", slow_commit_changing)
+    await intro2.pick(sound(0, 4.0), "Meet Theo.")
+    await intro2.reply("Meet Theo.", [], Access("k-alex"))
+    intro2._meeting.agreed = True
+    intro2._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro2._meeting.marks = [theo_v]
+    intro2._meeting.turns = 4
+    t2 = asyncio.create_task(intro2.reply("Skip.", [], Access("k-someone")))
+    await asyncio.wait_for(committed_evt.wait(), timeout=2.0)
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+    # theo IS on disk right now; Stop must revert/delete it!
+    assert "theo" in ProfileStore.load(path).roles
+    loop.call_later(0.05, after_commit_release.set)
+    stop_reply2 = await intro2.reply("Stop.", [], Access("k-someone"))
+    assert stop_reply2 == "Okay, I stopped. I saved nothing."
+    assert "theo" not in ProfileStore.load(path).roles
+    assert await intro2.pick(sound(1, 4.0), "Hello.") == "k-someone"
+
+    # 3. Revert failure is reported truthfully (never claims "I saved nothing").
+    monkeypatch.setattr(intro_mod, "changing", orig_changing)
+    intro3 = make_intro()
+    await intro3.pick(sound(0, 4.0), "Meet Theo.")
+    await intro3.reply("Meet Theo.", [], Access("k-alex"))
+    from onmysayso_voice.speakerid.introduce import _InFlightLearn
+    done_task = asyncio.create_task(asyncio.sleep(0))
+    await done_task
+    intro3._in_flight_learn["theo"] = _InFlightLearn(task=done_task, cancel=threading.Event(), committed=True)
+
+    def fail_revert(name, entry):
+        entry.revert_failed = True
+
+    monkeypatch.setattr(intro3, "_revert_learn", fail_revert)
+    truthful = await intro3.reply("Stop.", [], Access("k-someone"))
+    assert "couldn't remove" in truthful.lower() and "saved nothing" not in truthful.lower()
+
+
+@sync
+async def test_p2_stop_during_relearn_preserves_existing_adult_voice(tmp_path, monkeypatch):
+    """P2-2: stopping while re-learning an already-enrolled adult restores their prior voice print instead of deleting them."""
+    import threading
+    import onmysayso_voice.speakerid.introduce as intro_mod
+    from onmysayso_voice.speakerid.policy import _unit
+
+    alex_old = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    alex_new = _unit(np.array([0.92, 0.39, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: alex_old, 1: alex_new})
+    path = tmp_path / "voices.npz"
+    base = ProfileStore()
+    base.enroll("alex", Role.ADULT, [alex_old, alex_old])
+    base.save(path)
+    intro = Introductions(
+        Brain(), emb, path, {"alex": "k-alex"}, {}, "k-someone",
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    orig_changing = intro_mod.changing
+    loop = asyncio.get_running_loop()
+    committed = asyncio.Event()
+    release = threading.Event()
+    from contextlib import contextmanager
+
+    @contextmanager
+    def pause_after_commit(p):
+        with orig_changing(p) as st:
+            yield st
+        if not committed.is_set():
+            loop.call_soon_threadsafe(committed.set)
+            release.wait(timeout=5.0)
+
+    monkeypatch.setattr(intro_mod, "changing", pause_after_commit)
+    await intro.pick(sound(0, 4.0), "Learn my voice.")
+    await intro.reply("Learn my voice.", [], Access("k-alex"))
+    intro._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro._meeting.marks = [alex_new]
+    intro._meeting.turns = 4
+    turn = asyncio.create_task(intro.reply("Skip.", [], Access("k-alex")))
+    await asyncio.wait_for(committed.wait(), timeout=2.0)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    asyncio.get_running_loop().call_later(0.05, release.set)
+    assert await intro.reply("Stop.", [], Access("k-alex")) == "Okay, I stopped. I saved nothing."
+    after = ProfileStore.load(path)
+    assert "alex" in after.roles and len(after.prints_of("alex")) == 1
+
+
+@sync
+async def test_p2_outside_meeting_between_adults_keeps_unknown_ceiling(tmp_path):
+    """P2-3: outside a meeting, two alike adults get the household's unknown_ceiling (adult/teen/restricted), never less."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import DeviceProfile, TurnAccess
+    from onmysayso_voice.transport.access import access_for
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+
+    kael_v = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    alex_v = _unit(np.array([0.90, 0.436, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    mid = _unit(np.array([0.97, 0.24, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: mid})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael_v, kael_v])
+    store.enroll("alex", Role.ADULT, [alex_v, alex_v])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    for unknown_ceiling, expected_profile in (
+        (Tier.ADULT, "adult"),
+        (Tier.TEEN, "teen"),
+        (Tier.RESTRICTED, "unknown"),
+    ):
+        brain = Brain()
+        people = People(path, "campplus", {"kael": "k-kael", "alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0)
+        intro = Introductions(
+            brain, emb, path, people.accounts, {}, people.unknown,
+            lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+            clock=lambda: 0.0,
+        )
+        cp = CeilingPicker(intro, people, private=False, unknown_ceiling=unknown_ceiling, turn_source=lambda: TurnSource.WAKE)
+        acc = await cp.pick(sound(0, 4.0), text="Turn off the oven.")
+        assert acc == "k-someone" and cp.ceiling == unknown_ceiling
+        base = access_for(cp.ceiling, None)
+        access = TurnAccess(base.profile, base.caps, DeviceProfile.SHARED, "voice_lower", acc)
+        await intro.reply("Turn off the oven.", [], access)
+        assert brain.people[-1] == "k-someone"
+        assert brain.access[-1].profile == expected_profile
+        assert brain.access[-1].caps == base.caps
+
+
+@sync
+async def test_p3_status_empty_audio_during_meeting_does_not_end_meeting(tmp_path):
+    """P3: status question with empty audio during a meeting never calls embed, raises, or ends the meeting."""
+    embed_calls = [0]
+
+    def guarded_embed(x: np.ndarray) -> np.ndarray:
+        assert len(x) > 0, "embed called on empty audio"
+        embed_calls[0] += 1
+        return np.eye(8)[ALEX if float(np.mean(x)) * 32768 / 3000 < 2 else SAM]
+
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.eye(8)[ALEX]])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    intro = Introductions(
+        Brain(), guarded_embed, path, {"alex": "k-alex"}, {"sam": "k-sam"}, "k-someone",
+        lambda s, acc: VoicePicker(guarded_embed, s, acc, "k-someone", policy=Policy(threshold=0.4)),
+        clock=lambda: 0.0,
+    )
+    await intro.pick(sound(ALEX, 4.0), "Meet Sam.")
+    await intro.reply("Meet Sam.", [], Access("k-alex"))
+    intro._meeting.marks = [np.eye(8)[SAM]]
+    await intro.pick(b"", "Did you learn Sam's voice?")
+    r = await intro.reply("Did you learn Sam's voice?", [], Access("k-someone"))
+    assert "only an adult" in r.lower()
+    assert intro._meeting is not None
+    await intro.pick(b"", "How's my voice?")
+    r2 = await intro.reply("How's my voice?", [], Access("k-someone"))
+    assert "waiting" in r2.lower() and intro._meeting is not None
+
+
+@sync
+async def test_p3_collision_blocker_allows_below_threshold_pair(tmp_path):
+    """P3 (comment 9): _learn does not reject on mean gap < APART_MIN when cross score is below policy.threshold."""
+    from onmysayso_voice.speakerid.policy import _unit
+
+    kael_a = _unit(np.array([0.80, 0.60, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    kael_b = _unit(np.array([0.80, -0.60, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    # New clips have own LOO ~0.35 and cross vs kael ~0.30 (gap=0.05 < APART_MIN 0.10, yet cross < threshold 0.50).
+    theo_a = _unit(np.array([0.30, 0.0, 0.78, 0.549, 0.0, 0.0, 0.0, 0.0]))
+    theo_b = _unit(np.array([0.30, 0.0, 0.78, -0.549, 0.0, 0.0, 0.0, 0.0]))
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael_a, kael_b])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    seq = [theo_a, theo_b]
+    idx = [0]
+
+    def emb(_x):
+        v = seq[idx[0] % 2]
+        idx[0] += 1
+        return v
+
+    intro = Introductions(
+        Brain(), emb, path, {"kael": "k-kael"}, {"theo": "k-theo"}, "k-someone",
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.5, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    clips = [np.full(64000, 1000.0 / 32768.0)] * 2
+    assert intro._learn("theo", clips) is None
+    assert "theo" in ProfileStore.load(path).roles
+
+
+@sync
+async def test_surviving_second_save_in_flight_is_refused(house):
+    """Surviving rule: a second save for the same name while one is still in flight is refused."""
+    import threading
+    from onmysayso_voice.speakerid.introduce import _InFlightLearn
+
+    await house.say(ALEX, "Meet Sam.")
+    house.device._meeting.agreed = True
+    house.device._meeting.clips = [np.frombuffer(sound(SAM, 8.0), "<i2") / 32768 for _ in range(4)]
+    house.device._meeting.marks = [np.eye(8)[SAM]]
+    house.device._meeting.turns = 4
+    gate = asyncio.Event()
+    pending_task = asyncio.create_task(gate.wait())
+    house.device._in_flight_learn["sam"] = _InFlightLearn(task=pending_task, cancel=threading.Event())
+    try:
+        reply = await house.say(SAM, "Skip.", 2.0)
+        assert "still finishing saving" in reply.lower()
+    finally:
+        gate.set()
+        await pending_task
+        house.device._in_flight_learn.pop("sam", None)
+
+
+@sync
+async def test_surviving_name_claim_inside_close_pair_is_refused(tmp_path):
+    """Surviving rule: with still_learning=True, a voice inside a close pair saying 'I'm Kael' is not believed,
+    even when its lead over the twin exceeds AHEAD_MIN (0.05) while staying below 2 * margin (0.10)."""
+    from onmysayso_voice.speakerid.policy import _unit
+
+    def at(degrees: float) -> np.ndarray:
+        return _unit(np.array([np.cos(np.radians(degrees)), np.sin(np.radians(degrees)), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+
+    kael_v, alex_v = at(0), at(16)  # 0.96 alike: a close pair
+    mid = at(-10)  # like kael 0.985, like alex 0.899: ahead by 0.086 (> AHEAD_MIN 0.05, < 2 * margin 0.10)
+    emb = _vec_embed({0: mid})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael_v, kael_v])
+    store.enroll("alex", Role.ADULT, [alex_v, alex_v])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    intro = Introductions(
+        Brain(), emb, path, {"kael": "k-kael", "alex": "k-alex"}, {}, "k-someone",
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        still_learning=True, clock=lambda: 0.0,
+    )
+    scores = store.scores(mid)
+    assert 0.05 < scores["kael"] - scores["alex"] < 0.10
+    assert intro._voices.close_pairs["kael"] == ("alex",)
+    assert intro._believed("kael", np.frombuffer(sound(0, 4.0), "<i2") / 32768, mid, keep=False) is False
+    assert await intro.pick(sound(0, 4.0), "I'm Kael.") == "k-someone"
+
+
+@sync
+async def test_surviving_my_voice_status_guard_during_meeting(house):
+    """Surviving rule: a recognized child asking 'How's my voice?' during another person's meeting gets no status leak."""
+    await house.say(ALEX, "Meet Sam.")
+    res = await house.device._status_answer("How's my voice?", "kid", "kid", np.frombuffer(sound(KID, 4.0), "<i2") / 32768)
+    assert res is None

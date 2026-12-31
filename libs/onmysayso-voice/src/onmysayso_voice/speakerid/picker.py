@@ -109,6 +109,7 @@ class VoicePicker:
         self.certain = False  # the last turn was recognized by itself, not with the help of what was said before
         self.alike = False  # the last turn was at least `short_threshold` like who it is taken for
         self.too_short = False  # the last turn was shorter than policy.min_seconds
+        self.score = -1.0  # the last turn's best raw cosine score when accepted by voice alone
         self._saved = tuple(sorted(accounts))
         self._close_pairs: dict[str, tuple[str, ...]] = {n: tuple(o) for n, o in close_map(store, self._policy, names=accounts).items()}
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
@@ -142,7 +143,7 @@ class VoicePicker:
     async def pick(self, pcm: bytes, *, defer: bool = False, fresh: bool = False) -> str:
         """The account this utterance belongs to."""
         self._pending = None
-        self.certain, self.alike, self.too_short = False, False, False
+        self.certain, self.alike, self.too_short, self.score = False, False, False, -1.0
         self.known_by = KnownBy("none", "failed", saved=self._saved)
         try:
             return await asyncio.to_thread(self._pick, samples_of(pcm), defer=defer, fresh=fresh)
@@ -243,6 +244,7 @@ class VoicePicker:
             self.known_by = KnownBy("none", why_none, best if near else "", self._saved, between=plausible_between)
         self.alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
         self.too_short = d.reason == "too_short"
+        self.score = d.confidence if (voice is not None and how == "voice") else -1.0
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown
         log.info("voice of %s (%s): best %.2f, ahead by %.2f, %.1f s", account, why, d.confidence, d.margin_to_next, seconds)
         return account
@@ -299,7 +301,7 @@ class SavedVoices:
         self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
         self._picker: VoicePicker | None = None
         self._pending_picker: VoicePicker | None = None
-        self.certain, self.alike, self.too_short, self.known_by = False, False, False, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
+        self.certain, self.alike, self.too_short, self.score, self.known_by = False, False, False, -1.0, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
         self.read()
 
     accepts_defer = True
@@ -358,6 +360,7 @@ class SavedVoices:
         self.certain = picker is not None and picker.certain
         self.alike = picker is not None and picker.alike
         self.too_short = picker is not None and picker.too_short
+        self.score = -1.0 if picker is None else picker.score
         self.known_by = KnownBy("none", "nobody_saved") if picker is None else picker.known_by
         return account
 

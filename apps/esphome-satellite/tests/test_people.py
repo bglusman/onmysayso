@@ -1066,3 +1066,30 @@ async def test_between_with_non_between_why_still_forces_unknown_account(tmp_pat
                            turn_source=lambda: TurnSource.FOLLOWUP)
     assert await picker.pick(b"") == SOMEONE
     assert picker.ceiling == Tier.ADULT  # both are adults, yet account is strictly unknown (no private memory)
+
+
+async def test_between_two_adults_with_restricted_unknown_ceiling_sets_restricted(tmp_path):
+    """Covers recognized=False in CeilingPicker when unknown_ceiling is restricted."""
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("robin", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "restricted",
+                                   "accounts": {"alex": ALEX, "robin": "kitchen-robin"}},
+        room={"name": "den", "kind": "shared"},
+    )
+
+    class BetweenAdults:
+        known_by = KnownBy("none", "between_two", "", ("alex", "robin"), between=("alex", "robin"))
+        certain = False
+        alike = False
+
+        async def pick(self, pcm):
+            return ALEX
+
+    assert cfg.people is not None
+    picker = CeilingPicker(BetweenAdults(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.WAKE)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == Tier.RESTRICTED
