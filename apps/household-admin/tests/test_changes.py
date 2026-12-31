@@ -62,8 +62,16 @@ def starts(home: Home, tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr[-800:]
 
 
+def _settings(home: Home) -> dict[str, Any]:
+    files = home.files()
+    household = json.loads(files.pop("household.json"))
+    used = str(household.get("policy", {}))
+    return {"household.json": household, **{k: v for k, v in files.items() if not k.startswith("policies/") or k.removeprefix("policies/") in used}}
+
+
 @pytest.mark.parametrize("name", EDITS)
 def test_an_edit_is_shown_first_done_kept_in_history_and_undone(home: Home, page: Page, name: str) -> None:
+    in_use = _settings(home)
     args = example(name, page)
     before, labels = home.files(), home.ws.read().labels
     looked = page.op(name, args, look=True)
@@ -73,7 +81,8 @@ def test_an_edit_is_shown_first_done_kept_in_history_and_undone(home: Home, page
     assert (home.files(), home.ws.read().labels) != (before, labels)
     assert page.op("history.list")["result"]["changes"][0] == made
     waiting = page.op("settings.show")["result"]["waiting"]
-    assert bool(waiting["core"]) >= made["restart"]["core"]
+    if made["restart"]["core"]:  # nothing waits only when the change put back what the core already runs with
+        assert bool(waiting["core"]) == (_settings(home) != in_use)
     page.do("history.undo", {"id": made["id"]})
     after = {k: v for k, v in home.files().items() if not k.startswith("policies/")}  # a script that is no longer used stays there
     assert json.loads(after.pop("household.json")) == json.loads(before["household.json"]) and home.ws.read().labels == labels

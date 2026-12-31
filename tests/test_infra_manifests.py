@@ -452,6 +452,7 @@ def test_every_committed_manifest_builds_an_install_plan_with_every_placeholder_
     from onmysayso_infra.site import load_site
     manifests = load_manifests(PATHS)
     given = {"core": 'commit = "' + "a" * 40 + '"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n',
+             "household-admin": 'commit = "' + "a" * 40 + '"\n',
              "atom-echo-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.31"\n',
              "voice-pe-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.30"\n',
              "esphome-satellite": 'commit = "' + "a" * 40 + '"\n',

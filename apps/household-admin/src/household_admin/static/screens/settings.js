@@ -15,21 +15,43 @@ export async function load([what, id]) {
 export function view(data, { go }) {
   if (data.file) return file(data, go);
   const { show, checks } = data;
+  const apply = show.apply || { state: "draft", message: "Saved here, not in use yet. To use it, run this on the machine: sudo onmysayso-admin-apply", command: "sudo onmysayso-admin-apply", in_use_since: null };
   const waiting = [...(show.waiting.core ? ["the assistant"] : []), ...show.waiting.satellites.map((s) => s.name)];
+  const stageTone = checks.checks.some((c) => c.state === "bad") ? "no"
+    : apply.state !== "in_use" || waiting.length || !checks.all_well ? "some" : "yes";
+  const isOutside = apply.state === "draft" && (apply.command || "").includes("--refresh-page");
+  const outsideTitle = (apply.message || "").includes("clock") ? "The stamp time does not match the clock." : "Changed outside this page.";
+  const stageTitle = apply.state === "draft" ? (isOutside ? outsideTitle : "Saved here, not in use yet.")
+    : apply.state === "applied" ? "Applied. Waiting for the assistant to restart."
+    : waiting.length ? "Your changes are waiting."
+    : checks.all_well ? "In good health."
+    : "Something is not right.";
+  const applyBody = apply.state === "draft" ? [
+    h("p.lead", {}, isOutside ? "Run this on the machine: " : "To use it, run this on the machine: ", h("code", {}, apply.command || "sudo onmysayso-admin-apply")),
+  ] : apply.state === "applied" ? [
+    h("p.lead", {}, `Applied to the assistant's settings, not in use yet. ${show.waiting.how || "Restart the assistant to put it in use."}`),
+    h("div.actions", {}, button(show.demo ? "Restart now" : "I have restarted it", async () => {
+      const got = await change("settings.restarted", {}, { ask: false });
+      if (got?.apply?.state === "in_use") toast("In use now.");
+      else if (got) toast("Noted. In use shows only after the assistant starts with these settings.");
+    }, { kind: "on-colour", key: "restart" })),
+  ] : [
+    apply.in_use_since && h("p.small", {}, `In use since ${clock(apply.in_use_since)}.`),
+    waiting.length > 0 && [h("p.lead", {}, `Waiting for a restart of ${list(waiting)}. ${show.waiting.how || "That takes a few seconds, and it hears nobody meanwhile."}`), h("div.actions", {}, button(show.demo ? "Restart now" : "I have restarted it", async () => {
+      const got = await change("settings.restarted", {}, { ask: false });
+      if (got) toast(got.done ? "Restarted." : "Noted.");
+    }, { kind: "on-colour", key: "restart" }))],
+  ];
   return [
-    stage(checks.all_well && !waiting.length ? "yes" : checks.checks.some((c) => c.state === "bad") ? "no" : "some", waiting.length ? "Your changes are waiting." : checks.all_well ? "In good health." : "Something is not right.",
-      waiting.length > 0 && [h("p.lead", {}, `They count after a restart of ${list(waiting)}. ${show.waiting.how || "That takes a few seconds, and it hears nobody meanwhile."}`), h("div.actions", {}, button(show.demo ? "Restart now" : "I have restarted it", async () => {
-        const got = await change("settings.restarted", {}, { ask: false });
-        if (got) toast(got.done ? "Restarted. Your changes count now." : "Noted.");
-      }, { kind: "on-colour", key: "restart" }))]),
-    h("div.pack", {}, part("Checks", {}, h("ul.services", {}, checks.checks.map((c) => h("li", {}, h("b", {}, c.title), chip(tone(c.state), STATE[c.state]), h("span", {}, c.says, " ", c.next && h("b", {}, c.next)))))),
+    stage(stageTone, stageTitle, [applyBody].flat(Infinity).filter(Boolean)),
+    h("div.pack", {}, part("Checks", {}, h("ul.services", {}, checks.checks.map((c) => h("li", {}, h("b", {}, c.title), chip(tone(c.state), STATE[c.state]), h("span", {}, c.says, " ", c.next && h("b", {}, c.next))))))),
     basics(show),
     look(),
     backups(data.backups),
     apps(data.apps),
     password(),
-    part("The files themselves", { note: "Everything on these pages ends up in one settings file, and one for each satellite. You can also edit them as text. Nothing is saved that the assistant would not start with." }, h("div.actions", {}, goto("Open the settings file", "/settings/file"), goto("Everything that changed", "/history"))),
-    part("About", {}, h("dl.summary", {}, h("dt", {}, "Version"), h("dd", {}, show.version || "not known"), h("dt", {}, "Settings are in"), h("dd", {}, h("code", {}, show.folder)), h("dt", {}, "Time zone"), h("dd", {}, show.time_zone, show.time_zone_note && h("small", {}, ` ${show.time_zone_note}`)), h("dt", {}, "For programs"), h("dd", {}, h("a", { href: "/api/v1/openapi.json", target: "_blank", rel: "noopener" }, "Description of the API"))))),
+    part("The files themselves", { note: "Everything on these pages ends up in a draft settings file, and one for each satellite. You can also edit them as text. Nothing is saved that the assistant would not start with." }, h("div.actions", {}, goto("Open the settings file", "/settings/file"), goto("Everything that changed", "/history"))),
+    part("About", {}, h("dl.summary", {}, h("dt", {}, "Version"), h("dd", {}, show.version || "not known"), h("dt", {}, "Draft settings are in"), h("dd", {}, h("code", {}, show.folder)), h("dt", {}, "In use"), h("dd", {}, apply.state === "in_use" ? (apply.in_use_since ? `Since ${clock(apply.in_use_since)}` : "Yes") : "Not yet — apply and restart the assistant"), h("dt", {}, "Time zone"), h("dd", {}, show.time_zone, show.time_zone_note && h("small", {}, ` ${show.time_zone_note}`)), h("dt", {}, "Connection"), h("dd", {}, location.protocol === "https:" ? "Encrypted (HTTPS)." : "Plain HTTP. Anyone on your home network who watches traffic can read your password, session cookie, tokens, and settings."), h("dt", {}, "For programs"), h("dd", {}, h("a", { href: "/api/v1/openapi.json", target: "_blank", rel: "noopener" }, "Description of the API")))),
   ];
 }
 

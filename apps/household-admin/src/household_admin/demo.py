@@ -148,6 +148,9 @@ class DemoLive:
         self._muted: set[str] = set()
         self._hidden: set[str] = {"switch.coffee"}
         self._restarted = 0.0
+        self._applied_revision = ws.current().revision
+        self._applied_at: float | None = self._start
+        self._core_started_at: float | None = self._start
         self._voices = {"kitchen-speaker": ["maya", "jonas", "theo"], "living-room-speaker": ["maya", "jonas", "ida", "theo"], "kids-room-speaker": ["maya", "ida", "theo"]}
 
     def gaps(self) -> dict[str, str]:
@@ -255,8 +258,21 @@ class DemoLive:
                  "says": f"What was said and answered, for finding mistakes. Deleted after {cfg.debug.keep_days} days." if cfg is not None and on else "Switched off. Nothing new is written down."}]
 
     def restart(self) -> bool:
-        self._restarted = self._clock()
+        now = self._clock()
+        self._restarted = now
+        self._core_started_at = now
         return True
+
+    def apply_status(self) -> dict[str, Any]:
+        rev = self._ws.current().revision
+        if self._applied_revision == rev and self._applied_at is not None:
+            if self._core_started_at is not None and self._core_started_at >= self._applied_at:
+                return {"state": "in_use", "message": "The assistant started with these settings.",
+                        "command": "sudo onmysayso-admin-apply", "applied_at": self._applied_at, "in_use_since": self._core_started_at}
+            return {"state": "applied", "message": "Applied to the assistant's settings. Restart the assistant to put them in use.",
+                    "command": "sudo onmysayso-admin-apply", "applied_at": self._applied_at, "in_use_since": None}
+        return {"state": "draft", "message": "Saved here, not in use yet. To use it, run this on the machine: sudo onmysayso-admin-apply",
+                "command": "sudo onmysayso-admin-apply", "applied_at": self._applied_at, "in_use_since": None}
 
     def voices(self) -> dict[str, list[str]]:
         there = self._ws.current().draft.satellites

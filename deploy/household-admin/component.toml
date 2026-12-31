@@ -1,0 +1,132 @@
+# Component manifest (schema 2) for the household admin page (apps/household-admin).
+# Installed beside the core by default, listening on loopback (127.0.0.1) until the owner chooses LAN + TLS.
+# /etc/onmysayso stays root-owned; the admin writes drafts in its StateDirectory and only root in a terminal applies them.
+schema = 2
+id = "household-admin"
+version = "1.0.0"
+summary = "Household admin web page and API (loopback default, TLS-only LAN, StateDirectory drafts, root-terminal apply)"
+depends_on = ["core"]
+
+[[config]]
+key = "commit"
+type = "git-sha"
+required = true
+doc = "full 40-character git sha of the repository commit to install (a branch name is refused)"
+[[config]]
+key = "app_dir"
+type = "path"
+default = "/opt/onmysayso"
+doc = "where the pinned source tree is unpacked"
+[[config]]
+key = "tools_dir"
+type = "path"
+default = "/opt/onmysayso-tools"
+doc = "directory holding the pinned uv and managed Python (created by core)"
+[[config]]
+key = "venv_dir"
+type = "path"
+default = "/opt/onmysayso-admin-venv"
+doc = "separate virtualenv for household-admin so updating or removing it never touches the core venv"
+[[config]]
+key = "config_dir"
+type = "path"
+default = "/etc/onmysayso"
+doc = "root-owned directory holding the core's household.json, policies/, satellites/, secrets.env and core.env (never chowned to admin)"
+[[config]]
+key = "data_dir"
+type = "path"
+default = "/var/lib/onmysayso-admin"
+doc = "admin StateDirectory (mode 0700, created by systemd) holding the page's draft settings, admin/, and TLS key"
+[[config]]
+key = "core_port"
+type = "port"
+default = 8765
+doc = "port where onmysayso-core listens locally"
+[[config]]
+key = "bind"
+type = "string"
+default = "127.0.0.1"
+doc = "address to listen on; defaults to loopback (127.0.0.1). Non-loopback requires tls = \"self-signed\""
+[[config]]
+key = "port"
+type = "port"
+default = 8790
+doc = "port on loopback, or fallback port on LAN when 443 cannot be bound or is in use"
+[[config]]
+key = "mdns_name"
+type = "string"
+default = "sayso"
+doc = "mDNS host label to advertise when listening on the LAN (without .local), or off to disable mDNS"
+[[config]]
+key = "tls"
+type = "enum"
+values = ["off", "self-signed"]
+default = "off"
+doc = "TLS mode: off (allowed on loopback only) or self-signed (required when bind is beyond loopback; fingerprint shown in shell)"
+[[config]]
+key = "allow_origin"
+type = "string"
+default = "none"
+doc = "comma-separated extra allowed origins (e.g. https://proxy.example) for a TLS proxy, or none"
+[[config]]
+key = "proxy"
+type = "string"
+default = "none"
+doc = "comma-separated proxy IP addresses allowed to supply forwarded headers (e.g. 127.0.0.1), or none"
+[[config]]
+key = "service_user"
+type = "string"
+default = "onmysayso-admin"
+doc = "dedicated unprivileged system user running the admin service"
+
+[[health]]
+name = "process"
+title = "Admin page process is running"
+kind = "process"
+name_contains = "household-admin"
+severity = "warn"
+hint = "Start onmysayso-admin.service and read its log."
+
+# ---- install (Debian/Ubuntu host, run as root) ----
+[[install]]
+id = "user"
+kind = "run"
+argv = ["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "--user-group", "${service_user}"]
+check = ["id", "-u", "${service_user}"]
+undo = ["userdel", "${service_user}"]
+timeout = 60
+[[install]]
+id = "source"
+kind = "tree"
+dest = "${app_dir}"
+commit = "${commit}"
+[[install]]
+id = "venv"
+kind = "run"
+argv = [["rm", "-rf", "--", "${venv_dir}"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "household-admin"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${venv_dir}/.synced-commit"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${venv_dir}/bin/household-admin", "${venv_dir}/.synced-commit", "${commit}"]
+undo = ["rm", "-rf", "--", "${venv_dir}"]
+creates = ["${venv_dir}"]
+timeout = 1800
+after = ["source"]
+[[install]]
+id = "apply-helper"
+kind = "file"
+path = "/usr/local/bin/onmysayso-admin-apply"
+mode = "0755"
+content_file = "onmysayso-admin-apply.py"
+[[install]]
+id = "data-dir"
+kind = "run"
+argv = [["install", "-d", "-m", "700", "-o", "${service_user}", "-g", "${service_user}", "${data_dir}"], ["/usr/local/bin/onmysayso-admin-apply", "--refresh-page", "--source", "${data_dir}", "--dest", "${config_dir}", "--page-user", "${service_user}"]]
+check = ["test", "-s", "${data_dir}/household.json"]
+undo = "none"
+leaves_behind = "the admin page's data directory (settings draft, TLS key, owner password)"
+timeout = 60
+after = ["user", "apply-helper"]
+[[install]]
+id = "unit"
+kind = "unit"
+name = "onmysayso-admin.service"
+content_file = "onmysayso-admin.service.tmpl"
+after = ["user", "source", "venv", "apply-helper", "data-dir"]

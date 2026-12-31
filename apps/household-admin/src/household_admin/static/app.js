@@ -1,6 +1,6 @@
 // The frame of the page: which screen is shown, the menu, and what happens when something changes elsewhere.
 
-import { door, listen, onTrouble, session } from "./api.js";
+import { door, listen, onTrouble, read, session } from "./api.js";
 import { onChanged } from "./change.js";
 import { prepare, shell } from "./shell.js";
 import { button, densitySwitch, dialog, h, toast, useDensity } from "./ui.js";
@@ -71,11 +71,27 @@ async function leave() {
   start();
 }
 
+// The line that says that a draft is not in use yet. One for all screens: it stays where it is when another screen comes, and is read out when
+// it appears or says something else, not with every screen.
+const APPLY = "sudo onmysayso-admin-apply";
+const draftWords = h("b"), draftCommand = h("code");
+const draftBanner = h("div.draft-banner", { hidden: true, "data-tone": "some" },
+  h("p", { role: "status" }, draftWords, " To use it, run this on the machine: ", draftCommand));  // to be typed: no button copies it, see SECURITY.md
+
 function frame(current) {
   const main = h("main", { id: "main" });
   app.replaceChildren(...menu(current), h("div.offline", { hidden: true, role: "alert" }, h("p", {}, h("b", {}, "SaySo cannot be reached."), " What you see may be old. It goes on by itself when the assistant is back."),
-    button("Try again", () => show({ fresh: false }), { kind: "quiet" })), shell.can("talk") ? h("button.talk", { type: "button", onclick: () => shell.tell("talk") }, "Talk") : "", main);
+    button("Try again", () => show({ fresh: false }), { kind: "quiet" })), draftBanner, shell.can("talk") ? h("button.talk", { type: "button", onclick: () => shell.tell("talk") }, "Talk") : "", main);
   return main;
+}
+
+function showDraftBanner(apply) {
+  const cmd = apply?.command || APPLY;
+  const words = cmd.includes("--refresh-page") ? ((apply?.message || "").includes("clock") ? "The stamp time does not match the clock." : "Changed outside this page.") : "Saved here, not in use yet.";
+  if (draftWords.textContent !== words) draftWords.textContent = words;
+  if (draftCommand.textContent !== cmd) draftCommand.textContent = cmd;
+  const hidden = apply?.state !== "draft";
+  if (draftBanner.hidden !== hidden) draftBanner.hidden = hidden;
 }
 
 /** What somebody typed and did not save comes along to the new drawing of a screen, and so does what they had opened. */
@@ -146,6 +162,8 @@ async function show({ fresh = false, again = false } = {}) {
     }
   }
   if (mine !== turn) return;
+  if (first === "settings" && data?.show?.apply) showDraftBanner(data.show.apply);
+  else if (now.signedIn) read("settings.show").then((s) => showDraftBanner(s?.apply)).catch(() => {});
   const text = JSON.stringify(data);
   if (!fresh && !redraw && text === now.data && path === now.path) return;
   if (!fresh && !redraw && busy(main)) return; // somebody is typing: it shows with the next change
@@ -191,6 +209,7 @@ async function start() {
       if (made.by && !made.by.startsWith("you")) toast(`${made.by}: ${made.title}.`);
       show();
     },
+    apply: () => show({ again: true }),
     beat: () => {
       const entry = SCREENS.find((s) => s.path === where().first);
       if (entry?.screen.live && document.visibilityState === "visible" && Date.now() - waiting > 2500) {

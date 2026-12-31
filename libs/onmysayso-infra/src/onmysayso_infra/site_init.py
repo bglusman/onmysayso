@@ -59,7 +59,7 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
         lines += [f"address = {_q(address)}", f"user = {_q(user or 'root')}"]
         if identity_file:
             lines.append(f"identity_file = {_q(identity_file)}")
-    comps = ["core"] + (["wyoming-faster-whisper", "wyoming-piper"]) + (["llama-server"] if local_model else [])
+    comps = ["core", "household-admin"] + (["wyoming-faster-whisper", "wyoming-piper"]) + (["llama-server"] if local_model else [])
     for ch in channels:
         comps += CHANNELS[ch]
     for cid in comps:
@@ -68,6 +68,8 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
             lines += ["[components.core.config]", f"commit = {_q(commit)}",
                       *(["turn_deadline_s = 60   # the small model is slow, most of all on the first question"] if local_model else []),
                       f"llm_url = {_q(llm_url or 'http://127.0.0.1:18090')}", f"llm_model = {_q(llm_model or 'qwen3.5-0.8b')}"]
+        if cid == "household-admin":
+            lines += ["[components.household-admin.config]", f"commit = {_q(commit)}"]
         if cid == "livekit-sfu":
             lines += ["[components.livekit-sfu.config]", 'node_ip = "CHANGE-ME"   # the LAN address other devices reach this host on (not 127.0.0.1)']
         if cid == "matrix-homeserver":

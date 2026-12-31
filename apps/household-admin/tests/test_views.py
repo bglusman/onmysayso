@@ -453,8 +453,21 @@ def test_every_row_about_an_address_is_worked_out_from_it(home: Home, page: Page
 @pytest.mark.skipif(os.geteuid() == 0, reason="root may look everywhere")
 def test_a_core_whose_folder_is_closed_to_this_page_is_no_crash_and_no_empty_record(real: Home, tmp_path: Path) -> None:
     """At home the page runs as a user of its own and may not look into the core's folder: every page still opens and says so."""
-    page, state = real.owner(), tmp_path / "state"
-    state.chmod(0)
+    page = real.owner()
+    closed_parent = tmp_path / "private"
+    real_state = closed_parent / "onmysayso"
+    (real_state / "requests").mkdir(parents=True)
+    state_link = tmp_path / "state"
+    if state_link.exists():
+        import shutil
+        shutil.rmtree(state_link)
+    state_link.symlink_to(real_state)
+    profiles = closed_parent / "profiles.json"
+    profiles.write_text("{}")
+    sat_file = real.folder / "satellites" / "kitchen-speaker.toml"
+    from household_admin.files import set_toml
+    sat_file.write_text(set_toml(sat_file.read_text(), {("people", "profiles"): str(profiles)}))
+    closed_parent.chmod(0)
     try:
         for name in ("overview.show", "satellites.list", "privacy.show", "activity.list"):
             page.op(name)
@@ -463,10 +476,13 @@ def test_a_core_whose_folder_is_closed_to_this_page_is_no_crash_and_no_empty_rec
         assert nothing["requests"] == [] and "may not open" in json.dumps(nothing)
         kept = page.op("privacy.show")["result"]["kept"]
         assert [k["bytes"] for k in kept] == [None, None, None] and all("may not open" in k["says"] and not k["can_delete"] for k in kept)
+        sats = page.op("satellites.list")["result"]["satellites"]
+        assert sats and all("may not open" in s["says"] and s["last_seen"] is None for s in sats)
+        assert real.live.voices() == {}
         with pytest.raises(Refused, match="nothing was deleted"):
             real.live.delete_activity()
     finally:
-        state.chmod(0o700)
+        closed_parent.chmod(0o700)
 
 
 def test_satellite_speaking_for_unlisted_account_is_reported(home: Home) -> None:

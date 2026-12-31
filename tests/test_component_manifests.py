@@ -13,7 +13,7 @@ from onmysayso_infra.site import load_site
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "libs/onmysayso-infra/examples/onmysayso.site.example.toml"
 IDS = {"ha-voice-shim", "livekit-voice", "wyoming-stt", "wyoming-tts"}   # what the example site places
-ALL = IDS | {"core", "esphome-satellite", "voice-pe-firmware", "atom-echo-firmware", "lk-jwt", "llama-server", "livekit-sfu", "matrix-agent", "matrix-homeserver", "wyoming-faster-whisper",
+ALL = IDS | {"core", "household-admin", "esphome-satellite", "voice-pe-firmware", "atom-echo-firmware", "lk-jwt", "llama-server", "livekit-sfu", "matrix-agent", "matrix-homeserver", "wyoming-faster-whisper",
              "wyoming-piper"}   # every committed manifest (the wizard installs the second group)
 
 

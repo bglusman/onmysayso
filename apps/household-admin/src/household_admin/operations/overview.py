@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from household_admin.engine import Context
+from household_admin.live import APPLY_COMMAND
 from household_admin.operations import registry
 from household_admin.operations.common import STR
 from household_admin.operations.satellites import satellites_list
@@ -27,8 +28,18 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     for c in found:
         if c["state"] in ("bad", "warn"):
             todo.append({"what": f"{c['title']}: {c['says']}", "next": c["next"], "go": "/rooms" if c["id"].startswith("satellite-") else where.get(c["id"], "/settings"), "weight": c["state"]})
-    need = waiting(ctx)
-    if need["core"] or need["satellites"]:
+    apply_state = ctx.live.apply_status()
+    need = waiting(ctx, apply_state=apply_state)
+    if apply_state["state"] == "draft":
+        what = (
+            "Settings changed outside this page."
+            if apply_state["command"] != APPLY_COMMAND
+            else "Your changes are saved here and not in use yet."
+        )
+        todo.append({"what": what, "next": f"Run on the machine: {apply_state['command']}", "go": "/settings", "weight": "warn"})
+    elif apply_state["state"] == "applied":
+        todo.append({"what": "Your changes are applied, waiting for the assistant to restart.", "next": need["how"] or "Restart the assistant to put them in use.", "go": "/settings", "weight": "warn"})
+    elif need["core"] or need["satellites"]:
         names = (["the assistant"] if need["core"] else []) + [s["name"] for s in need["satellites"]]
         todo.append({"what": f"Your changes wait for a restart of {', '.join(names)}.", "next": need["how"] or "Restart now, when nobody is talking to it.", "go": "/settings", "weight": "warn"})
     for s in satellites:
