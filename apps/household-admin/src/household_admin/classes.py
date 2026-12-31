@@ -138,6 +138,8 @@ HOUSEHOLD: dict[str, Kind] = {
     "media": N, "media.speakers": N, "media.speakers.*": N, "media.default_room": N, "media.max_volume": N, "media.volume_step": N, "media.aliases": N, "media.aliases.*": N, "media.tv": N, "media.tv.*": N, "media.tv.*.player": N,
     "media.tv.*.input_sensor": N, "media.music": N, "media.music.backend": more(always, told=True), "media.music.plex_library": N, "media.music.market": N, "media.music.client_id_env": GOES, "media.music.client_secret_env": GOES,
     "media.audiobookshelf": N, "media.audiobookshelf.enabled": GOES, "media.audiobookshelf.url": GOES, "media.audiobookshelf.token_env": GOES, "media.audiobookshelf.library_id": N,
+    "media.ebooks": N, "media.ebooks.folder": more(set_to_something, "The ebooks in a folder of this computer are read aloud.", owner=True), "media.ebooks.tts": GOES, "media.ebooks.tts.*": GOES,
+    "media.ebooks.voice": N, "media.ebooks.sample_rate": N,
     "recipes": more(on, told=True), "recipes.enabled": more(on, default=True, told=True), "recipes.backend": N, "recipes.api_key": more(always, "Another key goes to the recipe site.", owner=True),
     "recipes.file": more(set_to_something, "A file of this computer is read as recipes.", owner=True),
     "decisions": N, "decisions.router": more(along("off", "local", "auto", "gemini-decision-2"), default="auto", owner=True, told=True), "decisions.routes": N, "decisions.target_picker": more(along("exact", "model"), default="model", owner=True, told=True),

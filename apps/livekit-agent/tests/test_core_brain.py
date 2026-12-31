@@ -1701,3 +1701,64 @@ async def test_a_client_that_cannot_speak_an_announcement_says_so_and_shows_it_t
     assert client._dispatch_notify({**frame, "notify_id": "ann-2", "expires_in_s": "soon"}) is False
     await asyncio.sleep(0.02)
     assert told == [] and sent == [{"type": "notify.state", "notify_id": "ann-1", "state": "dropped"}]
+
+
+# ------------------------------------------------------------------ the person goes on speaking (the queue of a call)
+
+
+async def test_going_on_speaking_gives_the_turn_up_in_the_core_too_and_what_was_asked_is_remembered(tmp_path: Path) -> None:
+    core_proc = CoreProcess(tmp_path)
+    core_proc.start()
+    brain = CoreBrain(_core_cfg(core_proc.ws_url), GW_TOKEN, room="living-room")
+    access = dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+    try:
+        slow = asyncio.create_task(brain.reply("tell me slowly which mountain is the highest", [], access, reply_max_words=40))
+        assert await asyncio.to_thread(core_proc.llm.asked.wait, 10)
+        assert not brain.action_in_progress(ALICE.identity)  # a question may be cut
+        slow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow
+        core_proc.llm.clear()
+        assert await brain.reply("in Europe, I mean", [], access) == "Heard: in Europe, I mean"  # not "busy"
+        sent = [str(msg.get("content")) for msg in core_proc.llm.requests[-1]["messages"]]
+        assert any("which mountain is the highest" in c for c in sent) and any("went on speaking" in c for c in sent)
+        # Not what may never have been meant for the assistant.
+        core_proc.llm.asked.clear()
+        aside = asyncio.create_task(brain.reply("she slowly walked to the bus", [], access, reply_max_words=40, turn_source="followup"))
+        assert await asyncio.to_thread(core_proc.llm.asked.wait, 10)
+        aside.cancel()
+        await asyncio.gather(aside, return_exceptions=True)
+        await brain.reply("what day is it", [], access)
+        assert not any("walked to the bus" in str(msg.get("content")) for msg in core_proc.llm.requests[-1]["messages"])
+    finally:
+        await brain.close()
+        core_proc.stop()
+
+
+async def test_a_light_that_is_being_switched_is_not_cut_and_told_with_the_next_answer(tmp_path: Path) -> None:
+    core_proc = CoreProcess(tmp_path)
+    core_proc.start()
+    core_proc.ha.answers.clear()
+    brain = CoreBrain(_core_cfg(core_proc.ws_url), GW_TOKEN, room="living-room")
+    t, tts = FakeTransport(), StubSynthesizer()
+    vc = VoiceCore(transcriber=StubTranscriber("turn on the office light", "what is a heat pump"), synthesizer=tts, brain=brain,
+                   keep_history=False, guard_s=0, wait_sign_s=0)
+    try:
+        task = asyncio.create_task(vc.run(t))
+        t.add_speaker(ALICE)
+        t.feed(ALICE.identity, utterance_pcm())
+        await wait_until(lambda: brain.action_in_progress(ALICE.identity))
+        t.feed(ALICE.identity, utterance_pcm())
+        await asyncio.sleep(0.3)
+        assert tts.said == []
+        core_proc.ha.answers.set()
+        await wait_until(lambda: len(tts.said) == 1)
+        assert not brain.action_in_progress(ALICE.identity)
+        t.end_speaker(ALICE.identity)
+        t.close()
+        await task
+    finally:
+        await brain.close()
+        core_proc.stop()
+    assert [r["path"] for r in core_proc.ha.requests] == ["/api/services/light/turn_on"]  # once
+    assert "Done:" in tts.said[0] and tts.said[0].endswith("Heard: what is a heat pump")

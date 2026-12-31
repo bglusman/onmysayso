@@ -27,7 +27,7 @@ from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, Wy
 from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
-from onmysayso_client.people import introductions, learn_voice, load_picker, who
+from onmysayso_client.people import check_people, learn_voice, who
 from esphome_satellite.record_room import record_room
 from esphome_satellite.replay import load_requests, load_runs, replay
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
@@ -80,10 +80,7 @@ async def check(cfg: Config) -> int:
         report(False, str(e))
     if cfg.people is not None:
         try:
-            load_picker(cfg.people)
-            if cfg.people.newcomers or cfg.people.still_learning:
-                introductions(cfg.people, None)
-            report(True, f"voices of {', '.join(sorted(cfg.people.accounts))}")
+            report(True, check_people(cfg.people))
         except ConfigError as e:
             report(False, str(e))
     if format_sources := [s for s in cfg.playback.sources if is_audio_input_format(s)]:

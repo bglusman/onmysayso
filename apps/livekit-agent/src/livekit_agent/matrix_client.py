@@ -237,7 +237,7 @@ class MatrixClient:
         flt = {"presence": {"types": []}, "account_data": {"types": []},
                "room": {"ephemeral": {"types": []}, "account_data": {"types": []},
                         "timeline": {"limit": 20 if messages else 1, "types": [
-                            "org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption",
+                            "org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption", "m.call.invite",
                             *(("m.room.message", "m.room.encrypted") if messages else ())]},
                         "state": {"types": ["org.matrix.msc3401.call.member", "m.room.encryption"]}}}
         if room_ids is not None:

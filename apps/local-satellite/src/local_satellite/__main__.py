@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from onmysayso_client.core_brain import CoreBrain
-from onmysayso_client.people import introductions, learn_voice, load_picker, who
+from onmysayso_client.people import check_people, learn_voice, who
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
@@ -142,11 +142,7 @@ async def check(cfg: Config) -> int:
             report(False, str(e))
     if cfg.people is not None:
         try:
-            picker = load_picker(cfg.people)
-            if cfg.people.newcomers or cfg.people.still_learning:
-                introductions(cfg.people, None)
-            known = sorted(set(cfg.people.accounts) | (set(cfg.people.newcomers) & set(picker.store.roles)))
-            report(True, f"voices of {', '.join(known)}")
+            report(True, check_people(cfg.people))
         except ConfigError as e:
             report(False, str(e))
     token = secret(cfg.core.token_env)

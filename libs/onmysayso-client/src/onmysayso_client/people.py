@@ -16,7 +16,7 @@ from onmysayso_client.settings import ConfigError, flag, number
 from onmysayso_voice.speakerid.embedders import MODELS, load_embedder
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, SavedVoices, VoicePicker, learn
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, changing
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, changing
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 from onmysayso_voice.transport import Brain, Speaker
 
@@ -176,7 +176,8 @@ def _store(path: Path) -> ProfileStore:
         raise ConfigError(f"[people] cannot read the voice profiles at {path} ({type(e).__name__})") from e
 
 
-def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[], float]) -> Callable[[ProfileStore, dict[str, str]], VoicePicker]:
+def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[], float],
+           *, channel: VoiceChannel = VoiceChannel.HOUSE) -> Callable[[ProfileStore, dict[str, str]], VoicePicker]:
     def sessions() -> bool:
         return getattr(brain, "knows_voice_sessions", False)
 
@@ -184,7 +185,8 @@ def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[]
         return VoicePicker(embed, store, accounts, people.unknown, policy=Policy(threshold=people.threshold, margin=people.margin),
                            keep_s=people.keep_s, stay_threshold=people.stay_threshold, judge_s=people.judge_s, close_call_ends=people.close_call_ends,
                            short_threshold=people.short_threshold,
-                           joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions, clock=clock)
+                           joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions,
+                           channel=channel, clock=clock)
     return picker
 
 
@@ -195,22 +197,78 @@ def _all_enrolled(people: People) -> None:
         raise ConfigError(f"[people] no enrolled voice for: {', '.join(missing)}")
 
 
-def load_picker(people: People, brain: Brain | None = None, *, clock: Callable[[], float] = time.monotonic) -> SavedVoices:
+def load_picker(people: People, brain: Brain | None = None, *, clock: Callable[[], float] = time.monotonic,
+                channel: VoiceChannel = VoiceChannel.HOUSE) -> SavedVoices:
     _all_enrolled(people)
     embed = _embedder(people.model)
-    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed, brain, clock))
+    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed, brain, clock, channel=channel))
 
 
-def introductions(people: People, brain: Brain | None, *, clock: Callable[[], float] = time.monotonic) -> Introductions:
+def introductions(people: People, brain: Brain | None, *, clock: Callable[[], float] = time.monotonic,
+                  channel: VoiceChannel = VoiceChannel.HOUSE) -> Introductions:
     """The picker and the brain of a device where somebody new can be introduced."""
     _all_enrolled(people)
     embed = _embedder(people.model)
     try:
         return Introductions(brain, embed, people.profiles, people.accounts, people.newcomers, people.unknown,
-                             _maker(people, embed, brain, clock), clock=clock,
-                             children=people.children, still_learning=people.still_learning, private_phrases=people.private_phrases)
+                             _maker(people, embed, brain, clock, channel=channel), clock=clock,
+                             children=people.children, still_learning=people.still_learning,
+                             private_phrases=people.private_phrases, channel=channel)
     except (OSError, ValueError, KeyError) as e:
         raise ConfigError(f"[people] {e}") from e
+
+
+def can_introduce(people: People) -> bool:
+    """Whether ``Introductions`` can wrap this ``[people]`` table (unique accounts, or newcomers/still_learning set)."""
+    everybody = [*people.accounts.values(), *people.newcomers.values(), people.unknown]
+    return bool(people.newcomers or people.still_learning or len(set(everybody)) == len(everybody))
+
+
+def build_people_wiring(
+    people: People,
+    brain: Any,
+    *,
+    private: bool,
+    unknown_ceiling: Tier,
+    recorder: Any | None = None,
+    picker: Any | None = None,
+    playback_mode: Callable[[], str] = lambda: "off",
+    turn_source: Callable[[], Any] | None = None,
+    channel: VoiceChannel = VoiceChannel.HOUSE,
+    default_account_fallback: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[Any, Any]:
+    """Shared ``[people]`` wiring for every voice satellite (house mics and calls).
+
+    Returns ``(person_picker, brain_for_core)``.
+    """
+    from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, RecordingPicker, TurnSource
+
+    if picker is None:
+        if can_introduce(people):
+            picker = brain = introductions(people, brain, clock=clock, channel=channel)
+        else:
+            picker = load_picker(people, brain, clock=clock, channel=channel)
+    if recorder is not None:
+        picker = RecordingPicker(picker, recorder)
+    if default_account_fallback:
+        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling)
+    else:
+        picker = CeilingPicker(
+            picker, people, private=private, unknown_ceiling=unknown_ceiling,
+            playback_mode=playback_mode,
+            turn_source=turn_source or (lambda: TurnSource.FOLLOWUP),
+        )
+    return picker, brain
+
+
+def check_people(people: People, *, channel: VoiceChannel = VoiceChannel.HOUSE) -> str:
+    """Validate ``[people]`` voice model, profiles, and introductions setup; returns a short status description."""
+    picker = load_picker(people, channel=channel)
+    if can_introduce(people):
+        introductions(people, None, channel=channel)
+    known = sorted(set(people.accounts) | (set(people.newcomers) & set(picker.store.roles)))
+    return f"voices of {', '.join(known)}"
 
 
 def read(path: Path) -> np.ndarray:
@@ -222,10 +280,11 @@ def read(path: Path) -> np.ndarray:
     return mono if rate == MODEL_RATE else np.asarray(soxr.resample(mono, rate, MODEL_RATE), dtype=np.float32)
 
 
-def learn_voice(people: People, name: str, role: str, files: list[Path]) -> str:
+def learn_voice(people: People, name: str, role: str, files: list[Path], *,
+                channel: VoiceChannel = VoiceChannel.HOUSE) -> str:
     new = ProfileStore()
     try:
-        seconds = learn(new, name, Role(role), [read(f) for f in files], _embedder(people.model))
+        seconds = learn(new, name, Role(role), [read(f) for f in files], _embedder(people.model), channel=channel)
         with changing(people.profiles) as store:  # a satellite may be running and learning voices, too
             store.replace(name, new)
     except (OSError, ValueError, KeyError) as e:
@@ -233,10 +292,10 @@ def learn_voice(people: People, name: str, role: str, files: list[Path]) -> str:
     return f"learned {name!r} ({role}) from {seconds:.0f} s of speech" + ("" if seconds >= 30 else ": 30 s or more works much better")
 
 
-def who(people: People, files: list[Path]) -> list[str]:
+def who(people: People, files: list[Path], *, channel: VoiceChannel = VoiceChannel.HOUSE) -> list[str]:
     embed, store = _embedder(people.model), _store(people.profiles)
     out = []
     for f in files:
-        scores = sorted(store.scores(embed(read(f))).items(), key=lambda kv: -kv[1])
+        scores = sorted(store.scores(embed(read(f)), channel=channel).items(), key=lambda kv: -kv[1])
         out.append(f"{f.name}: " + ", ".join(f"{n} {s:.2f}" for n, s in scores))
     return out

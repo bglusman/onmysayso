@@ -17,11 +17,12 @@ from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detecto
 from pathlib import Path
 from typing import Any
 
+from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
     ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network, secret, url_setting,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
-from onmysayso_voice.speakerid.policy import Role
+from onmysayso_voice.speakerid.policy import Role, Tier
 
 log = logging.getLogger("livekit_agent.config")
 CONFIG_ENV = "LIVEKIT_AGENT_CONFIG"
@@ -73,6 +74,9 @@ class Config:
     reply_absolute_max_words: int | None = None  # the hard cap on a spoken reply; None = target + 8
     reply_detail_max_words: int = 75   # the target when the user asks for detail, everything, or a story
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
+    solo_always_listen: bool = True  # when one person and the assistant are alone in a call, no wake word or addressed drop
+    people: People | None = None
+    unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
 
     def wake_mode_for(self, room: str) -> str:
@@ -93,7 +97,7 @@ LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintex
              ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
              ("participants", "shared"), ("agent", "wake_phrases")}
 WAKE_WORD_MODES = ("off", "required")
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core"}
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
 ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
@@ -213,6 +217,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         if absolute_words < target_words:
             errors.append("[agent] reply_absolute_max_words must be at least reply_target_max_words")
     stream_first = flag(agent, "stream_first_sentence", "[agent] stream_first_sentence", False, errors)
+    solo_always_listen = flag(agent, "solo_always_listen", "[agent] solo_always_listen", True, errors)
     wake_rooms_raw = agent.get("wake_word_rooms") or {}
     wake_rooms: dict[str, str] = {}
     if not isinstance(wake_rooms_raw, dict):
@@ -235,6 +240,17 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         if core_cfg is None and not any("[core]" in e for e in errors):
             errors.append("[agent] brain = 'core' requires the [core] section")
     directory = _participants(raw, errors)
+    people: People | None = None
+    unknown_ceiling = Tier.RESTRICTED
+    if "people" in raw:
+        people_raw = raw.get("people")
+        if not isinstance(people_raw, dict):
+            errors.append("[people] must be a table")
+        else:
+            if extra := sorted(set(people_raw) - set(PEOPLE_KEYS)):
+                errors.append(f"[people] unknown key(s): {', '.join(extra)}")
+            people = people_section(people_raw, errors)
+            unknown_ceiling = unknown_ceiling_setting(people_raw, errors)
     if (wake != "off" or wake_rooms) and engine != "core" and not errors:
         log.warning("[agent] wake_word is set but engine is %r: only core reads it", engine)
     if barge and engine != "core" and not errors:
@@ -258,7 +274,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
-        turn_detector=turn_detector)
+        turn_detector=turn_detector, solo_always_listen=solo_always_listen,
+        people=people, unknown_ceiling=unknown_ceiling)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

@@ -36,6 +36,7 @@ class CoreConfig:
     voice_model: str | None = None
     voice_profiles: str | None = None
     heartbeat_s: float | None = None  # ping an idle connection this often, so a dead tunnel is noticed (None: never)
+    stream_url: str | None = None  # reachable HTTP(S) base URL devices use to fetch /stream/<token> when url is loopback
 
 
 def secret(env_name: str | None, environ: Mapping[str, str] | None = None) -> str | None:
@@ -86,6 +87,7 @@ VOICE_CHECKS = ("off", "windows")
 _CORE_KEYS = frozenset({
     "url", "device_id", "token_env", "connect_timeout_s", "turn_timeout_s",
     "reidentify_min_score", "voice_check", "voice_labels", "voice_model", "voice_profiles",
+    "stream_url",
 })
 
 
@@ -156,6 +158,23 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
                     errors.append("[core.voice_labels] entries must map non-empty accounts to non-empty voice labels")
                 else:
                     voice_labels[ks] = vs
+    stream_url: str | None = None
+    if sec.get("stream_url") is not None and str(sec.get("stream_url")).strip():
+        try:
+            su = url_setting(sec.get("stream_url"), "[core] stream_url", ("http", "https"), errors, hide_value=True)
+        except ValueError:
+            errors.append("[core] stream_url is malformed")
+            su = ""
+        if su:
+            sp = urlparse(su)
+            if sp.username is not None or sp.password is not None:
+                errors.append("[core] stream_url must not contain user information")
+            elif sp.query or sp.fragment:
+                errors.append("[core] stream_url must not contain a query string or fragment")
+            elif sp.hostname and (sp.hostname.lower() == "localhost" or _is_loopback_ip(sp.hostname)):
+                errors.append("[core] stream_url must not be a loopback address (devices cannot reach 127.0.0.1 or localhost)")
+            else:
+                stream_url = su.rstrip("/")
     return CoreConfig(
         url=url,
         device_id=device_id,
@@ -167,7 +186,15 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
         voice_labels=voice_labels,
         voice_model=voice_model if isinstance(voice_model, str) else None,
         voice_profiles=voice_profiles if isinstance(voice_profiles, str) else None,
+        stream_url=stream_url,
     )
+
+
+def _is_loopback_ip(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def endpoint(raw: dict[str, Any], section: str, errors: list[str]) -> Endpoint:

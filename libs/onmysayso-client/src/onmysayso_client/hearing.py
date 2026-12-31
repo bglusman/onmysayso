@@ -147,6 +147,9 @@ class RecordingPicker:
         self.accepts_text = getattr(picker, "accepts_text", False)
         self._pending: tuple[str, bytes, KnownBy | None, bool] | None = None
 
+    async def clearly(self, pcm: bytes) -> str | None:
+        return await self._picker.clearly(pcm) if hasattr(self._picker, "clearly") else None  # not recorded: it is no turn
+
     async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self._pending = None
         inner = self._picker
@@ -248,6 +251,80 @@ class CeilingPicker:
                 self.drop = self._turn_source() is not TurnSource.BUTTON
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
+        return account
+
+    def commit_pick(self) -> None:
+        if callable(commit := getattr(self._inner, "commit_pick", None)):
+            commit()
+
+    def discard_pick(self) -> None:
+        if callable(discard := getattr(self._inner, "discard_pick", None)):
+            discard()
+
+
+class CallAccountPicker:
+    """A ``PersonPicker`` for a call where each participant has an authenticated account, and one account may carry
+    several voices (a phone handed around).
+
+    When a voice cannot be told (or matches ``unknown``), the caller's authenticated account is kept as the default with
+    its existing ceiling — never more than without ``[people]``. When a voice is KNOWN to be somebody else's, that person
+    and their rights are used, never widening beyond the account's own ceiling. A child recognized on a parent's account
+    always drops to their own account and ``RESTRICTED``."""
+
+    accepts_defer = True
+    accepts_default_speaker = True
+
+    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier) -> None:
+        self._inner: Any = picker
+        self._people = people
+        self._unknown_ceiling = unknown_ceiling
+        self._roles: dict[str, Role] = {}
+        self.ceiling: Tier | None = None
+        self.drop = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def roles(self) -> dict[str, Role]:
+        try:
+            self._roles = ProfileStore.load(self._people.profiles).roles
+        except FileNotFoundError:
+            self._roles = {}
+        except (OSError, ValueError, KeyError) as e:
+            log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
+        return self._roles
+
+    async def pick(self, pcm: bytes, *, defer: bool = False, default_speaker: Speaker | None = None, **words: str) -> str:
+        self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
+        self.drop = False
+        inner = self._inner
+        account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
+        known = getattr(inner, "known_by", None)
+        recognized = known.how != "none" if known is not None else account != self._people.unknown
+        roles = await asyncio.to_thread(self.roles)
+        if not recognized or account == self._people.unknown:
+            if default_speaker is not None:
+                self.ceiling = default_speaker.ceiling
+                return default_speaker.identity
+            self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False)
+            return account
+        picked_ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=True)
+        if default_speaker is not None:
+            # Never widen rights beyond the authenticated account's ceiling.
+            if picked_ceiling > default_speaker.ceiling:
+                self.ceiling = default_speaker.ceiling
+                return default_speaker.identity
+            # Lowering (e.g. child speaking on a parent's phone) always switches once recognized.
+            if picked_ceiling < default_speaker.ceiling:
+                self.ceiling = picked_ceiling
+                return account
+            # Same tier (another adult on a parent's phone): switch only when judged from this utterance's voice.
+            if judged_from_turn(inner, known):
+                self.ceiling = min(default_speaker.ceiling, picked_ceiling)
+                return account
+            self.ceiling = default_speaker.ceiling
+            return default_speaker.identity
+        self.ceiling = picked_ceiling
         return account
 
     def commit_pick(self) -> None:

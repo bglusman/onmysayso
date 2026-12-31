@@ -38,6 +38,25 @@ class RecordingStatus:
     error: str | None = None
 
 
+def check_recording_dir(directory: str) -> str | None:
+    """None when ``directory`` is missing (will be created with mode 0700) or is a private directory owned by this user;
+    otherwise a plain-text reason why recording cannot use it."""
+    p = Path(directory)
+    try:
+        info = p.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot inspect raw audio directory {directory}: {exc}"
+    if not stat_module.S_ISDIR(info.st_mode):
+        return f"raw audio directory {directory} is not a directory"
+    if info.st_uid != os.getuid():
+        return f"raw audio directory {directory} is not owned by this user"
+    if info.st_mode & 0o077:
+        return f"raw audio directory {directory} has mode {stat_module.S_IMODE(info.st_mode):04o} (must be 0700)"
+    return None
+
+
 def recording_status(directory: str | None, account: str | None) -> RecordingStatus:
     """What the two recording settings add up to. Both are needed: the directory alone silently records nothing."""
     d, a = (directory or "").strip(), (account or "").strip()

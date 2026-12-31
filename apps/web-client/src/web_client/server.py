@@ -342,8 +342,11 @@ class Connection:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             else:
                 await self.cfg.brain.on_speaker_message(self.device, self, msg)
-        elif isinstance(msg, (m.ListenStart, m.ListenEnd, m.NotifyState)):
-            if self.device is None or not self.device.gateway:
+        elif isinstance(msg, (m.ListenStart, m.ListenEnd, m.NotifyState, m.StreamState)):
+            if isinstance(msg, m.StreamState):
+                if self.cfg.brain is not None and hasattr(self.cfg.brain, "on_stream_state"):
+                    await self.cfg.brain.on_stream_state(self.device, self, msg)
+            elif self.device is None or not self.device.gateway:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             elif isinstance(msg, m.NotifyState):
                 if self.cfg.brain is not None and hasattr(self.cfg.brain, "on_notify_state"):
@@ -638,7 +641,7 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
                 if ev["type"] == "lifespan.shutdown":
                     return
         elif scope["type"] == "http":
-            await http(scope, send)
+            await http(scope, send, receive=receive, brain=cfg.brain)
         elif scope["type"] == "websocket":
             await websocket(scope, receive, send)
 
@@ -667,19 +670,84 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
     return app
 
 
-async def http(scope: Scope, send: Send) -> None:
+async def http(scope: Scope, send: Send, *, receive: Receive | None = None, brain: Any | None = None) -> None:
     method = scope["method"]
-    name = PAGES.get(scope["path"])
+    path = scope["path"]
     if scope.get("query_string"):  # never echoed: a token that landed in a URL must not come back in a page or log
         status, body, extra = 400, b"query strings are not accepted", []
     elif method not in ("GET", "HEAD"):
         status, body, extra = 405, b"method not allowed", [(b"allow", b"GET, HEAD")]
-    elif name is None:
-        status, body, extra = 404, b"not found", []
+    elif path.startswith("/stream/"):
+        stream_key = path.removeprefix("/stream/")
+        opener = getattr(brain, "open_stream", None) if brain is not None else None
+        opened = await asyncio.to_thread(opener, stream_key) if (opener is not None and stream_key and "/" not in stream_key) else None
+        if opened is None:
+            status, body, extra = 404, b"not found", []
+        else:
+            ctype, src = opened
+            headers = [
+                (b"content-type", ctype.encode("latin-1", "replace")),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"referrer-policy", b"no-referrer"),
+            ]
+            if method == "HEAD":
+                src.close()
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            disc_task: asyncio.Task[bool] | None = None
+            disconnected = False
+
+            async def _wait_disconnect() -> bool:
+                assert receive is not None
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        return True
+
+            if receive is not None:
+                disc_task = asyncio.create_task(_wait_disconnect())
+            try:
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                it = iter(src.iter_chunks())
+                while True:
+                    if disc_task is not None and disc_task.done():
+                        disconnected = True
+                        break
+                    chunk_task = asyncio.create_task(asyncio.to_thread(next, it, None))
+                    if disc_task is not None:
+                        done, _ = await asyncio.wait({chunk_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
+                        if disc_task in done:
+                            disconnected = True
+                            src.close()
+                            chunk_task.cancel()
+                            await asyncio.gather(chunk_task, return_exceptions=True)
+                            break
+                        chunk = chunk_task.result()
+                    else:
+                        chunk = await chunk_task
+                    if chunk is None:
+                        break
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if not disconnected:
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+            except (OSError, ConnectionError):
+                pass
+            finally:
+                if disc_task is not None and not disc_task.done():
+                    disc_task.cancel()
+                    await asyncio.gather(disc_task, return_exceptions=True)
+                src.close()
+            return
     else:
-        body = (STATIC / name).read_bytes()
-        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        status, extra = 200, [(b"content-type", f"{ctype}; charset=utf-8".encode())]
+        name = PAGES.get(path)
+        if name is None:
+            status, body, extra = 404, b"not found", []
+        else:
+            body = (STATIC / name).read_bytes()
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            status, extra = 200, [(b"content-type", f"{ctype}; charset=utf-8".encode())]
     headers = [(b"content-length", str(len(body)).encode()), *SECURITY_HEADERS, *extra]
     if not any(k == b"content-type" for k, _ in headers):
         headers.append((b"content-type", b"text/plain; charset=utf-8"))

@@ -1095,16 +1095,27 @@ def test_9_media_room_policy_wired_through_brain(tmp_path: Path) -> None:
         finally:
             await rig_bad.close()
 
-        # Single speaker + unknown room (chat) plays default_room; no default refuses in decide_media_room.
+        # From a chat nothing plays in the house unasked (somebody in another town once started music in an empty room); a
+        # named room does, and a household's own rule may allow the usual one. No default refuses in decide_media_room.
         rig_single = _GatewayRig(tmp_path / "single", _play_blue_llm, speakers={"living room": LIVING})
         try:
             await rig_single.identify(ALICE, room="!chat:example.org")
             await rig_single.say("play Blue Horizon", acct=ALICE, room="!chat:example.org")
-            assert len(rig_single.ha.posts) == 1 and rig_single.ha.posts[0][1]["entity_id"] == LIVING
+            assert rig_single.ha.posts == []
         finally:
             await rig_single.close()
 
+        rig_own = _GatewayRig(tmp_path / "own", _play_blue_llm, speakers={"living room": LIVING}, policy=allow_default)
+        try:
+            await rig_own.identify(ALICE, room="!chat:example.org")
+            await rig_own.say("play Blue Horizon", acct=ALICE, room="!chat:example.org")
+            assert len(rig_own.ha.posts) == 1 and rig_own.ha.posts[0][1]["entity_id"] == LIVING
+        finally:
+            await rig_own.close()
+
         assert decide_media_room(MediaRoomFacts(True, False, False, False, "start", False)).action == "refuse"
+        assert decide_media_room(MediaRoomFacts(False, False, True, False, "start", True)).action == "default_room"
+        assert decide_media_room(MediaRoomFacts(False, False, True, False, "start", True, outside=True)).action == "refuse"
 
     _run(case())
 

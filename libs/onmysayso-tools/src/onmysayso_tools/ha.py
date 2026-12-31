@@ -113,6 +113,24 @@ def curl(method: str, url: str, headers: dict[str, str], body: str | None, timeo
     return int(code), out
 
 
+def curl_bytes(url: str, headers: dict[str, str], timeout: float, most: int) -> tuple[int, str, bytes]:
+    """A part of a file through /usr/bin/curl, as ``curl``: (HTTP status, Content-Range, the bytes). No more than ``most`` are taken."""
+    def q(v: str) -> str:
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    cfg = [f"url = {q(url)}", f"max-filesize = {most}", *(f"header = {q(f'{k}: {v}')}" for k, v in headers.items())]
+    r = subprocess.run(["/usr/bin/curl", "-sS", "-i", "-K", "-", "-m", str(int(timeout))],
+                       input="\n".join(cfg).encode(), capture_output=True, timeout=timeout + 2)
+    if r.returncode == 28:
+        raise TimeoutError("curl timed out")
+    head, blank, data = r.stdout.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    code = lines[0].split(" ")[1] if " " in lines[0] else ""
+    if r.returncode != 0 or not blank or not code.isdigit():
+        raise OSError(f"curl exit {r.returncode}")
+    part = next((v.strip() for n, _, v in (x.partition(":") for x in lines[1:]) if n.lower() == "content-range"), "")
+    return int(code), part, data[:most]
+
+
 def check_allowed(entity_id: str, service: str, allowlist: frozenset[str] = OFFICE_LIGHTS) -> None:
     """Raise AllowlistError unless this is light.turn_on/turn_off on an allowlisted entity."""
     domain = entity_id.split(".", 1)[0]

@@ -22,6 +22,13 @@ class Role(enum.Enum):
     ADULT = "adult"
 
 
+class VoiceChannel(enum.StrEnum):
+    """Where a voice print was learned and compared: house microphones stay separate from phone/call audio."""
+
+    HOUSE = "house"
+    CALL = "call"
+
+
 class Tier(enum.IntEnum):
     """What the resolved speaker may see. RESTRICTED is also what uncertain identity gets."""
 
@@ -155,16 +162,22 @@ class ProfileStore:
     """A few mean embeddings per voice: one for each time it was learned. ``roles`` maps profile name -> Role."""
 
     roles: dict[str, Role] = field(default_factory=dict[str, Role])
-    _prints: dict[str, list[tuple[np.ndarray, bool]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool]]])  # (mean, from practice), the newest last
+    _prints: dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]])  # (mean, from practice, channel), newest last
 
-    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False) -> None:
+    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
+               channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
         """``add``: beside what is known of this voice (another microphone makes it sound different), not in its place.
-        ``practice``: learned from what they happened to say. Such a print never pushes out one that was learned on purpose."""
+        ``practice``: learned from what they happened to say. Such a print never pushes out one that was learned on purpose.
+        ``channel``: where the voice was heard (``HOUSE`` or ``CALL``). Limits apply per channel so call prints never push out house prints."""
         if not embeddings:
             raise ValueError("enrolment needs at least one embedding")
         self.roles[name] = role
-        prints = [*(self._prints.get(name, []) if add else []), (_unit(np.mean([_unit(e) for e in embeddings], axis=0)), practice)]
-        self._prints[name] = [*[p for p in prints if not p[1]][-MAX_PRINTS:], *[p for p in prints if p[1]][-MAX_PRACTICE_PRINTS:]]
+        existing = self._prints.get(name, [])
+        others = [p for p in existing if p[2] is not channel]
+        same = [p for p in existing if p[2] is channel] if add else []
+        same.append((_unit(np.mean([_unit(e) for e in embeddings], axis=0)), practice, channel))
+        kept = [*[p for p in same if not p[1]][-MAX_PRINTS:], *[p for p in same if p[1]][-MAX_PRACTICE_PRINTS:]]
+        self._prints[name] = [*others, *kept]
 
     def forget(self, name: str) -> None:
         del self.roles[name], self._prints[name]
@@ -173,8 +186,23 @@ class ProfileStore:
         """What ``other`` knows of this voice, in place of what is known here."""
         self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
 
-    def scores(self, emb: np.ndarray) -> dict[str, float]:
-        return {n: max(cosine(c, emb) for c, _ in prints) for n, prints in self._prints.items()}
+    def prints_for(self, name: str, channel: VoiceChannel = VoiceChannel.HOUSE) -> list[tuple[np.ndarray, bool, VoiceChannel]]:
+        """Prints compared for ``name`` on ``channel``.
+        On ``HOUSE``, only ``HOUSE`` prints are ever used.
+        On ``CALL``, ``CALL`` prints are used once any exist for ``name``; otherwise ``HOUSE`` prints are reused."""
+        prints = self._prints.get(name, [])
+        ch_prints = [p for p in prints if p[2] is channel]
+        if ch_prints or channel is VoiceChannel.HOUSE:
+            return ch_prints
+        return [p for p in prints if p[2] is VoiceChannel.HOUSE]
+
+    def scores(self, emb: np.ndarray, *, channel: VoiceChannel = VoiceChannel.HOUSE) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for n in self._prints:
+            prints = self.prints_for(n, channel)
+            if prints:
+                out[n] = max(cosine(c, emb) for c, _, _ in prints)
+        return out
 
     def save(self, path: Path) -> None:
         """In one step: whoever reads it meanwhile gets the old file or the new one. Readable by this user only."""
@@ -182,12 +210,14 @@ class ProfileStore:
         if p.suffix != ".npz":  # np.savez would append it silently and load() would then miss the file
             p = p.with_name(p.name + ".npz")
         p.parent.mkdir(parents=True, exist_ok=True)
-        rows = [(n, c, practice) for n in sorted(self._prints) for c, practice in self._prints[n]]
+        rows = [(n, c, practice, channel) for n in sorted(self._prints) for c, practice, channel in self._prints[n]]
         fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
         try:
             with os.fdopen(fd, "wb") as f:
-                np.savez(f, names=np.array([n for n, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _ in rows]),
-                         vecs=np.stack([c for _, c, _ in rows]) if rows else np.zeros((0, 1)), practice=np.array([x for _, _, x in rows], dtype=bool))
+                np.savez(f, names=np.array([n for n, _, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _, _ in rows]),
+                         vecs=np.stack([c for _, c, _, _ in rows]) if rows else np.zeros((0, 1)),
+                         practice=np.array([x for _, _, x, _ in rows], dtype=bool),
+                         channels=np.array([ch.value for _, _, _, ch in rows]))
             os.replace(name, p)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -199,9 +229,10 @@ class ProfileStore:
         try:
             with np.load(Path(path).expanduser(), allow_pickle=False) as z:
                 practice = z["practice"] if "practice" in z.files else np.zeros(len(z["names"]), dtype=bool)
-                for n, r, v, x in zip(z["names"], z["roles"], z["vecs"], practice, strict=True):
+                channels = z["channels"] if "channels" in z.files else np.full(len(z["names"]), VoiceChannel.HOUSE.value)
+                for n, r, v, x, ch in zip(z["names"], z["roles"], z["vecs"], practice, channels, strict=True):
                     s.roles[str(n)] = Role(str(r))
-                    s._prints.setdefault(str(n), []).append((v, bool(x)))
+                    s._prints.setdefault(str(n), []).append((v, bool(x), VoiceChannel(str(ch))))
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
         return s

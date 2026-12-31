@@ -92,10 +92,19 @@ class _LLMHandler(BaseHTTPRequestHandler):
         ]
         if tool_msgs:
             last_out = str(tool_msgs[-1].get("content") or "")
+            if "slowly" in last_user.lower():
+                owner.go_on.wait(20)
             self._sse_text(f"Done: {last_out}")
             return
 
         lower = last_user.lower()
+        owner.asked.set()
+        if "slowly" in lower:
+            owner.go_on.wait(20)
+        for words, tool, args in owner.calls:
+            if words in lower and tool in tools:
+                self._sse_tool("call_x", tool, args)
+                return
         if any("Classify the speaker’s intent for the Game of Questions" in str(m.get("content", ""))
                for m in messages if m.get("role") == "system"):
             data = json.loads(last_user)
@@ -159,6 +168,8 @@ class _LLMHandler(BaseHTTPRequestHandler):
 
 class FakeLLM:
     def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []  # what is said -> the tool it calls, before the fixed ones
+        self.asked, self.go_on = threading.Event(), threading.Event()  # a question that says "slowly" is answered after ``go_on``
         self._lock = threading.Lock()
         self._reqs: list[dict[str, Any]] = []
         self._srv = _QuietHTTPServer(_LLMHandler, self)
@@ -202,6 +213,7 @@ class _HAHandler(BaseHTTPRequestHandler):
         body = json.loads(raw.decode("utf-8")) if raw else None
         path = urlsplit(self.path).path
         self.server.owner.record({"method": "POST", "path": path, "body": body})
+        self.server.owner.answers.wait(20)
         payload = b"[]"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -214,6 +226,8 @@ class _HAHandler(BaseHTTPRequestHandler):
 
 class FakeHA:
     def __init__(self) -> None:
+        self.answers = threading.Event()  # cleared: a command it got is not answered yet
+        self.answers.set()
         self._lock = threading.Lock()
         self._reqs: list[dict[str, Any]] = []
         self._srv = _QuietHTTPServer(_HAHandler, self)
@@ -275,8 +289,11 @@ class CoreProcess:
         *,
         with_zones_room: str | None = None,
         token: str = GW_TOKEN,
+        env: dict[str, str] | None = None,
+        **extra: Any,
     ) -> None:
         self.tmp_path = tmp_path
+        self._env, self._extra = env or {}, extra
         self.token = token
         self.llm = FakeLLM()
         self.ha = FakeHA()
@@ -364,7 +381,7 @@ class CoreProcess:
                 encoding="utf-8",
             )
             raw["memory"] = {"zones_path": str(zones_p), "people_path": str(people_p)}
-        self.cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.cfg_path.write_text(json.dumps(raw | self._extra), encoding="utf-8")
 
     @property
     def ws_url(self) -> str:
@@ -377,6 +394,7 @@ class CoreProcess:
             [sys.executable, str(ENDPOINT), "--port", str(self.port), "--config", str(self.cfg_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env={**os.environ, **self._env},
         )
         _wait_listening(self.port, self._proc)
 
@@ -397,6 +415,8 @@ class CoreProcess:
         try:
             self.kill()
         finally:
+            self.llm.go_on.set()
+            self.ha.answers.set()
             self.llm.stop()
             self.ha.stop()
 

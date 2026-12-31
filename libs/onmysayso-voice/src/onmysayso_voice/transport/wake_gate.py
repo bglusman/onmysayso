@@ -120,16 +120,23 @@ class TranscriptWakeDetector:
 
 def _match_phrase(words: list[tuple[str, int]], start: int, phrase: tuple[str, ...]) -> int | None:
     """Index just past the phrase if ``words`` holds it from ``start``, else None. A long word may arrive split in two
-    by the STT ("library an", "libra rian"): the two parts, each at least two letters, are tried joined."""
-    i = start
-    for want in phrase:
+    by the STT ("library an", "libra rian"): the two parts, each at least two letters, are tried joined. Two adjacent
+    words of the phrase may also arrive joined as one ("say so" as "SaySo" / "Sayso")."""
+    i, j = start, 0
+    while j < len(phrase):
+        want = phrase[j]
         if i >= len(words):
             return None
         if _token_matches(words[i][0], want):
             i += 1
+            j += 1
+        elif (j + 1 < len(phrase) and words[i][0] == want + phrase[j + 1]):
+            i += 1
+            j += 2
         elif (len(want) >= 7 and i + 1 < len(words) and min(len(words[i][0]), len(words[i + 1][0])) >= 2
               and _token_matches(words[i][0] + words[i + 1][0], want)):
             i += 2
+            j += 1
         else:
             return None
     return i
@@ -270,10 +277,15 @@ class WakeGate:
         """``text`` asks for silence or attention in any mode: a closer ("stop") or something that starts with the wake phrase."""
         return is_closer(text) or self._detector.detect(text, pcm) is not None
 
+    def strip_wake(self, text: str, pcm: bytes) -> str:
+        """Remove a leading wake phrase when more words follow, without changing any window state."""
+        match = self._detector.detect(text, pcm)
+        return match.command if match is not None and match.command else text
+
     def admit(self, identity: str, text: str, pcm: bytes, *, engaged: bool = False) -> GateDecision:
         """``engaged``: an activity (a game) is waiting on this speaker, so their answer is for us without a wake phrase."""
         if self._mode == ALWAYS:
-            return GateDecision("pass", text)
+            return GateDecision("pass", self.strip_wake(text, pcm))
         if engaged:
             match = self._detector.detect(text, pcm)
             self._open_until[identity] = self._clock() + self._idle_s

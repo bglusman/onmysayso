@@ -36,7 +36,7 @@ def test_every_message_type_has_an_example():
     wire = {c.__dataclass_fields__["type"].default for c in
             (m.Hello, m.TurnStart, m.TurnEnd, m.TurnCancel, m.ListenStart, m.ListenEnd, m.HelloOk, m.Mode,
              m.TranscriptPartial, m.TranscriptFinal, m.ReplyText, m.ReplyAudio, m.ReplyDone, m.Notify,
-             m.ListeningMode, m.ProgramState, m.Error)}
+             m.ListeningMode, m.ProgramState, m.TurnActing, m.StreamPlay, m.StreamControl, m.StreamState, m.Error)}
     assert wire - seen == set()
 
 

@@ -26,9 +26,9 @@ from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, make_recorder
+from onmysayso_client.hearing import TurnSource, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
-from onmysayso_client.people import introductions, load_picker
+from onmysayso_client.people import build_people_wiring
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
@@ -97,17 +97,12 @@ class Session:
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
         log.warning("%s", recording_banner(recorder is not None, env))
-        if picker is None and cfg.people is not None:
-            if cfg.people.newcomers or cfg.people.still_learning:
-                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
-            else:
-                picker = load_picker(cfg.people, self._brain, clock=clock)
-        if picker is not None and recorder is not None:
-            picker = RecordingPicker(picker, recorder)
-        if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   playback_mode=lambda: self.playback.mode,
-                                   turn_source=self._turn_source_for_picker)
+        if cfg.people is not None:
+            picker, self._brain = build_people_wiring(
+                cfg.people, self._brain, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                recorder=recorder, picker=picker, playback_mode=lambda: self.playback.mode,
+                turn_source=self._turn_source_for_picker, clock=clock,
+            )
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         try:
@@ -118,7 +113,7 @@ class Session:
             transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
-            person_picker=picker, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
+            person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
@@ -128,6 +123,16 @@ class Session:
         self.transport.on_mic_closed = self.core.microphone_closed
         self.transport.on_listen_start = self._listen_start
         self.transport.on_listen_end = self._listen_end
+        if callable(set_urls := getattr(self._brain, "set_stream_url_handlers", None)):
+            set_urls(
+                lambda _sid, url, _kind, _title, _seek, vol: (
+                    self.device.control_media("volume", vol) if vol is not None else None,
+                    self.device.play_media_url(url),
+                ),
+                lambda _sid, action, vol: self.device.control_media(action, vol),
+            )
+            if hasattr(self.device, "on_media"):  # a stand-in for the device plays nothing beside the voice
+                self.device.on_media = getattr(self._brain, "stream_url_state", self.device.on_media)
         if callable(plays_here := getattr(self._brain, "plays_here", None)):
             self.transport.plays_here = lambda: bool(plays_here())
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None

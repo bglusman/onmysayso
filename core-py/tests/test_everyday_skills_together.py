@@ -180,7 +180,7 @@ def test_stop_ends_the_alarm_then_the_music_and_an_announcement_changes_nothing(
         assert quieter is not None
         asked: list[str] = []
 
-        def plays_here(_room: str | None, words: str) -> dict[str, Any] | None:  # as if music of ours plays in the kitchen
+        def plays_here(_room: str | None, words: str, *, device_id: str | None = None) -> dict[str, Any] | None:  # as if music of ours plays in the kitchen
             asked.append(words)
             return {"action": "stop", "room": "kitchen"} if words == "stop" else None
 

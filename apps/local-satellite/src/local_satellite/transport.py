@@ -99,6 +99,16 @@ class LocalTransport(Transport):
     async def play(self, pcm: bytes, sample_rate: int) -> None:
         self.audio.play(pcm, sample_rate)
 
+    @property
+    def sample_rate(self) -> int:
+        return self.audio.output_rate
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        self.audio.play_stream(pcm, sample_rate)
+
+    def stop_stream(self) -> None:
+        self.audio.stop_stream()
+
     async def drain(self) -> None:
         await self.audio.drain()
 

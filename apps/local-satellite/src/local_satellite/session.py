@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, check_recorder_account, make_recorder
-from onmysayso_client.people import introductions, load_picker
+from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
+from onmysayso_client.people import build_people_wiring
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
@@ -61,6 +61,23 @@ class _AfterWake(TranscriptWakeDetector):
         # "okay say so" written as "one might say so" still ends "say so". One word is not enough: "call the librarian".
         ends = any(len(phrase := p.split()) >= 2 and words[-2:] == phrase[-2:] for p in self._said)
         return WakeMatch("") if ends else None
+
+
+class _LocalStreamSink:
+    """Routes background audio stream samples into ``LocalTransport.audio``'s separate duckable buffer."""
+
+    def __init__(self, transport: LocalTransport) -> None:
+        self._transport = transport
+
+    @property
+    def sample_rate(self) -> int:
+        return self._transport.sample_rate
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        self._transport.write(pcm, sample_rate)
+
+    def stop(self) -> None:
+        self._transport.stop_stream()
 
 
 class SileroFrames:
@@ -144,16 +161,11 @@ class Session:
         self._recorder = (make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
                                         people=cfg.people, reply_rate=cfg.tts_sample_rate)
                           if self.recording and cfg.people is not None else None)
-        if picker is None and cfg.people is not None:
-            if cfg.people.newcomers or cfg.people.still_learning:
-                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
-            else:
-                picker = load_picker(cfg.people, self._brain, clock=clock)
-        if picker is not None and self._recorder is not None:
-            picker = RecordingPicker(picker, self._recorder)
-        if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg.people, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
-                                   turn_source=lambda: TurnSource.FOLLOWUP)
+        if cfg.people is not None:
+            picker, self._brain = build_people_wiring(
+                cfg.people, self._brain, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
+                recorder=self._recorder, picker=picker, turn_source=lambda: TurnSource.FOLLOWUP, clock=clock,
+            )
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
@@ -172,6 +184,8 @@ class Session:
                                         echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
                                         retry_s=retry_s)
         self.transport.recorder = self._recorder
+        if callable(set_sink := getattr(self._brain, "set_stream_sink", None)):
+            set_sink(_LocalStreamSink(self.transport))
         gated.transport = self.transport
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
@@ -186,7 +200,7 @@ class Session:
             synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
             raw_audio_dir=env.get(DIR_ENV) if self.recording and cfg.people is None else None,
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,
-            person_picker=picker,
+            person_picker=picker, open_room=True,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
             stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,

@@ -171,11 +171,11 @@ def test_a_limited_app_cannot_move_a_key_by_undoing_either(home: Home, page: Pag
 
 def test_every_way_out_is_seen() -> None:
     household = {"llm": {"url": "http://a.invalid:1/v1", "api_key_env": "A"}, "hosted": {"url": "https://b.example/v1", "api_key": "literal"}, "ha": {"url": "http://c.invalid:8123", "token_env": "C"},
-                 "decisions": {"router": "auto", "local": {"url": "http://d.invalid/v1", "headers": {"X-Key": "literal"}}}, "media": {"audiobookshelf": {"url": "http://e.invalid", "token_env": "E"}, "music": {"backend": "spotify", "client_id_env": "F"}},
+                 "decisions": {"router": "auto", "local": {"url": "http://d.invalid/v1", "headers": {"X-Key": "literal"}}}, "media": {"audiobookshelf": {"url": "http://e.invalid", "token_env": "E"}, "ebooks": {"folder": "/b", "tts": {"host": "l.invalid", "port": 3}}, "music": {"backend": "spotify", "client_id_env": "F"}},
                  "mcp": {"servers": [CAL, {"name": "cal2", "command": ["/bin/cal"], "env_from": {"K": "G"}}]}}
     satellites = {"s": {"core": {"url": "ws://h.invalid:8765/ws"}, "stt": {"host": "i.invalid", "port": 1}, "tts": {"host": "j.invalid", "port": 2}, "device": {"host": "k.invalid", "key_env": "K"}}}
     found = {d.service: d for d in destinations(household, satellites)}
-    assert set(found) == {"chat", "second", "decision", "home", "books", "music", "addon:calendar", "addon:cal2", "core:s", "hearing:s", "speaking:s", "device:s"}
+    assert set(found) == {"chat", "second", "decision", "home", "books", "reading", "music", "addon:calendar", "addon:cal2", "core:s", "hearing:s", "speaking:s", "device:s"}
     assert found["chat"].keys == ("A",) and found["addon:cal2"].keys == ("G",) and all(len(found[s].keys) == 1 for s in ("second", "home", "books", "music", "addon:calendar"))
     assert "literal" not in {k for d in found.values() for k in d.keys} and "MADEUP" not in repr(destinations(household, satellites))
     assert origin("https://name:word@Example.com/x?y") == "https://example.com:443" and origin("::") == ""

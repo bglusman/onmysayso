@@ -790,6 +790,7 @@ source = { editable = "apps/household-admin" }
 dependencies = [
     { name = "esphome-satellite" },
     { name = "local-satellite" },
+    { name = "onmysayso-books" },
     { name = "onmysayso-client" },
     { name = "onmysayso-infra" },
     { name = "onmysayso-programs" },
@@ -808,6 +809,7 @@ dev = [
 requires-dist = [
     { name = "esphome-satellite", editable = "apps/esphome-satellite" },
     { name = "local-satellite", editable = "apps/local-satellite" },
+    { name = "onmysayso-books", editable = "libs/onmysayso-books" },
     { name = "onmysayso-client", editable = "libs/onmysayso-client" },
     { name = "onmysayso-infra", editable = "libs/onmysayso-infra" },
     { name = "onmysayso-programs", editable = "libs/onmysayso-programs" },
@@ -1847,6 +1849,7 @@ version = "0.0.0"
 source = { editable = "libs/onmysayso-client" }
 dependencies = [
     { name = "aiohttp" },
+    { name = "av" },
     { name = "onmysayso-protocol" },
     { name = "onmysayso-voice" },
     { name = "wyoming" },
@@ -1860,6 +1863,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
+    { name = "av", specifier = ">=14" },
     { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
     { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "wyoming", specifier = ">=1.12.0" },
@@ -2018,7 +2022,9 @@ name = "onmysayso-tools"
 version = "0.0.0"
 source = { editable = "libs/onmysayso-tools" }
 dependencies = [
+    { name = "av" },
     { name = "onmysayso-memory" },
+    { name = "onmysayso-protocol" },
     { name = "onmysayso-providers" },
     { name = "onmysayso-router" },
     { name = "onmysayso-voice" },
@@ -2031,7 +2037,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", specifier = ">=14" },
     { name = "onmysayso-memory", editable = "libs/onmysayso-memory" },
+    { name = "onmysayso-protocol", editable = "libs/onmysayso-protocol" },
     { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
     { name = "onmysayso-router", editable = "libs/onmysayso-router" },
     { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },

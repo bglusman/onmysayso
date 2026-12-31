@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from onmysayso_voice.speakerid.picker import MIN_RMS, PIECE_S, Embed, KnownBy, SavedVoices, VoicePicker, samples_of
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, changing, cosine
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, VoiceChannel, changing, cosine
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 
 log = logging.getLogger("onmysayso_voice.speakerid.introduce")
@@ -91,7 +91,11 @@ _AFTER = r"(?:\W*|[.,!;]\s*(?:he|she|they)(?:'s|’s| is|'re|’re| are) (?:my|o
 _AGAIN = re.compile(_BEFORE + r"(?:meet|get to know|introduc|learn|train|start training)", re.I)  # "this is Alex" is no request about somebody known
 _MY_VOICE = re.compile(_BEFORE + r"(?:re)?(?:learn|train on|practi[sc]e) my voice(?: (?:better|again|here|now|please))*\W*", re.I)
 _I_AM = re.compile(r"(?:.*[,.!?]\s*|\W*(?i:hi|hey|hello)\s+)?(?i:i'm|i’m|i am|this is|it's|it’s|my name is)\s+([A-Z][^\W\d_]+)\W*")
-_STRANGER = re.compile(rf"(?i:{_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO})([A-Z][^\W\d_]+)\W*")
+_NOT_A_NAME = (
+    r"me|us|him|her|them|you|it|this|that|every(?:one|body)|some(?:one|body)|any(?:one|body)|no(?:body|thing)"
+    r"|tomorrow|today|tonight|yesterday|up|down|out|in|over|here|there|again|later|soon|now|early|late|halfway|together"
+)
+_STRANGER = re.compile(rf"(?i:{_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO}(?!(?:{_NOT_A_NAME})\b)([A-Za-z][^\W\d_]+)\W*)")
 
 
 def introduced(text: str, names: list[str]) -> list[str]:
@@ -158,6 +162,7 @@ class Introductions:
     def __init__(self, brain: Any, embed: Embed, profiles: Path, accounts: Mapping[str, str], newcomers: Mapping[str, str],
                  unknown: str, picker: Callable[[ProfileStore, dict[str, str]], VoicePicker],
                  *, children: Collection[str] = (), still_learning: bool = False, private_phrases: Collection[str] = (),
+                 channel: VoiceChannel = VoiceChannel.HOUSE,
                  clock: Callable[[], float] = time.monotonic) -> None:
         everybody = [*accounts.values(), *newcomers.values(), unknown]
         if len(set(everybody)) < len(everybody):
@@ -176,6 +181,7 @@ class Introductions:
         self._pending_pick: tuple[bytes, bool, bool] | None = None
         self._own_line = False
         self._still_learning, self._children = still_learning, frozenset(children)
+        self._channel = channel
         self._practice: dict[str, _Practice] = {}
         self._learning: asyncio.Task[None] | None = None
         self._voices = SavedVoices(profiles, self._accounts | self._newcomers, unknown, picker)
@@ -223,6 +229,9 @@ class Introductions:
             self._only_said = pending[2]
         self._voices.discard_pick()
 
+    async def clearly(self, pcm: bytes) -> str | None:
+        return await self._voices.clearly(pcm)
+
     async def pick(self, pcm: bytes, text: str = "", *, defer: bool = False) -> str:
         self._pending_pick = None
         had_meeting = self._meeting is not None
@@ -261,7 +270,7 @@ class Introductions:
         if len(x) < MODEL_RATE:
             return voice
         mark = await asyncio.to_thread(self._embed, x)
-        scores = self._voices.store.scores(mark)
+        scores = self._voices.store.scores(mark, channel=self._channel)
         if voice is None:
             now = self._clock()
             alike = {n: cosine(np.mean(p.marks, axis=0), mark) for n, p in self._practice.items() if p.marks and p.until > now}
@@ -283,7 +292,7 @@ class Introductions:
     def _heard(self, name: str, x: np.ndarray, mark: np.ndarray, scores: Mapping[str, float]) -> None:
         p = self._practice.setdefault(name, _Practice())
         p.marks = [*p.marks[-9:], mark]
-        if scores[name] >= KNOWN_WELL:
+        if scores.get(name, -1.0) >= KNOWN_WELL:
             return
         p.clips.append(x)
         if sum(len(c) for c in p.clips) < PRACTICE_S * MODEL_RATE or (self._learning is not None and not self._learning.done()):
@@ -299,7 +308,10 @@ class Introductions:
             log.exception("practice could not be saved: %s", type(e).__name__)
 
     def _believed(self, name: str, x: np.ndarray, mark: np.ndarray, *, keep: bool) -> bool:
-        scores = self._voices.store.scores(mark)
+        scores = self._voices.store.scores(mark, channel=self._channel)
+        if name not in scores:
+            log.info("somebody says who they are: no voice print on this channel, not believed")
+            return False
         others = max((s for n, s in scores.items() if n != name), default=-1.0)
         good = len(x) >= MODEL_RATE and scores[name] >= CLAIM_MIN and scores[name] - others >= AHEAD_MIN
         log.info("somebody says who they are: like that voice %.2f, like others %.2f, %s", scores[name], others, "believed" if good else "not believed")
@@ -387,7 +399,7 @@ class Introductions:
         if self._private.search(text):
             return None  # for the core, and not kept
         mark = await asyncio.to_thread(self._embed, x)
-        known = self._voices.store.scores(mark)
+        known = self._voices.store.scores(mark, channel=self._channel)
         return self._consent(m, text, voice, x, mark, known) if not m.agreed else await self._gather(m, text, voice, x, mark, known)
 
     def _begin(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
@@ -415,7 +427,7 @@ class Introductions:
         names = [n for n in introduced(text, everybody) if n != taken and (n not in self._voices.store.roles or _AGAIN.match(text))]
         if not names:
             if self._adult(voice) and (other := _STRANGER.fullmatch(text)) and other[1].lower() not in self._voices.store.roles:
-                return f"Hello, {other[1]}! I can't learn your voice yet. Somebody has to add your name to my settings first."
+                return f"Hello, {other[1].title()}! I can't learn your voice yet. Somebody has to add your name to my settings first."
             return None
         if self._adult(taken) and not self._voices.certain:  # it ends with a voice being saved
             return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {' and '.join(n.title() for n in names)}."
@@ -534,14 +546,14 @@ class Introductions:
             raise ValueError("no speech in what was recorded")
         self._voices.refresh()
         own = float(np.mean([cosine(np.mean(marks[:i] + marks[i + 1:], axis=0), e) for i, e in enumerate(marks)]))
-        scores = [self._voices.store.scores(e) for e in marks]
-        others = {n: float(np.mean([s[n] for s in scores])) for n in self._voices.store.roles if n != name}
+        scores = [self._voices.store.scores(e, channel=self._channel) for e in marks]
+        others = {n: float(np.mean([s[n] for s in scores])) for n in self._voices.store.roles if n != name and all(n in s for s in scores)}
         nearest = max(others, key=lambda n: others[n]) if others else None
         log.info("learning from %.0f s of speech, like itself %.2f, like the nearest known voice %.2f", sum(len(c) for c in clips) / MODEL_RATE, own,
                  others[nearest] if nearest is not None else -1.0)
         if nearest is not None and own - others[nearest] < APART_MIN:
             return nearest
-        if name in self._voices.store.roles:
+        if name in self._voices.store.roles and all(name in s for s in scores):
             alike = float(np.mean([s[name] for s in scores]))
             log.info("like the voice it is added to %.2f", alike)
             if alike < KNOWN_MIN or (nearest is not None and alike - others[nearest] < AHEAD_MIN):
@@ -549,7 +561,7 @@ class Introductions:
         with changing(self._profiles) as store:
             if practice and name not in store.roles:
                 return None  # forgotten meanwhile
-            store.enroll(name, Role.CHILD if self._is_child(name) else store.roles.get(name, Role.ADULT), marks, add=True, practice=practice)
+            store.enroll(name, Role.CHILD if self._is_child(name) else store.roles.get(name, Role.ADULT), marks, add=True, practice=practice, channel=self._channel)
         self._voices.refresh()
         return None
 

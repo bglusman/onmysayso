@@ -34,6 +34,10 @@ LISTENING_MODES = ("wake_word", "always")
 TURN_SOURCES = ("wake", "followup")
 LISTEN_SOURCES = ("wake", "button", "followup", "speech", "speaking")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
+STREAM_KINDS = ("music", "audiobook", "ebook", "radio")
+STREAM_ACTIONS = ("pause", "resume", "stop", "volume")
+STREAM_STATES = ("playing", "paused", "stopped", "ended", "error")
+_STREAM_PATH = re.compile(r"/stream/[A-Za-z0-9_-]{20,128}")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
                "turn_state", "no_audio", "internal")
@@ -174,6 +178,23 @@ def _unit_float(name: str) -> Check:
             raise _bad(name, "expected a finite number in 0..1")
         return out
     return check
+
+
+def _nonneg_float(name: str) -> Check:
+    def check(v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise _bad(name, "expected a finite non-negative number")
+        out = float(v)
+        if not (math.isfinite(out) and out >= 0.0):
+            raise _bad(name, "expected a finite non-negative number")
+        return out
+    return check
+
+
+def _stream_path(v: Any) -> str:
+    if not isinstance(v, str) or not _STREAM_PATH.fullmatch(v):
+        raise _bad("url", "expected a relative /stream/<token> path without scheme, host or query")
+    return v
 
 
 def _features(v: Any) -> list[str]:
@@ -330,6 +351,17 @@ class NotifyState:
 
 
 @dataclass(frozen=True)
+class StreamState:
+    """Satellite playback status and position report for a core-issued stream."""
+    stream_id: str
+    state: str
+    position_s: float | None = None
+    volume: int | None = None
+    detail: str | None = None
+    type: str = "stream.state"
+
+
+@dataclass(frozen=True)
 class TurnEnd:
     turn_id: str
     type: str = "turn.end"
@@ -455,6 +487,36 @@ class ProgramState:
 
 
 @dataclass(frozen=True)
+class TurnActing:
+    """This turn has begun to change something (a light, a timer, music): let it finish, do not ask for it again."""
+    turn_id: str
+    type: str = "turn.acting"
+
+
+@dataclass(frozen=True)
+class StreamPlay:
+    """Start playing a core-proxied stream on this satellite. ``url`` is always a short-lived ``/stream/<token>`` path."""
+    stream_id: str
+    url: str
+    kind: str
+    title: str
+    content_type: str | None = None
+    seek_s: float | None = None
+    volume: int | None = None
+    type: str = "stream.play"
+
+
+@dataclass(frozen=True)
+class StreamControl:
+    """Control a stream playing on this satellite."""
+    stream_id: str
+    action: str
+    volume: int | None = None
+    position_s: float | None = None
+    type: str = "stream.control"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -463,9 +525,9 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState | StreamState
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | Error)
+                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | TurnActing | StreamPlay | StreamControl | Error)
 
 MAX_WATCHED = 8
 # A media player, a soundbar's sensor of what is coming in (it says "no audio" when nothing is), or a binary sensor somebody named
@@ -504,10 +566,23 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "listen.start": (ListenStart, {"source": _opt(_enum("source", LISTEN_SOURCES))}),
     "listen.end": (ListenEnd, {}),
     "notify.state": (NotifyState, {"notify_id": _ident_check("notify_id"), "state": _enum("state", NOTIFY_STATES)}),
+    "stream.state": (StreamState, {"stream_id": _ident_check("stream_id"), "state": _enum("state", STREAM_STATES),
+                                   "position_s": _opt(_nonneg_float("position_s")), "volume": _opt(_int("volume", 0, 100)),
+                                   "detail": _opt(_text("detail", 200))}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "playback.state": (PlaybackState, {"on": _bool("on")}),
     "program.state": (ProgramState, {"running": _bool("running"), "here": _opt(_bool("here"))}),
+    "turn.acting": (TurnActing, {"turn_id": _ident_check("turn_id")}),
+    "stream.play": (StreamPlay, {"stream_id": _ident_check("stream_id"), "url": _stream_path,
+                                 "kind": _enum("kind", STREAM_KINDS), "title": _text("title", 200),
+                                 "content_type": _opt(_text("content_type", 80)),
+                                 "seek_s": _opt(_nonneg_float("seek_s")),
+                                 "volume": _opt(_int("volume", 0, 100))}),
+    "stream.control": (StreamControl, {"stream_id": _ident_check("stream_id"),
+                                       "action": _enum("action", STREAM_ACTIONS),
+                                       "volume": _opt(_int("volume", 0, 100)),
+                                       "position_s": _opt(_nonneg_float("position_s"))}),
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,

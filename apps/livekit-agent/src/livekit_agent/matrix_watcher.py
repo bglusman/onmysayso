@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ DM_STATE_FILE = "matrix-dm-rooms.json"
 ENCRYPTED_DM_NOTICE = ("I can only take calls in chats that are not end-to-end encrypted for now, and this direct chat is encrypted, "
                        "so I cannot join a call here. Whoever runs me can open an unencrypted direct chat for you, or you can "
                        "call from a room I am set up for.")
+LEGACY_CALL_NOTICE = "I can't take this kind of call yet. Please start an Element Call in this chat."
 
 
 def load_dm_state(path: Path | None) -> tuple[list[str], list[str]]:
@@ -79,6 +81,7 @@ class Watcher:
         self._explained: list[str] = []  # encrypted direct rooms the refusal was already posted in (persisted)
         self._load_learned()
         self._seen_invites: set[str] = set()
+        self._answered_legacy_calls: deque[tuple[str, str]] = deque(maxlen=500)
 
     @property
     def rooms(self) -> tuple[str, ...]:
@@ -143,9 +146,10 @@ class Watcher:
                     if room_id not in self.rooms and self._m.accept_dm_from:
                         self._load_learned()  # a direct room made by `livekit-agent-matrix dm` is learned from the state file
                     if room_id in self.rooms:
+                        events = ((rooms["join"][room_id] or {}).get("timeline") or {}).get("events") or []
                         if self._text is not None:  # never the first pass: what was written while we were away stays unanswered
-                            self._text.heard(room_id, ((rooms["join"][room_id] or {}).get("timeline") or {}).get("events") or [],
-                                             None if room_id in self._m.rooms else self._listed)
+                            self._text.heard(room_id, events, None if room_id in self._m.rooms else self._listed)
+                        await self.handle_legacy_calls(room_id, events)
                         await self.evaluate(room_id)
         finally:
             await self.shutdown()
@@ -219,6 +223,33 @@ class Watcher:
             log.info("accepted the invite to allowlisted room %s", room_id)
             await self.evaluate(room_id)
         return True
+
+    async def handle_legacy_calls(self, room_id: str, events: list[dict[str, Any]]) -> None:
+        """Legacy Matrix VoIP (``m.call.invite``) is not supported: answer once per call for allowed accounts and rooms."""
+        if room_id not in self.rooms or self._closing:
+            return
+        for ev in events:
+            if not isinstance(ev, dict) or ev.get("type") != "m.call.invite":
+                continue
+            sender = ev.get("sender")
+            if not isinstance(sender, str) or sender == self._m.user_id:
+                continue
+            if sender not in self._cfg.participants.members:
+                continue
+            if room_id not in self._m.rooms and not self._listed(sender):
+                continue
+            content = ev.get("content")
+            call_id = content.get("call_id") if isinstance(content, dict) else None
+            if not isinstance(call_id, str) or not call_id.strip():
+                continue
+            key = (room_id, call_id)
+            if key in self._answered_legacy_calls:
+                continue
+            self._answered_legacy_calls.append(key)
+            try:
+                await self._c.send_notice(room_id, LEGACY_CALL_NOTICE)
+            except MatrixError as e:
+                log.error("could not answer legacy call invite in %s: %s", room_id, e)
 
     async def evaluate_all(self) -> None:
         for room_id in self.rooms:

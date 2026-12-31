@@ -54,6 +54,7 @@ account = "kitchen-voice"             # the account in this device's own entry i
 
 [core]
 url = "ws://127.0.0.1:18765/ws"
+# stream_url = "http://192.0.2.10:18765"  # required for books on this device when [core] url is loopback (127.0.0.1/localhost)
 device_id = "kitchen-voice"
 token_env = "ONMYSAYSO_ESPHOME_TOKEN" # the NAME of the environment variable that holds this device's own token
 

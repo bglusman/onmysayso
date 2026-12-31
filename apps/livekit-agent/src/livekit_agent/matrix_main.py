@@ -15,8 +15,10 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
+from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
+from onmysayso_client.people import check_people
 from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import CONFIG_ENV
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
@@ -129,11 +131,16 @@ async def _run(mode: str, path: str | None, require_recording: bool = False, inv
             return 0
         if mode == "check":
             lines = await check(mcfg, client)
+            if cfg.people is not None:
+                try:
+                    lines.append(f"ok   {check_people(cfg.people, channel=VoiceChannel.CALL)}")
+                except ConfigError as e:
+                    lines.append(f"FAIL {e}")
             lines.append(recording_line(require_recording, cfg))
             print("\n".join(lines))
             return 1 if any(x.startswith("FAIL") for x in lines) else 0
         export_worker_env(cfg)
-        check_recording(require=require_recording, cfg=cfg)
+        check_recording(require=require_recording, cfg=cfg, create=True)
         return await run_until_signal(_watch(cfg, mcfg, client, path))
     finally:
         await client.close()

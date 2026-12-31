@@ -239,6 +239,7 @@ class _StubMedia:
         last_room: str | None = None,
         on_room: Any = None,
         room_blocked: set[str] | None = None,
+        caller: Any = None,
     ) -> str:
         self.last_flags = (may_play_audiobooks, may_send_out)
         return BookOffer("book-list") if self._return_book_offer else "ok-media"

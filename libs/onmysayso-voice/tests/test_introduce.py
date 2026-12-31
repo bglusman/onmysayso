@@ -264,6 +264,7 @@ async def test_too_little_speech_saves_nothing(house):
 @sync
 async def test_a_name_nobody_prepared(house):
     assert "add your name" in await house.say(ALEX, "Meet Robin.")
+    assert await house.say(ALEX, "Meet me.") == await house.say(ALEX, "meet everyone") == "from the core"  # nobody's name
     assert await house.say(NOBODY, "Meet Robin.") == "from the core"
 
 

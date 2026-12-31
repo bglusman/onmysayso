@@ -22,6 +22,7 @@ from typing import Any, Protocol
 import numpy as np
 import soxr
 
+from onmysayso_voice.transport import mix_under
 from onmysayso_voice.transport.types import SAMPLE_RATE
 
 log = logging.getLogger("local_satellite.audio")
@@ -180,6 +181,8 @@ class DuplexAudio:
         self._worker = ThreadPoolExecutor(1, thread_name_prefix="audio-devices")
         self._loop: asyncio.AbstractEventLoop | None = None
         self._playout = Playout()
+        self._stream_playout = Playout()
+        self._stream_to_out: tuple[int, Resampler] | None = None
         self._in: Stream | None = None
         self._out: Stream | None = None
         self._in_dev: DeviceInfo | None = None
@@ -241,6 +244,7 @@ class DuplexAudio:
             self._in_dev, self._out_dev = in_dev, out_dev
             try:
                 self._to_out = None
+                self._stream_to_out = None
                 self._ref_16k = Resampler(out_dev.rate, SAMPLE_RATE) if self._on_ref is not None else None
                 self._out = await self._call(self._backend.open_output, out_dev, lambda n: self._fill(gen, n))
                 if self._mic_on:
@@ -291,6 +295,7 @@ class DuplexAudio:
         for s in streams:
             await self._close_stream(s)
         self._playout.clear()
+        self._stream_playout.clear()
 
     async def _watch(self) -> None:
         while not self._closing.is_set():
@@ -337,7 +342,9 @@ class DuplexAudio:
         if gen != self._gen:
             return bytes(2 * n)
         self._beat["out"] = time.monotonic()
-        pcm = self._playout.take(n)
+        voice = self._playout.take(n)
+        music = self._stream_playout.take(n)
+        pcm = voice if not any(music) else mix_under(voice, music) if any(voice) else music
         if self._on_ref is not None:
             self._post(self._ref_in, gen, pcm)
         return pcm
@@ -373,8 +380,26 @@ class DuplexAudio:
     def hold(self, on: bool) -> None:
         self._playout.held = on
 
+    @property
+    def output_rate(self) -> int:
+        return self._out_dev.rate if self._out_dev is not None else 48000
+
+    def play_stream(self, pcm: bytes, rate: int) -> None:
+        if not self._up or self._out_dev is None:
+            return
+        if self._stream_to_out is None or self._stream_to_out[0] != rate:
+            if self._stream_to_out is not None:
+                self._stream_playout.put(self._stream_to_out[1].flush())
+            self._stream_to_out = (rate, Resampler(rate, self._out_dev.rate))
+        self._stream_playout.put(self._stream_to_out[1].push(pcm))
+
+    def stop_stream(self) -> None:
+        self._stream_playout.clear()
+        self._stream_to_out = None
+
     def stop(self) -> None:
         self._playout.clear()
+        self._stream_playout.clear()
         self._to_out = None
 
 
