@@ -27,13 +27,21 @@ def test_hit_is_labelled_gemini_choice():
 
 
 def test_timeout_raises_so_the_caller_falls_through():
-    with pytest.raises(TimeoutError):
-        ChoiceRouter(Mock(delay=0.5), Mock(), 0.05).route("hi")
+    router = ChoiceRouter(Mock(delay=0.5), Mock(), 0.05)
+    try:
+        with pytest.raises(TimeoutError):
+            router.route("hi")
+    finally:
+        router.pool.shutdown(wait=True)
 
 
 def test_error_propagates():
-    with pytest.raises(RuntimeError):
-        ChoiceRouter(Mock(boom=RuntimeError("x")), Mock(), 0.5).route("hi")
+    router = ChoiceRouter(Mock(boom=RuntimeError("x")), Mock(), 0.5)
+    try:
+        with pytest.raises(RuntimeError):
+            router.route("hi")
+    finally:
+        router.pool.shutdown(wait=True)
 
 
 def test_private_uses_local_and_never_hosted():
@@ -51,13 +59,16 @@ def test_private_without_local_raises_not_hosted():
 
 def test_hung_calls_fill_the_slots_then_fail_fast_and_recover():
     router = ChoiceRouter(Mock(delay=0.6), None, 0.02)
-    for _ in range(4):
-        with pytest.raises(TimeoutError):
+    try:
+        for _ in range(4):
+            with pytest.raises(TimeoutError):
+                router.route("hi")
+        t0 = time.perf_counter()
+        with pytest.raises(RuntimeError, match="busy"):
             router.route("hi")
-    t0 = time.perf_counter()
-    with pytest.raises(RuntimeError, match="busy"):
-        router.route("hi")
-    assert time.perf_counter() - t0 < 0.1 and len(router.hosted.calls) == 4
-    time.sleep(0.8)  # the hung calls finish and free their slots
-    router.hosted.delay = 0.0
-    assert router.route("hi").used == "gemini-choice"
+        assert time.perf_counter() - t0 < 0.1 and len(router.hosted.calls) == 4
+        time.sleep(0.8)  # the hung calls finish and free their slots
+        router.hosted.delay = 0.0
+        assert router.route("hi").used == "gemini-choice"
+    finally:
+        router.pool.shutdown(wait=True)

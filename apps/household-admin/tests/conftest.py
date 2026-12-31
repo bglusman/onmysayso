@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 import sys
 import threading
@@ -15,6 +16,15 @@ from household_admin.server import AdminApp
 sys.path.insert(0, str(Path(__file__).parent))
 
 from admin_rig import Home, Page
+
+
+@pytest.fixture(autouse=True)
+def _the_core_goes_on_logging() -> Iterator[None]:
+    """`main` makes the core quiet for a program of its own; in this process other tests want to read what the core logs."""
+    quiet = [(logger, logger.level) for logger in map(logging.getLogger, ("household", "core_py"))]
+    yield
+    for logger, level in quiet:
+        logger.setLevel(level)
 
 
 @pytest.fixture(autouse=True)

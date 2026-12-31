@@ -38,6 +38,22 @@ uv sync --locked
 - By contributing you agree that your work is under the licence of this repository ([Apache-2.0](LICENSE)). Say where borrowed code, data,
   sounds or models come from, and under which licence, in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
+## Flaky tests
+
+When a test passes sometimes and fails sometimes, do not guess:
+
+1. **Repeat it:** run `./scripts/check --flaky path/to/test_file.py` (it cycles plain, a sluggish asyncio loop, shuffled
+   order, a busy machine, after and before other files in the same suite, and another `PYTHONHASHSEED`/`TZ`). When it fails, keep the one
+   repro command it prints. Use `pytest --leftovers-per-test` if the root `conftest.py` check flags state left by a file.
+2. **Write down what the test shares:** clock, order, files, ports, threads, logging, environment, or queue of a
+   transport. Anything left behind after the file runs belongs in teardown (or a fixture that restores it).
+3. **Force the bad moment instead of waiting for it:** hold the lock, step the clock, or let the slow side be slow so
+   the interleaving happens on every run, not only on a slow machine.
+4. **Show that the test fails without the repair:** run it against the unfixed code (or a temporary broken copy) and
+   confirm it fails for the right reason every time.
+5. **Repair the cause:** fix the shared state, race, or clock coupling. Never patch a flaky test with a longer timeout,
+   a retry, or a skip.
+
 ## No real households
 
 Never commit names, addresses, recordings, transcripts, tokens or device lists of real people, not even in a test. Make them up. The

@@ -178,12 +178,11 @@ def test_household_writes_decisions_default_preserves_explicit_and_manages_local
         _core_steps(tmp_path, decisions_local_url="https://public.example.com/v1", decisions_local_model="q")
 
 
-def test_a_new_install_has_every_built_in_skill_and_its_time_zone(tmp_path):
+def test_a_new_install_has_every_built_in_skill_and_its_time_zone(tmp_path, monkeypatch):
     """One list, the core's own: a skill added to it needs no change of the installer."""
     import json
-    import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core-py"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "core-py"))
     from household.config import parse_config
     from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 
