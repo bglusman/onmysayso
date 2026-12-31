@@ -140,10 +140,10 @@ the others need their group. "Asks" means that the first call only gives a quest
 | `satellites.remove` | Locks a room out until the owner undoes it: an app cannot, because that lets a key in again. Asks. |
 | `satellites.mute` | Opening asks. Closing does not: an app can make a room silent. |
 | `satellites.cancel_code` | Ends a code that the owner is about to use. |
-| `people.list` | Shows how the owner wrote that each person should be talked to, and whose voice is saved. |
+| `people.list` | Shows how the owner wrote that each person should be talked to, and whose voice is saved. A person's private speech words are shown only with "what people said". |
 | `people.compare` | Nothing: the rules, as `people.list` has them. |
 | `people.add` | With a role, a new name gets the rights of that role at each room, once a voice is tied to it there. Asks when that is more. |
-| `people.change` | The style is an instruction to the chat model in every turn of that person. Asks. A role brings all its rights. Asks. |
+| `people.change` | The style is an instruction to the chat model in every turn of that person. Asks. A role brings all its rights. Asks. Private speech words are recognition hints only, never read aloud and never sent online without choosing that host for hearing. |
 | `people.set_right` | Can open locks and doors by voice for somebody. Asks. Can take every right from everybody, without asking. |
 | `people.remove` | They count as unknown from then on, and lose their preferences. Asks. |
 | `people.forget_voice` | Cannot be undone; they have to be introduced again. Asks. |
@@ -166,7 +166,8 @@ the others need their group. "Asks" means that the first call only gives a quest
 | `activity.unmark` | Removes a note of the owner too. Not in the history. |
 | `devices.list` | Tells which locks, doors, alarms and cameras there are. |
 | `devices.show` | Offering a device lets everybody with the right switch it. Asks. Hiding does not. |
-| `settings.show` | Tells the folder on the computer and what is waiting. |
+| `settings.show` | Tells the folder on the computer, the household's speech recognition words, and what is waiting. |
+| `settings.set_words` | Changes the household's shared words for speech recognition. Asks when adding words. Recognition hints only; never sent online without choosing that host for hearing. |
 | `settings.checks` | As `overview.show`; and whether other users of the computer can read the files. |
 | `settings.set_basics` | A wait of one second makes most answers fail. Children in the question game: asks. |
 | `settings.restarted` | Clears "waiting for a restart", although nothing was restarted. |

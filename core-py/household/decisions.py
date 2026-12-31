@@ -30,7 +30,7 @@ T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
-    "skill_choice", "carried_yes",
+    "skill_choice", "carried_yes", "stt_hints",
 ]
 
 
@@ -141,6 +141,25 @@ class ModelRouteOutcome:
     viewer_local: bool
     prompt_is_hosted: bool
     private_warning_kind: str
+
+
+@dataclass(frozen=True)
+class SttHintsFacts:
+    """Plain input facts for the ``stt_hints`` decision."""
+
+    on_house_network: bool
+    private_room: bool
+    has_private_words: bool
+    stt_host: str
+
+
+@dataclass(frozen=True)
+class SttHintsOutcome:
+    """Plain output of the ``stt_hints`` decision."""
+
+    send_household: bool
+    send_names: bool
+    send_private: bool
 
 
 @dataclass(frozen=True)
@@ -636,15 +655,34 @@ def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutc
     )
 
 
+def _decide_stt_hints(facts: SttHintsFacts) -> DecisionResult[SttHintsOutcome]:
+    """Built-in rule: local STT gets shared words, settings names, and private words only in a private room;
+    hosted STT gets nothing until household policy explicitly chooses that host for hearing."""
+    if not facts.on_house_network:
+        return DecisionResult(
+            DecisionStatus.DECIDED,
+            SttHintsOutcome(send_household=False, send_names=False, send_private=False),
+        )
+    return DecisionResult(
+        DecisionStatus.DECIDED,
+        SttHintsOutcome(
+            send_household=True,
+            send_names=True,
+            send_private=facts.private_room and facts.has_private_words,
+        ),
+    )
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
-                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts)
+                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts | SttHintsFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
                    | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult]
-                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome])
+                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome]
+                   | DecisionResult[SttHintsOutcome])
 
 
 @overload
@@ -677,6 +715,8 @@ def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResu
 def decide(name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
 @overload
 def decide(name: Literal["carried_yes"], facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]: ...
+@overload
+def decide(name: Literal["stt_hints"], facts: SttHintsFacts) -> DecisionResult[SttHintsOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -730,5 +770,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, CarriedYesFacts):
                 raise TypeError(f"carried_yes requires CarriedYesFacts, got {type(facts).__name__}")
             return _decide_carried_yes(facts)
+        case "stt_hints":
+            if not isinstance(facts, SttHintsFacts):
+                raise TypeError(f"stt_hints requires SttHintsFacts, got {type(facts).__name__}")
+            return _decide_stt_hints(facts)
         case _:
             assert_never(name)

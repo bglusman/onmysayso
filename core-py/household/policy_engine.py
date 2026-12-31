@@ -19,7 +19,7 @@ from household.decisions import (
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
     ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind,
-    SkillChoiceFacts, SkillChoiceOutcome, TurnAccessFacts, TurnAccessOutcome,
+    SkillChoiceFacts, SkillChoiceOutcome, SttHintsFacts, SttHintsOutcome, TurnAccessFacts, TurnAccessOutcome,
     UnsureWakeFacts, UnsureWakeResult,
     decide, decide_model_route, unwrap_decision,
 )
@@ -254,6 +254,11 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
     "unsure_wake": _schema(UnsureWakeFacts, None, lambda _: "silent", {"mode": _UNSURE_WAKE_MODES}),
     "skill_choice": _schema(SkillChoiceFacts, SkillChoiceOutcome, lambda _: SkillChoiceOutcome(choice="ask")),
     "carried_yes": _schema(CarriedYesFacts, CarriedYesOutcome, lambda _: CarriedYesOutcome(allow=False)),
+    "stt_hints": _schema(
+        SttHintsFacts,
+        SttHintsOutcome,
+        lambda _: SttHintsOutcome(send_household=False, send_names=False, send_private=False),
+    ),
 }
 
 

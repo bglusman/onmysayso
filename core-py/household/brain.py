@@ -77,7 +77,7 @@ from household.config import (
 )
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
-    MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
+    MemoryVisibilityFacts, OpenQuestionFacts, SttHintsFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
@@ -104,6 +104,8 @@ from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe
 from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, offer_tier, overlap_report
 from household.skill_router import (
     ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_pending_offers, run_routed_skill)
+from onmysayso_client.settings import on_house_network
+from onmysayso_voice.stt_hints import clean_words
 from onmysayso_voice.transport.reply_budget import is_continue, last_question, plain_question
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
@@ -1736,6 +1738,12 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
+        self._household_words: tuple[str, ...] = cfg.words
+        n_private = sum(1 for p in cfg.people.values() if p.words)
+        if self._household_words or n_private:
+            log.info("stt hints: %d household word(s), %d person(s) with private words", len(self._household_words), n_private)
+        else:
+            log.info("stt hints: none configured (automatic settings names still offered on local speech servers)")
         self._roster: Roster | None = None
         self._zone_registry: ZoneRegistry | None = None
         self._zone_policies: dict[str, MemoryPolicy] = {}
@@ -2055,6 +2063,54 @@ class HouseholdBrain:
 
     def smoke_router_feature(self) -> str | None:
         return self._router_smoke_tag or None
+
+    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None) -> tuple[list[str], list[str]]:
+        """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
+
+        ``private_room`` comes strictly from the core's device records (never a client claim).
+        When ``stt_host`` is absent, ``on_house_network`` is False so the built-in rule sends nothing.
+        Hints are never read aloud, never logged, and never affect identity or authority.
+        """
+        rec = self._records.get(device_id)
+        person: str | None = None
+        private_room = False
+        if rec is not None:
+            if not rec.gateway and rec.user is not None:
+                private_room, person = True, rec.user
+            elif rec.gateway and len(rec.attested_accounts) == 1:
+                only = next(iter(rec.attested_accounts.values()))
+                if only.ceiling != "unknown":
+                    private_room, person = True, only.person
+        person_words = self._people[person].words if private_room and person and person in self._people else ()
+        host = stt_host.strip() if isinstance(stt_host, str) else ""
+        local = bool(host) and on_house_network(f"http://{host}")
+        outcome = unwrap_decision(self._policy.decide(
+            "stt_hints",
+            SttHintsFacts(
+                on_house_network=local,
+                private_room=private_room,
+                has_private_words=bool(person_words),
+                stt_host=host,
+            ),
+        ))
+        names: list[str] = []
+        terms: list[str] = []
+        if outcome.send_names:
+            seen_people: list[str] = []
+            for d in self._cfg.devices:
+                if d.user:
+                    seen_people.append(d.user)
+                for spec in d.attested_accounts.values():
+                    if spec.ceiling != "unknown":
+                        seen_people.append(spec.person)
+            names.extend(seen_people)
+            if room and not room.startswith(("!", "#")):
+                names.append(room)
+        if outcome.send_household:
+            terms.extend(self._household_words)
+        if outcome.send_private and person_words:
+            terms.extend(person_words)
+        return list(clean_words(names)), list(clean_words(terms))
 
     def _init_zones(
         self, mem_cfg: MemoryConfig

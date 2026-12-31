@@ -264,6 +264,11 @@ class Connection:
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
         )
+        hints_fn = getattr(self.cfg.brain, "stt_hints_for", None)
+        stt_names, stt_terms = (
+            hints_fn(dev.device_id, room=self.room, stt_host=hello.stt_host)
+            if callable(hints_fn) else ([], [])
+        )
         await self.send_msg(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
@@ -273,7 +278,9 @@ class Connection:
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,
-            version=self.cfg.version))
+            version=self.cfg.version,
+            stt_names=stt_names or None,
+            stt_terms=stt_terms or None))
         if self.cfg.brain is not None:
             self._brain_connected = True
             if hasattr(self.cfg.brain, "on_connect"):

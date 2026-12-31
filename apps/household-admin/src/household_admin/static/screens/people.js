@@ -67,6 +67,7 @@ function person(p, own, go) {
   const never = p.rights.filter((r) => !shown.includes(r));
   const risky = shown.filter((r) => r.sensitive);
   const style = area({ value: p.style, maxlength: "1000", placeholder: "Short answers, please. No jokes before coffee." });
+  const words = area({ rows: "3", value: (p.words || []).join("\n"), placeholder: "One word or phrase per line" });
   return [
     stage("plain", p.name, h("p.lead", {}, `${p.roles.map((r) => ROLE[r]).join(" or ")}. Speaks at ${list(p.where.map((w) => w.name))}.`), h("p.back", {}, h("a", { href: "/people" }, "← Everybody"))),
     own && ownRule(),
@@ -77,6 +78,8 @@ function person(p, own, go) {
       toggle("Asks what they think before it tells them", p.ask_first, (on) => set({ ask_first: on }), { key: "ask first", tone: "hush", why: "Good for homework. They can say “just tell me”." }),
       p.role === "child" && toggle("Remembers what they say, for them alone", p.remember, (on) => set({ remember: on }), { key: "remember" }),
       h("p.small", {}, "A greeting of their own is planned; the assistant cannot do that yet.")),
+    part("Their own words (private)", { note: "One word or phrase per line. Given as hints to speech recognition only on a device or room used by this person alone. Never read aloud, never sent online unless you choose that service for hearing, and never changes who somebody is taken for or what they may do." },
+      form([field("Private words", words)], () => set({ words: words.value.split("\n").map((w) => w.trim()).filter(Boolean) }))),
     part("Their voice", {}, p.voices.length ? h("ul.plain-list", {}, p.voices.map((v) => h("li", {}, chip("yes", "Saved"), h("p", {}, `at ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}`), button("Delete this voice", () => change("people.forget_voice", { satellite: v.satellite, voice: v.voice }), { kind: "danger", key: `voice ${v.satellite}`, about: `${p.name}, ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}` }))))
       : h("p", {}, p.voice === "not_known" ? "The voices are kept on the satellites, and this page cannot see them from here." : p.to_meet ? `Not introduced yet. An adult it knows can say “Meet ${p.name}”. ${p.name} is asked too, and then its voice is learned.` : "No voice is saved. Voices are learned at the satellite.")),
     part("Goodbye", {}, button(`Remove ${p.name}`, async () => { if (await change("people.remove", { name: p.name })) go("/people"); }, { kind: "danger", key: "remove" }))),

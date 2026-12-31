@@ -29,6 +29,7 @@ from onmysayso_tools.announce import AnnounceConfig
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS
 from onmysayso_tools.media import MediaConfig, parse_tv
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_voice.stt_hints import clean_words
 from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
@@ -834,6 +835,7 @@ class PersonStyle:
     style: str = ""  # added to the model's instructions, in the household's own words
     ask_first: bool = False  # ask what they think before telling them, until they turn it off for a while
     memory: bool = False  # for a child, whose profile has none: remember what they say, for them alone
+    words: tuple[str, ...] = ()  # private recognition-hint words for this person (never read aloud, never authority)
 
 
 @dataclass(frozen=True)
@@ -959,6 +961,7 @@ class HouseholdConfig:
     programs: ProgramsConfig | None = None
     language: str | None = "English"  # the language of every reply; None = answer in the language of the question
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
+    words: tuple[str, ...] = ()  # household recognition-hint words (never read aloud, never authority)
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
@@ -1309,6 +1312,14 @@ def _parse_language(raw: Any) -> str | None:
     return raw.strip()
 
 
+def _parse_words(raw: Any, *, name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{name} must be a list of strings")
+    return clean_words(raw)
+
+
 def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     if raw is None:
         return {}
@@ -1320,7 +1331,7 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
             raise ValueError(f"people: {name!r} is not the person of any device or attested account")
         if not isinstance(spec, dict):
             raise ValueError(f"people.{name} must be an object")
-        if extra := set(spec) - {"style", "ask_first", "memory"}:
+        if extra := set(spec) - {"style", "ask_first", "memory", "words"}:
             raise ValueError(f"people.{name}: unknown key(s): {sorted(extra)}")
         style, ask_first = spec.get("style", ""), spec.get("ask_first", False)
         if not isinstance(style, str) or len(style) > 1000:
@@ -1329,7 +1340,8 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
             raise ValueError(f"people.{name}.ask_first must be boolean")
         if not isinstance(memory := spec.get("memory", False), bool):
             raise ValueError(f"people.{name}.memory must be boolean")
-        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first, memory=memory)
+        words = _parse_words(spec.get("words"), name=f"people.{name}.words")
+        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first, memory=memory, words=words)
     return out
 
 
@@ -1470,6 +1482,7 @@ def parse_config(
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
+    words = _parse_words(raw.get("words"), name="words")
     mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
@@ -1519,6 +1532,7 @@ def parse_config(
         wait_line_after_s=wait_line_after_s,
         language=language,
         people=people,
+        words=words,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,

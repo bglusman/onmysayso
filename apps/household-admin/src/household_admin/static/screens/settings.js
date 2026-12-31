@@ -46,6 +46,7 @@ export function view(data, { go }) {
     stage(stageTone, stageTitle, [applyBody].flat(Infinity).filter(Boolean)),
     h("div.pack", {}, part("Checks", {}, h("ul.services", {}, checks.checks.map((c) => h("li", {}, h("b", {}, c.title), chip(tone(c.state), STATE[c.state]), h("span", {}, c.says, " ", c.next && h("b", {}, c.next))))))),
     basics(show),
+    ownWords(show),
     look(),
     backups(data.backups),
     apps(data.apps),
@@ -53,6 +54,12 @@ export function view(data, { go }) {
     part("The files themselves", { note: "Everything on these pages ends up in a draft settings file, and one for each satellite. You can also edit them as text. Nothing is saved that the assistant would not start with." }, h("div.actions", {}, goto("Open the settings file", "/settings/file"), goto("Everything that changed", "/history"))),
     part("About", {}, h("dl.summary", {}, h("dt", {}, "Version"), h("dd", {}, show.version || "not known"), h("dt", {}, "Draft settings are in"), h("dd", {}, h("code", {}, show.folder)), h("dt", {}, "In use"), h("dd", {}, apply.state === "in_use" ? (apply.in_use_since ? `Since ${clock(apply.in_use_since)}` : "Yes") : "Not yet — apply and restart the assistant"), h("dt", {}, "Time zone"), h("dd", {}, show.time_zone, show.time_zone_note && h("small", {}, ` ${show.time_zone_note}`)), h("dt", {}, "Weather data"), h("dd", {}, "When Open-Meteo is used: ", "Weather data by Open-Meteo.com", " (CC BY 4.0)."), h("dt", {}, "Connection"), h("dd", {}, location.protocol === "https:" ? "Encrypted (HTTPS)." : "Plain HTTP. Anyone on your home network who watches traffic can read your password, session cookie, tokens, and settings."), h("dt", {}, "For programs"), h("dd", {}, h("a", { href: "/api/v1/openapi.json", target: "_blank", rel: "noopener" }, "Description of the API")))),
   ];
+}
+
+function ownWords(show) {
+  const words = area({ rows: "4", value: (show.words || []).join("\n"), placeholder: "Pumpernickel\nSunroom\nNocturnes" });
+  return part("Own words and names", { note: "Pet names, rooms, playlists and unusual words, one per line. Sent as hints to your speech-to-text server on your home network, never online unless you choose that service for hearing under Behaviour. Never read aloud, and never changes who somebody is taken for." },
+    form([field("Words for the whole house", words)], () => change("settings.set_words", { words: words.value.split("\n").map((w) => w.trim()).filter(Boolean) })));
 }
 
 function look() {

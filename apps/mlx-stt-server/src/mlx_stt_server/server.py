@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import logging
+import re
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from wyoming.asr import Transcribe as TranscribeEvent
 from wyoming.asr import Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
 from wyoming.error import Error
@@ -31,7 +34,35 @@ DEFAULT_MODEL = "mlx-community/cohere-transcribe-2.0-8bit"
 RATE = 16000
 MAX_SECONDS = 120  # a client that never stops sending must not fill the memory
 
-Transcribe = Callable[[NDArray[np.float32]], str]
+Transcribe = Callable[[NDArray[np.float32], tuple[str, ...]], str]
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+_SPACE = re.compile(r"\s+")
+
+
+def _clean_hints(words: Iterable[Any]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in words:
+        if not isinstance(raw, str):
+            continue
+        word = _SPACE.sub(" ", _CONTROL.sub(" ", raw)).strip()
+        if not word or (key := word.casefold()) in seen:
+            continue
+        seen.add(key)
+        out.append(word)
+    return tuple(out)
+
+
+def extract_hints(event: TranscribeEvent) -> tuple[str, ...]:
+    """Pull hint words from a Wyoming ``Transcribe`` event (names first, then terms, else ``context.initial_prompt``)."""
+    direct = _clean_hints([*(event.transcript_names or ()), *(event.transcript_terms or ())])
+    if direct:
+        return direct
+    raw_prompt = (event.context or {}).get("initial_prompt")
+    if isinstance(raw_prompt, str):
+        return _clean_hints(part.rstrip(".") for part in raw_prompt.split(","))
+    return ()
 
 
 def load_mlx(model: str, language: str) -> Transcribe:
@@ -40,7 +71,23 @@ def load_mlx(model: str, language: str) -> Transcribe:
     from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports]
 
     loaded = load_model(model)
-    return lambda audio: str(loaded.generate(mx.array(audio), language=language).text).strip()
+    params = inspect.signature(loaded.generate).parameters
+    if "hotwords" in params:
+        log.info("model %s accepts word hints via hotwords", model)
+        return lambda audio, hints=(): str(
+            loaded.generate(mx.array(audio), language=language, hotwords=list(hints) or None).text
+        ).strip()
+    if "initial_prompt" in params:
+        log.info("model %s accepts word hints via initial_prompt", model)
+        return lambda audio, hints=(): str(
+            loaded.generate(
+                mx.array(audio),
+                language=language,
+                initial_prompt=(", ".join(hints) + ".") if hints else None,
+            ).text
+        ).strip()
+    log.info("model %s does not accept word hints; ignoring them", model)
+    return lambda audio, _hints=(): str(loaded.generate(mx.array(audio), language=language).text).strip()
 
 
 class Recognizer:
@@ -51,14 +98,14 @@ class Recognizer:
         self._load = load
         self._model: Transcribe | None = None
 
-    def _run(self, audio: NDArray[np.float32]) -> str:
+    def _run(self, audio: NDArray[np.float32], hints: tuple[str, ...]) -> str:
         if self._model is None:
             self._model = self._load()
-        return self._model(audio)
+        return self._model(audio, hints)
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes, hints: tuple[str, ...] = ()) -> str:
         audio = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768.0
-        return await asyncio.get_running_loop().run_in_executor(self._thread, self._run, audio)
+        return await asyncio.get_running_loop().run_in_executor(self._thread, self._run, audio, hints)
 
 
 def build_info(model: str, language: str) -> Info:
@@ -78,39 +125,45 @@ class SttHandler(AsyncEventHandler):
     def _reset(self) -> None:
         self.audio = bytearray()
         self.too_long = False
+        self.hints: tuple[str, ...] = ()
         self.converter = AudioChunkConverter(rate=RATE, width=2, channels=1)
 
     async def handle_event(self, event: Event) -> bool:
         if Describe.is_type(event.type):
             await self.write_event(self.info.event())
+        elif TranscribeEvent.is_type(event.type):
+            # Hints are taken for this utterance only; the client still cannot change the server's language.
+            self.hints = extract_hints(TranscribeEvent.from_event(event))
         elif AudioStart.is_type(event.type):
+            hints = self.hints
             self._reset()
+            self.hints = hints
         elif AudioChunk.is_type(event.type):
             self.audio += self.converter.convert(AudioChunk.from_event(event)).audio
             if self.too_long or len(self.audio) > MAX_SECONDS * RATE * 2:
                 self.too_long = True  # the rest is read and dropped: to hang up now could lose the error on its way
                 self.audio.clear()
         elif AudioStop.is_type(event.type):
-            pcm, too_long = bytes(self.audio), self.too_long
+            pcm, too_long, hints = bytes(self.audio), self.too_long, self.hints
             self._reset()
             if too_long:
                 await self.write_event(Error(text=f"more than {MAX_SECONDS} seconds of audio", code="too-long").event())
                 return False
-            return await self.answer(pcm)
+            return await self.answer(pcm, hints)
         return True  # everything else, also a language the client asks for, is not for this server to act on
 
-    async def answer(self, pcm: bytes) -> bool:
+    async def answer(self, pcm: bytes, hints: tuple[str, ...] = ()) -> bool:
         """Send the words. False ends the connection: after an error, a client would otherwise wait for words until its time is up."""
         began = time.perf_counter()
         try:
-            text = await self.recognizer.transcribe(pcm) if pcm else ""
+            text = await self.recognizer.transcribe(pcm, hints) if pcm else ""
         except Exception as e:  # noqa: BLE001 - any failure of the model: tell the client instead of dropping the connection
             # Where it failed, not the message: that one is the model's, and could hold what was said.
             log.error("transcription failed: %s\n%s", type(e).__name__, "".join(traceback.format_tb(e.__traceback__)))
             await self.write_event(Error(text=f"transcription failed: {type(e).__name__}", code="transcription-failed").event())
             return False
-        # Never the words: they are what people said at home.
-        log.info("%.1f s of audio in %.0f ms, %d characters", len(pcm) / 2 / RATE, (time.perf_counter() - began) * 1000, len(text))
+        # Never the words or hints: they are what people said or listed at home.
+        log.info("%.1f s of audio in %.0f ms, %d characters, %d hints", len(pcm) / 2 / RATE, (time.perf_counter() - began) * 1000, len(text), len(hints))
         await self.write_event(Transcript(text=text).event())
         return True
 

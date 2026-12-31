@@ -119,7 +119,10 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         token = secret(cfg.core.token_env, environ)
         if token is None:
             raise ConfigError(f"set {cfg.core.token_env} in the environment (the core gateway device token)")
-        brain: Any = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ))
+        hint_cb = getattr(stt, "set_hints", None)
+        brain: Any = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ),
+                               stt_host=cfg.stt.host,
+                               on_stt_hints=hint_cb if callable(hint_cb) else None)
         person_picker: Any | None = None
         if cfg.people is not None:
             person_picker, brain = build_people_wiring(

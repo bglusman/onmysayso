@@ -142,9 +142,15 @@ class _CoreClient:
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
         version: BuildVersion | None = None,
+        stt_host: str | None = None,
+        on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._version = version if version is not None else read_version()
+        self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
+        self._on_stt_hints = on_stt_hints
+        self.stt_names: tuple[str, ...] = ()
+        self.stt_terms: tuple[str, ...] = ()
         self.core_version: BuildVersion | None = None
         self._stream_player = stream_player
         self._stream_url_play = stream_url_play
@@ -260,7 +266,7 @@ class _CoreClient:
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
-                            version=self._version)
+                            version=self._version, stt_host=self._stt_host)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -309,6 +315,11 @@ class _CoreClient:
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
             )
+            raw_names, raw_terms = data.get("stt_names"), data.get("stt_terms")
+            self.stt_names = tuple(x for x in raw_names if isinstance(x, str)) if isinstance(raw_names, list) else ()
+            self.stt_terms = tuple(x for x in raw_terms if isinstance(x, str)) if isinstance(raw_terms, list) else ()
+            if self._on_stt_hints is not None:
+                self._on_stt_hints(self.stt_names, self.stt_terms)
             if self.on_connected is not None:
                 self.on_connected()
 
@@ -918,6 +929,8 @@ class CoreBrain:
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
         version: BuildVersion | None = None,
+        stt_host: str | None = None,
+        on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -925,6 +938,10 @@ class CoreBrain:
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
         self._version = version if version is not None else read_version()
+        self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
+        self._on_stt_hints = on_stt_hints
+        self.stt_names: tuple[str, ...] = ()
+        self.stt_terms: tuple[str, ...] = ()
         self.core_version: BuildVersion | None = None
         self._records_all = records_all
         self._smoke, self._in_house = smoke, in_house
@@ -1042,6 +1059,8 @@ class CoreBrain:
                 stream_url_play=self._stream_url_play,
                 stream_url_control=self._stream_url_control,
                 version=self._version,
+                stt_host=self._stt_host,
+                on_stt_hints=self._on_stt_hints,
             )
             self._clients[account_key] = client
 
@@ -1051,6 +1070,8 @@ class CoreBrain:
                 self.announce_ha_only = client.announce_ha_only
                 self.router_features = client.router_features
                 self.core_version = client.core_version
+                self.stt_names = client.stt_names
+                self.stt_terms = client.stt_terms
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink

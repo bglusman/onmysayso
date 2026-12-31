@@ -6,6 +6,8 @@ import json
 import time
 from typing import Any
 
+from onmysayso_voice.stt_hints import clean_words
+
 from household_admin import live
 from household_admin.engine import Context
 from household_admin.files import HIDDEN, hide, hide_toml, set_toml, unhide, unhide_toml
@@ -34,17 +36,28 @@ def waiting(ctx: Context, *, apply_state: dict[str, Any] | None = None) -> dict[
     return {"core": core, "satellites": [{"id": i, "name": satellite_name(labels, i), "since": t} for i, t in now["satellites"].items()], "how": ctx.live.gaps().get("restart", "")}
 
 
-@registry.read("settings.show", "Shows language, waiting times, time zone, version, apply state, and what waits for a restart.",
-               gives=thing({"language": maybe(STR), "longest_wait_s": number(), "one_moment_after_s": number(), "children_games": flag(), "time_zone": STR, "time_zone_note": STR, "version": STR,
+@registry.read("settings.show", "Shows language, waiting times, own words, time zone, version, apply state, and what waits for a restart.",
+               gives=thing({"language": maybe(STR), "longest_wait_s": number(), "one_moment_after_s": number(), "children_games": flag(), "words": listing(STR), "time_zone": STR, "time_zone_note": STR, "version": STR,
                             "demo": flag(), "folder": STR, "problem": STR, "unseen_keys": listing(STR), "waiting": _WAITING, "apply": _APPLY}))
 def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     now = ctx.ws.current()
     h = now.draft.household
     apply_state = ctx.live.apply_status()
     return {"language": h.get("language", "English"), "longest_wait_s": h.get("turn_deadline_s", 3.0), "one_moment_after_s": h.get("wait_line_after_s", 1.0),
-            "children_games": bool(h.get("questions_allow_children", False)), "time_zone": time.strftime("%Z"), "time_zone_note": ctx.live.gaps().get("time_zone", ""), "version": live.version(),
+            "children_games": bool(h.get("questions_allow_children", False)), "words": list(h.get("words") or []), "time_zone": time.strftime("%Z"), "time_zone_note": ctx.live.gaps().get("time_zone", ""), "version": live.version(),
             "demo": ctx.live.demo, "folder": "a made-up household" if ctx.live.demo else str(ctx.ws.root), "problem": now.problem, "unseen_keys": list(now.unseen_keys), "waiting": waiting(ctx, apply_state=apply_state),
             "apply": apply_state}
+
+
+@registry.edit("settings.set_words", "Sets the household's own words and names for speech recognition.", needs=("words",),
+               takes={"words": listing(text("a word or short phrase", longest=120), most=1000)})
+def set_words(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
+    cleaned = list(clean_words(args["words"]))
+    if cleaned:
+        draft.household["words"] = cleaned
+    else:
+        draft.household.pop("words", None)
+    return f"Save {len(cleaned)} household word(s) for speech recognition" if cleaned else "Clear household words for speech recognition"
 
 
 @registry.edit("settings.set_basics", "Changes the language of the answers, how long it may take, and whether children may play the question game.", needs=(), takes={

@@ -419,3 +419,35 @@ def test_weather_context_private_blocks_open_meteo_in_core_dispatch(monkeypatch)
     out = dispatch_tool("weather", {"day": "now"}, ctx, decision=dec)
     assert seen == []
     assert out == PRIVATE_WEATHER_MESSAGE
+
+
+@pytest.mark.parametrize("on_house,private_room,has_private", [
+    (False, False, False),
+    (False, True, True),
+    (True, False, False),
+    (True, False, True),
+    (True, True, False),
+    (True, True, True),
+])
+def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_private):
+    """Built-in stt_hints never sends any hint list to a hosted STT host and never sends private words on a shared room."""
+    from pathlib import Path
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.decisions import SttHintsFacts, SttHintsOutcome, decide, unwrap_decision
+
+    host = "speech.local" if on_house else "stt.example.com"
+    out = unwrap_decision(decide("stt_hints", SttHintsFacts(
+        on_house_network=on_house,
+        private_room=private_room,
+        has_private_words=has_private,
+        stt_host=host,
+    )))
+    assert out == SttHintsOutcome(
+        send_household=on_house,
+        send_names=on_house,
+        send_private=on_house and private_room and has_private,
+    )

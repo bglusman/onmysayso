@@ -6,7 +6,7 @@ The Wyoming exchange itself is ``onmysayso_client.wyoming_client``. It is not st
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -36,10 +36,16 @@ def to_wire_pcm(frame: rtc.AudioFrame) -> bytes:
 
 class WyomingSTT(stt.STT):
     def __init__(self, host: str, port: int, *, language: str = "en", timeout: float = 30.0,
+                 names: Sequence[str] = (), terms: Sequence[str] = (),
                  client_factory: Callable[[str, int], Any] = AsyncTcpClient) -> None:
         super().__init__(capabilities=stt.STTCapabilities(streaming=False, interim_results=False))
         self._language = language
-        self._client = WyomingTranscriber(host, port, language=language, timeout=timeout, client_factory=client_factory)
+        self._client = WyomingTranscriber(host, port, language=language, timeout=timeout,
+                                          names=names, terms=terms, client_factory=client_factory)
+
+    def set_hints(self, names: Sequence[str] = (), terms: Sequence[str] = ()) -> None:
+        """Replace recognition bias hints (names take priority over terms). Never logged."""
+        self._client.set_hints(names, terms)
 
     @property
     def model(self) -> str:

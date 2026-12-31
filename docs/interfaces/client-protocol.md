@@ -86,6 +86,9 @@ client                                   server
   Informational only: the core keeps what it last heard per device in memory and logs one line when it differs from its
   own. Nothing is spoken, nothing is blocked, and no version is sent to any other service. An older peer that omits it
   works as before.
+- `stt_host`: optional ASCII hostname or IP address of the satellite's speech-to-text server (no port, path, query or
+  credentials). Used only to evaluate the `stt_hints` policy decision when choosing which recognition hints to return
+  in `hello.ok`. When omitted, the built-in rule treats the server as not on the house network and returns no hints.
 
 ### `turn.start`
 
@@ -270,6 +273,10 @@ connection both are false.
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
+- `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending
+  recognition-bias hints to the client's `stt_host`. `stt_names` carries settings names (people and room); `stt_terms`
+  carries the household word list and, only on a device or room belonging to one person, that person's private words.
+  Hints never affect identity, authority or spoken replies. Omitted when empty.
 
 ### `mode`
 

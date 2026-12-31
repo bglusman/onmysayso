@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Any
 
+from onmysayso_voice.stt_hints import clean_words, hint_prompt
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.client import AsyncTcpClient
@@ -32,9 +33,17 @@ class WyomingError(ConnectionError):
 
 class WyomingTranscriber:
     def __init__(self, host: str, port: int, *, language: str = "en", timeout: float = 30.0,
+                 names: Sequence[str] = (), terms: Sequence[str] = (),
                  client_factory: Callable[[str, int], Any] = AsyncTcpClient) -> None:
         self._host, self._port, self._language, self._timeout = host, port, language, timeout
         self._client_factory = client_factory
+        self._names: tuple[str, ...] = clean_words(names)
+        self._terms: tuple[str, ...] = clean_words(terms)
+
+    def set_hints(self, names: Sequence[str] = (), terms: Sequence[str] = ()) -> None:
+        """Replace recognition bias hints (names take priority over terms). Never logged."""
+        self._names = clean_words(names)
+        self._terms = clean_words(terms)
 
     async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         """16 kHz mono 16-bit PCM -> text, bounded by the timeout."""
@@ -44,9 +53,20 @@ class WyomingTranscriber:
             raise WyomingError(f"Wyoming STT {self._host}:{self._port} failed: {type(e).__name__}") from e
 
     async def _transcribe(self, pcm: bytes, language: str) -> str:
+        names, terms = self._names, self._terms
+        if names or terms:
+            prompt = hint_prompt((*names, *terms))
+            event = Transcribe(
+                language=language,
+                transcript_names=list(names) or None,
+                transcript_terms=list(terms) or None,
+                context={"initial_prompt": prompt} if prompt else None,
+            ).event()
+        else:
+            event = Transcribe(language=language).event()
         client = self._client_factory(self._host, self._port)
         async with client:
-            await client.write_event(Transcribe(language=language).event())
+            await client.write_event(event)
             await client.write_event(AudioStart(rate=WIRE_RATE, width=WIRE_WIDTH, channels=WIRE_CHANNELS).event())
             step = CHUNK_SAMPLES * WIRE_WIDTH
             for i in range(0, len(pcm), step):
