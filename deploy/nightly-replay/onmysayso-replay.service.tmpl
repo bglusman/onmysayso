@@ -1,0 +1,19 @@
+[Unit]
+Description=On My Say-So nightly local scene replay (in-process house only)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=${app_dir}
+Environment=HOME=${state_dir}
+ExecStart=${app_dir}/.venv/bin/python -m evals.simhouse.moments run --state-dir ${state_dir} --mode ${mode} --config ${replay_config}
+# Hardening: no house secrets file loaded, read-only system, private /tmp, no new privileges.
+DynamicUser=yes
+StateDirectory=onmysayso
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
