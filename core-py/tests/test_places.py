@@ -980,7 +980,7 @@ def test_admin_accepts_places_config_without_top_level_ha(tmp_path: Path) -> Non
         ws=ws,
         caller=SimpleNamespace(owner=True, words=True),
         live=SimpleNamespace(
-            satellites=lambda ids: {i: {"state": "offline", "says": "", "playing": "", "last_seen": None, "muted": None} for i in ids},
+            satellites=lambda ids: {i: {"state": "offline", "says": "", "playing": "", "last_seen": None, "muted": None, "version_state": "unknown", "version_says": "not known"} for i in ids},
             gaps=lambda: {},
             stored=lambda: [],
             services=lambda: [],
