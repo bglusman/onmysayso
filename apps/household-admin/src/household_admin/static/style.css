@@ -349,7 +349,7 @@ body:has(.toast) main { padding-bottom: calc(190px + env(safe-area-inset-bottom)
   .side { display: grid; gap: 1px; margin-top: 12px; margin-left: -12px; }
   .side a { font: 800 var(--size-menu)/1.1 var(--big); text-decoration: none; display: flex; align-items: center; min-height: var(--control); padding: 4px 12px 5px; border-radius: 13px 13px 13px 0; }
   .side a:hover { background: var(--sunk); }
-  .side [aria-current] { background: var(--ink); color: var(--paper); }
+  .side [aria-current], .side [aria-current]:hover { background: var(--ink); color: var(--paper); }
   .top-end { margin-top: auto; flex-direction: column; align-items: stretch; }
   .top-end .btn { display: inline-flex; }
   .top-end .density { display: flex; }

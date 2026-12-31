@@ -110,7 +110,10 @@ def test_every_screen_is_reached_by_the_menu(house: House, visit: Visit, size: t
             me.button("More").click()
             me.sheet.get_by_role("link", name=name, exact=True).click()
         else:
-            me.page.locator("nav:visible").get_by_role("link", name=name, exact=True).click()
+            link = me.page.locator("nav:visible").get_by_role("link", name=name, exact=True)
+            link.click()
+            if size != PHONE:  # the pointer still rests on it: the chosen entry stays readable then too
+                expect(link).to_have_css("background-color", me.page.evaluate("() => getComputedStyle(document.querySelector('main')).color"))
         me.here(path)
         expect(me.page.locator("main h1")).to_be_focused()
         assert "did not work" not in me.page.locator("main").inner_text()
