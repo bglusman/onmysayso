@@ -454,3 +454,39 @@ def test_core_modules_import_without_azure_or_crypto_extras(monkeypatch: pytest.
     for mod_name in targets:
         imported = importlib.import_module(mod_name)
         assert imported is not None
+
+
+def test_encrypted_storage_forget_by_id_and_words_only_deletes_selected_note() -> None:
+    pytest.importorskip("cryptography", reason="encryption is an extra: onmysayso-memory[crypto]; the whole workspace has it")
+    key = b"\x01" * 32
+    enc = EncryptedStorage(MemoryStorage(), AesGcmCipher(key))
+    id1 = enc.append(ev("dentist appointment Tuesday", person="alex", session="s1", ts=100.0))
+    id2 = enc.append(ev("dentist phone number 555", person="alex", session="s1", ts=200.0))
+    assert enc.tombstone(event_ids=[id1], person="alex", query="dentist") == 1
+    assert [e.text for e in enc.search("dentist", person="alex")] == ["dentist phone number 555"]
+    assert id2 is not None
+
+
+def test_azure_append_indexes_immediately_and_preserves_raw_transcript_and_visibility(tmp_path: Any) -> None:
+    fake = FakeContainerClient()
+    store = AzureBlobStorage(
+        "https://acme.blob.core.windows.net",
+        "onmysayso-memory",
+        "zones/work",
+        local_cache=tmp_path / "immediate.sqlite",
+        container_client_factory=lambda: fake,
+        writer_id="w1",
+    )
+    store.append(Event(
+        session_id="s1",
+        said_by="alex",
+        kind="utterance",
+        text="cleaned text",
+        raw_transcript="original spoken words",
+        visibility="household",
+        ts=1_700_000_000.0,
+    ))
+    rows = store.scan(person="alex")
+    assert len(rows) == 1
+    assert rows[0].raw_transcript == "original spoken words"
+    assert rows[0].visibility == "household"

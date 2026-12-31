@@ -399,7 +399,9 @@ def test_a_two_device_choice_survives_the_withdrawn_review() -> None:
     room = RoomQuestions(games, "g", "r", "alice", review_allowed=True)
     for text in ("Start a playtest game of questions", "I agree", "Two on separate devices"):
         room.command(text)
+    assert "alice" in games._get(("g", "r")).consent
     assert room.phase() == "consent" and room.keep_local()[1] and room.phase() == "lobby"
+    assert games._get(("g", "r")).consent == set()
 
 
 @pytest.mark.parametrize("answer", ["yes", "no"])
