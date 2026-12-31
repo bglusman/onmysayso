@@ -3,7 +3,8 @@
 Rules that CI enforces are not repeated here; `checks/` and `tests/` are the spec. Read the failing check, not prose.
 
 ## Gate
-- Run `./scripts/check` before every commit; it must pass. CI runs the same script.
+- Before a push, run `./scripts/check --impacted` (cheap checks plus impacted tests up to the time budget; partial).
+  The full `./scripts/check` run happens at GitHub and stays the gate; never push with a known failing test.
 
 ## Judgment calls (no check can make these for you)
 - Before retiring or replacing a path, list what it did in `tests/promises.toml` and show it passing on the new one.

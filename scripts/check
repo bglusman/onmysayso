@@ -6,6 +6,7 @@
 #   ./scripts/check --fast          # drop slow optional parts (gitleaks git-history scan); nothing mandatory
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
 #   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
+#   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
 #   ./scripts/check --counts-out F  # write JSON test counts for --part pytest:K/N or --part pytest-count
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,7 +16,7 @@ unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
 export PYTHONDONTWRITEBYTECODE=1
 
-fast=0 range="" lib="" part="" counts_out=""
+fast=0 range="" lib="" part="" counts_out="" impacted=0 base="" budget=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
@@ -26,7 +27,9 @@ while [ $# -gt 0 ]; do
     --part=*) part="${1#--part=}" ;;
     --counts-out) counts_out="${2:?--counts-out needs a file path}"; shift ;;
     --counts-out=*) counts_out="${1#--counts-out=}" ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --impacted) impacted=1; part="checks"; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then base="$2"; shift; fi ;;
+    --budget) budget="${2:?--budget needs seconds}"; shift ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -55,7 +58,7 @@ esac
 passed=()
 tree=""
 summary() { rc=$?; [ -n "$tree" ] && rm -rf "$tree"; echo; echo "== scripts/check summary"; for s in ${passed[@]+"${passed[@]}"}; do echo "ok   $s"; done
-  [ "$rc" -ne 0 ] && echo "FAIL ${current:-?} (exit $rc)"; [ "$rc" -eq 0 ] && echo "all passed"; exit "$rc"; }
+  [ "$rc" -ne 0 ] && echo "FAIL ${current:-?} (exit $rc)"; [ "$rc" -eq 0 ] && { [ "$impacted" -eq 1 ] && echo "impacted passed (partial: the full run happens at GitHub)" || echo "all passed"; }; exit "$rc"; }
 trap summary EXIT
 
 step() { current="$1"; shift; echo "== $current"; "$@"; passed+=("$current"); }
@@ -83,6 +86,10 @@ if [ -n "$lib" ]; then
 fi
 
 # Seconds each, and a third of failed CI runs were one of these: they go before anything slow.
+if [ "$impacted" -eq 1 ] && [ -z "$range" ]; then
+  base="${base:-$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)}"
+  [ "$(git rev-parse "$base")" = "$(git rev-parse HEAD)" ] || range="$base..HEAD"
+fi
 if [ -z "$part" ] || [ "$part" = "checks" ]; then
   if [ -n "$range" ]; then
     step "commit_messages $range" python3 -m checks.commit_messages "$range"
@@ -138,5 +145,8 @@ if [ -z "$part" ] || [ "$part" = "checks" ]; then
   else
     echo "== gitleaks not installed locally: skipped (CI runs it)"
   fi
+fi
+if [ "$impacted" -eq 1 ]; then
+  step "impacted tests" uv run python -m checks.impacted ${base:+--base "$base"} ${budget:+--budget "$budget"}
 fi
 current=""

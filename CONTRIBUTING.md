@@ -24,6 +24,7 @@ Python 3.12 and the `uv` version in `scripts/uv-pin.env`. Locally the whole gate
 unset UV_ENV_FILE
 uv sync --locked
 ./scripts/check                      # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check --impacted           # before a push: the cheap checks and the tests your change touches, about 3 minutes; the full run happens at GitHub
 ./scripts/check --part checks        # cheap checks only (lint, typing, privacy scan, gitleaks)
 ./scripts/check --part pytest:3/8    # one balanced shard of the root pytest suite
 ./scripts/check --lib onmysayso-voice    # one library alone
