@@ -245,3 +245,168 @@ process.stdout.write(JSON.stringify({{ afterFirst, during, after }}));
     assert got["afterFirst"] == {"offline": False, "backs": 1}
     assert got["during"] == {"offline": True, "backs": 1, "polling": True}
     assert got["after"] == {"offline": False, "backs": 2, "polling": False}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_density_defaults_to_compact_on_phone_and_keeps_choice() -> None:
+    ui_url = (STATIC / "ui.js").as_uri()
+    script = f"""
+const run = async (saved, matchesDesktop, throwStorage = false) => {{
+  const store = new Map(saved ? [["sayso-density", saved]] : []);
+  const dataset = {{}};
+  globalThis.localStorage = {{
+    getItem: (k) => {{ if (throwStorage) throw new Error("blocked"); return store.get(k) ?? null; }},
+    setItem: (k, v) => {{ if (throwStorage) throw new Error("blocked"); store.set(k, v); }},
+  }};
+  globalThis.matchMedia = () => ({{ matches: matchesDesktop, addEventListener() {{}} }});
+  const makeEl = (tag) => {{
+    const attrs = {{}};
+    const kids = [];
+    const handlers = {{}};
+    return {{
+      tagName: tag.toUpperCase(), attrs, kids, dataset: {{}},
+      setAttribute(k, v) {{ attrs[k] = String(v); }},
+      getAttribute(k) {{ return attrs[k] ?? null; }},
+      removeAttribute(k) {{ delete attrs[k]; }},
+      addEventListener(k, fn) {{ handlers[k] = fn; }},
+      append(...nodes) {{ kids.push(...nodes); }},
+      click() {{ handlers.click?.({{ currentTarget: this }}); }},
+      querySelectorAll(sel) {{
+        const out = [];
+        const walk = (n) => {{
+          if (!n || typeof n !== "object") return;
+          if (sel === "[data-density-choice]" && n.attrs?.["data-density-choice"]) out.push(n);
+          for (const c of n.kids || []) walk(c);
+        }};
+        walk(this);
+        return out;
+      }},
+      querySelector() {{ return null; }},
+    }};
+  }};
+  globalThis.document = {{
+    documentElement: {{ dataset }},
+    body: makeEl("body"),
+    createElement: makeEl,
+    createElementNS: (_ns, t) => makeEl(t),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  }};
+  const ui = await import({json.dumps(ui_url)} + "?t=" + Math.random());
+  const initial = ui.density();
+  ui.useDensity();
+  const applied = dataset.density;
+  const sw = ui.densitySwitch();
+  const buttons = sw.querySelectorAll("[data-density-choice]");
+  const initialPressed = buttons.map((b) => [b.attrs["data-density-choice"], b.attrs["aria-pressed"]]);
+  // Switching to Roomy updates dataset and saves in localStorage.
+  if (!saved && !matchesDesktop && !throwStorage) {{
+    buttons.find((b) => b.attrs["data-density-choice"] === "roomy").click();
+  }}
+  return {{ initial, applied, initialPressed, afterClick: dataset.density, stored: store.get("sayso-density") ?? null }};
+}};
+const phoneFresh = await run(null, false);
+const phoneRoomy = await run("roomy", false);
+const phoneCompact = await run("compact", false);
+const phonePrivate = await run(null, false, true);
+const desktopFresh = await run(null, true);
+const desktopRoomy = await run("roomy", true);
+process.stdout.write(JSON.stringify({{ phoneFresh, phoneRoomy, phoneCompact, phonePrivate, desktopFresh, desktopRoomy }}));
+"""
+    done = subprocess.run([NODE or "node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout)
+    assert got["phoneFresh"]["initial"] == "compact"
+    assert got["phoneFresh"]["applied"] == "compact"
+    assert got["phoneFresh"]["initialPressed"] == [["roomy", "false"], ["compact", "true"]]
+    assert got["phoneFresh"]["afterClick"] == "roomy"
+    assert got["phoneFresh"]["stored"] == "roomy"
+    assert got["phoneRoomy"]["initial"] == "roomy" and got["phoneRoomy"]["applied"] == "roomy"
+    assert got["phoneCompact"]["initial"] == "compact" and got["phoneCompact"]["applied"] == "compact"
+    assert got["phonePrivate"]["initial"] == "compact" and got["phonePrivate"]["applied"] == "compact"
+    assert got["desktopFresh"]["initial"] == "compact" and got["desktopFresh"]["applied"] == "compact"
+    assert got["desktopRoomy"]["initial"] == "roomy" and got["desktopRoomy"]["applied"] == "roomy"
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_models_speech_dialog_explains_remote_satellites_without_local_files() -> None:
+    models_url = (STATIC / "screens" / "models.js").as_uri()
+    script = f"""
+const makeEl = (tag) => {{
+  const attrs = {{}};
+  const kids = [];
+  const handlers = {{}};
+  const el = {{
+    tagName: tag.toUpperCase(), attrs, kids, dataset: {{}},
+    setAttribute(k, v) {{ attrs[k] = String(v); }},
+    getAttribute(k) {{ return attrs[k] ?? null; }},
+    removeAttribute(k) {{ delete attrs[k]; }},
+    addEventListener(k, fn) {{ handlers[k] = fn; }},
+    append(...nodes) {{ kids.push(...nodes); }},
+    click() {{ handlers.click?.({{ currentTarget: el }}); }},
+    focus() {{}},
+    showModal() {{ opened.push(el); }},
+    close() {{}},
+    remove() {{}},
+    querySelector(sel) {{
+      return sel === "h2" ? makeEl("h2") : null;
+    }},
+    querySelectorAll() {{ return []; }},
+  }};
+  return el;
+}};
+const opened = [];
+globalThis.window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+globalThis.localStorage = {{ getItem: () => null, setItem() {{}} }};
+globalThis.matchMedia = () => ({{ matches: false, addEventListener() {{}} }});
+globalThis.document = {{
+  documentElement: {{ dataset: {{}} }},
+  activeElement: null,
+  body: makeEl("body"),
+  createElement: makeEl,
+  createElementNS: (_ns, t) => makeEl(t),
+  addEventListener() {{}},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  getElementById: () => makeEl("div"),
+}};
+const textOf = (n) => (typeof n === "string" || typeof n === "number") ? String(n) : (n?.kids || []).map(textOf).join(" ");
+const findButton = (n, key) => {{
+  if (!n || typeof n !== "object") return null;
+  if (n.attrs?.["data-key"] === key) return n;
+  for (const c of n.kids || []) {{ const hit = findButton(c, key); if (hit) return hit; }}
+  return null;
+}};
+const models = await import({json.dumps(models_url)});
+const data = {{
+  slots: [
+    {{ id: "hearing", title: "Speech to text", what: "Turns what it hears into words.", on: false, address: "", model: "", key_name: "", key: "none", outside: false, state: "unknown", says: "Each satellite brings its own speech to text, and this page does not see those settings. Listed: Kitchen, Living room.", next: "Check the settings file on each satellite." }},
+    {{ id: "speaking", title: "Voice", what: "Says the answers aloud.", on: false, address: "", model: "", key_name: "", key: "none", outside: false, state: "unknown", says: "Each satellite brings its own voice, and this page does not see those settings. Listed: Kitchen, Living room.", next: "Check the settings file on each satellite." }},
+  ],
+  keys: [],
+  decision: "off",
+  practice: false,
+  speech: [],
+}};
+const tree = models.view(data);
+const root = makeEl("main");
+root.append(...tree);
+const rowText = textOf(root);
+const hasTryHearing = Boolean(findButton(root, "test hearing"));
+findButton(root, "edit hearing").click();
+findButton(root, "edit speaking").click();
+const dialogs = opened.map(textOf);
+process.stdout.write(JSON.stringify({{ rowText, hasTryHearing, dialogs }}));
+"""
+    done = subprocess.run([NODE or "node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout)
+    assert not got["hasTryHearing"]
+    assert "Not checked" in got["rowText"]
+    assert "nowhere yet" not in got["rowText"]
+    assert "At home" not in got["rowText"] and "Online" not in got["rowText"]
+    for dialog_text in got["dialogs"]:
+        assert "Kitchen" in dialog_text and "Living room" in dialog_text
+        assert "does not see those settings" in dialog_text
+        assert "There is no satellite with settings in this folder yet." not in dialog_text
+        assert "none" not in dialog_text.lower() and "not set" not in dialog_text.lower()

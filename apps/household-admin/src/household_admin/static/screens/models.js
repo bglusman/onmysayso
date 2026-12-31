@@ -74,7 +74,7 @@ function edit(s, data) {
     const at = input({ value: data.speech[0]?.[s.id] || "", placeholder: "speech-server.example:10300" });
     which.onchange = () => { at.value = data.speech.find((x) => x.satellite === which.value)?.[s.id] || ""; };
     content = data.speech.length ? form([h("p", {}, "Each satellite talks to its speech servers itself, so this is set for each of them."), h("div.fields", {}, field("Satellite", which), field("Server and port", at))], send("models.set_speech", () => ({ satellite: which.value, [s.id]: at.value })), "Look at the change")
-      : h("p", {}, "There is no satellite with settings in this folder yet.");
+      : h("p", {}, s.says, s.next && ` ${s.next}`);
   }
   box = dialog(s.title, content, null, { wide: true });
 }

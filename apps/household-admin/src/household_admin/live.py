@@ -31,7 +31,7 @@ from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, clo
 
 from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.files import read_json
-from household_admin.store import Refused, Workspace, not_found, satellite_config
+from household_admin.store import Draft, Refused, Workspace, not_found, satellite_config
 from household_admin.words import host_of, satellite_name
 
 TIMEOUT_S = 2.0
@@ -207,7 +207,7 @@ class RealLive:
                 out.append(_service("home", "Home Assistant", "warn", "Not connected: practice mode, nothing is really switched.", "Set its address and key under Models and services."))
             else:
                 out.append(self._look("home", "Home Assistant", cfg.ha.url, f"{host_of(cfg.ha.url)} does not answer", "Is Home Assistant running? Its address is under Models and services."))
-        out += self._speech_services(now.draft.satellites)
+        out += self._speech_services(now.draft)
         self._services = (self._clock(), now.revision, out)
         return out
 
@@ -226,22 +226,28 @@ class RealLive:
             out.append(self._look("decision", "Decision model", cfg.decisions.local.base_url, f"{host_of(cfg.decisions.local.url)} does not answer", step, path="/v1/models"))
         return out
 
-    def _speech_services(self, satellites: dict[str, str]) -> list[dict[str, Any]]:
+    def _speech_services(self, draft: Draft) -> list[dict[str, Any]]:
         found: dict[tuple[str, str, int], None] = {}
-        for text in satellites.values():
+        for text in draft.satellites.values():
             try:
                 cfg = satellite_config(tomllib.loads(text))
             except ValueError:
                 continue
             found[("hearing", cfg.stt.host, cfg.stt.port)] = None
             found[("speaking", cfg.tts.host, cfg.tts.port)] = None
+        unseen = unseen_satellites(draft.household, draft.satellites, draft.labels)
         out = []
         for name, title in (("hearing", "Speech to text"), ("speaking", "Voice")):
             places = [(h, p) for n, h, p in found if n == name]
             bad = [f"{h}, port {p}" for h, p in places if not self._probes.tcp_connect(h, p, TIMEOUT_S).ok]
             if places:
-                out.append(_service(name, title, "bad" if bad else "ok", f"Nothing answers at {'; '.join(bad)}." if bad else "It answers.",
-                                    "Start the speech server. A satellite may use an address that only works on its own computer." if bad else ""))
+                says = f"Nothing answers at {'; '.join(bad)}." if bad else "It answers."
+                next_step = "Start the speech server. A satellite may use an address that only works on its own computer." if bad else ""
+                if unseen:
+                    next_step = f"{next_step} Settings of {', '.join(unseen)} are on those satellites and not seen here.".strip()
+                out.append(_service(name, title, "bad" if bad else "ok", says, next_step))
+            elif unseen:
+                out.append(unseen_speech_service(name, title, unseen))
         return out
 
     def test(self, slot: str) -> dict[str, Any]:
@@ -537,6 +543,23 @@ class RealLive:
             for row in kept:
                 row |= {"bytes": None, "says": f"{row['says']} {NOT_VISIBLE}", "can_delete": False, "why_not": row["why_not"] or NOT_VISIBLE}
         return kept
+
+
+def unseen_satellites(household: dict[str, Any], satellites: dict[str, str], labels: dict[str, Any]) -> list[str]:
+    """Gateway satellites listed in household.json whose settings file is not in this folder."""
+    gateways = [str(d.get("device_id") or "").strip() for d in household.get("devices", []) if isinstance(d, dict) and d.get("gateway")]
+    return [satellite_name(labels, d) for d in gateways if d and d not in satellites]  # spaces around an id are cut as the core does
+
+
+def unseen_speech_service(name: str, title: str, unseen: list[str]) -> dict[str, Any]:
+    what_speech = "speech to text" if name == "hearing" else "voice"
+    return _service(
+        name,
+        title,
+        "unknown",
+        f"Each satellite brings its own {what_speech}, and this page does not see those settings. Listed: {', '.join(unseen)}.",
+        "Check the settings file on each satellite.",
+    )
 
 
 def _service(name: str, title: str, state: str, says: str, next_step: str = "") -> dict[str, Any]:
