@@ -76,6 +76,37 @@ def test_every_screen(houses: Callable[..., House], visit: Visit, size: tuple[in
     assert {k: v for k, v in wrong.items() if v} == {}
 
 
+# Wider than the letters of any computer. Which font there is differs from one to the next, and with it what fits in a line.
+WIDE = "const s = new CSSStyleSheet(); s.replaceSync('* { font-family: monospace !important; letter-spacing: .15em !important }'); document.adoptedStyleSheets = [s];"
+TOO_WIDE = """() => { const w = document.documentElement.clientWidth; return document.documentElement.scrollWidth <= w ? [] : [...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && !e.closest(".skip, .sr") && (e.getBoundingClientRect().right > w + 1 || (e.scrollWidth > e.clientWidth + 1 && e.getBoundingClientRect().left + e.scrollWidth > w + 1)))
+  .map((e) => `${e.localName}.${e.getAttribute("class")}: ${e.textContent.trim().slice(0, 40)}`).slice(-3).concat("it scrolls sideways"); }"""
+
+
+@pytest.mark.parametrize("look", ["compact", "roomy"])
+@pytest.mark.parametrize("size", [LARGE, PHONE, (700, 900), (960, 900), DESKTOP], ids=lambda s: f"{s[0]}")
+def test_long_words_in_wide_letters_push_nothing_sideways(houses: Callable[..., House], visit: Visit, size: tuple[int, int], look: str) -> None:
+    house, wrong = houses(played=True), dict[str, list[str]]()
+    long = "Donaudampfschifffahrtsgesellschaft"
+    house.elsewhere("satellites.rename", satellite="kitchen-speaker", name=long)
+    house.elsewhere("people.add", name=long, role="adult", satellites=["kitchen-speaker"])
+    me = visit(house.address, size=size, has_touch=False, is_mobile=False)
+    me.context.add_init_script(f"{WIDE} localStorage.setItem('sayso-density', '{look}')")
+    me.come("/")
+    expect(me.page.locator("form")).to_be_visible()
+    wrong["the door"] = me.page.evaluate(TOO_WIDE)
+    me.come("/", house.key())
+    for path in (*SCREENS, f"/people/{long}"):
+        me.go(path).page.evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+        wrong[path] = me.page.evaluate(TOO_WIDE)
+    for path, key in SHEETS:
+        me.go(path).page.locator(f'main [data-key^="{key}"]').first.click()
+        expect(me.sheet).to_be_visible()
+        wrong[f"{path} {key}"] = me.sheet.evaluate("(e) => e.scrollWidth > e.clientWidth ? [`the sheet: ${e.scrollWidth} in ${e.clientWidth}`] : []")
+        me.page.keyboard.press("Escape")
+        expect(me.sheet).to_have_count(0)
+    assert {k: v for k, v in wrong.items() if v} == {}
+
+
 @pytest.mark.parametrize(("size", "scheme"), [(DESKTOP, "light"), (PHONE, "dark")], ids=["desktop", "phone"])
 def test_every_sheet(houses: Callable[..., House], visit: Visit, size: tuple[int, int], scheme: str) -> None:
     house, axe, wrong = houses(played=True), Axe(), dict[str, list[str]]()

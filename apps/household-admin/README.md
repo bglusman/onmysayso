@@ -50,7 +50,8 @@ uv sync --package household-admin --group browser && uv run --no-sync playwright
 ADMIN_BROWSERS=chromium uv run --no-sync pytest apps/household-admin/tests/browser
 ```
 
-`uv sync` alone puts the usual environment back. A test that fails leaves a trace and says where: `uv run --no-sync playwright show-trace <file>`.
+`uv sync` alone puts the usual environment back. With `ADMIN_BROWSER_SLOW=6` the page has a sixth of its speed in Chromium, as on a busy machine; the tests
+have to hold there too. A test that fails leaves a trace and says where: `uv run --no-sync playwright show-trace <file>`.
 
 ## Inside
 

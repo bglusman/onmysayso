@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))
 ASKED = [b for b in os.environ.get("ADMIN_BROWSERS", "").split(",") if b]
+SLOW = float(os.environ.get("ADMIN_BROWSER_SLOW", "1"))  # so many times slower than this machine is; Chromium alone can do that
 EVERY = ("chromium", "firefox", "webkit")
 
 try:
@@ -67,22 +68,53 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         metafunc.parametrize("kind", every if metafunc.definition.get_closest_marker("everywhere") else ["chromium"], scope="package")
 
 
-@pytest.fixture(scope="package")
-def driver() -> Iterator[Any]:
-    with pw.sync_playwright() as p:
-        yield p
+class _Browsers:
+    """One browser for all tests after each other. Playwright keeps a loop in this thread while it runs, and tests elsewhere start one of their
+    own: so it ends with the last test of this folder, and not with the last of the run as a fixture would."""
+
+    driver: Any = None
+    kind, opened = "", None
+
+    def get(self, kind: str) -> Any:
+        if self.kind != kind:
+            self.close()
+            pw.expect.set_options(timeout=20000)  # a wait ends as soon as it is so: this long only where much else is going on
+            self.driver = self.driver or pw.sync_playwright().start()
+            self.opened, self.kind = getattr(self.driver, kind).launch(), kind
+        return self.opened
+
+    def close(self) -> None:
+        opened, self.opened, self.kind = self.opened, None, ""
+        if opened is not None:
+            opened.close()
+
+    def stop(self) -> None:
+        self.close()
+        driver, self.driver = self.driver, None
+        if driver is not None:
+            driver.stop()
 
 
-@pytest.fixture(scope="package")
-def browser(driver: Any, kind: str) -> Iterator[Any]:
+OPEN = _Browsers()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
     try:
-        opened = getattr(driver, kind).launch()
+        return (yield)
+    finally:
+        if nextitem is None or Path(__file__).parent not in nextitem.path.parents:
+            OPEN.stop()
+
+
+@pytest.fixture
+def browser(kind: str) -> Any:
+    try:
+        return OPEN.get(kind)
     except pw.Error as exc:
         if kind in ASKED or "Executable doesn't exist" not in str(exc):
             raise
-        pytest.skip(f"{kind} is not installed here: uv run playwright install {kind}")
-    yield opened
-    opened.close()
+        return pytest.skip(f"{kind} is not installed here: uv run playwright install {kind}")
 
 
 @pytest.hookimpl(wrapper=True)
@@ -165,6 +197,8 @@ def visit(browser: Any, kind: str, request: pytest.FixtureRequest, tmp_path: Pat
         if traced:
             context.tracing.start(screenshots=True, snapshots=True)
         visitor = Visitor(context, address)
+        if SLOW > 1 and kind == "chromium":
+            context.new_cdp_session(visitor.page).send("Emulation.setCPUThrottlingRate", {"rate": SLOW})
         came.append((visitor, traced))
         return visitor
     yield come

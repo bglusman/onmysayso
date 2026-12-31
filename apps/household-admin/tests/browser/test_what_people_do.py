@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 from browser_rig import DESKTOP, PASSWORD, PHONE, House, Visitor, body, broken, closed_port, household, wait_for
-from playwright.sync_api import expect
+from playwright.sync_api import Route, expect
 from test_changes import starts
 
 Visit = Callable[..., Visitor]
@@ -224,6 +224,27 @@ def test_a_setting_from_the_question_to_the_file_and_back(house: House, visit: V
     starts_like(house, tmp_path)
 
 
+def test_a_button_can_be_pressed_again_right_after_a_no(house: House, visit: Visit) -> None:
+    """The screen is drawn again after a no. That may take a while, and a press meanwhile is not lost."""
+    me = visit(house.address).come("/settings", house.key())
+    wait = me.page.get_by_label("Longest wait, in seconds")
+    save = me.page.locator("form", has=wait).get_by_role("button", name="Save")
+    wait.fill("33")
+    save.click()
+    expect(me.sheet).to_be_visible()
+    held = list[Route]()
+    me.page.route("**/api/v1/settings/checks*", lambda r: held.append(r))
+    me.leave()
+    me.until(lambda: held, "the screen is loaded again")
+    save.click()
+    expect(me.sheet).to_be_visible()
+    for r in list(held):
+        r.continue_()
+    me.page.unroute_all(behavior="ignoreErrors")
+    me.agree()
+    assert house.doc["turn_deadline_s"] == 33
+
+
 def test_a_change_is_taken_back_under_history(house: House, visit: Visit) -> None:
     before = house.files()
     house.elsewhere("satellites.set_listening", satellite="kitchen-speaker", after_answer_s=11)
@@ -404,7 +425,7 @@ def test_an_answer_that_is_lost_on_the_way(house: House, visit: Visit, path: str
     me.yes.click()
     me.until(house.line.swallowed.is_set, "the yes arrives")
     me.told("nobody knows yet whether it was done")
-    assert not so()
+    me.until(lambda: not so(), "the page goes back to what it last heard")  # the words come first, and then the drawing
     house.line.up = True
     me.until(so, "the page shows what was done")
     assert (house.person("Theo") or {})["role"] == "teen" or house.doc["debug"]["save_requests"]
