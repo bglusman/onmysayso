@@ -21,7 +21,7 @@ export function view(data) {
       data.practice && h("p", {}, chip("some", "Practice mode"), " Nothing is really switched."), h("div.actions", {}, off && h("a.btn.on-colour", { href: "/skills/home" }, "Open Skills"), button("Ask Home Assistant again", look, { kind: off ? "on-colour" : "quiet", key: "look" }))),
     data.can_hide && h("p.note.boxed", {}, data.can_hide),
     data.devices.length ? h("div.pack", {}, Object.entries(rooms).sort(([a], [b]) => a.localeCompare(b)).map(([room, all]) => part(room, {}, h("ul.devices", {}, all.map((d) => h("li", {}, h("div", {}, h("b", {}, d.name), h("small", {}, KIND[d.kind] || d.kind)), d.sensitive && h("p", {}, chip("some", d.offered ? "Needs a right" : "Never offered"), h("small", {}, d.note)),
-      d.offered && !data.can_hide ? toggle("Offered", d.shown, (shown) => change("devices.show", { entity: d.entity, shown }, { ask: false, done: shown ? `${d.name} is offered.` : `${d.name} is hidden.` }), { key: `device ${d.entity}` }) : !d.sensitive && chip(d.offered ? "yes" : "none", d.offered ? "Offered" : "Not offered")))))))
+      d.offered && !data.can_hide ? toggle("Offered", d.shown, (shown) => change("devices.show", { entity: d.entity, shown }, { ask: false, done: shown ? `${d.name} is offered.` : `${d.name} is hidden.` }), { key: `device ${d.entity}`, about: [d.name, d.room].filter(Boolean).join(", ") }) : !d.sensitive && chip(d.offered ? "yes" : "none", d.offered ? "Offered" : "Not offered")))))))
       : empty("No devices known yet.", data.says || "Ask Home Assistant which there are. It only reads their names.", button("Ask it", look)),
   ];
 }

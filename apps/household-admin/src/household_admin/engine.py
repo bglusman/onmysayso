@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from household_admin.pairing import Pairings
 
 CONFIRM_WITHIN_S = 300
-MOST_WAITING = 200
+MOST_WAITING = 50  # questions of one caller: a new one takes the place of their oldest, and never of somebody else's
 
 
 @dataclass(frozen=True)
@@ -182,9 +182,11 @@ class Engine:
         with self._lock:
             now = self.clock()
             self._waiting = {n: w for n, w in self._waiting.items() if w.until > now}
-            while len(self._waiting) >= MOST_WAITING:
-                self._waiting.pop(next(iter(self._waiting)))
-            self._waiting[number] = _Waiting(caller.id, op.name, preview.id + _digest(op.name, args), now + CONFIRM_WITHIN_S)
+            digest = preview.id + _digest(op.name, args)  # asked once more, for more time: the new number takes the place of the old one
+            self._waiting = {n: w for n, w in self._waiting.items() if (w.caller, w.operation, w.digest) != (caller.id, op.name, digest)}
+            for old in [n for n, w in self._waiting.items() if w.caller == caller.id][:1 - MOST_WAITING]:
+                del self._waiting[old]
+            self._waiting[number] = _Waiting(caller.id, op.name, digest, now + CONFIRM_WITHIN_S)
         return Answer("ask", question={
             "number": number, "expires_in_s": CONFIRM_WITHIN_S, "title": preview.title, "says": op.confirm, "changes": preview.changes,
             "widens": preview.widens, "restart": preview.restart, "warnings": preview.warnings, "can_undo": op.undo})

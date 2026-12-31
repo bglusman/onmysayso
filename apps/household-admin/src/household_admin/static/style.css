@@ -1,7 +1,7 @@
 /* The look of the marketing page, made calm for everyday use. Colour fills the top of a screen when it has something to say, and small
    signs beside it. Lists and forms sit on plain paper between ruled lines. Speech has a bubble with one square corner. */
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; scroll-padding-top: 90px; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; scroll-padding-block: 90px calc(90px + env(safe-area-inset-bottom)); } /* below: what has the focus is not under the bar */
 body { margin: 0; font: var(--size-body)/1.5 var(--text); color: var(--ink); background: var(--paper); }
 h1, h2, h3, h4, p, ul, ol, dl, dd, figure, pre, fieldset, legend { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
@@ -105,6 +105,7 @@ main > .rows { border-top: 0; }
 .btn.on-colour { background: var(--on-colour); border-color: var(--on-colour); color: #fff; }
 .stage[data-tone="plain"] .btn.on-colour { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 .btn:disabled { opacity: .45; cursor: default; }
+.btn[aria-disabled] { opacity: .45; cursor: default; }
 .btn[aria-busy] { opacity: .6; cursor: progress; }
 .btn[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
 .actions { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; }
@@ -143,7 +144,7 @@ input:not([type="radio"], [type="checkbox"]), select, textarea { width: 100%; mi
 textarea { display: block; padding-block: 10px; resize: vertical; line-height: 1.45; }
 select { appearance: none; padding-right: 40px; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(-45deg, transparent 50%, currentColor 50%); background-size: 7px 7px; background-position: right 21px center, right 14px center; background-repeat: no-repeat; }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 1px; border-radius: 13px; }
-::placeholder { color: var(--soft); opacity: .8; }
+::placeholder { color: var(--soft); opacity: 1; }
 input[type="number"] { max-width: 180px; }
 .code-area { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 16px; tab-size: 4; background: var(--sunk); }
 .wrong { font-weight: 600; background: var(--no); color: var(--on-colour); padding: 11px 16px; border-radius: 13px 13px 13px 0; }
@@ -294,7 +295,17 @@ dialog.sheet { width: 100%; max-width: 560px; max-height: 88dvh; margin: auto 0 
 dialog.wide { max-width: 720px; }
 dialog::backdrop { background: rgb(23 19 15 / .55); }
 .sheet-in { padding: 26px 22px calc(26px + env(safe-area-inset-bottom)); display: grid; gap: 18px; }
-.sheet-in h2 { font-size: var(--size-part); }
+.sheet-in h2 { font-size: var(--size-part); outline: none; }
+.sheet-head { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
+.sheet-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.sheet-head .btn { flex: none; }
+.told { display: grid; gap: 18px; }
+.sheet-says:empty { display: none; }
+.sheet-says { font-weight: 600; }
+.time-left { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; background: var(--paper); font-weight: 600; }
+.time-left:has(p:not(:empty)) { padding-block: 12px; border-block: 2px solid var(--some); }
+.time-left p { flex: 1 1 12em; }
+.field .wrong { margin-top: 8px; }
 .sheet-menu { display: grid; }
 .sheet-menu a { font: 800 27px/1.1 var(--big); text-decoration: none; padding: 13px 0; border-bottom: 2px solid var(--hair); }
 .sheet-menu [aria-current] { text-decoration: underline; }
@@ -304,6 +315,7 @@ dialog::backdrop { background: rgb(23 19 15 / .55); }
 .toast[data-tone="no"] { background: var(--no); color: var(--on-colour); }
 .toast .sign { margin-right: 8px; }
 .toast .btn { border-color: currentColor; color: inherit; min-height: 44px; }
+.toast .btn:focus-visible { outline-color: currentColor; }
 .toast .btn:hover { background: transparent; text-decoration: underline; }
 
 @media (min-width: 620px) {
@@ -429,6 +441,7 @@ dialog::backdrop { background: rgb(23 19 15 / .55); }
 [data-density="compact"] .split > section { background: none; color: var(--ink); border-top: 8px solid var(--band); padding-block: 12px; }
 [data-density="compact"] .split [data-tone="yes"] { --band: var(--yes); }
 [data-density="compact"] .split [data-tone="some"] { --band: var(--some); }
+[data-density="compact"] .split :focus-visible { outline-color: var(--ink); }
 [data-density="compact"] .split .btn.on-colour { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 [data-density="compact"] .split h2 { font-size: var(--size-part); }
 [data-density="compact"] .ways li { padding-block: 5px; border-top: 1px solid var(--hair); }
@@ -475,7 +488,8 @@ dialog::backdrop { background: rgb(23 19 15 / .55); }
   [data-density="compact"] .rows.skills .row-left { align-self: start; }
   [data-density="compact"] .rows.skills .row-right > p, [data-density="compact"] .rows.skills .row-right > .examples { grid-column: 2; }
   [data-density="compact"] .rows.skills .row-right > .toggle, [data-density="compact"] .rows.skills .row-right > .always { grid-column: 4; grid-row: 1 / span 2; }
-  [data-density="compact"] .rows.skills .switch-words { display: none; }
+  [data-density="compact"] .rows.skills .switch-words { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* not seen, and still its name */
+  [data-density="compact"] .rows.skills .switch { position: relative; }
   [data-density="compact"] .rows.skills .switch { gap: 8px; }
   [data-density="compact"] .rows.skills details { grid-column: 3; grid-row: 1; }
   [data-density="compact"] .rows.skills details + details { grid-row: 2; }
@@ -507,5 +521,26 @@ dialog::backdrop { background: rgb(23 19 15 / .55); }
   [data-density="compact"] .pack > .part { break-inside: avoid; margin-top: 0; padding-bottom: var(--gap-part); }
   [data-density="compact"] .pack .options, [data-density="compact"] .pack .toggles { grid-template-columns: 1fr; }
   [data-density="compact"] .pack .devices li { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 150px; }
+}
+/* A low window, such as one at 400 %: the menu does not take its place all the time. */
+@media (max-height: 420px) and (max-width: 959px) {
+  .bar { position: static; border-block: 3px solid var(--rule); }
+  main { padding-bottom: 40px; }
+  html { scroll-padding-block: 0; }
+  .time-left { flex-wrap: nowrap; font-size: var(--size-small); line-height: 1.25; }
+  .time-left:has(p:not(:empty)) { padding-block: 5px; }
+  .time-left p { flex: 1; }
+  .time-left .btn { flex: 0 1 8.5em; padding-inline: 8px; }
+  .sheet-in { padding-top: 12px; }
+  .sheet-in h2 { font-size: 24px; }
+}
+/* Colours of the system take the place of ours, and with them goes every difference that is only a background. */
+@media (forced-colors: active) {
+  .side [aria-current], .bar [aria-current], .density button[aria-pressed="true"], .asks button[aria-pressed="true"], .btn[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .switch .knob { forced-color-adjust: none; background: ButtonText; }
+  .switch[aria-checked="true"][data-tone] .track { forced-color-adjust: none; background: Highlight; border-color: ButtonText; }
+  .switch[aria-checked="true"] .knob { background: HighlightText; }
+  .option:has(:checked) { border-color: Highlight; }
+  .chip, .toast, .bubble, .widens, .wrong, dialog.sheet { border: 1px solid; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }

@@ -34,7 +34,7 @@ export function request(r, { small = false } = {}) {
   !small && h("div.request-why", {}, chip(no ? "no" : r.did === "Said nothing" ? "hush" : r.did === "Asked back" ? "some" : "yes", r.did), h("p", {}, r.why), r.ms !== null && h("p.small", {}, `It took ${seconds(r.ms)}.`),
     r.note ? h("div.wrong-note", {}, h("p", {}, h("span.sign", { "aria-hidden": "true" }, "✕"), h("b", {}, "This was wrong. "), r.note.text), h("div.actions", {}, button("Change the note", () => markWrong(r), { kind: "quiet", key: `note ${r.id}` }),
       button("Take it off", () => change("activity.unmark", { request: r.id }, { ask: false }), { kind: "quiet", key: `unmark ${r.id}` })))
-      : button("This was wrong", () => markWrong(r), { kind: "quiet", key: `wrong ${r.id}`, label: `This was wrong: ${r.heard}` })));
+      : button("This was wrong", () => markWrong(r), { kind: "quiet", key: `wrong ${r.id}`, about: r.heard })));
 }
 
 export function view(data, { go }) {

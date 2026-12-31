@@ -111,9 +111,11 @@ export function densitySwitch() {
 
 // ---- things to press
 
-export function button(words, press, { kind = "", key = undefined, disabled = false, label = undefined, type = "button" } = {}) {
+/** `about`: what it is for, where the words alone do not say it. It comes after them in the name, because whoever steers by voice says the
+ * words that stand there. `label` is only for a button without words. */
+export function button(words, press, { kind = "", key = undefined, disabled = false, about = "", label = undefined, type = "button" } = {}) {
   return h(`button.btn${kind ? `.${kind}` : ""}`, {
-    type, disabled, "data-key": key, "aria-label": label,
+    type, disabled, "data-key": key, "aria-label": about ? `${words}: ${about}` : label,
     onclick: press && (async (event) => {
       const el = event.currentTarget;
       if (el.getAttribute("aria-busy")) return;
@@ -130,14 +132,18 @@ export function button(words, press, { kind = "", key = undefined, disabled = fa
 /** A link inside the page that looks like a button. */
 export const goto = (words, href, kind = "quiet") => h(`a.btn.${kind}`, { href }, words);
 
-export function toggle(words, on, press, { disabled = false, why = "", key = undefined, tone: colour = "yes" } = {}) {
+/** `about`: as for a button. */
+export function toggle(words, on, press, { disabled = false, about = "", why = "", key = undefined, tone: colour = "yes" } = {}) {
   const id = newId("why");
   return h("div.toggle", {}, h("button.switch", {
-    type: "button", role: "switch", "aria-checked": String(Boolean(on)), disabled, "data-key": key || `switch ${words}`, "data-tone": colour, "aria-describedby": why ? id : undefined,
+    type: "button", role: "switch", "aria-checked": String(Boolean(on)), disabled, "data-key": key || `switch ${words}`, "data-tone": colour, "aria-label": about ? `${words}: ${about}` : undefined, "aria-describedby": why ? id : undefined,
     onclick: () => press(!on),
   }, h("span.track", { "aria-hidden": "true" }, h("span.knob")), h("span.switch-words", {}, words), h("span.switch-state", { "aria-hidden": "true" }, on ? "On" : "Off")),
   why && h("p.small", { id }, why));
 }
+
+/** Something to open. `key`: its name on this screen, so that it stays open, and only it, when the screen is drawn again. */
+export const fold = (key, words, content, { open = false, ...props } = {}) => h("details", { ...props, open, "data-key": key }, h("summary", { "data-key": `${key} words` }, words), content);
 
 /** One out of a few. `options`: [value, title, explanation]. */
 export function pick(legend, name, options, value, change) {
@@ -168,31 +174,100 @@ export function form(children, submit, words = "Save", { kind = "" } = {}) {
     const go = el.querySelector("[type=submit]");
     if (go.getAttribute("aria-busy")) return;
     go.setAttribute("aria-busy", "true");
-    try { await submit(); } finally { go.removeAttribute("aria-busy"); }
-  } }, ...children, h("div.actions", {}, h(`button.btn${kind ? `.${kind}` : ""}`, { type: "submit" }, words)));
+    formSays(el, "");
+    Object.assign(el.dataset, { sent: "", took: "yes" });
+    try { await submit(); } finally {
+      go.removeAttribute("aria-busy");
+      const { took } = el.dataset;
+      delete el.dataset.sent;
+      delete el.dataset.took;
+      if (took === "yes" && el.isConnected) { // it is saved: what stands here is no longer somebody's draft, and the screen may be drawn again
+        delete el.dataset.dirty;
+        el.dispatchEvent(new CustomEvent("saved", { bubbles: true }));
+      }
+    }
+  } }, ...children, h("p.wrong", { role: "alert", hidden: true, "data-says": "" }), h("div.actions", {}, h(`button.btn${kind ? `.${kind}` : ""}`, { type: "submit" }, words)));
   return el;
+}
+
+const sign = () => h("span.sign", { "aria-hidden": "true" }, SIGNS.no);
+
+/** The form that is being sent and still on the page. */
+export const sentForm = () => document.querySelector("form[data-sent]");
+
+/** What is wrong, in the form itself: it stays until the next try. With one field in it, that is the one. */
+export function formSays(el, words) {
+  const at = el.querySelector("[data-says]");
+  at.hidden = !words;
+  at.replaceChildren(...(words ? [sign(), words] : []));
+  if (words) Object.assign(el.dataset, { took: "no", dirty: "" });
+  const fields = [...el.querySelectorAll("input,select,textarea")];
+  if (fields.length !== 1) return;
+  at.id ||= newId("wrong");
+  if (!words) return right(fields[0]);
+  mark(fields[0], at.id);
+}
+
+const notes = new WeakMap(); // the description a field has while nothing is wrong
+
+function mark(control, by) {
+  if (!notes.has(control)) notes.set(control, control.getAttribute("aria-describedby") || "");
+  control.setAttribute("aria-invalid", "true");
+  control.setAttribute("aria-describedby", `${by} ${notes.get(control)}`.trim());
+}
+
+function right(control) {
+  if (!control.getAttribute("aria-invalid")) return;
+  control.removeAttribute("aria-invalid");
+  if (notes.get(control)) control.setAttribute("aria-describedby", notes.get(control));
+  else control.removeAttribute("aria-describedby");
+}
+
+/** Say at a field what is wrong with it, and go there. It is gone with the next letter. */
+export function fieldSays(control, words) {
+  const id = `${control.id}-wrong`;
+  document.getElementById(id)?.remove();
+  control.after(h("p.wrong", { id }, sign(), words));
+  mark(control, id);
+  control.addEventListener("input", () => { document.getElementById(id)?.remove(); right(control); }, { once: true });
+  control.focus();
 }
 
 // ---- messages
 
 export function toast(words, { bad = false, action = null } = {}) {
+  const open = document.querySelector("dialog[open] [data-dialog-says]");
+  if (open) { // what is behind an open dialog is not read out, and cannot be pressed
+    open.replaceChildren(...(bad ? [sign()] : []), words);
+    return open;
+  }
   const el = h("div.toast", { "data-tone": bad ? "no" : "plain" }, h("p", {}, bad && h("span.sign", { "aria-hidden": "true" }, SIGNS.no), words), action);
   const box = document.getElementById("toasts");
+  const here = box.contains(document.activeElement);
   box.replaceChildren(el); // one at a time: a pile of them would cover the page
-  setTimeout(() => el.remove(), bad ? 12000 : 8000);
+  if (here) document.getElementById("title")?.focus({ preventScroll: true });
+  const leave = () => {
+    if (el.matches(":hover") || el.contains(document.activeElement)) setTimeout(leave, 4000); // somebody is about to press it
+    else el.remove();
+  };
+  setTimeout(leave, action ? 20000 : bad ? 12000 : 8000);
   return el;
 }
 
-export function dialog(title, content, actions, { wide = false } = {}) {
+/** A sheet over the page. It can always be closed by a button that can be seen, and starts at its heading, so that nobody says yes to what
+ * they have not come to yet. `tells`: the element with the words that belong to its title. */
+export function dialog(title, content, actions, { wide = false, tells = null } = {}) {
   const id = newId("dialog");
   const before = document.activeElement?.dataset?.key;
-  const el = h(`dialog.sheet${wide ? ".wide" : ""}`, { "aria-labelledby": id }, h("div.sheet-in", {}, h("h2.big", { id }, title), ...[content].flat(), actions && h("div.actions", {}, actions)));
+  const el = h(`dialog.sheet${wide ? ".wide" : ""}`, { "aria-labelledby": id, "aria-describedby": tells?.id }, h("div.sheet-in", {}, h("div.sheet-head", {}, h("h2.big", { id, tabindex: "-1" }, title), button("Close", () => el.close(), { kind: "quiet" })),
+    ...[content].flat(), h("p.sheet-says", { role: "status", "data-dialog-says": "" }), actions && h("div.actions", {}, actions)));
   el.addEventListener("close", () => {
     el.remove();
     (before && document.querySelector(`[data-key="${CSS.escape(before)}"]`))?.focus();
   });
-  el.addEventListener("click", (event) => { if (event.target === el) el.close(); });
+  el.addEventListener("click", (event) => { if (event.target === el && !el.querySelector("[data-dirty]")) el.close(); }); // beside it; not when something is typed in it
   document.body.append(el);
   el.showModal();
+  el.querySelector("h2").focus();
   return el;
 }

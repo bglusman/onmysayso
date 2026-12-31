@@ -64,7 +64,7 @@ function backups(all) {
     setTimeout(() => URL.revokeObjectURL(link.href), 5000);
   };
   return part("Backups", { note: "Settings, satellites and scripts. Keys, voices and memories are not in them: copy the folders of the assistant for those." }, h("div.actions", {}, button("Make a backup now", () => change("settings.make_backup", {}, { ask: false, done: "Kept." }), { key: "backup" }), button("Take a copy with you", take, { kind: "quiet", key: "export" }), button("Bring a copy back", () => pickFile.click(), { kind: "quiet", key: "import" }), pickFile),
-    all.length > 0 && h("ul.plain-list", {}, all.map((b) => h("li", {}, h("p", {}, h("b", {}, b.name || clock(b.at)), ` ${ago(b.at)}`), button("Go back to this", () => change("settings.restore", { id: b.id }), { kind: "quiet", key: `restore ${b.id}`, label: `Restore the backup of ${clock(b.at)}` })))));
+    all.length > 0 && h("ul.plain-list", {}, all.map((b) => h("li", {}, h("p", {}, h("b", {}, b.name || clock(b.at)), ` ${ago(b.at)}`), button("Go back to this", () => change("settings.restore", { id: b.id }), { kind: "quiet", key: `restore ${b.id}`, about: b.name || clock(b.at) })))));
 }
 
 function apps(data) {
@@ -83,7 +83,7 @@ function apps(data) {
     }, "Go on"));
     name.focus();
   };
-  return part("Apps that may come in", { note: "For an app on your phone, or an assistant that helps you with the settings. When it wants to let more happen, it has to show you first." }, data.apps.length > 0 && h("ul.plain-list", {}, data.apps.map((a) => h("li", {}, h("p", {}, h("b", {}, a.name), ` ${a.groups.length ? `may change ${list(a.groups)}` : "may only look"}${a.words ? ", and read what people said" : ""}. Since ${clock(a.made)}.`), button("Shut it out", () => change("admin.shut_out", { id: a.id }, { ask: false, done: "It is out." }), { kind: "danger", key: `out ${a.id}`, label: `Shut ${a.name} out` })))), button("Let an app in", give, { kind: "quiet", key: "let in" }));
+  return part("Apps that may come in", { note: "For an app on your phone, or an assistant that helps you with the settings. When it wants to let more happen, it has to show you first." }, data.apps.length > 0 && h("ul.plain-list", {}, data.apps.map((a) => h("li", {}, h("p", {}, h("b", {}, a.name), ` ${a.groups.length ? `may change ${list(a.groups)}` : "may only look"}${a.words ? ", and read what people said" : ""}. Since ${clock(a.made)}.`), button("Shut it out", () => change("admin.shut_out", { id: a.id }, { ask: false, done: "It is out." }), { kind: "danger", key: `out ${a.id}`, about: a.name })))), button("Let an app in", give, { kind: "quiet", key: "let in" }));
 }
 
 function password() {

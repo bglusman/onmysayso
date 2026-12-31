@@ -19,7 +19,7 @@ export function view(data) {
     h("div.rows", {}, data.slots.map((s) => slot(s, data))),
     part("Keys", { note: "A key opens one service, like a password, and only goes there. When you move a service, you are asked whether its key may go to the new address. A key is never shown again, to nobody." }, h("ul.plain-list", {}, data.keys.map((k) => h("li", {}, chip(...(KEY[k.set] || ["none", "Not set"])), h("p", {}, h("code", {}, k.name), k.service ? ` for ${OPENS[k.service]}` : k.for.length ? ` for ${k.for.join(", ").toLowerCase()}` : "",
       k.unconfirmed?.length > 0 && h("small", {}, ` The settings send it to ${list(k.unconfirmed)}, and you never agreed to that here. This page does not use it until you do.`)),
-      h("span.actions", {}, k.unconfirmed?.length > 0 && button("It may go there", () => change("models.confirm_key", { name: k.name }), { key: `confirm ${k.name}`, label: `Let the key ${k.name} go to ${list(k.unconfirmed)}` }), button(k.set === "set" ? "Replace" : "Set", () => setKey(k), { kind: "quiet", key: `key ${k.name}`, label: `Set the key ${k.name}` }), k.set === "set" && button("Take away", () => change("models.remove_key", { name: k.name }), { kind: "danger", key: `drop ${k.name}`, label: `Take the key ${k.name} away` }))))),
+      h("span.actions", {}, k.unconfirmed?.length > 0 && button("It may go there", () => change("models.confirm_key", { name: k.name }), { key: `confirm ${k.name}`, about: `${k.name} to ${list(k.unconfirmed)}` }), button(k.set === "set" ? "Replace" : "Set", () => setKey(k), { kind: "quiet", key: `key ${k.name}`, about: k.name }), k.set === "set" && button("Take away", () => change("models.remove_key", { name: k.name }), { kind: "danger", key: `drop ${k.name}`, about: k.name }))))),
     button("Add another key", () => setKey({ name: "", service: "" }), { kind: "quiet", key: "new key" })),
   ];
 }
@@ -45,7 +45,7 @@ async function test(s) {
 function slot(s, data) {
   return row([h("h2.big", {}, s.title), h("p.chips", {}, chip(tone(s.state), STATE[s.state]), s.on && chip(s.outside ? "some" : "yes", s.outside ? "Online" : "At home"))],
     h("p", {}, s.what), s.on && h("p", {}, s.model && [h("b", {}, s.model), " at "], h("code", {}, s.address || "nowhere yet")), h("p.small", {}, s.says, " ", s.next),
-    h("div.actions", {}, s.on && button("Try it", () => test(s), { kind: "quiet", key: `test ${s.id}`, label: `Try ${s.title}` }), button("Change", () => edit(s, data), { kind: "quiet", key: `edit ${s.id}`, label: `Change ${s.title}` })));
+    h("div.actions", {}, s.on && button("Try it", () => test(s), { kind: "quiet", key: `test ${s.id}`, about: s.title }), button("Change", () => edit(s, data), { kind: "quiet", key: `edit ${s.id}`, about: s.title })));
 }
 
 function edit(s, data) {

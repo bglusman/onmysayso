@@ -2,7 +2,7 @@
 
 import { call, read } from "../api.js";
 import { change } from "../change.js";
-import { ago, button, chip, empty, field, form, goto, h, input, list, newId, part, pick, row, rowTable, select, stage, toast, toggle, upper } from "../ui.js";
+import { ago, button, chip, empty, field, fieldSays, form, goto, h, input, list, newId, part, pick, row, rowTable, select, stage, toast, toggle, upper } from "../ui.js";
 import { stateChip } from "./overview.js";
 
 export const live = true;
@@ -56,8 +56,8 @@ function detail(s, data) {
       if (room.value.trim() && room.value.trim().toLowerCase() !== s.room) await set("satellites.set_room", { room: room.value });
       if (place.value.trim() !== s.place) await set("satellites.set_place", { place: place.value });
     })),
-    part("Its microphone", {}, toggle(s.muted ? "Closed: it hears nothing" : "Open: it waits for its name", !s.muted, (on) => change("satellites.mute", { satellite: s.id, muted: !on }, { ask: false }),
-      { disabled: Boolean(data.gaps.mute) || s.state === "away", why: data.gaps.mute || "", key: "mute" })),
+    part("Its microphone", {}, toggle("Its microphone is open", !s.muted, (on) => change("satellites.mute", { satellite: s.id, muted: !on }, { ask: false }),
+      { disabled: Boolean(data.gaps.mute) || s.state === "away", why: data.gaps.mute || (s.muted ? "It hears nothing." : "It waits for its name."), key: "mute" })),
     s.kind !== "web" && part("Who speaks here", { note: s.tells_voices_apart ? "It tells people apart by voice. A single short word is often too little for that; then it does what anybody in the room may do, and no more." : "" },
       s.tells_voices_apart ? null : pick("What kind of room is it?", "room kind", [["shared", "Shared", "Everybody is a guest: they may ask things and set timers."], ["private", "Private", "Whoever speaks is taken for one person, with their memory and rights. Only for a room nobody else uses."]], s.room_kind, async (kind) => {
         const owner = kind === "private" ? document.getElementById("owner")?.value : undefined;
@@ -87,8 +87,14 @@ const fresh = () => ({ step: 0, kind: "voice", name: "", room: "", room_kind: "s
 
 function add(data, go) {
   draft ??= fresh();
+  for (const typed of document.querySelectorAll("main .wizard [data-draft]")) draft[typed.dataset.draft] = typed.value; // the screen is drawn again in the middle of it
   const box = h("div.wizard", {});
-  const again = () => { if (!box.isConnected) return go("/rooms/new"); box.replaceChildren(...steps(data, go, again).flat(Infinity).filter(Boolean)); return box.querySelector("h2")?.focus(); };
+  const again = () => {
+    const here = document.querySelector("main .wizard"); // not `box`: the screen may have been drawn again meanwhile
+    if (!here) return go("/rooms/new");
+    here.replaceChildren(...steps(data, go, again).flat(Infinity).filter(Boolean));
+    return here.querySelector("h2")?.focus();
+  };
   box.append(...steps(data, go, again).flat(Infinity).filter(Boolean));
   return [stage("plain", "A new satellite.", h("p.back", {}, h("a", { href: "/rooms" }, "← All rooms"))), box];
 }
@@ -96,20 +102,20 @@ function add(data, go) {
 function steps(data, go, again) {
   const titles = ["What is it?", "Where is it?", "Who speaks there?", "Let it in"];
   const head = [h("ol.steps-bar", {}, titles.map((t, i) => h("li", { "aria-current": i === draft.step ? "step" : undefined, "data-done": i < draft.step }, h("span.big", {}, i + 1), t))), h("h2.big", { tabindex: "-1" }, titles[draft.step])];
-  const next = (check) => () => { const wrong = check?.(); if (wrong) return toast(wrong, { bad: true }); draft.step += 1; return again(); };
+  const next = (check) => () => { const wrong = check?.(); if (wrong) return fieldSays(...wrong); draft.step += 1; return again(); };
   const back = draft.step > 0 && !draft.code && button("Back", () => { draft.step -= 1; again(); }, { kind: "quiet" });
   if (draft.step === 0) {
     return [...head, pick("The thing that listens", "kind", [["voice", "A small voice device", "Such as a Home Assistant Voice Preview Edition. A program on a computer of yours looks after it."], ["computer", "A computer", "With its own microphone and speaker, such as a Mac."],
       ["web", "A phone or a browser", "To type, or to hold a button and talk."]], draft.kind, (v) => { draft.kind = v; }), h("div.actions", {}, button("Go on", next()))];
   }
   if (draft.step === 1) {
-    const name = input({ value: draft.name, placeholder: draft.kind === "web" ? "Jonas’s phone" : "Bedroom", maxlength: "60" });
-    const room = input({ value: draft.room, placeholder: "bedroom", maxlength: "40" });
-    const address = input({ value: draft.device_address, placeholder: "voice-bedroom.local", autocapitalize: "none" });
+    const name = input({ value: draft.name, placeholder: draft.kind === "web" ? "Jonas’s phone" : "Bedroom", maxlength: "60", "data-draft": "name" });
+    const room = input({ value: draft.room, placeholder: "bedroom", maxlength: "40", "data-draft": "room" });
+    const address = input({ value: draft.device_address, placeholder: "voice-bedroom.local", autocapitalize: "none", "data-draft": "device_address" });
     return [...head, h("div.fields", {}, field("What should it be called?", name), draft.kind !== "web" && field("Which room is it in?", room), draft.kind === "voice" && field("Its name on your network", address, "You see it in the app or page the device came with. It often ends in .local")),
       h("div.actions", {}, button("Go on", () => {
         Object.assign(draft, { name: name.value.trim(), room: room.value.trim(), device_address: address.value.trim() });
-        return next(() => (!draft.name ? "Give it a name." : draft.kind !== "web" && !draft.room ? "Say which room." : draft.kind === "voice" && !draft.device_address ? "Say what it is called on your network." : ""))();
+        return next(() => (!draft.name ? [name, "Give it a name."] : draft.kind !== "web" && !draft.room ? [room, "Say which room."] : draft.kind === "voice" && !draft.device_address ? [address, "Say what it is called on your network."] : null))();
       }), back)];
   }
   if (draft.step === 2) {
@@ -118,7 +124,7 @@ function steps(data, go, again) {
       pick("What kind of room is it?", "new room kind", [["shared", "Shared", "Everybody is a guest until it knows their voices."], ["private", "Private", "Whoever speaks is taken for one person. Only for a room nobody else uses."]], draft.room_kind, (v) => { draft.room_kind = v; again(); }),
       draft.room_kind === "private" && field("Whose room?", whose),
       h("fieldset.checks", {}, h("legend", {}, "Who may be known there?"), data.people.map((p) => h("label.check", {}, h("input", { type: "checkbox", checked: Boolean(draft.people[p.name]), onchange: (e) => { if (e.target.checked) draft.people[p.name] = p.role; else delete draft.people[p.name]; } }), h("span", {}, p.name, h("small", {}, ROLES[p.role]))))),
-      h("p.small", {}, "Voices are learned later, at the device itself.")], h("div.actions", {}, button("Go on", next(() => (draft.room_kind === "private" && draft.kind !== "web" && !draft.owner ? "Say whose room it is." : ""))), back)];
+      h("p.small", {}, "Voices are learned later, at the device itself.")], h("div.actions", {}, button("Go on", next(() => (draft.room_kind === "private" && draft.kind !== "web" && !draft.owner ? [whose, "Say whose room it is."] : null))), back)];
   }
   if (!draft.code) {
     const people = Object.entries(draft.people).map(([name, role]) => ({ name, role }));

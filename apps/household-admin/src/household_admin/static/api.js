@@ -1,7 +1,29 @@
 // The only file that talks to the server. Everything goes through an operation of the registry, by its name.
 
 let csrf = "";
-const listeners = { offline: () => {}, signedOut: () => {} };
+const listeners = { offline: () => {}, back: () => {}, signedOut: () => {} };
+
+// While something was out of reach the page may have missed what changed, its own changes included. When it is there again, by whatever road
+// that shows, it says so once.
+const ASK_EVERY_MS = 3000;
+let missed = false, asking = 0;
+
+function lost() {
+  missed = true;
+  listeners.offline(true);
+  asking ||= setInterval(() => { if (document.visibilityState !== "hidden") send("GET", "/api/v1/session").catch(() => {}); }, ASK_EVERY_MS);
+  return new Refused(0, { code: "offline", message: "SaySo cannot be reached." });
+}
+
+function here() {
+  clearInterval(asking);
+  asking = 0;
+  listeners.offline(false);
+  if (missed) {
+    missed = false;
+    listeners.back();
+  }
+}
 
 export class Refused extends Error {
   constructor(status, error) {
@@ -26,13 +48,13 @@ async function send(method, path, body) {
   try {
     answer = await fetch(path, options);
   } catch {
-    listeners.offline(true);
-    throw new Refused(0, { code: "offline", message: "SaySo cannot be reached." });
+    throw lost();
   }
-  listeners.offline(false);
-  const data = await answer.json().catch(() => ({}));
+  const data = await answer.json().catch(() => null);
+  if (answer.ok && data === null) throw lost(); // cut off in the middle
+  here();
   if (!answer.ok) {
-    const error = new Refused(answer.status, data.error || {});
+    const error = new Refused(answer.status, data?.error || {});
     if (["sign_in", "wrong_csrf", "set_up_first"].includes(error.code)) listeners.signedOut(error);
     throw error;
   }
@@ -84,8 +106,8 @@ export function listen({ change, beat, bye }) {
     mine.addEventListener("change", (e) => change(JSON.parse(e.data)));
     mine.addEventListener("beat", () => beat());
     mine.addEventListener("bye", () => { stop(); bye(); });
-    mine.onopen = () => listeners.offline(false);
-    mine.onerror = () => { if (mine.readyState === EventSource.CLOSED) setTimeout(() => { if (source === mine) { stop(); bye(); } }, 3000); };
+    mine.onopen = here;
+    mine.onerror = () => { missed = true; if (mine.readyState === EventSource.CLOSED) setTimeout(() => { if (source === mine) { stop(); bye(); } }, 3000); };
   };
   const look = () => {
     if (document.visibilityState === "hidden") return end();

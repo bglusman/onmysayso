@@ -2,7 +2,7 @@
 
 import { read } from "../api.js";
 import { change } from "../change.js";
-import { button, chip, field, form, h, input, part, row, select, stage, toggle } from "../ui.js";
+import { button, chip, field, fold, form, h, input, part, row, select, stage, toggle } from "../ui.js";
 
 const PROOF = { home: ["yes", "Works in a home"], tested: ["some", "Tested only"], planned: ["none", "Planned"] };
 const SERVICE = { music_assistant: "Music Assistant", plex: "Plex", spotify: "Spotify", none: "None" };
@@ -18,7 +18,7 @@ export function view(data, { rest: [open] }) {
     stage("plain", `It can do ${on} things.`, h("p.lead", {}, "You need not learn commands. These are only examples; say it your way.")),
     h("div.rows.skills", {}, there.map((s) => skill(s, open === s.name, data))),
     h("div.pack", {}, part("When two fit", { note: "“Play Thriller” can be a song and a book. If you say which, that decides. If you are in the middle of one, that goes on. Else this order counts." }, data.overlaps.length ? data.overlaps.map(order) : h("p", {}, "No two skills want the same sentence today, so there is nothing to put in order.")),
-    part("Words of your own", { note: "Teach it what you call things." }, data.words.length > 0 && h("ul.plain-list", {}, data.words.map((w) => h("li", {}, h("p", {}, h("b", {}, `“${w.word}”`), ` means ${w.skill.replaceAll("_", " ")}`), button("Forget it", () => change("skills.set_word", { word: w.word }), { kind: "quiet", key: `word ${w.word}`, label: `Forget the word ${w.word}` })))), word(data)),
+    part("Words of your own", { note: "Teach it what you call things." }, data.words.length > 0 && h("ul.plain-list", {}, data.words.map((w) => h("li", {}, h("p", {}, h("b", {}, `“${w.word}”`), ` means ${w.skill.replaceAll("_", " ")}`), button("Forget it", () => change("skills.set_word", { word: w.word }), { kind: "quiet", key: `word ${w.word}`, about: w.word })))), word(data)),
     part("Not yet", { note: "Agreed, and not built. Listed so that you know it is not your fault when it says no." }, h("ul.planned", {}, data.skills.filter((s) => s.proof === "planned").map((s) => h("li", {}, h("b", {}, s.title), h("span", {}, s.what)))))),
   ];
   return out;
@@ -29,9 +29,9 @@ function skill(s, open, data) {
   const no = s.who.filter((w) => !w.may).map((w) => w.name);
   return row([h("h2.big", {}, s.title), h("p.chips", {}, s.origin !== "built in" && chip("hush", "Add-on"), chip(...PROOF[s.proof]), s.leaves_house ? chip("some", "Goes online") : chip("hush", "Stays at home"))],
     h("p", {}, s.what), s.examples.length > 0 && h("ul.examples", {}, s.examples.map((e) => h("li", {}, `“${e}”`))),
-    !s.can_switch ? h("p.small.always", {}, s.origin === "built in" ? "Always there." : s.why_not) : toggle(s.on ? "Switched on" : "Switched off", s.on, (value) => change("skills.switch", { skill: s.name, on: value }), { disabled: Boolean(s.needs && !s.on && !Object.keys(data.music.speakers).length), key: `skill ${s.name}` }),
-    h("details", { open }, h("summary", {}, "Who may, what leaves the house"), h("div.more", {}, s.who.length > 0 && [h("p", {}, chip("yes", "May"), " ", yes.join(", ") || "nobody"), no.length > 0 && h("p", {}, chip("no", "May not"), " ", no.join(", "))],
-      h("p", {}, h("b", {}, "Leaves the house: "), s.leaves_house || "nothing."), s.note && h("p", {}, s.note), s.who.length > 0 && h("p", {}, h("a", { href: "/people" }, "Change who may do what")))),
+    !s.can_switch ? h("p.small.always", {}, s.origin === "built in" ? "Always there." : s.why_not) : toggle(s.title, s.on, (value) => change("skills.switch", { skill: s.name, on: value }), { disabled: Boolean(s.needs && !s.on && !Object.keys(data.music.speakers).length), key: `skill ${s.name}` }),
+    fold(`who ${s.name}`, "Who may, what leaves the house", h("div.more", {}, s.who.length > 0 && [h("p", {}, chip("yes", "May"), " ", yes.join(", ") || "nobody"), no.length > 0 && h("p", {}, chip("no", "May not"), " ", no.join(", "))],
+      h("p", {}, h("b", {}, "Leaves the house: "), s.leaves_house || "nothing."), s.note && h("p", {}, s.note), s.who.length > 0 && h("p", {}, h("a", { href: "/people" }, "Change who may do what"))), { open }),
     s.name === "music" && music(data.music, open));
 }
 
@@ -43,11 +43,11 @@ function music(m, open) {
   const line = (room = "", player = "") => rows.append(h("div.pair", {}, input({ value: room, placeholder: "kitchen", "aria-label": "Room" }), input({ value: player, placeholder: "media_player.kitchen", "aria-label": "Speaker in Home Assistant", autocapitalize: "none" })));
   for (const [r, p] of Object.entries(m.speakers)) line(r, p);
   line();
-  return h("details", { open }, h("summary", {}, "Set up music"), form([h("div.fields", {}, field("Service", service), Object.keys(m.speakers).length > 0 && field("Usual room", usual), field("Loudest, in percent", loudest, "Nobody can ask for more.")),
+  return fold("set up music", "Set up music", form([h("div.fields", {}, field("Service", service), Object.keys(m.speakers).length > 0 && field("Usual room", usual), field("Loudest, in percent", loudest, "Nobody can ask for more.")),
     h("div.field", {}, h("span.label", {}, "Which speaker is in which room"), rows, h("p.small", {}, "The name of a speaker is its id in Home Assistant. Leave a line empty to drop it."))], async () => {
     const speakers = Object.fromEntries([...rows.children].map((p) => [...p.children].map((i) => i.value.trim())).filter(([r, p]) => r && p));
     await change("skills.set_music", { service: service.value, speakers, loudest: Number(loudest.value), ...(usual.value ? { usual_room: usual.value } : {}) });
-  }));
+  }), { open });
 }
 
 function order(o) {

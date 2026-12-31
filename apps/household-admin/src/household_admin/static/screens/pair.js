@@ -1,7 +1,7 @@
 // The page a new device opens with its one-time code. It works without a password: the code is the right.
 
 import { call } from "../api.js";
-import { button, field, form, h, input, toast } from "../ui.js";
+import { button, field, fieldSays, form, h, input, toast } from "../ui.js";
 
 function save(name, text) {
   const link = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/plain" })), download: name });
@@ -19,7 +19,7 @@ async function copy(text) {
 }
 
 function given(app, got) {
-  const line = (words, value, name) => h("div.field", {}, h("span.label", {}, words), h("div.copy", {}, h("code", {}, value), button("Copy", () => copy(value), { kind: "quiet", label: `Copy ${name}` })));
+  const line = (words, value, name) => h("div.field", {}, h("span.label", {}, words), h("div.copy", {}, h("code", {}, value), button("Copy", () => copy(value), { kind: "quiet", about: name })));
   const web = got.kind === "web";
   app.replaceChildren(h("main.entrance", { id: "main" }, h("p.mark.big", {}, "On My ", h("span", {}, "Say-So")), h("div", {}, h("h1.big", {}, `${got.name} is in.`),
     h("p.lead", {}, "This is shown once. Keep it on this device and nowhere else."), line("Its key", got.key, "the key"), web ? [line("Its name", got.id, "the name"), line("The assistant’s address", got.core_address, "the address")] : null,
@@ -32,14 +32,12 @@ function given(app, got) {
 export function enter(app) {
   const code = input({ value: decodeURIComponent(location.hash.slice(1)), autocapitalize: "characters", placeholder: "ABCD-EFGH" });
   if (location.hash) window.history.replaceState({}, "", location.pathname);
-  const wrong = h("p.wrong", { role: "alert", hidden: true });
   app.replaceChildren(h("main.entrance", { id: "main" }, h("p.mark.big", {}, "On My ", h("span", {}, "Say-So")), h("div", {}, h("h1.big", {}, "A new voice in the house."),
-    h("p.lead", {}, "Type the code from the page where you added this device. It works once."), form([field("One-time code", code), wrong], async () => {
+    h("p.lead", {}, "Type the code from the page where you added this device. It works once."), form([field("One-time code", code)], async () => {
       try {
         given(app, (await call("satellites.redeem", { code: code.value })).result);
       } catch (error) {
-        wrong.replaceChildren(h("span.sign", { "aria-hidden": "true" }, "✕"), `${error.message} ${error.hint}`);
-        wrong.hidden = false;
+        fieldSays(code, `${error.message} ${error.hint}`);
       }
     }, "Let it in"))));
   code.focus();

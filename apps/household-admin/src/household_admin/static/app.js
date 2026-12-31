@@ -36,6 +36,7 @@ const SCREENS = [
 const app = document.getElementById("app");
 let now = { path: null, data: "", stop: null, signedIn: false };
 let turn = 0;
+let redraw = false; // a control may show what was chosen and not what is so: the next drawing counts even if the data is what it was
 
 function where() {
   const [first = "", ...rest] = location.pathname.split("/").filter(Boolean).map(decodeURIComponent);
@@ -55,7 +56,7 @@ function menu(current) {
       const a = link(s);
       a.addEventListener("click", () => sheet.close());
       return a;
-    })), [densitySwitch(), shell.can("openSettings") && button("Settings of this app", () => shell.tell("openSettings"), { kind: "quiet" }), button("Sign out", leave, { kind: "quiet" }), button("Close", () => sheet.close(), { kind: "quiet" })]);
+    })), [densitySwitch(), shell.can("openSettings") && button("Settings of this app", () => shell.tell("openSettings"), { kind: "quiet" }), button("Sign out", leave, { kind: "quiet" })]);
   } }, "More");
   return [
     h("header.top", {}, h("a.mark.big", { href: "/", "aria-label": "On My Say-So, home" }, "On My ", h("span", {}, "Say-So")),
@@ -77,9 +78,45 @@ function frame(current) {
   return main;
 }
 
-/** Show the screen of the address. `fresh`: another screen than before; otherwise the same one with new data. */
-async function show({ fresh = false } = {}) {
+/** What somebody typed and did not save comes along to the new drawing of a screen, and so does what they had opened. */
+function bring(old, main) {
+  const forms = [...main.querySelectorAll("form")];
+  for (const f of old.forms) {
+    const i = forms.findIndex((n) => asks(n) === asks(f));
+    if (i >= 0) forms.splice(i, 1)[0].replaceWith(f);
+  }
+  for (const text of old.texts) {
+    const same = main.querySelector(`textarea[data-key="${CSS.escape(text.dataset.key)}"]`);
+    if (same && same.value !== text.value) Object.assign(same, { value: text.value }).dataset.dirty = "";
+  }
+  for (const d of main.querySelectorAll("details")) if (old.open.includes(d.dataset.key)) d.open = true;
+}
+
+const asks = (form) => [...form.querySelectorAll("label,legend,[type=submit]")].map((e) => e.textContent).join("|");
+
+const kept = (main) => ({
+  forms: [...main.querySelectorAll("form[data-dirty],form[data-sent]")],
+  texts: [...main.querySelectorAll("textarea[data-dirty]")],
+  open: [...main.querySelectorAll("details[open]")].map((d) => d.dataset.key),
+});
+
+const alike = (main, at) => [...main.querySelectorAll(at.tagName)].filter((e) => e.textContent === at.textContent);
+
+/** Put the focus back to where it was before a screen was drawn again: the same thing, or what is chosen in its group, or the heading. */
+function settle(before, main) {
+  const { at, key, nth } = before;
+  if (!at || document.activeElement === at) return;
+  let same = main.contains(at) ? at : key ? main.querySelector(`[data-key="${CSS.escape(key)}"]`) : alike(main, at)[nth];
+  if (same?.type === "radio" && !same.checked) same = [...main.querySelectorAll("input[type=radio]")].find((r) => r.name === same.name && r.checked) || same;
+  if (!same || same.disabled) same = document.getElementById("title");
+  same?.focus({ preventScroll: true });
+}
+
+/** Show the screen of the address. `fresh`: another screen than before; otherwise the same one with new data. `again`: draw it even if the
+ * data is what it was. */
+async function show({ fresh = false, again = false } = {}) {
   const mine = ++turn;
+  redraw ||= again;
   const { first, rest } = where();
   const entry = SCREENS.find((s) => s.path === first);
   if (!entry) return go("/", { replace: true });
@@ -97,25 +134,32 @@ async function show({ fresh = false } = {}) {
     data = await entry.screen.load(rest);
   } catch (error) {
     if (mine !== turn) return;
-    if (error.code === "offline" && !fresh) return;
-    if (["sign_in", "wrong_csrf", "set_up_first"].includes(error.code)) return;
-    now.path = null;
-    main.replaceChildren(h("div.empty", {}, h("h1.big", { id: "title", tabindex: "-1" }, error.code === "offline" ? "SaySo cannot be reached." : "That did not work."),
-      h("p", {}, error.code === "offline" ? "Is the computer it runs on switched on, and are you at home or connected to it?" : `${error.message} ${error.hint || ""}`),
-      h("div.actions", {}, button("Try again", () => show({ fresh: true })), error.code === "broken_settings" && first !== "settings" && h("a.btn.quiet", { href: "/settings" }, "Open Settings"))));
-    return;
+    if (error.code === "offline" && redraw && now.path === path) data = JSON.parse(now.data); // the last that was heard is still truer than a choice nobody made
+    else if (error.code === "offline" && !fresh) return;
+    else {
+      if (["sign_in", "wrong_csrf", "set_up_first"].includes(error.code)) return;
+      now.path = null;
+      main.replaceChildren(h("div.empty", {}, h("h1.big", { id: "title", tabindex: "-1" }, error.code === "offline" ? "SaySo cannot be reached." : "That did not work."),
+        h("p", {}, error.code === "offline" ? "Is the computer it runs on switched on, and are you at home or connected to it?" : `${error.message} ${error.hint || ""}`),
+        h("div.actions", {}, button("Try again", () => show({ fresh: true })), error.code === "broken_settings" && first !== "settings" && h("a.btn.quiet", { href: "/settings" }, "Open Settings"))));
+      return;
+    }
   }
   if (mine !== turn) return;
   const text = JSON.stringify(data);
-  if (!fresh && text === now.data && path === now.path) return;
-  if (!fresh && busy(main)) return; // somebody is typing: it shows with the next change
-  const key = document.activeElement?.dataset?.key;
+  if (!fresh && !redraw && text === now.data && path === now.path) return;
+  if (!fresh && !redraw && busy(main)) return; // somebody is typing: it shows with the next change
+  const at = main.contains(document.activeElement) ? document.activeElement : null;
+  const before = { at, key: at?.dataset.key, nth: at && alike(main, at).indexOf(at) };
+  redraw = false;
+  const old = !fresh && kept(main);
   const view = entry.screen.view(data, { rest, go, reload: () => show() });
   main.replaceChildren(...[view].flat(Infinity).filter(Boolean));
+  if (old) bring(old, main);
   document.title = `${main.querySelector("h1")?.textContent || entry.name} · On My Say-So`;
   now = { ...now, path, data: text };
   if (fresh && now.moved) document.getElementById("title")?.focus({ preventScroll: true });
-  else if (key) main.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  else settle(before, main);
   now.moved = true;
 }
 
@@ -127,6 +171,7 @@ function busy(main) {
 async function start() {
   now.stop?.();
   now.stop = null;
+  for (const open of document.querySelectorAll("dialog[open]")) open.close(); // nothing of the inside stays over the entrance
   let state;
   try {
     state = await session();
@@ -158,9 +203,11 @@ async function start() {
   await show({ fresh: true });
 }
 
-onChanged(() => show());
+onChanged(() => now.signedIn && show({ again: true }));
+document.addEventListener("saved", (event) => { if (now.signedIn && document.getElementById("main")?.contains(event.target)) show({ again: true }); });
 onTrouble({
   offline: (is) => { const el = document.querySelector(".offline"); if (el) el.hidden = !is; },
+  back: () => { if (now.signedIn) show({ again: true }); },
   signedOut: () => { if (now.signedIn) { now.signedIn = false; start(); } },
 });
 prepare(go);

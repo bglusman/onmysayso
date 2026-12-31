@@ -2,7 +2,7 @@
 
 import { read } from "../api.js";
 import { change } from "../change.js";
-import { area, button, chip, goto, h, part, pick, row, stage, toast } from "../ui.js";
+import { area, button, chip, fold, goto, h, part, pick, row, stage, toast } from "../ui.js";
 
 export async function load() {
   return read("behaviour.list");
@@ -43,20 +43,24 @@ function one(rule) {
   };
   const use = async (id) => {
     if (id === "builtin") return change("behaviour.use_builtin", { decision: rule.name });
-    if (id === "own") { details.open = true; editor.focus(); return null; }
-    const script = rule.choices.find((c) => c.id === id).script;
-    editor.value = script;
-    return change("behaviour.set_script", { decision: rule.name, script });
+    if (id === "own") { // nothing has changed yet, so the choice goes back to what is so
+      for (const b of choice.querySelectorAll("input")) b.checked = b.value === rule.now;
+      details.open = true;
+      results.replaceChildren(h("p.small", {}, "Nothing has changed yet. Write it here, then press “Use this script”."));
+      return editor.focus();
+    }
+    return change("behaviour.set_script", { decision: rule.name, script: rule.choices.find((c) => c.id === id).script });
   };
   const words = (v) => (Array.isArray(v) ? v.join(", ") : { bool: "yes or no", "bool?": "yes, no or nothing", str: "a word", "str?": "a word or nothing", int: "a number", caps: "a list of rights", str_list: "a list of words", reason_map: "a name and a reason for each" }[v] || v);
-  const details = h("details.editor", { open: rule.now === "own" }, h("summary", {}, "Write your own"), h("div.more", {},
+  const details = fold("editor", "Write your own", h("div.more", {},
     h("p", {}, "A script is a few lines of Lua. It gets facts about the moment and says what to do. ", h("code", {}, "delegate(\"builtin\", facts)"), " asks the built-in rule. It can do nothing else: no files, no network."),
     h("div.shape", {}, h("div", {}, h("h4", {}, "What it knows"), h("dl", {}, Object.entries(rule.knows).map(([k, v]) => [h("dt", {}, h("code", {}, k)), h("dd", {}, words(v))]))), h("div", {}, h("h4", {}, "What it answers"), h("dl", {}, Object.entries(rule.answers).map(([k, v]) => [h("dt", {}, h("code", {}, k)), h("dd", {}, words(v))])))),
-    editor, h("div.actions", {}, button("Try it", () => tryIt(editor.value), { kind: "quiet", key: "try" }), button("Use this script", async () => { if (await tryIt(editor.value)) await change("behaviour.set_script", { decision: rule.name, script: editor.value }); }, { key: "use" })), results));
+    editor, h("div.actions", {}, button("Try it", () => tryIt(editor.value), { kind: "quiet", key: "try" }), button("Use this script", async () => { if (await tryIt(editor.value)) await change("behaviour.set_script", { decision: rule.name, script: editor.value }); }, { key: "use" })), results), { open: rule.now === "own", class: "editor" });
   const options = [["builtin", "The built-in rule", rule.builtin], ...rule.choices.map((c) => [c.id, c.title, c.what]), ["own", "Something of your own", "A short script. You can try it before it counts."]];
+  const choice = pick("What should it do?", "rule", options, rule.now, use);
   return [
     stage("plain", rule.title, h("p.lead", {}, rule.question), h("p.back", {}, h("a", { href: "/behaviour" }, "← All rules"))),
-    h("section.part", {}, pick("What should it do?", "rule", options, rule.now, use)),
+    h("section.part", {}, choice),
     h("section.part", {}, details),
   ];
 }
