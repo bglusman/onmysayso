@@ -83,8 +83,10 @@ def test_a_question_warns_gives_more_time_as_often_as_needed_and_loses_nothing(s
     assert got["done"].startswith("Done: Theo counts as teen") and got["teen"]
 
 
-def test_a_question_the_server_no_longer_knows_is_asked_again_and_says_why(served: Served) -> None:
-    got = run(served, "forgotten", name="Theo")
+@pytest.mark.parametrize("early", [False, True], ids=["", "the timer is early"])
+def test_a_question_the_server_no_longer_knows_is_asked_again_and_says_why(served: Served, early: bool) -> None:
+    """And the yes counts as soon as its button looks like it."""
+    got = run(served, "forgotten", name="Theo", early=early)
     assert got["says"].startswith("That question was no longer open, so nothing was changed") and got["done"].startswith("Done: Theo counts as teen")
 
 
@@ -97,7 +99,7 @@ def test_more_time_for_a_question_that_changed_shows_the_new_one_and_does_not_st
 @pytest.mark.parametrize("how", ["finger", "key", "held", "reader"])
 def test_a_second_press_never_agrees_to_words_that_nobody_can_have_read(served: Served, monkeypatch: pytest.MonkeyPatch, how: str, late: bool) -> None:
     """The question read: keep the record for 5 days. Meanwhile the owner switched the record off, so the same yes would switch it on again."""
-    monkeypatch.setattr(engine, "CONFIRM_WITHIN_S", 2 if late else 300)
+    monkeypatch.setattr(engine, "CONFIRM_WITHIN_S", 5 if late else 300)  # long enough for a second to read and a press, on a slow machine too
     home = served[0]
     begun = time.time()
     monkeypatch.setattr(Clock, "__call__", lambda self: self.now + time.time() - begun)

@@ -108,8 +108,9 @@ Object.assign(globalThis, {
     const answer = await real(new URL(path, base), { ...options, headers: { ...options.headers, cookie, ...(options.method === "POST" ? { origin: new URL(base).origin } : {}) } });
     for (const c of answer.headers.getSetCookie()) if (!/_known|browser/i.test(c.split("=")[0])) cookie = c.split(";")[0];
     if (options.method === "POST") seen.push({ path, ...JSON.parse(options.body) });
-    if (path.startsWith("/api/v1/session")) csrf = (await answer.clone().json()).csrf ?? csrf;
-    return answer;
+    const whole = await answer.arrayBuffer(); // the end of an answer may come long after its beginning: until then it is under way
+    if (path.startsWith("/api/v1/session")) csrf = JSON.parse(new TextDecoder().decode(whole)).csrf ?? csrf;
+    return new Response(whole.byteLength ? whole : null, { status: answer.status, headers: answer.headers });
   } });
 Object.defineProperty(globalThis, "navigator", { value: {} });
 root.append(body);
@@ -117,6 +118,7 @@ root.append(body);
 // ---- what somebody does and is told
 
 const until = async (test, what) => { for (const end = Date.now() + 8000; Date.now() < end; await sleep(5)) { const got = test(); if (got) return got; } throw new Error(`never: ${what}`); };
+if (args.early) { const later = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => later(f, ms >= 1000 ? ms - 40 : ms, ...a); } // node on a busy machine: a timer counts from before the work that set it
 let under_way = 0;
 { const f = globalThis.fetch; globalThis.fetch = async (...a) => { under_way++; try { return await f(...a); } finally { under_way--; } }; }
 const quiet = async () => { for (let calm = 0; calm < 5; await sleep(4)) calm = under_way ? 0 : calm + 1; };
@@ -307,8 +309,9 @@ const RUN = {
     for (const [path, key] of args.openers) {
       await open(path); const from = document.querySelectorAll("button").find((b) => (b.dataset.key || "").startsWith(key)); press(from); await until(sheet, `${path} ${key}`);
       const close = sheet().querySelectorAll("button").filter((b) => nameOf(b) === "Close" && shownName(b) === "Close").length, inside = sheet().contains(document.activeElement);
-      const words = document.getElementById(sheet().getAttribute("aria-labelledby"))?.textContent; named(sheet(), "Close").click(); await sleep(5);
-      out.push({ path, key, close, inside, words, back: document.activeElement === from, gone: !sheet() });
+      const words = document.getElementById(sheet().getAttribute("aria-labelledby"))?.textContent; named(sheet(), "Close").click(); await sleep(5); await quiet();
+      out.push({ path, key, close, inside, words, back: document.activeElement === from || (Boolean(from.dataset.key) && document.activeElement.dataset.key === from.dataset.key), // after a no the screen is drawn again: the same button, and another element
+        gone: !sheet() });
     }
     return out;
   },

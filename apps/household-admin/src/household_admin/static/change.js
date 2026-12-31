@@ -75,10 +75,13 @@ function question(first, names, again, note) {
     /** New words stand there, of the first question as well: the second tap of two may land on its yes. A yes has to begin after there was time to
      * see them; until then the button says that it waits. */
     const wait = () => {
-      open = performance.now() + READ_MS;
+      open = Infinity;
       agree.setAttribute("aria-disabled", "true");
       clearTimeout(opens);
-      opens = setTimeout(() => agree.removeAttribute("aria-disabled"), READ_MS);
+      opens = setTimeout(() => { // one moment for both: a button that looks usable is, also when the timer of a busy machine is a little early
+        open = performance.now();
+        agree.removeAttribute("aria-disabled");
+      }, READ_MS);
     };
     const take = (next) => {
       const other = q && !sameAs(q, next);
