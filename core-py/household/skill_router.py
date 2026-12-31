@@ -39,6 +39,8 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 from household.action_facts import TurnFacts
 from household.authority import (
     dispatch_skill,
+    has_forecast,
+    has_home_control,
     permitted_skills,
     skill_refusal,
     skill_result_outcome,
@@ -915,7 +917,7 @@ def run_open_form(
         if any(s.form is not None and s.form.name == existing.form_name and s.form.stop_closes for s in registry.all()):
             form_store.clear(form_key)
         return None
-    permitted = permitted_skills(registry, decision=decision, mcp=mcp)
+    permitted = permitted_skills(registry, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))
     owner = next((s for s in permitted if s.form is not None and s.form.name == existing.form_name), None)
     if owner is None or owner.form is None:
         return None
@@ -1029,7 +1031,7 @@ def _dispatch_offer(
     turn_log: Any, on_result: Callable[[str, dict[str, Any], str], None] | None,
     announce_kind: bool = False, dispatched: list[tuple[Mapping[str, Any], SkillResult | None]] | None = None,
 ) -> str | None:
-    if skill_refusal(chosen, decision=decision, mcp=mcp) is not None or cancel.is_set() or not still_valid():
+    if skill_refusal(chosen, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant)) is not None or cancel.is_set() or not still_valid():
         return None
     result, spoken = _dispatch_chosen(
         chosen, offer.args, command=command, registry=registry, ctx=ctx, decision=decision,
@@ -1160,7 +1162,7 @@ def run_pending_offers(
     if is_stop_command:
         offer_store.clear(offer_key)
         return None
-    by_name = {s.name: s for s in permitted_skills(registry, decision=decision, mcp=mcp)}
+    by_name = {s.name: s for s in permitted_skills(registry, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))}
     live = tuple(c for c in pending.choices if c.skill_name in by_name)
     if not live:
         offer_store.clear(offer_key)
@@ -1278,7 +1280,7 @@ def run_routed_skill(
     """
     if not registry or cancel.is_set() or not still_valid():
         return None
-    permitted = permitted_skills(registry, decision=decision, mcp=mcp)
+    permitted = permitted_skills(registry, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))
     if not permitted:
         return None
     has_forms = any(skill.form is not None for skill in permitted)

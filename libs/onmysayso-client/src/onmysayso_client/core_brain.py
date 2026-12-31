@@ -84,6 +84,10 @@ class _CoreConnectionError(RuntimeError):
     """Transport failure or malformed/oversize server frame on a core connection."""
 
 
+class _CoreRefusedError(_CoreConnectionError):
+    """The core explicitly refused this device (for example, its place is past its ``until`` date)."""
+
+
 class _CoreNotIdentifiedError(RuntimeError):
     """The core refused ``speaker.identify`` for this account."""
 
@@ -272,6 +276,9 @@ class _CoreClient:
             if not isinstance(data, dict):
                 raise _CoreConnectionError("hello.ok must be an object")
             if data.get("type") == "error":
+                msg = str(data.get("message") or "").strip()
+                if data.get("code") == "unauthorized" and msg and msg != "unknown device or wrong token":
+                    raise _CoreRefusedError(msg)
                 raise _CoreConnectionError(f"hello rejected: {data.get('code')}")
             if data.get("type") != "hello.ok":
                 raise _CoreConnectionError("expected hello.ok")
@@ -1140,6 +1147,10 @@ class CoreBrain:
             return SPOKEN_ERRORS["core_old"]
         except _CoreNotIdentifiedError:
             return SPOKEN_ERRORS["not_identified"]
+        except _CoreRefusedError as exc:
+            log.warning("core refused acct=%s: %s", account_tag(account_key), exc)
+            await client.close()
+            return str(exc)
         except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.warning("core unreachable acct=%s: %s", account_tag(account_key), type(exc).__name__)
             await client.close()
@@ -1161,6 +1172,11 @@ class CoreBrain:
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             return "core_old"
+        except _CoreRefusedError as exc:
+            reason = str(exc)
+            log.warning("core refused acct=%s: %s", account_tag(identity.strip().lower()), reason)
+            await client.close()
+            return f"core refused: {reason}"
         except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.info("core not reachable acct=%s: %s", account_tag(identity.strip().lower()), type(exc).__name__)
             await client.close()

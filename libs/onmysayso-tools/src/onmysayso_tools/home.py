@@ -19,6 +19,38 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Partly, 
 log = logging.getLogger(__name__)
 
 HOME_TOOL = "home_assistant"
+NO_HOME_REPLY = "I can't control anything here."
+NO_HOME_PROMPT = (
+    "\n\nThis place has no home control, lights, locks, or speakers. "
+    f"If asked to control devices, lights, locks, or music here, reply: {NO_HOME_REPLY}"
+)
+HOME_CONTROL_TOOLS: frozenset[str] = frozenset({"office_light", "ha_state", HOME_TOOL, "media"})
+FORECAST_TOOL = "weather"
+_NO_HOME_ASK = re.compile(
+    r"^\s*(?:(?:please|hey|okay|ok|can you|could you|would you|will you)\s+)*"
+    r"(?:"
+    r"(?:turn|switch|dim|brighten|toggle|shut|flip|put)\s+(?:on|off|up|down)\s+(?:all\s+|both\s+)?(?:the\s+|my\s+|our\s+)?(?:\w+\s+){0,2}(?:lights?|lamps?|fans?|switch(?:es)?|outlets?|plugs?|tv|television|blinds|shades?|curtains?|thermostat|heat|heating|heater|ac|air(?:\s+conditioning)?|cooling|music|audio|radio|volume)\b"
+    r"|(?:turn|switch|shut|flip)\s+(?:all\s+|both\s+)?(?:the\s+|my\s+|our\s+)?(?:\w+\s+){0,2}(?:lights?|lamps?|fans?|switch(?:es)?|outlets?|plugs?|tv|television|heater|ac|heating|cooling|music|radio)\s+(?:on|off|up|down)\b"
+    r"|(?:dim|brighten|toggle)\s+(?:all\s+|both\s+)?(?:the\s+|my\s+|our\s+)?(?:\w+\s+){0,2}(?:lights?|lamps?)\b"
+    r"|(?:lock|unlock|open|close|shut)\s+(?:all\s+|both\s+)?(?:the\s+|my\s+|our\s+)?(?:\w+\s+){0,2}(?:doors?|locks?|garage(?:\s+door)?|gate|blinds|shades?|curtains?|windows?)\b"
+    r"|make\s+(?:it|the\s+(?:\w+\s+){0,2}(?:room|house|apartment|flat|place|kitchen|bedroom|living\s+room|office)|things)\s+(?:a\s+(?:little|bit|little\s+bit)\s+)?(?:warmer|cooler|hotter|colder|brighter|dimmer|darker|quieter|louder)\b"
+    r"|(?:play|put\s+on)\s+(?:some\s+|the\s+|my\s+|a\s+)?(?:\w+\s+){0,2}(?:music|songs?|tracks?|albums?|playlists?|radio|audiobooks?|podcasts?)\b"
+    r"|(?:stop|pause|resume|skip|mute|unmute)\s+(?:the\s+|my\s+|our\s+)?(?:\w+\s+){0,2}(?:music|song|track|album|playlist|radio|audiobook|podcast|tv|television|speakers?|audio)\b"
+    r")"
+    r"(?:\s+in\s+(?:the\s+|my\s+|our\s+)?\w+(?:\s+\w+)?)?"
+    r"(?:\s+please)?\s*[.!?]*\s*$",
+    re.I,
+)
+
+
+def asks_home_control(text: str) -> bool:
+    """True only when the whole sentence is a bare direct command to control devices, lights, locks, or speakers."""
+    s = text.strip()
+    if s.endswith("?") and re.match(r"^\s*(?:why|when|who|how|what)\b", s, re.I):
+        return False
+    return bool(_NO_HOME_ASK.match(s))
+
+
 HOME_TOOL_TEXT = ("Control or query anything in the home: lights, thermostat, heating, cooling, temperature, covers, media, "
                   "sensors, scenes. In brackets: what a device can do beyond on and off. For anything about the home ALWAYS "
                   "call home_assistant; never say you lack access. Pass the request in plain words (for example 'turn on the office light', 'set the office light to 40% brightness' or 'what is the thermostat set to').")

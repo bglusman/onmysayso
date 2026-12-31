@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 DEFAULT_TIMEOUT_S = 5.0
 DEFAULT_MAX_TOOLS = 8
+DEFAULT_PLACE = "home"
 
 
 class Who(enum.Enum):
@@ -44,6 +45,7 @@ class McpServerConfig:
     token: str | None = field(default=None, repr=False)
     outside: bool = True
     timeout_s: float = DEFAULT_TIMEOUT_S
+    places: frozenset[str] = frozenset({DEFAULT_PLACE})
 
     @property
     def words(self) -> str:

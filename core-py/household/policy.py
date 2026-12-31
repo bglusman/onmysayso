@@ -160,6 +160,7 @@ def decide_turn(
     playing: bool = False,
     turn_source: str | None = None,
     voice_recognized: bool = False,
+    place: str = "home",
     dispatcher: PolicyDispatcher | None = None,
 ) -> TurnDecision:
     """Asks the ``turn_access`` decision and gives callers its answer as a ``TurnDecision``."""
@@ -178,6 +179,7 @@ def decide_turn(
             playing=playing,
             turn_source=turn_source,
             voice_recognized=voice_recognized,
+            place=place,
         )
     else:
         facts = TurnAccessFacts(
@@ -194,6 +196,7 @@ def decide_turn(
             playing=playing,
             turn_source=turn_source,
             voice_recognized=voice_recognized,
+            place=place,
         )
     outcome = unwrap_decision(
         dispatcher.decide("turn_access", facts) if dispatcher is not None else decide("turn_access", facts)

@@ -28,7 +28,7 @@ from onmysayso_tools.mcp import MODERN, HttpClient, McpClient, McpError, McpTool
 from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure
 
 from household.confirm import ANSWER_S, ASSUMED_GAVE_UP, ASSUMED_REFUSAL, read_answer
-from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig
+from household.mcp_config import DEFAULT_PLACE, McpConfig, McpServerConfig, McpToolConfig
 
 log = logging.getLogger("household.mcp")
 
@@ -347,8 +347,9 @@ class TurnMcp:
     """One turn. ``before``: what the turn before asked. ``seconds_left``: of the turn. ``busy``: another question is being asked."""
 
     def __init__(self, hub: McpHub, *, before: AskedChange | None, seconds_left: Callable[[], float], stopped: Callable[[], bool],
-                 busy: Callable[[], bool], clock: Callable[[], float] = time.monotonic) -> None:
+                 busy: Callable[[], bool], clock: Callable[[], float] = time.monotonic, place: str = DEFAULT_PLACE) -> None:
         self._hub, self._before, self._left, self._stopped, self._busy, self._clock = hub, before, seconds_left, stopped, busy, clock
+        self.place = place
         self._away: set[str] = set()  # servers that did not answer in this turn: nobody waits for them twice
         self._answered: frozenset[str] = frozenset()  # the servers whose text is in this turn
         self.closed_by: frozenset[str] = frozenset()  # the same, once the model has seen it
@@ -397,12 +398,13 @@ class TurnMcp:
         return None if found is None else (found[0].cfg, found[1])
 
     def offers(self) -> list[McpOffer]:
-        """Every tool that is there; who may have it is not decided here."""
+        """Every tool available at this place; who may have it is not decided here."""
         out = []
         for name in self._hub.names():
             found = self._hub.find(name)
             known = found[0].definitions.get(name) if found is not None else None
-            if found is not None and known is not None and self.open_to(found[0].cfg.name):
+            if (found is not None and known is not None and self.place in found[0].cfg.places
+                    and self.open_to(found[0].cfg.name)):
                 out.append(McpOffer(found[0].cfg, found[1], known))
         return out
 

@@ -153,6 +153,7 @@ class _StubMcp:
     """Two representative MCP tools covering Who.ADULTS (local read) and Who.FAMILY (outside change)."""
 
     closed_by: frozenset[str] = frozenset()
+    place = "home"
     _offers = (
         _StubMcpOffer(
             McpServerConfig(name="in", tools=(), outside=False),

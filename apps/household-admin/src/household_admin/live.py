@@ -205,7 +205,9 @@ class RealLive:
         out = [self._core_service()]
         if (cfg := now.cfg) is not None:
             out += self._model_services(cfg)
-            if cfg.ha.dry_run and cfg.ha.token is None:
+            if cfg.ha is None:
+                out.append(_service("home", "Home Assistant", "off", "Not set up for home.", ""))
+            elif cfg.ha.dry_run and cfg.ha.token is None:
                 out.append(_service("home", "Home Assistant", "warn", "Not connected: practice mode, nothing is really switched.", "Set its address and key under Models and services."))
             else:
                 out.append(self._look("home", "Home Assistant", cfg.ha.url, f"{host_of(cfg.ha.url)} does not answer", "Is Home Assistant running? Its address is under Models and services."))
@@ -321,6 +323,8 @@ class RealLive:
 
     def look_for_devices(self) -> dict[str, Any]:
         cfg = self._ws.config()
+        if cfg.ha is None:
+            raise Refused("Home Assistant is not configured for home.", code="not_configured")
         if not cfg.ha.token or cfg.ha.token == "not-visible-here":
             raise Refused("Home Assistant cannot be asked from here: its key is not known to this app.", code="key_missing",
                           hint="Set it under Models and services.")

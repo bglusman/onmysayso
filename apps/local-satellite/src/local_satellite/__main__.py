@@ -169,7 +169,7 @@ async def check(cfg: Config) -> int:
         finally:
             await brain.close()
         report(problem is None, "the core knows this device and its account" if problem is None else
-               f"{CORE_PROBLEMS[problem]} at {cfg.core.url} (is the tunnel up? is the device entry in the core's config?)")
+               f"{CORE_PROBLEMS.get(problem, problem)} at {cfg.core.url} (is the tunnel up? is the device entry in the core's config?)")
     try:
         tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         speech = b"".join([c async for c in tts.synthesize_pcm("Librarian is ready.")])

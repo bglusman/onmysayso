@@ -31,7 +31,7 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malfo
 from onmysayso_tools.tools import ToolContext
 from onmysayso_voice.speakerid.access import Cap
 
-from household.authority import ProgramTerms, cap_for_tool, dispatch_tool, offered_tools
+from household.authority import ProgramTerms, cap_for_tool, dispatch_tool, has_forecast, has_home_control, offered_tools
 from household.config import DEFAULT_FOREGROUND_S
 
 if TYPE_CHECKING:
@@ -345,7 +345,8 @@ class CoreHostTools:
         mcp = getattr(self._ctx.assistant, "mcp", None)
         return frozenset(
             t.name
-            for t in offered_tools(decision=self._decision, home=self._home, mcp=mcp, skills=skills)
+            for t in offered_tools(decision=self._decision, home=self._home, mcp=mcp, skills=skills,
+                                   has_home=has_home_control(self._ctx.assistant), has_open_forecast=has_forecast(self._ctx.assistant))
             if t.name != PROGRAM_TOOL and (mcp is None or mcp.spec(t.name) is None)
         )
 

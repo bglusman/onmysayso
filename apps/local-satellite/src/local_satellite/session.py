@@ -37,6 +37,7 @@ RECONNECT_S = 10.0
 PRUNE_S = 3600.0
 SETTLE_MS = 500  # an echo canceller needs the start of a reply to adapt: speech in it does not cut
 REFUSED_RETRY_S = 60.0
+PLACE_REFUSED_RETRY_S = 3600.0
 OWN_VOICE_MAX_S = 600.0  # longer than any reply, whose end is always reported: this only bounds a bug
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
 
@@ -425,7 +426,12 @@ class Session:
             if shown != self._core_problem:
                 self._core_problem = shown
                 self._on_change()
-            await asyncio.sleep(REFUSED_RETRY_S if problem == "not_identified" else RECONNECT_S)
+            retry_s = (
+                PLACE_REFUSED_RETRY_S if problem and problem.startswith("core refused:")
+                else REFUSED_RETRY_S if problem == "not_identified"
+                else RECONNECT_S
+            )
+            await asyncio.sleep(retry_s)
 
     async def _expire_recordings(self) -> None:
         while True:

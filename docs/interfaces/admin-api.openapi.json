@@ -6070,6 +6070,38 @@
              },
              "maxItems": 1000
             },
+            "places": {
+             "type": "array",
+             "items": {
+              "type": "object",
+              "properties": {
+               "name": {
+                "type": "string"
+               },
+               "has_home_control": {
+                "type": "boolean"
+               },
+               "has_speakers": {
+                "type": "boolean"
+               },
+               "timezone": {
+                "type": "string"
+               },
+               "until": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "name",
+               "has_home_control",
+               "has_speakers",
+               "timezone",
+               "until"
+              ],
+              "additionalProperties": false
+             },
+             "maxItems": 1000
+            },
             "gaps": {
              "type": "object",
              "properties": {},
@@ -6080,6 +6112,7 @@
            "required": [
             "satellites",
             "rooms",
+            "places",
             "gaps"
            ],
            "additionalProperties": false

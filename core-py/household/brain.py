@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import datetime as _dt
 import functools
 import itertools
 import json
@@ -41,10 +42,9 @@ from onmysayso_programs.types import ClockFn, ProgramLimits, WaitFn
 from onmysayso_protocol import messages as m
 from onmysayso_protocol.version import BuildVersion, compare_versions, format_version, read_version
 from onmysayso_tools.agent import FILLERS, Agent
-from onmysayso_tools.alarm_time import resolve_tz
 from onmysayso_tools.announce import Announcer
 from onmysayso_tools.alarm_skills import ALARM_STOP_DECISION, AlarmStopFacts, handle_ringing
-from onmysayso_tools.alarm_time import local_zone_name
+from onmysayso_tools.alarm_time import local_zone_name, now_in_zone
 from onmysayso_tools.announce_skill import (
     ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts, AnnounceOutcome, AnnounceRateLimiter, normalize_room,
 )
@@ -54,7 +54,7 @@ from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
-from onmysayso_tools.home import HOME_TOOL, HomeTool
+from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
@@ -68,10 +68,13 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    TOOL_CAP, cap_for_tool, dispatch_tool, may_change, may_set_listening, mcp_refusal, offered_tools,
-    permitted_skills, ProfileName, select_turn_models, validate_skills,
+    TOOL_CAP, cap_for_tool, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
+    mcp_refusal, offered_tools, permitted_skills, ProfileName, select_turn_models, validate_skills,
 )
-from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
+from household.config import (
+    DEFAULT_FOREGROUND_S, DEFAULT_PLACE, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig,
+    WeatherConfig, endpoint_is_private_capable,
+)
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
@@ -134,6 +137,18 @@ def _prompt_room_line(raw_room: object) -> str:
         return ""
     return f"\n\nThis turn is from the {room_name}."
 
+def _prompt_place_line(raw_place: object) -> str:
+    """Return a safe place-context line for the system prompt when multiple places are configured."""
+    if not isinstance(raw_place, str) or not raw_place:
+        return ""
+    place_name = " ".join(raw_place.replace("_", " ").replace("-", " ").split())
+    if not place_name or len(place_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(place_name):
+        return ""
+    if raw_place == DEFAULT_PLACE:
+        return "\n\nThis turn is at home."
+    return f"\n\nYou are at {place_name}, not at home. Memories about the home itself may not apply here."
+
+
 log = logging.getLogger("core_py.brain")
 BEGAN_SILENTLY_S = 30.0  # longer than any follow-up window: what a satellite hears without a wake word may be the music itself
 OPEN_QUESTION_S = 60.0  # how long after a question ends a follow-up answer on the same microphone may see it
@@ -143,9 +158,29 @@ def _always_valid() -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class Place:
+    """Per-place runtime handles, looked up once per turn from the device's configured place."""
+
+    name: str
+    ha: HaClient | None
+    home: HomeTool | None
+    media: MediaTool | None
+    quieter: MediaTool | None
+    weather: WeatherConfig = field(default_factory=WeatherConfig)
+    timezone: str | None = None
+    until: _dt.date | None = None
+
+    def expired(self, today: _dt.date | None = None) -> bool:
+        if self.until is None:
+            return False
+        now_date = today if today is not None else now_in_zone(self.timezone).date()
+        return now_date > self.until
+
+
 @dataclass
 class _AssistantComponents:
-    ha: HaClient
+    ha: HaClient | None
     child: bool
 
 
@@ -174,6 +209,8 @@ class _BrainAnnounceHost:
     child_people: frozenset[str]
     _heard_in: Mapping[str, tuple[str, str, float]]
     _accounts_on: Mapping[str, frozenset[str]]
+    _same_place: Callable[[str], bool]
+    _tz_name: str | None
 
     def decide(self, facts: AnnounceFacts) -> AnnounceOutcome:
         return unwrap_decision(self._policy.decide(ANNOUNCE_DECISION, facts))
@@ -185,25 +222,25 @@ class _BrainAnnounceHost:
         self._limiter.record(person)
 
     def connected_clients(self) -> list[tuple[str, Any, str]]:
-        return [(device_id, conn, room) for device_id, conn, room, _ in self._scheduler.connected_voice_clients()]
+        return [(device_id, conn, room) for device_id, conn, room, _ in self._scheduler.connected_voice_clients(device_filter=self._same_place)]
 
     def heard_in(self, person: str) -> tuple[str, str] | None:
         device_id, room, at = self._heard_in.get(person, ("", "", -math.inf))
-        return (device_id, room) if time.monotonic() - at <= HEARD_RECENTLY_S else None
+        return (device_id, room) if device_id and self._same_place(device_id) and time.monotonic() - at <= HEARD_RECENTLY_S else None
 
     def own_places(self, people: frozenset[str]) -> list[tuple[str, str]]:
         """An account on a satellite says only who may speak there: it is somebody's own when nobody else has one."""
-        rooms = self._scheduler.satellite_rooms()
+        rooms = self._scheduler.satellite_rooms(device_filter=self._same_place)
         return [(device_id, room) for device_id, room in rooms.items() if (who := self._accounts_on.get(device_id)) and who <= people]
 
     def known_connected_rooms(self) -> frozenset[str]:
-        return self._scheduler.known_rooms()
+        return self._scheduler.known_rooms(device_filter=self._same_place)
 
     def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool | None]:
         return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner)
 
     def now(self) -> datetime:
-        return datetime.now(resolve_tz(self._scheduler.tz_name))  # quiet hours are those of the house, not of the host
+        return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
 
 
 class _AssistantAdapter:
@@ -212,7 +249,7 @@ class _AssistantAdapter:
     def __init__(
         self,
         timers: DeviceTimers,
-        ha: HaClient,
+        ha: HaClient | None,
         *,
         child: bool,
         home: HomeTool | None = None,
@@ -222,6 +259,8 @@ class _AssistantAdapter:
         child_game_reply: str | None = None,
         socratic: SocraticSession | None = None,
         language: str | None = None,
+        timezone: str | None = None,
+        place_name: str = "",
         style: str = "",
         listening: ListeningRequest | None = None,
         fixed_listening: bool = False,
@@ -281,6 +320,8 @@ class _AssistantAdapter:
         self.child_game_reply = child_game_reply
         self.socratic = socratic
         self.language = language  # of every reply; None: the language of the question
+        self.timezone = timezone  # of the turn's place; None: the host's
+        self.place_name = place_name  # non-empty when multiple places are set
         self.style = style  # how the person of this turn is talked to
         self.listening = listening
         self.fixed_listening = fixed_listening  # a voice device that does not say how it listens: nobody can change it by asking
@@ -298,6 +339,8 @@ class _AssistantAdapter:
         return {**self.timers.alarm_env(), "just_rang": self.ringing}
 
     def _weather(self) -> str:
+        if self.c.ha is None:
+            return "refused: no home control here"
         try:
             return weather_say(self.c.ha.state(WEATHER_ENTITY))
         except HaError as e:
@@ -667,15 +710,17 @@ class HouseholdAgent(Agent):
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         mode_directive = directive(command)
         has_mode = socratic is not None
-        home: HomeTool | None = getattr(self.assistant, "home", None)
-        media: MediaTool | None = getattr(self.assistant, "media", None)
+        has_home = has_home_control(self.assistant)
+        has_open_forecast = has_forecast(self.assistant)
+        home: HomeTool | None = getattr(self.assistant, "home", None) if has_home else None
+        media: MediaTool | None = getattr(self.assistant, "media", None) if has_home else None
         recipes: RecipeTool | None = getattr(self.assistant, "recipes", None)
         skills_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
         program_limits: ProgramLimits | None = prog.limits if prog is not None else None
         names: set[str] = set()
         listing: str | None = None
         if still_valid() and not cancel.is_set():
-            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
+            available = offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
             names = {tool.name for tool in available}
             md_starts = mode_directive is not None and has_mode and mode_directive.action == "start" and mode_directive.has_topic
             listing = None if md_starts or (game is not None and "questions_game" in names and game.active()) \
@@ -765,7 +810,7 @@ class HouseholdAgent(Agent):
                                 and not (ask is not None and cursors is not None) and not explicit_game and not (review_notice and asked_review))
                     if can_spec:
                         assert skills_reg is not None
-                        spec_permitted = permitted_skills(skills_reg, decision=decision, mcp=mcp)
+                        spec_permitted = permitted_skills(skills_reg, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast)
                         spec_rem = t0 + deadline_s - time.perf_counter()
                         if getattr(addr_router, "can_route", lambda *_a, **_kw: False)(
                             command, spec_permitted, decision=decision, cancel=cancel, remaining_s=spec_rem
@@ -895,7 +940,7 @@ class HouseholdAgent(Agent):
                 try:
                     reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
                                        no_voice_for=no_voice_for,
-                                       may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
+                                       may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in, place=mcp.place) is None)
                 finally:
                     on_tool(False)
                 if reply is not None:
@@ -1153,6 +1198,14 @@ class HouseholdAgent(Agent):
                 pending_route.abort()
             if not decision.perhaps_the_tv and _pending_before is not None and _offer_store is not None and _offer_key is not None and _offer_store.peek(_offer_key) is _pending_before:
                 _offer_store.clear(_offer_key)
+        # Whole-sentence bare home-control commands run after skills and the router, so other skills
+        # mentioning devices are handled first.
+        if not has_home and not busy and asks_home_control(command):
+            if _offer_store is not None and _offer_key is not None:
+                _offer_store.clear(_offer_key)
+            turn_log.route["tools"] = []
+            yield NO_HOME_REPLY
+            return
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
             invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
@@ -1335,13 +1388,15 @@ class HouseholdAgent(Agent):
             self.memory.prompt_endpoint = endpoint
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(viewer, command, turn_log, hosted=models.prompt_is_hosted)
+             + _prompt_place_line(getattr(self.assistant, "place_name", ""))
              + _prompt_room_line(getattr(self.assistant, "room", None))
              + (("\n\n" + PROMPT + (" " + CHILD_PROMPT if child else ""))
                 if socratic is not None and (socratic.active or socratic_starting)
                 and not (game is not None and game.active()) else "")
+             + (NO_HOME_PROMPT if not has_home else "")
              + (" When describing games, use this description. " + GAME_DESCRIPTION
                 if game is not None and "questions_game" in {
-                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
+                    t.name for t in offered_tools(decision=decision, home=home, programs=program_limits, questions=game, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                 } else "")
              + (f" {note}" if game is not None and "questions_game" in names and (note := game.paused_note()) else "")
              + (" " + extra if (extra := capability_prompt(names)) else "")
@@ -1440,10 +1495,10 @@ class HouseholdAgent(Agent):
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
             if last and step:
@@ -1692,16 +1747,66 @@ class HouseholdBrain:
         else:
             self._log_memory = LogMemory(cfg.state_dir / "memory.sqlite")
             self._memory_policy = MemoryPolicy(self._log_memory)
-        self._ha = HaClient(
-            token=cfg.ha.token,
-            url=cfg.ha.url,
-            dry_run=cfg.ha.dry_run,
-            via_curl=cfg.ha.via_curl,
-            allowlist=OFFICE_LIGHTS,
-            office_light=OFFICE_LIGHT,
-            timeout=min(5.0, max(1.0, cfg.turn_deadline_s)),
-        )
+        self._places: dict[str, Place] = {}
+        self._home_stops: dict[str, threading.Event] = {}
+        self._home_threads: dict[str, threading.Thread] = {}
+        self._quiet_pools: dict[str, ThreadPoolExecutor] = {}
         ann_cfg = cfg.announce
+        ann_aliases = dict(ann_cfg.room_aliases) if ann_cfg is not None else {}
+        self._place_aliases: dict[str, dict[str, str]] = {}
+        for place_name, pcfg in cfg.places.items():
+            ha_client: HaClient | None = None
+            home_tool: HomeTool | None = None
+            quieter: MediaTool | None = None
+            if pcfg.ha is not None:
+                ha_client = HaClient(
+                    token=pcfg.ha.token,
+                    url=pcfg.ha.url,
+                    dry_run=pcfg.ha.dry_run,
+                    via_curl=pcfg.ha.via_curl,
+                    allowlist=OFFICE_LIGHTS,
+                    office_light=OFFICE_LIGHT,
+                    timeout=min(5.0, max(1.0, cfg.turn_deadline_s)),
+                )
+                home_tool = (
+                    HomeTool(ha_client, known_rooms=self._device_rooms.values() if place_name == DEFAULT_PLACE else ())
+                    if pcfg.ha.home_tool else None
+                )
+                speakers = pcfg.media
+                if speakers is not None:
+                    quiet_name = "quiet-players.json" if place_name == DEFAULT_PLACE else f"quiet-players-{place_name}.json"
+                    ebook_name = "ebook-places.json" if place_name == DEFAULT_PLACE else f"ebook-places-{place_name}.json"
+                    # Starting playback can take several seconds: a longer wait than a switch gets.
+                    quieter = MediaTool(
+                        replace(ha_client, timeout=min(12.0, max(1.0, cfg.turn_deadline_s * 0.6)), calls=[]),
+                        speakers.config,
+                        AbsClient(speakers.audiobookshelf.url, speakers.audiobookshelf.token,
+                                  speakers.audiobookshelf.library_id, via_curl=pcfg.ha.via_curl)
+                        if speakers.audiobookshelf is not None else None,
+                        SpotifyClient(speakers.spotify.client_id, speakers.spotify.client_secret, speakers.spotify.market)
+                        if speakers.spotify is not None else None,
+                        ebooks=speakers.ebooks.open(cfg.state_dir / ebook_name) if speakers.ebooks is not None else None,
+                        quiet_state_path=cfg.state_dir / quiet_name,
+                    )
+                    quieter.on_change = self._notify_here
+                    quieter.quiet_policy = lambda facts, q=quieter: unwrap_decision(self._policy.decide(q.quiet_decision, facts))
+                    quieter.room_policy = lambda facts, q=quieter: unwrap_decision(self._policy.decide(q.room_decision, facts))
+                    self._quiet_pools[place_name] = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"quiet-{place_name}")
+            self._place_aliases[place_name] = {
+                **(dict(quieter.config.aliases) if quieter is not None else {}),
+                **ann_aliases,
+            }
+            self._places[place_name] = Place(
+                name=place_name,
+                ha=ha_client,
+                home=home_tool,
+                media=quieter,
+                quieter=quieter,
+                weather=pcfg.weather,
+                timezone=pcfg.timezone,
+                until=pcfg.until,
+            )
+        home_place = self._places.get(DEFAULT_PLACE)
         if ann_cfg is None:
             ann_mode = AnnounceMode.WS_ONLY
             announcer: Announcer | None = None
@@ -1709,9 +1814,10 @@ class HouseholdBrain:
         else:
             ann_mode = ann_cfg.mode
             late_after_s = ann_cfg.late_after_s
+            ann_ha = home_place.ha if home_place is not None else None
             announcer = (
-                Announcer(self._ha, ann_cfg.targets)
-                if ann_mode != AnnounceMode.WS_ONLY and ann_cfg.targets.configured
+                Announcer(ann_ha, ann_cfg.targets)
+                if ann_ha is not None and ann_mode != AnnounceMode.WS_ONLY and ann_cfg.targets.configured
                 else None
             )
         self._began_silently: dict[str, float] = {}  # device -> when a turn there last ended in what is heard, without a word
@@ -1727,6 +1833,8 @@ class HouseholdBrain:
             time_scale=cfg.time_scale,
             mode=ann_mode,
             announcer=announcer,
+            allow_ha_for=lambda dev_id: self._place_for(dev_id).name == DEFAULT_PLACE,
+            same_place=self._same_place,
             late_after_s=late_after_s,
             on_alert=lambda dev: self._alerts.__setitem__(dev, time.monotonic()),
             on_ringing=self._ringing_changed,
@@ -1771,39 +1879,10 @@ class HouseholdBrain:
             if cfg.hosted is not None and cfg.hosted.prefer
             else None
         )
-        self._home: HomeTool | None = (
-            HomeTool(self._ha, known_rooms=self._device_rooms.values()) if cfg.ha.home_tool else None
-        )
-        media_cfg = cfg.media
-        quieter = (
-            # Starting playback can take a speaker several seconds: a longer wait than a light gets.
-            MediaTool(replace(self._ha, timeout=min(12.0, max(1.0, cfg.turn_deadline_s * 0.6)), calls=[]), media_cfg.config,
-                      AbsClient(media_cfg.audiobookshelf.url, media_cfg.audiobookshelf.token,
-                                media_cfg.audiobookshelf.library_id, via_curl=cfg.ha.via_curl)
-                      if media_cfg.audiobookshelf is not None else None,
-                      SpotifyClient(media_cfg.spotify.client_id, media_cfg.spotify.client_secret, media_cfg.spotify.market)
-                      if media_cfg.spotify is not None else None,
-                      ebooks=media_cfg.ebooks.open(cfg.state_dir / "ebook-places.json") if media_cfg.ebooks is not None else None,
-                      quiet_state_path=cfg.state_dir / "quiet-players.json")
-            if media_cfg is not None else None)
-        if quieter is not None:
-            quieter.on_change = self._notify_here
-            quieter.quiet_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.quiet_decision, facts))
-            quieter.room_policy = lambda facts: unwrap_decision(self._policy.decide(quieter.room_decision, facts))
-        self._media: MediaTool | None = quieter
-        self._quieter = quieter
-        self._room_aliases: dict[str, str] = {
-            **(dict(quieter.config.aliases) if quieter is not None else {}),
-            **(dict(ann_cfg.room_aliases) if ann_cfg is not None else {}),
-        }
-        self._quiet_pool: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="quiet") if quieter is not None else None
-        )
+        self._room_aliases: dict[str, str] = dict(self._place_aliases.get(DEFAULT_PLACE, ann_aliases))
         self._recipes: RecipeTool | None = RecipeTool(cfg.recipes.api_key, file=cfg.recipes.file) if cfg.recipes is not None else None
         self._recipe_cursors = RecipeCursors()
         self._mcp: McpHub | None = McpHub(cfg.mcp, cfg.state_dir) if cfg.mcp is not None else None
-        self._home_stop: threading.Event | None = None
-        self._home_thread: threading.Thread | None = None
         self._program_limits: ProgramLimits | None = cfg.programs.to_limits() if cfg.programs is not None else None
         self.program_registry = ActiveProgramRegistry()
         later = cfg.programs.background_limits() if cfg.programs is not None else None
@@ -1828,8 +1907,10 @@ class HouseholdBrain:
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
         self._log_addressed_status(cfg)
-        if note := cfg.weather.startup_note(ha_ready=self._ha.has_token):
-            log.warning("%s", note) if cfg.weather.source == "open_meteo" else log.info("%s", note)
+        for place_name, place in self._places.items():
+            if note := place.weather.startup_note(ha_ready=place.ha is not None and place.ha.has_token):
+                tag = "" if len(self._places) == 1 and place_name == DEFAULT_PLACE else f" [{place_name}]"
+                log.warning("%s%s", note, tag) if place.weather.source == "open_meteo" else log.info("%s%s", note, tag)
         self._gathering: GatheringService | None = None
         if cfg.gathering.enabled:
             self._gathering = GatheringService(
@@ -2051,17 +2132,63 @@ class HouseholdBrain:
                 _close_zone_resources(registry, policies)
         return roster, registry, policies, seed_report
 
+    def _place_for(self, device_id: str) -> Place:
+        rec = self._records.get(device_id)
+        if rec is None:
+            return Place(name="", ha=None, home=None, media=None, quieter=None)
+        return self._places[rec.place]
+
+    def _same_place(self, device_a: str, device_b: str) -> bool:
+        pa, pb = self._place_for(device_a).name, self._place_for(device_b).name
+        return bool(pa) and pa == pb
+
+    # Single-place test fixture accessors for the default ``home`` place only (never used as a fallback).
+    @property
+    def _ha(self) -> HaClient | None:
+        return self._places[DEFAULT_PLACE].ha
+
+    @_ha.setter
+    def _ha(self, value: HaClient | None) -> None:
+        self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], ha=value)
+
+    @property
+    def _home(self) -> HomeTool | None:
+        return self._places[DEFAULT_PLACE].home
+
+    @_home.setter
+    def _home(self, value: HomeTool | None) -> None:
+        self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], home=value)
+
+    @property
+    def _media(self) -> MediaTool | None:
+        return self._places[DEFAULT_PLACE].media
+
+    @_media.setter
+    def _media(self, value: MediaTool | None) -> None:
+        self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], media=value)
+
+    @property
+    def _quieter(self) -> MediaTool | None:
+        return self._places[DEFAULT_PLACE].quieter
+
+    @_quieter.setter
+    def _quieter(self, value: MediaTool | None) -> None:
+        self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], quieter=value)
+
     async def startup(self) -> None:
         self.timers.start(asyncio.get_running_loop())
         self._expiry.start()
         if self._mcp is not None:
             self._mcp.start()
-        if self._home is not None and self._home_stop is None:
-            self._home_stop = threading.Event()
-            self._home_thread = self._home.start_refresh(self._cfg.ha.home_refresh_s, stop=self._home_stop)
-        if self._quieter is not None:  # a music backend that cannot work is an ERROR in the log now, not a surprise later
-            threading.Thread(target=self._quieter.check_music, daemon=True, name="music-check").start()
-            self._in_quiet_pool(self._quieter.restore_stale)
+        for place_name, place in self._places.items():
+            pcfg = self._cfg.places[place_name]
+            if place.home is not None and pcfg.ha is not None and place_name not in self._home_stops:
+                stop = threading.Event()
+                self._home_stops[place_name] = stop
+                self._home_threads[place_name] = place.home.start_refresh(pcfg.ha.home_refresh_s, stop=stop)
+            if place.quieter is not None:  # a music backend that cannot work is an ERROR in the log now, not a surprise later
+                threading.Thread(target=place.quieter.check_music, daemon=True, name=f"music-check-{place_name}").start()
+                self._in_quiet_pool(place_name, place.quieter.restore_stale)
 
     def overlap_report(self) -> str:
         """Plain-word summary of clashing skill groups; empty string when nothing clashes."""
@@ -2076,21 +2203,25 @@ class HouseholdBrain:
             problems.append(f"llm: {p}")
         if self._hosted_llm is not None and (p := self._hosted_llm.probe()):
             problems.append(f"hosted: {p}")
-        if self._media is not None:
-            if self._media.config.music_backend != "none" and (p := self._media.check_music() or self._media.unchecked):
-                problems.append(f"media.music: {p}")
-            problems.extend(self._media.check_books())
+        for place_name, place in self._places.items():
+            speakers = place.media
+            if speakers is not None:
+                tag = "" if len(self._places) == 1 and place_name == DEFAULT_PLACE else f" ({place_name})"
+                if speakers.config.music_backend != "none" and (p := speakers.check_music() or speakers.unchecked):
+                    problems.append(f"media.music{tag}: {p}")
+                problems.extend(f"{p}{tag}" for p in speakers.check_books())
         for name in self._cfg.decisions.skill_order:
             if name not in self._skills:
                 problems.append(f"decisions.skill_order: unknown skill {name!r}")
         return problems
 
     async def shutdown(self) -> None:
-        if self._quieter is not None:
-            await asyncio.to_thread(self._quieter.save_satellite_positions)
-            self._quieter.close_timers()
-        pool, self._quiet_pool = self._quiet_pool, None
-        if pool is not None:
+        for place in self._places.values():
+            if place.quieter is not None:
+                await asyncio.to_thread(place.quieter.save_satellite_positions)
+                place.quieter.close_timers()
+        pools, self._quiet_pools = list(self._quiet_pools.values()), {}
+        for pool in pools:
             pool.shutdown(wait=False, cancel_futures=True)
         if self._background is not None:
             await asyncio.to_thread(self._background.shutdown)
@@ -2098,12 +2229,12 @@ class HouseholdBrain:
         if self._mcp is not None:
             await asyncio.to_thread(self._mcp.stop)
         self._expiry.stop()
-        if self._home_stop is not None:
-            self._home_stop.set()
-            if self._home_thread is not None:
-                await asyncio.to_thread(self._home_thread.join, 2.0)
-            self._home_stop = None
-            self._home_thread = None
+        for place_name, stop in list(self._home_stops.items()):
+            stop.set()
+            thread = self._home_threads.pop(place_name, None)
+            if thread is not None:
+                await asyncio.to_thread(thread.join, 2.0)
+        self._home_stops.clear()
         await self.timers.shutdown()
         self._demotions.close()
         if self._zone_registry is not None:
@@ -2152,7 +2283,7 @@ class HouseholdBrain:
         if slot.state != SlotState.IDENTIFIED:
             return None
         d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot,
-                        dispatcher=self._policy)
+                        place=self._place_for(device.device_id).name, dispatcher=self._policy)
         if d.guest:
             return None
         person = PersonId(d.person) if self._roster and d.person is not None else None
@@ -2175,7 +2306,18 @@ class HouseholdBrain:
             return
         self._zone_registry.router.clear_override(self._slot_override_key(state, account))
 
+    def refuse_connect(self, device: Device) -> str | None:
+        """Plain refusal reason when ``device``'s place is past its ``until`` date; None when allowed."""
+        place = self._place_for(device.device_id)
+        if place.until is not None and place.expired():
+            reason = f"This device's place ({place.name}) was only open until {place.until.isoformat()}."
+            log.warning("connection refused device=%s place=%s until=%s", device.device_id, place.name, place.until.isoformat())
+            return reason
+        return None
+
     async def on_connect(self, device: Device, conn: NotifyTarget) -> None:
+        if (refusal := self.refuse_connect(device)) is not None:
+            raise ConnectionRefusedError(refusal)
         self._loop = asyncio.get_running_loop()
         if not self.timers.started:
             self.timers.start(asyncio.get_running_loop())
@@ -2191,7 +2333,7 @@ class HouseholdBrain:
         if not smoke:
             if rec is not None and not rec.gateway:
                 d = decide_turn(ceiling=rec.ceiling, user=rec.user, mode="normal", guest_hint=device.shared,
-                                dispatcher=self._policy)
+                                place=self._place_for(device.device_id).name, dispatcher=self._policy)
                 person = memory_person(self._roster, device.device_id, d.person) if self._roster and not d.guest else None
                 owner = timer_scope(decision=d, roster_person=person)[0]
                 if not d.guest:
@@ -2264,25 +2406,37 @@ class HouseholdBrain:
 
     def open_stream(self, token: str) -> Any:
         """Open a core-issued ``/stream/<token>`` grant for HTTP delivery to its satellite."""
-        return self._quieter.streams.open(token) if self._quieter is not None else None
+        for place in self._places.values():
+            if place.quieter is not None and (stream := place.quieter.streams.open(token)) is not None:
+                return stream
+        return None
 
-    async def on_stream_state(self, _device: Device, conn: Any, msg: m.StreamState) -> None:
+    async def on_stream_state(self, device: Device, conn: Any, msg: m.StreamState) -> None:
         """Forward a satellite's ``stream.state`` update, bound to its own session id."""
         state = self._sessions.get(id(conn))
-        if state is None or self._quieter is None:
+        place = self._place_for(device.device_id)
+        if state is None or place.quieter is None:
             return
-        self._in_quiet_pool(self._quieter.on_stream_state, state.session_id, msg.stream_id, msg.state,
+        self._in_quiet_pool(place.name, place.quieter.on_stream_state, state.session_id, msg.stream_id, msg.state,
                             msg.position_s, msg.volume, msg.detail)  # it may save the place on the book server
 
     async def on_notify_state(self, device: Device, _conn: Any, msg: m.NotifyState) -> None:
         """A satellite began to play a household announcement, or dropped it."""
         self._sched.announcement_state(device.device_id, msg.notify_id, msg.state)
 
-    async def any_playing(self, players: list[str]) -> bool | None:
+    async def any_playing_for(self, device: Device, players: list[str]) -> bool | None:
         """For a voice device that behaves differently while something plays near it. None: not known."""
-        if not self._ha.token:
+        ha = self._place_for(device.device_id).ha
+        if ha is None or not ha.token:
             return None
-        return await asyncio.to_thread(self._ha.any_playing, players)
+        return await asyncio.to_thread(ha.any_playing, players)
+
+    async def any_playing(self, players: list[str]) -> bool | None:
+        """For a voice device without device context: checks only the default ``home`` place."""
+        place = self._places.get(DEFAULT_PLACE)
+        if place is None or place.ha is None or not place.ha.token:
+            return None
+        return await asyncio.to_thread(place.ha.any_playing, players)
 
     def _drop_open(self, device_id: str, conn: Any, session_id: str | None = None) -> None:
         mk = _MicKey(device_id, room if isinstance(room := getattr(conn, "room", None), str) else None)
@@ -2313,9 +2467,11 @@ class HouseholdBrain:
                 router.clear_override(state.session_id)
         if state is not None:
             self.timers.cancel_all(device.device_id, owner=f"~unknown:{state.session_id}")
-        if state is not None and self._quieter is not None:
-            self._quieter.disconnect_caller(state.session_id)
-            self._in_quiet_pool(self._quieter.disconnect, state.session_id)
+        if state is not None:
+            place = self._place_for(device.device_id)
+            if place.quieter is not None:
+                place.quieter.disconnect_caller(state.session_id)
+                self._in_quiet_pool(place.name, place.quieter.disconnect, state.session_id)
         self.timers.unregister_connection(device.device_id, conn)
 
     def take_verbatim(self, account: str | None, turn_id: str) -> bool:
@@ -2333,7 +2489,7 @@ class HouseholdBrain:
     def take_turn_flags(self, account: str | None, turn_id: str) -> tuple[bool, bool]:
         return self._turn_flags.pop((account or "", turn_id), (False, False))
 
-    def _in_quiet_pool(self, work: Callable[..., object], *args: Any) -> None:
+    def _in_quiet_pool(self, place_name: str, work: Callable[..., object], *args: Any) -> None:
         """Off the event loop, one after the other: a slow speaker holds up no turn."""
         def logged() -> None:
             try:
@@ -2341,8 +2497,9 @@ class HouseholdBrain:
             except Exception:
                 log.exception("quieting a speaker failed")
 
-        if self._quiet_pool is not None:  # else the core is ending: the next start puts back what is still quiet
-            self._quiet_pool.submit(logged)
+        pool = self._quiet_pools.get(place_name)
+        if pool is not None:  # else the core is ending: the next start puts back what is still quiet
+            pool.submit(logged)
 
     async def on_listen_start(self, device: Device, conn: Any, source: str | None = None) -> None:
         """Quiet the room's speaker if we started what is playing on it; never blocks the turn."""
@@ -2350,27 +2507,30 @@ class HouseholdBrain:
         state = self._sessions.get(id(conn))
         if source in ("wake", "button") and (state is None or not state.smoke):
             self._drop_open(device.device_id, conn)
-        if self._quieter is None or not isinstance(room, str) or not room:
+        place = self._place_for(device.device_id)
+        if place.quieter is None or not isinstance(room, str) or not room:
             return
         holder = self._conn_state(device, conn).session_id
-        self._quieter.heard_from(holder, source or "wake")
+        place.quieter.heard_from(holder, source or "wake")
         if source not in ("speaking", "followup"):  # an open microphone alone does not silence what was just asked for
-            self._in_quiet_pool(self._quieter.start_listening, holder, room, source or "wake")
+            self._in_quiet_pool(place.name, place.quieter.start_listening, holder, room, source or "wake")
 
     async def on_listen_end(self, device: Device, conn: Any) -> None:
         """Release this connection's quiet hold and restore the speaker if nobody else holds it."""
         state = self._sessions.get(id(conn))
         if state is None or not state.smoke:
             self._drop_open(device.device_id, conn)
-        if self._quieter is None or state is None:
+        place = self._place_for(device.device_id)
+        if place.quieter is None or state is None:
             return
-        self._quieter.heard_from(state.session_id, "end")
-        self._in_quiet_pool(self._quieter.end_listening, state.session_id)
+        place.quieter.heard_from(state.session_id, "end")
+        self._in_quiet_pool(place.name, place.quieter.end_listening, state.session_id)
 
     async def on_turn_done(self, device: Device, conn: NotifyTarget) -> None:
         state = self._sessions.get(id(conn))
-        if state is not None and self._quieter is not None:
-            self._quieter.turn(state.session_id)
+        place = self._place_for(device.device_id)
+        if state is not None and place.quieter is not None:
+            place.quieter.turn(state.session_id)
         own = f"~unknown:{state.session_id}" if state is not None and state.smoke else None
         self.timers.schedule_deliver_due(device.device_id, owner=own)
 
@@ -2388,7 +2548,8 @@ class HouseholdBrain:
         room = getattr(state.conn, "room", None)
         if isinstance(room, str) and room and self._sched.is_ringing(state.device_id, room=room):
             return True  # like what plays here, an alarm is anybody's to stop
-        return self._quieter is not None and self._quieter.stop_here(room, device_id=state.device_id) is not None
+        quieter = self._place_for(state.device_id).quieter
+        return quieter is not None and quieter.stop_here(room, device_id=state.device_id) is not None
 
     def _ringing_changed(self, device_id: str) -> None:
         """Voice clients keep a bare "stop" to themselves unless something here is to be stopped: tell them (thread-safe)."""
@@ -2502,9 +2663,10 @@ class HouseholdBrain:
     ) -> None:
         """Register ``turn_id`` on a gateway connection and apply any inline speaker check."""
         state = self._conn_state(device, conn)
-        if self._quieter is not None:
+        quieter = self._place_for(device.device_id).quieter
+        if quieter is not None:
             room = getattr(conn, "room", None)  # the wake may have come by another account's connection of the same device
-            self._quieter.turn(state.session_id, [s.session_id for s in self._sessions.values() if s is state or (
+            quieter.turn(state.session_id, [s.session_id for s in self._sessions.values() if s is state or (
                 s.device is not None and s.device.device_id == device.device_id and getattr(s.conn, "room", None) == room)])
         if state.gateway is None:
             return
@@ -2533,7 +2695,7 @@ class HouseholdBrain:
             return ""
         decision = decide_turn(ceiling=rec.ceiling, user=None, mode=mode,
                                guest_hint=privacy_hint == "guest", speaker=slot, limit=_speaker_limit(privacy_hint),
-                               dispatcher=self._policy)
+                               place=self._place_for(device.device_id).name, dispatcher=self._policy)
         if (not still_valid() or decision.private_turn or decision.guest or slot.state != SlotState.IDENTIFIED
                 or slot.account is None or not decision.allows(Cap.LOCAL_ANSWER)):
             return ""
@@ -2576,6 +2738,10 @@ class HouseholdBrain:
         attested_acct: str | None = None
         mem_person: PersonId | None = None
 
+        place = self._place_for(device.device_id)
+        if (refusal := self.refuse_connect(device)) is not None:
+            yield refusal
+            return
         if rec is not None and rec.gateway:
             assert state.gateway is not None
             if not state.gateway.has_turn(turn_id):
@@ -2600,7 +2766,7 @@ class HouseholdBrain:
             decision = decide_turn(
                 ceiling=ceiling, user=None, mode=mode, guest_hint=guest_hint, speaker=slot_view,
                 limit=limit, playing=is_playing, turn_source=turn_source, voice_recognized=voice_ok,
-                dispatcher=self._policy,
+                place=place.name, dispatcher=self._policy,
             )
             if m.voice_is_assumed(voice) and (decision.access.caps & HIGH_HARM):
                 assert voice is not None
@@ -2627,7 +2793,7 @@ class HouseholdBrain:
         else:
             guest_hint = guest or device.shared
             decision = decide_turn(ceiling=ceiling, user=user, mode=mode, guest_hint=guest_hint,
-                                   limit=_speaker_limit(privacy_hint), dispatcher=self._policy)
+                                   limit=_speaker_limit(privacy_hint), place=place.name, dispatcher=self._policy)
             still_valid = _always_valid
             if self._roster is not None and not decision.guest:
                 mem_person = memory_person(self._roster, device.device_id, decision.person)
@@ -2798,7 +2964,7 @@ class HouseholdBrain:
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
-                           busy=lambda: forgetting.has_line) if self._mcp is not None else None
+                           busy=lambda: forgetting.has_line, place=place.name) if self._mcp is not None else None
         # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
@@ -2816,7 +2982,8 @@ class HouseholdBrain:
 
         device_timers = DeviceTimers(
             self._sched, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel,
-            known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids, stop_rule=_stop_rule,
+            known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids,
+            stop_rule=_stop_rule, tz_name=place.timezone,
         )
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
         asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
@@ -2832,10 +2999,13 @@ class HouseholdBrain:
         bad_check = speaker is not None and speaker.check is not None and self._is_bad(speaker.check.score)
         if voice_known and decision.person and asking_room is not None and not state.smoke and not decision.perhaps_the_tv and not bad_check:
             self._note_heard(decision.person, device.device_id, conn, unsaid=decision.private_turn or no_store)
+        same_place = lambda dev_id, pn=place.name: self._place_for(dev_id).name == pn
+        place_aliases = self._place_aliases.get(place.name, self._room_aliases)
         known_rooms = frozenset(
             normalize_room(r)
-            for r in (*self._device_rooms.values(), *self._sched.known_rooms(), *self._room_aliases.keys(), *self._room_aliases.values(),
-                      *(self._quieter.config.speakers.keys() if self._quieter is not None else ()))
+            for r in (*(self._device_rooms.values() if place.name == DEFAULT_PLACE else ()),
+                      *self._sched.known_rooms(device_filter=same_place), *place_aliases.keys(), *place_aliases.values(),
+                      *(place.quieter.config.speakers.keys() if place.quieter is not None else ()))
             if r
         )
         recs, roster_p = self._records.values(), (self._roster.people if self._roster is not None else ())
@@ -2859,36 +3029,40 @@ class HouseholdBrain:
             sender_name=decision.person if named else None,
             rate_key=str(mem_person) if mem_person is not None else (decision.person or asker_owner),
             perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
-            room_aliases=self._room_aliases, child_people=child_people, _heard_in=self._heard_in,
+            room_aliases=place_aliases, child_people=child_people, _heard_in=self._heard_in,
             _accounts_on={d: frozenset(a.person.strip().lower() for a in r.attested_accounts.values()) for d, r in self._records.items() if r.gateway},
+            _same_place=same_place, _tz_name=place.timezone,
         )
+        prompt_place = place.name if len(self._places) > 1 or place.name != DEFAULT_PLACE else ""
         assistant = _AssistantAdapter(
             timers=device_timers,
-            ha=self._ha,
+            ha=place.ha,
             child=child,
-            home=self._home,
+            home=place.home,
             programs=turn_programs,
             questions=room_questions,
             questions_judge=self._questions_judge,
             child_game_reply=GROWN_UP_REPLY if grown_ups_only else None,
             socratic=socratic_session,
             language=self._language,
+            timezone=place.timezone,
+            place_name=prompt_place,
             style=person_style.style if person_style is not None else "",
             listening=listening_request,
             fixed_listening=rec is not None and rec.gateway and listening_mode is None,
             listening_mode=listening_mode if rec is not None and rec.gateway else None,
             reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
-            media=self._media,
-            quieter=None if state.smoke else self._quieter,
+            media=place.media,
+            quieter=None if state.smoke else place.quieter,
             recipes=self._recipes,
             recipe_cursors=self._recipe_cursors,
             recipe_key=RecipeKey(device.device_id, acct or "-",
                                  decision.profile.value + ("+guest" if decision.guest else "")),
             room=asking_room,
             announce_host=announce_host,
-            skill_extra={"announce": {"room_aliases": self._room_aliases, "known_rooms": known_rooms, "known_people": known_people,
+            skill_extra={"announce": {"room_aliases": place_aliases, "known_rooms": known_rooms, "known_people": known_people,
                                       "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
-                         "weather": self._cfg.weather.as_dict()},
+                         "weather": place.weather.as_dict()},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
@@ -2935,7 +3109,7 @@ class HouseholdBrain:
             def assistant_later() -> _AssistantAdapter:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
-                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
+                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, tz_name=place.timezone)
                 out.programs = out.questions = out.listening = out.forgetting = out.mcp = out.pending_before = out.pending_offer = None
                 out.room_blocked, out.seconds_left = set(), None
                 return out
@@ -2952,6 +3126,7 @@ class HouseholdBrain:
                     playing=playing is True if gw else False,
                     turn_source=turn_source if gw else None,
                     voice_recognized=_voice_recognized(slot, voice, guest_hint=guest_hint) if slot is not None else False,
+                    place=place.name,
                     dispatcher=self._policy,
                 )
 
@@ -3312,8 +3487,8 @@ class HouseholdBrain:
             guest=guest,
             offered_books=assistant.offered_books,
             followup_rooms=assistant.asked_rooms or (
-                self._quieter.said_rooms(text)
-                if self._quieter is not None and reply_text.rstrip().endswith("?") and assistant.pending_offer is None
+                place.quieter.said_rooms(text)
+                if place.quieter is not None and reply_text.rstrip().endswith("?") and assistant.pending_offer is None
                 else ()
             ),
             speaker_room=assistant.speaker_room,

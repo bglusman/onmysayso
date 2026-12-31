@@ -364,7 +364,7 @@ def test_quiet_hours_are_those_of_the_house(tmp_path: Path, monkeypatch: pytest.
         await home.enter(RINA, "kitchen")
         await home.enter(KAEL, "office")
         for name in ("Pacific/Kiritimati", "Pacific/Pago_Pago"):
-            home.brain.timers.tz_name = name
+            home.brain._places["home"] = replace(home.brain._places["home"], timezone=name)
             hours.clear()
             await home.say("tell the office dinner is ready")
             assert set(hours) <= {datetime.now(ZoneInfo(name)).hour, (datetime.now(ZoneInfo(name)).hour - 1) % 24} and hours

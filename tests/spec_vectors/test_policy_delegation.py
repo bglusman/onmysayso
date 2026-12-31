@@ -62,6 +62,7 @@ SAMPLE_FACTS: dict[str, Any] = {
         playing=False,
         turn_source="wake",
         voice_recognized=True,
+        place="home",
     ),
     "hosted_allowed": HostedAllowedFacts(caps=Cap.HOSTED_MODELS.value, guest=False, holds_private=False),
     "model_route": ModelRouteFacts(

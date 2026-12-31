@@ -284,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
     if not is_this_machine(a.host) and not use_tls:
         ap.error("--host beyond this machine requires TLS (--tls-cert/--tls-key or --self-signed), or keep the default 127.0.0.1 behind a TLS proxy")
     logging.basicConfig(level=a.log_level.upper(), format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    # A trial start says the same things as a real one; its warnings would only confuse whoever reads this app's own log.
+    logging.getLogger("household").setLevel(logging.ERROR)
+    logging.getLogger("core_py").setLevel(logging.ERROR)
     folder = demo.make_folder() if a.demo else a.folder.expanduser()
     lan = not is_this_machine(a.host)
     scheme = "https" if use_tls else "http"

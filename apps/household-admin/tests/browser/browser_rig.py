@@ -153,12 +153,13 @@ class House:
         self.served = list[tuple[str, bool, int]]()
         begun = time.time()
         live = demo.DemoLive(self.ws, clock=lambda: begun + 100) if played else RealLive(self.ws, core=("127.0.0.1", 1), clock=self.clock, core_start=lambda: self.core_started, config_dir=str(self.etc))
-        port = closed_port()
+        door = socket.create_server(("127.0.0.1", 0))  # kept open and handed over: a port that is only looked up may be taken, by the line first of all
+        port = int(door.getsockname()[1])
         self.line = Line(port)
         self.address = f"http://127.0.0.1:{self.line.port}"
         self.engine = Engine(self.ws, live, self.auth, Pairings(self.clock), registry, self.clock, page_address=self.address, core_url="ws://127.0.0.1:1/ws")
         self.server = uvicorn.Server(uvicorn.Config(self._noted(AdminApp(self.engine, frozenset({self.address}), code_command=CODE_COMMAND)), host="127.0.0.1", port=port, log_level="info", lifespan="off", timeout_graceful_shutdown=1))
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [door]}, daemon=True)
         self.thread.start()
         wait_for(lambda: self.server.started, "the server")
 

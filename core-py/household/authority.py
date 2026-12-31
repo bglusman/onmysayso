@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, assert_never
 
 from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
 from onmysayso_programs.types import ProgramLimits
-from onmysayso_tools.home import HOME_TOOL, HomeTool
+from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, NO_HOME_REPLY, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
@@ -31,7 +31,7 @@ from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
 from household.confirm import assumed_refusal
 
-from household.mcp_config import McpServerConfig, McpToolConfig, Who
+from household.mcp_config import DEFAULT_PLACE, McpServerConfig, McpToolConfig, Who
 from household.skill_spec import FALLBACK_SPOKEN, Skill, SkillRegistry, SkillResult, SkillStatus, safe_speak
 
 log = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
             playing=False,
             turn_source=None,
             voice_recognized=False,
+            place="home",
         ),
     )
     return to_turn_access(unwrap_decision(result))
@@ -116,6 +117,29 @@ TOOL_CAP: dict[str, Cap] = {
     "set_listening_mode": Cap.DEVICE_CONTROL,
 }
 TIMER_TOOLS: frozenset[str] = frozenset(name for name, cap in TOOL_CAP.items() if cap == Cap.TIMERS)
+REFUSED_NO_HOME = Failed("refused: this place has no home control", NO_HOME_REPLY)
+
+
+def has_home_control(assistant: Any) -> bool:
+    """False when the turn's place has no Home Assistant. Every turn of the core carries its place's client, or None;
+    a caller without one (a skill's own test) has no place to refuse for, and each tool still checks what it has."""
+    comp = getattr(assistant, "c", None)
+    return getattr(comp, "ha", True) is not None
+
+
+def has_forecast(assistant: Any) -> bool:
+    """True when the turn's place has Home Assistant or an Open-Meteo location configured."""
+    if has_home_control(assistant):
+        return True
+    extra: Any = getattr(assistant, "skill_extra", None)
+    if not isinstance(extra, Mapping):
+        return False
+    raw: Any = extra.get(FORECAST_TOOL)  # type: ignore[reportUnknownMemberType]
+    if not isinstance(raw, Mapping):
+        return False
+    source: Any = raw.get("source")  # type: ignore[reportUnknownMemberType]
+    place: Any = raw.get("place")  # type: ignore[reportUnknownMemberType]
+    return source in ("auto", "open_meteo") and isinstance(place, Mapping)
 REFUSED_PRIVATE_TIMER = Failed("refused: timers are not available on a private or off-the-record turn",
                                "timers are not available on a private or off-the-record turn")
 REFUSED_PRIVATE_PROGRAM = Failed("refused: programs are not available on a private or off-the-record turn",
@@ -228,11 +252,14 @@ def may_set_listening(decision: TurnDecision) -> bool:
             and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
 
 
-def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision) -> str | None:
+def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision, place: str = DEFAULT_PLACE) -> str | None:
     """Why this turn may not use this tool of an MCP server; None: it may. Asked when offering AND when dispatching.
 
-    The core cannot see what a server keeps, so a private turn uses none. The config says who may use a tool, and the turn's own
-    limits still hold: nothing of a child leaves the house, a teen has no egress, and only who may control devices changes things."""
+    The core cannot see what a server keeps, so a private turn uses none. The config says who may use a tool and at which
+    places, and the turn's own limits still hold: nothing of a child leaves the house, a teen has no egress, and only who
+    may control devices changes things."""
+    if place not in server.places:
+        return "refused: this tool is not available at this place"
     if decision.private_turn:
         return "refused: tools of other programs are not available on a private or off-the-record turn"
     if decision.guest or decision.person is None or decision.lowered:
@@ -323,13 +350,17 @@ def offered_tools(
     recipes: RecipeTool | None = None,
     mcp: TurnMcp | None = None,
     skills: SkillRegistry | None = None,
+    has_home: bool = True,
+    has_open_forecast: bool = True,
 ) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer | _SkillOffer]:
     """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
     out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer | _SkillOffer] = [
         t for t in offered(decision.holds_private, decision.child)
         if decision.allows(cap_for_tool(t.name)) and not _private_blocked(t.name, decision)
+        and (has_home or t.name not in HOME_CONTROL_TOOLS)
+        and (has_home or has_open_forecast or t.name != FORECAST_TOOL)
     ]
-    if home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
+    if has_home and home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
         out.append(_HomeToolOffer(home, allow_locks=decision.allows(Cap.LOCKS),
                                   allow_people=not (decision.guest or decision.child)))
     if programs is not None and not decision.private_turn and decision.allows(cap_for_tool(PROGRAM_TOOL)):
@@ -339,15 +370,16 @@ def offered_tools(
         out.append(_QuestionsOffer())
     if listening is not None and may_set_listening(decision):
         out.append(_ListeningOffer())
-    if media is not None and not decision.private_turn and decision.allows(cap_for_tool(MEDIA_TOOL)):
+    if has_home and media is not None and not decision.private_turn and decision.allows(cap_for_tool(MEDIA_TOOL)):
         out.append(_MediaOffer(media))
+    # Tools that belong to no home (cooking, web lookup) are offered at every place.
     if recipes is not None and not decision.holds_private and not decision.child and decision.allows(cap_for_tool(RECIPE_TOOL)):
         out.append(_RecipeOffer(recipes))
     if mcp is not None:
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
-        out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision) is None]
+        out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
-        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp) if s.tool is None]
+        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
     return out
 
 
@@ -359,7 +391,8 @@ def target_offered_names(
 ) -> tuple[tuple[str, str], ...]:
     """Names offered by ``tool_name`` under ``decision`` for this turn; empty when none."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
-    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp):
+    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp,
+                               has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant)):
         if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
             return offer.offered_names()
     return ()
@@ -373,14 +406,26 @@ def target_context(
 ) -> dict[str, Any]:
     """Gated per-turn target metadata for ``tool_name`` under ``decision``; empty when none."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
-    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp):
+    for offer in offered_tools(decision=decision, home=getattr(ctx.assistant, "home", None), mcp=mcp,
+                               has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant)):
         if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
             return offer.target_context()
     return {}
 
 
-def skill_refusal(skill: Skill, *, decision: TurnDecision, mcp: TurnMcp | None = None) -> str | None:
+def skill_refusal(
+    skill: Skill,
+    *,
+    decision: TurnDecision,
+    mcp: TurnMcp | None = None,
+    has_home: bool = True,
+    has_open_forecast: bool = True,
+) -> str | None:
     """Why this turn may not use ``skill``; None: it may. Checked when offering to the router AND when dispatching."""
+    if not has_home and skill.tool in HOME_CONTROL_TOOLS:
+        return "refused: this place has no home control"
+    if not has_home and not has_open_forecast and skill.tool == FORECAST_TOOL:
+        return "refused: this place has no home control"
     if _closed_by_data(skill.name, mcp):
         return "refused: this skill is closed while untrusted server output is in context"
     if skill.tool is not None:
@@ -418,9 +463,11 @@ def permitted_skills(
     *,
     decision: TurnDecision,
     mcp: TurnMcp | None = None,
+    has_home: bool = True,
+    has_open_forecast: bool = True,
 ) -> tuple[Skill, ...]:
     """Registered skills permitted for this turn."""
-    return tuple(skill for skill in registry.all() if skill_refusal(skill, decision=decision, mcp=mcp) is None)
+    return tuple(skill for skill in registry.all() if skill_refusal(skill, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) is None)
 
 
 def _always_valid() -> bool:
@@ -437,7 +484,7 @@ def dispatch_skill(
 ) -> SkillResult:
     """Run one registered skill through the same authority checks as a tool call."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
-    if (refusal := skill_refusal(skill, decision=decision, mcp=mcp)) is not None:
+    if (refusal := skill_refusal(skill, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))) is not None:
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
@@ -541,7 +588,7 @@ def _checked_dispatch(
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
     if mcp is not None and (spec := mcp.spec(name)) is not None:
-        if (refusal := mcp_refusal(*spec, decision=decision)) is not None:
+        if (refusal := mcp_refusal(*spec, decision=decision, place=mcp.place)) is not None:
             return refusal
         if not still_valid():
             return "refused: speaker identity was withdrawn"
@@ -563,6 +610,8 @@ def _checked_dispatch(
         if not still_valid():
             return "refused: speaker identity was withdrawn"
         return listening.run(args)
+    if (name in HOME_CONTROL_TOOLS and not has_home_control(ctx.assistant)) or (name == FORECAST_TOOL and not has_forecast(ctx.assistant)):
+        return REFUSED_NO_HOME
     if name == MEDIA_TOOL:
         at_hand = anybody and args.get("action") in ("stop", "pause")
         if not decision.allows(cap_for_tool(name)) and not at_hand:
