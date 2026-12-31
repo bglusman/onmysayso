@@ -55,7 +55,7 @@ def test_after_a_no_every_choice_and_switch_shows_what_is_so(served: Served) -> 
 @pytest.mark.parametrize("path", ["/people/Theo", "/behaviour/unsure_wake"])
 def test_a_page_that_is_not_drawn_again_would_be_caught(served: Served, tmp_path: Path, path: str) -> None:
     page = broken(tmp_path, "change.js", '''        if (form) form.dataset.took = "no"; // what was typed stays
-        await reload();''', "")
+        void reload(); // nobody waits for the drawing: the button that asked can be pressed again at once''', "")
     assert run(served, "no", page, paths=[path])["wrong"]
 
 

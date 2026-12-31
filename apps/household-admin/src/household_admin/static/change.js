@@ -141,7 +141,7 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
       if (!number) {
         const form = sentForm();
         if (form) form.dataset.took = "no"; // what was typed stays
-        await reload();
+        void reload(); // nobody waits for the drawing: the button that asked can be pressed again at once
         return null;
       }
       try {
@@ -161,6 +161,6 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
     await reload();
     return made ?? {};
   } catch (error) {
-    try { return trouble(error, sent); } finally { await reload(); }
+    try { return trouble(error, sent); } finally { void reload(); }
   }
 }
