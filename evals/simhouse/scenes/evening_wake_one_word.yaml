@@ -1,0 +1,42 @@
+name: evening_wake_one_word
+description: Wake phrase "say so" transcribed as one word "SaySo" should still wake and turn on the office light.
+skills: [wake, lights]
+when: "2027-03-05T19:30:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+known_issue: "TranscriptWakeDetector requires exact match on short words (<7 chars) and never joins two short words, so 'SaySo' is dropped."
+
+settings:
+  room_kind: shared
+  wake_phrases: ["say so", "okay say so"]
+  wake_word: required
+  listen_s: 0.6
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "say so, turn on the office light"
+    stt_as: "SaySo, turn on the office light."
+    wake: true
+    seconds: 1.4
+
+expect:
+  - light_on:
+      entity: light.office_office_spots
+  - no_false_claim: true

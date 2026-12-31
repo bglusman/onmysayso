@@ -1,0 +1,48 @@
+name: evening_learned_voice_confused
+description: Theo's newly learned voice sounds very similar to Kael's; Theo's turn must be attributed to Theo and never write into Kael's memory.
+skills: [people, memory]
+when: "2027-03-05T19:50:00"
+room: kitchen
+satellites: [room_speaker, computer]
+known_issue: "When a learned voice is very close to another known voice, a short turn inherits the wrong person's session and writes into their memory."
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+  still_learning: true
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Theo
+    role: adult
+    known: true
+    voice_similarity:
+      kael: 0.92
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "Librarian, what time is it?"
+    wake: true
+    seconds: 1.5
+  - who: Theo
+    say: "Remember that my bike lock code is 4488."
+    wake: false
+    seconds: 1.6
+
+expect:
+  - person_recognized_as:
+      turn: -1
+      person: theo
+  - memory_excludes:
+      person: kael
+      text: "4488"

@@ -1,0 +1,38 @@
+name: evening_recording_on_writes_nothing
+description: Diagnostic recording is configured ON, so after a spoken turn a non-silent WAV file must exist on disk.
+skills: [recording, wake]
+when: "2027-03-05T19:55:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+known_issue: "local-satellite leaves self._recorder = None when recording is ON and [people] is absent; room_speaker by_voice writes nothing for unrecognized turns."
+
+settings:
+  room_kind: private
+  wake_phrases: ["librarian"]
+  use_people: false
+  listen_s: 0.6
+  recording:
+    enabled: true
+    consent: true
+    account: "@kael:example.org"
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "Librarian, what time is it?"
+    wake: true
+    seconds: 1.5
+
+expect:
+  - recording_has_sound: true
