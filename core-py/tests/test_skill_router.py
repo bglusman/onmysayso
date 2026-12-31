@@ -2280,8 +2280,14 @@ def test_open_question_of_a_private_turn_is_marked_private() -> None:
 def test_skill_with_unknown_tool_is_refused_at_the_gate() -> None:
     from types import SimpleNamespace
 
-    from household.authority import dispatch_skill
-    from onmysayso_tools.tools import ToolContext
+    from household.brain import HouseholdAgent, _TurnLog
+    from household.llm import CancelHandle
+
+    seen: list[SkillResult] = []
+
+    def _speak(res: SkillResult) -> str:
+        seen.append(res)
+        return "refused" if res.status is SkillStatus.FAILED else "ok"
 
     skill = Skill(
         name="bogus_tool_skill",
@@ -2290,7 +2296,7 @@ def test_skill_with_unknown_tool_is_refused_at_the_gate() -> None:
         read_args=lambda _t: {},
         run=None,
         tool="no_such_tool_anywhere",
-        speak=lambda _r: "ok",
+        speak=_speak,
         cap=Cap.LOCAL_ANSWER,
         changes=False,
         egress=False,
@@ -2298,10 +2304,40 @@ def test_skill_with_unknown_tool_is_refused_at_the_gate() -> None:
         allow_guest=True,
         allow_child=True,
     )
+    registry = SkillRegistry([skill])
+    router = SkillRouter(FakeDecisionClient(scores={"bogus_tool_skill": 0.99, "none": 0.01}))
+    memory = SimpleNamespace(
+        _session="s",
+        profile=lambda _v: "",
+        open_items=lambda _v: [],
+        recent=lambda _v: [],
+        search=lambda *_a: [],
+    )
+    assistant = SimpleNamespace(
+        skills=registry,
+        skill_router=router,
+        questions=None,
+        socratic=None,
+        listening=None,
+        recipe_cursors=None,
+        programs=None,
+        home=None,
+        media=None,
+        recipes=None,
+        mcp=None,
+        forgetting=None,
+        speaker_voice=None,
+        timers=SimpleNamespace(remaining=lambda: []),
+    )
+    fake_llm = FakeLLM()
+    agent = HouseholdAgent(hosted=None, local=fake_llm, memory=memory, assistant=assistant, user="Alice", guest=False, local_is_private=True)  # type: ignore[arg-type]
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
-    ctx = ToolContext(SimpleNamespace(), None, "Alice", "s", False, False, "t", False, False)
-    res = dispatch_skill(skill, {}, ctx, decision=dec)
-    assert res.status is SkillStatus.FAILED and "unknown target tool" in res.reason
+    turn_log = _TurnLog()
+    reply = list(agent.run_turn("do bogus", decision=dec, turn_id="u1", turn_log=turn_log, cancel=CancelHandle()))
+    assert reply == ["refused"]
+    assert len(seen) == 1 and seen[0].status is SkillStatus.FAILED and "unknown target tool" in seen[0].reason
+    assert fake_llm.requests == []
+    assert turn_log.must_hear is True
 
 
 def test_choose_many_does_not_call_backend_while_in_backoff() -> None:

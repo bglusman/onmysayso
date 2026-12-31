@@ -1264,12 +1264,29 @@ def test_a_contact_who_lost_call_right_cannot_act_in_an_open_call() -> None:
     assert [s.descriptor for s in sounds_b] == ["bus://call-1"]
     assert joined_b != []
 
-    # After hours end, an incoming event is refused immediately BEFORE tick() runs.
-    wall.dt = datetime(2026, 12, 30, 21, 0, 0)
+    # Removing CALL via set_contacts() while still in hours immediately closes the call and denies actions.
+    no_call = ContactList([Contact(pa, hh_a, frozenset({ContactRight.PLAY}), hours=(8, 21))])
+    b.set_contacts(no_call)
+    view = b.get(ref)
+    assert view is not None and view.state is GatheringState.CLOSED and view.end_reason is EndReason.ENDED
+    assert b.send_turn(ref, "after revoke") is False
     assert a.publish_state(ref, {"score": 1}) is True
     clk.advance(0.1)
     link.pump(clk())
     assert states_b == []
-    view = b.get(ref)
-    assert view is not None and view.state is GatheringState.CLOSED and view.end_reason is EndReason.ENDED
+
+    # Open a second call still inside hours; dropping CALL without set_contacts() or tick() must refuse
+    # the next incoming event immediately BEFORE tick() runs.
+    b.set_contacts(ContactList([c_hours]))
+    ref2 = a.invite(peers=[pb], kind=GatheringKind.CALL, label="Caller One")
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    assert b.answer(ref2, label="Host Two") is True
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    b._contacts = no_call
+    assert a.publish_state(ref2, {"score": 2}) is True
+    clk.advance(0.1)
+    link.pump(clk())
+    assert states_b == []
+    view2 = b.get(ref2)
+    assert view2 is not None and view2.state is GatheringState.CLOSED and view2.end_reason is EndReason.ENDED
 
