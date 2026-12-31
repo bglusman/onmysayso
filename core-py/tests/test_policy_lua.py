@@ -31,7 +31,7 @@ from onmysayso_tools.alarm_skills import AlarmStopFacts, RemindOthersFacts  # no
 from onmysayso_tools.books_skill import BooksFacts  # noqa: E402
 from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
-from household.decisions import SttHintsFacts, (  # noqa: E402
+from household.decisions import (  # noqa: E402
     AskFirstFacts,
     CarriedYesFacts,
     DecisionStatus,
@@ -48,6 +48,7 @@ from household.decisions import SttHintsFacts, (  # noqa: E402
     SkillChoiceFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
+    SttHintsFacts,
     UnsureWakeFacts,
     decide,
 )
