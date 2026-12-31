@@ -333,7 +333,7 @@ def _compare_voices(store: ProfileStore, a: str, b: str, policy: Policy, *, apar
     b_as_a, gap_b = _clip_confusion(store, b, a, policy)
     min_gap = min(gap_a, gap_b)
     confusion = max(a_as_b, b_as_a)
-    if min_gap < apart_min or confusion >= 0.5:
+    if confusion >= 0.5 or (confusion >= close_rate and min_gap < apart_min):
         kind = "indistinguishable"
     elif confusion >= close_rate:
         kind = "close"

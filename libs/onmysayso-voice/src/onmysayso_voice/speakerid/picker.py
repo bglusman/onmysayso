@@ -215,6 +215,10 @@ class VoicePicker:
             unclear_pair(voice, scores, self._close_pairs, self._policy.margin)
             if how == "session" and voice is not None else ()
         )
+        if session_between:
+            # Never continue a session under one person's identity when a close twin is within 2 * margin.
+            between = session_between
+            voice, why, how = None, "between_two", "none"
         sounds_like = how == "session" and voice is not None and d.confidence >= self._stay_threshold and not self._could_be(voice, scores)
         since = last_before[1] if last_before is not None and how == "session" and not sounds_like else now  # others do not make it last longer
         next_last = (voice, since) if voice in self._accounts else None
@@ -229,7 +233,7 @@ class VoicePicker:
         else:
             self._last, self._unclear = next_last, next_unclear
         if voice in self._accounts:
-            self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved, between=session_between)
+            self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved)
         elif between:
             self.known_by = KnownBy("none", "between_two", "", self._saved, between=between)
         else:

@@ -1040,3 +1040,29 @@ async def test_between_two_caps_ceiling_at_lowest_of_pair_even_when_unknown_ceil
                            turn_source=lambda: source)
     assert await picker.pick(b"") == SOMEONE
     assert picker.ceiling == expected
+
+
+async def test_between_with_non_between_why_still_forces_unknown_account(tmp_path):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("robin", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "adult",
+                                   "accounts": {"alex": ALEX, "robin": "kitchen-robin"}},
+        room={"name": "den", "kind": "shared"},
+    )
+
+    class SessionBetween:
+        known_by = KnownBy("session", "", "", ("alex", "robin"), between=("alex", "robin"))
+        certain = False
+        alike = True
+
+        async def pick(self, pcm):
+            return ALEX
+
+    assert cfg.people is not None
+    picker = CeilingPicker(SessionBetween(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.FOLLOWUP)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == Tier.ADULT  # both are adults, yet account is strictly unknown (no private memory)

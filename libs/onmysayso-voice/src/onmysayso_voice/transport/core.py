@@ -1528,27 +1528,32 @@ class VoiceCore:
             self._arm_game_timer(transport, who.identity)
             return "no_reply"
         notice_text = str(take_notice(who.identity)) if callable(take_notice := getattr(self._brain, "take_notice", None)) else ""
-        reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
-        turn: _Turn | None = None
-        if past is not None:
-            turn = _Turn(access.caps, text)
-            past.append(turn)
-        if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
-            heard = await early.finish(reply)
-            if heard and turn is not None:
-                turn.reply = reply
-            if heard and notice_text:
-                async with self._floor:
-                    await self._speak(transport, notice_text)
-        else:
-            async with self._floor:
-                if notice_text:
-                    await self._speak(transport, notice_text)
-                mark("tts_start")
-                heard = await self._speak(transport, reply, first_audio=lambda: mark("tts_first_audio"),
-                                          first_queued=lambda: mark("tts_first_queued"))
-                if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
+        notice_heard = False
+        try:
+            reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
+            turn: _Turn | None = None
+            if past is not None:
+                turn = _Turn(access.caps, text)
+                past.append(turn)
+            if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
+                heard = await early.finish(reply)
+                if heard and turn is not None:
                     turn.reply = reply
+                if heard and notice_text:
+                    async with self._floor:
+                        notice_heard = await self._speak(transport, notice_text)
+            else:
+                async with self._floor:
+                    if notice_text:
+                        notice_heard = await self._speak(transport, notice_text)
+                    mark("tts_start")
+                    heard = await self._speak(transport, reply, first_audio=lambda: mark("tts_first_audio"),
+                                              first_queued=lambda: mark("tts_first_queued"))
+                    if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
+                        turn.reply = reply
+        finally:
+            if notice_text and not notice_heard and callable(restore_notice := getattr(self._brain, "restore_notice", None)):
+                restore_notice(who.identity, notice_text)
         mark("playout_end")
         self._spoken_question = last_question(plain_speech(reply)) if heard and who.identity not in self._rest else None
         if not stop_core:

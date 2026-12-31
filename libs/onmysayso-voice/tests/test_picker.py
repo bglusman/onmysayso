@@ -481,8 +481,8 @@ def test_close_pair_open_session_uses_double_margin_in_could_be():
     # Compute exact score vector directly via _could_be as well.
     scores = store.scores(np.array([0.35, 0.214, 0.0, 0.912]))
     assert "junior" in p._could_be("parent", scores)
-    assert picks(p, low.tobytes()) == ["room-parent"]
-    assert p.known_by.how == "session" and p.known_by.nearest == ""
+    assert picks(p, low.tobytes()) == ["room-someone"]
+    assert p.known_by.how == "none" and p.known_by.why == "between_two" and p.known_by.nearest == ""
     assert set(p.known_by.between) == {"junior", "parent"}
 
 
@@ -563,3 +563,19 @@ def test_non_close_ambiguous_pair_reports_between_voices():
     x[:4] = np.array([0.65, 0.63, 0.42, 0.0]) * 8000
     assert picks(p, x.tobytes()) == ["room-someone"]
     assert p.known_by.why == "between_two" and set(p.known_by.between) == {"alex", "kid"}
+
+
+def test_unrelated_low_self_consistency_voice_not_flagged_indistinguishable():
+    """Two voices whose cross scores stay well below threshold with 0% confusion are not indistinguishable."""
+    from onmysayso_voice.speakerid.policy import _unit, find_collisions
+
+    # Orthogonal-ish weak-consistency voice vs another voice: cross scores ~0.20 (< threshold 0.5), 0 confused clips.
+    a = _unit(np.array([1.0, 0.0, 0.0, 0.0]))
+    b1 = _unit(np.array([0.20, 0.98, 0.0, 0.0]))
+    b2 = _unit(np.array([0.20, 0.0, 0.98, 0.0]))
+    b3 = _unit(np.array([0.20, 0.0, 0.0, 0.98]))
+    store = ProfileStore()
+    store.enroll("alpha", Role.ADULT, [a, a, a])
+    store.enroll("beta", Role.ADULT, [b1, b2, b3])
+    policy = Policy(threshold=0.5, margin=0.05)
+    assert find_collisions(store, policy) == []

@@ -128,5 +128,7 @@ def test_what_the_page_sets_for_unknown_voices_is_what_they_get(home: Home, page
 def test_people_list_reports_close_voices_from_live(home: Home, page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(home.live, "close_voices", lambda: {"kitchen-speaker": {"maya": ["ida"], "ida": ["maya"]}})
     people = {p["name"]: p for p in page.op("people.list")["result"]["people"]}
-    assert "close_to" in people["Maya"]
-    assert all(isinstance(p["close_to"], list) for p in people.values())
+    assert people["Maya"]["close_to"] == ["Ida"]
+    assert people["Ida"]["close_to"] == ["Maya"]
+    assert people["Jonas"]["close_to"] == []
+    assert people["Theo"]["close_to"] == []
