@@ -491,3 +491,14 @@ def test_a_turn_that_is_broken_off_leaves_no_alarm(tmp_path: Path) -> None:
         assert [e[0] for e in home.entries()] == ["alarm"]
 
     scene(tmp_path, play)
+
+
+def test_a_voice_lowered_to_restricted_is_judged_as_unknown_for_announcements(tmp_path: Path) -> None:
+    async def play(home: House) -> None:
+        await home.enter(RINA, "kitchen")
+        kael = await home.enter(KAEL, "office")
+        said = await home.say("tell the office dinner is ready", account=RINA, room="kitchen", hint="restricted")
+        assert kael.heard == []
+        assert "don't recognize your voice" in said.lower(), said
+
+    scene(tmp_path, play)

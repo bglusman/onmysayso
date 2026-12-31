@@ -239,8 +239,11 @@ def on_house_network(url: str) -> bool:
     if not url.isascii() or re.search(r"[\\\s\x00-\x1f]", url):  # urlparse would case-fold or normalise lookalikes
         return False
     try:
-        host = (urlparse(url).hostname or "").rstrip(".")
+        named = urlparse(url).hostname or ""
     except ValueError:
+        return False
+    host = named.rstrip(".")
+    if named != host and "." not in host and host != "localhost":  # "ai." with its dot is the top-level domain and no name at home
         return False
     if not re.fullmatch(r"[a-z0-9._:-]+", host):  # plain ASCII only: no lookalike dots, digits, letters or controls
         return False

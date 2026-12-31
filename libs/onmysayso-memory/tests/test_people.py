@@ -397,3 +397,15 @@ def test_honcho_forget_reaches_past_the_first_page() -> None:
             h.remember(PersonId("robin"), f"filler {i}" if i != 104 else "likes marmalade", "s")
         assert h.forget(PersonId("robin"), "marmalade") == 1
         assert not any("marmalade" in c["content"] for c in fake.conclusions)
+
+
+def test_storage_people_memory_context_prefers_newest_facts() -> None:
+    from onmysayso_memory.people import StoragePeopleMemory
+    from onmysayso_memory.storage import MemoryStorage
+
+    store = MemoryStorage()
+    mem = StoragePeopleMemory(store, max_chars=25)
+    store.append(Event(session_id="s1", said_by="robin", kind="remember", text="oldest fact one", visibility="household", ts=100.0))
+    store.append(Event(session_id="s1", said_by="robin", kind="remember", text="newest fact two", visibility="household", ts=200.0))
+    ctx = mem.context(ROBIN, "")
+    assert "newest fact two" in ctx and "oldest fact one" not in ctx

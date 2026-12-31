@@ -649,3 +649,12 @@ def test_retry_keeps_remaining_must_call_within_budget_and_honors_cancel(monkeyp
         _say(client3, cancel=handle)
     assert len(sent3) == 1
     assert not client3._dropped_fields
+
+
+def test_trailing_dot_model_address_is_not_treated_as_private(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = AbortableOpenAIToolChat("model-x", "http://ai./v1", label_prefix="hosted")
+    sent = _wire(client, monkeypatch, lambda _body: _FakeResp(200, _SSE_OK))
+    assert _say(client) == "Hello."
+    assert len(sent) == 1
+    assert sent[0]["reasoning_effort"] == "none"
+    assert "chat_template_kwargs" not in sent[0]

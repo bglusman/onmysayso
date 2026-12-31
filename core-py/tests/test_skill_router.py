@@ -2191,3 +2191,133 @@ def test_a_speculative_route_counts_only_when_the_turn_is_answered(answered: boo
             pending._done.wait(5.0)  # the call has already failed when the verdict comes back "ignore"
             pending.abort()
     assert router._in_backoff(stage="route") is answered
+
+
+def test_open_question_of_a_private_turn_is_marked_private() -> None:
+    from types import SimpleNamespace
+
+    from household.brain import _TurnLog
+    from household.llm import CancelHandle
+    from household.skill_router import run_routed_skill
+    from onmysayso_tools.form import Ask, Field, FieldType, Form, FormKey, FormStore, HandOn, OpenForm
+    from onmysayso_tools.tools import ToolContext
+
+    def _run_private_ask_false(call: Any) -> Any:
+        if call.ctx.extra.get("model_follows"):
+            return HandOn("defer")
+        form = OpenForm(form_name="priv_q", values={"item": "secret"}, asked_field="confirm", private=False)
+        return Ask(question="Sure?", form=form)
+
+    def _run_private_ask_true(call: Any) -> Any:
+        if call.ctx.extra.get("model_follows"):
+            return HandOn("defer")
+        form = OpenForm(form_name="priv_q", values={"item": "secret"}, asked_field="confirm", private=True)
+        return Ask(question="Sure?", form=form)
+
+    fld = Field(name="confirm", type=FieldType.BOOL, question="Sure?")
+    for run_fn in (_run_private_ask_false, _run_private_ask_true):
+        spec = Form(name="priv_q", fields=(fld,), run_turn=run_fn)
+        skill = Skill(
+            name="priv_q",
+            description="Asks a follow-up question.",
+            examples=("ask privately",),
+            read_args=lambda _t: {},
+            run=lambda _a, _c: SkillResult(SkillStatus.OK, value="ok"),
+            speak=lambda _r: "ok",
+            cap=Cap.LOCAL_ANSWER,
+            changes=False,
+            egress=False,
+            allow_private=True,
+            allow_guest=True,
+            allow_child=True,
+            consider=None,
+            kinds=("diary",),
+            clashes_with=("priv_other",),
+            may_be_private=True,
+            form=spec,
+        )
+        other = Skill(
+            name="priv_other",
+            description="Second diary skill to form an offer group.",
+            examples=("ask privately",),
+            read_args=lambda _t: None,
+            run=lambda _a, _c: SkillResult(SkillStatus.OK, value="other"),
+            speak=lambda _r: "other",
+            cap=Cap.LOCAL_ANSWER,
+            changes=False,
+            egress=False,
+            allow_private=True,
+            allow_guest=True,
+            allow_child=True,
+            consider=lambda _t, _c: None,
+            kinds=("shelf",),
+        )
+        store = FormStore()
+        key = FormKey(device="dev1", person="Alice")
+        reg = SkillRegistry([skill, other])
+        router = SkillRouter(None, local_client=FakeDecisionClient(scores={"priv_q": 0.99, "priv_other": 0.0, "group_0": 0.0, "none": 0.01}))
+        dec = decide_turn(ceiling="adult", user="Alice", mode="private", guest_hint=False)
+        ctx = ToolContext(SimpleNamespace(skills=reg), None, "Alice", "s", False, False, "t", True, False)
+        spoken = run_routed_skill(
+            "ask privately",
+            router=router,
+            registry=reg,
+            ctx=ctx,
+            decision=dec,
+            mcp=None,
+            still_valid=lambda: True,
+            cancel=CancelHandle(),
+            on_tool=lambda _r: None,
+            turn_log=_TurnLog(),
+            form_store=store,
+            form_key=key,
+        )
+        assert spoken == "Sure?"
+        saved = store.peek(key)
+        assert saved is not None and saved.private is True
+
+
+def test_skill_with_unknown_tool_is_refused_at_the_gate() -> None:
+    from types import SimpleNamespace
+
+    from household.authority import dispatch_skill
+    from onmysayso_tools.tools import ToolContext
+
+    skill = Skill(
+        name="bogus_tool_skill",
+        description="Points to a tool that does not exist.",
+        examples=("do bogus",),
+        read_args=lambda _t: {},
+        run=None,
+        tool="no_such_tool_anywhere",
+        speak=lambda _r: "ok",
+        cap=Cap.LOCAL_ANSWER,
+        changes=False,
+        egress=False,
+        allow_private=True,
+        allow_guest=True,
+        allow_child=True,
+    )
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    ctx = ToolContext(SimpleNamespace(), None, "Alice", "s", False, False, "t", False, False)
+    res = dispatch_skill(skill, {}, ctx, decision=dec)
+    assert res.status is SkillStatus.FAILED and "unknown target tool" in res.reason
+
+
+def test_choose_many_does_not_call_backend_while_in_backoff() -> None:
+    from onmysayso_tools.form import ChoiceQuestion
+
+    calls: list[int] = []
+
+    class _CountingDown(FakeDecisionClient):
+        def choose_many(self, *args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            raise TimeoutError("down")
+
+    router = SkillRouter(_CountingDown(scores={}), backoff_after=1)
+    dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
+    q = {"a": ChoiceQuestion(instructions="pick", options={"x": "opt x"}, none_description="none")}
+    assert router.choose_many(q, {"text": "hi"}, decision=dec, stage="pick") is None
+    assert len(calls) == 1
+    assert router.choose_many(q, {"text": "hi"}, decision=dec, stage="pick") is None
+    assert len(calls) == 1

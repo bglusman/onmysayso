@@ -1114,3 +1114,12 @@ def test_after_midnight_the_night_of_yesterday_is_still_to_come(tmp_path: Path) 
     talk = Talk(tmp_path, _ep(2026, 6, 13, 0, 30))  # Saturday, half past midnight
     assert talk.say("wake me every Friday night at one") == "Alarm for 1:00 AM in the night after every Friday."
     assert talk.rows() == ["Sat 13 01:00 4"]
+
+
+def test_remind_me_tomorrow_without_a_time_asks_what_time_and_at_five_asks_half_of_day(tmp_path: Path) -> None:
+    talk = Talk(tmp_path)
+    assert talk.say("remind me tomorrow to buy milk") == "What time?"
+    assert talk.rows() == []
+    assert talk.say("at five") == "Did you mean 5 AM or 5 PM?"
+    assert talk.say("evening") == "Reminder to buy milk 5:00 PM tomorrow."
+    assert talk.rows() == ["Thu 11 17:00 buy milk"]

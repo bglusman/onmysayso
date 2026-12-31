@@ -144,3 +144,12 @@ def test_run_init_and_run_decide_with_lifted_memory() -> None:
     with vm.lifted_memory():
         facts = vm.lua.table_from({"ok": True})
     assert vm.run_decide(facts, 1000) is True
+
+
+def test_lifted_memory_rejects_allocation_over_limit_on_exit() -> None:
+    vm = _make_vm(max_memory_bytes=128 * 1024)
+    kept: list[Any] = []
+    with pytest.raises(MemoryError, match="memory limit exceeded"):
+        with vm.lifted_memory():
+            kept.append(vm.lua.table_from({f"k{i}": "x" * 4000 for i in range(100)}))
+    assert kept
