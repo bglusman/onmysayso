@@ -186,6 +186,19 @@ def test_a_change_in_a_hand_written_file_that_widens_is_named_too(home: Home, pa
     assert asked["status"] == "ask" and "records the sound" in asked["question"]["widens"][0]
 
 
+def test_changing_a_persons_rights_names_the_rights_that_change(page: Page) -> None:
+    asked = page.op("people.set_right", {"name": "Jonas", "right": "LOCKS", "allowed": True})
+    assert asked["status"] == "ask"
+    assert any("open locks" in w.lower() for w in asked["question"]["widens"])
+    assert any(
+        c.get("setting", "").endswith(".caps")
+        and c.get("before") == "may not open locks, garage doors and blinds"
+        and "open locks" in c.get("after", "").lower()
+        and "set timers" not in c.get("after", "").lower()
+        for c in asked["question"]["changes"]
+    ), asked["question"]["changes"]
+
+
 # ------------------------------------------------------------------ secrets
 
 def test_no_answer_error_history_or_log_holds_a_secret(home: Home, page: Page, caplog: pytest.LogCaptureFixture) -> None:

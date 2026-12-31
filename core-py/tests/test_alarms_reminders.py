@@ -253,6 +253,87 @@ def test_alarm_snooze_preserves_recurrence_and_stop_advances_after_outage(tmp_pa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("said", "seconds", "reply"), [
+    ("snooze for 5 minutes", 300, "Alarm snoozed for 5 minutes."),
+    ("snooze for an hour", 3600, "Alarm snoozed for 1 hour."),
+    ("snooze", 540, "Alarm snoozed for 9 minutes."),
+])
+def test_snooze_length_matches_what_was_asked(tmp_path: Path, said: str, seconds: int, reply: str) -> None:
+    async def scenario() -> None:
+        clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
+        eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
+        await sched._try_fire(eid)
+        assert sched.is_ringing("dev1")
+
+        alice = DeviceTimers(sched, "dev1", "alice")
+        assert handle_ringing(_FakeAssistant(alice), said) == reply
+        assert not sched.is_ringing("dev1")
+        rows = sched.list_entries("dev1", kind="alarm", owner="alice")
+        assert len(rows) == 1
+        assert float(str(rows[0]["due_epoch"])) == pytest.approx(clock.now + seconds)
+        await sched.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_stop_it_stops_a_ringing_alarm(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
+        eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
+        await sched._try_fire(eid)
+        assert handle_ringing(_FakeAssistant(DeviceTimers(sched, "dev1", "alice")), "stop it") == "Alarm stopped."
+        assert not sched.is_ringing("dev1")
+        await sched.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_model_picked_snooze_uses_default_nine_minutes(tmp_path: Path) -> None:
+    from onmysayso_tools.form import FormContext, FormKey, FormStore, FormTurnCall, HandOnCounter
+
+    class _PickSnooze:
+        def choose_many(self, *_a: Any, **_kw: Any) -> dict[str, str]:
+            return {"action": "snooze"}
+
+    async def scenario() -> None:
+        clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
+        eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
+        await sched._try_fire(eid)
+        alice = DeviceTimers(sched, "dev1", "alice")
+        calls: list[dict[str, Any]] = []
+
+        def _dispatch(args: dict[str, Any]) -> Any:
+            calls.append(args)
+            from onmysayso_tools.alarm_skills import ALARM_SKILL
+            from onmysayso_tools.skill_spec import SkillResult, SkillStatus
+            from onmysayso_tools.tools import ToolContext
+
+            ctx = ToolContext(_FakeAssistant(alice), None, "alice", "s", False, False, "t", False, False)
+            return SkillResult(SkillStatus.OK, ALARM_SKILL.run(args, ctx))
+
+        assert ALARM_SKILL.form is not None and ALARM_SKILL.form.run_turn is not None
+        ALARM_SKILL.form.run_turn(FormTurnCall(
+            text="let me sleep a bit longer",
+            ctx=FormContext(key=FormKey(device="dev1", person="alice"), offered=(), room="kitchen", extra={"now_epoch": clock.now, "tz_name": "America/New_York", "alarm_ringing": True}),
+            dispatch=_dispatch,
+            decision_client=_PickSnooze(),
+            store=FormStore(),
+            handons=HandOnCounter(),
+        ))
+        assert calls == [{"action": "snooze", "seconds": 540}]
+        rows = sched.list_entries("dev1", kind="alarm", owner="alice")
+        assert float(str(rows[0]["due_epoch"])) == pytest.approx(clock.now + 540)
+        await sched.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_clock_set_back_and_restart_and_legacy_schema_migration(tmp_path: Path) -> None:
     db_path = tmp_path / "timers.sqlite"
     # Pre-create legacy table without alarm/reminder columns

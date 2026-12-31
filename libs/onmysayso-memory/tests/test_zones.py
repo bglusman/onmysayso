@@ -148,9 +148,10 @@ def test_zones_reject_azure_secrets_and_raw_encryption_key(tmp_path: Path) -> No
         "kind": "local",
         "path": str(tmp_path / "w.db"),
         "encryption": "aes-gcm",
+        "key_env": "TEST_MEM_KEY",
         "key": "raw-secret-never-allowed",
     }
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="raw encryption 'key'"):
         parse_zones_config(raw2)
 
 
@@ -446,3 +447,53 @@ def test_a_honcho_zone_refuses_an_encryption_it_would_ignore() -> None:
             "location": {"kind": "local", "path": "x.db", "encryption": "aes-gcm", "key_env": "ONMYSAYSO_X_KEY"}}
     with pytest.raises(ValueError, match="does not encrypt"):
         parse_zones_config({"default_zone": "home", "zones": {"home": zone}})
+
+
+def test_zone_time_window_crossing_midnight_matches_both_halves(tmp_path: Path) -> None:
+    raw = base_zones_cfg(tmp_path)
+    raw["rules"].append({
+        "zone": "work",
+        "time_window": {"days": ["Fri"], "start": "22:00", "end": "06:00", "tz": "America/New_York"},
+    })
+    router = ZoneRouter(parse_zones_config(raw))
+    # 2026-12-18 is Friday (EST = UTC-5)
+    fri_2159 = datetime.datetime(2026, 12, 19, 2, 59, tzinfo=datetime.UTC)
+    fri_2300 = datetime.datetime(2026, 12, 19, 4, 0, tzinfo=datetime.UTC)
+    sat_0200 = datetime.datetime(2026, 12, 19, 7, 0, tzinfo=datetime.UTC)
+    sat_0600 = datetime.datetime(2026, 12, 19, 11, 0, tzinfo=datetime.UTC)
+    assert router.select(TurnContext(utterance="hi", now=fri_2159)) == "home"
+    assert router.select(TurnContext(utterance="hi", now=fri_2300)) == "work"
+    assert router.select(TurnContext(utterance="hi", now=sat_0200)) == "work"
+    assert router.select(TurnContext(utterance="hi", now=sat_0600)) == "home"
+
+
+def test_forget_asked_from_away_deletes_only_visible_matching_notes(tmp_path: Path) -> None:
+    roster = Roster.from_toml(ROSTER_CFG)
+    cfg = parse_zones_config(base_zones_cfg(tmp_path))
+    rt = make_zone_memory(cfg.zones["home"], roster, env={})
+    try:
+        store = rt.tool_store(roster)
+        assert rt.storage is not None
+        rt.storage.append(Event(session_id="s1", said_by="alex", kind="remember", text="dentist on Monday", visibility="household"))
+        rt.storage.append(Event(session_id="s1", said_by="alex", kind="remember", text="private dentist note", visibility="person"))
+        rt.storage.append(Event(session_id="s1", said_by="alex", kind="remember", text="buy milk", visibility="household"))
+
+        away = Viewer("alex", local=False)
+        assert store.forget({"query": "dentist"}, away) == 1
+        local = Viewer("alex", local=True)
+        left = sorted(e.text for e in store.search("dentist", local))
+        assert left == ["private dentist note"]
+        assert [e.text for e in store.search("milk", local)] == ["buy milk"]
+    finally:
+        rt.close()
+
+
+def test_closing_zone_runtime_closes_its_writer(tmp_path: Path) -> None:
+    roster = Roster.from_toml(ROSTER_CFG)
+    cfg = parse_zones_config(base_zones_cfg(tmp_path))
+    rt = make_zone_memory(cfg.zones["home"], roster, env={})
+    closed: list[bool] = []
+    orig_close = rt.writer.close
+    rt.writer.close = lambda: (closed.append(True), orig_close())[1]  # type: ignore[method-assign]
+    rt.close()
+    assert closed == [True]

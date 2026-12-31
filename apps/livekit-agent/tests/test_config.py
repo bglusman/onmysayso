@@ -105,6 +105,12 @@ def test_given_the_environment_says_false_when_parsed_then_e2ee_is_off_and_needs
     assert not parse_config(raw, {"LIVEKIT_AGENT_E2EE_DEFAULT": "false"}).e2ee_default
 
 
+def test_given_all_rooms_encrypted_and_no_key_when_parsed_then_it_is_refused(raw):
+    raw["e2ee"] = {"default": True}
+    with pytest.raises(ConfigError, match="LIVEKIT_E2EE_KEY"):
+        parse_config(raw, {})
+
+
 @pytest.mark.parametrize("bad", ["enabled", "", None, 2])
 def test_given_a_mistyped_remote_enabled_when_parsed_then_it_is_an_error(raw, bad):
     raw["remote"] = {"enabled": bad, "public_url": "wss://lk.example.org"}
