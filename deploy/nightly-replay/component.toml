@@ -1,0 +1,48 @@
+# Component manifest (schema 2) for optional nightly local-scene replay.
+# Off unless the household explicitly adds [components.nightly-replay] to its site file.
+# Uses the in-process fake house only and never loads /etc/onmysayso/secrets.env.
+schema = 2
+id = "nightly-replay"
+version = "1.0.0"
+summary = "Optional nightly replay of local simhouse scenes created from marked moments"
+depends_on = ["core"]
+
+[[config]]
+key = "app_dir"
+type = "path"
+default = "/opt/onmysayso"
+doc = "where the pinned source tree is unpacked"
+[[config]]
+key = "state_dir"
+type = "path"
+default = "/var/lib/onmysayso"
+doc = "core StateDirectory holding local-scenes/ and replay-reports/"
+[[config]]
+key = "on_calendar"
+type = "string"
+default = "*-*-* 03:30:00"
+doc = "systemd OnCalendar schedule for the nightly replay timer"
+[[config]]
+key = "mode"
+type = "enum"
+values = ["fast", "full"]
+default = "fast"
+doc = "replay mode: fast (in-process fakes, default) or full (local model configured in replay_config)"
+[[config]]
+key = "replay_config"
+type = "string"
+default = "none"
+doc = "optional path to TOML config for --mode full, or none"
+
+[[install]]
+id = "service"
+kind = "file"
+path = "/etc/systemd/system/onmysayso-replay.service"
+mode = "0644"
+content_file = "onmysayso-replay.service.tmpl"
+[[install]]
+id = "timer"
+kind = "unit"
+name = "onmysayso-replay.timer"
+content_file = "onmysayso-replay.timer.tmpl"
+after = ["service"]

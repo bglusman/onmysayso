@@ -9,7 +9,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -729,6 +729,7 @@ def build_sim_brain(
             "library_id": "sim-lib",
         }
     rooms = sorted({scene.room, *(pl.room for pl in scene.house.players), *(lt.room for lt in scene.house.lights)})
+    place_name = (scene.place or "home").strip().lower()
     extra_devices = [
         {
             "device_id": f"room-{r}",
@@ -736,21 +737,26 @@ def build_sim_brain(
             "gateway": True,
             "ceiling": "unknown",
             "user": None,
+            "place": place_name,
             "attested_accounts": attested,
         }
         for r in rooms
         if r != device_id
     ]
+    ha_cfg: dict[str, Any] = {
+        "url": "http://127.0.0.1:9",
+        "token": "sim-fake",
+        "dry_run": False,
+        "home_tool": True,
+        "home_refresh_s": 3600.0,
+    }
     raw_cfg: dict[str, Any] = {
         "version": 1,
         "state_dir": str(tmp_path / "core_state"),
-        "timezone": "America/New_York",
         "turn_deadline_s": float(scene.settings.get("turn_deadline_s", 12.0)),
         "time_scale": float(scene.settings.get("time_scale", 1.0)),
         "announce": {"mode": "ws_only"},
         "llm": {"url": "http://127.0.0.1:9", "model": "sim-fake"},
-        "ha": {"url": "http://127.0.0.1:9", "token": "sim-fake", "dry_run": False, "home_tool": True, "home_refresh_s": 3600.0},
-        "media": media_cfg,
         "devices": [
             {
                 "device_id": device_id,
@@ -758,11 +764,24 @@ def build_sim_brain(
                 "gateway": True,
                 "ceiling": "unknown",
                 "user": None,
+                "place": place_name,
                 "attested_accounts": attested,
             },
             *extra_devices,
         ],
     }
+    if place_name == "home":
+        raw_cfg["timezone"] = "America/New_York"
+        raw_cfg["ha"] = ha_cfg
+        raw_cfg["media"] = media_cfg
+    else:
+        raw_cfg["places"] = {
+            place_name: {
+                "timezone": "America/New_York",
+                "ha": ha_cfg,
+                "media": media_cfg,
+            }
+        }
     addressed_cfg = scene.settings.get("addressed")
     if isinstance(addressed_cfg, dict):
         raw_cfg["decisions"] = {"addressed": str(addressed_cfg.get("mode", "on"))}
@@ -775,16 +794,17 @@ def build_sim_brain(
     ha = InProcessHa(scene.house)
     abs_fake = InProcessAbs(scene.house.books) if scene.house.books else None
 
-    # Inject our real HaClient subclass (in-memory HTTP _req) and fake ABS.
-    brain._ha = ha
-    if brain._home is not None:
-        brain._home._ha = ha
-    if brain._media is not None:
-        brain._media.ha = ha
-        brain._media.abs = abs_fake  # type: ignore[assignment]
+    # Inject our real HaClient subclass (in-memory HTTP _req) and fake ABS into the scene's place.
+    pl_obj = brain._places[place_name]
+    brain._places[place_name] = replace(pl_obj, ha=ha)
+    if pl_obj.home is not None:
+        pl_obj.home._ha = ha
+    if pl_obj.media is not None:
+        pl_obj.media.ha = ha
+        pl_obj.media.abs = abs_fake  # type: ignore[assignment]
     brain._local_llm = llm  # type: ignore[assignment]
-    if brain._home is not None:
-        brain._home.refresh()
+    if pl_obj.home is not None:
+        pl_obj.home.refresh()
     hh_dev = cfg.web_devices()[device_id]
     return brain, hh_dev, ha, abs_fake
 
