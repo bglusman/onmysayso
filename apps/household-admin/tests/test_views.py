@@ -511,3 +511,49 @@ def test_music_assistant_warning_is_shown_when_configured(home: Home, page: Page
     asked = page.op("settings.write_text", {"text": json.dumps(doc)})
     assert asked["status"] == "ask", asked
     assert any("services set up in Music Assistant" in w for w in asked["question"]["widens"]), asked["question"]["widens"]
+
+
+def test_remote_satellites_explain_missing_speech_settings(home: Home) -> None:
+    """When satellites live on other computers (no local .toml files), models and overview tell the truth instead of saying none/off."""
+    home.live = home.engine.live = RealLive(home.ws, core=("127.0.0.1", 8765), probes=NoProbes(), clock=home.clock)  # type: ignore[assignment]
+    sat_dir = home.folder / "satellites"
+    saved = {p.name: p.read_text() for p in sat_dir.glob("*.toml")}
+    for p in sat_dir.glob("*.toml"):
+        p.unlink()
+    page = home.owner()
+
+    models = page.op("models.list")["result"]
+    assert models["speech"] == []
+    for slot_id, phrase in (("hearing", "speech to text"), ("speaking", "voice")):
+        slot = next(s for s in models["slots"] if s["id"] == slot_id)
+        assert slot["on"] is False and slot["state"] == "unknown"
+        assert phrase in slot["says"].lower() and "does not see those settings" in slot["says"]
+        assert "Kitchen" in slot["says"] and "Living room" in slot["says"]
+        assert "Maya’s phone" not in slot["says"]
+        assert not re.search(r"\b(none|not set|not in use|off)\b", f"{slot['says']} {slot['next']}", re.I)
+
+    overview = page.op("overview.show")["result"]
+    assert overview["state"] != "warn" or all(t["go"] != "/models" for t in overview["todo"] if t["what"].startswith(("Speech to text", "Voice")))
+    for slot_id in ("hearing", "speaking"):
+        svc = next(s for s in overview["services"] if s["id"] == slot_id)
+        assert svc["state"] == "unknown" and "Kitchen" in svc["says"] and "does not see those settings" in svc["says"]
+        assert not re.search(r"\b(none|not set|not in use|off)\b", svc["says"], re.I)
+
+    checks = page.op("settings.checks")["result"]
+    for slot_id in ("hearing", "speaking"):
+        chk = next(c for c in checks["checks"] if c["id"] == slot_id)
+        assert chk["state"] == "unknown"
+
+    # Mixed: one satellite file present here, others remote; plus a broken file that IS here.
+    (sat_dir / "kitchen-speaker.toml").write_text(saved["kitchen-speaker.toml"])
+    (sat_dir / "office-mac.toml").write_text('[room]\nname = "office"\n')
+    home.live._services = (0.0, "", [])  # type: ignore[attr-defined]
+    mixed = page.op("models.list")["result"]
+    assert [s["satellite"] for s in mixed["speech"]] == ["kitchen-speaker"]
+    hearing = next(s for s in mixed["slots"] if s["id"] == "hearing")
+    assert hearing["on"] is True and hearing["address"] == "speech-server.invalid:10300"
+    assert "Living room" in hearing["next"] and "Kitchen" not in hearing["next"]
+    assert "Office Mac" not in hearing["next"]
+    mixed_overview = page.op("overview.show")["result"]
+    ov_hearing = next(s for s in mixed_overview["services"] if s["id"] == "hearing")
+    assert ov_hearing["state"] == "bad" and "Living room" in ov_hearing["next"]
