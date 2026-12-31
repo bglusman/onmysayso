@@ -2871,7 +2871,7 @@ class HouseholdBrain:
             forgetting=forgetting,
             mcp=turn_mcp,
             speaker_voice=voice,
-            no_voice_for=unknown_voice_name(voice, decision.person) if m.voice_is_assumed(voice) else None,
+            no_voice_for=unknown_voice_name(voice, decision.person, {p for d in self._cfg.devices for p in (d.user, *(a.person for a in d.attested_accounts.values())) if p}) if m.voice_is_assumed(voice) else None,
             skills=self._skills,
             skill_router=self._skill_router,
             form_store=self._form_store,

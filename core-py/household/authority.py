@@ -507,13 +507,13 @@ def dispatch_tool(
     if asked := getattr(out, "asked_rooms", ()):
         ctx.assistant.asked_rooms = asked
     if decision.assumed_high_harm:
-        voice = getattr(ctx.assistant, "speaker_voice", None)
+        no_voice_for: str | None = getattr(ctx.assistant, "no_voice_for", None)
         if isinstance(out, Failed) and str(out).startswith("refused: locks and covers"):
             req = str(args.get("request") or "") if name == HOME_TOOL else str(getattr(ctx.assistant, "said", "") or "")
-            return Failed(str(out), assumed_refusal(request=req, voice=voice, person=decision.person))
+            return Failed(str(out), assumed_refusal(request=req, no_voice_for=no_voice_for))
         if not isinstance(out, (Outcome, Looked)) and str(out).startswith("refused") and (cap_for_tool(name) & HIGH_HARM):
             req = str(getattr(ctx.assistant, "said", "") or "")
-            return Failed(str(out), assumed_refusal(request=req, voice=voice, person=decision.person))
+            return Failed(str(out), assumed_refusal(request=req, no_voice_for=no_voice_for))
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
         if isinstance(out, Failed):

@@ -1061,6 +1061,7 @@ def test_no_saved_voice_among_others_asks_to_be_introduced(tmp_path: Path) -> No
                 "gateway": True,
                 "attested_accounts": {
                     ALICE: {"person": "Robin", "ceiling": "adult", "caps": "all"},
+                    "k-kael": {"person": "Kael", "ceiling": "adult", "caps": "all"},
                 },
             }],
         }
@@ -1087,6 +1088,11 @@ def test_no_saved_voice_among_others_asks_to_be_introduced(tmp_path: Path) -> No
         await _core_say(brain, dev, conn, "n3", "MCP unlock", voice=m.SpeakerVoice("voice"))
         mcp_r = await _core_say(brain, dev, conn, "n4", "Yes.", voice=no_voice)
         assert "ask somebody I know to say: meet Robin" in mcp_r
+
+        # Saved under a name nobody in the household has: it may be Robin's own voice, so nothing is claimed.
+        mum = m.SpeakerVoice("none", why="not_alike", saved=("kael", "mum"))
+        lock_r = await _core_say(brain, dev, conn, "n5", "Unlock the front door.", voice=mum)
+        assert "meet Robin" not in lock_r and "say: unlock the front door" in lock_r and not ha.calls
 
     asyncio.run(run())
 
@@ -1124,6 +1130,15 @@ def test_a_profile_file_that_disappears_fails_closed_and_none_yet_does_not(tmp_p
     assert asyncio.run(room.pick(_sound(1))) == "k-someone"
     assert room.known_by.why == "failed"
     assert m.voice_is_assumed(m.SpeakerVoice(room.known_by.how, room.known_by.why)) is True
+
+    damaged = tmp_path / "damaged.npz"
+    damaged.write_bytes(b"never was a profile file")
+    store.save(gone := tmp_path / "gone.npz")
+    never_read, gone_at_once = room_at(damaged), room_at(gone)
+    gone.unlink()
+    for picker in (never_read, gone_at_once):
+        asyncio.run(picker.pick(_sound(1)))
+        assert picker.known_by is not None and picker.known_by.why == "failed"
 
     call = CallAccountPicker(EmptyStub(), _people(missing), unknown_ceiling=Tier.ADULT)
     assert asyncio.run(call.pick(_sound(1), default_speaker=Speaker("k-kael", Tier.ADULT))) == "k-someone"

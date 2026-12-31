@@ -6,6 +6,7 @@ a yes, so ``household.forget`` reads its answers itself.)"""
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -16,20 +17,24 @@ ASSUMED_REFUSAL = "I need to be sure it's you before I do that. Please say: yes,
 ASSUMED_GAVE_UP = "I still couldn't tell whose voice that was, so I haven't done it."
 
 
-def unknown_voice_name(voice: SpeakerVoice | None, person: str | None) -> str | None:
-    """When others have saved voices on this device and ``person`` does not, return ``person`` formatted for speech."""
+def unknown_voice_name(voice: SpeakerVoice | None, person: str | None, household: Collection[str]) -> str | None:
+    """When others have saved voices on this device and ``person`` does not, return ``person`` formatted for speech.
+
+    A satellite tells the names its voices are saved under. When one of them is nobody in ``household`` (saved as "mum"), it may be
+    this very person, so nothing is claimed."""
     if voice is None or not voice.saved or not person:
         return None
     name = person.strip()
-    if not name or name.lower() in {s.lower() for s in voice.saved}:
+    saved = {s.lower() for s in voice.saved}
+    if not name or name.lower() in saved or not saved <= {p.lower() for p in household}:
         return None
     return name.title() if name.islower() else name
 
 
-def assumed_refusal(*, request: str = "", voice: SpeakerVoice | None = None, person: str | None = None) -> str:
+def assumed_refusal(*, request: str = "", no_voice_for: str | None = None) -> str:
     """Spoken refusal when an assumed voice hits a high-harm action or an open confirmation."""
-    if (who := unknown_voice_name(voice, person)) is not None:
-        return f"I don't know your voice yet. Please ask somebody I know to say: meet {who}."
+    if no_voice_for:
+        return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
     clean = request.strip().rstrip(".!?").strip()
     if clean:
         if len(clean) >= 2 and clean[0].isupper() and clean[1].islower():

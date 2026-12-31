@@ -252,7 +252,7 @@ class CeilingPicker:
         self._private = private
         self._unknown_ceiling = unknown_ceiling
         self._roles: dict[str, Role] = {}
-        self._had_store = False  # the profile file was read at least once
+        self._had_store, self._read_store = people.profiles.exists(), False  # it was there; it was read at least once
         self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
 
@@ -268,14 +268,15 @@ class CeilingPicker:
         and is gone, or one that could never be read, is not."""
         try:
             self._roles = ProfileStore.load(self._people.profiles).roles
-            self._had_store = True
+            self._had_store = self._read_store = True
             return self._roles, True
         except FileNotFoundError:
             self._roles = {}
             return self._roles, not self._had_store
         except (OSError, ValueError, KeyError) as e:
             log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
-            return self._roles, self._had_store
+            self._had_store = True
+            return self._roles, self._read_store
 
     def roles(self) -> dict[str, Role]:
         roles, _ = self._load_store()
