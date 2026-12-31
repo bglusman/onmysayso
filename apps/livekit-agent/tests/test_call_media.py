@@ -276,7 +276,7 @@ async def test_a_reply_ends_while_a_book_goes_on_under_it() -> None:
 
     class Slow(Line):
         async def wait_for_playout(self) -> None:  # as on a busy machine: notices an empty queue only if it stays empty for a moment
-            while asyncio.get_running_loop().time() < self._until + 0.05:
+            while asyncio.get_running_loop().time() < self._until + 0.05:  # noqa: ASYNC110
                 await asyncio.sleep(0.005)
 
     room = SimpleNamespace(remote_participants={}, on=lambda *_a: None, off=lambda *_a: None,
