@@ -33,7 +33,6 @@ from evals.simhouse.schema import HouseSpec, LightSpec, PlayerSpec, TrackSpec, l
 from evals.simhouse.speech import FullModeError, ScriptedHouseLLM, apply_known_mistake, load_full_config
 from evals.simhouse.variations import load_massive_phrasings, vary_scene
 
-logging.getLogger().setLevel(logging.CRITICAL)
 
 _LIMIT, _KNOWN = load_known_failures()
 _SCENES = load_scenes()
@@ -538,7 +537,9 @@ def test_mistake_recognizer_and_content_dependent_llm() -> None:
 
 def test_skill_cli_prints_table(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     json_out = tmp_path / "out.json"
+    level = logging.getLogger().level
     rc = cli_main(["--skill", "people", "--scene", "guest_visit", "--json", str(json_out)])
+    assert logging.getLogger().level == level, "the log level of all later tests was changed"
     assert rc == 0
     captured = capsys.readouterr().out
     assert "satellite" in captured and "right" in captured and "crash" in captured and "TOTAL" in captured

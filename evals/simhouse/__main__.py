@@ -41,9 +41,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--print-repro", action="store_true", help="Print failing scene YAML inline.")
     ap.add_argument("--verbose", action="store_true", help="Show core and voice-loop logs.")
     args = ap.parse_args(argv)
-    if not args.verbose:
-        logging.basicConfig(level=logging.CRITICAL)
-        logging.getLogger().setLevel(logging.CRITICAL)
 
     seed = random.SystemRandom().randint(1, 2**31 - 1) if args.seed == "random" else int(args.seed)
     scenes = load_scenes(args.scenes_dir, skill=args.skill, scene=args.scene)
@@ -158,4 +155,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if "--verbose" not in sys.argv:  # only as a program: inside a test run it would silence every test that comes after
+        logging.basicConfig(level=logging.CRITICAL)
     raise SystemExit(main())
