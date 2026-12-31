@@ -26,6 +26,7 @@ NOT_RUNNING = {
     "onmysayso_router.laya": "router experiment",
     "onmysayso_router.duplexjev": "router experiment",
     "onmysayso_voice.speakerid.evaluation": "evaluation tool",
+    "onmysayso_voice.speakerid.replay_guard": "Phase 3a standalone fingerprinter; sensitive-command wiring + challenge-response follow next",
     "onmysayso_voice.transport.fake": "test double",
     "onmysayso_memory.testing": "test helpers",
     "onmysayso_memory.honcho_import": "one-off import tool",
