@@ -1607,3 +1607,48 @@ def test_mutants_policy_place_fact_and_announce_isolation_and_quiet_hours(tmp_pa
 
     asyncio.run(case())
 
+
+def test_a_stray_key_in_a_device_stops_the_core_only_where_places_are_told_apart(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    devices, places = _base_devices()
+    base: dict[str, Any] = {"version": 1, "state_dir": str(tmp_path), "llm": {"url": "http://127.0.0.1:9", "model": "stub"}}
+    with pytest.raises(ValueError, match="placee"):
+        parse_config({**base, "places": places, "devices": [{**devices[0], "placee": "home"}, *devices[1:]]})
+    alone = {k: v for k, v in devices[0].items() if k != "place"} | {"note": "the old one"}
+    with caplog.at_level("WARNING"):
+        assert len(parse_config({**base, "ha": places["home"]["ha"], "devices": [alone]}).devices) == 1
+    assert "unknown key(s) ['note']" in caplog.text
+
+
+def test_settings_that_would_leave_a_place_without_a_voice_or_its_servers(tmp_path: Path) -> None:
+    devices, places = _base_devices()
+    base: dict[str, Any] = {"version": 1, "state_dir": str(tmp_path), "llm": {"url": "http://127.0.0.1:9", "model": "stub"}}
+    with pytest.raises(ValueError, match="speaks only at home"):
+        parse_config({**base, "places": places, "devices": devices, "announce": {"mode": "ha_only"}})
+    srv = {"name": "cal", "command": ["cal-bin"], "tools": {"list_events": {"changes": False}}}
+    only = parse_config({**base, "places": {"cabin": places["cabin"]}, "devices": [d for d in devices if d["place"] == "cabin"], "mcp": {"servers": [srv]}})
+    assert only.mcp is not None and only.mcp.servers[0].places == frozenset({"cabin"})
+
+
+def test_a_turn_is_offered_the_tool_servers_of_its_own_place(tmp_path: Path) -> None:
+    from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig, Users, Who
+    from household.mcp_tools import Definition, McpHub
+
+    app, brain, llm, _home, _cabin = _make_multi_place_app(tmp_path)
+    servers = []
+    for name, where in (("home_srv", {"home"}), ("shared_srv", {"home", "apartment"})):
+        tool = McpToolConfig("list", f"{name}__list", Users(Who.ADULTS), changes=False)
+        servers.append(McpServerConfig(name, (tool,), command=("x",), outside=False, places=frozenset(where)))
+    brain._mcp = hub = McpHub(McpConfig(tuple(servers)), tmp_path / "mcp-state")
+    for srv in servers:
+        hub._servers[srv.name].definitions[f"{srv.name}__list"] = Definition("desc", {"type": "object", "properties": {}})
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_home, _WSSession(app) as ws_apt:
+            for ws, dev, tok, who, wanted in ((ws_home, "home-gw", "home-tok", P1_HOME, {"home_srv__list", "shared_srv__list"}),
+                                              (ws_apt, "apt-gw", "apt-tok", P1_APT, {"shared_srv__list"})):
+                assert (await _hello_in_house(ws, dev, tok, room="living"))["type"] == "hello.ok"
+                await _identify(ws, who)
+                await _send_turn(ws, "t1", "what is on the list", account=who)
+                assert {t for t in llm.calls[-1]["tools"] if "_srv__" in t} == wanted
+
+    asyncio.run(case())

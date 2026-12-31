@@ -38,6 +38,7 @@ from household.policy_lua import default_policy_engines
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
 
+log = logging.getLogger(__name__)
 gw_log = logging.getLogger("core_py.gateway")
 
 _GATEWAY_KEYS = frozenset({
@@ -1269,7 +1270,7 @@ def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str], 
     if raw_places is None:
         if DEFAULT_PLACE not in places and len(places) > 1:
             raise ValueError(f"{name}.places must be set when places has multiple entries and none is {DEFAULT_PLACE!r} (choose from: {place_choices})")
-        server_places = frozenset({DEFAULT_PLACE})
+        server_places = frozenset({DEFAULT_PLACE}) if DEFAULT_PLACE in places else frozenset(places)  # its only place, whatever its name
     else:
         if not isinstance(raw_places, list) or not raw_places or not all(isinstance(p, str) and p.strip() for p in raw_places):
             raise ValueError(f"{name}.places must be a non-empty list of place names")
@@ -1421,7 +1422,10 @@ def parse_config(
             raise ValueError("each device entry must be an object")
         dev_id = str(entry.get("device_id") or "").strip()
         if extra := sorted(set(entry) - _DEVICE_KEYS):
-            raise ValueError(f"device {dev_id!r}: unknown key(s) {extra}; valid keys are {sorted(_DEVICE_KEYS)}")
+            message = f"device {dev_id!r}: unknown key(s) {extra}; valid keys are {sorted(_DEVICE_KEYS)}"
+            if raw.get("places") is not None:  # a typo in "place" would leave open which home it belongs to
+                raise ValueError(message)
+            log.warning("%s", message)
         if dev_id in seen_ids:
             raise ValueError(f"duplicate device_id: {dev_id!r}")
         seen_ids.add(dev_id)
@@ -1472,6 +1476,8 @@ def parse_config(
     hosted_raw = raw.get("hosted")
     hosted = _parse_endpoint(hosted_raw, name="hosted", environ=env) if hosted_raw is not None else None
     announce = _parse_announce(raw.get("announce"), ha=ha)
+    if announce is not None and announce.mode == AnnounceMode.HA_ONLY and set(places) != {DEFAULT_PLACE}:
+        raise ValueError("announce.mode 'ha_only' speaks only at home: what is due at another place would never be heard; use 'ws_then_ha'")
 
     granted_high_harm: Cap = caps_for(gateway.attested_adult_caps, "adult") & HIGH_HARM
     for dev in devices:
