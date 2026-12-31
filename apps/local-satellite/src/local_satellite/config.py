@@ -187,7 +187,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
     trust = flag(listening, "trust_wake_model", "[listening] trust_wake_model", False, errors)
-    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
+    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors, voices_apart=people is not None)
     calls = flag(listening, "yield_to_calls", "[listening] yield_to_calls", True, errors)
     raw_ignored = listening.get("ignore_apps", [])
     if not isinstance(raw_ignored, list) or not all(isinstance(name, str) and name.strip() for name in raw_ignored):

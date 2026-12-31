@@ -337,7 +337,7 @@ def check_turn_detector(cfg: VerifyConfig) -> CheckResult:
         return CheckResult("turn_detector", True, 'turn_detector is "silence" (no min_silence_ms limit)')
     detector_label = cfg.turn_detector if cfg.turn_detector is not None else "unset"
     value = cfg.turn_detector_min_silence_ms
-    budget_ms = cfg.turn_silence_ms
+    budget_ms = min(cfg.turn_silence_ms, TURN_DETECTOR_BUDGET_MS) if cfg.has_people else cfg.turn_silence_ms
     limit = budget_ms - TURN_DETECTOR_MARGIN_MS
     expr = f"{budget_ms} - {TURN_DETECTOR_MARGIN_MS}"
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):

@@ -21,7 +21,7 @@ from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscrib
 from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import expire_at_startup, recording_banner, recording_dirs, recording_env
 from onmysayso_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
 from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
@@ -105,8 +105,10 @@ class Session:
             )
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
+        voices_apart = cfg.people is not None
+        _, unfinished_wait_s = turn_patience(cfg.turn_detector, cfg.unfinished_wait_s, voices_apart=voices_apart)
         try:
-            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
         self.core = VoiceCore(
@@ -116,7 +118,7 @@ class Session:
             person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, on_event=self._event)
         self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon

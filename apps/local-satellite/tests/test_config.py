@@ -158,3 +158,65 @@ def test_turn_silence_s_is_accepted_within_bounds():
         config(listening={"turn_silence_s": 0.25})
     with pytest.raises(ConfigError, match="turn_silence_s"):
         config(listening={"turn_silence_s": 3.5})
+
+
+def test_turn_silence_s_with_people_caps_detector_headroom_and_session_hang(tmp_path: Path):
+    from local_satellite.session import Session
+    from onmysayso_voice.transport.segment import EnergyVad
+
+    profiles = tmp_path / "voices.npz"
+    people = {"profiles": str(profiles), "unknown": "office-someone", "accounts": {"maya": "office-maya"}}
+
+    cfg_plain = config(listening={"turn_silence_s": 1.2, "turn_detector_min_silence_ms": 451})
+    assert cfg_plain.turn_detector.min_silence_ms == 451
+
+    cfg_ok = config(people=people, listening={"turn_silence_s": 1.2, "turn_detector_min_silence_ms": 450})
+    assert cfg_ok.turn_detector.min_silence_ms == 450
+    with pytest.raises(ConfigError, match="450"):
+        config(people=people, listening={"turn_silence_s": 1.2, "turn_detector_min_silence_ms": 451})
+
+    class _NoopSpotter:
+        def feed(self, pcm: bytes) -> bool:
+            return False
+
+        def reset(self) -> None:
+            pass
+
+    class _FakeBrain:
+        pass
+
+    class _FakeStt:
+        async def transcribe(self, pcm: bytes) -> str:
+            return ""
+
+    class _FakeTts:
+        async def synthesize(self, text: str):
+            if False:
+                yield b""
+
+    s_plain = Session(
+        config(listening={"turn_silence_s": 2.0, "unfinished_wait_s": 0.8}),
+        backend=object(),
+        environ={"SAT_TOKEN": "tok"},
+        spotter=_NoopSpotter(),
+        brain=_FakeBrain(),
+        stt=_FakeStt(),
+        tts=_FakeTts(),
+        vad_factory=EnergyVad,
+    )
+    assert s_plain.core._segmenter_factory(EnergyVad())._hang == 2000 // 30
+    assert s_plain.core._unfinished_wait_s == pytest.approx(0.8)
+
+    s_people = Session(
+        config(people=people, listening={"turn_silence_s": 2.0, "unfinished_wait_s": 0.8}),
+        backend=object(),
+        environ={"SAT_TOKEN": "tok"},
+        spotter=_NoopSpotter(),
+        brain=_FakeBrain(),
+        stt=_FakeStt(),
+        tts=_FakeTts(),
+        vad_factory=EnergyVad,
+        picker=object(),
+    )
+    assert s_people.core._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert s_people.core._unfinished_wait_s == pytest.approx(1.4)

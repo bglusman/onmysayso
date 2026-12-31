@@ -1529,7 +1529,7 @@ class VoiceCore:
                     log.info("unfinished sentence of %s not joined: follow-up failed voice check", who.identity)
                     state.pending.appendleft(rest)
                     return item
-                if self._person_picker is not None and await self._clearly(rest.pcm) != first_person:
+                if self._person_picker is not None and (first_person is None or await self._clearly(rest.pcm) != first_person):
                     log.info("unfinished sentence of %s not joined: follow-up speaker did not match", who.identity)
                     state.pending.appendleft(rest)
                     return item

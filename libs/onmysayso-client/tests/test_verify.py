@@ -589,6 +589,19 @@ async def test_turn_detector_silence_passes_and_non_silence_enforces_limit(tmp_p
     assert not res_longer_bad.ok
     assert "750" in res_longer_bad.detail
 
+    people_cfg = load_verify_config(
+        _write_toml(
+            tmp_path,
+            '[listening]\nturn_silence_s = 1.2\nturn_detector = "smart_turn"\nturn_detector_min_silence_ms = 451\n'
+            '[people]\nprofiles = "voices.npz"\nunknown = "kitchen-unknown"\naccounts = { maya = "kitchen-maya" }\n',
+        )
+    )
+    res_people = _by_name(
+        await run_verify(people_cfg, TOKEN, environ={}, session=FakeSession(FakeCoreBehavior()), notify_timeout_s=1.0)
+    )["turn_detector"]
+    assert not res_people.ok
+    assert "450" in res_people.detail
+
 
 async def test_notify_refusals_curly_apostrophe_stale_notify_and_core_errors(tmp_path: Path):
     cfg = load_verify_config(_write_toml(tmp_path))

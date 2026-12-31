@@ -70,11 +70,11 @@ sample_rate = 24000
 
 [listening]
 # phrases = ["librarian", "hey librarian"]  # wake phrases stripped from transcripts (also joined, e.g. "SaySo")
-# turn_silence_s = 0.6                 # silence that ends a turn, in seconds (0.3 to 3.0; default 0.6)
+# turn_silence_s = 0.6                 # silence that ends a turn, in seconds (0.3 to 3.0; default 0.6). With [people], each recording is still cut at 0.6 s and extra time only waits for the rest of an unfinished sentence from the same clearly recognized voice
 # turn_detector = "voxturn"            # who decides that you have finished: "silence" (default) or this model (CC BY-NC 4.0, non-commercial)
 # voxturn_model_dir = "~/models/voxturn"  # its weights and code, your own download
 # turn_detector_eot_threshold = 0.8    # higher waits longer in a pause, and sometimes after you have finished
-# turn_detector_min_silence_ms = 200   # the model is first asked after this much quiet (at most turn_silence_s*1000 - 150)
+# turn_detector_min_silence_ms = 200   # the model is first asked after this much quiet (at most turn_silence_s*1000 - 150; at most 450 with [people])
 listen_s = 7                          # after a wake or an answer, how long it waits for someone to speak
 conversation_max_s = 300              # after this long without a wake it is needed again, so a TV cannot keep a talk going
 unfinished_wait_s = 0.8               # a sentence that trails off ("turn on the ...") gets this much longer to go on (0: no wait; with [people], only when both halves clearly match the same voice)

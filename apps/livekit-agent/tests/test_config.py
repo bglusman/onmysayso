@@ -368,3 +368,31 @@ def test_turn_silence_s_parses_and_accepts_env_override(raw):
     assert env_cfg.turn_detector.hang_ms == 900
     with pytest.raises(ConfigError, match="turn_silence_s"):
         parse_config({**raw, "agent": {**raw["agent"], "turn_silence_s": 3.5}}, ENV)
+
+
+def test_turn_silence_s_with_people_caps_detector_headroom_and_build_core_hang(raw, tmp_path):
+    from livekit_agent.room_agent import build_core
+    from onmysayso_voice.transport.segment import EnergyVad
+
+    profiles = tmp_path / "voices.npz"
+    core_tbl = {"url": "ws://127.0.0.1:8765/ws", "device_id": "call-gw", "token_env": "CORE_TOK"}
+    people_tbl = {"profiles": str(profiles), "unknown": "call-someone", "accounts": {"maya": "call-maya"}}
+    env = {**ENV, "CORE_TOK": "tok"}
+
+    base = {**raw, "agent": {**raw["agent"], "engine": "core", "brain": "core", "turn_silence_s": 2.0}, "core": core_tbl}
+
+    # Without [people] or voice_check, 451 ms is allowed and hang stays 2000 ms.
+    cfg_plain = parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 451}}, env)
+    assert cfg_plain.turn_detector.min_silence_ms == 451
+    core_plain = build_core(cfg_plain, environ=env, room="house")
+    assert core_plain._segmenter_factory(EnergyVad())._hang == 2000 // 30
+    assert core_plain._unfinished_wait_s == pytest.approx(0.8)
+
+    # With [people], recording hang is capped at 600 ms and extra wait moves into unfinished_wait_s.
+    cfg_people = parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 450}, "people": people_tbl}, env)
+    core_people = build_core(cfg_people, environ=env, room="house", picker=object())
+    assert core_people._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert core_people._unfinished_wait_s == pytest.approx(1.4)
+
+    with pytest.raises(ConfigError, match="450"):
+        parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 451}, "people": people_tbl}, env)

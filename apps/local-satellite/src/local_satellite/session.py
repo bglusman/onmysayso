@@ -23,7 +23,7 @@ from onmysayso_voice.transport import (
 )
 from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_dirs, recording_env
-from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
 from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -191,8 +191,10 @@ class Session:
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
         checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
+        voices_apart = cfg.people is not None
+        _, unfinished_wait_s = turn_patience(cfg.turn_detector, cfg.unfinished_wait_s, voices_apart=voices_apart)
         try:  # loaded and warmed up now, so that the first speaker does not wait for it
-            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
@@ -203,7 +205,7 @@ class Session:
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,
             person_picker=picker, open_room=True,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
         self.transport.more_to_hear = self.core.has_more_to_hear

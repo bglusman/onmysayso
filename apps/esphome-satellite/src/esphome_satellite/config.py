@@ -172,7 +172,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
                       "so the reply would interrupt itself")
     barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
-    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
+    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors, voices_apart=people is not None)
     playback = playback_settings(t["while_playing"], errors, people="people" in raw)
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):

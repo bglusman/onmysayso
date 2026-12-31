@@ -63,7 +63,7 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # word mode"); that is never saved.
 # wake_phrases = ["librarian", "hey librarian"]
 # wake_idle_s = 20
-# turn_silence_s = 0.6              # engine core: silence that ends a turn, in seconds (0.3 to 3.0; default 0.6)
+# turn_silence_s = 0.6              # engine core: silence that ends a turn, in seconds (0.3 to 3.0; default 0.6). With [people] or voice_check, each recording is still cut at 0.6 s and extra time only waits for the rest of an unfinished sentence from the same clearly recognized voice
 # reply_target_max_words = 40       # engine core: a SPOKEN reply aims to stay under this many words (about 16 s); the prompt
                                     # asks for it. A ceiling, never a goal: a short reply is not padded. Default 40.
 # reply_absolute_max_words = 48     # the hard cap on a spoken reply; default is reply_target_max_words + 8. A longer reply
