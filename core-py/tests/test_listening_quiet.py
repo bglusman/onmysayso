@@ -987,7 +987,7 @@ def test_core_keeps_quiet_through_a_long_reply_and_restores_after_twenty_seconds
             assert ha.states[BAR]["state"] == "paused"
             await pair.send(m.ListenStart("followup"))
             await _wait_for(lambda: not media._busy)
-            await asyncio.get_running_loop().run_in_executor(brain._quiet_pool, lambda: None)  # what was sent before is done
+            await asyncio.get_running_loop().run_in_executor(brain._quiet_pools["home"], lambda: None)  # what was sent before is done
             pass_time(19)
             assert ha.states[BAR]["state"] == "paused"
             pass_time(1)
@@ -1159,7 +1159,7 @@ class _House:
         """The conversation has ended and the speaker is put back."""
         await _wait_for(lambda: not self.session.transport._listening if self.satellite == "esphome" else not self.session._listening, 10)
         await asyncio.sleep(0.1)
-        await asyncio.get_running_loop().run_in_executor(self.brain._quiet_pool, lambda: None)
+        await asyncio.get_running_loop().run_in_executor(self.brain._quiet_pools["home"], lambda: None)
 
     @property
     def sent(self) -> list[str]:

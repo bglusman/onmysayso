@@ -384,9 +384,9 @@ def widens(now: Current, draft: Draft, cfg: HouseholdConfig) -> list[str]:
     for person, p in cfg.people.items():
         if p.memory and not (old and person in old.people and old.people[person].memory):
             out.append(f"What {person} says is remembered, for them alone.")
-    if old and old.ha.dry_run and not cfg.ha.dry_run:
+    if old and old.ha is not None and old.ha.dry_run and cfg.ha is not None and not cfg.ha.dry_run:
         out.append("Practice mode ends: the assistant really switches things.")
-    if cfg.ha.home_tool and not (old and old.ha.home_tool):
+    if cfg.ha is not None and cfg.ha.home_tool and not (old and old.ha is not None and old.ha.home_tool):
         out.append("People who may use devices can now switch what Home Assistant shares.")
     servers = {s.name: s for s in old.mcp.servers} if old and old.mcp else {}
     for s in cfg.mcp.servers if cfg.mcp else ():

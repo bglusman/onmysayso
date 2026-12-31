@@ -76,6 +76,7 @@ class TurnAccessFacts:
     playing: bool
     turn_source: str | None
     voice_recognized: bool
+    place: str
 
 
 class PrivateWarningKind(enum.StrEnum):

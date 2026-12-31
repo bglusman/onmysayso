@@ -53,7 +53,9 @@ def models_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
              model=hosted.model if hosted else "", key_name=str((raw.get("hosted") or {}).get("api_key_env") or ""), outside=bool(hosted and not at_home(hosted.url))),
         slot("decision", "Decision model", "A small, quick one. It picks the skill and judges whether you meant the assistant at all.", on=cfg.decisions.router != "off",
              address="https://opencode.ai" if online else local.url if local else "", model="gemini-decision-2" if online else local.model if local else "", key_name=decision_key, outside=online or bool(local and cfg.decisions.router == "local" and not at_home(local.url))),
-        slot("home", "Home Assistant", "Knows and switches the devices of the house.", on=True, address=cfg.ha.url, model="", key_name=str(raw["ha"].get("token_env") or ""), outside=not at_home(cfg.ha.url))]
+        slot("home", "Home Assistant", "Knows and switches the devices of the house.", on=cfg.ha is not None, address=cfg.ha.url if cfg.ha is not None else "", model="",
+             key_name=str(((raw.get("places") or {}).get("home") or {}).get("ha", {}).get("token_env") or (raw.get("ha") or {}).get("token_env") or "") if cfg.ha is not None else "",
+             outside=bool(cfg.ha is not None and not at_home(cfg.ha.url)))]
     speech = []
     for device_id, source in draft.satellites.items():
         try:
@@ -86,7 +88,7 @@ def models_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     there = ctx.ws.destinations(raw, draft.satellites)
     keys = [{"name": n, "set": _key_state(ctx, n), "for": f, "service": next(iter(sorted(ctx.ws.keys.owner_of(n))), ""), "goes_to": [f"{d.title}: {d.host}" for d in there if n in d.keys and d.kind != "addon"],
              "unconfirmed": [d.host if d.kind != "addon" else d.title for d in there if n in d.keys and not ctx.ws.keys.allowed(n, d)]} for n, f in sorted(used.items())]
-    return {"slots": slots, "keys": keys, "decision": cfg.decisions.router, "practice": cfg.ha.dry_run, "speech": speech}
+    return {"slots": slots, "keys": keys, "decision": cfg.decisions.router, "practice": bool(cfg.ha is not None and cfg.ha.dry_run), "speech": speech}
 
 
 def _endpoint(draft: Draft, where: dict[str, Any], args: dict[str, Any]) -> None:

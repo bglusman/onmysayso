@@ -187,6 +187,8 @@ class PersistentTimerScheduler:
         clock: Callable[[], float] = time.time,
         mode: AnnounceMode | str = AnnounceMode.WS_ONLY,
         announcer: Callable[[str], bool] | None = None,
+        allow_ha_for: Callable[[str], bool] | None = None,
+        same_place: Callable[[str, str], bool] | None = None,
         late_after_s: float = DEFAULT_LATE_AFTER_S,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         backoff_fn: Callable[[int], float] | None = None,
@@ -204,6 +206,8 @@ class PersistentTimerScheduler:
         self._clock = clock
         self.mode = AnnounceMode(mode)
         self._announcer = announcer
+        self._allow_ha_for = allow_ha_for
+        self._same_place = same_place
         self.late_after_s = float(late_after_s)
         self.max_attempts = int(max_attempts)
         self._backoff_fn = default_backoff_s if backoff_fn is None else backoff_fn
@@ -462,10 +466,11 @@ class PersistentTimerScheduler:
         """One idle connection of this device in ``room``, whoever it is for."""
         return [c for c in list(self._conns.get(device_id, ())) if self._idle(c) and (not room or self._conn_rooms.get(id(c)) == room)][:1]
 
-    def _targets_of(self, target_owner: str) -> list[tuple[str, NotifyTarget, bool]]:
+    def _targets_of(self, target_owner: str, *, from_device: str | None = None) -> list[tuple[str, NotifyTarget, bool]]:
         """Where somebody can be told something: ``(device, connection, it speaks for them now)``."""
         out = [(d, c, target_owner in self._owners_of(c)) for d, cs in list(self._conns.items()) for c in list(cs)
-               if self._idle(c) and (target_owner in self._owners_of(c) or self._belongs_to.get(id(c), lambda: None)() == target_owner)]
+               if self._idle(c) and (from_device is None or self._same_place is None or self._same_place(from_device, d))
+               and (target_owner in self._owners_of(c) or self._belongs_to.get(id(c), lambda: None)() == target_owner)]
         return out
 
     def set_entry(self, device_id: str, *, kind: str, due_epoch: float, label: str = "", owner: str = "", quiet: bool = False,
@@ -800,20 +805,23 @@ class PersistentTimerScheduler:
             if self._tasks.get(tid) is me:
                 self._tasks.pop(tid, None)
 
-    def connected_voice_clients(self, *, exclude_conn: NotifyTarget | None = None) -> list[tuple[str, NotifyTarget, str, tuple[str | None, ...]]]:
+    def connected_voice_clients(
+        self, *, exclude_conn: NotifyTarget | None = None, device_filter: Callable[[str], bool] | None = None,
+    ) -> list[tuple[str, NotifyTarget, str, tuple[str | None, ...]]]:
         """Snapshot ``(device_id, conn, room, owners)`` for connected non-smoke voice clients."""
         with self._room_lock:
             return [(dev_id, c, room, self._owners_of(c)) for dev_id, conns in self._conns.items() for c in conns
-                    if c is not exclude_conn and (room := self._house_rooms.get(id(c)))]
+                    if (device_filter is None or device_filter(dev_id))
+                    and c is not exclude_conn and (room := self._house_rooms.get(id(c)))]
 
-    def satellite_rooms(self) -> dict[str, str]:
+    def satellite_rooms(self, *, device_filter: Callable[[str], bool] | None = None) -> dict[str, str]:
         """device -> the room of the house it speaks in, also while it is away."""
         with self._room_lock:
-            return dict(self._known_rooms)
+            return {d: r for d, r in self._known_rooms.items() if device_filter is None or device_filter(d)}
 
-    def known_rooms(self) -> frozenset[str]:
+    def known_rooms(self, *, device_filter: Callable[[str], bool] | None = None) -> frozenset[str]:
         with self._room_lock:
-            return frozenset(self._known_rooms.values())
+            return frozenset(r for d, r in self._known_rooms.items() if device_filter is None or device_filter(d))
 
     def queue_room_announcement(self, device_id: str, conn: NotifyTarget, room: str, text: str, *, asker_device_id: str, asker_owner: str,
                                 expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
@@ -1037,6 +1045,8 @@ class PersistentTimerScheduler:
     ) -> bool:
         if self._announcer is None:
             return False
+        if self._allow_ha_for is not None and not self._allow_ha_for(device_id):
+            return False
         text = announcement("" if quiet else label, late=late)
         try:
             announced = bool(await asyncio.to_thread(self._announcer, text))
@@ -1061,7 +1071,7 @@ class PersistentTimerScheduler:
             missed = (now - due) > MISSED_AFTER_S
             ha_text = _alarm_text(wt, label, quiet=True, missed=missed, late=late)
             targets = self._idle_targets(dev_id, owner) or ([] if smoke else self._account_targets(dev_id, owner) or self._room_targets(dev_id, room))
-            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text)
+            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id)
             if not ok:
                 if not missed:
                     self._try_again(tid, now)
@@ -1085,12 +1095,12 @@ class PersistentTimerScheduler:
         text, least = _reminder_text(label, quiet=quiet or _is_nobody(person), late=late), _reminder_text("", quiet=True, late=late)
         whole: list[tuple[str, NotifyTarget, str]] = []
         if target_owner:
-            whole = [(d, c, text if theirs and self._is_sure(c) and not self._others_there(d, person) else least) for d, c, theirs in self._targets_of(person)]
+            whole = [(d, c, text if theirs and self._is_sure(c) and not self._others_there(d, person) else least) for d, c, theirs in self._targets_of(person, from_device=dev_id)]
         elif found := self._idle_targets(dev_id, person):
             whole = [(dev_id, c, text if self._is_sure(c) and not self._others_there(dev_id, person) else least) for c in found]
         elif not smoke:
             whole = [(dev_id, c, least) for c in (self._room_targets(dev_id, room) if _is_nobody(person) else self._account_targets(dev_id, person))]
-        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least):
+        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id):
             self._next_try.pop(tid, None)
             if self._on_alert is not None:
                 self._on_alert(dev_id)
@@ -1141,7 +1151,7 @@ class PersistentTimerScheduler:
         """Somebody else the core knows by name is connected to this device, and would hear it too."""
         return any(o and not _is_nobody(o) and o != owner for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
 
-    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None) -> bool:
+    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, device_id: str | None = None) -> bool:
         """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that."""
         ok = False
         for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
@@ -1151,7 +1161,8 @@ class PersistentTimerScheduler:
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("entry notify delivery failed id=%d device=%s", tid, dev_id)
                 self.unregister_connection(dev_id, conn)
-        if not ok and ha_text is not None and self.mode != AnnounceMode.WS_ONLY and self._announcer is not None:
+        allow_ha = device_id is None or self._allow_ha_for is None or self._allow_ha_for(device_id)
+        if not ok and ha_text is not None and allow_ha and self.mode != AnnounceMode.WS_ONLY and self._announcer is not None:
             try:
                 ok = bool(await asyncio.to_thread(self._announcer, ha_text))
             except Exception as exc:  # noqa: BLE001
@@ -1226,10 +1237,12 @@ class DeviceTimers:
         room: str | None = None,
         ids: Mapping[str, str] | None = None,
         stop_rule: Callable[[bool, bool, int], str] | None = None,
+        tz_name: str | None = None,
     ) -> None:
         """``room``: where this turn was said. ``ids``: spoken name -> the owner that person's connections have. ``stop_rule(own, snooze,
         how often it was only put off)``: ``end``, ``quiet`` or ``ignore`` (policy ``alarm_stop``)."""
         self._room = room or ""
+        self._tz_name = tz_name
         self._ids, self._stop_rule = dict(ids or {}), stop_rule
         self._visitor = owner.startswith("~unknown") and not scheduler.is_smoke(owner)
         self._entries_owner = f"{VISITOR}{self._room}" if self._visitor else owner
@@ -1246,13 +1259,13 @@ class DeviceTimers:
         self._cancelled: set[int] = set()
 
     def alarm_env(self) -> dict[str, object]:
-        return {"now_epoch": self._scheduler._clock(), "tz_name": self._scheduler.tz_name or "",
+        return {"now_epoch": self._scheduler._clock(), "tz_name": self.tz_name or "",
                 "known_people": self._known_people, "can_remind_others": self.can_remind_others(),
                 "alarm_ringing": self.has_ringing()}
 
     @property
     def tz_name(self) -> str | None:
-        return self._scheduler.tz_name
+        return self._tz_name or self._scheduler.tz_name
 
     def can_remind_others(self) -> bool:
         return bool(self._remind_others_fn()) if self._remind_others_fn is not None else False
@@ -1273,7 +1286,7 @@ class DeviceTimers:
             if (same := self._scheduler.same_entry(self._device_id, kind=kind, due_epoch=due_epoch, label=label, owner=self._entries_owner, wall_time=str(entry.get("wall_time") or ""), recur=recur,
                                                    target_owner=str(entry.get("target_owner") or ""), room=self._room)) is not None:
                 return "You already have that one, and now it leaves out no day." if self._scheduler.bring_back(same) else "You already have that one."
-            made = self._scheduler.set_entry(self._device_id, kind=kind, due_epoch=due_epoch, owner=self._entries_owner, recur=recur, room=self._room, **entry)
+            made = self._scheduler.set_entry(self._device_id, kind=kind, due_epoch=due_epoch, owner=self._entries_owner, recur=recur, room=self._room, tz=self.tz_name or "", **entry)
             self._made.append(made)
         if kind == "reminder" and entry.get("quiet") and entry.get("label"):
             note = f"{note} Then I'll only say that you have a reminder.".strip()

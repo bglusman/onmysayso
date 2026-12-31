@@ -248,6 +248,9 @@ class Connection:
             self.refused.add(self.peer, hello.device_id)
             log.info("auth refused")  # no device id, no token: a log line must not help guess either
             raise Fatal("unauthorized", "unknown device or wrong token")
+        if (self.cfg.brain is not None and hasattr(self.cfg.brain, "refuse_connect")
+                and (refusal := self.cfg.brain.refuse_connect(dev)) is not None):
+            raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
         self.smoke = bool(hello.smoke)
@@ -314,7 +317,10 @@ class Connection:
         sent, failed = None, 0
         while True:
             try:
-                playing = await self.cfg.brain.any_playing(self.watch)
+                if hasattr(self.cfg.brain, "any_playing_for") and self.device is not None:
+                    playing = await self.cfg.brain.any_playing_for(self.device, self.watch)
+                else:
+                    playing = await self.cfg.brain.any_playing(self.watch)
             except Exception as e:  # noqa: BLE001 - one bad read must not leave the device believing the last state for good
                 log.warning("reading what is playing failed: %s", type(e).__name__)
                 playing = None

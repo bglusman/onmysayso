@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from onmysayso_tools.ha import AllowlistError, check_readable, safe_reason
 from onmysayso_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
@@ -638,6 +639,9 @@ def _forget(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
+    tz = getattr(c.assistant, "timezone", None)
+    if tz:
+        return datetime.now(ZoneInfo(tz)).strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
     return time.strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
 
 

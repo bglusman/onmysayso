@@ -15,6 +15,7 @@ from household_admin.shapes import choice, flag, listing, maybe, number, text, t
 from household_admin.store import Draft, Refused, Workspace, satellite_config
 from household_admin.words import a, satellite_name
 
+_PLACE = thing({"name": STR, "has_home_control": flag(), "has_speakers": flag(), "timezone": STR, "until": STR})
 _WHO = thing({"person": STR, "role": STR, "account": STR})
 _LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(number()), "conversation_max_s": number(), "interrupt": flag(),
                     "while_playing": STR, "hears_playing": listing(STR), "tone": maybe(flag())})
@@ -38,7 +39,7 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
     if device.get("user"):
         who = [{"person": device["user"], "role": str(device.get("ceiling", "unknown")), "account": ""}]
     out: dict[str, Any] = {
-        "id": device_id, "name": satellite_name(draft.labels, device_id), "place": str(label.get("place", "")), "who": who,
+        "id": device_id, "name": satellite_name(draft.labels, device_id), "place": str(device.get("place") or label.get("place", "")), "who": who,
         "privacy": str(device.get("default_mode") or "normal"), "settings_here": device_id in draft.satellites,
         "problem": Workspace.satellite_problem(draft, device_id) if device_id in draft.satellites else "",
         "kind": "voice" if "host" in raw.get("device", {}) else "computer" if raw else "voice" if device.get("gateway") else "web",
@@ -61,7 +62,7 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
 
 
 @registry.read("satellites.list", "Lists every satellite: its room, who speaks there, how it listens and what is known of it now. When it last heard somebody is told only to those who may read what people said.",
-               gives=thing({"satellites": listing(_ONE), "rooms": listing(STR), "gaps": thing({}, more=True)}))
+               gives=thing({"satellites": listing(_ONE), "rooms": listing(STR), "places": listing(_PLACE), "gaps": thing({}, more=True)}))
 def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     draft = ctx.ws.current().draft
     devices = [d for d in draft.household.get("devices", []) if isinstance(d, dict) and d.get("device_id")]
@@ -69,8 +70,23 @@ def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     if not (ctx.caller.owner or ctx.caller.words):  # when somebody last spoke comes from the record, and tells who is at home
         now = {i: {**s, "last_seen": None} for i, s in now.items()}
     rows = [_describe(draft, d, now[str(d["device_id"])]) for d in devices]
-    speakers = (draft.household.get("media") or {}).get("speakers") or {}
-    return {"satellites": rows, "rooms": sorted({r["room"] for r in rows if r["room"]} | set(speakers)), "gaps": ctx.live.gaps()}
+    raw_places = draft.household.get("places") if isinstance(draft.household.get("places"), dict) else None
+    if raw_places:
+        speakers: set[str] = set()
+        places_out = []
+        for pname, pspec in raw_places.items():
+            ps = pspec if isinstance(pspec, dict) else {}
+            pm = ps.get("media") if isinstance(ps.get("media"), dict) else None
+            speakers.update((pm or {}).get("speakers") or {})
+            places_out.append({"name": str(pname), "has_home_control": ps.get("ha") is not None,
+                               "has_speakers": pm is not None, "timezone": str(ps.get("timezone") or ""),
+                               "until": str(ps.get("until") or "")})
+    else:
+        speakers = set((draft.household.get("media") or {}).get("speakers") or {})
+        places_out = [{"name": "home", "has_home_control": draft.household.get("ha") is not None,
+                       "has_speakers": draft.household.get("media") is not None,
+                       "timezone": str(draft.household.get("timezone") or ""), "until": ""}]
+    return {"satellites": rows, "rooms": sorted({r["room"] for r in rows if r["room"]} | speakers), "places": places_out, "gaps": ctx.live.gaps()}
 
 
 @registry.edit("satellites.rename", "Changes the name that people see for a satellite.", restart=Restart.NONE,

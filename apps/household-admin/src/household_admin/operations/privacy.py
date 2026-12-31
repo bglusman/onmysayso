@@ -59,7 +59,9 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             why="A small model picks the right skill" + (", and also gets the names of your devices." if cfg.decisions.target_picker == "model" else "."))
     if cfg.decisions.local is not None:
         to("What everybody says, as text", cfg.decisions.local.url, "A small model picks the right skill.")
-    to("What is switched, and names of devices", cfg.ha.url, "Home Assistant switches the devices of the house.")
+    for pname, pcfg in cfg.places.items():
+        if pcfg.ha is not None:
+            to(f"What is switched, and names of devices{' (' + pname + ')' if pname != 'home' else ''}", pcfg.ha.url, "Home Assistant switches the devices of the house.")
     way("Words to search for", "a search engine, online", outside=True, why="Only when somebody who may search the web asks for it.")
     if cfg.media is not None and cfg.media.config.music_backend != "none":
         way("Names of songs and artists", {"music_assistant": "the services set up in Music Assistant", "spotify": "Spotify, online", "plex": "your Plex server"}[cfg.media.config.music_backend],

@@ -218,7 +218,7 @@ def test_builtin_turn_access_strips_all_changing_caps_when_playing_unrecognized(
             ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
             limit=None, speaker_state="identified", speaker_person="Pat",
             speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
-            playing=True, turn_source=src, voice_recognized=False,
+            playing=True, turn_source=src, voice_recognized=False, place="home",
         )).value
         assert out is not None
         assert out.profile == "unknown"
@@ -243,7 +243,7 @@ def test_builtin_turn_access_strips_all_changing_caps_when_playing_unrecognized(
             ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
             limit=None, speaker_state="identified", speaker_person="Pat",
             speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
-            playing=playing, turn_source=src, voice_recognized=recognized,
+            playing=playing, turn_source=src, voice_recognized=recognized, place="home",
         )).value
         assert out is not None
         assert out.profile == "adult" and out.person == "Pat"
@@ -268,7 +268,7 @@ def test_lua_turn_access_reads_three_facts_and_can_choose_otherwise() -> None:
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
         limit=None, speaker_state="identified", speaker_person="Pat",
         speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
-        playing=True, turn_source="wake", voice_recognized=False,
+        playing=True, turn_source="wake", voice_recognized=False, place="home",
     )).value
     assert res is not None
     assert res.basis == "custom_tv"

@@ -19,6 +19,31 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Partly, 
 log = logging.getLogger(__name__)
 
 HOME_TOOL = "home_assistant"
+NO_HOME_REPLY = "I can't control anything here."
+NO_HOME_PROMPT = (
+    "\n\nThis place has no home control, lights, locks, or speakers. "
+    f"If asked to control devices, lights, locks, or music here, reply: {NO_HOME_REPLY}"
+)
+HOME_CONTROL_TOOLS: frozenset[str] = frozenset({"office_light", "ha_state", HOME_TOOL, "media"})
+FORECAST_TOOL = "weather"
+_NO_HOME_ASK = re.compile(
+    r"\b(?:(?:turn|switch|dim|brighten|toggle|shut|flip)\s+(?:on|off|up|down)?\s*(?:all|both|the|my|our)?\s*"
+    r"(?:\w+\s+){0,2}(?:lights?|lamps?|fans?|switch(?:es)?|outlets?|plugs?|tv|television|blinds|shades?|thermostat|heater|ac)\b"
+    r"|(?:turn|switch|shut|flip)\s+(?:all|both|the|my|our)?\s*(?:\w+\s+){0,2}(?:lights?|lamps?|fans?|switch(?:es)?|outlets?|plugs?|tv|television)\s+(?:on|off)\b"
+    r"|(?:lock|unlock)\s+(?:all|the|my|our)?\s*(?:\w+\s+){0,2}(?:doors?|locks?|garage|gate)\b"
+    r"|(?:play|put\s+on)\s+(?:some|the|my|a)?\s*(?:\w+\s+){0,2}(?:music|songs?|tracks?|albums?|playlists?|radio|audiobooks?|podcasts?)\b)",
+    re.I,
+)
+
+
+def asks_home_control(text: str) -> bool:
+    """True for clear direct requests to control devices, lights, locks, or speakers."""
+    s = text.strip()
+    if s.endswith("?") and re.match(r"^\s*(?:why|when|who|how|what)\b", s, re.I):
+        return False
+    return bool(_NO_HOME_ASK.search(s))
+
+
 HOME_TOOL_TEXT = ("Control or query anything in the home: lights, thermostat, heating, cooling, temperature, covers, media, "
                   "sensors, scenes. In brackets: what a device can do beyond on and off. For anything about the home ALWAYS "
                   "call home_assistant; never say you lack access. Pass the request in plain words (for example 'turn on the office light', 'set the office light to 40% brightness' or 'what is the thermostat set to').")
