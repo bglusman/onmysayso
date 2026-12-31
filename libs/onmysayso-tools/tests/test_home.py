@@ -451,6 +451,43 @@ def test_refresh_screens_restricted_names_it_never_offers() -> None:
     assert "Alex lamp" in description and "Front Bolt" not in description and "Sam phone" not in description
 
 
+def test_a_sensor_named_after_a_person_is_kept_from_guests_in_every_way() -> None:
+    states = [
+        {"entity_id": "person.alex", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "sensor.alex_phone_battery", "state": "41", "attributes": {"friendly_name": "Alex Phone Battery"}},
+        {"entity_id": "media_player.alex_phone", "attributes": {"friendly_name": "Alex Phone"}},
+        {"entity_id": "camera.porch", "attributes": {"friendly_name": "Porch camera"}},
+        {"entity_id": "sensor.porch_temperature", "state": "7", "attributes": {"friendly_name": "Porch Temperature"}},
+    ]
+    ha = FakeHA(states=states)
+    tool = HomeTool(ha)
+    tool.refresh()
+    guest = {"allow_locks": False, "allow_people": False}
+    for request in ("what is Alex's phone battery", "what is the Alex Phone Battery", "read the battery of the Alex phone"):
+        assert tool.run({"request": request}, **guest).startswith("refused"), request
+    assert "Alex Phone Battery" not in tool.schema(**guest)["function"]["description"]
+    assert ("Alex Phone Battery", "__blocked__") in tool.target_screening_names(**guest)
+    assert tool.read_state_if_offered("sensor.alex_phone_battery", **guest) is None  # a program reads it no more than a request
+    # A sensor of a place is no question about a person, also when a camera has the same word; and the household is told both.
+    assert not tool.run({"request": "what is the porch temperature"}, **guest).startswith("refused")
+    assert "Porch Temperature" in tool.schema(**guest)["function"]["description"]
+    assert not tool.run({"request": "what is the Alex Phone Battery"}, allow_locks=False, allow_people=True).startswith("refused")
+
+
+def test_the_second_try_with_the_whole_name_is_checked_for_people_as_well() -> None:
+    asked: list[str] = []
+
+    class Ha:
+        def converse(self, request: str) -> dict[str, object]:
+            asked.append(request)
+            return {"ok": False, "code": "no_intent_match", "speech": "", "targets": []}
+
+    tool = HomeTool(Ha())  # type: ignore[arg-type]
+    tool.names, tool.screen_names = [("Alex Phone Battery", "sensor")], [("Alex", "person")]
+    assert tool.run({"request": "what is the phone battery"}, allow_locks=False, allow_people=False).startswith("refused")
+    assert asked == ["what is the phone battery"]  # Home Assistant found nothing, and is not told whose it could be
+
+
 def test_nothing_restricted_is_forwarded_before_the_names_are_known() -> None:
     ha = FakeHA(fail_states=HaError("still booting"))
     tool = HomeTool(ha)

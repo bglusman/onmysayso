@@ -266,9 +266,16 @@ class HomeTool:
         t.start()
         return t
 
+    def _person_sensors(self) -> frozenset[str]:
+        """Names of the sensors that name a person Home Assistant knows ("Alex phone battery"): they are about that person."""
+        with self._lock:
+            known = [*self.names, *(self.screen_names or ())]
+        people = {t for name, domain in known if domain == "person" for t in _tokens(name) if len(t) > 1} - _STOP
+        return frozenset(name for name, domain in known if domain == "sensor" and people & set(_tokens(name)))
+
     def _is_people_request(self, request: str) -> bool:
         tokens = _tokens(request)
-        if set(tokens) & PEOPLE_WORDS:
+        if set(tokens) & PEOPLE_WORDS or any(set(_tokens(name)) - _STOP <= set(tokens) for name in self._person_sensors()):
             return True
         with self._lock:
             exposed, screen = list(self.names), list(self.screen_names or ())
@@ -392,8 +399,9 @@ class HomeTool:
         """The ``(friendly_name, domain)`` pairs this turn may be told about."""
         with self._lock:
             names = list(self.names)
+        about_people = frozenset() if allow_people else self._person_sensors()
         return [(n, d) for n, d in names if (allow_locks or d not in LOCK_DOMAINS)
-                and (allow_people or d not in RESTRICTED_READ_DOMAINS)]
+                and (allow_people or d not in RESTRICTED_READ_DOMAINS) and not (d == "sensor" and n in about_people)]
 
     def target_screening_names(self, *, allow_locks: bool, allow_people: bool = True) -> list[tuple[str, str]]:
         """Offered names plus local-only ``__blocked__`` entries for restricted/screened devices.
@@ -408,8 +416,9 @@ class HomeTool:
         if not allow_locks and screen is None:
             return []
         out: list[tuple[str, str]] = []
+        offered = set(self.offered_names(allow_locks=allow_locks, allow_people=allow_people))
         for n, d in names:
-            if (allow_locks or d not in LOCK_DOMAINS) and (allow_people or d not in RESTRICTED_READ_DOMAINS):
+            if (n, d) in offered:
                 out.append((n, d))
             else:
                 out.append((n, "__blocked__"))
@@ -503,8 +512,8 @@ class HomeTool:
                 if (closest := closest_name(request, candidates)) is not None:
                     again = rewrite_with_name(request, closest)
                     if again != request:  # one retry, with the target named as HA knows it
-                        if not allow_locks and self._is_lock_or_cover_request(again):
-                            return REFUSED_LOCKS
+                        if (refused := self._refusal(again, allow_locks=allow_locks, allow_people=allow_people)) is not None:
+                            return refused
                         out = self._ha.converse(again)
                         name = self._named(again) if out["ok"] else name
                         if not allow_locks and (bypassed := _restricted_target_count(out)) > 0:
