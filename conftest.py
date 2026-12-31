@@ -7,6 +7,8 @@ load it with zero third-party dependencies.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import locale
 import logging
 import multiprocessing
@@ -15,6 +17,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Iterator
@@ -32,6 +35,11 @@ SESSION_FIXTURE_ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
         "starts one mock server process for the whole conformance session and stops it in session teardown",
     ),
 }
+
+# Loggers of other people's libraries: whoever starts the library sets their level, and nothing of ours is said through them.
+LIBRARY_LOGGERS = ("uvicorn", "aioesphomeapi", "zeroconf")
+# Threads that are made once for the whole process, on purpose: prefix of the name -> reason.
+PROCESS_THREADS = {"skill-offer": "one small pool for all skills of the process, made at the first offer (household/skill_offers.py)"}
 
 _LOCALE_CATS: tuple[tuple[str, int], ...] = tuple(
     (name, getattr(locale, name))
@@ -200,14 +208,18 @@ def diff_snapshots(before: Snapshot, after: Snapshot, *, allowed_child_pids: set
         )
     if after.logging_root != before.logging_root:
         diffs.append(f"logging root logger: {_fmt_logger_state(before.logging_root)} -> {_fmt_logger_state(after.logging_root)}")
+
+    def ours(name: str) -> bool:
+        return name.partition(".")[0] not in LIBRARY_LOGGERS
+
     changed_loggers: list[str] = []
     for name, b_state in before.loggers.items():
         a_state = after.loggers.get(name)
-        if a_state is not None and a_state != b_state:
+        if a_state is not None and a_state != b_state and ours(name):
             changed_loggers.append(f"{name}: {_fmt_logger_state(b_state)} -> {_fmt_logger_state(a_state)}")
     default_logger = (logging.NOTSET, False, True)
     for name, a_state in after.loggers.items():
-        if name not in before.loggers and a_state != default_logger:
+        if name not in before.loggers and a_state != default_logger and ours(name):
             changed_loggers.append(f"{name}: <new> -> {_fmt_logger_state(a_state)}")
     if changed_loggers:
         shown = ", ".join(sorted(changed_loggers)[:10])
@@ -253,7 +265,7 @@ def diff_snapshots(before: Snapshot, after: Snapshot, *, allowed_child_pids: set
         ]
         diffs.append(f"locale: {', '.join(changed_loc)}")
 
-    new_threads = [name for ident, name in after.threads.items() if ident not in before.threads]
+    new_threads = _new_threads(before, after)
     if new_threads:
         diffs.append(f"non-daemon threads left running: {sorted(new_threads)}")
 
@@ -286,6 +298,21 @@ def diff_snapshots(before: Snapshot, after: Snapshot, *, allowed_child_pids: set
     return diffs
 
 
+def _new_threads(before: Snapshot, after: Snapshot) -> list[str]:
+    return [name for ident, name in after.threads.items() if ident not in before.threads and not name.startswith(tuple(PROCESS_THREADS))]
+
+
+def _settled(before: Snapshot) -> Snapshot:
+    """What is left now. The threads of a pool that nobody holds any more end as soon as it is collected: they get a moment for that."""
+    after = take_snapshot()
+    until = time.monotonic() + 5.0  # costs nothing where nothing is left
+    while _new_threads(before, after) and time.monotonic() < until:
+        gc.collect()
+        time.sleep(0.02)
+        after = take_snapshot()
+    return after
+
+
 def _fixture_key(fixturedef: Any, request: pytest.FixtureRequest) -> str:
     code = getattr(fixturedef.func, "__code__", None)
     if code is None:
@@ -310,6 +337,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     _install_popen_tracker()
+    with contextlib.suppress(ImportError):
+        import numpy  # noqa: F401 - sets warning filters when it is first loaded: whoever came first would be blamed for them
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -333,7 +362,7 @@ def pytest_fixture_setup(fixturedef: Any, request: pytest.FixtureRequest) -> Ite
 def _leftovers_session_guard(request: pytest.FixtureRequest) -> Iterator[None]:
     before = take_snapshot()
     yield
-    after = take_snapshot()
+    after = _settled(before)
     diffs = diff_snapshots(before, after, allowed_child_pids=_ALLOWED_CHILD_PIDS)
     if diffs:
         raise AssertionError("leftover state changed after pytest session:\n- " + "\n- ".join(diffs))
@@ -343,7 +372,7 @@ def _leftovers_session_guard(request: pytest.FixtureRequest) -> Iterator[None]:
 def _leftovers_module_guard(request: pytest.FixtureRequest) -> Iterator[None]:
     before = take_snapshot()
     yield
-    after = take_snapshot()
+    after = _settled(before)
     diffs = diff_snapshots(before, after, allowed_child_pids=_ALLOWED_CHILD_PIDS)
     if diffs:
         label = request.node.nodeid
@@ -357,7 +386,7 @@ def _leftovers_test_guard(request: pytest.FixtureRequest) -> Iterator[None]:
         return
     before = take_snapshot()
     yield
-    after = take_snapshot()
+    after = _settled(before)
     diffs = diff_snapshots(before, after, allowed_child_pids=_ALLOWED_CHILD_PIDS)
     if diffs:
         label = request.node.nodeid

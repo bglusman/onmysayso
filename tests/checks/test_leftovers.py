@@ -112,7 +112,7 @@ def test_clean_with_monkeypatch(monkeypatch, caplog):
             "socket default timeout",
         ),
         (
-            "import threading, time\ndef test_leak():\n    t = threading.Thread(target=time.sleep, args=(2,), daemon=False, name='leaked-worker')\n    t.start()\n",
+            "import threading, time\ndef test_leak():\n    t = threading.Thread(target=time.sleep, args=(8,), daemon=False, name='leaked-worker')\n    t.start()\n",
             "leaked-worker",
         ),
         (
@@ -177,15 +177,15 @@ def test_locale_change_detected_by_diff() -> None:
 def test_locale_leak_fails_file_when_available(tmp_path: Path) -> None:
     alt = None
     orig = locale.setlocale(locale.LC_TIME)
-    for cand in ("C", "POSIX", "en_US.UTF-8"):
-        if cand != orig:
-            try:
-                locale.setlocale(locale.LC_TIME, cand)
-                locale.setlocale(locale.LC_TIME, orig)
-                alt = cand
-                break
-            except locale.Error:
-                continue
+    for cand in ("C", "C.UTF-8", "en_US.UTF-8"):
+        try:
+            now = locale.setlocale(locale.LC_TIME, cand)
+        except locale.Error:
+            continue
+        locale.setlocale(locale.LC_TIME, orig)
+        if now != orig:  # POSIX, for one, is only another name of C
+            alt = cand
+            break
     if alt is None:
         pytest.skip("no alternate LC_TIME locale installed")
     res = _run_pytest(

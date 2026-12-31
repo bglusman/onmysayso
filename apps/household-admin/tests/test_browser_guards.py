@@ -22,6 +22,12 @@ BROWSER = Path(__file__).parent / "browser"
 NODE = shutil.which("node")
 
 
+@pytest.fixture(autouse=True)
+def _own_search_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The files of the browser tests put their folder in front of it when they are loaded."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+
 def _load_module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader

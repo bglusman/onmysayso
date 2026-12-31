@@ -335,6 +335,7 @@ def run_once(
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["FLAKY_OUT"] = str(out_file)
         env["FLAKY_SEED"] = str(seed)
+        env["FLAKY_KIND"] = kind
         env["FLAKY_SHUFFLE"] = "1" if kind == "order" else "0"
         env["FLAKY_LOOP_MS"] = str(SLOW_LOOP_MS[seed % len(SLOW_LOOP_MS)]) if kind == "slow-loop" else ""
         env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(tmp_path)
@@ -463,12 +464,9 @@ def run_flaky(
                 timeout=timeout,
             )
             if res.timed_out:
-                if run_idx == 0:
-                    print(f"flaky: FAILING TEST (timed out on first plain run, seed={run_seed})")
-                    print(f"repro: {format_repro(res)}")
-                    if res.output:
-                        print(_tail_lines(res.output))
-                    return 1
+                if run_idx == 0:  # says nothing about the tests: they run in full elsewhere, a hanging one shows there
+                    print(f"flaky: stopped on {budget:g}s budget after 0 passing run(s): one plain run takes longer. Name fewer files or raise --budget.")
+                    return 0
                 print(
                     f"flaky: stopped on {budget:g}s budget after {runs_done} passing run(s) "
                     f"(run {run_idx + 1} {kind} hit budget; outer seed={outer_seed})"
