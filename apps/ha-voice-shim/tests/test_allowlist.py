@@ -67,14 +67,14 @@ def test_dropped_call_keeps_model_text_if_it_spoke():
 
 
 def test_request_translation_filters_tools_and_matches_tool_ids():
-    body = {"model": "librarian", "tools": [tool("intent__HassTurnOn"), tool("cover__HassOpenCover")], "messages": [
+    body = {"model": "sayso", "tools": [tool("intent__HassTurnOn"), tool("cover__HassOpenCover")], "messages": [
         {"role": "system", "content": "HA prompt"},
         {"role": "user", "content": "it is dark"},
         {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "intent__HassTurnOn", "arguments": {"name": "Lamp"}}}]},
         {"role": "tool", "content": '{"success": true}'}]}
     out = to_openai_request(body, "Qwen")
     assert [t["function"]["name"] for t in out["tools"]] == ["intent__HassTurnOn"]
-    assert out["messages"][0]["content"].endswith("HA prompt") and "Librarian" in out["messages"][0]["content"]
+    assert out["messages"][0]["content"].endswith("HA prompt") and "Say-So" in out["messages"][0]["content"]
     assert out["messages"][2]["tool_calls"][0]["id"] == out["messages"][3]["tool_call_id"]
     assert json.loads(out["messages"][2]["tool_calls"][0]["function"]["arguments"]) == {"name": "Lamp"}
     assert out["stream"] is False and out["chat_template_kwargs"] == {"enable_thinking": False}

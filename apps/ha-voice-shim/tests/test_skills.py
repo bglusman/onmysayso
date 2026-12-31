@@ -236,7 +236,7 @@ def test_memory_tools_are_not_described_when_the_memory_store_is_missing(kit, ma
     up = llm_script(say("ok"))
     chat(kit.user("hello"), up, "Q", fp)
     system = up.seen[0]["messages"][0]["content"]
-    assert "tell the time" in system and "remember" not in system.split("Librarian, the household")[1].split("\n\n")[0].lower().split("tell the time")[1]
+    assert "tell the time" in system and "remember" not in system.split("Say-So, the household")[1].split("\n\n")[0].lower().split("tell the time")[1]
 
 
 def test_off_the_record_rows_carry_no_text_reply_or_conversation_id(kit, make_fast):

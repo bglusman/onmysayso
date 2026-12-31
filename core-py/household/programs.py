@@ -80,7 +80,7 @@ DISCONNECTED = "we were disconnected"
 INTERRUPTED = "the answer in which I started it was interrupted"
 MAY_BE_PRIVATE = "I finished what you asked me to look up. It may be private, so ask me again if you want to hear it."
 
-_POLITE = r"(?:(?:hey|ok|okay|librarian|please|just|now|no|can you|could you|would you|right now|thanks|thank you|for me) )*"
+_POLITE = r"(?:(?:hey|ok|okay|say ?so|please|just|now|no|can you|could you|would you|right now|thanks|thank you|for me) )*"
 _STOP = re.compile(rf"{_POLITE}(?P<verb>stop|cancel|quit|halt|abort) (?:(?:it|that|this) )?{_POLITE}")  # it names nothing
 
 

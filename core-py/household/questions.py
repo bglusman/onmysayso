@@ -36,7 +36,7 @@ CHILD_PLAY_PROMPT = (
 )
 _SOLO_CHOICES = frozenset({
     "one", "one player", "one person", "one human", "solo",
-    *(p.format(name) for name in ("sayso", "say so", "librarian")
+    *(p.format(name) for name in ("sayso", "say so")
       for p in ("one with {}", "one human with {}", "play with {}", "just me and {}", "{} and me")),
 })
 _EXPLAIN_RULES = frozenset({
@@ -59,8 +59,7 @@ _RULES = ("Player 1 serves with any question. Answer each question with a relate
 _STOP_COMMANDS = {"stop", "stop game", "stop the game", "stop this game", "stop the game of questions",
                   "end game", "end the game", "end this game", "end the game of questions",
                   "quit", "quit game", "quit the game", "cancel game", "stop playing",
-                  "break game", "librarian break", "librarian stop", "librarian stop game",
-                  "sayso break", "say so break", "sayso stop", "say so stop",
+                  "break game", "sayso break", "say so break", "sayso stop", "say so stop",
                   "sayso stop game", "say so stop game",
                   "let s stop", "lets stop", "can we stop", "i want to stop", "i m done",
                   "i am done", "we re done", "we are done", "end the questions game",
@@ -115,10 +114,10 @@ _ASK_SHORT = (  # the subject is dropped or comes first: only at the start of th
     rf"(?:you )?(?:want to|wanna|care to) {_PLAY}|(?:you )?(?:fancy|care for|feel like) (?:{_GAME}|{_PLAYING})"
     rf"|(?:you )?want {_GAME}|up for (?:{_GAME}|{_PLAYING})"
 )
-_FILLER = (r"(?:(?:hey|hi|hello|say ?so|librarian|so|well|ok|okay|alright|right|now|um|uh|please|actually|anyway|then|and|but|yes|yeah|no"
+_FILLER = (r"(?:(?:hey|hi|hello|say ?so|so|well|ok|okay|alright|right|now|um|uh|please|actually|anyway|then|and|but|yes|yeah|no"
            r"|today|tonight|again|instead|together|with me|with us|for a bit|for a while|thanks|thank you) )*")
 # What may follow it. No "no", "actually" or "but": those take it back ("...of questions? Actually, no.").
-_AFTER = (r"(?:(?:say ?so|librarian|please|now|right now|then|today|tonight|again|instead|together|with me|with us|for a bit|for a while"
+_AFTER = (r"(?:(?:say ?so|please|now|right now|then|today|tonight|again|instead|together|with me|with us|for a bit|for a while"
           r"|thanks|thank you) )*")
 _INVITE_FULL = re.compile(rf"(?P<before>.*?)\b(?:{_ASK_FULL}) {_AFTER}")
 _INVITE_SHORT = re.compile(rf"{_FILLER}(?:{_ASK_SHORT}) {_AFTER}")
@@ -132,7 +131,7 @@ def invitation_in(text: str) -> str | None:
     came before it ("I'll do that later. Right now, ...") does not matter."""
     sentences = [part for part in re.split(r"(?<=[.!?])\s+", text.strip()) if _normalize(part)]
     while len(sentences) > 1 and re.fullmatch(_AFTER, _normalize(sentences[-1]) + " "):
-        sentences.pop()  # "...a game of questions? Librarian?"
+        sentences.pop()  # "...a game of questions? Say-So?"
     if not sentences:
         return None
     said = re.sub(rf"^({_FILLER})tell me ", r"\1", _normalize(sentences[-1]) + " ")  # "Tell me, would you like to..."
@@ -148,7 +147,7 @@ def _unaddressed(text: str) -> str:
     bare = text if match is None else match.command
     if match is None:
         bare = re.sub(r"^\s*(?:(?:hey|hi|um+|uh+)[\s,]+)*say ?so\b[\s,]*", "", bare, flags=re.I)
-    return re.sub(r"[\s,]*\b(?:say ?so|librarian)\W*$", "", bare, flags=re.I)
+    return re.sub(r"[\s,]*\b(?:say ?so)\W*$", "", bare, flags=re.I)
 
 
 def _plain(text: str) -> str:

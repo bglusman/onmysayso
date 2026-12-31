@@ -165,7 +165,7 @@ def test_break_word_ends_active_game_and_disconnect_only_ends_participating_game
     other = RoomQuestions(games, "gateway", "two", "@other:home")
     first.command("Start the game of questions")
     other.command("Start the game of questions")
-    assert first.command("Librarian, break") == "Game stopped."
+    assert first.command("Say So, break") == "Game stopped."
     assert not first.active()
     first.command("Start the game of questions")
     assert first.command("SaySo, break") == "Game stopped."
@@ -699,7 +699,7 @@ def test_a_stop_between_start_now_and_its_announcement_does_not_crash_the_turn()
     games = Questions()
     room = RoomQuestions(games, "g", "r", "human")
     assert "Who is playing" in room.command("Let's play the game of questions.")
-    room.command("Play with librarian")
+    room.command("Play with say so")
     skip_lobby = games.skip_lobby
 
     def skip_then_stop(key, player, normalized):
@@ -716,9 +716,9 @@ def test_a_stop_between_start_now_and_its_announcement_does_not_crash_the_turn()
 
 @pytest.mark.parametrize("choice", [
     "one with sayso", "one with say so", "one human with sayso", "play with sayso",
-    "play with say so", "just me and sayso", "sayso and me", "one with librarian",
+    "play with say so", "just me and sayso", "sayso and me",
 ])
-def test_solo_mode_accepts_sayso_and_legacy_name(choice):
+def test_solo_mode_accepts_sayso(choice):
     room = RoomQuestions(Questions(), "g", "r", "human")
     prompt = room.command("Start the game of questions")
     assert "SaySo" in prompt and "Librarian" not in prompt

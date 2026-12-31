@@ -18,11 +18,11 @@ from onmysayso_tools.light_state import EXTRA_LIGHT_NOUNS, is_target_blocked
 from onmysayso_tools.outcome import Changed
 
 _POLITE_QUESTION_LEAD = re.compile(
-    r"^(?:(?:please|librarian|hey|hi|ok|okay|alright)[ ,]+)*(?:can|could|would|will)\s+you\b",
+    r"^(?:(?:please|say ?so|hey|hi|ok|okay|alright)[ ,]+)*(?:can|could|would|will)\s+you\b",
     re.IGNORECASE,
 )
-_LEAD = r"^(?:(?:please|librarian|hey|hi|ok|okay|alright|can you|could you|would you|will you|go ahead and|just|now)[ ,]+)*"
-_TAIL = r"(?: (?:please|now|for me|thanks|thank you|again|right now|librarian))*$"
+_LEAD = r"^(?:(?:please|say ?so|hey|hi|ok|okay|alright|can you|could you|would you|will you|go ahead and|just|now)[ ,]+)*"
+_TAIL = r"(?: (?:please|now|for me|thanks|thank you|again|right now|say ?so))*$"
 _VERB = r"(?:turn|switch|power|shut|flip|put)"
 _FORMS = (
     re.compile(_LEAD + rf"{_VERB} (?P<state>on|off) (?P<target>.+?)" + _TAIL),
