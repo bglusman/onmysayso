@@ -5,7 +5,7 @@ import { button, dialog, formSays, h, list, sentForm, toast } from "./ui.js";
 
 const WARN_S = 60; // this long before a question runs out the page says so
 
-const READ_MS = 1000; // other words than before: this long nobody can have read them
+const READ_MS = 1000; // so long nobody can have read words that have just appeared
 
 // When the press began that a click comes from. A second tap, or a key that is held down, belongs to what stood there when it began. A click
 // that nothing came before is made by a screen reader, a switch or a voice, and begins with itself.
@@ -57,7 +57,7 @@ const at = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit",
  * so by then, as often as somebody needs. `note`: why it is asked once more. */
 function question(first, names, again, note) {
   return new Promise((done, fail) => {
-    let q = null, until = 0, yes = "", clocks = [], broken = null, el = null, open = performance.now(), opens = 0;
+    let q = null, until = 0, yes = "", clocks = [], broken = null, el = null, open = 0, opens = 0;
     const body = h("div.told", { id: `told-${first.number}` });
     const waits = h("p.small", {});
     const says = h("p", { role: "alert" });
@@ -72,12 +72,16 @@ function question(first, names, again, note) {
       yes = q.number;
       return el.close();
     });
-    /** Other words stand there now. A yes has to begin after there was time to see them; until then the button says that it waits. */
+    /** New words stand there, of the first question as well: the second tap of two may land on its yes. A yes has to begin after there was time to
+     * see them; until then the button says that it waits. */
     const wait = () => {
-      open = performance.now() + READ_MS;
+      open = Infinity;
       agree.setAttribute("aria-disabled", "true");
       clearTimeout(opens);
-      opens = setTimeout(() => agree.removeAttribute("aria-disabled"), READ_MS);
+      opens = setTimeout(() => { // one moment for both: a button that looks usable is, also when the timer of a busy machine is a little early
+        open = performance.now();
+        agree.removeAttribute("aria-disabled");
+      }, READ_MS);
     };
     const take = (next) => {
       const other = q && !sameAs(q, next);
@@ -110,7 +114,7 @@ function question(first, names, again, note) {
       return undefined;
     };
     take(first);
-    if (note) wait();
+    wait();
     el = dialog(first.title, [body, waits, h("div.time-left", {}, says, more)], [
       agree,
       button("Leave it", () => el.close(), { kind: "quiet" }),
@@ -140,7 +144,7 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
       if (!number) {
         const form = sentForm();
         if (form) form.dataset.took = "no"; // what was typed stays
-        await reload();
+        void reload(); // nobody waits for the drawing: the button that asked can be pressed again at once
         return null;
       }
       try {
@@ -160,6 +164,6 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
     await reload();
     return made ?? {};
   } catch (error) {
-    try { return trouble(error, sent); } finally { await reload(); }
+    try { return trouble(error, sent); } finally { void reload(); }
   }
 }

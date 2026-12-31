@@ -27,6 +27,10 @@ web-client = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest>=8"]
+# The page in a real browser (tests/browser). Of this app alone, and never of what is installed at home: a plain `uv sync` leaves it out.
+# axe-playwright-python brings axe-core (MPL-2.0) along; it is used as it is, and neither changed nor shipped.
+# 0.1.10 of 2026-11-30 was the newest on PyPI on 2026-12-31; chosen because it brings axe-core along, without an npm package.
+browser = ["axe-playwright-python==0.1.10", "playwright==1.66.1", "pytest>=8"]
 
 [project.scripts]
 household-admin = "household_admin.__main__:main"

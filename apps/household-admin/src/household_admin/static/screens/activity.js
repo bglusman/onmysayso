@@ -55,7 +55,7 @@ export function view(data, { go }) {
       h("div.actions", {}, button("Search", null, { type: "submit" }), h("button.btn.quiet", { type: "button", "aria-pressed": String(Boolean(at.wrong)), "data-key": "only wrong", onclick: () => look({ wrong: at.wrong ? "" : "true" }) }, at.wrong ? "✓ Only what went wrong" : "Only what went wrong"),
         narrowed && goto("Show everything", "/activity"))),
     data.says && h("p.note.boxed", {}, data.says, " ", h("a", { href: "/privacy" }, "Open Privacy")),
-    data.requests.length ? h("ol.requests.full", {}, data.requests.map((r) => request(r))) : empty("Nothing here.", narrowed ? "Nobody said anything like that lately." : "Nobody has asked for anything yet."),
+    data.requests.length ? h("ol.requests.full", {}, data.requests.map((r) => request(r))) : empty("Nothing here.", narrowed ? "Nobody said anything like that lately." : data.says ? "What was asked is not shown here." : "Nobody has asked for anything yet."),
     data.more && h("p.note", {}, "Only the latest are shown. Search to find older ones."),
   ];
 }
