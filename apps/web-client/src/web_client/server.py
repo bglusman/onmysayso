@@ -41,6 +41,20 @@ SECURITY_HEADERS = [
 ]
 
 
+# What a person can do something about, by the category of the core's `BrainError`.
+WHY_NO_ANSWER = {
+    "auth": "the chat model did not accept the key",
+    "bad_request": "the chat model refused the request (is its name in the settings right?)",
+    "quota": "the chat model account has run out of credit or quota",
+    "rate_limited": "the chat model says it was asked too often",
+    "region": "the chat model is not available in this region",
+    "redirect": "the chat model address redirected the request",
+    "server": "the chat model has a problem of its own",
+    "timeout": "the chat model took too long",
+    "network": "the chat model cannot be reached",
+}
+
+
 class InterimText(str):
     """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
 
@@ -601,7 +615,8 @@ class Connection:
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket
             log.error("reply failed: %s", type(e).__name__)
             self.reply_turn = None
-            await self.error("internal", "the brain failed to answer", turn_id=turn_id, count=False)
+            why = "the turn took too long" if isinstance(e, TimeoutError) else WHY_NO_ANSWER.get(str(getattr(e, "category", "")), "")   # the kind of failure only, never the exception's own words
+            await self.error("internal", "the brain failed to answer" + (f": {why}" if why else ""), turn_id=turn_id, count=False)
             await self.send_msg(m.ReplyDone(turn_id, "error"))
             if hasattr(self.cfg.brain, "on_turn_done"):
                 await self.cfg.brain.on_turn_done(self.device, self)

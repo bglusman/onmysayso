@@ -212,7 +212,8 @@ class Workspace:
         self.root = root.expanduser().resolve()
         self.satellite_dir = self.root / "satellites"
         if not self.household_path.is_file():
-            raise Refused(f"There is no household.json in {self.root}.", code="no_settings")
+            raise Refused(f"There is no household.json in {self.root}.", code="no_settings",
+                          hint="Copy the one that your core uses into that folder first. To only look around: household-admin --demo")
         self.admin = private_dir(self.root / "admin")
         self.history_dir = private_dir(self.admin / "history")
         self._environ = os.environ if environ is None else environ

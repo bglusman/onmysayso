@@ -78,7 +78,7 @@ from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, r
 from household.forget import Asked, ForgetRequest, only_assumed
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
-from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, TurnCancelled
+from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, ErrorCategory, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
 from household.memory_view import ConnectionHistory, EndpointKey, HistoryTurn, TurnMemoryView, memory_for_turn
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
@@ -3099,7 +3099,8 @@ class HouseholdBrain:
                 elif kind == "error":
                     finished = True
                     outcome = "error"
-                    raise BrainError(type(val).__name__) from val
+                    kind_of = ErrorCategory.TIMEOUT if isinstance(val, TimeoutError) else getattr(val, "category", ErrorCategory.UNKNOWN)
+                    raise BrainError(type(val).__name__, category=kind_of) from val
         except TimeoutError:
             outcome = "timeout"
             raise

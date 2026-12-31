@@ -423,7 +423,10 @@ class SoundDeviceBackend:
     LATENCY_S = 0.08  # enough for a busy machine, short enough that "stop" feels immediate
 
     def __init__(self) -> None:
-        import sounddevice  # lazy: importing it loads PortAudio, which a test machine may not have
+        try:
+            import sounddevice  # lazy: importing it loads PortAudio, which a test machine may not have
+        except OSError as e:
+            raise DeviceNotFound(f"no sound on this computer: {e}. On Debian or Ubuntu: sudo apt install libportaudio2") from e
         self._sd = sounddevice
 
     def devices(self) -> list[DeviceInfo]:

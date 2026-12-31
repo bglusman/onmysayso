@@ -8,14 +8,14 @@ dependencies = [
     "scipy>=1.18.1",
     "soundfile>=0.14.0",
     "soxr>=1.2.0",
-    "praat-parselmouth>=0.4.7",
+    "praat-parselmouth>=0.4.7; sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64')",   # no ready-made wheel there: only the emphasis experiment of ptt-demo needs it
     "sherpa-onnx>=2.0.3",
     "onmysayso-providers",
 ]
 
 [project.optional-dependencies]
 # Apple-silicon model runtimes, imported lazily (STT backends, emphasis word timings).
-mlx = ["mlx-whisper>=0.4.3"]
+mlx = ["mlx-whisper>=0.4.3; sys_platform == 'darwin'"]
 
 [tool.uv.sources]
 onmysayso-providers = { workspace = true }

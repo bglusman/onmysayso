@@ -369,3 +369,9 @@ def test_the_demo_starts_with_one_line_and_leaves_nothing_behind(tmp_path: Path,
 
 def test_the_origin_of_the_test_is_the_default_one() -> None:
     assert ORIGIN.endswith(str(parser().parse_args(["--demo"]).port))
+
+
+def test_a_folder_without_settings_says_what_to_do(tmp_path, capsys):
+    assert main(["--folder", str(tmp_path)]) == 1
+    said = capsys.readouterr().err
+    assert "There is no household.json" in said and "Copy the one that your core uses" in said and "--demo" in said

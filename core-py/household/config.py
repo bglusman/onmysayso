@@ -1294,9 +1294,18 @@ def parse_config(
     if granted_high_harm:
         gw_log.warning("gateway config grants high-harm capabilities: %s", ", ".join(high_harm_names(granted_high_harm)))
 
+    raw_state_path = Path(state_raw.strip())
+    try:
+        state_dir = raw_state_path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"state_dir could not be expanded ({state_raw.strip()!r}): {exc}") from exc
+    if state_dir != raw_state_path and raw_state_path.exists():
+        there = "which also exists: move what is in the first one into it" if state_dir.exists() else "move it there"
+        raise ValueError(f"state_dir {raw_state_path} means {state_dir}, but older data lies in the folder {raw_state_path.absolute()}; {there} before starting")
+
     return HouseholdConfig(
         version=1,
-        state_dir=Path(state_raw),
+        state_dir=state_dir,
         turn_deadline_s=turn_deadline_s,
         time_scale=time_scale,
         devices=tuple(devices),
