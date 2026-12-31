@@ -326,6 +326,7 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
         "builtin_error_with_override",
         "model_route_nested_value_error",
         "model_route_nested_type_error",
+        "model_route_nested_builtin_error",
         "builtin_error_no_override",
     ],
 )
@@ -335,13 +336,15 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
     limits = PolicyLimits(max_delegate_depth=0 if case == "depth_exceeded" else 1)
     delegates: tuple[str, ...] = ()
     boom_calls: list[str] = []
+    expected_boom_calls: list[str] | None = None
+    caught: list[str] = []
 
     if case == "bad_target_type":
         def run(f: Any, d: Any) -> Any:
             try:
                 d(123, None)
-            except TypeError:
-                pass
+            except TypeError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case == "depth_exceeded":
         delegates = ("open_question",)
@@ -349,22 +352,22 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
         def run(f: Any, d: Any) -> Any:
             try:
                 d("open_question", None)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case == "undeclared_target":
         def run(f: Any, d: Any) -> Any:
             try:
                 d("turn_access", None)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case == "runtime_cycle":
         def run(f: Any, d: Any) -> Any:
             try:
                 d("hosted_allowed", None)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case == "builtin_bad_override":
         delegates = ("builtin",)
@@ -372,11 +375,12 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
         def run(f: Any, d: Any) -> Any:
             try:
                 d("builtin", {**f, "guest": "not-a-bool"})
-            except TypeError:
-                pass
+            except TypeError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case == "builtin_error_with_override":
         delegates = ("builtin",)
+        expected_boom_calls = ["hosted_allowed"]
 
         def boom(name: str, *_a: Any, **_kw: Any) -> Any:
             boom_calls.append(name)
@@ -387,11 +391,12 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
         def run(f: Any, d: Any) -> Any:
             try:
                 d("builtin", {**f, "guest": True})
-            except RuntimeError:
-                pass
+            except RuntimeError as exc:
+                caught.append(type(exc).__name__)
             return {"allowed": True}
     elif case in ("model_route_nested_value_error", "model_route_nested_type_error"):
         delegates = ("builtin",)
+        expected_boom_calls = ["hosted_allowed"]
         exc_cls = ValueError if case.endswith("value_error") else TypeError
 
         def boom(name: str, _facts: Any) -> Any:
@@ -403,11 +408,28 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
         def run(f: Any, d: Any) -> Any:
             try:
                 d("builtin", {**f, "prefer_hosted": False})
-            except exc_cls:
-                pass
+            except exc_cls as exc:
+                caught.append(type(exc).__name__)
+            return {"mode": "hosted", "keep_reason": "kept"}
+    elif case == "model_route_nested_builtin_error":
+        delegates = ("builtin",)
+        expected_boom_calls = ["hosted_allowed"]
+
+        def boom(name: str, _facts: Any) -> Any:
+            boom_calls.append(name)
+            raise RuntimeError("nested boom")
+
+        monkeypatch.setattr("household.policy_engine.decide", boom)
+
+        def run(f: Any, d: Any) -> Any:
+            try:
+                d("builtin", {**f, "prefer_hosted": False})
+            except BaseException as exc:  # noqa: BLE001 - simulate script suppressing _BuiltinError
+                caught.append(type(exc).__name__)
             return {"mode": "hosted", "keep_reason": "kept"}
     elif case == "builtin_error_no_override":
         delegates = ("builtin",)
+        expected_boom_calls = ["hosted_allowed"]
 
         def boom(name: str, *_a: Any, **_kw: Any) -> Any:
             boom_calls.append(name)
@@ -416,12 +438,10 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
         monkeypatch.setattr("household.policy_engine.decide", boom)
 
         def run(f: Any, d: Any) -> Any:
-            caught: list[str] = []
             try:
                 d("builtin", None)
             except BaseException as exc:  # noqa: BLE001 - simulate script suppressing _BuiltinError
                 caught.append(type(exc).__name__)
-            assert caught == ["_BuiltinError"]
             return {"allowed": True}
     else:
         raise AssertionError(case)
@@ -435,8 +455,11 @@ def test_caught_delegate_error_fails_closed(case: str, monkeypatch: pytest.Monke
     assert res.status is DecisionStatus.DECIDED
     expected = "local_only:not_kept" if decision == "model_route" else "allowed:false"
     assert _tag_for_value(decision, res.value) == expected
-    if boom_calls:
-        assert boom_calls == ["hosted_allowed"], boom_calls
+    assert len(caught) == 1, caught
+    if case in ("builtin_error_no_override", "model_route_nested_builtin_error"):
+        assert caught == ["_BuiltinError"], caught
+    if expected_boom_calls is not None:
+        assert boom_calls == expected_boom_calls, boom_calls
 
 
 def test_multihop_runtime_cycle_fails_closed() -> None:
