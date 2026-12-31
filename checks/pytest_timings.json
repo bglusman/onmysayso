@@ -46,7 +46,7 @@
   "apps/local-satellite/tests/test_other_apps.py": 0.01,
   "apps/local-satellite/tests/test_people.py": 104.93,
   "apps/local-satellite/tests/test_real_models.py": 0.0,
-  "apps/local-satellite/tests/test_session.py": 159.77,
+  "apps/local-satellite/tests/test_local_session.py": 159.77,
   "apps/mlx-stt-server/tests/test_server.py": 0.12,
   "apps/ptt-demo/tests/test_agent.py": 0.09,
   "apps/ptt-demo/tests/test_backends.py": 0.01,

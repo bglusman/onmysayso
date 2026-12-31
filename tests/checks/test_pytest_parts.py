@@ -314,3 +314,16 @@ def test_a_part_has_what_the_single_job_had() -> None:
         assert used["actions/setup-node"]["node-version"] == "26"
     # GitHub refuses a workflow that hands `env` to a called one.
     assert not any("env." in str(job.get("with", "")) for job in ci["jobs"].values() if "uses" in job)
+
+
+def test_a_test_file_others_import_from_has_a_name_of_its_own() -> None:
+    """Two files of one name: which one `from test_session import running` finds would depend on what else runs in the same part."""
+    root = Path(__file__).resolve().parents[2]
+    files = [p for top in ("apps", "libs", "core-py", "evals", "tests") for p in (root / top).rglob("*.py") if ".venv" not in p.parts]
+    names = [p.stem for p in files if "tests" in p.parts or top_is_evals(p, root)]
+    imported = {name for p in files for name in re.findall(r"^\s*(?:from|import) (test_\w+)", p.read_text(encoding="utf-8"), re.M)}
+    assert imported and {n: names.count(n) for n in imported if names.count(n) != 1} == {}
+
+
+def top_is_evals(path: Path, root: Path) -> bool:
+    return path.relative_to(root).parts[0] == "evals"
