@@ -16,7 +16,7 @@ from onmysayso_client.people import People, voice_ceiling
 from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -147,6 +147,9 @@ class RecordingPicker:
         self.accepts_text = getattr(picker, "accepts_text", False)
         self._pending: tuple[str, bytes, KnownBy | None, bool] | None = None
 
+    async def clearly(self, pcm: bytes) -> str | None:
+        return await self._picker.clearly(pcm) if hasattr(self._picker, "clearly") else None  # not recorded: it is no turn
+
     async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self._pending = None
         inner = self._picker
@@ -189,6 +192,32 @@ class RecordingPicker:
     @property
     def meeting_restricted(self) -> bool:
         return bool(getattr(self._picker, "meeting_restricted", False))
+
+
+def _apply_voice_guards(
+    inner: Any,
+    people: People,
+    unknown_ceiling: Tier,
+    account: str,
+    known: KnownBy | None,
+    roles: Mapping[str, Role],
+) -> tuple[str, bool, Tier, bool]:
+    """Apply the ``meeting_restricted`` and ``between`` rules shared by ``CeilingPicker`` and ``CallAccountPicker``.
+
+    Returns ``(account, recognized, ceiling, guarded)`` where ``guarded`` is True when either rule fired
+    (so a call must not fall back to the caller's authenticated account or ceiling)."""
+    recognized = known.how != "none" if known is not None else account != people.unknown
+    between = known.between if known is not None else ()
+    if getattr(inner, "meeting_restricted", False):
+        return people.unknown, False, Tier.RESTRICTED, True
+    is_between = known is not None and (known.why == "between_two" or len(between) >= 2)
+    if is_between:
+        account = people.unknown
+        recognized = False
+    if known is not None and known.why == "between_two" and not between:
+        return account, False, Tier.RESTRICTED, True  # fail closed when between_two omits the colliding voices
+    ceiling = voice_ceiling(people, unknown_ceiling, account, roles, recognized=recognized, between=between)
+    return account, recognized, ceiling, is_between
 
 
 class CeilingPicker:
@@ -237,21 +266,10 @@ class CeilingPicker:
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
-        recognized = known.how != "none" if known is not None else account != self._people.unknown
         roles = await asyncio.to_thread(self.roles)
-        between = known.between if known is not None else ()
-        if getattr(self._inner, "meeting_restricted", False):
-            account = self._people.unknown
-            recognized = False
-            self.ceiling = Tier.RESTRICTED
-        else:
-            if known is not None and (known.why == "between_two" or len(between) >= 2):
-                account = self._people.unknown
-                recognized = False
-            if known is not None and known.why == "between_two" and not between:
-                self.ceiling = Tier.RESTRICTED  # fail closed when between_two omits the colliding voices
-            else:
-                self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=recognized, between=between)
+        account, recognized, self.ceiling, _ = _apply_voice_guards(
+            self._inner, self._people, self._unknown_ceiling, account, known, roles,
+        )
         self.drop = False
         if not self._carried_rights(known, account):
             self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
@@ -264,6 +282,143 @@ class CeilingPicker:
                 self.drop = self._turn_source() is not TurnSource.BUTTON
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
+        return account
+
+    def commit_pick(self) -> None:
+        if callable(commit := getattr(self._inner, "commit_pick", None)):
+            commit()
+
+    def discard_pick(self) -> None:
+        if callable(discard := getattr(self._inner, "discard_pick", None)):
+            discard()
+
+
+class CallAccountPicker:
+    """A ``PersonPicker`` for a call where each participant has an authenticated account, and one account may carry
+    several voices (a phone handed around).
+
+    In a call, somebody who says the wake phrase and is not recognised counts as the person whose account it is; what
+    follows without the wake phrase and does not sound like that person gets the lowest rights of the account and the
+    household's rule for unknown voices, and no private memory. Between two people who sound alike, during an
+    introduction and for status questions the rules of ``tests/test_joined_seams.py`` hold unchanged. With the wake
+    word "off" the account counts as before, behind the addressed check. When nobody's voice is saved for calls a
+    caller uses their own account as-is; missing or unreadable profiles fail closed. A child recognized on a parent's
+    account always drops to their own account and ``RESTRICTED``.
+    """
+
+    accepts_defer = True
+    accepts_default_speaker = True
+
+    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier) -> None:
+        self._inner: Any = picker
+        self._people = people
+        self._unknown_ceiling = unknown_ceiling
+        self._roles: dict[str, Role] = {}
+        self._has_call_voices = True  # fail closed until a profile store load shows none
+        self._store_ok = False
+        self.ceiling: Tier | None = None
+        self.drop = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _load_store(self) -> tuple[dict[str, Role], bool, bool]:
+        try:
+            store = ProfileStore.load(self._people.profiles)
+        except FileNotFoundError:
+            self._roles = {}
+            self._has_call_voices = True  # missing file after startup fails closed
+            self._store_ok = False
+            return self._roles, self._has_call_voices, self._store_ok
+        except (OSError, ValueError, KeyError) as e:
+            log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
+            self._has_call_voices = True
+            self._store_ok = False
+            return self._roles, self._has_call_voices, self._store_ok
+        self._roles = store.roles
+        names = (*self._people.accounts, *self._people.newcomers)
+        self._has_call_voices = any(store.prints_for(n, VoiceChannel.CALL) for n in names)
+        self._store_ok = True
+        return self._roles, self._has_call_voices, self._store_ok
+
+    def roles(self) -> dict[str, Role]:
+        roles, _, _ = self._load_store()
+        return roles
+
+    def _sounds_like_account(self, inner: Any, known: KnownBy | None, account: str) -> bool:
+        """Whether this utterance sounds like ``account`` (this turn's voice, or a session still sounding alike)."""
+        if known is None:
+            return False
+        if known.how == "voice":
+            return True
+        if known.how != "session":
+            return False
+        everyone = {**self._people.accounts, **self._people.newcomers}
+        return everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+
+    async def pick(
+        self,
+        pcm: bytes,
+        *,
+        defer: bool = False,
+        default_speaker: Speaker | None = None,
+        followup: bool = False,
+        **words: str,
+    ) -> str:
+        self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
+        self.drop = False
+        inner = self._inner
+        account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
+        known = getattr(inner, "known_by", None)
+        roles, has_call_voices, store_ok = await asyncio.to_thread(self._load_store)
+        is_between_nonempty = (
+            not getattr(inner, "meeting_restricted", False)
+            and known is not None
+            and (known.why == "between_two" or len(known.between) >= 2)
+            and bool(known.between)
+        )
+        unk_ceiling = (
+            default_speaker.ceiling
+            if is_between_nonempty and default_speaker is not None
+            else self._unknown_ceiling
+        )
+        account, recognized, picked_ceiling, guarded = _apply_voice_guards(
+            inner, self._people, unk_ceiling, account, known, roles,
+        )
+        if guarded:
+            # Never fall back to the caller's authenticated account/ceiling while guarded.
+            self.ceiling = min(picked_ceiling, default_speaker.ceiling) if default_speaker is not None else picked_ceiling
+            return account
+        if not store_ok:
+            self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling) if default_speaker is not None else picked_ceiling
+            return self._people.unknown
+        if not recognized or account == self._people.unknown:
+            no_voices_for_calls = (known is not None and known.why == "nobody_saved") or not has_call_voices
+            if default_speaker is not None and (no_voices_for_calls or not followup):
+                self.ceiling = default_speaker.ceiling
+                return default_speaker.identity
+            self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling) if default_speaker is not None else picked_ceiling
+            return self._people.unknown
+        if default_speaker is not None:
+            # Never widen rights beyond the authenticated account's ceiling.
+            if picked_ceiling > default_speaker.ceiling:
+                self.ceiling = default_speaker.ceiling
+                return default_speaker.identity
+            # Lowering (e.g. child speaking on a parent's phone) always switches once recognized.
+            if picked_ceiling < default_speaker.ceiling:
+                self.ceiling = picked_ceiling
+                return account
+            # A follow-up without the wake phrase that does not sound like the account gets unknown rights and no private memory.
+            if followup and not self._sounds_like_account(inner, known, account):
+                self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling)
+                return self._people.unknown
+            # Same tier (another adult on a parent's phone): switch only when judged from this utterance's voice.
+            if judged_from_turn(inner, known):
+                self.ceiling = min(default_speaker.ceiling, picked_ceiling)
+                return account
+            self.ceiling = default_speaker.ceiling
+            return default_speaker.identity
+        self.ceiling = picked_ceiling
         return account
 
     def commit_pick(self) -> None:

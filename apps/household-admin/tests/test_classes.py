@@ -20,6 +20,7 @@ from household_admin import words
 from household_admin.classes import HOUSEHOLD, LABELS, NOTHING, RIGHTS, SATELLITE, UNKNOWN, Kind, Means, always, kind_of, leaves
 from household_admin.store import _keyed
 from local_satellite import config as computer
+from onmysayso_books.shelf import SHELF_KEYS
 from onmysayso_client.people import PEOPLE_KEYS, People
 from onmysayso_client.settings import _CORE_KEYS
 
@@ -56,7 +57,7 @@ def read_keys(source: str) -> Iterator[tuple[str, str, str]]:
 
 
 def paths(source: str) -> set[str]:
-    out = {f"{SECTIONS[n]}.{k}" for n in SECTIONS for k in getattr(core_config, n)}
+    out = {f"{SECTIONS[n]}.{k}" for n in SECTIONS for k in getattr(core_config, n)} | {f"media.ebooks.{k}" for k in SHELF_KEYS}
     for function, var, key in read_keys(source):
         assert (function, var) in PARSERS or function.startswith("__"), f"{function} reads {key!r} from {var}: say in PARSERS which part of the file that is"
         out |= {f"{part}.{key}".strip(".") for part in PARSERS.get((function, var), ())}

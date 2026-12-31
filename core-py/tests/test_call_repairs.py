@@ -475,9 +475,10 @@ def test_after_a_private_turn_everything_local_still_works_and_no_search_leaves(
             assert "no music search may leave the house" in await call.say("play the song So What")
             assert sent == []
             assert await call.say(INVITATIONS[0]) in FIRST_REPLIES
-            game = kept[0].questions._games[GAME_KEY]
+            here = ("gw", call.room)
+            game = kept[0].questions._games[here]
             assert game.phase == "playing" and game.local_only  # no hosted judge and no cloud review for it
-            assert kept[0].questions.hosted_judge_facts(GAME_KEY) is None
+            assert kept[0].questions.hosted_judge_facts(here) is None
 
     run(case())
 

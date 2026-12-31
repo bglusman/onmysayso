@@ -14,7 +14,7 @@ from typing import Any
 
 from livekit import rtc
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
-from onmysayso_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for
+from onmysayso_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for, mix_under
 
 Resolve = Callable[[str], Awaitable[Speaker | None]]  # LiveKit identity -> the speaker it stands for (None: not a speaker)
 
@@ -28,6 +28,7 @@ def directory_resolver(directory: ParticipantDirectory) -> Resolve:
 log = logging.getLogger("livekit_agent.transport")
 FRAME_MS = 10
 SOURCE_QUEUE_MS = 1000  # how much LiveKit takes in advance (its default)
+STREAM_AHEAD_S = 0.1  # how much of a book or music is given to it in advance
 
 
 class LiveKitTransport(Transport):
@@ -47,6 +48,10 @@ class LiveKitTransport(Transport):
         self._sounding = asyncio.Event()
         self._sounding.set()
         self._dropped: dict[str, Any] = {}  # accounts reconcile dropped (left or removed) -> their last microphone track
+        self._bg_buf = bytearray()
+        self._bg_task: asyncio.Task[None] | None = None
+        self._voice_active = False
+        self._draining = 0  # how many wait for the end of a reply
 
     async def join(self) -> None:
         self._source = self._audio_source(self._rate, 1)
@@ -77,6 +82,7 @@ class LiveKitTransport(Transport):
         return out
 
     async def leave(self) -> None:
+        self.stop_stream()
         if self._attached:
             self._attached = False
             for ev, cb in (("track_subscribed", self._on_track), ("track_unsubscribed", self._on_gone),
@@ -98,6 +104,34 @@ class LiveKitTransport(Transport):
                 yield s
         return gen()
 
+    # -- music and books beside the voice ------------------------------------------------------------------------
+    def queue_stream(self, pcm: bytes) -> None:
+        """More of it, at ``playback_rate`` (on the event loop). It is mixed under a reply, or sent alone while nobody speaks."""
+        self._bg_buf += pcm
+        if self._source is not None and (self._bg_task is None or self._bg_task.done()):
+            self._bg_task = asyncio.create_task(self._pump_bg())
+
+    def stop_stream(self) -> None:
+        self._bg_buf.clear()  # which also ends the task that sends it
+
+    def _mix_bg(self, chunk: bytes) -> bytes:
+        bg = bytes(self._bg_buf[:len(chunk)])
+        del self._bg_buf[:len(chunk)]
+        return mix_under(chunk, bg) if bg else chunk
+
+    async def _pump_bg(self) -> None:
+        step = self._rate * FRAME_MS // 1000 * 2
+        while self._bg_buf and (src := self._source) is not None:
+            # Little in advance, or a reply would wait behind it; and none before a reply has been heard to its end (``drain``).
+            # While ``drain`` waits for an empty queue nothing is added, or the two race and the reply may never end.
+            if self._draining or src.queued_duration > (0.0 if self._voice_active else STREAM_AHEAD_S) or not self._sounding.is_set():
+                await asyncio.sleep(FRAME_MS / 1000)
+                continue
+            chunk = bytes(self._bg_buf[:step]).ljust(step, b"\0")
+            del self._bg_buf[:step]
+            await src.capture_frame(rtc.AudioFrame(chunk, self._rate, 1, len(chunk) // 2))
+            await asyncio.sleep(0)
+
     async def play(self, pcm: bytes, sample_rate: int) -> None:
         src = self._source
         if src is None:
@@ -107,20 +141,27 @@ class LiveKitTransport(Transport):
             frames = resampler.push(rtc.AudioFrame(pcm, sample_rate, 1, len(pcm) // 2)) + resampler.flush()
             pcm = b"".join(bytes(f.data) for f in frames)
         step = self._rate * FRAME_MS // 1000 * 2
+        self._voice_active = True  # until it has been heard (``drain``) or is cut
         for i in range(0, len(pcm) - len(pcm) % 2, step):
             await self._sounding.wait()
             await self._hand_over(src, pcm[i:i + step])
 
     async def _hand_over(self, src: Any, chunk: bytes) -> None:
+        mixed = self._mix_bg(chunk)
         self._recent += chunk
         del self._recent[:-(2 * self._rate * (SOURCE_QUEUE_MS + 100) // 1000)]
-        await src.capture_frame(rtc.AudioFrame(chunk, self._rate, 1, len(chunk) // 2))
+        await src.capture_frame(rtc.AudioFrame(mixed, self._rate, 1, len(mixed) // 2))
 
     async def drain(self) -> None:
         while (src := self._source) is not None:
             await self._sounding.wait()
-            await src.wait_for_playout()  # also returns when ``hold`` takes the queue back
+            self._draining += 1
+            try:
+                await src.wait_for_playout()  # also returns when ``hold`` takes the queue back
+            finally:
+                self._draining -= 1
             if self._sounding.is_set():
+                self._voice_active = False
                 return
 
     async def hold(self, on: bool) -> bool:
@@ -145,6 +186,7 @@ class LiveKitTransport(Transport):
     async def stop(self) -> None:
         self._unheard = b""
         self._recent.clear()
+        self._voice_active = False
         self._sounding.set()
         if self._source is not None:
             self._source.clear_queue()
@@ -259,3 +301,18 @@ class LiveKitTransport(Transport):
     @staticmethod
     async def _close(stream: Any) -> None:
         await stream.aclose()
+
+
+class CallStream:
+    """The sound of a book or music for a call. The player writes from a thread of its own; the room lives on the event loop."""
+
+    def __init__(self, transport: LiveKitTransport, rate: int) -> None:
+        self._transport, self.sample_rate, self._loop = transport, rate, asyncio.get_running_loop()
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        if sample_rate != self.sample_rate:
+            raise ValueError("the player makes the sound at the rate it was told")
+        self._loop.call_soon_threadsafe(self._transport.queue_stream, pcm)
+
+    def stop(self) -> None:
+        self._loop.call_soon_threadsafe(self._transport.stop_stream)

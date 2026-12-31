@@ -362,6 +362,15 @@ def test_deferred_pick_holds_session_and_unclear_audio_until_commit_or_discard(a
         adding._embed = good
 
 
+def test_asking_whose_voice_it_clearly_is_changes_nothing(picker):
+    """Asked between two turns. An introduction goes on what the last turn was: this must not be in its place."""
+    picks(picker, said("alex"))
+    before = picker.certain, picker.alike, picker.known_by, picker._last, list(picker._unclear)
+    assert [asyncio.run(picker.clearly(c)) for c in (said("sam"), said("alex"), said("guest"), said("alex", 0.5), b"")] == [
+        "room-sam", "room-alex", None, None, None]  # also not "still the one from before"
+    assert (picker.certain, picker.alike, picker.known_by, picker._last, list(picker._unclear)) == before
+
+
 # -- C: voice collision detection, close-pair handling, and relaxed first-turn guard ----------------------------------
 
 def test_collision_detection_uses_clips_not_only_means(tmp_path):

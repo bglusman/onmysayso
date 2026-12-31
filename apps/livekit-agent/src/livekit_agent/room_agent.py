@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -12,17 +13,19 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, TurnHan
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
+from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
-from onmysayso_voice.transport.raw_audio import RecordingStatus
+from onmysayso_voice.transport.raw_audio import RecordingStatus, check_recording_dir
 
 from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.people import build_people_wiring
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
-from livekit_agent.config import Config, load_config
+from livekit_agent.config import Config, load_config, wake_word_status_line
 from livekit_agent.encryption import encryption_for
-from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
+from livekit_agent.lk_transport import CallStream, LiveKitTransport, directory_resolver
 from livekit_agent.silero_gate import SileroVoice
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
@@ -69,7 +72,8 @@ def voice_gate_for(cfg: Config) -> Callable[[], VoiceActivity] | None:
     return SileroVoice
 
 
-def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: str = "") -> VoiceCore:
+def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: str = "",
+               picker: Any | None = None, clock: Callable[[], float] | None = None) -> VoiceCore:
     """The transport-neutral core on this site's Wyoming STT/TTS and configured brain (``ShimBrain`` by default, or
     ``CoreBrain`` when ``[agent] brain = "core"``). Every transport (LiveKit room, Matrix and others) runs the same
     core; mute-while-playing is the default echo policy."""
@@ -115,14 +119,22 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         token = secret(cfg.core.token_env, environ)
         if token is None:
             raise ConfigError(f"set {cfg.core.token_env} in the environment (the core gateway device token)")
-        brain = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ))
+        brain: Any = CoreBrain(cfg.core, token, room=room, records_all=records_everyone(environ))
+        person_picker: Any | None = None
+        if cfg.people is not None:
+            person_picker, brain = build_people_wiring(
+                cfg.people, brain, private=False, unknown_ceiling=cfg.unknown_ceiling,
+                picker=picker, channel=VoiceChannel.CALL, default_account_fallback=True,
+                clock=clock if clock is not None else time.monotonic,
+            )
         try:
             timeout_s = float((os.environ if environ is None else environ).get("ONMYSAYSO_QUESTIONS_HESITATION_S", "8"))
         except (TypeError, ValueError) as exc:
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive")
-        return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, guard_s=cfg.echo_guard_s,
+        return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, person_picker=person_picker,
+                         guard_s=cfg.echo_guard_s,
                          drain_timeout_s=cfg.playout_timeout_s, keep_history=False, segmenter_factory=segmenter_factory,
                          raw_audio_dir=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_DIR"),
                          raw_audio_account=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_ACCOUNT"),
@@ -131,13 +143,20 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,
                          rest_min_score=cfg.core.reidentify_min_score, barge_words=cfg.barge_in_min_words,
                          barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
-                         barge_pause=cfg.barge_in_pause)
+                         barge_pause=cfg.barge_in_pause,
+                         on_event=lambda event, detail: brain.set_stream_duck(detail == "start") if event == "hearing" else None)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
                      drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, segmenter_factory=segmenter_factory, barge_words=cfg.barge_in_min_words,
                      barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
                      barge_pause=cfg.barge_in_pause)
+
+
+def play_in_call(core: VoiceCore, transport: LiveKitTransport, rate: int) -> None:
+    """A book the core plays "here" sounds in this call."""
+    if callable(set_sink := getattr(core._brain, "set_stream_sink", None)):  # the shim brain has none
+        set_sink(CallStream(transport, rate))
 
 
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.
@@ -154,11 +173,14 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     enc = encryption_for(cfg, room)
     log.info("joining room %s (%s)", room, "e2ee" if enc else "PLAINTEXT")
+    log.info("%s", wake_word_status_line(cfg, room=room))
     await ctx.connect(encryption=enc)
     if cfg.engine == "core":  # hears every participant (the session below hears one); one reply voice
         transport = LiveKitTransport(ctx.room, directory_resolver(cfg.participants), agent_identity=ctx.room.local_participant.identity,
                                      playback_rate=cfg.tts_sample_rate)
-        await build_core(cfg, room=room).run(transport)
+        core = build_core(cfg, room=room)
+        play_in_call(core, transport, cfg.tts_sample_rate)
+        await core.run(transport)
         return
     session = build_session(cfg, silero.VAD.load())
 
@@ -183,16 +205,36 @@ def export_worker_env(cfg: Config) -> None:
 
 
 def check_recording(environ: Mapping[str, str] | None = None, *, require: bool = False,
-                    cfg: Config | None = None) -> RecordingStatus:
-    """Log (and return) whether whole-call recording is on. A directory without an account is a misconfiguration the
-    process refuses to start with; ``require`` also refuses when recording is simply off (a trial that must be recorded).
-    Given the ``cfg`` about to run, a selection that cannot record (only the core engine with the core brain builds a
-    recording VoiceCore) reports OFF however the environment is set: ON must mean audio is written."""
+                    cfg: Config | None = None, create: bool = False) -> RecordingStatus:
+    """Log (and return) whether whole-call recording is on. A directory without an account (or one that exists and is not
+    private 0700 / owned by this user) is a misconfiguration the process refuses to start with; ``require`` also refuses
+    when recording is simply off (a trial that must be recorded). When ``create`` is True, a missing directory is created
+    with mode 0700. Given the ``cfg`` about to run, a selection that cannot record (only the core engine with the core brain
+    builds a recording VoiceCore) reports OFF however the environment is set: ON must mean audio is written."""
     cannot = None
     if cfg is not None and not (cfg.engine == "core" and cfg.brain == "core"):
         cannot = (f"engine={cfg.engine!r} with brain={cfg.brain!r} does not record "
                   "(only engine 'core' with brain 'core' does)")
-    return check_recording_env(environ, log=log, cannot_record=cannot, require=require)
+    status = check_recording_env(environ, log=log, cannot_record=cannot, require=require)
+    if status.enabled:
+        from pathlib import Path
+        env = os.environ if environ is None else environ
+        directory = (env.get("ONMYSAYSO_RAW_AUDIO_DIR") or "").strip()
+        if create and directory:
+            target = Path(directory)
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                try:
+                    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                except OSError as exc:
+                    err = f"cannot create raw audio directory {directory}: {exc}"
+                    log.error("call recording OFF (misconfigured): %s", err)
+                    raise ConfigError(err) from exc
+        if directory and (err := check_recording_dir(directory)) is not None:
+            log.error("call recording OFF (misconfigured): %s", err)
+            raise ConfigError(err)
+    return status
 
 
 def main_config() -> Config:

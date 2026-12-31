@@ -64,7 +64,7 @@ def _open(**facts: Any) -> dict[str, Any]:
 
 
 def _room(**facts: Any) -> dict[str, Any]:
-    return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, **facts}
+    return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, "outside": False, **facts}
 
 
 RULES: tuple[Rule, ...] = (
@@ -85,9 +85,9 @@ RULES: tuple[Rule, ...] = (
                  'function decide(facts)\n    if facts.kind == "music" and facts.source ~= "speech" then\n        return { action = "volume", percent = 50 }\n    end\n    return delegate("builtin", facts)\nend\n')),
          everyday=True),
     Rule("media_room", "Music without a room", "Somebody asks for music and names no room, and there is no speaker where they are.",
-         "It asks which room. If the house has one speaker only, it uses that.",
+         "It asks which room. If the house has one speaker only, it uses that. From a call or a chat it starts nothing in the house.",
          (("In the kitchen, which has a speaker", _room(room_has_speaker=True)), ("In the hall, which has none", _room()), ("No idea which room it is, and one speaker in the house", _room(room_known=False, single_speaker=True)),
-          ("In a private bedroom without a speaker", _room(private_room=True))),
+          ("In a private bedroom without a speaker", _room(private_room=True)), ("In a call, from somewhere else", _room(room_known=False, outside=True))),
          (Choice("usual", "Use the usual room", "Never asks: the music starts in the usual room.",
                  'function decide(facts)\n    if facts.has_default_room then\n        return { action = "default_room" }\n    end\n    return { action = "refuse" }\nend\n'),
           Choice("here", "Only where you are", "Music never starts in another room.",

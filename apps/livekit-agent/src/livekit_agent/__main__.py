@@ -17,7 +17,7 @@ def main() -> None:
     try:
         cfg = main_config()
         export_worker_env(cfg)
-        check_recording(cfg=cfg)
+        check_recording(cfg=cfg, create=True)
     except ConfigError as e:
         sys.exit(str(e))
     cli.run_app(server)

@@ -379,6 +379,37 @@ It is session state held by the client in memory; the server stores nothing and 
 configuration. A client that does not know the type ignores it. The client still decides: a client never raises
 anyone's authority on this message, and a refused request (guest, child, unknown or demoted speaker) sends nothing.
 
+### `turn.acting`
+
+```json s2c
+{"type":"turn.acting","turn_id":"t-0004"}
+```
+
+Gateway devices only, at most once in a turn: a tool that changes something (a light, a timer, music, a reminder) has begun. A
+voice client whose user speaks meanwhile lets this turn finish and tells its answer with the next one, where it would otherwise
+send `turn.cancel`: a cancelled turn takes back its timers. A client that does not know the type ignores it.
+
+### `stream.play`, `stream.control` and `stream.state`
+
+```json s2c
+{"type":"stream.play","stream_id":"st-0a1b2c3d","url":"/stream/AbCdEfGhIjKlMnOpQrStUvWx","kind":"audiobook","title":"The Quiet Harbour","volume":60}
+```
+
+```json s2c
+{"type":"stream.control","stream_id":"st-0a1b2c3d","action":"pause"}
+```
+
+```json c2s
+{"type":"stream.state","stream_id":"st-0a1b2c3d","state":"playing","position_s":941.5,"volume":60}
+```
+
+Sound to play on the device that asked. `url` is always a path on this server, for this connection's session only and gone with it: the
+address and key of the music or book server are never sent. Only a client whose `hello` lists `stream` in `audio_out` gets it.
+`kind` is `music | audiobook | ebook | radio`; `action` is `pause | resume | stop | volume`; `state` is `playing | paused | stopped | ended | error`,
+sent on a change and every 10 s while it plays. `playing` means that sound comes out: "it is playing" is said only after it.
+`position_s` counts from where the stream began, plus `seek_s` if there was one. A `stream.state` is never answered; one with a
+`stream_id` that this connection was not given is ignored.
+
 ### `error`
 
 ```json s2c

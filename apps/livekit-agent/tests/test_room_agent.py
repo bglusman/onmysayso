@@ -338,7 +338,7 @@ def test_recording_is_reported_off_when_the_selected_engine_or_brain_cannot_reco
             check_recording(env, require=True, cfg=other)
 
 
-def test_the_worker_entry_point_refuses_to_start_when_recording_is_misconfigured(monkeypatch, cfg):
+def test_the_worker_entry_point_refuses_to_start_when_recording_is_misconfigured(monkeypatch, cfg, tmp_path):
     """Through the real ``main``: the preflight sits before the LiveKit CLI starts, so removing it fails here."""
     import dataclasses
 
@@ -350,17 +350,18 @@ def test_the_worker_entry_point_refuses_to_start_when_recording_is_misconfigured
     monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)
     monkeypatch.setattr(entry.cli, "run_app", lambda _server: started.append(True))
     monkeypatch.setattr(entry, "expire_at_startup", lambda _d: None)
+    rec_dir = tmp_path / "calls"
     monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", raising=False)
-    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/var/calls")
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(rec_dir))
     with pytest.raises(SystemExit) as stop:
         entry.main()
     assert "ONMYSAYSO_RAW_AUDIO_ACCOUNT" in str(stop.value) and started == []
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
-    entry.main()  # positive control: a consistent setting starts
-    assert started == [True]
+    entry.main()  # positive control: a consistent setting starts and creates the dir with mode 0700
+    assert started == [True] and (rec_dir.stat().st_mode & 0o777) == 0o700
 
 
-async def test_the_matrix_entry_point_checks_recording_before_it_watches_and_when_asked_to_require_it(monkeypatch, cfg, capsys):
+async def test_the_matrix_entry_point_checks_recording_before_it_watches_and_when_asked_to_require_it(monkeypatch, cfg, capsys, tmp_path):
     import dataclasses
 
     from livekit_agent import matrix_main
@@ -397,12 +398,14 @@ async def test_the_matrix_entry_point_checks_recording_before_it_watches_and_whe
     assert watched == []  # refused before watching any room
     assert await matrix_main._run("check", None, True) == 1
     assert "FAIL recording is required" in capsys.readouterr().out
-    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/c")
+    rec_dir = tmp_path / "calls"
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(rec_dir))
     with pytest.raises(ConfigError, match="ONMYSAYSO_RAW_AUDIO_ACCOUNT"):
         await matrix_main._run("run", None, False)
     assert watched == []
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", ACCOUNT)
     assert await matrix_main._run("run", None, True) == 0 and watched == [True]
+    assert (rec_dir.stat().st_mode & 0o777) == 0o700
 
 
 def test_the_entry_points_hand_the_selected_config_to_the_recording_preflight(monkeypatch, cfg, caplog, capsys):

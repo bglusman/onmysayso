@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from onmysayso_client.core_brain import _limit_for
 from onmysayso_protocol import messages as m
@@ -603,26 +605,31 @@ class SimBridge:
         parts: list[str] = []
         first_word_s: float | None = None
         extra: dict[str, Any] = {"spoken_question": spoken_question} if spoken_question is not None else {}
-        async for delta in self.brain.reply(
-            conn=conn,
-            device=self.hh_dev,
-            turn_id=turn_id,
-            text=text,
-            mode=turn_mode,
-            guest=False,
-            child=False,
-            speaker=speaker,
-            privacy_hint=limit,
-            listening_mode=listening_mode,
-            reply_max_words=reply_max_words,
-            turn_source=turn_source,
-            **extra,
-        ):
-            if first_word_s is None and delta.strip():
-                first_word_s = self._clock() - started
-            parts.append(delta)
-            if on_delta is not None:
-                on_delta(delta)
+        hold_fn = getattr(self._clock, "hold", None)
+        hold: contextlib.AbstractContextManager[Any] = (
+            cast(contextlib.AbstractContextManager[Any], hold_fn()) if callable(hold_fn) else contextlib.nullcontext()
+        )
+        with hold:
+            async for delta in self.brain.reply(
+                conn=conn,
+                device=self.hh_dev,
+                turn_id=turn_id,
+                text=text,
+                mode=turn_mode,
+                guest=False,
+                child=False,
+                speaker=speaker,
+                privacy_hint=limit,
+                listening_mode=listening_mode,
+                reply_max_words=reply_max_words,
+                turn_source=turn_source,
+                **extra,
+            ):
+                if first_word_s is None and delta.strip():
+                    first_word_s = self._clock() - started
+                parts.append(delta)
+                if on_delta is not None:
+                    on_delta(delta)
         ignored = self.brain.take_ignored(acct, turn_id)
         verbatim = self.brain.take_verbatim(acct, turn_id)
         self._ignored[acct] = ignored
@@ -667,6 +674,28 @@ class SimBridge:
             self.brain.on_disconnect(self.hh_dev, conn)
         self._conns.clear()
         await self.brain.shutdown()
+
+
+class ScriptedDecisionClient:
+    """Deterministic decision model for scenes testing the core's ``addressed`` check."""
+
+    binary_noul = False
+
+    def __init__(self, scores: Mapping[str, float]) -> None:
+        self._scores = {k.strip().lower().rstrip(".!?"): float(v) for k, v in scores.items()}
+        self.calls: list[tuple[str, str]] = []
+
+    def systemone(self, _model: str, state: str, _instructions: Mapping[str, str]) -> tuple[dict[str, float], None]:
+        data = json.loads(state)
+        utt = str(data.get("utterance", "")).strip().lower().rstrip(".!?")
+        src = str(data.get("source", ""))
+        self.calls.append((utt, src))
+        return {"addressed": self._scores.get(utt, 0.95)}, None
+
+    def choose(
+        self, _model: str, _state: str, _instructions: str, options: Mapping[str, str]
+    ) -> tuple[dict[str, float], None]:
+        return {k: (1.0 if k == "none" else 0.0) for k in options}, None
 
 
 def build_sim_brain(
@@ -733,8 +762,15 @@ def build_sim_brain(
             *extra_devices,
         ],
     }
+    addressed_cfg = scene.settings.get("addressed")
+    if isinstance(addressed_cfg, dict):
+        raw_cfg["decisions"] = {"addressed": str(addressed_cfg.get("mode", "on"))}
     cfg = parse_household_config(raw_cfg, environ={"SIM_ABS_TOKEN": "sim-abs-fake"})
     brain = HouseholdBrain(cfg)
+    if isinstance(addressed_cfg, dict):
+        from household.skill_router import SkillRouter
+
+        brain._skill_router = SkillRouter(local_client=ScriptedDecisionClient(addressed_cfg.get("scores") or {}))
     ha = InProcessHa(scene.house)
     abs_fake = InProcessAbs(scene.house.books) if scene.house.books else None
 

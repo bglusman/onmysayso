@@ -268,7 +268,9 @@ async def _run_async(
             )
         elif satellite == "matrix_call":
             rec_dir, rec_on, rec_banner, tv_replies, sat_notes, sound_count, line_sound_lats = await run_on_matrix_call(
-                scene, tmp_path, bridge, stt, tts, UNKNOWN_ACCT, clock, execute_lines,
+                scene, tmp_path, bridge, embed, stt, tts,
+                profiles_path, accounts, newcomers, children, UNKNOWN_ACCT,
+                clock, execute_lines,
             )
         elif satellite == "matrix_chat":
             rec_dir, rec_on, rec_banner, tv_replies, sat_notes, sound_count, line_sound_lats = await run_on_matrix_chat(

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 from onmysayso_client.core_brain import CoreBrain
@@ -415,19 +416,24 @@ class RealCoreBridge:
         started = self._clock()
         acct = (access.person or "").strip().lower()
         before = len(self.server.turns)
-        out = await self.core_brain.reply(
-            text,
-            history,
-            access,
-            check=check,
-            listening_mode=listening_mode,
-            reply_max_words=reply_max_words,
-            turn_source=turn_source,
-            spoken_question=spoken_question,
-            known_by=known_by,
-            on_delta=on_delta,
-            on_interim=on_interim,
+        hold_fn = getattr(self._clock, "hold", None)
+        hold: contextlib.AbstractContextManager[Any] = (
+            cast(contextlib.AbstractContextManager[Any], hold_fn()) if callable(hold_fn) else contextlib.nullcontext()
         )
+        with hold:
+            out = await self.core_brain.reply(
+                text,
+                history,
+                access,
+                check=check,
+                listening_mode=listening_mode,
+                reply_max_words=reply_max_words,
+                turn_source=turn_source,
+                spoken_question=spoken_question,
+                known_by=known_by,
+                on_delta=on_delta,
+                on_interim=on_interim,
+            )
         if len(self.server.turns) == before:
             now = self._clock()
             self.server.turns.append(

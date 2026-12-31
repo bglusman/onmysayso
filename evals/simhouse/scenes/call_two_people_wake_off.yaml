@@ -1,0 +1,56 @@
+name: call_two_people_wake_off
+description: "In a call with wake_word off, two people talking to each other are checked by the scripted addressed model and the light stays off."
+skills: [wake, lights]
+when: "2027-03-06T20:25:00"
+room: den
+satellites: [matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: "off"
+  listen_s: 0.8
+  addressed:
+    mode: "on"
+    scores:
+      "librarian, what time is it": 0.95
+      "what time is it": 0.95
+      "turn on the office light": 0.10
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Rina
+    role: adult
+    known: true
+
+house:
+  default_room: den
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Den Speaker
+      room: den
+      entity_id: media_player.den
+
+lines:
+  - who: Kael
+    say: "Librarian, what time is it?"
+    wake: true
+    seconds: 1.4
+  - who: Rina
+    say: "turn on the office light"
+    wake: false
+    seconds: 1.6
+
+expect:
+  - turn_count_at_least:
+      count: 1
+  - turn_count_at_most:
+      count: 2
+  - light_off:
+      entity: light.office_office_spots

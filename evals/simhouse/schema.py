@@ -55,7 +55,7 @@ SETTINGS_KEYS = frozenset({
     "recording", "use_people", "still_learning", "llm_delay_s", "stt_delay_s",
     "tts_delay_s", "turn_deadline_s", "time_scale", "bad_claim", "bad_claim_kind",
     "timeout_s", "allow_zero_turns", "echo_guard_s", "variation_seed", "variation_index",
-    "barge_in_min_words", "trust_wake_model",
+    "barge_in_min_words", "trust_wake_model", "addressed",
 })
 PERSON_KEYS = frozenset({"name", "role", "voice", "known", "account", "newcomer", "voice_similarity"})
 HOUSE_KEYS = frozenset({"default_room", "lights", "players", "books", "tracks", "weather", "fail_targets"})
@@ -66,6 +66,8 @@ TRACK_KEYS = frozenset({"title", "artist", "media_type"})
 WEATHER_KEYS = frozenset({"condition", "temperature", "unit", "forecast"})
 WHILE_PLAYING_KEYS = frozenset({"sources", "behavior", "linger_s"})
 RECORDING_KEYS = frozenset({"enabled", "consent", "account"})
+ADDRESSED_KEYS = frozenset({"mode", "scores"})
+_VALID_ADDRESSED_MODES = frozenset({"off", "log", "on"})
 LINE_KEYS = frozenset({
     "who", "say", "at_s", "wake", "pause_mid_s", "over_answer", "from_next_room",
     "with_noise", "split_say", "stt_as", "seconds", "event", "event_value",
@@ -393,6 +395,20 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
         _reject_unknown(settings_raw["while_playing"], WHILE_PLAYING_KEYS, f"scene {name!r}.settings.while_playing")
     if isinstance(settings_raw.get("recording"), dict):
         _reject_unknown(settings_raw["recording"], RECORDING_KEYS, f"scene {name!r}.settings.recording")
+    if "addressed" in settings_raw:
+        addr_raw = settings_raw["addressed"]
+        if not isinstance(addr_raw, dict):
+            raise ValueError(f"scene {name!r}: settings.addressed must be a mapping")
+        _reject_unknown(addr_raw, ADDRESSED_KEYS, f"scene {name!r}.settings.addressed")
+        addr_mode = str(addr_raw.get("mode", "on"))
+        if addr_mode not in _VALID_ADDRESSED_MODES:
+            raise ValueError(f"scene {name!r}: invalid settings.addressed.mode {addr_mode!r}")
+        addr_scores = addr_raw.get("scores", {})
+        if not isinstance(addr_scores, dict):
+            raise ValueError(f"scene {name!r}: settings.addressed.scores must be a mapping")
+        for utt, prob in addr_scores.items():
+            if not isinstance(utt, str) or isinstance(prob, bool) or not isinstance(prob, (int, float)) or not 0.0 <= float(prob) <= 1.0:
+                raise ValueError(f"scene {name!r}: invalid settings.addressed.scores entry {utt!r}: {prob!r}")
     settings = dict(settings_raw)
     rk = settings.get("room_kind", "shared")
     if rk not in _VALID_ROOM_KINDS:

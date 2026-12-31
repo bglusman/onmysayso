@@ -573,7 +573,8 @@ def _checked_dispatch(
                         followup_rooms=getattr(ctx.assistant, "followup_rooms", ()),
                         last_room=getattr(ctx.assistant, "last_speaker_room", None),
                         on_room=lambda r: setattr(ctx.assistant, "speaker_room", r),
-                        room_blocked=getattr(ctx.assistant, "room_blocked", None))
+                        room_blocked=getattr(ctx.assistant, "room_blocked", None),
+                        caller=getattr(ctx.assistant, "caller", None))
         if isinstance(out, BookOffer):
             ctx.assistant.offered_books = True
         return out

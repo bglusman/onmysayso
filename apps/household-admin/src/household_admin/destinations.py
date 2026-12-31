@@ -84,6 +84,9 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
     add("home", "Home Assistant", ha.get("url"), "What people ask of the house", _keys(ha, "token"))
     books = _dict(media.get("audiobookshelf"))
     add("books", "the audiobook server", books.get("url"), "What people listen to", _keys(books))
+    reader = _dict(_dict(media.get("ebooks")).get("tts"))
+    if reader.get("host"):
+        add("reading", "the voice that reads ebooks aloud", f"tcp://{reader['host']}:{reader.get('port') or 0}", "The text of the books that are read aloud")
     shelf = _dict(household.get("books"))
     add("shelf", "the ebook server", shelf.get("url"), "Which book is read, and how far", _keys(shelf))
     if _dict(media.get("music")).get("backend") == "spotify":

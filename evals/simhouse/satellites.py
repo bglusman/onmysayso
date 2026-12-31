@@ -386,6 +386,20 @@ class _ChatBrainAdapter:
         return None
 
 
+def _hold_brain_reply(core: Any, bridge: Any, clock: SimClock) -> None:
+    """Match core_ws.SimCoreBridge.reply: hold SimClock while Introductions runs sub-ms embed work via to_thread,
+    so the 2 s wait-sign timer on SimClock does not jump ahead before the core replies."""
+    if core._brain is bridge:
+        return
+    orig_brain_reply = core._brain.reply
+
+    async def _held_brain_reply(*args: Any, **kwargs: Any) -> Any:
+        with clock.hold():
+            return await orig_brain_reply(*args, **kwargs)
+
+    core._brain.reply = _held_brain_reply
+
+
 async def run_on_room_speaker(
     scene: Scene,
     tmp_path: Path,
@@ -418,6 +432,7 @@ async def run_on_room_speaker(
         "stt": {"host": "127.0.0.1", "port": 10300},
         "tts": {"host": "127.0.0.1", "port": 10210, "sample_rate": tts.sample_rate},
         "listening": {
+            "phrases": [str(w) for w in scene.settings.get("wake_phrases", ("librarian", "hey librarian"))],
             "listen_s": listen_s,
             "conversation_max_s": conv_max_s,
             "unfinished_wait_s": unfinished_wait_s,
@@ -475,6 +490,7 @@ async def run_on_room_speaker(
     session.core._on_event = tracked_ev  # type: ignore[attr-defined]
     session.core._clock = clock  # type: ignore[attr-defined]
     session.core._sleep = clock.sleep  # type: ignore[attr-defined]
+    _hold_brain_reply(session.core, bridge, clock)
     session.transport._gate._clock = clock  # type: ignore[attr-defined]
     task = asyncio.create_task(session.run())
     tv_replies: list[str] = []
@@ -636,6 +652,7 @@ async def run_on_computer(
     session.core._on_event = tracked_ev  # type: ignore[attr-defined]
     session.core._clock = clock  # type: ignore[attr-defined]
     session.core._sleep = clock.sleep  # type: ignore[attr-defined]
+    _hold_brain_reply(session.core, bridge, clock)
     session.wake_gate._clock = clock  # type: ignore[attr-defined]
     task = asyncio.create_task(session.run())
     tv_replies: list[str] = []
@@ -692,16 +709,21 @@ async def run_on_matrix_call(
     scene: Scene,
     tmp_path: Path,
     bridge: Any,
+    embed: Any,
     stt: MistakeRecognizer,
     tts: SimTts,
+    profiles_path: Path,
+    accounts: dict[str, str],
+    newcomers: dict[str, str],
+    children: tuple[str, ...],
     unknown_acct: str,
     clock: SimClock,
     execute_lines: Callable[..., Any],
 ) -> tuple[Path | None, bool, str, list[str], list[str], int, list[float | None]]:
     """Run ``scene`` through the REAL ``livekit_agent.room_agent.build_core``."""
     wake_phrases = [str(w) for w in scene.settings.get("wake_phrases", ("librarian", "hey librarian"))]
-    # Respect room_agent's real default (wake_word="off") unless scene explicitly sets it.
-    wake_word = str(scene.settings.get("wake_word", "off"))
+    # Respect room_agent's real default (lk_config.DEFAULT_WAKE_WORD) unless scene explicitly sets it.
+    wake_word = str(scene.settings.get("wake_word", lk_config.DEFAULT_WAKE_WORD))
     barge_in = bool(scene.settings.get("barge_in", False))
     rec_env, rec_dir, rec_on, rec_banner = _recording_env(scene, tmp_path)
 
@@ -734,11 +756,15 @@ async def run_on_matrix_call(
             "children": children_accts,
         },
     }
+    people_tbl = _people_dict(scene, profiles_path, accounts, newcomers, children, unknown_acct)
+    if people_tbl is not None:
+        raw_cfg["people"] = people_tbl
     env: Mapping[str, str] = {**rec_env, "SIM_TOKEN": "sim-fake"}
     cfg = lk_config.parse_config(raw_cfg, environ=env)
 
-    with _patch_lk_dependencies(stt, tts, bridge):
-        core = lk_room_agent.build_core(cfg, environ=env, room=scene.room)
+    with _patch_lk_dependencies(stt, tts, bridge), _patch_embedder(embed):
+        core = lk_room_agent.build_core(cfg, environ=env, room=scene.room, clock=clock)
+    _hold_brain_reply(core, bridge, clock)
     # Replace core's default VAD with EnergyVad (no Silero model needed in fast mode).
     core._vad_factory = EnergyVad  # type: ignore[attr-defined]
     core._clock = clock  # type: ignore[attr-defined]

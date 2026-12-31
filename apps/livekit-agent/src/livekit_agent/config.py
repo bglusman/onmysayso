@@ -17,11 +17,12 @@ from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detecto
 from pathlib import Path
 from typing import Any
 
+from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
     ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network, secret, url_setting,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
-from onmysayso_voice.speakerid.policy import Role
+from onmysayso_voice.speakerid.policy import Role, Tier
 
 log = logging.getLogger("livekit_agent.config")
 CONFIG_ENV = "LIVEKIT_AGENT_CONFIG"
@@ -64,7 +65,7 @@ class Config:
     barge_in_verify_ms: int = 700    # core engine: overlap captured and transcribed before deciding
     barge_in_pause: bool = True     # core engine: a reply falls silent for a voice over it, and goes on if no words come of it
     barge_in_voice_ms: int = 240     # core engine: voiced audio (speech model, not energy) an overlap needs to count at all (0: off)
-    wake_word: str = "off"           # core engine: "off" (every utterance is a turn) or "required" (a wake phrase opens a turn)
+    wake_word: str = "required"      # core engine: "required" (default: a wake phrase opens a turn) or "off" (every utterance is a turn)
     wake_phrases: tuple[str, ...] = ("librarian", "hey librarian")
     wake_idle_s: float = 20.0        # a conversation opened by a wake phrase closes after this long without a turn
     wake_word_rooms: Mapping[str, str] = field(default_factory=dict)  # room -> "off" | "required": overrides wake_word
@@ -73,6 +74,8 @@ class Config:
     reply_absolute_max_words: int | None = None  # the hard cap on a spoken reply; None = target + 8
     reply_detail_max_words: int = 75   # the target when the user asks for detail, everything, or a story
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
+    people: People | None = None
+    unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
 
     def wake_mode_for(self, room: str) -> str:
@@ -93,7 +96,20 @@ LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintex
              ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
              ("participants", "shared"), ("agent", "wake_phrases")}
 WAKE_WORD_MODES = ("off", "required")
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core"}
+DEFAULT_WAKE_WORD = "required"
+
+
+def wake_word_status_line(cfg: Config, room: str | None = None) -> str:
+    """One-line description of which call wake-word setting is in force and how to change it."""
+    if room is not None:
+        effective = "required" if cfg.wake_mode_for(room) == "wake_word" else "off"
+        return (f"wake word for {room}: {effective} "
+                '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
+    overrides = ", ".join(f"{r}={m}" for r, m in sorted(cfg.wake_word_rooms.items()))
+    suffix = f"; room overrides: {overrides}" if overrides else ""
+    return (f"wake word for calls: {cfg.wake_word}{suffix} "
+            '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
 ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
@@ -191,7 +207,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     barge_verify = number(agent, "barge_in_verify_ms", "[agent] barge_in_verify_ms", 700, int, errors, positive=True)
     barge_pause = flag(agent, "barge_in_pause", "[agent] barge_in_pause", True, errors)
     barge_voice = number(agent, "barge_in_voice_ms", "[agent] barge_in_voice_ms", 240, int, errors, minimum=0)
-    wake = str(agent.get("wake_word") or "off").strip().lower()
+    wake = str(agent.get("wake_word") or DEFAULT_WAKE_WORD).strip().lower()
     if wake not in WAKE_WORD_MODES:
         errors.append(f"[agent] wake_word must be one of {', '.join(WAKE_WORD_MODES)}, got {wake!r}")
     phrases_raw = agent.get("wake_phrases")
@@ -235,6 +251,17 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         if core_cfg is None and not any("[core]" in e for e in errors):
             errors.append("[agent] brain = 'core' requires the [core] section")
     directory = _participants(raw, errors)
+    people: People | None = None
+    unknown_ceiling = Tier.RESTRICTED
+    if "people" in raw:
+        people_raw = raw.get("people")
+        if not isinstance(people_raw, dict):
+            errors.append("[people] must be a table")
+        else:
+            if extra := sorted(set(people_raw) - set(PEOPLE_KEYS)):
+                errors.append(f"[people] unknown key(s): {', '.join(extra)}")
+            people = people_section(people_raw, errors)
+            unknown_ceiling = unknown_ceiling_setting(people_raw, errors)
     if (wake != "off" or wake_rooms) and engine != "core" and not errors:
         log.warning("[agent] wake_word is set but engine is %r: only core reads it", engine)
     if barge and engine != "core" and not errors:
@@ -258,7 +285,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
-        turn_detector=turn_detector)
+        turn_detector=turn_detector,
+        people=people, unknown_ceiling=unknown_ceiling)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

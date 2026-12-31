@@ -50,11 +50,11 @@ from onmysayso_tools.announce_skill import (
 from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
-from onmysayso_tools.audiobookshelf import AbsClient, AbsError
+from onmysayso_tools.audiobookshelf import AbsClient
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, HomeTool
-from onmysayso_tools.media import HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
+from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
@@ -247,7 +247,9 @@ class _AssistantAdapter:
         turn_source: str | None = None, addressed_cfg: tuple[str, float, float, str] = ("off", 0.05, 0.30, "parallel"), ringing: bool = False,
         pending_before: ConfirmOffer | None = None, followup_rooms: tuple[str, ...] = (), last_speaker_room: str | None = None,
         announce_host: Any = None, skill_extra: Mapping[str, Mapping[str, Any]] | None = None,
+        caller: CallerTarget | None = None,
     ) -> None:
+        self.caller = caller
         self.announce_host = announce_host
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
@@ -310,6 +312,7 @@ UNSURE_WAKE_BAND = 0.15
 UNSURE_WAKE_QUESTION = "Was that for me?"
 
 # After one of these, "it" is no longer the light of an earlier turn. The routes without a model run them too.
+WENT_ON = "(They went on speaking before I could answer this.)"
 _NOT_THE_HOME = frozenset({MEDIA_TOOL, "recipe", "questions_game", "set_listening_mode"})
 # Only names of tools that exist (or were offered on the turn) may appear in service or request logs (F1).
 _LOGGABLE_TOOLS = frozenset(TOOL_CAP) | {"mcp"}
@@ -693,7 +696,8 @@ class HouseholdAgent(Agent):
             or (mcp is not None and mcp.awaits)
             or never_drop(command) or is_stop(command) or is_closer(command)
             or ((q := getattr(self.assistant, "quieter", None)) is not None
-                and q.asked_here(getattr(self.assistant, "room", None), plain_words(command)) is not None)
+                and q.asked_here(getattr(self.assistant, "room", None), plain_words(command),
+                                 device_id=(c.device_id if (c := getattr(self.assistant, "caller", None)) is not None else None)) is not None)
         )
         pending_route: PendingRoute | None = None
         if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30, "parallel")))[0] in ("log", "on")
@@ -980,9 +984,11 @@ class HouseholdAgent(Agent):
                 turn_log.route["tools"] = []
                 yield ring_reply
                 return
-            # Nothing above was there to be stopped: a plain "stop" or "pause" is for what we play in this room.
+            # Nothing above was there to be stopped: a plain "stop"/"pause" (and on a satellite "louder"/"carry on") is for what plays here.
             here = getattr(self.assistant, "quieter", None)
-            stop_call = here.asked_here(getattr(self.assistant, "room", None), plain_words(command)) if here is not None and not busy else None
+            stop_call = (here.asked_here(getattr(self.assistant, "room", None), plain_words(command),
+                                         device_id=(c.device_id if (c := getattr(self.assistant, "caller", None)) is not None else None))
+                         if here is not None and not busy else None)
             if here is not None and stop_call is not None:
                 if plain_words(command) in ("stop", "stop it", "stop that") and getattr(self.assistant, "ringing", False) and getattr(self.assistant, "turn_source", None) != "wake":
                     turn_log.route["tools"] = []
@@ -992,7 +998,8 @@ class HouseholdAgent(Agent):
                 turn_log.running = (here.tool_name, stop_call)
                 on_tool(True)
                 try:
-                    stopped = dispatch_tool(here.tool_name, stop_call, ctx, decision=decision, still_valid=still_valid, anybody=True)
+                    stopped = dispatch_tool(here.tool_name, stop_call, ctx, decision=decision, still_valid=still_valid,
+                                            anybody=stop_call.get("action") in ("stop", "pause"))
                 finally:
                     on_tool(False)
                     turn_log.running = None
@@ -1759,6 +1766,7 @@ class HouseholdBrain:
                       if media_cfg.audiobookshelf is not None else None,
                       SpotifyClient(media_cfg.spotify.client_id, media_cfg.spotify.client_secret, media_cfg.spotify.market)
                       if media_cfg.spotify is not None else None,
+                      ebooks=media_cfg.ebooks.open(cfg.state_dir / "ebook-places.json") if media_cfg.ebooks is not None else None,
                       quiet_state_path=cfg.state_dir / "quiet-players.json")
             if media_cfg is not None else None)
         if quieter is not None:
@@ -2054,11 +2062,7 @@ class HouseholdBrain:
         if self._media is not None:
             if self._media.config.music_backend != "none" and (p := self._media.check_music() or self._media.unchecked):
                 problems.append(f"media.music: {p}")
-            if self._media.abs is not None:
-                try:
-                    self._media.abs.recent(1)
-                except AbsError as e:
-                    problems.append(f"media.audiobookshelf: {e.reason}")
+            problems.extend(self._media.check_books())
         for name in self._cfg.decisions.skill_order:
             if name not in self._skills:
                 problems.append(f"decisions.skill_order: unknown skill {name!r}")
@@ -2066,6 +2070,7 @@ class HouseholdBrain:
 
     async def shutdown(self) -> None:
         if self._quieter is not None:
+            await asyncio.to_thread(self._quieter.save_satellite_positions)
             self._quieter.close_timers()
         pool, self._quiet_pool = self._quiet_pool, None
         if pool is not None:
@@ -2222,6 +2227,18 @@ class HouseholdBrain:
         if self._heard_in.get(person, ("",))[0] == device_id:
             self._heard_in.pop(person, None)
 
+    def open_stream(self, token: str) -> Any:
+        """Open a core-issued ``/stream/<token>`` grant for HTTP delivery to its satellite."""
+        return self._quieter.streams.open(token) if self._quieter is not None else None
+
+    async def on_stream_state(self, _device: Device, conn: Any, msg: m.StreamState) -> None:
+        """Forward a satellite's ``stream.state`` update, bound to its own session id."""
+        state = self._sessions.get(id(conn))
+        if state is None or self._quieter is None:
+            return
+        self._in_quiet_pool(self._quieter.on_stream_state, state.session_id, msg.stream_id, msg.state,
+                            msg.position_s, msg.volume, msg.detail)  # it may save the place on the book server
+
     async def on_notify_state(self, device: Device, _conn: Any, msg: m.NotifyState) -> None:
         """A satellite began to play a household announcement, or dropped it."""
         self._sched.announcement_state(device.device_id, msg.notify_id, msg.state)
@@ -2262,6 +2279,7 @@ class HouseholdBrain:
         if state is not None:
             self.timers.cancel_all(device.device_id, owner=f"~unknown:{state.session_id}")
         if state is not None and self._quieter is not None:
+            self._quieter.disconnect_caller(state.session_id)
             self._in_quiet_pool(self._quieter.disconnect, state.session_id)
         self.timers.unregister_connection(device.device_id, conn)
 
@@ -2280,7 +2298,7 @@ class HouseholdBrain:
     def take_turn_flags(self, account: str | None, turn_id: str) -> tuple[bool, bool]:
         return self._turn_flags.pop((account or "", turn_id), (False, False))
 
-    def _in_quiet_pool(self, work: Callable[..., None], *args: Any) -> None:
+    def _in_quiet_pool(self, work: Callable[..., object], *args: Any) -> None:
         """Off the event loop, one after the other: a slow speaker holds up no turn."""
         def logged() -> None:
             try:
@@ -2335,7 +2353,7 @@ class HouseholdBrain:
         room = getattr(state.conn, "room", None)
         if isinstance(room, str) and room and self._sched.is_ringing(state.device_id, room=room):
             return True  # like what plays here, an alarm is anybody's to stop
-        return self._quieter is not None and self._quieter.stop_here(room) is not None
+        return self._quieter is not None and self._quieter.stop_here(room, device_id=state.device_id) is not None
 
     def _ringing_changed(self, device_id: str) -> None:
         """Voice clients keep a bare "stop" to themselves unless something here is to be stopped: tell them (thread-safe)."""
@@ -2850,6 +2868,17 @@ class HouseholdBrain:
             pending_before=pending_before,
             followup_rooms=() if read_offer_answer(text) == "no" or is_stop(text) else history.followup_rooms(),
             last_speaker_room=history.last_speaker_room(),
+            caller=CallerTarget(
+                session_id=state.session_id,
+                device_id=device.device_id,
+                can_play="stream" in (getattr(conn, "caps", {}) or {}).get("audio_out", ()),
+                in_house=not (isinstance(asking_room, str) and asking_room.startswith(("!", "#"))),  # a call or a chat is elsewhere; a device that does not say is taken for one of the house
+                label="this call" if (not in_house and isinstance(asking_room, str) and asking_room.startswith(("!", "#"))) else "this device",
+                room=asking_room if isinstance(asking_room, str) else "",
+                owner=asker_owner,
+                send_play=(lambda frame, c=conn: self._push_soon(lambda f=frame, cn=c: cn.send_msg(f))) if hasattr(conn, "send_msg") else None,
+                send_control=(lambda frame, c=conn: self._push_soon(lambda f=frame, cn=c: cn.send_msg(f))) if hasattr(conn, "send_msg") else None,
+            ),
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
         if turn_programs is not None and self._background is not None:
@@ -2904,10 +2933,19 @@ class HouseholdBrain:
                     return
 
         tool_running = False  # written by the worker: known here before the queued event is
+        acting = False  # the same, for a tool that changes something
 
         def _on_tool(running: bool) -> None:  # noqa: FBT001 - a callback with one argument, called positionally
-            nonlocal tool_running
+            nonlocal tool_running, acting
             tool_running = running
+            # One tool in this turn changes something: from here on the client lets the turn finish when somebody speaks. A tool
+            # that did not say what it is counts as one.
+            if running and not acting and (turn_log.running is None or (
+                    may_change(*turn_log.running, skills=self._skills)
+                    and not (turn_mcp is not None and turn_mcp.reads_only(turn_log.running[0])))):
+                acting = True
+                if rec is not None and rec.gateway:
+                    _put(("acting", None))
             # A voice call can speak a due timer between a reply's first sentence and its tool's result. Through the same
             # queue as the text, so the sentence is sent first, and the worker of a cancelled turn is no longer heard.
             if rec is not None and rec.gateway:
@@ -3053,6 +3091,8 @@ class HouseholdBrain:
                     elif tool_since is not None:
                         tool_spent += loop.time() - tool_since
                         tool_since = None
+                elif kind == "acting":
+                    await conn.send_msg(m.TurnActing(turn_id))
                 elif kind == "sleep":
                     sleeping = True
                 elif kind == "done":
@@ -3135,6 +3175,15 @@ class HouseholdBrain:
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
                         private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+            elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
+                  and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
+                  and forgetting.asked is None and not forgetting.gone):
+                # Somebody went on speaking, or asked for something else, before there was an answer: "in Europe, I mean" is about
+                # this. Not a follow-up without the wake phrase, which may never have been meant for the assistant.
+                history.add(HistoryTurn(
+                    user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
+                    guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 

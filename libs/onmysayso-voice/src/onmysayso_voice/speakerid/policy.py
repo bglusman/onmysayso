@@ -22,6 +22,13 @@ class Role(enum.Enum):
     ADULT = "adult"
 
 
+class VoiceChannel(enum.StrEnum):
+    """Where a voice print was learned and compared: house microphones stay separate from phone/call audio."""
+
+    HOUSE = "house"
+    CALL = "call"
+
+
 class Tier(enum.IntEnum):
     """What the resolved speaker may see. RESTRICTED is also what uncertain identity gets."""
 
@@ -188,23 +195,33 @@ class ProfileStore:
     """A few mean embeddings per voice: one for each time it was learned. ``roles`` maps profile name -> Role."""
 
     roles: dict[str, Role] = field(default_factory=dict[str, Role])
-    _prints: dict[str, list[tuple[np.ndarray, bool]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool]]])  # (mean, from practice), the newest last
-    _clips: dict[str, list[tuple[np.ndarray, bool, int]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, int]]])  # (vec, practice, group_id)
+    _prints: dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]])  # (mean, from practice, channel), newest last
+    _clips: dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]])  # (vec, practice, group_id, channel)
     _next_group: int = 0
 
-    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False) -> None:
+    def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
+               channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
         """``add``: beside what is known of this voice (another microphone makes it sound different), not in its place.
-        ``practice``: learned from what they happened to say. Such a print never pushes out one that was learned on purpose."""
+        ``practice``: learned from what they happened to say. Such a print never pushes out one that was learned on purpose.
+        ``channel``: where the voice was heard (``HOUSE`` or ``CALL``). Limits apply per channel so call prints never push out house prints."""
         if not embeddings:
             raise ValueError("enrolment needs at least one embedding")
         self.roles[name] = role
         normed = [_unit(e) for e in embeddings]
         group_id = self._next_group
         self._next_group += 1
-        prints = [*(self._prints.get(name, []) if add else []), (_unit(np.mean(normed, axis=0)), practice)]
-        self._prints[name] = [*[p for p in prints if not p[1]][-MAX_PRINTS:], *[p for p in prints if p[1]][-MAX_PRACTICE_PRINTS:]]
-        clips = [*(self._clips.get(name, []) if add else []), *((e, practice, group_id) for e in normed)]
-        self._clips[name] = [*[c for c in clips if not c[1]][-MAX_CLIPS:], *[c for c in clips if c[1]][-MAX_PRACTICE_CLIPS:]]
+        existing_prints = self._prints.get(name, [])
+        other_prints = [p for p in existing_prints if p[2] is not channel]
+        same_prints = [p for p in existing_prints if p[2] is channel] if add else []
+        same_prints.append((_unit(np.mean(normed, axis=0)), practice, channel))
+        kept_prints = [*[p for p in same_prints if not p[1]][-MAX_PRINTS:], *[p for p in same_prints if p[1]][-MAX_PRACTICE_PRINTS:]]
+        self._prints[name] = [*other_prints, *kept_prints]
+        existing_clips = self._clips.get(name, [])
+        other_clips = [c for c in existing_clips if c[3] is not channel]
+        same_clips = [c for c in existing_clips if c[3] is channel] if add else []
+        same_clips.extend((e, practice, group_id, channel) for e in normed)
+        kept_clips = [*[c for c in same_clips if not c[1]][-MAX_CLIPS:], *[c for c in same_clips if c[1]][-MAX_PRACTICE_CLIPS:]]
+        self._clips[name] = [*other_clips, *kept_clips]
 
     def forget(self, name: str) -> None:
         del self.roles[name], self._prints[name]
@@ -215,36 +232,128 @@ class ProfileStore:
         self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
         if name in other._clips:
             remap: dict[int, int] = {}
-            new_clips: list[tuple[np.ndarray, bool, int]] = []
-            for e, practice, gid in other._clips[name]:
+            new_clips: list[tuple[np.ndarray, bool, int, VoiceChannel]] = []
+            for e, practice, gid, ch in other._clips[name]:
                 if gid not in remap:
                     remap[gid] = self._next_group
                     self._next_group += 1
-                new_clips.append((e, practice, remap[gid]))
+                new_clips.append((e, practice, remap[gid], ch))
             self._clips[name] = new_clips
         else:
             self._clips.pop(name, None)
 
-    def clips_of(self, name: str) -> list[np.ndarray]:
+    def has_print_on(self, name: str, channel: VoiceChannel) -> bool:
+        """Whether ``name`` has any stored print on ``channel`` (no cross-channel fallback)."""
+        return any(p[2] is channel for p in self._prints.get(name, ()))
+
+    def has_deliberate_on(self, name: str, channel: VoiceChannel) -> bool:
+        """Whether ``name`` has a deliberate (non-practice) print on ``channel``."""
+        return any(not p[1] and p[2] is channel for p in self._prints.get(name, ()))
+
+    def prints_on(self, name: str, channel: VoiceChannel) -> list[tuple[np.ndarray, bool, VoiceChannel]]:
+        """Prints actually stored for ``name`` on ``channel`` (no cross-channel fallback)."""
+        return [p for p in self._prints.get(name, ()) if p[2] is channel]
+
+    def prints_for_check(self, name: str, channel: VoiceChannel) -> tuple[list[tuple[np.ndarray, bool, VoiceChannel]], VoiceChannel | None]:
+        """Prints of ``name`` for enrollment collision and identity checks ONLY (never recognition or rights).
+
+        Uses ``channel`` when ``name`` has a deliberate print there; otherwise includes the other channel's prints
+        alongside any practice prints on ``channel``, returning the other channel when it contributed prints."""
+        prints = self._prints.get(name, ())
+        ch_prints = [p for p in prints if p[2] is channel]
+        if any(not p[1] for p in ch_prints):
+            return ch_prints, None
+        other = VoiceChannel.CALL if channel is VoiceChannel.HOUSE else VoiceChannel.HOUSE
+        other_prints = [p for p in prints if p[2] is other]
+        if other_prints:
+            return [*other_prints, *ch_prints], other
+        return ch_prints, None
+
+    def clip_groups_for_check(self, name: str, channel: VoiceChannel) -> list[list[np.ndarray]]:
+        """Clip groups for enrollment collision checks ONLY (mirrors ``prints_for_check``)."""
+        raw = self._clips.get(name, ())
+        ch_prints = self.prints_on(name, channel)
+        if any(not p[1] for p in ch_prints):
+            selected_channels: tuple[VoiceChannel, ...] = (channel,)
+        else:
+            other = VoiceChannel.CALL if channel is VoiceChannel.HOUSE else VoiceChannel.HOUSE
+            selected_channels = (other, channel)
+        groups: list[list[np.ndarray]] = []
+        for ch in selected_channels:
+            ch_groups: dict[int, list[np.ndarray]] = {}
+            for c, _, gid, item_ch in raw:
+                if item_ch is ch:
+                    ch_groups.setdefault(gid, []).append(c)
+            if ch_groups:
+                groups.extend(ch_groups.values())
+            else:
+                groups.extend([c] for c, _, _ in self.prints_on(name, ch))
+        return groups
+
+    def clips_of(self, name: str, channel: VoiceChannel | None = None) -> list[np.ndarray]:
         """Individual stored clip embeddings for ``name``, falling back to its mean prints for older files."""
-        stored = [c for c, _, _ in self._clips.get(name, ())]
-        return stored or [c for c, _ in self._prints.get(name, ())]
+        if channel is None:
+            stored = [c for c, _, _, _ in self._clips.get(name, ())]
+            return stored or [c for c, _, _ in self._prints.get(name, ())]
+        if channel is VoiceChannel.CALL and not self.has_deliberate_on(name, VoiceChannel.CALL):
+            out: list[np.ndarray] = []
+            for ch in (VoiceChannel.HOUSE, VoiceChannel.CALL):
+                ch_stored = [c for c, _, _, item_ch in self._clips.get(name, ()) if item_ch is ch]
+                out.extend(ch_stored if ch_stored else [c for c, _, _ in self.prints_on(name, ch)])
+            return out
+        ch_stored = [c for c, _, _, ch in self._clips.get(name, ()) if ch is channel]
+        return ch_stored or [c for c, _, _ in self.prints_for(name, channel)]
 
-    def clip_groups_of(self, name: str) -> list[list[np.ndarray]]:
+    def clip_groups_of(self, name: str, channel: VoiceChannel | None = None) -> list[list[np.ndarray]]:
         """Stored clip embeddings for ``name`` grouped by enrolment/microphone print."""
-        groups: dict[int, list[np.ndarray]] = {}
-        for c, _, gid in self._clips.get(name, ()):
-            groups.setdefault(gid, []).append(c)
-        if groups:
-            return list(groups.values())
-        return [[c] for c, _ in self._prints.get(name, ())]
+        raw = self._clips.get(name, ())
+        if channel is None:
+            groups: dict[int, list[np.ndarray]] = {}
+            for c, _, gid, _ in raw:
+                groups.setdefault(gid, []).append(c)
+            return list(groups.values()) or [[c] for c, _, _ in self._prints.get(name, ())]
+        if channel is VoiceChannel.CALL and not self.has_deliberate_on(name, VoiceChannel.CALL):
+            out: list[list[np.ndarray]] = []
+            for ch in (VoiceChannel.HOUSE, VoiceChannel.CALL):
+                ch_groups: dict[int, list[np.ndarray]] = {}
+                for c, _, gid, item_ch in raw:
+                    if item_ch is ch:
+                        ch_groups.setdefault(gid, []).append(c)
+                if ch_groups:
+                    out.extend(ch_groups.values())
+                else:
+                    out.extend([c] for c, _, _ in self.prints_on(name, ch))
+            return out
+        ch_groups = {}
+        for c, _, gid, item_ch in raw:
+            if item_ch is channel:
+                ch_groups.setdefault(gid, []).append(c)
+        return list(ch_groups.values()) or [[c] for c, _, _ in self.prints_for(name, channel)]
 
-    def prints_of(self, name: str) -> list[np.ndarray]:
-        """Stored mean embeddings for ``name``."""
-        return [c for c, _ in self._prints.get(name, ())]
+    def prints_of(self, name: str, channel: VoiceChannel | None = None) -> list[np.ndarray]:
+        """Stored mean embeddings for ``name`` (or the prints compared on ``channel`` when given)."""
+        prints = self._prints.get(name, ()) if channel is None else self.prints_for(name, channel)
+        return [c for c, _, _ in prints]
 
-    def scores(self, emb: np.ndarray) -> dict[str, float]:
-        return {n: max(cosine(c, emb) for c, _ in prints) for n, prints in self._prints.items()}
+    def prints_for(self, name: str, channel: VoiceChannel = VoiceChannel.HOUSE) -> list[tuple[np.ndarray, bool, VoiceChannel]]:
+        """Prints compared for ``name`` on ``channel``.
+        On ``HOUSE``, only ``HOUSE`` prints are ever used.
+        On ``CALL``, ``CALL`` prints replace ``HOUSE`` prints only once a deliberate (non-practice) ``CALL`` print exists;
+        practice prints picked up in passing on a call never push out deliberate ``HOUSE`` prints."""
+        prints = self._prints.get(name, ())
+        ch_prints = [p for p in prints if p[2] is channel]
+        if channel is VoiceChannel.HOUSE or any(not p[1] for p in ch_prints):
+            return ch_prints
+        house_prints = [p for p in prints if p[2] is VoiceChannel.HOUSE]
+        return [*house_prints, *ch_prints]
+
+    def scores(self, emb: np.ndarray, *, channel: VoiceChannel = VoiceChannel.HOUSE) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for n in self._prints:
+            prints = self.prints_for(n, channel)
+            if prints:
+                out[n] = max(cosine(c, emb) for c, _, _ in prints)
+        return out
 
     def save(self, path: Path) -> None:
         """In one step: whoever reads it meanwhile gets the old file or the new one. Readable by this user only."""
@@ -252,17 +361,20 @@ class ProfileStore:
         if p.suffix != ".npz":  # np.savez would append it silently and load() would then miss the file
             p = p.with_name(p.name + ".npz")
         p.parent.mkdir(parents=True, exist_ok=True)
-        rows = [(n, c, practice) for n in sorted(self._prints) for c, practice in self._prints[n]]
-        clip_rows = [(n, c, practice, gid) for n in sorted(self._clips) for c, practice, gid in self._clips[n]]
+        rows = [(n, c, practice, ch) for n in sorted(self._prints) for c, practice, ch in self._prints[n]]
+        clip_rows = [(n, c, practice, gid, ch) for n in sorted(self._clips) for c, practice, gid, ch in self._clips[n]]
         fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
         try:
             with os.fdopen(fd, "wb") as f:
-                np.savez(f, names=np.array([n for n, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _ in rows]),
-                         vecs=np.stack([c for _, c, _ in rows]) if rows else np.zeros((0, 1)), practice=np.array([x for _, _, x in rows], dtype=bool),
-                         clip_names=np.array([n for n, _, _, _ in clip_rows]),
-                         clip_vecs=np.stack([c for _, c, _, _ in clip_rows]) if clip_rows else np.zeros((0, 1)),
-                         clip_practice=np.array([x for _, _, x, _ in clip_rows], dtype=bool),
-                         clip_groups=np.array([g for _, _, _, g in clip_rows], dtype=np.int64))
+                np.savez(f, names=np.array([n for n, _, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _, _ in rows]),
+                         vecs=np.stack([c for _, c, _, _ in rows]) if rows else np.zeros((0, 1)),
+                         practice=np.array([x for _, _, x, _ in rows], dtype=bool),
+                         channels=np.array([ch.value for _, _, _, ch in rows]),
+                         clip_names=np.array([n for n, _, _, _, _ in clip_rows]),
+                         clip_vecs=np.stack([c for _, c, _, _, _ in clip_rows]) if clip_rows else np.zeros((0, 1)),
+                         clip_practice=np.array([x for _, _, x, _, _ in clip_rows], dtype=bool),
+                         clip_groups=np.array([g for _, _, _, g, _ in clip_rows], dtype=np.int64),
+                         clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]))
             os.replace(name, p)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -274,16 +386,18 @@ class ProfileStore:
         try:
             with np.load(Path(path).expanduser(), allow_pickle=False) as z:
                 practice = z["practice"] if "practice" in z.files else np.zeros(len(z["names"]), dtype=bool)
-                for n, r, v, x in zip(z["names"], z["roles"], z["vecs"], practice, strict=True):
+                channels = z["channels"] if "channels" in z.files else np.full(len(z["names"]), VoiceChannel.HOUSE.value)
+                for n, r, v, x, ch in zip(z["names"], z["roles"], z["vecs"], practice, channels, strict=True):
                     s.roles[str(n)] = Role(str(r))
-                    s._prints.setdefault(str(n), []).append((v, bool(x)))
+                    s._prints.setdefault(str(n), []).append((v, bool(x), VoiceChannel(str(ch))))
                 if "clip_names" in z.files and "clip_vecs" in z.files:
                     clip_practice = z["clip_practice"] if "clip_practice" in z.files else np.zeros(len(z["clip_names"]), dtype=bool)
                     clip_groups = z["clip_groups"] if "clip_groups" in z.files else np.zeros(len(z["clip_names"]), dtype=np.int64)
-                    for n, v, x, g in zip(z["clip_names"], z["clip_vecs"], clip_practice, clip_groups, strict=True):
+                    clip_channels = z["clip_channels"] if "clip_channels" in z.files else np.full(len(z["clip_names"]), VoiceChannel.HOUSE.value)
+                    for n, v, x, g, ch in zip(z["clip_names"], z["clip_vecs"], clip_practice, clip_groups, clip_channels, strict=True):
                         if str(n) in s._prints:
                             gid = int(g)
-                            s._clips.setdefault(str(n), []).append((v, bool(x), gid))
+                            s._clips.setdefault(str(n), []).append((v, bool(x), gid, VoiceChannel(str(ch))))
                             s._next_group = max(s._next_group, gid + 1)
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
@@ -302,17 +416,19 @@ def _best_own_score(e: np.ndarray, group_clips: list[np.ndarray], idx_in_group: 
     return max(cosine(c, e) for c in candidates)
 
 
-def _clip_confusion(store: ProfileStore, src: str, dst: str, policy: Policy) -> tuple[float, float]:
-    """Fraction of ``src``'s clips confused with ``dst`` (comparing own as best per-print, matching scoring),
+def _clip_confusion_groups(
+    src_groups: list[list[np.ndarray]],
+    src_prints: list[np.ndarray],
+    dst_prints: list[np.ndarray],
+    policy: Policy,
+) -> tuple[float, float]:
+    """Fraction of ``src_groups`` clips confused with ``dst_prints`` (comparing own as best per-print, matching scoring),
     and mean ``own - cross`` gap."""
-    groups = store.clip_groups_of(src)
-    dst_prints = store.prints_of(dst)
-    src_prints = store.prints_of(src)
-    group_means = [_unit(np.mean(g, axis=0)) for g in groups]
+    group_means = [_unit(np.mean(g, axis=0)) for g in src_groups]
     confused = 0
     total = 0
     gaps: list[float] = []
-    for gi, gclips in enumerate(groups):
+    for gi, gclips in enumerate(src_groups):
         other_means = [m for gj, m in enumerate(group_means) if gj != gi]
         for j, e in enumerate(gclips):
             cross = max(cosine(c, e) for c in dst_prints)
@@ -324,13 +440,29 @@ def _clip_confusion(store: ProfileStore, src: str, dst: str, policy: Policy) -> 
     return confused / max(1, total), float(np.mean(gaps))
 
 
-def _compare_voices(store: ProfileStore, a: str, b: str, policy: Policy, *, apart_min: float = COLLISION_APART_MIN,
-                    close_rate: float = COLLISION_CLOSE_RATE) -> VoiceCollision | None:
-    """Compare two voices across their stored clips per print/microphone. Returns None when apart."""
-    if a == b or not store.prints_of(a) or not store.prints_of(b):
-        return None
-    a_as_b, gap_a = _clip_confusion(store, a, b, policy)
-    b_as_a, gap_b = _clip_confusion(store, b, a, policy)
+def _clip_confusion(store: ProfileStore, src: str, dst: str, policy: Policy, *,
+                    channel: VoiceChannel = VoiceChannel.HOUSE) -> tuple[float, float]:
+    """Fraction of ``src``'s clips confused with ``dst`` (comparing own as best per-print, matching scoring),
+    and mean ``own - cross`` gap."""
+    return _clip_confusion_groups(
+        store.clip_groups_of(src, channel=channel),
+        store.prints_of(src, channel=channel),
+        store.prints_of(dst, channel=channel),
+        policy,
+    )
+
+
+def _collision_from_confusion(
+    a: str,
+    b: str,
+    a_as_b: float,
+    gap_a: float,
+    b_as_a: float,
+    gap_b: float,
+    *,
+    apart_min: float = COLLISION_APART_MIN,
+    close_rate: float = COLLISION_CLOSE_RATE,
+) -> VoiceCollision | None:
     min_gap = min(gap_a, gap_b)
     confusion = max(a_as_b, b_as_a)
     if confusion >= 0.5 or (confusion >= close_rate and min_gap < apart_min):
@@ -344,29 +476,64 @@ def _compare_voices(store: ProfileStore, a: str, b: str, policy: Policy, *, apar
     return VoiceCollision(first, second, kind, first_rate, second_rate, min_gap)
 
 
+def _compare_voices(store: ProfileStore, a: str, b: str, policy: Policy, *, apart_min: float = COLLISION_APART_MIN,
+                    close_rate: float = COLLISION_CLOSE_RATE, channel: VoiceChannel = VoiceChannel.HOUSE) -> VoiceCollision | None:
+    """Compare two voices across their stored clips per print/microphone on ``channel``. Returns None when apart."""
+    if a == b or not store.prints_of(a, channel=channel) or not store.prints_of(b, channel=channel):
+        return None
+    a_as_b, gap_a = _clip_confusion(store, a, b, policy, channel=channel)
+    b_as_a, gap_b = _clip_confusion(store, b, a, policy, channel=channel)
+    return _collision_from_confusion(a, b, a_as_b, gap_a, b_as_a, gap_b, apart_min=apart_min, close_rate=close_rate)
+
+
+def compare_for_check(
+    store: ProfileStore,
+    name: str,
+    other: str,
+    policy: Policy,
+    *,
+    apart_min: float = COLLISION_APART_MIN,
+    close_rate: float = COLLISION_CLOSE_RATE,
+    channel: VoiceChannel = VoiceChannel.HOUSE,
+) -> VoiceCollision | None:
+    """Compare newly enrolled ``name`` on ``channel`` against ``other`` (falling back to ``other``'s prints from the
+    other channel ONLY for enrollment collision checks, never recognition or rights)."""
+    if name == other:
+        return None
+    name_prints = store.prints_of(name, channel=channel)
+    other_rows, _ = store.prints_for_check(other, channel)
+    if not name_prints or not other_rows:
+        return None
+    other_prints = [c for c, _, _ in other_rows]
+    a_as_b, gap_a = _clip_confusion_groups(store.clip_groups_of(name, channel=channel), name_prints, other_prints, policy)
+    b_as_a, gap_b = _clip_confusion_groups(store.clip_groups_for_check(other, channel), other_prints, name_prints, policy)
+    return _collision_from_confusion(name, other, a_as_b, gap_a, b_as_a, gap_b, apart_min=apart_min, close_rate=close_rate)
+
+
 def find_collisions(store: ProfileStore, policy: Policy, *, names: Collection[str] | None = None,
-                    apart_min: float = COLLISION_APART_MIN) -> list[VoiceCollision]:
-    """All close or indistinguishable pairs in ``store`` (restricted to ``names`` when given)."""
-    chosen = sorted(n for n in store.roles if (names is None or n in names) and store.prints_of(n))
+                    apart_min: float = COLLISION_APART_MIN, channel: VoiceChannel = VoiceChannel.HOUSE) -> list[VoiceCollision]:
+    """All close or indistinguishable pairs in ``store`` on ``channel`` (restricted to ``names`` when given)."""
+    chosen = sorted(n for n in store.roles if (names is None or n in names) and store.prints_of(n, channel=channel))
     out: list[VoiceCollision] = []
     for i, a in enumerate(chosen):
         for b in chosen[i + 1:]:
-            if (col := _compare_voices(store, a, b, policy, apart_min=apart_min)) is not None:
+            if (col := _compare_voices(store, a, b, policy, apart_min=apart_min, channel=channel)) is not None:
                 out.append(col)
     out.sort(key=lambda c: (c.kind != "indistinguishable", -max(c.a_as_b, c.b_as_a), c.min_gap, c.a, c.b))
     return out
 
 
-def collisions_for(store: ProfileStore, name: str, policy: Policy, *, apart_min: float = COLLISION_APART_MIN) -> list[VoiceCollision]:
-    """All close or indistinguishable pairs involving ``name``."""
-    return [c for c in find_collisions(store, policy, apart_min=apart_min) if name in (c.a, c.b)]
+def collisions_for(store: ProfileStore, name: str, policy: Policy, *, apart_min: float = COLLISION_APART_MIN,
+                   channel: VoiceChannel = VoiceChannel.HOUSE) -> list[VoiceCollision]:
+    """All close or indistinguishable pairs involving ``name`` on ``channel``."""
+    return [c for c in find_collisions(store, policy, apart_min=apart_min, channel=channel) if name in (c.a, c.b)]
 
 
 def close_map(store: ProfileStore, policy: Policy, *, names: Collection[str] | None = None,
-              apart_min: float = COLLISION_APART_MIN) -> dict[str, list[str]]:
-    """Voice name -> sorted names of voices it is close to or indistinguishable from."""
+              apart_min: float = COLLISION_APART_MIN, channel: VoiceChannel = VoiceChannel.HOUSE) -> dict[str, list[str]]:
+    """Voice name -> sorted names of voices it is close to or indistinguishable from on ``channel``."""
     found: dict[str, set[str]] = {}
-    for c in find_collisions(store, policy, names=names, apart_min=apart_min):
+    for c in find_collisions(store, policy, names=names, apart_min=apart_min, channel=channel):
         found.setdefault(c.a, set()).add(c.b)
         found.setdefault(c.b, set()).add(c.a)
     return {n: sorted(others) for n, others in sorted(found.items())}

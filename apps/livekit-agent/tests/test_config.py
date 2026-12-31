@@ -334,3 +334,27 @@ def test_reply_word_limits_the_protocol_would_refuse_are_a_config_error(key, val
     ok = copy.deepcopy(raw)
     ok["agent"] = {**raw["agent"], key: 5 if value < 5 else 2000}
     assert parse_config(ok, ENV)  # the bounds themselves are accepted
+
+
+def test_wake_word_defaults_to_required_and_status_line_explains_how_to_change_it(raw):
+    from pathlib import Path
+
+    from livekit_agent.config import DEFAULT_WAKE_WORD, wake_word_status_line
+
+    cfg = parse_config(raw, ENV)
+    assert DEFAULT_WAKE_WORD == "required"
+    assert cfg.wake_word == "required"
+    assert cfg.wake_mode_for("!r:example.org") == "wake_word"
+    line = wake_word_status_line(cfg)
+    assert "required" in line and "[agent] wake_word" in line and "off" in line
+
+    room_line = wake_word_status_line(cfg, room="!r:example.org")
+    assert "!r:example.org" in room_line and "required" in room_line and "[agent] wake_word" in room_line
+
+    raw_off = {**raw, "agent": {**raw["agent"], "wake_word": "off"}}
+    cfg_off = parse_config(raw_off, ENV)
+    assert cfg_off.wake_word == "off" and cfg_off.wake_mode_for("!r:example.org") == "always"
+    assert "off" in wake_word_status_line(cfg_off)
+
+    ex = Path(__file__).resolve().parents[1] / "config.example.toml"
+    assert load_config(ex, ENV).wake_word == "required"

@@ -4,7 +4,6 @@ skills: [wake, people, media, lights, latency, recording]
 when: "2027-03-05T20:00:00"
 room: kitchen
 satellites: [room_speaker, computer, matrix_call]
-known_issue: "Combined evening exercises every gap that broke between parts on a real evening."
 
 settings:
   room_kind: shared

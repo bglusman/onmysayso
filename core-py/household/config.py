@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from onmysayso_books.shelf import ShelfConfig, parse_shelf
 from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
@@ -526,6 +527,7 @@ class MediaSettings:
     config: MediaConfig
     audiobookshelf: AudiobookshelfConfig | None = None
     spotify: SpotifyConfig | None = None
+    ebooks: ShelfConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -534,7 +536,7 @@ class RecipesConfig:
     file: Path | None = None  # household file, looked in first
 
 
-_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases", "tv"})
+_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "ebooks", "aliases", "tv"})
 
 
 def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | None:
@@ -597,7 +599,7 @@ def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | Non
         tv=parse_tv(raw.get("tv")),
         **kwargs,
     )
-    return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify)
+    return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify, ebooks=parse_shelf(raw.get("ebooks")))
 
 
 def _parse_recipes(raw: Any) -> RecipesConfig | None:

@@ -2417,14 +2417,15 @@ def test_stop_after_an_unfinished_sentence_ends_the_conversation_and_the_sentenc
     assert not gate.window_open(ADULT.identity)
 
 
-@pytest.mark.parametrize("anew", ["Never mind.", "Stop.", "Librarian, what time is it?"])
-def test_a_dismissal_or_the_wake_phrase_is_never_joined(anew):
-    assert trailing(["Turn off all the", anew], in_turn(0.05, 0.2)) == [anew]
+@pytest.mark.parametrize(("anew", "asked"), [("Never mind.", "Never mind."), ("Stop.", "Stop."), ("Librarian, what time is it?", "what time is it?")])
+def test_a_dismissal_or_the_wake_phrase_is_never_joined(anew, asked):
+    """In "always" mode the wake phrase is taken off before the brain is asked: "SaySo, what time is it" is no question to SaySo."""
+    assert trailing(["Turn off all the", anew], in_turn(0.05, 0.2)) == [asked]
 
 
 def test_a_restart_with_the_wake_phrase_waits_for_its_own_rest():
     assert trailing(["Turn on the", "Librarian, turn off the", "kitchen light."], in_turn(0.05, 0.05, 0.2)) == [
-        "Librarian, turn off the kitchen light."]
+        "turn off the kitchen light."]
 
 
 def test_noise_between_the_halves_does_not_end_the_wait():
