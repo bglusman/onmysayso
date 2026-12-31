@@ -280,6 +280,21 @@ const RUN = {
     const first = sheet(); await agree(); await until(() => sheet() && sheet() !== first, "a second question"); const says = sheet().querySelector("[role=alert]").textContent; await agree(); await sleep(5); await quiet();
     return { says, done: find("#toasts").textContent };
   },
+  /** A success during the recovery debounce keeps the offline warning until the page is redrawn. */
+  async debounce() {
+    await open(`/people/${args.name}`);
+    EventSource.last.onerror(); EventSource.last.onopen(); await quiet(); // sets drawn = now
+    const f = globalThis.fetch;
+    globalThis.fetch = async () => { throw new TypeError("no line"); };
+    EventSource.last.dispatchEvent(Object.assign(new Event("change"), { data: "{}" }));
+    await until(() => !find(".offline").hidden, "offline warning");
+    globalThis.fetch = f;
+    EventSource.last.onopen(); // succeeds during the debounce window without redrawing
+    const during = { banner: !find(".offline").hidden };
+    await until(() => find(".offline").hidden, "warning cleared after debounce");
+    await quiet();
+    return { during, after: { banner: !find(".offline").hidden } };
+  },
   /** One of the reads of a screen never arrives, and the others do. How often is it all asked again? */
   async part() {
     await open("/privacy"); const f = globalThis.fetch; let asked = 0;

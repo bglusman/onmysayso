@@ -84,16 +84,26 @@ class Line:
                 threading.Thread(target=self._carry, args=(there, here, quiet, False), daemon=True).start()
 
     def _carry(self, a: socket.socket, b: socket.socket, quiet: threading.Event, asks: bool) -> None:
+        tail, answer = b"", b"HTTP/1.1 200"
         with contextlib.suppress(OSError):
             while data := a.recv(65536):
-                if asks and self.swallow and self.swallow.encode() in data:
-                    self.swallow = ""
-                    quiet.set()
+                seen = tail + data
+                if asks and self.swallow:
+                    wanted = self.swallow.encode()
+                    if wanted in seen:
+                        self.swallow = ""
+                        quiet.set()
+                        tail = b""
+                    else:
+                        tail = seen[-(len(wanted) - 1):] if len(wanted) > 1 else b""
                 if asks or not quiet.is_set():
                     b.sendall(data)
-                elif b"HTTP/1.1 200" in data:  # it was done, and nobody hears of it
+                elif answer in seen:  # it was done, and nobody hears of it
                     self.cut()
                     self.swallowed.set()
+                    tail = b""
+                else:
+                    tail = seen[-(len(answer) - 1):]
         for s in (a, b):
             with contextlib.suppress(OSError):
                 s.shutdown(socket.SHUT_RDWR)

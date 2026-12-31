@@ -42,7 +42,8 @@ from outside. `live.py` names what the core cannot tell or do yet (`GAPS`), and 
 ## Tried in a browser
 
 `tests/browser` uses the page from start to end, in a real browser and against the real server with a made-up household on the disk: what people do, what
-once went wrong, and every screen and sheet for the keyboard and for axe-core (WCAG 2.2 A and AA). CI runs it in Chromium, Firefox and WebKit.
+once went wrong, and every screen and sheet for the keyboard and for axe-core (WCAG 2.2 A and AA). CI runs the core flows (marked `everywhere`) in
+Chromium, Firefox and WebKit, and the full screen-and-sheet accessibility sweep in Chromium.
 
 ```
 uv sync --package household-admin --group browser && uv run --no-sync playwright install chromium

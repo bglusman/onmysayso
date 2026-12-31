@@ -17,7 +17,6 @@ function lost() {
 }
 
 function here() {
-  listeners.offline(false);
   // One read that never arrives beside others that do would make this go round as fast as the line can: not sooner than the next asking.
   if (missed && performance.now() - drawn < ASK_EVERY_MS - 100) {
     asking ||= setInterval(ask, ASK_EVERY_MS);
@@ -30,6 +29,7 @@ function here() {
     drawn = performance.now();
     listeners.back();
   }
+  listeners.offline(false);
 }
 
 export class Refused extends Error {

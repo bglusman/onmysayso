@@ -78,6 +78,9 @@ def _app(me: Visitor) -> Locator:
 OPENS: dict[str, Callable[[Visitor], Locator]] = {
     "a model": _chat, "an app": _app, "a right": lambda me: me.go("/people/Maya").page.get_by_role("switch", name=re.compile("^Open locks")),
     "unknown voices": lambda me: me.go("/rooms/kitchen-speaker").page.locator("label", has=me.key("unknown adult")), "goodbye": lambda me: me.go("/people/Theo").key("remove")}
+QUESTIONS = {
+    "a model": "Chat model: another-model", "an app": "Let this app in?", "a right": "Maya may open locks, garage doors and blinds",
+    "unknown voices": "Unknown voices at Kitchen may do as much as an adult", "goodbye": "Remove Theo"}
 
 
 @pytest.mark.parametrize("what", OPENS)
@@ -89,7 +92,17 @@ def test_a_double_tap_on_what_opens_a_question_does_not_answer_it(house: House, 
         for gap in ((150, 300) if at == 0.5 else (250,)):
             target = OPENS[what](me)
             target.evaluate("(e, at) => { const b = e.getBoundingClientRect(); scrollBy({ top: b.y + b.height / 2 - innerHeight * at, behavior: 'instant' }); }", at)
-            me.twice(target, gap)
+            me.page.evaluate("""() => {
+              window.__seenQuestions = [];
+              const seen = () => document.querySelectorAll('dialog[open] h2').forEach((h) => window.__seenQuestions.push(h.textContent));
+              window.__watchQuestion = new MutationObserver(seen);
+              window.__watchQuestion.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'], characterData: true });
+            }""")
+            try:
+                me.twice(target, gap)
+                me.until(lambda: any(QUESTIONS[what] in q for q in me.page.evaluate("() => window.__seenQuestions")), f"the question {QUESTIONS[what]!r} opens")
+            finally:
+                me.page.evaluate("() => window.__watchQuestion.disconnect()")
             assert settled(me) and me.yeses == 0 and house.files() == so
             if me.sheet.count():
                 me.page.keyboard.press("Escape")

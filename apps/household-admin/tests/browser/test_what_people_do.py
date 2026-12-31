@@ -45,14 +45,16 @@ def program(folder: Path, port: int, out: Path, *more: str) -> Iterator[Callable
 # ------------------------------------------------------------------ getting in
 
 @pytest.mark.everywhere
+@pytest.mark.no_trace
 def test_the_first_start_and_a_forgotten_password(visit: Visit, tmp_path: Path) -> None:
     folder, port, code = household(tmp_path), closed_port(), r"One-time code: (\S+)"
     me = visit(f"http://127.0.0.1:{port}")
     with program(folder, port, tmp_path / "terminal-1") as terminal:
-        me.come("/#code=" + terminal(code))
+        first = terminal(code)
+        me.come("/#code=" + first)
         fields = me.page.locator("input[type=password]")
         expect(fields).to_have_count(2)
-        assert "code" not in me.page.url  # it does not stay in the address
+        assert "code" not in me.page.url and first.lower() not in me.page.url.lower(), "the one-time code stayed in the address"
         fields.nth(0).fill(PASSWORD)
         fields.nth(1).fill("something else")
         me.button("Set the password").click()
@@ -164,6 +166,7 @@ def test_somebody_new_who_may_more_and_then_less(house: House, visit: Visit, tmp
     assert house.person("Robin") is None and before.keys() == house.files().keys()
 
 
+@pytest.mark.no_trace
 def test_a_new_satellite_gets_its_key_with_a_code(house: House, visit: Visit, tmp_path: Path) -> None:
     me = visit(house.address).come("/rooms/new", house.key())
     me.button("Go on").click()
@@ -290,6 +293,7 @@ def test_the_switches_of_privacy(house: House, visit: Visit, tmp_path: Path) -> 
     starts_like(house, tmp_path)
 
 
+@pytest.mark.no_trace
 def test_a_key_is_never_shown_again(house: House, visit: Visit, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     secret = "sk-made-up-4c1f9e77aa02"
@@ -315,6 +319,7 @@ def test_a_key_is_never_shown_again(house: House, visit: Visit, caplog: pytest.L
     assert not any(secret in t for t in texts)
 
 
+@pytest.mark.no_trace
 def test_an_app_comes_in_and_is_shut_out(house: House, visit: Visit) -> None:
     me = visit(house.address, size=PHONE).come("/settings", house.key())
     me.button("Let an app in").click()

@@ -174,6 +174,12 @@ def test_a_read_that_never_arrives_is_not_asked_for_without_a_pause(served: Serv
     assert 2 <= got["asked"] <= 2 * (got["ms"] // 2900 + 1)  # it goes on trying, about every three seconds
 
 
+def test_offline_warning_stays_during_recovery_debounce(served: Served) -> None:
+    got = run(served, "debounce", name="Theo")
+    assert got["during"] == {"banner": True}
+    assert got["after"] == {"banner": False}
+
+
 def test_a_new_drawing_keeps_what_was_typed_and_opened_and_opens_nothing_else(served: Served) -> None:
     got = run(served, "again")
     assert got["new_drawing"] and got["texts"] == ["Bedroom lamp", "bedroom", "x.local"]

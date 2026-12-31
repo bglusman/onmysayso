@@ -26,10 +26,12 @@ STEP = """() => {
   const light = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }; return .2126 * f(r) + .7152 * f(g) + .0722 * f(b); };
   const behind = (x) => { for (; x; x = x.parentElement) { const c = parse(getComputedStyle(x).backgroundColor); if (c.a > .5) return c.rgb; } return [255, 255, 255]; };
   const option = e.closest(".option"), ring = option && getComputedStyle(option).outlineStyle !== "none" ? option : e, s = getComputedStyle(ring);
-  const a = light(parse(s.outlineColor).rgb), b = light(behind(parseFloat(s.outlineOffset) < 0 ? ring : ring.parentElement)), box = ring.getBoundingClientRect();
+  const over = (fg, bg) => fg.rgb.map((v, i) => v * fg.a + bg[i] * (1 - fg.a));
+  const fg = parse(s.outlineColor), bg = behind(parseFloat(s.outlineOffset) < 0 ? ring : ring.parentElement);
+  const a = light(over(fg, bg)), b = light(bg), box = ring.getBoundingClientRect();
   const seen = [[.5, .5], [.05, .1], [.95, .1], [.05, .9], [.95, .9]].some(([x, y]) => { const hit = document.elementFromPoint(box.left + box.width * x, box.top + box.height * y); return hit && (ring.contains(hit) || hit.contains(ring)); });
   const again = "walked" in e.dataset; e.dataset.walked = "";
-  return { again, name: (e.getAttribute("aria-label") || e.textContent || e.dataset.key || e.tagName).trim().slice(0, 50), ring: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 2 && (Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 3, seen };
+  return { again, name: (e.getAttribute("aria-label") || e.textContent || e.dataset.key || e.tagName).trim().slice(0, 50), ring: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 2 && fg.a > 0 && (Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 3, seen };
 }"""
 MISSED = """() => [...document.querySelectorAll("a[href],button,input,select,textarea,summary")].filter((e) => e.checkVisibility() && !e.disabled && !("walked" in e.dataset) && e.tabIndex >= 0
   && !e.closest("dialog:not([open])") && !(document.querySelector("dialog[open]") && !e.closest("dialog")) && !(e.type === "radio" && !e.checked)).map((e) => (e.getAttribute("aria-label") || e.textContent || e.tagName).trim().slice(0, 50))"""
@@ -112,4 +114,6 @@ def test_what_is_wrong_would_be_found(house: House, visit: Visit) -> None:
     me.page.evaluate("""() => { const s = new CSSStyleSheet(); s.replaceSync('.switch-words { display: none !important } .btn:focus-visible { outline: none !important }'); document.adoptedStyleSheets = [s];
       document.querySelector('main select, main summary').tabIndex = -1; }""")
     assert any(f.startswith("button-name") for f in found_by_axe(me, Axe()))
+    assert any(f.startswith("its focus cannot be seen") for f in walk(me))
+    me.page.evaluate("() => { const s = new CSSStyleSheet(); s.replaceSync('.btn:focus-visible { outline: 3px solid rgba(0, 0, 0, 0) !important }'); document.adoptedStyleSheets = [s]; }")
     assert any(f.startswith("its focus cannot be seen") for f in walk(me))

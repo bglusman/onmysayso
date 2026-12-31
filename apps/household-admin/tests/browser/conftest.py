@@ -6,6 +6,7 @@ be there: nothing is skipped. After a failure there is a trace in ``ADMIN_BROWSE
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import socket
@@ -47,6 +48,7 @@ def pytest_pycollect_makemodule(module_path: Path, parent: pytest.Collector) -> 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "everywhere: in every browser that is asked for or installed, and not only in Chromium.")
+    config.addinivalue_line("markers", "no_trace: do not record Playwright traces (for tests that display or send tokens, one-time codes or keys).")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -97,7 +99,8 @@ FAILED = pytest.StashKey[bool]()
 @pytest.fixture(autouse=True)
 def only_this_machine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The server runs in this process: whatever it wants from anywhere else is refused, and the test fails."""
-    here, asked, look_up, connect = {"127.0.0.1", "::1", "localhost", None, ""}, list[str](), socket.getaddrinfo, socket.socket.connect
+    here, asked, look_up = {"127.0.0.1", "::1", "localhost", None, ""}, list[str](), socket.getaddrinfo
+    connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
 
     def look(host: Any, *a: Any, **k: Any) -> Any:
         name = host.decode() if isinstance(host, bytes) else host
@@ -106,13 +109,24 @@ def only_this_machine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             raise socket.gaierror(8, "not from a test")
         return look_up(host, *a, **k)
 
-    def to(self: socket.socket, address: Any) -> None:
+    def refuse(address: Any) -> bool:
         if isinstance(address, tuple) and address[0] not in here:
             asked.append(str(address[0]))
+            return True
+        return False
+
+    def to(self: socket.socket, address: Any) -> None:
+        if refuse(address):
             raise OSError("not from a test")
         connect(self, address)
+
+    def to_ex(self: socket.socket, address: Any) -> int:
+        if refuse(address):
+            return errno.EACCES
+        return connect_ex(self, address)
     monkeypatch.setattr(socket, "getaddrinfo", look)
     monkeypatch.setattr(socket.socket, "connect", to)
+    monkeypatch.setattr(socket.socket, "connect_ex", to_ex)
     yield
     assert asked == [], "the server wanted something from another machine"
 
@@ -141,22 +155,27 @@ def house(houses: Callable[..., Any]) -> Any:
 def visit(browser: Any, kind: str, request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., Any]]:
     """Somebody comes with a browser of their own. ``size``: of the window; a phone has a touch screen."""
     from browser_rig import DESKTOP, Visitor
-    came = list[Visitor]()
+    came = list[tuple[Visitor, bool]]()
+    no_trace = request.node.get_closest_marker("no_trace") is not None
 
-    def come(address: str, *, size: tuple[int, int] = DESKTOP, **more: Any) -> Visitor:
+    def come(address: str, *, size: tuple[int, int] = DESKTOP, trace: bool = True, **more: Any) -> Visitor:
         phone = {"has_touch": True, **({} if kind == "firefox" else {"is_mobile": True})} if size[0] < 700 else {}
         context = browser.new_context(viewport={"width": size[0], "height": size[1]}, reduced_motion="reduce", locale="en-GB", **{**phone, **more})
-        context.tracing.start(screenshots=True, snapshots=True)
-        came.append(Visitor(context, address))
-        return came[-1]
+        traced = trace and not no_trace
+        if traced:
+            context.tracing.start(screenshots=True, snapshots=True)
+        visitor = Visitor(context, address)
+        came.append((visitor, traced))
+        return visitor
     yield come
     failed = request.node.stash.get(FAILED, True)
-    wrong = [w for v in came for w in v.wrong]
+    wrong = [w for v, _ in came for w in v.wrong]
     keep = Path(os.environ.get("ADMIN_BROWSER_TRACES") or tmp_path)
-    for n, v in enumerate(came):
-        name = keep / f"{re.sub(r'[^a-z0-9]+', '-', request.node.name.lower())[:90]}-{n}.zip"
-        v.context.tracing.stop(**({"path": name} if failed or wrong else {}))
-        if failed or wrong:
-            print(f"trace: {name}")
+    for n, (v, traced) in enumerate(came):
+        if traced:
+            name = keep / f"{re.sub(r'[^a-z0-9]+', '-', request.node.name.lower())[:90]}-{n}.zip"
+            v.context.tracing.stop(**({"path": name} if failed or wrong else {}))
+            if failed or wrong:
+                print(f"trace: {name}")
         v.context.close()
     assert failed or wrong == []
