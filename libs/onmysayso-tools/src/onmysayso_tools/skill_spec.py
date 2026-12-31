@@ -147,10 +147,9 @@ def who_may_default(
 def leaves_house_text(egress: bool, note: str = "") -> str:
     """Derive the plain-language egress summary from ``egress`` and an optional sentence."""
     clean = note.strip()
-    if not egress:
-        base = "No extra data sent by this ability."
-        return f"{base} {clean}".strip() if clean else base
-    return clean or "Data may leave the house."
+    if clean:
+        return clean
+    return "Data may leave the house." if egress else "No extra data sent by this ability."
 
 
 class SkillStatus(enum.Enum):

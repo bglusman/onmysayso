@@ -67,6 +67,9 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "ha.token_env": "Name of the Home Assistant key",
     "media": "Music", "media.music.backend": "Music service", "media.speakers.*": "Speaker of the {0}", "media.default_room": "Usual room for music",
     "media.max_volume": "Loudest volume, in percent", "recipes": "Recipes", "recipes.enabled": "Recipes", "programs": "Several steps in one go",
+    "weather": "Weather", "weather.source": "Where weather forecasts come from",
+    "weather.units": "Units of the online weather", "weather.place": "Weather place", "weather.place.name": "Name of the weather place",
+    "weather.place.latitude": "Latitude (sent rounded to 1 decimal)", "weather.place.longitude": "Longitude (sent rounded to 1 decimal)",
     "questions_allow_children": "Children may play the question game",
     "debug.save_requests": "Record of requests", "debug.keep_days": "Days the record is kept", "debug.save_everyone": "Record guests and unknown voices too",
     "policy.dir": "Folder of the scripts", "policy.decisions.*": "Rule “{0}”", "policy.decisions.*.file": "Script of the rule “{0}”",
@@ -86,6 +89,7 @@ _VALUES: dict[str, str] = {
     "shared": "shared, everybody is a guest", "private": "private", "careful": "careful", "button": "only the button", "off": "off",
     "gemini-decision-2": "online (opencode.ai)", "local": "at home", "auto": "automatic", "all_but_high_harm": "everything but the sensitive things",
     "all": "everything", "music_assistant": "Music Assistant", "acoustic": "yes", "transcript": "yes, by writing down everything it hears",
+    "home_assistant": "Home Assistant", "open_meteo": "Open-Meteo (online)", "metric": "Celsius and kilometres", "imperial": "Fahrenheit and miles",
     **{k: v for k, v in ROLES.items() if k in ("adult", "teen", "child")}, "unknown": "as little as possible", "restricted": "as little as possible",
 }
 
@@ -269,6 +273,11 @@ def _goes_out(cfg: HouseholdConfig) -> dict[str, str]:
         out["music"] = "The names of songs people ask for go to the services set up in Music Assistant."
     if cfg.recipes is not None:
         out["recipes"] = "The names of dishes people ask for go to TheMealDB."
+    if cfg.weather.source in ("auto", "open_meteo") and cfg.weather.place is not None:
+        out["weather"] = (
+            "Coordinates rounded to one decimal (about 10 km), forecast days and units go to "
+            "api.open-meteo.com for weather (never who asked or the words, and never on private turns)."
+        )
     for s in cfg.mcp.servers if cfg.mcp else ():
         for t in s.tools:
             who = f"{t.users.who.value} {sorted(t.users.people)}"

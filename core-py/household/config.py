@@ -69,6 +69,7 @@ _PROGRAMS_KEYS = frozenset({
     "background_per_person",
 })
 _BOOKS_KEYS = frozenset({"url", "user", "password_env"})
+_WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
 DEFAULT_FOREGROUND_S = 4.0
@@ -324,13 +325,13 @@ class CoreAnnounceConfig:
 
 @dataclass(frozen=True)
 class ProgramsConfig:
-    """Validated core ``programs`` section (sandboxed Lua program execution limits)."""
+    """Validated core sandboxed Lua execution limits."""
 
     max_runtime_s: float = DEFAULT_LIMITS.max_runtime_s
     max_tool_calls: int = DEFAULT_LIMITS.max_tool_calls
     max_sleep_s: float = DEFAULT_LIMITS.max_sleep_s
     max_instructions: int = DEFAULT_LIMITS.max_instructions
-    foreground_s: float = DEFAULT_FOREGROUND_S  # a program that takes longer goes on after the turn ...
+    foreground_s: float = DEFAULT_FOREGROUND_S  # one that takes longer goes on after the turn ...
     background_s: float = DEFAULT_BACKGROUND_S  # ... for at most this long in all, its sleeps included; 0: it ends with the turn
     background_per_person: int = DEFAULT_PER_PERSON
 
@@ -353,7 +354,7 @@ class ProgramsConfig:
         )
 
     def background_limits(self) -> ProgramLimits | None:
-        """For a program that may go on after its turn, its time within the turn included; None: none may."""
+        """For one that may go on after its turn, its time within the turn included; None: none may."""
         if self.background_s == 0:
             return None
         return replace(self.to_limits(), max_runtime_s=self.background_s, max_sleep_s=self.background_s)
@@ -520,7 +521,7 @@ class SpotifyConfig:
 
 @dataclass(frozen=True)
 class MediaSettings:
-    """Validated core ``media`` section: which speaker is which room, which music backend, optional audiobooks."""
+    """Validated speaker, room, music backend, and optional audio settings."""
 
     config: MediaConfig
     audiobookshelf: AudiobookshelfConfig | None = None
@@ -530,7 +531,7 @@ class MediaSettings:
 @dataclass(frozen=True)
 class RecipesConfig:
     api_key: str = field(default="1", repr=False)  # TheMealDB's published test key
-    file: Path | None = None  # the household's own recipes, looked in first
+    file: Path | None = None  # household file, looked in first
 
 
 _MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases", "tv"})
@@ -760,6 +761,79 @@ def _parse_gathering(raw: Any) -> GatheringConfig:
 
 
 @dataclass(frozen=True)
+class WeatherPlace:
+    """Household place for Open-Meteo (coordinates sent rounded to one decimal, ~10 km)."""
+
+    name: str
+    latitude: float
+    longitude: float
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    """Validated forecast source settings (default: ``auto``, no place)."""
+
+    source: str = "auto"
+    place: WeatherPlace | None = None
+    units: str = "metric"  # of Open-Meteo; Home Assistant answers in its own
+
+    def startup_note(self, *, ha_ready: bool) -> str | None:
+        if self.source == "off":
+            return "forecast: off (source is 'off')"
+        if self.source == "open_meteo" and self.place is None:
+            return "forecast: open_meteo selected but place is not set; nothing will leave the house"
+        if self.source == "auto" and not ha_ready and self.place is None:
+            return "forecast: no Home Assistant token and no place set"
+        return None
+
+    def as_dict(self) -> dict[str, Any]:
+        place = None if self.place is None else {
+            "name": self.place.name, "latitude": self.place.latitude, "longitude": self.place.longitude,
+        }
+        return {"source": self.source, "place": place, "units": self.units}
+
+
+def _coord(value: Any, name: str, bound: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number in {-bound:g}..{bound:g}")
+    out = float(value)
+    if not (math.isfinite(out) and -bound <= out <= bound):
+        raise ValueError(f"{name} must be finite and in {-bound:g}..{bound:g}")
+    return out
+
+
+def _parse_weather(raw: Any) -> WeatherConfig:
+    if raw is None:
+        return WeatherConfig()
+    where = "weather"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be an object")
+    if extra := set(raw) - _WEATHER_KEYS:
+        raise ValueError(f"unknown {where} config key(s): {sorted(extra)}")
+    sources = ("auto", "home_assistant", "open_meteo", "off")
+    source = raw.get("source", "auto")
+    if not isinstance(source, str) or source not in sources:
+        raise ValueError(f"{where}.source must be one of {sources}")
+    units = raw.get("units", "metric")
+    if units not in ("metric", "imperial"):
+        raise ValueError(f"{where}.units must be 'metric' or 'imperial'")
+    place_raw = raw.get("place")
+    if place_raw is None:
+        return WeatherConfig(source=source, units=units)
+    pwhere = f"{where}.place"
+    if not isinstance(place_raw, dict):
+        raise ValueError(f"{pwhere} must be an object with name, latitude and longitude")
+    if extra := set(place_raw) - {"name", "latitude", "longitude"}:
+        raise ValueError(f"unknown {pwhere} key(s): {sorted(extra)}")
+    name = place_raw.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+        raise ValueError(f"{pwhere}.name must be a non-empty string of at most 100 characters")
+    lat = _coord(place_raw.get("latitude"), f"{pwhere}.latitude", 90.0)
+    lon = _coord(place_raw.get("longitude"), f"{pwhere}.longitude", 180.0)
+    return WeatherConfig(source=source, place=WeatherPlace(name=name.strip(), latitude=lat, longitude=lon), units=units)
+
+
+@dataclass(frozen=True)
 class BooksConfig:
     """Validated core ``books`` section for Booklore access (off when omitted)."""
 
@@ -788,14 +862,15 @@ class HouseholdConfig:
     language: str | None = "English"  # the language of every reply; None = answer in the language of the question
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     questions_judge: str = "local"
-    questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
+    questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     gathering: GatheringConfig = field(default_factory=GatheringConfig)
-    media: MediaSettings | None = None  # speaker media tool; None = not offered
-    recipes: RecipesConfig | None = None  # recipe tool; None = not offered
+    media: MediaSettings | None = None  # speaker tool; None = not offered
+    recipes: RecipesConfig | None = None  # None = not offered
+    weather: WeatherConfig = field(default_factory=lambda: WeatherConfig())
     mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
     timezone: str | None = None  # IANA timezone for alarms and reminders; None = system local timezone
@@ -1184,6 +1259,7 @@ def parse_config(
     books = _parse_books(raw.get("books"), environ=env)
     media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
+    weather = _parse_weather(raw.get("weather"))
     decisions = _parse_decisions(raw.get("decisions"), environ=env)
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
@@ -1317,6 +1393,7 @@ def parse_config(
         programs=programs,
         media=media,
         recipes=recipes,
+        weather=weather,
         mcp=mcp,
         wait_line_after_s=wait_line_after_s,
         language=language,
