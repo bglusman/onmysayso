@@ -68,7 +68,7 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "media": "Music", "media.music.backend": "Music service", "media.speakers.*": "Speaker of the {0}", "media.default_room": "Usual room for music",
     "media.max_volume": "Loudest volume, in percent", "recipes": "Recipes", "recipes.enabled": "Recipes", "programs": "Several steps in one go",
     "weather": "Weather", "weather.source": "Where weather forecasts come from",
-    "weather.place": "Weather place", "weather.place.name": "Name of the weather place",
+    "weather.units": "Units of the online weather", "weather.place": "Weather place", "weather.place.name": "Name of the weather place",
     "weather.place.latitude": "Latitude (sent rounded to 1 decimal)", "weather.place.longitude": "Longitude (sent rounded to 1 decimal)",
     "questions_allow_children": "Children may play the question game",
     "debug.save_requests": "Record of requests", "debug.keep_days": "Days the record is kept", "debug.save_everyone": "Record guests and unknown voices too",
@@ -89,7 +89,7 @@ _VALUES: dict[str, str] = {
     "shared": "shared, everybody is a guest", "private": "private", "careful": "careful", "button": "only the button", "off": "off",
     "gemini-decision-2": "online (opencode.ai)", "local": "at home", "auto": "automatic", "all_but_high_harm": "everything but the sensitive things",
     "all": "everything", "music_assistant": "Music Assistant", "acoustic": "yes", "transcript": "yes, by writing down everything it hears",
-    "home_assistant": "Home Assistant", "open_meteo": "Open-Meteo (online)",
+    "home_assistant": "Home Assistant", "open_meteo": "Open-Meteo (online)", "metric": "Celsius and kilometres", "imperial": "Fahrenheit and miles",
     **{k: v for k, v in ROLES.items() if k in ("adult", "teen", "child")}, "unknown": "as little as possible", "restricted": "as little as possible",
 }
 

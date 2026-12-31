@@ -83,7 +83,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
     "media.tv.*": frozenset({"player", "input_sensor"}),
     "books": frozenset({"url", "user", "password_env"}),
     "recipes": frozenset({"enabled", "backend", "api_key", "file"}),
-    "weather": frozenset({"source", "place"}),
+    "weather": frozenset({"source", "place", "units"}),
     "weather.place": frozenset({"name", "latitude", "longitude"}),
     "policy": frozenset({"dir", "decisions"}),
     "policy.decisions.*": frozenset({"engine", "file", "delegates"}),

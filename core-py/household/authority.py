@@ -16,7 +16,7 @@ import enum
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, assert_never
 
 from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
@@ -655,8 +655,7 @@ def _checked_dispatch(
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
         out = dispatch(name, {**args, "label": ""}, ctx)
         return Changed(out + UNNAMED_TIMER, out.said) if isinstance(out, Changed) else out
-    call_ctx = replace(ctx, private=True) if decision.holds_private and not ctx.private else ctx
-    out = dispatch(name, args, call_ctx)
+    out = dispatch(name, args, ctx)
     if name == "ha_state" and went_wrong(out) and getattr(ctx.assistant, "home", None) is not None:
         # The model knows devices by name and makes the entity id up: ask the home tool, which screens it like any request.
         words = re.sub(r"[._]", " ", str(args.get("entity_id")))

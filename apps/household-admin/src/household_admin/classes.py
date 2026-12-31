@@ -145,7 +145,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "weather.source": open_(along("off", "home_assistant", "auto", "open_meteo"),
                             "Weather forecasts may use Open-Meteo (sending coordinates rounded to one decimal, days and units — never who asked or the words, and never on private turns).",
                             default="auto"),
-    "weather.place": N,
+    "weather.place": N, "weather.units": N,
     "weather.place.name": N,
     "weather.place.latitude": open_(set_to_something, "Rounded latitude (one decimal, about 10 km) may be sent to Open-Meteo for weather forecasts."),
     "weather.place.longitude": open_(set_to_something, "Rounded longitude (one decimal, about 10 km) may be sent to Open-Meteo for weather forecasts."),

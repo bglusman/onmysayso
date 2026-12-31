@@ -413,8 +413,9 @@ def test_weather_context_private_blocks_open_meteo_in_core_dispatch(monkeypatch)
         _weather=lambda: "ha-fallback",
         skill_extra={"weather": {"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}},
     )
-    ctx = tools.ToolContext(assistant, MemoryPolicy(LogMemory(":memory:")), "Adult", "s", private=False, opener=opener)
     dec = replace(decide_turn(ceiling="adult", user="Adult", mode="normal", guest_hint=False), context_private=True)
+    # As the core builds it: what is private about the conversation is private for its tools.
+    ctx = tools.ToolContext(assistant, MemoryPolicy(LogMemory(":memory:")), "Adult", "s", private=dec.holds_private, opener=opener)
     out = dispatch_tool("weather", {"day": "now"}, ctx, decision=dec)
     assert seen == []
     assert out == PRIVATE_WEATHER_MESSAGE

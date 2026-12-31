@@ -548,7 +548,7 @@ def test_admin_destinations_and_apply_known_keys() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert "weather" in mod.KNOWN_KEYS[""]
-    assert mod.KNOWN_KEYS["weather"] == frozenset({"source", "place"})
+    assert mod.KNOWN_KEYS["weather"] == frozenset({"source", "place", "units"})
     assert mod.KNOWN_KEYS["weather.place"] == frozenset({"name", "latitude", "longitude"})
     mod._check_keys({"weather": {"source": "open_meteo", "place": {"name": "Boston", "latitude": 42.4, "longitude": -71.1}}})
     with pytest.raises(mod.ApplyError, match="unknown key"):
@@ -848,3 +848,16 @@ def test_fallback_failure_logs_sanitized_reason_without_coordinates(caplog: pyte
     assert "Open-Meteo took too long to answer" in joined
     assert "42.3601" not in joined and "-71.0589" not in joined and "42.4" not in joined and "-71.1" not in joined
     assert "api.open-meteo.com" not in joined
+
+
+def test_units_of_the_household_are_asked_for_and_checked() -> None:
+    from household.config import _parse_weather
+
+    boston = {"name": "Boston", "latitude": 42.3601, "longitude": -71.0589}
+    for units, wanted in (("imperial", ("temperature_unit=fahrenheit", "wind_speed_unit=mph")), ("metric", ("temperature_unit=celsius", "wind_speed_unit=kmh"))):
+        opener = _Opener(_open_meteo_json())
+        weather = _parse_weather({"source": "open_meteo", "place": boston, "units": units}).as_dict()
+        dispatch("weather", {"day": "now"}, _ctx(ha=HaClient(token=None, url="http://127.0.0.1:9"), weather_cfg=weather, opener=opener))
+        assert len(opener.urls) == 1 and all(w in opener.urls[0] for w in wanted)
+    with pytest.raises(ValueError, match="weather.units"):
+        _parse_weather({"units": "kelvin"})

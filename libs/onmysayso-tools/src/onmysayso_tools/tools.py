@@ -258,14 +258,14 @@ def fetch_open_meteo(
     return data
 
 
-def _weather_setting(assistant: Any) -> tuple[bool, str, Any]:
-    """Return ``(configured, source, WeatherPlace | None)`` from ``assistant.skill_extra['weather']``."""
+def _weather_setting(assistant: Any) -> tuple[bool, str, Any, bool]:
+    """Return ``(configured, source, WeatherPlace | None, imperial)`` from ``assistant.skill_extra['weather']``."""
     from onmysayso_tools.weather_skill import WeatherPlace
 
     extra = getattr(assistant, "skill_extra", None)
     raw = extra.get("weather") if isinstance(extra, dict) else None
     if not isinstance(raw, dict):
-        return False, "auto", None
+        return False, "auto", None, False
     source = str(raw.get("source") or "auto")
     place_raw = raw.get("place")
     if isinstance(place_raw, WeatherPlace):
@@ -274,7 +274,7 @@ def _weather_setting(assistant: Any) -> tuple[bool, str, Any]:
         place = WeatherPlace(str(place_raw["name"]), float(place_raw["latitude"]), float(place_raw["longitude"]))
     else:
         place = None
-    return True, source, place
+    return True, source, place, raw.get("units") == "imperial"
 
 
 def _weather(c: ToolContext, a: dict[str, Any]) -> str:
@@ -285,7 +285,7 @@ def _weather(c: ToolContext, a: dict[str, Any]) -> str:
         WeatherProviderError, forecasts_needed, format_weather_answer, same_place,
     )
 
-    configured, source, place_cfg = _weather_setting(c.assistant)
+    configured, source, place_cfg, imperial = _weather_setting(c.assistant)
     if source == "off":
         return WEATHER_OFF_MESSAGE
     ha = getattr(getattr(c.assistant, "c", None), "ha", None)
@@ -319,7 +319,8 @@ def _weather(c: ToolContext, a: dict[str, Any]) -> str:
         om_deadline = min(until, time.monotonic() + OPEN_METEO_TIMEOUT_S)
         timeout = max(0.0, om_deadline - time.monotonic())
         try:
-            data = fetch_open_meteo(place_cfg, timeout=timeout, opener=c.opener, deadline=om_deadline)
+            data = fetch_open_meteo(place_cfg, timeout=timeout, opener=c.opener, deadline=om_deadline,
+                                    temperature_unit="fahrenheit" if imperial else "celsius", wind_speed_unit="mph" if imperial else "kmh")
         except WeatherProviderError as e:
             reason = safe_reason(e.reason) or "unknown error"
             if ha_failed:

@@ -69,7 +69,7 @@ _PROGRAMS_KEYS = frozenset({
     "background_per_person",
 })
 _BOOKS_KEYS = frozenset({"url", "user", "password_env"})
-_WEATHER_KEYS = frozenset({"source", "place"})
+_WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
 DEFAULT_FOREGROUND_S = 4.0
@@ -775,6 +775,7 @@ class WeatherConfig:
 
     source: str = "auto"
     place: WeatherPlace | None = None
+    units: str = "metric"  # of Open-Meteo; Home Assistant answers in its own
 
     def startup_note(self, *, ha_ready: bool) -> str | None:
         if self.source == "off":
@@ -789,7 +790,7 @@ class WeatherConfig:
         place = None if self.place is None else {
             "name": self.place.name, "latitude": self.place.latitude, "longitude": self.place.longitude,
         }
-        return {"source": self.source, "place": place}
+        return {"source": self.source, "place": place, "units": self.units}
 
 
 def _coord(value: Any, name: str, bound: float) -> float:
@@ -813,9 +814,12 @@ def _parse_weather(raw: Any) -> WeatherConfig:
     source = raw.get("source", "auto")
     if not isinstance(source, str) or source not in sources:
         raise ValueError(f"{where}.source must be one of {sources}")
+    units = raw.get("units", "metric")
+    if units not in ("metric", "imperial"):
+        raise ValueError(f"{where}.units must be 'metric' or 'imperial'")
     place_raw = raw.get("place")
     if place_raw is None:
-        return WeatherConfig(source=source)
+        return WeatherConfig(source=source, units=units)
     pwhere = f"{where}.place"
     if not isinstance(place_raw, dict):
         raise ValueError(f"{pwhere} must be an object with name, latitude and longitude")
@@ -826,7 +830,7 @@ def _parse_weather(raw: Any) -> WeatherConfig:
         raise ValueError(f"{pwhere}.name must be a non-empty string of at most 100 characters")
     lat = _coord(place_raw.get("latitude"), f"{pwhere}.latitude", 90.0)
     lon = _coord(place_raw.get("longitude"), f"{pwhere}.longitude", 180.0)
-    return WeatherConfig(source=source, place=WeatherPlace(name=name.strip(), latitude=lat, longitude=lon))
+    return WeatherConfig(source=source, place=WeatherPlace(name=name.strip(), latitude=lat, longitude=lon), units=units)
 
 
 @dataclass(frozen=True)
