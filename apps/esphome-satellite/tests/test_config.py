@@ -26,3 +26,12 @@ def test_problems_are_named(sections, problem):
 def test_the_voice_activity_model_is_looked_for_where_the_service_keeps_models(monkeypatch, tmp_path):
     monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path))
     assert config().vad_model == tmp_path / "silero-vad" / "silero_vad.onnx"
+
+
+def test_turn_silence_s_is_accepted_within_bounds():
+    assert config().turn_detector.turn_silence_s == 0.6
+    assert config(listening={"turn_silence_s": 0.9}).turn_detector.turn_silence_s == 0.9
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        config(listening={"turn_silence_s": 0.2})
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        config(listening={"turn_silence_s": 3.5})

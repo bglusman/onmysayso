@@ -55,8 +55,10 @@ from onmysayso_client.core_brain import SPOKEN_ERRORS, CoreBrain, account_tag
 from onmysayso_client.recording import records_everyone
 from onmysayso_client.settings import ConfigError, CoreConfig, core_section, secret
 
-TURN_DETECTOR_BUDGET_MS = 600
-TURN_DETECTOR_MARGIN_MS = 150
+from onmysayso_voice.turn_config import HANG_MS, HEADROOM_MS
+
+TURN_DETECTOR_BUDGET_MS = HANG_MS
+TURN_DETECTOR_MARGIN_MS = HEADROOM_MS
 MAX_TURN_DETECTOR_MIN_SILENCE_MS = TURN_DETECTOR_BUDGET_MS - TURN_DETECTOR_MARGIN_MS
 
 DEFAULT_TOTAL_TIMEOUT_S = 55.0
@@ -96,6 +98,7 @@ class VerifyConfig:
     recording_errors: tuple[str, ...]
     turn_detector: str | None
     turn_detector_min_silence_ms: Any  # validated inside check_turn_detector so bad values FAIL with numbers
+    turn_silence_ms: int = TURN_DETECTOR_BUDGET_MS
 
 
 @dataclass(frozen=True)
@@ -219,6 +222,13 @@ def parse_verify_config(raw: dict[str, Any]) -> VerifyConfig:
         else:
             errors.append(f"[listening] turn_detector must be a non-empty string, got {td_raw!r}")
     turn_detector_min_silence_ms = listening.get("turn_detector_min_silence_ms")
+    raw_turn_sil = listening.get("turn_silence_s")
+    turn_silence_ms = TURN_DETECTOR_BUDGET_MS
+    if raw_turn_sil is not None:
+        if isinstance(raw_turn_sil, bool) or not isinstance(raw_turn_sil, (int, float)) or not math.isfinite(float(raw_turn_sil)):
+            errors.append(f"[listening] turn_silence_s must be a finite number, got {raw_turn_sil!r}")
+        else:
+            turn_silence_ms = round(float(raw_turn_sil) * 1000)
 
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
@@ -235,6 +245,7 @@ def parse_verify_config(raw: dict[str, Any]) -> VerifyConfig:
         recording_errors=tuple(rec_errors),
         turn_detector=turn_detector,
         turn_detector_min_silence_ms=turn_detector_min_silence_ms,
+        turn_silence_ms=turn_silence_ms,
     )
 
 
@@ -326,8 +337,9 @@ def check_turn_detector(cfg: VerifyConfig) -> CheckResult:
         return CheckResult("turn_detector", True, 'turn_detector is "silence" (no min_silence_ms limit)')
     detector_label = cfg.turn_detector if cfg.turn_detector is not None else "unset"
     value = cfg.turn_detector_min_silence_ms
-    limit = MAX_TURN_DETECTOR_MIN_SILENCE_MS
-    expr = f"{TURN_DETECTOR_BUDGET_MS} - {TURN_DETECTOR_MARGIN_MS}"
+    budget_ms = cfg.turn_silence_ms
+    limit = budget_ms - TURN_DETECTOR_MARGIN_MS
+    expr = f"{budget_ms} - {TURN_DETECTOR_MARGIN_MS}"
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return CheckResult(
             "turn_detector",

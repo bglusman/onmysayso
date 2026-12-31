@@ -8,6 +8,7 @@ validation, license notices, and startup preload behave identically everywhere.
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,8 +24,11 @@ from onmysayso_voice.voxturn import (
 )
 
 TURN_DETECTORS = ("silence", "voxturn")
-HANG_MS = 600  # the silence rule's own limit (``Segmenter``'s hang_ms)
+HANG_MS = 600  # the default silence rule's limit (``Segmenter``'s hang_ms)
 HEADROOM_MS = 150  # a detector first asked later than this before the limit would never get a say
+DEFAULT_TURN_SILENCE_S = HANG_MS / 1000
+MIN_TURN_SILENCE_S = 0.3  # shorter cuts sentences on ordinary inter-word pauses
+MAX_TURN_SILENCE_S = 3.0  # stays below SLOW_MAX_HOLD_MS (3.99 s) and stale_turn_s (6.0 s)
 
 
 class TurnDetectorError(ValueError):
@@ -39,6 +43,11 @@ class TurnDetectorSettings:
     voxturn_model_dir: Path | None = None
     eot_threshold: float = VOXTURN_DEFAULT_EOT_THRESHOLD
     min_silence_ms: int = VOXTURN_DEFAULT_MIN_SILENCE_MS
+    turn_silence_s: float = DEFAULT_TURN_SILENCE_S
+
+    @property
+    def hang_ms(self) -> int:
+        return round(self.turn_silence_s * 1000)
 
 
 def parse_turn_detector_settings(
@@ -51,6 +60,26 @@ def parse_turn_detector_settings(
     if detector not in TURN_DETECTORS:
         errors.append(f"{where} turn_detector must be one of {', '.join(TURN_DETECTORS)}, got {detector!r}")
         detector = "silence"
+
+    turn_silence_s = DEFAULT_TURN_SILENCE_S
+    if "turn_silence_s" in section:
+        raw_sil = section.get("turn_silence_s")
+        parsed_sil: float | None = None
+        if isinstance(raw_sil, str):
+            try:
+                parsed_sil = float(raw_sil.strip())
+            except ValueError:
+                parsed_sil = None
+        elif not isinstance(raw_sil, bool) and isinstance(raw_sil, (int, float)):
+            parsed_sil = float(raw_sil)
+        if parsed_sil is None or not math.isfinite(parsed_sil) or not (MIN_TURN_SILENCE_S <= parsed_sil <= MAX_TURN_SILENCE_S):
+            errors.append(
+                f"{where} turn_silence_s must be a number between {MIN_TURN_SILENCE_S} and {MAX_TURN_SILENCE_S} seconds, "
+                f"got {raw_sil!r}"
+            )
+        else:
+            turn_silence_s = parsed_sil
+    hang_ms = round(turn_silence_s * 1000)
 
     raw_dir = section.get("voxturn_model_dir")
     model_dir: Path | None = None
@@ -73,9 +102,9 @@ def parse_turn_detector_settings(
     min_silence_ms = VOXTURN_DEFAULT_MIN_SILENCE_MS
     if isinstance(raw_min_sil, bool) or not isinstance(raw_min_sil, int) or raw_min_sil < 0:
         errors.append(f"{where} turn_detector_min_silence_ms must be a non-negative integer, got {raw_min_sil!r}")
-    elif raw_min_sil > HANG_MS - HEADROOM_MS:
-        errors.append(f"{where} turn_detector_min_silence_ms must be at most {HANG_MS - HEADROOM_MS}, got {raw_min_sil}: the silence rule "
-                      f"ends a turn after {HANG_MS} ms, before the detector could be asked")
+    elif ("turn_detector_min_silence_ms" in section or detector != "silence") and raw_min_sil > hang_ms - HEADROOM_MS:
+        errors.append(f"{where} turn_detector_min_silence_ms must be at most {hang_ms - HEADROOM_MS}, got {raw_min_sil}: the silence rule "
+                      f"ends a turn after {hang_ms} ms, before the detector could be asked")
     else:
         min_silence_ms = raw_min_sil
 
@@ -84,6 +113,7 @@ def parse_turn_detector_settings(
         voxturn_model_dir=model_dir,
         eot_threshold=eot_threshold,
         min_silence_ms=min_silence_ms,
+        turn_silence_s=turn_silence_s,
     )
 
 
@@ -117,8 +147,15 @@ def build_segmenter_factory(
     *,
     preload: bool = True,
 ) -> type[Segmenter] | Callable[..., Segmenter]:
-    """Return ``Segmenter`` (default silence) or a partial configured with the selected turn detector."""
+    """Return ``Segmenter`` (default silence and hang) or a partial configured with the selected settings."""
     factory = build_turn_detector_factory(settings, preload=preload)
-    if factory is None:
+    if factory is None and settings.hang_ms == HANG_MS:
         return Segmenter
-    return functools.partial(Segmenter, turn_detector_factory=factory, eot_threshold=settings.eot_threshold)
+    if factory is None:
+        return functools.partial(Segmenter, hang_ms=settings.hang_ms)
+    return functools.partial(
+        Segmenter,
+        hang_ms=settings.hang_ms,
+        turn_detector_factory=factory,
+        eot_threshold=settings.eot_threshold,
+    )

@@ -43,7 +43,7 @@ _KEYS = {
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
-                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
+                  "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
 }

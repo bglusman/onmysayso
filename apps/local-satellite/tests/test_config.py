@@ -149,3 +149,12 @@ async def test_without_portaudio_check_still_looks_at_everything_else(monkeypatc
     out = capsys.readouterr().out
     assert out.count("libportaudio2") == 1 and "no input device" not in out
     assert "recording is off" in out and "Wyoming TTS 127.0.0.1:1 failed" in out
+
+
+def test_turn_silence_s_is_accepted_within_bounds():
+    assert config().turn_detector.turn_silence_s == 0.6
+    assert config(listening={"turn_silence_s": 1.2}).turn_detector.hang_ms == 1200
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        config(listening={"turn_silence_s": 0.25})
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        config(listening={"turn_silence_s": 3.5})

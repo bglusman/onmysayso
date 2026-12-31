@@ -358,3 +358,13 @@ def test_wake_word_defaults_to_required_and_status_line_explains_how_to_change_i
 
     ex = Path(__file__).resolve().parents[1] / "config.example.toml"
     assert load_config(ex, ENV).wake_word == "required"
+
+
+def test_turn_silence_s_parses_and_accepts_env_override(raw):
+    assert parse_config(raw, ENV).turn_detector.turn_silence_s == 0.6
+    cfg = parse_config({**raw, "agent": {**raw["agent"], "turn_silence_s": 1.2}}, ENV)
+    assert cfg.turn_detector.hang_ms == 1200
+    env_cfg = parse_config(raw, {**ENV, "LIVEKIT_AGENT_AGENT_TURN_SILENCE_S": "0.9"})
+    assert env_cfg.turn_detector.hang_ms == 900
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        parse_config({**raw, "agent": {**raw["agent"], "turn_silence_s": 3.5}}, ENV)

@@ -281,6 +281,18 @@ def test_a_satellites_file_keeps_its_comments(home: Home, page: Page) -> None:
     assert tomllib.loads(file.read_text())["while_playing"]["behavior"] == "button"
 
 
+def test_turn_silence_s_can_be_changed_on_admin_page_and_stays_bounded(home: Home, page: Page) -> None:
+    sats = {s["id"]: s for s in page.op("satellites.list")["result"]["satellites"]}
+    assert sats["living-room-speaker"]["listening"]["turn_silence_s"] == 0.6
+    page.do("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 1.2})
+    sats = {s["id"]: s for s in page.op("satellites.list")["result"]["satellites"]}
+    assert sats["living-room-speaker"]["listening"]["turn_silence_s"] == 1.2
+    file = home.folder / "satellites" / "living-room-speaker.toml"
+    assert tomllib.loads(file.read_text())["listening"]["turn_silence_s"] == 1.2
+    assert page.refused("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 0.2})["code"] == "bad_input"
+    assert page.refused("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 3.5})["code"] == "bad_input"
+
+
 def test_toml_that_cannot_be_edited_safely_is_refused() -> None:
     text = '[a]\nx = 1 # one\ny = [\n  "p", # inner\n  "q",\n]\nz = "it # is"\n\n[b]\nw = 2\n'
     out = set_toml(text, {("a", "x"): 5, ("a", "y"): ["r"], ("a", "z"): None, ("b", "new"): {"k": "v"}, ("c", "made"): True})

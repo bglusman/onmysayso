@@ -41,7 +41,7 @@ _KEYS = {
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
                   "phrases", "barge_in", "barge_in_ms", "barge_in_min_words",
-                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
+                  "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
     "while_playing": None,  # checked by ``playback_settings``
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }

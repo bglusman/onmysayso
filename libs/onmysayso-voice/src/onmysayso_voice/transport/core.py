@@ -1301,8 +1301,8 @@ class VoiceCore:
         return not self._open_room
 
     def _can_join(self, who: Speaker, first: _Heard, second: _Heard) -> bool:
-        """Rule 1b: what one person says while something else is worked on is one request, not several. Never with a picker or a
-        voice check: the next piece may be somebody else's."""
+        """Rule 1b: what one person says while something else is worked on is one request, not several. Sync queue coalescing
+        stays off with a picker or voice check (those async checks run in ``_whole`` instead)."""
         if self._unfinished_wait_s <= 0 or self._turn_checker is not None or self._person_picker is not None:
             return False
         if first.error is not None or not first.text or not second.text or first.abandoned != second.abandoned:
@@ -1438,13 +1438,44 @@ class VoiceCore:
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
 
+    async def _clearly(self, pcm: bytes) -> str | None:
+        """The account this sound alone is clearly recognized as (side-effect-free), or None when unsure or unsupported."""
+        picker: Any = self._person_picker
+        if picker is None or not hasattr(picker, "clearly"):
+            return None
+        return await picker.clearly(pcm)
+
+    def _check_ok(self, item: _Heard) -> bool:
+        """Whether ``item``'s voice check allows joining it with another part (always True when no turn checker is set)."""
+        if self._turn_checker is None:
+            return True
+        c = item.check
+        return c is None or (not c.mixed and (c.score is None or c.score >= self._rest_min_score))
+
+    @staticmethod
+    def _merge_checks(first: TurnCheck | None, second: TurnCheck | None, first_pcm: bytes, second_pcm: bytes) -> TurnCheck | None:
+        if first is None and second is None:
+            return None
+        p1 = first.pcm if first is not None else first_pcm
+        p2 = second.pcm if second is not None else second_pcm
+        scores = [c.score for c in (first, second) if c is not None and c.score is not None]
+        # A merge only moves toward restriction: keep the lower voice-match score.
+        return TurnCheck(score=min(scores) if scores else None,
+                         mixed=bool((first is not None and first.mixed) or (second is not None and second.mixed)),
+                         pcm=p1 + p2)
+
     async def _whole(self, transport: Transport, who: Speaker, item: _Heard, state: _SpeakerState) -> _Heard | None:
         """``item``, or with what follows it when it trails off ("turn on the ..."): the answer waits a little for the rest.
-        None when the speaker dropped it meanwhile (``abandon``)."""
-        # The check decides which part is transcribed; the picker tells one person per sound, and the rest may be somebody else's.
-        if self._unfinished_wait_s <= 0 or self._turn_checker is not None or self._person_picker is not None:
+        None when the speaker dropped it meanwhile (``abandon``).
+
+        When a ``person_picker`` is set, both halves must independently be clearly recognized by voice (side-effect-free
+        ``clearly()``) as the exact same account; otherwise nothing is held or joined and a non-matching follow-up stays queued.
+        When a ``turn_checker`` is set, both halves must already be checked/filtered with no mixing and score >= ``_rest_min_score``,
+        and the joined transcript reuses the checked audio without re-transcribing raw PCM."""
+        if self._unfinished_wait_s <= 0:
             return item
         dropped, closed, noises = self._abandoned, self._mic_closed, 0
+        first_person: str | None = None
         state.holding = True
         self._tell("holding", "start")
         try:
@@ -1456,6 +1487,12 @@ class VoiceCore:
                     return None
                 if not self._trails_off(who, item) or len(item.pcm) >= MAX_JOINED_BYTES:
                     return item
+                if not self._check_ok(item):
+                    return item
+                if self._person_picker is not None and first_person is None:
+                    first_person = await self._clearly(item.pcm)
+                    if first_person is None:
+                        return item
                 until = item.endpoint + self._unfinished_wait_s
                 while (not state.pending and not state.closed and self._abandoned == dropped
                        and (self._mic_closed == closed or state.inflight_stt > 0)
@@ -1481,15 +1518,27 @@ class VoiceCore:
                 if rest.text and self._gate.starts_anew(rest.text, rest.pcm):
                     log.info("an unfinished sentence of %s was dropped for the next one", who.identity)
                     item = rest
+                    first_person = None
                     continue
                 if not rest.text or self._is_echo(rest.text, rest.echo_of):
                     noises += 1  # or our own voice: the rest may still come
                     if noises >= REST_NOISES:
                         return item
                     continue
+                if not self._check_ok(rest):
+                    log.info("unfinished sentence of %s not joined: follow-up failed voice check", who.identity)
+                    state.pending.appendleft(rest)
+                    return item
+                if self._person_picker is not None and await self._clearly(rest.pcm) != first_person:
+                    log.info("unfinished sentence of %s not joined: follow-up speaker did not match", who.identity)
+                    state.pending.appendleft(rest)
+                    return item
                 log.info("joined an utterance of %s to the unfinished one before it", who.identity)
+                merged_check = (self._merge_checks(item.check, rest.check, item.pcm, rest.pcm)
+                                if self._turn_checker is not None else None)
                 item = _Heard(item.pcm + rest.pcm, rest.speech_end, rest.endpoint, (*item.echo_of, *rest.echo_of),
-                              f"{(item.text or '').rstrip(' .\u2026')} {rest.text}", rest.read)
+                              f"{(item.text or '').rstrip(' .\u2026')} {rest.text}", rest.read,
+                              check=merged_check, checked=item.checked and rest.checked)
         finally:
             state.holding = False
             self._tell("holding", "end")
