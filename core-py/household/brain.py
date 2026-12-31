@@ -39,6 +39,7 @@ from onmysayso_programs.registry import ActiveProgramRegistry
 from onmysayso_programs.schema import PROGRAM_TOOL
 from onmysayso_programs.types import ClockFn, ProgramLimits, WaitFn
 from onmysayso_protocol import messages as m
+from onmysayso_protocol.version import BuildVersion, compare_versions, format_version, read_version
 from onmysayso_tools.agent import FILLERS, Agent
 from onmysayso_tools.alarm_time import resolve_tz
 from onmysayso_tools.announce import Announcer
@@ -1666,10 +1667,13 @@ class HouseholdBrain:
         local_decision_client: Any = None,
         policy: PolicyDispatcher | None = None,
         policy_engines: Mapping[str, PolicyEngine] | None = None,
+        version: BuildVersion | None = None,
     ) -> None:
         if cfg.programs is not None:
             require_programs_runtime()
         self._cfg = cfg
+        self.version: BuildVersion = version if version is not None else read_version()
+        self._device_versions: dict[str, BuildVersion] = {}
         resolved_engines = default_policy_engines() if policy_engines is None else policy_engines
         self._policy = policy if policy is not None else PolicyDispatcher(
             engines=resolved_engines, policies=cfg.policy.decisions,
@@ -2178,6 +2182,7 @@ class HouseholdBrain:
         state = self._new_conn_state(device)
         state.conn, state.device = conn, device
         self._sessions[id(conn)] = state
+        self._note_device_version(device.device_id, getattr(conn, "version", None))
         rec = self._records.get(device.device_id)
         smoke = bool(getattr(conn, "smoke", False))
         session_owner = f"~unknown:{state.session_id}"
@@ -2205,6 +2210,23 @@ class HouseholdBrain:
             room=room if isinstance(room := getattr(conn, "room", None), str) else None,
             in_house=bool(getattr(conn, "in_house", True)),  # every connection of the endpoint says it: a chat or a call is no room
         )
+
+    def _note_device_version(self, device_id: str, ver: object) -> None:
+        """Remember the last version heard from a device (in memory only) and log one line when it differs from ours."""
+        if not isinstance(ver, BuildVersion):
+            self._device_versions.pop(device_id, None)
+            return
+        self._device_versions[device_id] = ver
+        status, _ = compare_versions(ver, self.version)
+        if status in ("older", "newer", "different"):
+            log.warning(
+                "satellite version differs device=%s satellite=%s core=%s status=%s",
+                device_id, format_version(ver), format_version(self.version), status,
+            )
+
+    def device_versions(self) -> dict[str, BuildVersion]:
+        """Last version heard per device id, in memory."""
+        return dict(self._device_versions)
 
     def _note_heard(self, person: str, device_id: str, conn: Any, *, unsaid: bool = False) -> None:
         """Somebody's voice was recognized in a room of the house. ``unsaid``: in a private turn, which nobody is told about: then it is
@@ -3352,6 +3374,7 @@ def build_household_config(
     local_decision_client: Any = None,
     policy: PolicyDispatcher | None = None,
     policy_engines: Mapping[str, PolicyEngine] | None = None,
+    version: BuildVersion | None = None,
 ) -> Config:
     """Build a ``web_client.server.Config`` wired with ``HouseholdBrain`` and devices from ``hh_cfg``."""
     scheme = "https" if tls else "http"
@@ -3368,10 +3391,13 @@ def build_household_config(
         brain_kwargs["policy"] = policy
     if policy_engines is not None:
         brain_kwargs["policy_engines"] = policy_engines
+    if version is not None:
+        brain_kwargs["version"] = version
     return Config(
         devices=hh_cfg.web_devices(),
         allowed_origins=origins,
         time_scale=hh_cfg.time_scale,
         delay_s=0.0,
         brain=HouseholdBrain(hh_cfg, **brain_kwargs),
+        version=version if version is not None else read_version(),
     )

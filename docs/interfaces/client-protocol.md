@@ -69,7 +69,7 @@ client                                   server
 ```
 
 ```json c2s
-{"type":"hello","protocol":1,"device_id":"matrix-gw","token":"<gateway device token>","client_kind":"satellite","capabilities":{},"room":"!living:example.org"}
+{"type":"hello","protocol":1,"device_id":"matrix-gw","token":"<gateway device token>","client_kind":"satellite","capabilities":{},"room":"!living:example.org","version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `device_id`: the paired device's id (1-64 of `A-Za-z0-9._-`). `token`: 1-256 chars, issued by pairing (D18).
@@ -82,6 +82,10 @@ client                                   server
   Honoured only for gateway devices (ignored otherwise) and fixed for the connection's life.
 - `in_house`: optional; `true` when `room` is a room of the house and this device speaks in it (a satellite). Household
   announcements go only to such connections: without it `room` may be a chat or a call. Gateway devices only.
+- `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
+  Informational only: the core keeps what it last heard per device in memory and logs one line when it differs from its
+  own. Nothing is spoken, nothing is blocked, and no version is sent to any other service. An older peer that omits it
+  works as before.
 
 ### `turn.start`
 
@@ -255,7 +259,7 @@ connection both are false.
 ```
 
 ```json s2c
-{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"]}
+{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `user`: display name, absent for a guest. `mode`, `guest`, `child`: the device's baseline state, so the UI has a
@@ -264,6 +268,8 @@ connection both are false.
   what `how: "session"` of a turn's `voice` means; `smoke_check`: it honours `hello.smoke: true` so a smoke check never consumes household timers or notices), with
   `"debug_log"` added while the server saves what is said for debugging, so that a device that does not save the sound can say so,
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
+- `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
+  Informational only; an older core that omits it works as before.
 
 ### `mode`
 

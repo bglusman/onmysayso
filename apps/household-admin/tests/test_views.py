@@ -212,6 +212,7 @@ def test_a_real_home_says_what_it_does_not_know(real: Home) -> None:
     found = page.op("satellites.list")["result"]
     kitchen = next(s for s in found["satellites"] if s["id"] == "kitchen-speaker")
     assert kitchen["state"] == "unknown" and kitchen["muted"] is None and kitchen["last_seen"] and found["gaps"]["mute"]
+    assert kitchen["version_state"] == "unknown" and kitchen["version_says"] == "not known"
     assert page.refused("satellites.mute", {"satellite": "kitchen-speaker", "muted": True})["code"] == "not_built"
     services = {s["id"]: s for s in page.op("overview.show")["result"]["services"]}
     assert services["core"]["state"] == "ok" and services["chat"]["state"] == "ok" and services["second"]["state"] == "bad" and services["home"]["next"]
@@ -301,6 +302,10 @@ def test_a_fresh_demo_opens_with_all_well_and_nothing_waiting(home: Home, page: 
     shown = page.op("overview.show")["result"]
     assert shown["state"] == "ok" and shown["headline"] == "All is well at home." and [t for t in shown["todo"] if t["weight"] != "info"] == []
     assert home.ws.waiting() == {"core": None, "satellites": {}} and page.op("history.list")["result"]["changes"] == []
+    sats = {s["id"]: s for s in page.op("satellites.list")["result"]["satellites"]}
+    assert sats["kitchen-speaker"]["version_says"] == "same version as the core"
+    assert sats["kids-room-speaker"]["version_says"] == "older: 31 December 2026"
+    assert sats["maya-phone"]["version_says"] == "not known"
 
 
 def test_compact_is_another_set_of_sizes_and_a_finger_keeps_its_44_pixels() -> None:

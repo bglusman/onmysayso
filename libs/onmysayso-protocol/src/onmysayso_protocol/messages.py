@@ -14,6 +14,8 @@ from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any
 
+from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date
+
 PROTOCOL_VERSION = 1
 SUPPORTED_VERSIONS = (1,)
 
@@ -269,6 +271,18 @@ def _parse_voice(v: Any) -> SpeakerVoice:
                         alike=alike)
 
 
+def _build_version(v: Any) -> BuildVersion:
+    if not isinstance(v, dict):
+        raise _bad("version", "expected an object")
+    commit = v.get("commit")
+    if not is_valid_commit(commit):
+        raise _bad("version.commit", "expected 'unknown' or a lowercase hex sha of 7-40 chars")
+    date = v.get("date")
+    if date is not None and not is_valid_date(date):
+        raise _bad("version.date", "expected YYYY-MM-DD")
+    return BuildVersion(commit=commit, date=date)
+
+
 def _speaker(v: Any) -> TurnSpeaker:
     if not isinstance(v, dict):
         raise _bad("speaker", "expected an object")
@@ -295,6 +309,7 @@ class Hello:
     watch: list[str] | None = None  # home players whose state this device asks to be told (``playback.state``)
     smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
     in_house: bool | None = None  # True: ``room`` is a room of the house and this device speaks in it (a satellite; never a chat or a call)
+    version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
     type: str = "hello"
 
 
@@ -413,6 +428,7 @@ class HelloOk:
     user: str | None = None  # display name; absent for a guest
     limits: dict[str, float] = field(default_factory=dict)
     features: list[str] | None = None
+    version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
     type: str = "hello.ok"
 
 
@@ -577,7 +593,7 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
                       "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke")),
-                      "in_house": _opt(_bool("in_house"))}),
+                      "in_house": _opt(_bool("in_house")), "version": _opt(_build_version)}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
@@ -616,7 +632,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,
-                           "features": _opt(_features)}),
+                           "features": _opt(_features), "version": _opt(_build_version)}),
     "mode": (Mode, {"turn_id": _opt(_ident_check("turn_id")), "mode": _enum("mode", MODES),
                     "guest": _bool("guest"), "child": _bool("child")}),
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
@@ -691,6 +707,8 @@ def parse_server(text: str | bytes) -> ServerMessage:
 
 
 def _encode_value(v: Any) -> Any:
+    if isinstance(v, BuildVersion):
+        return {"commit": v.commit, **({"date": v.date} if v.date is not None else {})}
     if isinstance(v, TurnSpeaker):
         out: dict[str, Any] = {"account": v.account}
         if v.check is not None:

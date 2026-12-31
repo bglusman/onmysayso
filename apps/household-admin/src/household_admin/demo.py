@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from onmysayso_protocol.version import BuildVersion, compare_versions
 from onmysayso_tools.skill_spec import Skill, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
 
@@ -184,6 +185,8 @@ class DemoLive:
     def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         now, t = self._clock(), self._clock() - self._start
         latest = next((r for r in self._requests() if not r["private"]), None)
+        core_ver = BuildVersion(commit="abcdef0002", date="2027-01-10")
+        older_ver = BuildVersion(commit="abcdef0001", date="2026-12-31")
         out = {}
         for i in ids:
             last = next((r["at"] for r in self._requests() if r["satellite"] == i), None)
@@ -196,9 +199,12 @@ class DemoLive:
                 state, says, playing = "muted", "Its microphone is closed", ""
             elif state != "away" and latest and latest["satellite"] == i and now - latest["at"] < 9:
                 state, says = ("listening", "Listens") if now - latest["at"] < 4 else ("speaking", f"Answers {latest['person'] or 'somebody'}")
-            out[i] = {"state": state, "says": says, "last_seen": now if state != "away" else now - 60, "muted": i in self._muted, "playing": playing}
+            sat_ver = older_ver if i == "kids-room-speaker" else (None if i == "maya-phone" else core_ver)
+            ver_state, ver_says = compare_versions(sat_ver, core_ver)
+            out[i] = {"state": state, "says": says, "last_seen": now if state != "away" else now - 60, "muted": i in self._muted, "playing": playing,
+                      "version_state": ver_state, "version_says": ver_says}
             if last is None and i not in self._voices and i not in ("office-mac", "maya-phone"):
-                out[i].update(state="new", says="Has not called yet", last_seen=None)
+                out[i].update(state="new", says="Has not called yet", last_seen=None, version_state="unknown", version_says="not known")
         return out
 
     def services(self) -> list[dict[str, Any]]:
