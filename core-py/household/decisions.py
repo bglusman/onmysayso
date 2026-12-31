@@ -30,7 +30,7 @@ T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
-    "skill_choice", "carried_yes",
+    "skill_choice", "carried_yes", "mistake_capture",
 ]
 
 
@@ -262,6 +262,34 @@ class CarriedYesFacts:
 class CarriedYesOutcome:
     """Plain output of ``carried_yes``."""
     allow: bool
+
+
+MistakeCaptureMode = Literal["with_words", "without_words", "none"]
+DEFAULT_MISTAKE_DAILY_LIMIT = 20
+
+
+@dataclass(frozen=True)
+class MistakeCaptureFacts:
+    """Plain input facts for the ``mistake_capture`` decision."""
+
+    profile: str
+    guest: bool
+    lowered: bool
+    voice_known: bool
+    perhaps_the_tv: bool
+    private_turn: bool
+    no_store: bool
+    count_today: int
+    room: str
+    place: str
+
+
+@dataclass(frozen=True)
+class MistakeCaptureOutcome:
+    """Plain output of the ``mistake_capture`` decision."""
+
+    mode: MistakeCaptureMode
+    daily_limit: int
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -636,15 +664,35 @@ def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutc
     )
 
 
+def _decide_mistake_capture(facts: MistakeCaptureFacts) -> DecisionResult[MistakeCaptureOutcome]:
+    limit = DEFAULT_MISTAKE_DAILY_LIMIT
+    if (
+        facts.private_turn
+        or facts.no_store
+        or facts.perhaps_the_tv
+        or facts.guest
+        or facts.lowered
+        or not facts.voice_known
+        or facts.count_today >= limit
+    ):
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="none", daily_limit=limit))
+    if facts.profile in (ProfileName.ADULT.value, ProfileName.TEEN.value):
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="with_words", daily_limit=limit))
+    if facts.profile == ProfileName.CHILD.value:
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="without_words", daily_limit=limit))
+    return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="none", daily_limit=limit))
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
-                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts)
+                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts | MistakeCaptureFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
                    | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult]
-                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome])
+                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome]
+                   | DecisionResult[MistakeCaptureOutcome])
 
 
 @overload
@@ -677,6 +725,8 @@ def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResu
 def decide(name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
 @overload
 def decide(name: Literal["carried_yes"], facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]: ...
+@overload
+def decide(name: Literal["mistake_capture"], facts: MistakeCaptureFacts) -> DecisionResult[MistakeCaptureOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -730,5 +780,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, CarriedYesFacts):
                 raise TypeError(f"carried_yes requires CarriedYesFacts, got {type(facts).__name__}")
             return _decide_carried_yes(facts)
+        case "mistake_capture":
+            if not isinstance(facts, MistakeCaptureFacts):
+                raise TypeError(f"mistake_capture requires MistakeCaptureFacts, got {type(facts).__name__}")
+            return _decide_mistake_capture(facts)
         case _:
             assert_never(name)
