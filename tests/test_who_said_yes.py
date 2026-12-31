@@ -1,14 +1,19 @@
-"""Tests for 'who said yes':
-1. Private-room and call session-carried turns that do not sound alike keep ordinary rights
-   but lose HIGH_HARM capabilities and cannot answer yes to open confirmations (under the
-   ``carried_yes`` policy, default safe, loosable by Lua).
-2. Introducing a new adult requires one final confirmation from the introducing adult in
-   their normal certain voice before anything is saved; two failed tries end politely.
+"""Tests for 'who said yes' (round 2):
+1. One rule (``voice_is_assumed``): high-harm rights and the yes to an open confirmation
+   require ``how == "voice"`` or ``how == "session"`` with ``alike is True``. Typed text
+   (``None``) and channels with nobody saved (``how == "none", why == "nobody_saved"``)
+   stay as today. Malformed wire blocks fail closed.
+2. Real core turns for a lock, an ask-first tool server, and an un-gated media room offer.
+3. Introducing a new adult accepts the introducer's normal certain voice (not KNOWN_WELL),
+   accepts a too-short yes when the last clear turn in the introduction was the introducer's
+   and it is not more like somebody else (otherwise asks once), passes non-yes/no talk through
+   without counting failed tries, expires on ``EXPIRES_S``, and asks after a cut save.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,26 +21,36 @@ from typing import Any
 
 import numpy as np
 import pytest
+from onmysayso_client.core_brain import _CoreClient
+from onmysayso_client.settings import CoreConfig
 from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, TurnSource
 from onmysayso_client.people import People
 from onmysayso_protocol import messages as m
+from onmysayso_tools.ha import Device
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.outcome import Failed
 from onmysayso_tools.tools import ToolContext
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap, DeviceProfile, TurnAccess
-from onmysayso_voice.speakerid.introduce import Introductions, _Meeting
+from onmysayso_voice.speakerid.introduce import (
+    _NEEDS_INTRODUCER_CONFIRM,
+    EXPIRES_S,
+    Introductions,
+    _InFlightLearn,
+    _Meeting,
+)
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, Tier, VoiceChannel
+from onmysayso_voice.transport import Speaker
 
 _CORE = str(Path(__file__).resolve().parents[1] / "core-py")
 if _CORE not in sys.path:
     sys.path.append(_CORE)
 
 from household.authority import dispatch_tool  # noqa: E402
-from household.brain import _carried_confirm_assumed  # noqa: E402
-from household.confirm import ANSWER_S, ASSUMED_GAVE_UP, ASSUMED_REFUSAL, ConfirmKey, ConfirmOffer  # noqa: E402
+from household.brain import HouseholdBrain, _carried_confirm_assumed  # noqa: E402
+from household.config import parse_config  # noqa: E402
+from household.confirm import ASSUMED_GAVE_UP, ASSUMED_REFUSAL, ConfirmOffer, ConfirmKey, read_answer  # noqa: E402
 from household.decisions import CarriedYesFacts, CarriedYesOutcome, decide, unwrap_decision  # noqa: E402
-from household.forget import only_assumed  # noqa: E402
 from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig, Users, Who  # noqa: E402
 from household.mcp_tools import AskedChange, McpHub, TurnMcp  # noqa: E402
 from household.policy import TurnDecision  # noqa: E402
@@ -43,6 +58,7 @@ from household.policy_engine import PolicyDispatcher, PolicySpec  # noqa: E402
 from household.policy_lua import default_policy_engines  # noqa: E402
 
 YES_LEARN = "Yes, you can learn my voice."
+ALICE = "@alice:example.org"
 
 
 def _sound(level: float, seconds: float = 8.0) -> bytes:
@@ -51,9 +67,21 @@ def _sound(level: float, seconds: float = 8.0) -> bytes:
 
 def _embed(x: np.ndarray) -> np.ndarray:
     level = float(np.mean(x)) * 32768 / 3000
-    if abs(level - 6.0) < 0.05:  # synthetic uncertain kael: cosine 0.55 with kael, orthogonal to kid/others
+    if abs(level - 6.0) < 0.05:  # synthetic cosine 0.55 with kael (between threshold 0.4 and KNOWN_WELL 0.65)
         v = np.zeros(8)
         v[1], v[7] = 0.55, float(np.sqrt(1.0 - 0.55**2))
+        return v
+    if abs(level - 6.45) < 0.05:  # synthetic cosine 0.45 with kael
+        v = np.zeros(8)
+        v[1], v[7] = 0.45, float(np.sqrt(1.0 - 0.45**2))
+        return v
+    if abs(level - 6.62) < 0.05:  # synthetic cosine 0.62 with kael
+        v = np.zeros(8)
+        v[1], v[7] = 0.62, float(np.sqrt(1.0 - 0.62**2))
+        return v
+    if abs(level - 6.35) < 0.05:  # synthetic voice: 0.35 with kael (>= short_threshold 0.30) AND 0.85 with robin (level 3)
+        v = np.zeros(8)
+        v[1], v[3], v[7] = 0.35, 0.85, float(np.sqrt(1.0 - 0.35**2 - 0.85**2))
         return v
     low = max(0, min(6, int(level + 1e-3)))
     v = np.zeros(8)
@@ -81,11 +109,13 @@ class _Brain:
         return "from the core"
 
 
-def _make_profiles(path: Path, *, include_kid: bool = True) -> None:
+def _make_profiles(path: Path, *, include_kid: bool = True, include_alex: bool = False) -> None:
     store = ProfileStore()
     store.enroll("kael", Role.ADULT, [_embed(np.frombuffer(_sound(1), "<i2") / 32768)])
     if include_kid:
         store.enroll("kid", Role.CHILD, [_embed(np.frombuffer(_sound(2), "<i2") / 32768)])
+    if include_alex:
+        store.enroll("alex", Role.ADULT, [_embed(np.frombuffer(_sound(5), "<i2") / 32768)])
     store.save(path)
 
 
@@ -115,10 +145,130 @@ def _adult_decision(*, assumed_high_harm: bool = False, dispatcher: PolicyDispat
     )
 
 
-# ------------------------------------------------------------------ Part 1: private rooms & calls
+# ------------------------------------------------------------------ In-process core harness
 
 
-def test_speaker_voice_alike_round_trips_and_validates() -> None:
+class _Conn:
+    def __init__(self, room: str | None = "office") -> None:
+        self.room = room
+        self.sent: list[Any] = []
+
+    async def send_msg(self, msg: Any) -> None:
+        self.sent.append(msg)
+
+
+class _ScriptLLM:
+    def __init__(self, fn: Any) -> None:
+        self._fn = fn
+        self.calls: list[list[dict[str, Any]]] = []
+        self.name = "script"
+
+    def chat(self, messages: list[dict[str, Any]], tools: Any, **kwargs: Any) -> Any:
+        self.calls.append(list(messages))
+        yield from self._fn(messages, tools or [])
+
+
+class _FakeNoul:
+    def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model, state, questions
+        return {"addressed": 0.9}, None, 1.0
+
+    def choose(self, model: str, state: str, instructions: str, options: dict[str, str]) -> tuple[dict[str, float], None, float]:
+        del model, state, instructions
+        return {k: (0.99 if k == "none" else 0.01) for k in options}, None, 1.0
+
+
+class _FakeLockHA:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def exposed_devices(self, limit: int) -> list[Device]:
+        return [Device("Front Door", "lock", "lock.front"), Device("Kitchen Light", "light", "light.kitchen")]
+
+    def restricted_names(self) -> list[tuple[str, str]]:
+        return [("Front Door", "lock")]
+
+    def converse(self, request: str) -> str:
+        self.calls.append(request)
+        return "Unlocked the Front Door."
+
+    def state(self, entity_id: str) -> dict[str, Any]:
+        return {"entity_id": entity_id, "state": "locked", "attributes": {}}
+
+
+def _core_brain(tmp_path: Path, llm_fn: Any, *, mcp_hub: McpHub | None = None) -> tuple[HouseholdBrain, _FakeLockHA, Any, _Conn]:
+    tok_sha = "a" * 64
+    raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "turn_deadline_s": 5.0,
+        "llm": {"url": "http://127.0.0.1:9999", "model": "local-m", "private_capable": True},
+        "ha": {"url": "http://127.0.0.1:9998", "token": "ha-tok", "dry_run": False},
+        "devices": [{
+            "device_id": "sat-1",
+            "token_sha256": tok_sha,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {
+                ALICE: {"person": "Alice", "ceiling": "adult", "caps": "all"},
+            },
+        }],
+    }
+    cfg = parse_config(raw)
+    brain = HouseholdBrain(cfg, decision_client=_FakeNoul())
+    ha = _FakeLockHA()
+    brain._ha = ha
+    brain._home = HomeTool(ha)  # type: ignore[arg-type]
+    brain._home.refresh()
+    brain._local_llm = _ScriptLLM(llm_fn)
+    brain._hosted_llm = None
+    if mcp_hub is not None:
+        brain._mcp = mcp_hub
+    dev = cfg.web_devices()["sat-1"]
+    conn = _Conn("office")
+    return brain, ha, dev, conn
+
+
+async def _core_say(brain: HouseholdBrain, dev: Any, conn: _Conn, turn_id: str, text: str,
+                    *, voice: m.SpeakerVoice | None, turn_source: str = "followup") -> str:
+    speaker = m.TurnSpeaker(account=ALICE, voice=voice)
+    parts = [
+        d async for d in brain.reply(
+            conn=conn, device=dev, turn_id=turn_id, text=text,
+            mode="normal", guest=False, child=False, speaker=speaker,
+            listening_mode="wake_word", reply_max_words=40, turn_source=turn_source,
+        )
+    ]
+    return "".join(str(p) for p in parts)
+
+
+# ------------------------------------------------------------------ Part 1: one rule & wire parsing
+
+
+@pytest.mark.parametrize(("voice", "expected"), [
+    (None, False),  # typed text or satellite with no voice recognition
+    (m.SpeakerVoice("voice"), False),
+    (m.SpeakerVoice("voice", alike=False), False),
+    (m.SpeakerVoice("session", nearest="kael", alike=True), False),
+    (m.SpeakerVoice("session", nearest="kael", alike=False), True),
+    (m.SpeakerVoice("session", nearest="kael", alike=None), True),  # missing alike fails closed
+    (m.SpeakerVoice("session", nearest=None, alike=None), True),
+    (m.SpeakerVoice("none", why="nobody_saved"), False),  # exception: nobody saved on channel
+    (m.SpeakerVoice("none", why="not_alike"), True),
+    (m.SpeakerVoice("none", why="too_short"), True),
+    (m.SpeakerVoice("none", why="between_two"), True),
+    (m.SpeakerVoice("none", why="failed"), True),
+    (m.SpeakerVoice("none"), True),
+    (m.SpeakerVoice("name"), True),  # P1-2: still_learning name-only counts as assumed
+    (m.SpeakerVoice("short_reply"), True),
+    (m.SpeakerVoice("unexpected_future_how"), True),
+])
+def test_voice_is_assumed_single_rule(voice: m.SpeakerVoice | None, expected: bool) -> None:
+    assert m.voice_is_assumed(voice) is expected
+
+
+def test_speaker_voice_alike_round_trips_and_malformed_fails_closed() -> None:
     for alike in (True, False, None):
         v = m.SpeakerVoice("session", nearest="kael" if alike else None, alike=alike)
         encoded = m.encode(m.TurnStart(turn_id="t1", input="text", text="yes", speaker=m.TurnSpeaker("k-kael", voice=v)))
@@ -127,10 +277,18 @@ def test_speaker_voice_alike_round_trips_and_validates() -> None:
         assert parsed.speaker.voice.alike is alike
         if alike is None:
             assert '"alike"' not in encoded
-    bad = '{"type":"turn.start","turn_id":"t1","input":"text","text":"yes","speaker":{"account":"k-kael","voice":{"how":"session","alike":"nope"}}}'
-    parsed_bad = m.parse_client(bad)
-    assert isinstance(parsed_bad, m.TurnStart) and parsed_bad.speaker is not None
-    assert parsed_bad.speaker.voice is None  # invalid SpeakerVoice is dropped safely
+    for raw_voice in (
+        '{"how":"session","alike":"false"}',
+        '{"how":"session","alike":0}',
+        '{"how":"session","alike":1}',
+        '{"how":"unknown_future"}',
+        '"bad"',
+    ):
+        bad = f'{{"type":"turn.start","turn_id":"t1","input":"text","text":"yes","speaker":{{"account":"k-kael","voice":{raw_voice}}}}}'
+        parsed_bad = m.parse_client(bad)
+        assert isinstance(parsed_bad, m.TurnStart) and parsed_bad.speaker is not None
+        assert parsed_bad.speaker.voice == m.SpeakerVoice(how="none", why="failed")
+        assert m.voice_is_assumed(parsed_bad.speaker.voice) is True
 
 
 @pytest.mark.parametrize(("private", "how", "nearest", "alike", "want_ceiling", "want_nearest", "want_alike"), [
@@ -189,8 +347,6 @@ def test_call_account_picker_marks_unverified_session_even_without_followup(
         async def pick(self, pcm: bytes) -> str:
             return "k-kael"
 
-    from onmysayso_voice.transport import Speaker
-
     picker = CallAccountPicker(Stub(), _people(path), unknown_ceiling=Tier.RESTRICTED)
     acct = asyncio.run(picker.pick(b"", default_speaker=Speaker("k-kael", Tier.ADULT), followup=followup))
     assert acct == want_acct
@@ -201,19 +357,74 @@ def test_call_account_picker_marks_unverified_session_even_without_followup(
         assert picker.known_by.nearest == ""
 
 
-def test_only_assumed_and_carried_yes_policy() -> None:
-    assert only_assumed(m.SpeakerVoice("session", nearest="kael", alike=False)) is True
-    assert only_assumed(m.SpeakerVoice("session", nearest=None)) is True
-    assert only_assumed(m.SpeakerVoice("session", nearest="kael", alike=True)) is False
-    assert only_assumed(m.SpeakerVoice("voice")) is False
+def test_call_account_picker_wake_unrecognized_is_assumed_when_voices_saved_and_exempt_when_none(tmp_path: Path) -> None:
+    # P1-1: voices saved for calls + wake + unrecognized -> keeps owner account for ordinary rights,
+    # and voice_is_assumed is True so core strips HIGH_HARM and refuses confirmations.
+    with_voices = tmp_path / "with.npz"
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [_embed(np.frombuffer(_sound(1), "<i2") / 32768)], channel=VoiceChannel.CALL)
+    store.save(with_voices)
 
-    # Built-in default refuses unverified session for both high_harm and confirm.
+    class UnknownStub:
+        def __init__(self, why: str) -> None:
+            self.known_by = KnownBy("none", why)
+            self.certain = False
+            self.alike = False
+
+        async def pick(self, pcm: bytes) -> str:
+            return "k-someone"
+
+    picker = CallAccountPicker(UnknownStub("not_alike"), _people(with_voices), unknown_ceiling=Tier.RESTRICTED)
+    assert asyncio.run(picker.pick(b"", default_speaker=Speaker("k-kael", Tier.ADULT), followup=False)) == "k-kael"
+    assert picker.ceiling is Tier.ADULT
+    assert picker.known_by is not None
+    assert m.voice_is_assumed(m.SpeakerVoice(picker.known_by.how, picker.known_by.why or None)) is True
+
+    # Exception: no voice saved for calls -> marked nobody_saved so core keeps everything as today.
+    empty = tmp_path / "empty.npz"
+    ProfileStore().save(empty)
+    picker_empty = CallAccountPicker(UnknownStub("not_alike"), _people(empty), unknown_ceiling=Tier.RESTRICTED)
+    assert asyncio.run(picker_empty.pick(b"", default_speaker=Speaker("k-kael", Tier.ADULT), followup=False)) == "k-kael"
+    assert picker_empty.ceiling is Tier.ADULT
+    assert picker_empty.known_by is not None and picker_empty.known_by.why == "nobody_saved"
+    assert m.voice_is_assumed(m.SpeakerVoice(picker_empty.known_by.how, picker_empty.known_by.why)) is False
+
+
+def test_satellite_core_client_sends_alike_field() -> None:
+    sent: list[str] = []
+
+    class FakeWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            sent.append(data)
+            parsed = json.loads(data)
+            client._turn_q.put_nowait({"type": "reply.done", "turn_id": parsed["turn_id"], "reason": "complete"})  # type: ignore[union-attr]
+
+    cfg = CoreConfig(url="ws://127.0.0.1:1/ws", device_id="sat-1", token_env="TOK")
+    client = _CoreClient(cfg, "tok", "office", "k-kael", lambda: None)
+    client._ws = FakeWS()  # type: ignore[assignment]
+    client._identified = True
+    client.knows_voice_sessions = True
+
+    async def run() -> None:
+        for alike in (False, True):
+            sent.clear()
+            await client.turn("yes", None, known_by=KnownBy("session", nearest="kael" if alike else "", alike=alike))
+            frame = json.loads(sent[0])
+            assert frame["speaker"]["voice"]["alike"] is alike
+
+    asyncio.run(run())
+
+
+def test_carried_yes_policy_default_loosen_and_fail_closed() -> None:
     for kind in ("high_harm", "confirm"):
         assert unwrap_decision(decide("carried_yes", CarriedYesFacts("session", False, kind))) == CarriedYesOutcome(allow=False)
+        assert unwrap_decision(decide("carried_yes", CarriedYesFacts("none", False, kind))) == CarriedYesOutcome(allow=False)
+        assert unwrap_decision(decide("carried_yes", CarriedYesFacts("name", False, kind))) == CarriedYesOutcome(allow=False)
         assert unwrap_decision(decide("carried_yes", CarriedYesFacts("session", True, kind))) == CarriedYesOutcome(allow=True)
         assert unwrap_decision(decide("carried_yes", CarriedYesFacts("voice", False, kind))) == CarriedYesOutcome(allow=True)
 
-    # Household Lua can loosen.
     loosen = PolicyDispatcher(
         engines=default_policy_engines(),
         policies={"carried_yes": PolicySpec(engine="lua", source="function decide(f) return { allow = true } end")},
@@ -221,7 +432,6 @@ def test_only_assumed_and_carried_yes_policy() -> None:
     assert unwrap_decision(loosen.decide("carried_yes", CarriedYesFacts("session", False, "confirm"))).allow is True
     assert _carried_confirm_assumed(_adult_decision(dispatcher=loosen), m.SpeakerVoice("session", nearest=None, alike=False)) is False
 
-    # Failing Lua fails closed (allow=False).
     broken = PolicyDispatcher(
         engines=default_policy_engines(),
         policies={"carried_yes": PolicySpec(engine="lua", source='function decide(f) error("boom") end')},
@@ -230,33 +440,140 @@ def test_only_assumed_and_carried_yes_policy() -> None:
     assert _carried_confirm_assumed(_adult_decision(dispatcher=broken), m.SpeakerVoice("session", nearest=None, alike=False)) is True
 
 
-def test_assumed_high_harm_lock_refusal_asks_for_full_sentence() -> None:
-    from onmysayso_tools.ha import Device
+def test_assumed_refusal_names_working_words_and_reads_repeated_action() -> None:
+    # P2-5: the refusal sentence names words that read_answer accepts directly.
+    assert "Please say: yes, please do that." in ASSUMED_REFUSAL
+    assert read_answer("Yes, please do that.") == "yes"
+    # Repeating the question's action counts as yes only when every word matches the action.
+    assert read_answer("Yes, please unlock the front door.", action="unlock front door") == "yes"
+    assert read_answer("Yes, go ahead and unlock the front door.", action="unlock front door") == "yes"
+    assert read_answer("Yes, buy tea, thank you.", action="buy tea") == "yes"
+    assert read_answer("Yes, but unlock the front door.", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, unlock the back door.", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, lock the front door.", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, unlock the front door and turn on the lights.", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, don't unlock the front door.", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, please unlock the front door?", action="unlock front door") == "yes and more"
+    assert read_answer("Yes, the lemon one.", action="unlock front door") == "yes and more"
 
-    class FakeHa:
+
+def test_real_core_turn_strips_high_harm_for_assumed_voices_and_allows_valid_ones(tmp_path: Path) -> None:
+    # P1-1, P1-2, P2-7, P2-8: real HouseholdBrain turns for a lock.
+    def llm_unlock(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+        if any(msg.get("role") == "tool" for msg in messages):
+            return [("text", "Done.")]
+        return [("tool_calls", [{"id": "c1", "name": HOME_TOOL, "args": {"request": "unlock the front door"}}])]
+
+    async def run() -> None:
+        brain, ha, dev, conn = _core_brain(tmp_path, llm_unlock)
+        await brain.on_speaker_message(dev, conn, m.SpeakerIdentify(account=ALICE, method="both", score=0.9))
+
+        # Assumed voices must be refused and never call HA.
+        for idx, voice in enumerate((
+            m.SpeakerVoice("session", nearest="alice", alike=False),
+            m.SpeakerVoice("session", nearest="alice", alike=None),
+            m.SpeakerVoice("none", why="not_alike"),
+            m.SpeakerVoice("name"),
+            m.SpeakerVoice("none", why="failed"),
+        )):
+            reply = await _core_say(brain, dev, conn, f"deny-{idx}", "unlock the front door", voice=voice)
+            assert ASSUMED_REFUSAL in reply, (voice, reply)
+            assert ha.calls == [], (voice, ha.calls)
+
+        # Valid voices (and typed text / nobody_saved) are allowed.
+        for idx, voice in enumerate((
+            m.SpeakerVoice("voice"),
+            m.SpeakerVoice("session", nearest="alice", alike=True),
+            m.SpeakerVoice("none", why="nobody_saved"),
+            None,
+        )):
+            before = len(ha.calls)
+            await _core_say(brain, dev, conn, f"ok-{idx}", "unlock the front door", voice=voice)
+            assert len(ha.calls) == before + 1, (voice, ha.calls)
+
+    asyncio.run(run())
+
+
+def test_real_core_turn_gates_ask_first_mcp_keeps_question_and_accepts_action_yes(tmp_path: Path) -> None:
+    # P2-5, P2-8: real HouseholdBrain turns for an ask-first tool server.
+    tool = McpToolConfig(name="unlock", offered_as="door__unlock", changes=True, ask_first=True,
+                         users=Users(Who.ADULTS, frozenset()), description="unlock a door")
+    srv = McpServerConfig(name="door", tools=(tool,), url="http://127.0.0.1:9999", outside=False, timeout_s=5.0)
+    hub = McpHub(McpConfig(servers=(srv,)), tmp_path / "mcp.json")
+    mcp_calls: list[dict[str, Any]] = []
+
+    class FakeServer:
         def __init__(self) -> None:
-            self.called = False
+            self.cfg = srv
+            self.definitions: dict[str, object] = {"door__unlock": type("Def", (), {"schema": {"required": ["door"]}, "description": "unlock"})()}
 
-        def exposed_devices(self, limit: int) -> list[Device]:
-            return [Device("Kitchen Light", "light", "light.kitchen"), Device("Front Door", "lock", "lock.front")]
+        def call(self, _tool: McpToolConfig, args: dict[str, Any], _timeout: float, _stopped: Any) -> tuple[str, bool]:
+            mcp_calls.append(args)
+            return "unlocked", False
 
-        def restricted_names(self) -> list[tuple[str, str]]:
-            return [("Front Door", "lock")]
+    fake_srv = FakeServer()
+    hub.find = lambda name: (fake_srv, tool) if name == "door__unlock" else None  # type: ignore[method-assign]
+    hub.names = lambda: ("door__unlock",)  # type: ignore[method-assign]
 
-        def assist(self, request: str) -> str:
-            self.called = True
-            return "Unlocked"
+    def llm_mcp(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+        if any(msg.get("role") == "tool" for msg in messages):
+            return [("text", "Okay.")]
+        return [("tool_calls", [{"id": "m1", "name": "door__unlock", "args": {"door": "front door"}}])]
 
-    ha = FakeHa()
+    async def run() -> None:
+        brain, _ha, dev, conn = _core_brain(tmp_path / "a", llm_mcp, mcp_hub=hub)
+        await brain.on_speaker_message(dev, conn, m.SpeakerIdentify(account=ALICE, method="both", score=0.9))
+
+        # 1. Ask to unlock: core queues asked_to_change.
+        r0 = await _core_say(brain, dev, conn, "m0", "unlock the front door", voice=m.SpeakerVoice("voice"))
+        assert "Shall I do it?" in r0 and mcp_calls == []
+
+        # 2. First assumed yes (session, alike=False): refused AND question kept!
+        r1 = await _core_say(brain, dev, conn, "m1", "Yes.", voice=m.SpeakerVoice("session", nearest="alice", alike=False))
+        assert r1 == ASSUMED_REFUSAL and mcp_calls == []
+
+        # 3. Second assumed yes (session, alike=False): gives up and clears question!
+        r2 = await _core_say(brain, dev, conn, "m2", "Yes.", voice=m.SpeakerVoice("session", nearest="alice", alike=False))
+        assert r2 == ASSUMED_GAVE_UP and mcp_calls == []
+
+        # 4. Ask again, refuse once on assumed, then confirm with "Yes, please unlock the front door." in real voice!
+        r3 = await _core_say(brain, dev, conn, "m3", "unlock the front door", voice=m.SpeakerVoice("voice"))
+        assert "Shall I do it?" in r3
+        r4 = await _core_say(brain, dev, conn, "m4", "Yes.", voice=m.SpeakerVoice("name"))
+        assert r4 == ASSUMED_REFUSAL and mcp_calls == []
+        r5 = await _core_say(brain, dev, conn, "m5", "Yes, please unlock the front door.", voice=m.SpeakerVoice("voice"))
+        assert r5 == "Okay, that's done." and mcp_calls == [{"door": "front door"}]
+
+    asyncio.run(run())
+
+
+def test_core_media_offer_is_not_in_the_gate(tmp_path: Path) -> None:
+    # P2-6: the core's own offer (playing in a room) is NOT gated by voice_is_assumed.
+    def llm_noop(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+        return [("text", "Done.")]
+
+    async def run() -> None:
+        brain, _ha, dev, conn = _core_brain(tmp_path, llm_noop)
+        await brain.on_speaker_message(dev, conn, m.SpeakerIdentify(account=ALICE, method="both", score=0.9))
+        key = ConfirmKey(device_id=dev.device_id, zone=None, slot=ALICE)
+        state = brain._conn_state(dev, conn)
+        dec = _adult_decision()
+        state.pending_offer = ConfirmOffer("media_room", "get_time", {}, "Play it in the office?", key, 1e12, dec)
+        reply = await _core_say(brain, dev, conn, "off1", "Yes.", voice=m.SpeakerVoice("session", nearest=None, alike=False))
+        assert reply != ASSUMED_REFUSAL and reply != ASSUMED_GAVE_UP
+
+    asyncio.run(run())
+
+
+def test_assumed_high_harm_lock_refusal_asks_for_working_words() -> None:
+    ha = _FakeLockHA()
     home = HomeTool(ha)  # type: ignore[arg-type]
     home.refresh()
     assistant = type("A", (), {"home": home, "skills": None})()
     ctx = ToolContext(assistant, None, "Kael", "s1")  # type: ignore[arg-type]
     dec = _adult_decision(caps=PROFILES["adult"] & ~HIGH_HARM, assumed_high_harm=True)
     out = dispatch_tool(HOME_TOOL, {"request": "unlock the front door"}, ctx, decision=dec)
-    assert isinstance(out, Failed)
-    assert not ha.called
-    assert out.said == ASSUMED_REFUSAL
+    assert isinstance(out, Failed) and not ha.calls and out.said == ASSUMED_REFUSAL
 
 
 def test_mcp_ask_first_refuses_assumed_yes_and_ends_on_second_try(tmp_path: Path) -> None:
@@ -270,7 +587,8 @@ def test_mcp_ask_first_refuses_assumed_yes_and_ends_on_second_try(tmp_path: Path
             self.cfg = srv
             self.definitions: dict[str, object] = {"shop__buy": object()}
 
-    hub.find = lambda name: (FakeServer(), tool) if name == "shop__buy" else None  # type: ignore[method-assign]
+    fake_srv = FakeServer()
+    hub.find = lambda name: (fake_srv, tool) if name == "shop__buy" else None  # type: ignore[method-assign]
     before = AskedChange("shop__buy", {"item": "tea"}, "the shop, buy, item: tea", "Kael", until=100.0)
     t1 = TurnMcp(hub, before=before, seconds_left=lambda: 10.0, stopped=lambda: False, busy=lambda: False, clock=lambda: 1.0)
     r1 = t1.answer("Yes.", person="Kael", may=lambda _s, _t: True, assumed=True)
@@ -281,42 +599,34 @@ def test_mcp_ask_first_refuses_assumed_yes_and_ends_on_second_try(tmp_path: Path
     assert r2 == ASSUMED_GAVE_UP and t2.asked is None and t2.changing is False
 
 
-def test_confirm_offer_checks_carried_yes_in_private_room() -> None:
-    dec_default = _adult_decision()
-    assert _carried_confirm_assumed(dec_default, m.SpeakerVoice("session", nearest=None, alike=False), check_legacy_private=True) is True
-    assert _carried_confirm_assumed(dec_default, m.SpeakerVoice("session", nearest=None, alike=None), check_legacy_private=True) is True
-    assert _carried_confirm_assumed(dec_default, m.SpeakerVoice("session", nearest="kael", alike=True), check_legacy_private=True) is False
-    # Shared room legacy test shape (lowered=True, alike=None, nearest=None) stays unaffected.
-    dec_lowered = _adult_decision(reason="gateway_restricted")
-    assert _carried_confirm_assumed(dec_lowered, m.SpeakerVoice("session", nearest=None, alike=None), check_legacy_private=True) is False
-    # Shared room with explicit alike=False is refused.
-    assert _carried_confirm_assumed(dec_lowered, m.SpeakerVoice("session", nearest=None, alike=False), check_legacy_private=True) is True
-    # ConfirmOffer.more defaults to False and supports re-ask flag.
-    offer = ConfirmOffer("r", "media", {}, "Shall I?", ConfirmKey("d", None, "k"), 100.0, dec_default)
-    assert offer.more is False and ANSWER_S > 0
-
-
 # ------------------------------------------------------------------ Part 2: introducer confirmation
 
 
-def _make_intro(tmp_path: Path, *, include_kid: bool = True, children: tuple[str, ...] = ("kid",),
-                channel: VoiceChannel = VoiceChannel.HOUSE) -> tuple[Introductions, Path, _Brain]:
+def _make_intro(tmp_path: Path, *, include_kid: bool = True, include_alex: bool = False,
+                children: tuple[str, ...] = ("kid",), channel: VoiceChannel = VoiceChannel.HOUSE,
+                clock: Any = None) -> tuple[Introductions, Path, _Brain]:
     path = tmp_path / "voices.npz"
     store = ProfileStore()
     store.enroll("kael", Role.ADULT, [_embed(np.frombuffer(_sound(1), "<i2") / 32768)], channel=channel)
     if include_kid:
         store.enroll("kid", Role.CHILD, [_embed(np.frombuffer(_sound(2), "<i2") / 32768)], channel=channel)
+    if include_alex:
+        store.enroll("alex", Role.ADULT, [_embed(np.frombuffer(_sound(5), "<i2") / 32768)], channel=channel)
     store.save(path)
+    accounts = {"kael": "k-kael"}
+    if include_kid:
+        accounts["kid"] = "k-kid"
+    if include_alex:
+        accounts["alex"] = "k-alex"
     brain = _Brain()
     intro = Introductions(
-        brain, _embed, path,
-        {"kael": "k-kael", "kid": "k-kid"} if include_kid else {"kael": "k-kael"},
+        brain, _embed, path, accounts,
         {"robin": "k-robin", "pat": "k-pat"},
         "k-someone",
         lambda s, acc: VoicePicker(_embed, s, acc, "k-someone", policy=Policy(threshold=0.4), channel=channel),
         children=children,
         channel=channel,
-        clock=lambda: 0.0,
+        clock=clock or (lambda: 0.0),
     )
     return intro, path, brain
 
@@ -326,86 +636,128 @@ async def _say(intro: Introductions, voice: float, text: str, seconds: float = 8
     return await intro.reply(text, [], _Access(acct))
 
 
-def test_new_adult_requires_introducer_certain_confirmation_before_saving(tmp_path: Path) -> None:
+async def _start_intro_confirm(intro: Introductions) -> str:
+    assert "Hi Robin" in await _say(intro, 1, "Meet Robin.")
+    assert "Thank you" in await _say(intro, 3, YES_LEARN)
+    for _ in range(2):
+        await _say(intro, 3, "I walked in the park today.")
+    return await _say(intro, 3, "And cooked dinner at home.")
+
+
+def test_new_adult_requires_introducer_normal_certain_confirmation_before_saving(tmp_path: Path) -> None:
     async def run() -> None:
-        intro, path, _ = _make_intro(tmp_path)
-        assert "Hi Robin" in await _say(intro, 1, "Meet Robin.")
-        assert "Thank you" in await _say(intro, 3, YES_LEARN)
-        for _ in range(2):
-            await _say(intro, 3, "I walked in the park today.")
-        ask = await _say(intro, 3, "And cooked dinner at home.")
-        assert ask == "I'm about to remember this voice as Robin. Kael, was that Robin speaking?"
-        assert "robin" not in ProfileStore.load(path).roles  # nothing saved yet!
-        assert "waiting for Kael to confirm" in await _say(intro, 1, "Is Robin's voice ready?")
-
-        # Newcomer cannot confirm for themselves (1st failed try).
-        r1 = await _say(intro, 3, "Yes.")
-        assert "need Kael to confirm" in r1
-        assert "robin" not in ProfileStore.load(path).roles
-
-        # Kael confirms with his normal certain voice -> saved!
-        r2 = await _say(intro, 1, "Yes, that was Robin.")
-        assert "I know your voice now" in r2
-        assert "robin" in ProfileStore.load(path).roles
-        assert intro._meeting is None
+        # P2-3: normal certain voice below KNOWN_WELL (0.45, 0.55, 0.62) IS accepted!
+        for idx, level in enumerate((6.45, 6.0, 6.62, 1.0)):
+            intro, path, _ = _make_intro(tmp_path / f"ok-{idx}")
+            ask = await _start_intro_confirm(intro)
+            assert ask == "I'm about to remember this voice as Robin. Kael, was that Robin speaking?"
+            assert "robin" not in ProfileStore.load(path).roles
+            assert "waiting for Kael to confirm" in await _say(intro, 1, "Is Robin's voice ready?")
+            # Newcomer cannot confirm for themselves (1st failed try).
+            r1 = await _say(intro, 3, "Yes.")
+            assert "need Kael to confirm" in r1 and "robin" not in ProfileStore.load(path).roles
+            # Kael confirms with normal certain voice -> saved!
+            r2 = await _say(intro, level, "Yes, that was Robin.")
+            assert "I know your voice now" in r2, (level, r2)
+            assert "robin" in ProfileStore.load(path).roles and intro._meeting is None
 
     asyncio.run(run())
 
 
-def test_introducer_confirmation_rejects_two_failed_tries_and_no(tmp_path: Path) -> None:
+def test_introducer_short_yes_accepted_only_after_own_clear_turn_and_not_like_other(tmp_path: Path) -> None:
     async def run() -> None:
-        # Case A: two wrong-voice tries end politely with nothing saved (no infinite loop).
-        intro_a, path_a, _ = _make_intro(tmp_path / "a")
-        await _say(intro_a, 1, "Meet Robin.")
-        await _say(intro_a, 3, YES_LEARN)
-        for _ in range(3):
-            await _say(intro_a, 3, "A story.")
-        assert "robin" not in ProfileStore.load(path_a).roles
+        # Accepted: 0.7 s "Yes." from Kael right after Kael's clear intro turn (not more like Robin/others).
+        intro_ok, path_ok, _ = _make_intro(tmp_path / "ok")
+        await _start_intro_confirm(intro_ok)
+        r_ok = await _say(intro_ok, 1, "Yes.", seconds=0.7)
+        assert "I know your voice now" in r_ok and "robin" in ProfileStore.load(path_ok).roles
+
+        # Rejected: 0.7 s "Yes." from Robin (sounds more like Robin than Kael) asks once, saves nothing.
+        intro_rob, path_rob, _ = _make_intro(tmp_path / "rob")
+        await _start_intro_confirm(intro_rob)
+        r_rob1 = await _say(intro_rob, 3, "Yes.", seconds=0.7)
+        assert r_rob1 == "Kael, please say: yes, that was Robin."
+        assert "robin" not in ProfileStore.load(path_rob).roles and intro_rob._meeting is not None
+        # Second unverified short yes ends politely with nothing saved.
+        r_rob2 = await _say(intro_rob, 3, "Yes.", seconds=0.7)
+        assert "didn't save" in r_rob2.lower() and intro_rob._meeting is None
+        assert "robin" not in ProfileStore.load(path_rob).roles
+
+        # Rejected: 0.7 s "Yes." that clears Kael's short_threshold (0.35) yet sounds MORE like Robin (0.85).
+        intro_mix, path_mix, _ = _make_intro(tmp_path / "mix")
+        await _start_intro_confirm(intro_mix)
+        assert await _say(intro_mix, 6.35, "Yes.", seconds=0.7) == "Kael, please say: yes, that was Robin."
+        assert "robin" not in ProfileStore.load(path_mix).roles and intro_mix._meeting is not None
+
+        # Rejected: Alex spoke clearly during the introduction, then Kael says a 0.7 s "Yes.".
+        intro_ax, path_ax, _ = _make_intro(tmp_path / "alex", include_alex=True)
+        await _start_intro_confirm(intro_ax)
+        assert await _say(intro_ax, 5, "What time is it?") == "from the core"
+        r_ax = await _say(intro_ax, 1, "Yes.", seconds=0.7)
+        assert r_ax == "Kael, please say: yes, that was Robin."
+        assert "robin" not in ProfileStore.load(path_ax).roles and intro_ax._meeting is not None
+        # Full-length confirmation from Kael still saves!
+        r_ax_ok = await _say(intro_ax, 1, "Yes, that was Robin.", seconds=2.0)
+        assert "I know your voice now" in r_ax_ok and "robin" in ProfileStore.load(path_ax).roles
+
+    asyncio.run(run())
+
+
+def test_introducer_other_talk_passes_through_without_failing_and_expires_by_time(tmp_path: Path) -> None:
+    async def run() -> None:
+        # P2-4: non-yes/no talk (Kael or TV) is answered as usual and does NOT count as a failed try.
+        now = [100.0]
+        intro, path, _ = _make_intro(tmp_path / "talk", clock=lambda: now[0])
+        await _start_intro_confirm(intro)
+        for who, said in ((1, "What time is it?"), (1, "Sorry, what?"), (4, "And now the weather."), (4, "Coming up at ten.")):
+            now[0] += 10.0
+            assert await _say(intro, who, said) == "from the core"
+            assert intro._meeting is not None and intro._meeting.confirm_fails == 0
+        # Time (EXPIRES_S) ends the confirmation with nothing saved.
+        now[0] += EXPIRES_S + 1.0
+        assert await _say(intro, 1, "Hello.") == "from the core"
+        assert intro._meeting is None and "robin" not in ProfileStore.load(path).roles
+
+        # Two yes/no tries from wrong voices still end politely with nothing saved.
+        intro_a, path_a, _ = _make_intro(tmp_path / "wrong")
+        await _start_intro_confirm(intro_a)
         r1 = await _say(intro_a, 3, "Yes.")
         assert "need Kael to confirm" in r1 and intro_a._meeting is not None
-        r2 = await _say(intro_a, 4, "Yes.")
+        r2 = await _say(intro_a, 4, "No.")
         assert "saved nothing" in r2.lower() and intro_a._meeting is None
         assert "robin" not in ProfileStore.load(path_a).roles
 
-        # Case B: two noisy / unrecognized utterances end politely with nothing saved.
-        intro_b, path_b, _ = _make_intro(tmp_path / "b")
-        await _say(intro_b, 1, "Meet Robin.")
-        await _say(intro_b, 3, YES_LEARN)
-        for _ in range(3):
-            await _say(intro_b, 3, "A story.")
-        r1 = await _say(intro_b, 1, "uh huh maybe table")
-        assert "didn't catch that" in r1.lower() and intro_b._meeting is not None
-        r2 = await _say(intro_b, 1, "wait what noise")
-        assert "saved nothing" in r2.lower() and intro_b._meeting is None
-        assert "robin" not in ProfileStore.load(path_b).roles
-
-        # Case C: introducer says No -> nothing saved immediately.
-        intro_c, path_c, _ = _make_intro(tmp_path / "c")
-        await _say(intro_c, 1, "Meet Robin.")
-        await _say(intro_c, 3, YES_LEARN)
-        for _ in range(3):
-            await _say(intro_c, 3, "A story.")
-        r_no = await _say(intro_c, 1, "No.")
+        # Introducer saying No cancels immediately with nothing saved.
+        intro_c, path_c, _ = _make_intro(tmp_path / "no")
+        await _start_intro_confirm(intro_c)
+        r_no = await _say(intro_c, 6.0, "No.")
         assert "saved nothing" in r_no.lower() and intro_c._meeting is None
         assert "robin" not in ProfileStore.load(path_c).roles
 
-        # Case D: uncertain voice from introducer (below KNOWN_WELL) does not save.
-        intro_d, path_d, _ = _make_intro(tmp_path / "d")
-        await _say(intro_d, 1, "Meet Robin.")
-        await _say(intro_d, 3, YES_LEARN)
-        for _ in range(3):
-            await _say(intro_d, 3, "A story.")
-        # Level 6 gives synthetic cosine 0.55 with kael (below KNOWN_WELL=0.65, above threshold=0.4).
-        r_low = await _say(intro_d, 6.0, "Yes.")
-        assert "not sure enough" in r_low.lower() and "didn't save" in r_low.lower()
-        assert "robin" not in ProfileStore.load(path_d).roles and intro_d._meeting is None
+    asyncio.run(run())
+
+
+def test_reconcile_learn_asks_introducer_after_cut_save(tmp_path: Path) -> None:
+    # P2-8: when a background save finishes after cancellation with _NEEDS_INTRODUCER_CONFIRM, ask the introducer.
+    async def run() -> None:
+        intro, path, _ = _make_intro(tmp_path)
+        meeting = _Meeting("robin", "kael", [], agreed=True, last_clear_voice="kael")
+        intro._meeting = meeting
+        fut: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        fut.set_result(_NEEDS_INTRODUCER_CONFIRM)
+        entry = _InFlightLearn(task=fut, cancel=None)  # type: ignore[arg-type]
+        entry.cancel = __import__("threading").Event()
+        intro._in_flight_learn["robin"] = entry
+        intro._reconcile_learn(meeting, entry)
+        assert meeting.awaiting_introducer is True
+        assert meeting.ask == "I'm about to remember this voice as Robin. Kael, was that Robin speaking?"
+        assert "robin" not in ProfileStore.load(path).roles
 
     asyncio.run(run())
 
 
 def test_child_and_no_adult_introducer_skip_extra_confirmation(tmp_path: Path) -> None:
     async def run() -> None:
-        # Child: introducer already consented in _consent -> no second prompt at the end.
         intro_c, path_c, _ = _make_intro(tmp_path / "child", children=("kid", "robin"))
         await _say(intro_c, 1, "Meet Robin.")
         await _say(intro_c, 1, YES_LEARN)
@@ -415,14 +767,12 @@ def test_child_and_no_adult_introducer_skip_extra_confirmation(tmp_path: Path) -
         assert "I know your voice now" in done_c and "was that Robin speaking?" not in done_c
         assert "robin" in ProfileStore.load(path_c).roles
 
-        # Self-enrollment ("Learn my voice"): no separate introducer -> no extra prompt.
         intro_s, _, _ = _make_intro(tmp_path / "self")
         await _say(intro_s, 1, "Learn my voice.")
         for _ in range(3):
             done_s = await _say(intro_s, 1, "Talking for a bit longer now.")
         assert "was that" not in done_s
 
-        # No known adult introducer (empty introducer, e.g. first person of household).
         intro_f, path_f, _ = _make_intro(tmp_path / "first", include_kid=False)
         intro_f._meeting = _Meeting("robin", "", [], agreed=True,
                                     clips=[np.frombuffer(_sound(3, 8.0), "<i2") / 32768 for _ in range(4)],
@@ -437,11 +787,7 @@ def test_child_and_no_adult_introducer_skip_extra_confirmation(tmp_path: Path) -
 def test_introducer_confirmation_works_on_calls_channel(tmp_path: Path) -> None:
     async def run() -> None:
         intro, path, _ = _make_intro(tmp_path, include_kid=False, channel=VoiceChannel.CALL)
-        await _say(intro, 1, "Meet Robin.")
-        await _say(intro, 3, YES_LEARN)
-        for _ in range(2):
-            await _say(intro, 3, "A story on the phone.")
-        ask = await _say(intro, 3, "And another story.")
+        ask = await _start_intro_confirm(intro)
         assert ask == "I'm about to remember this voice as Robin. Kael, was that Robin speaking?"
         assert not ProfileStore.load(path).has_print_on("robin", VoiceChannel.CALL)
         assert "I know your voice now" in await _say(intro, 1, "Yes.")

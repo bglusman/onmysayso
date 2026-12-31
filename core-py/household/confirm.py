@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 ANSWER_S = 60.0  # for the yes
-ASSUMED_REFUSAL = "I need to be sure it's you before I do that. Please say it again in a full sentence."
+ASSUMED_REFUSAL = "I need to be sure it's you before I do that. Please say: yes, please do that."
 ASSUMED_GAVE_UP = "I still couldn't tell whose voice that was, so I haven't done it."
 
 _LEAD = r"\W*(?:(?:oh|ok|okay|actually|please|well|hey|just|sorry|um|uh|hm+)\b\W*)*"
@@ -21,6 +21,13 @@ _REFUSAL = (r"(?:no|nope|nah|no way|not now|not yet|not that|absolutely not|defi
             r"|wait|hold on|hang on|cancel|stop|quit|abort|undo|forget|delete|remove|erase|drop|skip|scrap|scratch|leave|ignore|dismiss|discard|keep)")
 _NO = re.compile(_LEAD + rf"{_REFUSAL}\b(?:\W+(?:{_REFUSAL}|{_IT}|do (?:it|that)|alone|as it is|then|please|thanks|thank you|sorry|ok|okay)\b)*\W*", re.I)
 _STARTS_YES = re.compile(_LEAD + r"(?:yes|yeah|yep|yup|sure)\b", re.I)
+_YES_ACTION_LEAD = re.compile(_LEAD + r"(?:yes|yeah|yep|yup|sure)\b\W*(?:(?:ok|okay|please|go ahead|and)\b\W*)*", re.I)
+_ACTION_FILLER = frozenset(("the", "a", "an", "my", "our", "your", "to", "for", "in", "on", "at", "of", "from", "with",
+                            "it", "that", "this", "them", "those", "these", "go", "ahead", "and", "do", "please"))
+_TAIL_POLITE = frozenset(("please", "thanks", "thank", "you", "ok", "okay"))
+_NOT_ACTION_YES = frozenset(("no", "not", "don't", "dont", "never", "but", "wait", "except", "unless", "cancel", "stop",
+                             "instead", "maybe", "if", "later", "only", "or"))
+_WORDS = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 
 _OFFER_LEAD = r"\W*(?:(?:oh|well|please|um|uh|hm+)\b\W*)*"
 _YES_HEAD = r"(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|play it|do it|do that|please do|that['’]s fine)"
@@ -49,16 +56,36 @@ class ConfirmOffer:
     key: ConfirmKey
     until: float
     asked_with: Any
-    more: bool = False  # already asked for a fuller sentence to be sure whose voice it was
 
 
-def read_answer(said: str) -> Answer | None:
+def _repeats_action(said: str, action: str) -> bool:
+    """True when ``said`` starts with yes and every remaining word only repeats ``action`` (plus filler/politeness)."""
+    m_lead = _YES_ACTION_LEAD.match(said)
+    if m_lead is None:
+        return False
+    rest = _WORDS.findall(said[m_lead.end():].lower().replace("’", "'"))
+    while rest and rest[-1] in _TAIL_POLITE:
+        rest.pop()
+    if not rest:
+        return False
+    if any(w in _NOT_ACTION_YES for w in rest):
+        return False
+    act_words = set(_WORDS.findall(action.lower().replace("’", "'"))) - _NOT_ACTION_YES
+    act_content = act_words - _ACTION_FILLER
+    if not act_content:
+        return False
+    return all(w in act_words or w in _ACTION_FILLER for w in rest) and any(w in act_content for w in rest)
+
+
+def read_answer(said: str, *, action: str = "") -> Answer | None:
     """Only "yes" is an agreement. "yes and more": it starts with a yes, and the rest may change what it means. None: it is no answer."""
     if not said.rstrip().endswith("?"):
         if _YES.fullmatch(said):
             return "yes"
         if _NO.fullmatch(said):
             return "no"
+        if action and _repeats_action(said, action):
+            return "yes"
     return "yes and more" if _STARTS_YES.match(said) else None
 
 

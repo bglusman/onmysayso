@@ -254,12 +254,15 @@ class Call:
         await self._send({"type": "speaker.identify", "account": ALICE, "score": 0.9, "method": "both"})
         assert (await self._recv())["state"] == "identified"
 
-    async def say(self, text: str, hint: str | None = None, *, voice: bool = False, how: str | None = None, nearest: str | None = None) -> str:
-        """``voice``: say it as the voice agent does, with the state of its call. ``how``: how a shared microphone knows whose voice it is, and ``nearest``, whose it sounds like."""
+    async def say(self, text: str, hint: str | None = None, *, voice: bool = False, how: str | None = None,
+                  nearest: str | None = None, alike: bool | None = None) -> str:
+        """``voice``: say it as the voice agent does, with the state of its call. ``how``: how a shared microphone knows whose voice it is, ``nearest``, whose it sounds like, and ``alike`` for a session match."""
         self._n += 1
         self.events, self.waits, started = [], [], time.monotonic()
+        voice_block = ({"voice": {"how": how, **({"nearest": nearest} if nearest else {}),
+                                  **({"alike": alike} if alike is not None else {})}} if how else {})
         await self._send({"type": "turn.start", "turn_id": f"t{self._n}", "input": "text", "text": text,
-                          "speaker": {"account": ALICE, **({"voice": {"how": how, **({"nearest": nearest} if nearest else {})}} if how else {})}, **({"privacy_hint": hint} if hint else {}),
+                          "speaker": {"account": ALICE, **voice_block}, **({"privacy_hint": hint} if hint else {}),
                           **({"listening_mode": "always", "reply_max_words": 40} if voice else {})})
         said = ""
         while True:

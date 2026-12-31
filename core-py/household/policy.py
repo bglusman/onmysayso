@@ -46,7 +46,7 @@ class TurnDecision:
     memory_zone: str | None = None
     context_private: bool = False
     own_memory: bool = False  # a child whose household gave them a memory: what they said, and nobody else's
-    assumed_high_harm: bool = False  # HIGH_HARM stripped because a session-carried turn did not sound alike
+    assumed_high_harm: bool = False  # HIGH_HARM stripped because this turn's voice is only assumed
     dispatcher: PolicyDispatcher | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:

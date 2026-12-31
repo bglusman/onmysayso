@@ -16,6 +16,7 @@ from typing import Any
 from onmysayso_client.people import People, voice_ceiling
 from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
+from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
@@ -229,7 +230,9 @@ def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, acc
     if known is None or known.how != "session":
         return True
     everyone = {**people.accounts, **people.newcomers}  # somebody introduced by voice counts too
-    return everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+    is_alike = everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+    return not voice_is_assumed(SpeakerVoice(how=known.how, why=known.why or None, nearest=known.nearest or None,
+                                             saved=known.saved, alike=is_alike))
 
 
 class CeilingPicker:
@@ -374,9 +377,9 @@ class CallAccountPicker:
         """Whether this utterance sounds like ``account`` (this turn's voice, or a session still sounding alike)."""
         if known is None:
             return False
-        if known.how == "voice":
-            return True
-        return known.how == "session" and _session_sounds_alike(self._people, inner, known, account)
+        is_alike = _session_sounds_alike(self._people, inner, known, account) if known.how == "session" else known.alike
+        return not voice_is_assumed(SpeakerVoice(how=known.how, why=known.why or None, nearest=known.nearest or None,
+                                                 saved=known.saved, alike=is_alike))
 
     def _mark_session_known_by(self, inner: Any, known: KnownBy | None, account: str) -> None:
         if known is None or known.how != "session":
@@ -425,6 +428,9 @@ class CallAccountPicker:
             return self._people.unknown
         if not recognized or account == self._people.unknown:
             no_voices_for_calls = (known is not None and known.why == "nobody_saved") or not has_call_voices
+            if no_voices_for_calls:
+                self._known_by = (replace(known, how="none", why="nobody_saved", nearest="")
+                                  if known is not None else KnownBy("none", "nobody_saved"))
             if default_speaker is not None and (no_voices_for_calls or not followup):
                 self.ceiling = default_speaker.ceiling
                 return default_speaker.identity

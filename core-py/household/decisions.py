@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar, assert_never, overload
 
 from onmysayso_memory.memory import MODES
+from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_tools.skill_spec import OFFER_REASON_RANK
 from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
@@ -628,7 +629,10 @@ def _decide_skill_choice(facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceO
 
 
 def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]:
-    return DecisionResult(DecisionStatus.DECIDED, CarriedYesOutcome(allow=not (facts.how == "session" and not facts.alike)))
+    return DecisionResult(
+        DecisionStatus.DECIDED,
+        CarriedYesOutcome(allow=not voice_is_assumed(SpeakerVoice(how=facts.how, alike=facts.alike))),
+    )
 
 
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts

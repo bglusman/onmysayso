@@ -74,8 +74,8 @@ from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, H
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
-from household.confirm import ANSWER_S, ASSUMED_GAVE_UP, ASSUMED_REFUSAL, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
-from household.forget import Asked, ForgetRequest, only_assumed
+from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
+from household.forget import Asked, ForgetRequest
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, ErrorCategory, TurnCancelled
@@ -256,7 +256,6 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
         self.pending_offer: tuple[str, str, Any, str] | None = None
-        self.pending_reask: ConfirmOffer | None = None
         self.asked_rooms: tuple[str, ...] = ()
         self.last_speaker_room, self.speaker_room = last_speaker_room, None
         self.form_store, self.form_handons, self.form_key = form_store, form_handons, form_key
@@ -449,19 +448,11 @@ def _voice_recognized(slot: SlotView, voice: m.SpeakerVoice | None, *, guest_hin
     return voice.how == "voice"
 
 
-def _carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None, *, check_legacy_private: bool = False) -> bool:
-    """True when a session-carried turn must not answer yes to an open confirmation under ``carried_yes`` policy."""
-    if check_legacy_private:
-        flagged = (
-            voice is not None
-            and voice.how == "session"
-            and (voice.alike is False or (voice.alike is None and not voice.nearest and not decision.lowered))
-        )
-    else:
-        flagged = only_assumed(voice)
-    if not flagged or voice is None:
+def _carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None) -> bool:
+    """True when a turn's voice must not answer yes to an open confirmation under ``carried_yes`` policy."""
+    if not m.voice_is_assumed(voice) or voice is None:
         return False
-    facts = CarriedYesFacts(how=voice.how, alike=False, kind="confirm")
+    facts = CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="confirm")
     res = decision.dispatcher.decide("carried_yes", facts) if decision.dispatcher is not None else decide("carried_yes", facts)
     return not unwrap_decision(res).allow
 
@@ -917,13 +908,6 @@ class HouseholdAgent(Agent):
                     yield "Okay, I won't do that."
                     return
                 else:
-                    if _carried_confirm_assumed(decision, voice, check_legacy_private=True):
-                        if offer_before.more:
-                            yield ASSUMED_GAVE_UP
-                        else:
-                            self.assistant.pending_reask = replace(offer_before, until=time.monotonic() + ANSWER_S, more=True)
-                            yield ASSUMED_REFUSAL
-                        return
                     same_request = (decision.lowered and not decision.private_turn
                                     and getattr(self.assistant, "turn_source", None) == "followup"
                                     and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
@@ -2590,10 +2574,10 @@ class HouseholdBrain:
                 limit=limit, playing=is_playing, turn_source=turn_source, voice_recognized=voice_ok,
                 dispatcher=self._policy,
             )
-            if only_assumed(voice) and (decision.access.caps & HIGH_HARM):
+            if m.voice_is_assumed(voice) and (decision.access.caps & HIGH_HARM):
                 assert voice is not None
                 cy = unwrap_decision(self._policy.decide(
-                    "carried_yes", CarriedYesFacts(how=voice.how, alike=False, kind="high_harm"),
+                    "carried_yes", CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="high_harm"),
                 ))
                 if not cy.allow:
                     decision = replace(
@@ -2716,7 +2700,7 @@ class HouseholdBrain:
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
-            unsure_whose=only_assumed(voice),
+            unsure_whose=m.voice_is_assumed(voice),
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
@@ -3286,8 +3270,6 @@ class HouseholdBrain:
         if assistant.pending_offer is not None:
             reason, tool, call, question = assistant.pending_offer
             state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
-        elif assistant.pending_reask is not None:
-            state.pending_offer = assistant.pending_reask
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         completed = HistoryTurn(

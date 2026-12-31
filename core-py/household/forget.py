@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from onmysayso_memory.memory import Event, Viewer, fts_query, words
-from onmysayso_protocol.messages import SpeakerVoice
 from onmysayso_tools.outcome import Failed, Looked, Malformed, Untried
 from onmysayso_tools.tools import ToolContext
 
@@ -51,12 +50,6 @@ class Asked:
     @property
     def it(self) -> str:
         return "it" if len(self.read_out) == 1 else "them"
-
-
-def only_assumed(voice: SpeakerVoice | None) -> bool:
-    """The turn counts as the person's who was recognized a moment ago, but does not sound clearly most like them. Nothing lasting is done on that:
-    it may be somebody else."""
-    return voice is not None and voice.how == "session" and (not voice.nearest or voice.alike is False)
 
 
 def _plain(text: str) -> str:

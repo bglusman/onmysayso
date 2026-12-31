@@ -475,7 +475,9 @@ class TurnMcp:
         found = self._hub.find(before.name) if before is not None else None
         if before is None or found is None or before.person != person:
             return None
-        answer = read_answer(said)
+        tool_part = before.name.split("__", 1)[-1].replace("_", " ")
+        action_text = " ".join([tool_part, *(str(v) for v in before.args.values())])
+        answer = read_answer(said, action=action_text)
         if answer is None:
             return None
         if self._clock() > before.until:
