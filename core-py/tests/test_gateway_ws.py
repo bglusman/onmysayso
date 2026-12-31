@@ -29,7 +29,7 @@ sys.path.insert(0, str(HERE.parent))
 from household.brain import build_household_config  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.gateway import account_tag  # noqa: E402
-from household.llm import BrainError  # noqa: E402
+from household.llm import BrainError, ErrorCategory  # noqa: E402
 from household.socratic import CHILD_PROMPT, PROMPT  # noqa: E402
 
 
@@ -497,6 +497,40 @@ def test_unattested_gateway_cannot_persist_learning_mode(tmp_path: Path) -> None
                               "text": "Stop learning mode"})
                 assert "Socratic dialogue is off" in _text_of(await s.until("reply.done"))
                 assert local.requests == []
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        local.stop()
+        ha.stop()
+
+
+@pytest.mark.parametrize(("failure", "words"), [
+    (BrainError("scripted: 401 from secret-host", category=ErrorCategory.AUTH), "did not accept the key"),
+    (BrainError("scripted: refused by secret-host", category=ErrorCategory.NETWORK), "cannot be reached"),
+    (None, "took too long"),
+])
+def test_a_client_is_told_what_kind_of_failure_kept_the_model_from_answering(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: BrainError | None, words: str) -> None:
+    local, ha = _StubLLM(), _StubHA()
+    app, cfg = _make_endpoint(tmp_path, local, ha)
+
+    def fail_chat(*args: Any, **kwargs: Any) -> Any:
+        if failure is not None:
+            raise failure
+        raise TimeoutError
+
+    monkeypatch.setattr(cfg.brain._local_llm, "chat", fail_chat)
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as s:
+                assert (await s.hello("hh-alice", "alice-secret-token"))["type"] == "hello.ok"
+                await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "What is a heat pump?"})
+                [error] = [f for f in await s.until("reply.done") if isinstance(f, dict) and f["type"] == "error"]
+                assert error["code"] == "internal" and words in error["message"] and "secret-host" not in error["message"]
         finally:
             await cfg.brain.shutdown()
 

@@ -489,6 +489,50 @@ def _raw_cfg(tmp_path: Path, **over: Any) -> dict[str, Any]:
     return raw
 
 
+def test_the_page_has_words_for_every_kind_of_model_failure() -> None:
+    from household.llm import ErrorCategory
+    from web_client.server import WHY_NO_ANSWER
+
+    assert set(WHY_NO_ANSWER) == {str(c) for c in ErrorCategory} - {"unknown"}
+
+
+def test_a_state_dir_in_the_home_directory_is_one_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from household.config import parse_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert parse_config(_raw_cfg(tmp_path, state_dir="~/oms-state")).state_dir == tmp_path / "oms-state"
+
+
+def test_state_dir_with_existing_unexpanded_folder_refuses_to_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from household.config import parse_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    legacy = tmp_path / "~" / "oms"
+    legacy.mkdir(parents=True)
+    with pytest.raises(ValueError, match="move it") as ei:
+        parse_config(_raw_cfg(tmp_path, state_dir="~/oms"))
+    msg = str(ei.value)
+    assert str(legacy) in msg and str(tmp_path / "oms") in msg
+    (tmp_path / "oms").mkdir()  # memory made it long ago: moving the folder itself would put it inside, where nobody looks
+    with pytest.raises(ValueError, match="which also exists: move what is in the first one into it"):
+        parse_config(_raw_cfg(tmp_path, state_dir="~/oms"))
+
+
+def test_state_dir_with_unknown_tilde_user_is_a_value_error_not_a_traceback(tmp_path: Path) -> None:
+    import subprocess
+    from household.config import parse_config
+
+    with pytest.raises(ValueError, match="state_dir"):
+        parse_config(_raw_cfg(tmp_path, state_dir="~nosuchuser/x"))
+    cfg_file = tmp_path / "household.json"
+    cfg_file.write_text(json.dumps(_raw_cfg(tmp_path, state_dir="~nosuchuser/x")))
+    endpoint = Path(__file__).resolve().parents[1] / "endpoint.py"
+    res = subprocess.run([sys.executable, str(endpoint), "--config", str(cfg_file), "--check"], capture_output=True, text=True, check=False)
+    assert res.returncode == 1 and "PROBLEM" in res.stderr and "Traceback" not in res.stderr
+
+
 def test_secrets_resolve_from_named_env_vars_and_never_show_in_repr(tmp_path: Path) -> None:
     from household.config import parse_config
 
@@ -564,8 +608,10 @@ def test_via_curl_reaches_the_brains_ha_client_and_the_request_goes_through_curl
 
 
 @pytest.mark.parametrize(("status", "expected"), [
+    (307, "redirect"),
     (400, "bad_request"),
     (401, "auth"),
+    (402, "quota"),
     (403, "auth"),
     (404, "bad_request"),
     (408, "timeout"),
@@ -609,6 +655,59 @@ def test_brain_error_category_for_http_status(monkeypatch: pytest.MonkeyPatch, s
     with pytest.raises(BrainError) as ei:
         list(client.chat([{"role": "user", "content": "hi"}], []))
     assert str(ei.value) == f"local:stub: HTTP {status}"
+    assert ei.value.category == ErrorCategory(expected)
+
+
+@pytest.mark.parametrize(("status", "ctype", "body", "expected"), [
+    (429, "application/json", b'{"error":{"code":"insufficient_quota","message":"quota exceeded"}}', "quota"),
+    (429, "application/json", b'{"error":{"code":"rate_limit_exceeded","message":"slow down"}}', "rate_limited"),
+    (403, "application/json", b'{"error":{"code":"unsupported_country_region_territory","message":"region not supported"}}', "region"),
+    (200, "application/json", b'{"error":{"code":"insufficient_quota","message":"no credit"}}', "quota"),
+    (200, "application/json", b'{"error":{"message":"internal failure"}}', "server"),
+    (200, "text/event-stream", b'data: {"error":{"message":"stream broke"}}\n\n', "server"),
+])
+def test_brain_error_category_for_error_bodies(
+    monkeypatch: pytest.MonkeyPatch, status: int, ctype: str, body: bytes, expected: str
+) -> None:
+    from household.llm import ErrorCategory
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.status = status
+            self._lines = body.splitlines(keepends=True)
+
+        def getheader(self, name: str) -> str:
+            return ctype if name.lower() == "content-type" else ""
+
+        def read(self, n: int = -1) -> bytes:
+            return body
+
+        def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+        def close(self) -> None:
+            pass
+
+    class _FakeConn:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.sock = None
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    client = AbortableOpenAIToolChat("stub", "http://127.0.0.1:9/v1", timeout=5.0)
+    with pytest.raises(BrainError) as ei:
+        list(client.chat([{"role": "user", "content": "hi"}], []))
     assert ei.value.category == ErrorCategory(expected)
 
 

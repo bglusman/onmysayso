@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 # Source commit installed: ${commit}
 WorkingDirectory=${app_dir}
+# The throwaway user has no home that every system can look up (Debian 12 cannot), and the program asks for one.
+Environment=HOME=${state_dir}
 Environment=HA_VENDOR_DIR=${state_dir}/vendor
 # The site file's debug_audio setting. "everyone" records raw audio, with [recording] consent = true in the config.
 Environment=ONMYSAYSO_DEBUG_AUDIO=${debug_audio}

@@ -122,3 +122,30 @@ def test_session_wraps_voxturn_preload_errors_in_config_error(tmp_path: Path, mo
         sess_mod.Session(
             vox_cfg, FakeRoom(), environ={}, spotter=LoudWake(), stt=Stt(), tts=Tts(), brain=Brain(), vad_factory=EnergyVad,
         )
+
+
+def _without_portaudio(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def without(name, *a, **k):
+        if name == "sounddevice":
+            raise OSError("PortAudio library not found")   # what the package does on a Linux that has no libportaudio2
+        return real(name, *a, **k)
+    monkeypatch.delitem(__import__("sys").modules, "sounddevice", raising=False)
+    monkeypatch.setattr(builtins, "__import__", without)
+
+
+def test_without_portaudio_it_names_the_package_instead_of_a_traceback(monkeypatch, capsys):
+    _without_portaudio(monkeypatch)
+    assert cli.main(["devices"]) == 2
+    assert "libportaudio2" in capsys.readouterr().err
+
+
+async def test_without_portaudio_check_still_looks_at_everything_else(monkeypatch, capsys):
+    _without_portaudio(monkeypatch)
+    monkeypatch.delenv("SAT_TOKEN", raising=False)
+    assert await cli.check(config(tts={"port": 1}, stt={"port": 1})) == 1
+    out = capsys.readouterr().out
+    assert out.count("libportaudio2") == 1 and "no input device" not in out
+    assert "recording is off" in out and "Wyoming TTS 127.0.0.1:1 failed" in out

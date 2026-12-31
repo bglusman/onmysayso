@@ -21,6 +21,11 @@ type = "string"
 default = "d631ae492143ce7c059d2625c33a729a91aa22a75b2c14392dee2ccea6b79ecb"
 doc = "SHA-256 of llama-<build>-bin-ubuntu-x64.tar.gz, from the release's published digest"
 [[config]]
+key = "build_sha256_arm64"
+type = "string"
+default = "26f4b72cd67496696aa20777aa7920829bc33f42b44e5841a2d013d00f2e9500"
+doc = "the same for llama-<build>-bin-ubuntu-arm64.tar.gz, used when the host has a 64-bit ARM processor"
+[[config]]
 key = "model_repo"
 type = "string"
 default = "ggml-org/Qwen3.5-0.8B-GGUF"
@@ -90,13 +95,42 @@ id = "sums"
 kind = "file"
 path = "${bin_dir}/SHA256SUMS"
 mode = "0644"
-content = "${build_sha256}  ${bin_dir}/llama.tar.gz\n${model_sha256}  ${data_dir}/model.gguf\n"
+content = "${model_sha256}  ${data_dir}/model.gguf\n"
 after = ["bin-dir", "data-dir"]
 [[install]]
 id = "binary"
 kind = "run"
-argv = [["curl", "-fsSL", "--retry", "3", "-o", "${bin_dir}/llama.tar.gz", "https://github.com/ggml-org/llama.cpp/releases/download/${build}/llama-${build}-bin-ubuntu-x64.tar.gz"], ["sh", "-c", "grep ' '\"$1\"'/llama.tar.gz$' \"$2\" | sha256sum --check --status", "sh", "${bin_dir}", "${bin_dir}/SHA256SUMS"], ["tar", "-xzf", "${bin_dir}/llama.tar.gz", "-C", "${bin_dir}", "--strip-components=1"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${build}-${build_sha256}", "${bin_dir}/.installed"]]
-check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${bin_dir}/llama-server", "${bin_dir}/.installed", "${build}-${build_sha256}"]   # done only for this exact version and checksum, so changing either re-installs
+# The archive for this host's processor, and its own checksum.
+argv = [["sh", "-c", """
+case "$(uname -m)" in
+  x86_64) arch=x64 sum="$3" ;;
+  aarch64|arm64)
+    arch=arm64 sum="$4"
+    glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    case "$glibc" in
+      "glibc "*)
+        ver="$(printf '%s\n' "$glibc" | cut -d' ' -f2)"
+        maj="$(printf '%s\n' "$ver" | cut -d'.' -f1)"
+        min="$(printf '%s\n' "$ver" | cut -d'.' -f2)"
+        if [ "$maj" -lt 2 ] 2>/dev/null || { [ "$maj" -eq 2 ] && [ "$min" -lt 38 ]; } 2>/dev/null; then
+          echo "the ready-made llama.cpp does not run here: on a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer. Take a model server that does run, such as Ollama: put its address and model into the site file as llm_url and llm_model, and take [components.llama-server] out" >&2
+          exit 1
+        fi ;;
+    esac ;;
+  *) echo "there is no ready-made llama.cpp for $(uname -m): run a model server of your own and give its address as llm_url" >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 -o "$1/llama.tar.gz" "https://github.com/ggml-org/llama.cpp/releases/download/$2/llama-$2-bin-ubuntu-$arch.tar.gz" || exit 1
+printf '%s  %s\\n' "$sum" "$1/llama.tar.gz" | sha256sum --check --status || { echo "the download does not have the expected checksum" >&2; exit 1; }
+""", "sh", "${bin_dir}", "${build}", "${build_sha256}", "${build_sha256_arm64}"], ["tar", "-xzf", "${bin_dir}/llama.tar.gz", "-C", "${bin_dir}", "--strip-components=1"], ["sh", "-c", """
+err=$(LD_LIBRARY_PATH="$1" "$1/llama-server" --version 2>&1 >/dev/null) && exit 0
+[ -n "$err" ] && printf '%s\\n' "$err" >&2
+case "$(uname -m)" in
+  aarch64|arm64) echo "the ready-made llama.cpp does not run here: on a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer. Take a model server that does run, such as Ollama: put its address and model into the site file as llm_url and llm_model, and take [components.llama-server] out" >&2 ;;
+  *) echo "the ready-made llama.cpp does not run here. Take a model server that does run, such as Ollama: put its address and model into the site file as llm_url and llm_model, and take [components.llama-server] out" >&2 ;;
+esac
+exit 1
+""", "sh", "${bin_dir}"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${build}-${build_sha256}-${build_sha256_arm64}", "${bin_dir}/.installed"]]
+check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${bin_dir}/llama-server", "${bin_dir}/.installed", "${build}-${build_sha256}-${build_sha256_arm64}"]   # done only for this exact version and checksums, so changing any re-installs
 undo = ["rm", "-f", "--", "${bin_dir}/llama.tar.gz"]
 creates = ["${bin_dir}/llama.tar.gz"]
 timeout = 600
@@ -109,7 +143,7 @@ check = ["sh", "-c", "test -s \"$2\" && grep 'model.gguf$' \"$1\" | sha256sum --
 undo = ["rm", "-f", "--", "${data_dir}/model.gguf"]
 creates = ["${data_dir}/model.gguf"]
 timeout = 1800
-after = ["apt", "sums"]
+after = ["apt", "sums", "binary"]
 [[install]]
 id = "unit"
 kind = "unit"

@@ -485,3 +485,192 @@ def test_garbage_marker_is_never_printed_or_recorded(tmp_path, capsys, monkeypat
     assert "Nothing was changed." in rollback_out
     journal_text = (tmp_path / "state/onmysayso/journal.jsonl").read_text()
     assert garbage not in journal_text
+
+
+def test_without_root_it_says_so_first_and_gives_the_command_to_paste(env, capsys, monkeypatch):
+    from onmysayso_infra import setup_cli
+    tmp, common, stage = env
+    monkeypatch.setattr(setup_cli.os, "geteuid", lambda: 1000)
+    ran = []
+    monkeypatch.setattr(cli, "RUNNER", lambda argv, timeout: ran.append(argv) or RunResult(0, ""))
+    assert cli.main(["setup", "apply", "--plan-hash", "0" * 64, "--root", str(tmp / "repo")]) == 2
+    err = capsys.readouterr().err
+    assert "needs root" in err and f"sudo {setup_cli.sys.executable.rsplit('/', 1)[0]}/onmysayso setup apply --site {tmp / 'site.toml'}" in err
+    assert ran == [] and not (tmp / "state").exists()   # refused before a command ran or a run was written down
+
+
+def test_the_plan_ends_with_the_command_that_applies_it(env, capsys):
+    tmp, common, stage = env
+    assert cli.main(["setup", "plan", *common]) == 0
+    out = capsys.readouterr().out
+    h = re.search(r"Plan hash: ([0-9a-f]{64})", out).group(1)
+    last = out.rstrip().splitlines()[-1].split()
+    assert last[0].endswith("/onmysayso") and last[1:3] == ["setup", "apply"] and last[-2:] == ["--plan-hash", h]
+    assert "--site" in last and "demo: demo - 3 step(s) to do" in out
+    assert cli.main([*last[1:], "--yes"]) == 0          # what it says can be pasted and works
+    assert "demo/state ..." in capsys.readouterr().out
+
+
+def test_a_missing_site_file_names_the_command_that_writes_one(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ONMYSAYSO_SITE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert cli.main(["setup", "plan"]) == 2 and "onmysayso site init" in capsys.readouterr().err
+    assert cli.main(["doctor"]) == 2 and "onmysayso site init" in capsys.readouterr().err
+
+
+def test_a_plan_over_an_installation_that_only_root_can_read_gives_the_command_with_sudo(env, capsys, monkeypatch):
+    from onmysayso_infra import setup_cli
+    tmp, common, stage = env
+
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied", "/etc/onmysayso/core.env")
+    monkeypatch.setattr(setup_cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(setup_cli, "make_plan", denied)
+    assert cli.main(["setup", "plan", "--root", str(tmp / "repo")]) == 2
+    err = capsys.readouterr().err
+    assert "/etc/onmysayso/core.env" in err and "sudo " in err and "setup plan --site" in err
+
+
+def test_rolling_back_an_unknown_run_names_the_runs_there_are(env, capsys):
+    tmp, common, stage = env
+    cli.main(["setup", "plan", *common])
+    cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common])
+    run_id = re.search(r"Run (\S+):", capsys.readouterr().out).group(1)
+    assert cli.main(["setup", "rollback", "which", "--yes", *common]) == 0
+    assert run_id in capsys.readouterr().out
+    assert cli.main(["setup", "rollback", run_id, "--yes", *common]) == 0
+    capsys.readouterr()
+    assert cli.main(["setup", "rollback", "which", "--yes", *common]) == 0
+    assert run_id not in capsys.readouterr().out          # nothing of it is left to undo
+
+
+def test_a_failed_run_says_how_to_go_on_and_how_to_undo_it(tmp_path, capsys, monkeypatch):
+    import shlex
+    site_path, common, stage, _ = _tree_env(tmp_path, monkeypatch, "1" * 40)
+    monkeypatch.setattr(cli, "RUNNER", lambda argv, timeout, input=None: RunResult(1, ""))    # systemctl fails
+    cli.main(["setup", "plan", *common])
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 1
+    out = capsys.readouterr().out
+    run_id = re.search(r"Run (\S+): done", out).group(1)
+    undo = shlex.split(out.rstrip().splitlines()[-1])
+    assert "plan and apply again" in out
+    assert undo[1:] == ["setup", "rollback", "--site", str(site_path), "--host", "here",
+                        "--root", str(tmp_path / "repo"), "--destdir", str(stage.resolve()), run_id]
+
+
+def test_a_failed_update_does_not_print_a_refused_undo_and_says_new_files_remain(tmp_path, capsys, monkeypatch):
+    sha1, sha2 = "1" * 40, "2" * 40
+    site_path, common, stage, active = _tree_env(tmp_path, monkeypatch, sha1)
+    assert cli.main(["setup", "plan", *common]) == 0
+    assert cli.main(["setup", "apply", "--plan-hash", _hash(capsys), "--yes", *common]) == 0
+    capsys.readouterr()
+
+    _set_commit(site_path, sha1, sha2)
+    (tmp_path / "repo/deploy/demo/demo.service.tmpl").write_text("[Service]\nExecStart=/opt/demo/bin --v2\n")
+    assert cli.main(["setup", "plan", *common]) == 0
+    h2 = _hash(capsys)
+    state = {"started": False, "checks": 0}
+
+    def flaky(argv, timeout, input=None):
+        if argv[:2] == ["systemctl", "is-active"] and state["started"]:
+            state["checks"] += 1
+            if state["checks"] == 2:
+                return RunResult(3, "inactive")
+            return RunResult(0, "")
+        if argv[:2] == ["systemctl", "is-active"]:
+            return RunResult(0 if active.get(argv[3]) else 3, "")
+        if argv[:2] == ["systemctl", "is-enabled"]:
+            return RunResult(0, "")
+        if argv[:2] == ["systemctl", "start"]:
+            active[argv[3]] = True
+            state["started"] = True
+        if argv[:2] == ["systemctl", "stop"]:
+            active[argv[3]] = False
+        return RunResult(0, "")
+
+    monkeypatch.setattr(cli, "RUNNER", flaky)
+    assert cli.main(["setup", "apply", "--plan-hash", h2, "--yes", *common]) == 1
+    out = capsys.readouterr().out
+    assert "only the unit file was put back" in out
+    assert "new program files are still on the host" in out
+    assert "setup rollback" not in out
+    assert f'this run replaced {sha1}: `commit = "{sha1}"`' in out
+    assert "setup plan" in out and "setup apply --plan-hash" in out
+
+
+def test_successful_apply_tells_the_person_to_run_the_doctor(env, capsys):
+    import shlex
+    tmp, common, stage = env
+    assert cli.main(["setup", "plan", *common]) == 0
+    h = _hash(capsys)
+    assert cli.main(["setup", "apply", "--plan-hash", h, "--yes", *common]) == 0
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
+    assert "doctor" in last
+    cmd = shlex.split(last.split(": ", 1)[1])
+    assert cmd[1:4] == ["doctor", "--site", str((tmp / "site.toml").resolve())]
+    assert cmd[4:] == ["--root", str((tmp / "repo").resolve())]
+
+
+def test_printed_undo_includes_host_and_works_with_two_hosts_and_hostile_folder_names(tmp_path, capsys, monkeypatch):
+    import shlex
+    weird = tmp_path / "my it's dir"
+    weird.mkdir()
+    site_path, _, stage, _ = _tree_env(weird, monkeypatch, "1" * 40)
+    site_path.write_text(site_path.read_text() + '\n[hosts.other]\ntransport = "ssh"\naddress = "192.0.2.55"\n')
+    common = ["--root", str(weird / "repo"), "--host", "here", "--destdir", str(stage)]
+    assert cli.main(["setup", "plan", *common]) == 0
+    plan_out = capsys.readouterr().out
+    apply_cmd = shlex.split(plan_out.rstrip().splitlines()[-1])
+    assert apply_cmd[1:3] == ["setup", "apply"] and "--site" in apply_cmd and str(site_path.resolve()) in apply_cmd
+
+    monkeypatch.setattr(cli, "RUNNER", lambda argv, timeout, input=None: RunResult(1, ""))
+    assert cli.main(["setup", "apply", "--plan-hash", re.search(r"Plan hash: ([0-9a-f]{64})", plan_out).group(1), "--yes", *common]) == 1
+    fail_out = capsys.readouterr().out
+    undo_cmd = shlex.split(fail_out.rstrip().splitlines()[-1])
+    assert undo_cmd[1:3] == ["setup", "rollback"]
+    assert "--host" in undo_cmd and undo_cmd[undo_cmd.index("--host") + 1] == "here"
+    assert "--root" in undo_cmd and undo_cmd[undo_cmd.index("--root") + 1] == str((weird / "repo").resolve())
+    assert "--site" in undo_cmd and undo_cmd[undo_cmd.index("--site") + 1] == str(site_path.resolve())
+    assert "--destdir" in undo_cmd and undo_cmd[undo_cmd.index("--destdir") + 1] == str(stage.resolve())
+    # Pasting the undo command directly works (carries --host and --destdir; rc 1 only because demo/unit had failed)
+    assert cli.main([*undo_cmd[1:], "--yes"]) == 1
+    rollback_cap = capsys.readouterr()
+    assert "choose a host" not in rollback_cap.err
+    assert "Undid 1 step(s): demo/source." in rollback_cap.out
+
+
+def test_program_uses_sudo_when_sudo_uid_is_set_even_as_root(monkeypatch):
+    import argparse
+    from onmysayso_infra import setup_cli
+    a = argparse.Namespace(needs_root=True)
+    monkeypatch.setattr(setup_cli.os, "geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    assert setup_cli._program(a)[0] != "sudo"
+    monkeypatch.setenv("SUDO_UID", "1000")
+    assert setup_cli._program(a)[0] == "sudo"
+    monkeypatch.setattr(setup_cli.os, "geteuid", lambda: 1000)
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    assert setup_cli._program(a)[0] == "sudo"
+    a.needs_root = False
+    assert setup_cli._program(a)[0] != "sudo"
+
+
+def test_setup_apply_and_rollback_refuse_when_host_lock_is_held(env, capsys):
+    from onmysayso_infra.engine import host_lock
+    tmp, common, stage = env
+    assert cli.main(["setup", "plan", *common]) == 0
+    h = _hash(capsys)
+    state = tmp / "state" / "onmysayso"
+    state.mkdir(parents=True, exist_ok=True)
+    with host_lock(state, tmp / "site.toml", "here@127.0.0.1"):
+        assert cli.main(["setup", "apply", "--plan-hash", h, "--yes", *common]) == 2
+        assert "another setup is running" in capsys.readouterr().err
+    assert list(stage.iterdir()) == []
+    # Apply succeeds once unlocked; then rollback refuses while the lock is held
+    assert cli.main(["setup", "apply", "--plan-hash", h, "--yes", *common]) == 0
+    run_id = re.search(r"Run (\S+):", capsys.readouterr().out).group(1)
+    with host_lock(state, tmp / "site.toml", "here@127.0.0.1"):
+        assert cli.main(["setup", "rollback", run_id, "--yes", *common]) == 2
+        assert "another setup is running" in capsys.readouterr().err
+    assert (stage / "var/lib/demo/demo.conf").exists()

@@ -326,3 +326,131 @@ def test_a_state_directory_with_a_space_still_works_and_a_quote_is_refused(tmp_p
     assert f'UserKnownHostsFile "{d}/known_hosts"' in cfg.read_text()
     with pytest.raises(ValueError):
         render_ssh_config([HOST], Path('/tmp/a"b/known_hosts'))
+
+
+def _checkout(tmp_path, monkeypatch, script):
+    """A `git` on the PATH that is `script`, so that what the installer hands to git can be seen."""
+    git = tmp_path / "bin" / "git"
+    git.parent.mkdir()
+    git.write_text("#!/bin/sh\n" + script)
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{git.parent}:/usr/bin:/bin")
+
+
+def test_under_sudo_git_is_told_whose_checkout_it_is_and_nothing_else(tmp_path, monkeypatch):
+    """git refuses somebody else's checkout to root, unless SUDO_UID says that this person called sudo."""
+    from onmysayso_infra.ssh_transport import git_archive
+    _checkout(tmp_path, monkeypatch, 'echo "uid=$SUDO_UID key=$LLM_API_KEY"')
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setenv("LLM_API_KEY", "not-for-git")
+    assert git_archive(tmp_path, "a" * 40).decode().strip() == "uid=1000 key="
+
+
+def test_a_failed_archive_repeats_what_git_said(tmp_path, monkeypatch):
+    from onmysayso_infra.ssh_transport import git_archive
+    _checkout(tmp_path, monkeypatch, 'echo "fatal: not a valid object name" >&2; exit 128')
+    with pytest.raises(OSError, match="not a valid object name"):
+        git_archive(tmp_path, "a" * 40)
+
+
+def test_the_commit_that_is_checked_out_is_a_full_sha_or_nothing(tmp_path, monkeypatch):
+    from onmysayso_infra.ssh_transport import git_head
+    _checkout(tmp_path, monkeypatch, f"echo {'b' * 40}")
+    assert git_head(tmp_path) == "b" * 40
+    (tmp_path / "bin" / "git").write_text("#!/bin/sh\nexit 128\n")
+    assert git_head(tmp_path) == ""
+    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    assert git_head(tmp_path) == ""
+
+
+def test_git_archive_as_root_runs_git_as_sudo_uid_without_shell(tmp_path, monkeypatch):
+    import types
+    from onmysayso_infra import ssh_transport
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["kwargs"] = kwargs
+        return types.SimpleNamespace(returncode=0, stdout=b"TAR", stderr=b"")
+
+    owner = tmp_path.stat().st_uid
+    monkeypatch.setattr(ssh_transport.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_transport.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name="robin", pw_gid=1001))
+    monkeypatch.setattr(ssh_transport.os, "getgrouplist", lambda name, gid: [gid, 77])
+    monkeypatch.setenv("SUDO_UID", str(owner))
+    monkeypatch.setenv("LLM_API_KEY", "secret-must-not-leak")
+    assert ssh_transport.git_archive(tmp_path, "a" * 40) == b"TAR"
+    assert seen["argv"] == ["git", "-C", str(tmp_path), "archive", "--format=tar", "a" * 40]
+    assert seen["kwargs"].get("shell", False) is False
+    assert seen["kwargs"]["user"] == owner
+    assert seen["kwargs"]["group"] == 1001
+    assert seen["kwargs"]["extra_groups"] == [1001, 77]  # a checkout may be readable through a group only
+    assert "LLM_API_KEY" not in seen["kwargs"]["env"]
+
+    # Invalid SUDO_UID or SUDO_GID refuses to run git as root
+    seen.clear()
+    monkeypatch.setenv("SUDO_UID", "not-a-uid")
+    with pytest.raises(OSError, match="invalid SUDO_UID"):
+        ssh_transport.git_archive(tmp_path, "a" * 40)
+    assert seen == {}
+
+    # Not the caller's checkout (root's own, or a stranger's, which git refuses by itself): git stays root
+    monkeypatch.setenv("SUDO_UID", str(owner + 1))
+    assert ssh_transport.git_archive(tmp_path, "a" * 40) == b"TAR"
+    assert "user" not in seen["kwargs"] and seen["kwargs"]["env"]["SUDO_UID"] == str(owner + 1)
+
+    # No SUDO_UID when root: does not drop user
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    assert ssh_transport.git_archive(tmp_path, "a" * 40) == b"TAR"
+    assert "user" not in seen["kwargs"]
+
+
+def test_last_words_enforces_line_and_length_limits():
+    from onmysayso_infra.ssh_transport import last_words
+    assert last_words("one\ntwo\nthree\nfour\nfive") == "three / four / five"
+    assert last_words("one\ntwo\nthree", lines=2) == "two / three"
+    assert last_words("HEAD" + "x" * 396) == "HEAD" + "x" * 396
+    assert len(last_words("HEAD" + "x" * 396)) == 400
+    assert last_words("HEAD" + "x" * 397) == "EAD" + "x" * 397
+    assert len(last_words("HEAD" + "x" * 400)) == 400
+    assert last_words("HEAD" + "x" * 400) == "x" * 400
+    assert last_words("abc", chars=2) == "bc"
+
+
+def test_last_words_redacts_secrets_and_keeps_paths_and_commit_ids():
+    from onmysayso_infra.ssh_transport import last_words
+
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    assert len(sha) == 40
+    # Secrets redacted
+    assert "aaaa1111" not in last_words("failed: LLM_API_KEY=aaaa1111")
+    assert "LLM_API_KEY=<redacted>" in last_words("failed: LLM_API_KEY=aaaa1111")
+    assert "tok999" not in last_words("env TOKEN=tok999 rejected")
+    assert "TOKEN=<redacted>" in last_words("env TOKEN=tok999 rejected")
+    assert "super-secret" not in last_words('TOKEN="super-secret value" rejected')
+    assert "eyJhbGci" not in last_words("Authorization: Bearer eyJhbGci.payload123.sig456")
+    assert "<redacted>" in last_words("Authorization: Bearer eyJhbGci.payload123.sig456")
+    assert "s3cr3t" not in last_words("GET https://alice:s3cr3t@example.com/api failed")
+    assert "alice" not in last_words("GET https://alice:s3cr3t@example.com/api failed")
+    assert "pw123" not in last_words("connect bob:pw123@db.internal failed")
+    tok24 = "aB3dE6gH9jK2mN5pQ8rS1tU4"  # exactly 24 chars, mixed letters and digits
+    assert len(tok24) == 24
+    assert tok24 not in last_words(f"bad token {tok24} in reply")
+    assert "<redacted>" in last_words(f"bad token {tok24} in reply")
+    # Redaction happens before truncation so a sliced tail cannot leak
+    long_err = "TOKEN=" + "Z9" * 220
+    out = last_words(long_err)
+    assert "Z9Z9Z9" not in out
+    # Non-secrets kept intact
+    tok23 = "aB3dE6gH9jK2mN5pQ8rS1tU"  # 23 chars: just under the 24-char limit
+    assert len(tok23) == 23
+    assert tok23 in last_words(f"id {tok23} ok")
+    path = "/var/lib/onmysayso/pkg-1234567890-abcdef123456/file"
+    assert path in last_words(f"missing {path}")
+    assert sha in last_words(f"commit {sha} not found")
+    letters32 = "a" * 32
+    digits32 = "1" * 32
+    assert letters32 in last_words(f"word {letters32}")
+    assert digits32 in last_words(f"num {digits32}")
+    assert "E: Unable to locate package nope" in last_words("Reading lists...\nE: Unable to locate package nope\n")

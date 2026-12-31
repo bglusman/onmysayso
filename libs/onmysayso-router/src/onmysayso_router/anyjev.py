@@ -54,7 +54,7 @@ class MLXBackend:
 
     def next_token_logprobs(self, prompts: Sequence[str],
                             token_ids: Sequence[Sequence[int]]) -> list[np.ndarray]:
-        import mlx.core as mx
+        import mlx.core as mx  # pyright: ignore[reportMissingImports] - not installed on Linux
 
         out = []
         for p, ids in zip(prompts, token_ids, strict=True):

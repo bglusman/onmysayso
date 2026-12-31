@@ -24,7 +24,7 @@ class Backend:
 
 
 def make_whisper() -> Backend:
-    import mlx_whisper
+    import mlx_whisper  # pyright: ignore[reportMissingImports] - not installed on Linux
     d = str(VENDOR / "mlx-whisper-turbo")
 
     def run(x, hints=None):

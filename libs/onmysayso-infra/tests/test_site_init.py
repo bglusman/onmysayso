@@ -82,3 +82,34 @@ def test_init_with_no_terminal_says_how_to_answer(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert cli.main(["site", "init", "--out", str(tmp_path / "s.toml")]) == 2
     assert "as an option" in capsys.readouterr().err and not (tmp_path / "s.toml").exists()
+
+
+def test_an_empty_version_takes_the_commit_that_is_checked_out(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.ssh, "git_head", lambda repo: SHA)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    out = tmp_path / "s.toml"
+    assert cli.main(["site", "init", "--out", str(out)]) == 0
+    assert load_site(out).components["core"].config["commit"] == SHA
+    said = capsys.readouterr().out
+    assert said.index("setup plan") < said.index("onmysayso doctor")   # the doctor has nothing to look at before the install
+
+
+def test_without_a_checkout_an_empty_version_is_still_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.ssh, "git_head", lambda repo: "")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert cli.main(["site", "init", "--out", str(tmp_path / "s.toml")]) == 2
+    assert "40-character" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("machine", "libc", "runs"), [("aarch64", ("glibc", "2.36"), False), ("aarch64", ("glibc", "2.41"), True),
+                                                       ("x86_64", ("glibc", "2.36"), True), ("arm64", ("", ""), True)])
+def test_where_the_small_model_cannot_run_the_wizard_says_so_before_anything_is_downloaded(tmp_path, monkeypatch, machine, libc, runs):
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr("platform.libc_ver", lambda: libc)
+    given = {"transport": "local", "commit": SHA, "channels": "none"}
+    if runs:
+        run_init({**given, "llm_url": ""}, tmp_path / "s.toml", lambda q, d: d)
+    else:
+        with pytest.raises(InitError, match="Ollama"):
+            run_init({**given, "llm_url": ""}, tmp_path / "s.toml", lambda q, d: d)
+    run_init({**given, "llm_url": "http://127.0.0.1:11434", "llm_model": "m"}, tmp_path / "other.toml", lambda q, d: d)

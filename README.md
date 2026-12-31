@@ -12,7 +12,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
 
 - **ESPHome voice satellite (`apps/esphome-satellite`)**: Works with a Home Assistant Voice Preview Edition, with the wake words of its own firmware. The "Say So" wake words named in the measurements are **not in this repository**, because the origin of their training data was not written down; [`deploy/voice-pe-firmware`](deploy/voice-pe-firmware/README.md) says how to add your own. `deploy/voice-pe-firmware/firmware.yaml` adds a **Room recording** switch (off by default and after restart, 10-minute auto-stop) for capturing raw background noise via `esphome-satellite record-room`.
 - **Mac computer satellite (`apps/local-satellite`)**: Runs on a Mac's microphone and speaker with local acoustic wake-word detection (`sherpa-onnx` + Silero VAD), optional per-person voice recognition (`[people]`), and macOS call yielding.
-- **Home Assistant lights & read-only state**: Switching allowlisted lights and reading allowlisted device states through Home Assistant (`core-py/household/`).
+- **Home Assistant**: Switching lights and other devices and reading their states (`core-py/household/`), for the whole home only with `"home_tool": true` under `ha`, which is off by default.
 - **Music through Music Assistant (`media.music.backend = "music_assistant"`)**: Search and playback on Music Assistant players via Home Assistant (`music_assistant.search` + `music_assistant.play_media`), covered by automated tests (refused on turns without `WEB_EGRESS` or with private context).
 - **Scriptable policy engine (`policy` in `household.json`)**: All 16 named decisions (`turn_access`, `hosted_allowed`, `model_route`, `memory_reads`, `memory_visibility`, `memory_start`, `memory_keep`, `ask_first`, `open_question`, `unsure_wake`, `skill_choice`, `alarm_stop`, `announce`, `listening_media`, `media_room`, `remind_others`) can be scripted in sandboxed Lua 5.4 (`core-py/household/policy_lua.py`, safe template in `docs/examples/hosted_allowed.lua`); omitting `policy` uses the built-in Python rules.
 - **Persistent timers**: Setting, querying, listing, and cancelling timers (`timers.sqlite`), announced over WebSocket and/or Home Assistant.
@@ -48,16 +48,78 @@ Verified by automated tests and live household use (as of 2026-12-28):
   - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint (e.g., OpenCode Go) used only on non-private, non-guest, non-child turns.
   - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
 
+## Before anything else
+
+On a new Debian or Ubuntu (on a Mac only the last two lines, and `git` comes with the Xcode command line tools):
+
+```sh
+sudo apt install git curl bzip2 libportaudio2                # libportaudio2 and bzip2 are for a satellite on this computer
+curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh       # uv, which also fetches Python 3.12; open a new terminal afterwards
+git clone https://github.com/bglusman/onmysayso && cd onmysayso
+```
+
+## Shortest path to one typed answer
+
+One Linux computer, no microphone, no key, no Home Assistant. The installer sets up the core, speech recognition, a voice and a small
+model as services that also start after a reboot. It needs about 3 GB of disk, or 8 with Ollama. (Tried on 2026-12-31 in two empty
+virtual machines with a 64-bit ARM processor: Debian 13 with the small model, about four minutes to the first answer, and Debian 12 with
+Ollama. Not tried by us on an Intel or AMD processor, nor with sound.)
+
+```sh
+uv sync --locked
+uv run onmysayso site init          # four questions; Enter takes the answer in brackets
+uv run onmysayso setup plan         # changes nothing; its last line is the command that installs, with sudo
+```
+
+- **The model.** With no address given, a small model (`Qwen3.5-0.8B`) is installed. It is for a first try only: it says "I'll set a timer" and sets none. On
+  a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer; `site init` says so. There, or for something better, first install
+  [Ollama](https://ollama.com/download), run `ollama pull qwen3.5:2b`, and answer the question with `http://127.0.0.1:11434` and then
+  `qwen3.5:2b` (tried on 31 December 2026: it is larger and still runs without a graphics card; not yet measured against others).
+- **A hosted model.** Give its address. The plan then asks for `llm_remote_ok = true` in `onmysayso.site.toml`, because everything said goes
+  there. Add `llm_api_key_env = "LLM_API_KEY"` below it, and put the key into `/etc/onmysayso/secrets.env` as `LLM_API_KEY=...`
+  (`sudo install -d /etc/onmysayso`, then `sudo install -m 600 /dev/null /etc/onmysayso/secrets.env`, then edit it).
+- **Is it running?** `uv run onmysayso doctor`. In the first minute speech recognition and the voice are still being downloaded. The
+  doctor does not ask the model anything; when no answer comes, the page and `journalctl -u onmysayso-core -n 20` say why. After a change in
+  `secrets.env`: `sudo systemctl stop onmysayso-core && sudo systemctl start onmysayso-core`.
+
+**Ask something.** Open `http://localhost:8765/` on that computer. From another one, first run `ssh -L 8765:127.0.0.1:8765 <user>@<that computer>`
+and leave it open (the page works under the number 8765 only). The device id is `owner-device`. You need its token once to paste into the browser; this prints a secret key, so do not run it on a shared screen or in a logged session:
+
+```sh
+sudo grep '^CORE_DEVICE_TOKEN=' /etc/onmysayso/core.env       # what comes after CORE_DEVICE_TOKEN=
+```
+
+Until Home Assistant is connected, nothing is switched, but **the answer may still say that it was**: that is `dry_run`.
+
+**Change, update, remove.** Always `sudo .venv/bin/onmysayso setup plan`, and then the command in its last line.
+
+- Settings are in `onmysayso.site.toml`; every one is described in `deploy/<component>/component.toml`.
+- Update: `git pull`, `uv sync --locked`, and put what `git rev-parse HEAD` prints into `commit` in that file.
+- Home Assistant: `ha_url = "http://<address>:8123"` and `ha_token_env = "HA_TOKEN"` under `[components.core.config]`, and the token in
+  `secrets.env` as above. From then on it really switches things. By itself that is only one light called `light.office_lamp`: for the
+  rest of the home set `"home_tool": true` under `ha` in `/etc/onmysayso/household.json`, then
+  `sudo systemctl stop onmysayso-core && sudo systemctl start onmysayso-core`. (Not tried by us from a new installation.)
+- Remove: `sudo .venv/bin/onmysayso setup rollback <run>` with the run of the first installation (any other word there lists the runs).
+  Left behind are what was said and remembered (`/var/lib/private/onmysayso`), the downloaded voice and speech model
+  (`/var/lib/private/wyoming-*`), a small model (`/opt/llama-server`), your `secrets.env`, and the list of runs (`/root/.local/state/onmysayso`).
+
+**A microphone and a speaker** for this core: do step 5 of the next section, with `ws://127.0.0.1:8765/ws` as `[core] url`. The device needs
+an entry of its own in `/etc/onmysayso/household.json`, as steps 2 and 3 of
+[`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) show; `owner-device` cannot be used for it.
+
+**Look around first?** `uv run household-admin --demo` shows the admin page with a made-up household
+([more](apps/household-admin/README.md)).
+
 ## Shortest path to one spoken answer
 
-This is the shortest path for a first try, separate from the contributor check gate in the next section. Example files live in [`docs/examples/household.example.json`](docs/examples/household.example.json) (explained field by field in [`core-py/README.md`](core-py/README.md)) and [`docs/examples/hosted_allowed.lua`](docs/examples/hosted_allowed.lua).
+This is the path by hand, with a microphone and a speaker, and without services. It is separate from the contributor check gate in the next section. Example files live in [`docs/examples/household.example.json`](docs/examples/household.example.json) (explained field by field in [`core-py/README.md`](core-py/README.md)) and [`docs/examples/hosted_allowed.lua`](docs/examples/hosted_allowed.lua).
 
 1. **Install Python dependencies** (Python 3.12 and `uv` 0.14.0):
    ```sh
    unset UV_ENV_FILE
    uv sync --locked
    ```
-   *How to tell it worked:* exits 0 and creates `.venv`. (Tested locally with `--offline`.)
+   *How to tell it worked:* exits 0 and creates `.venv` (about 1 GB).
 2. **Prepare a household config and device token** (do not commit your copy):
    ```sh
    cp docs/examples/household.example.json household.json
@@ -84,12 +146,12 @@ This is the shortest path for a first try, separate from the contributor check g
    uvx --python 3.12 --from wyoming-piper==2.5.7 --with piper-tts==1.9.2 python -m wyoming_piper --voice en_US-lessac-low \
      --uri tcp://127.0.0.1:10200 --data-dir ~/.cache/onmysayso/piper --download-dir ~/.cache/onmysayso/piper
    ```
-   *How to tell it worked:* each prints `Ready`. (Tried on 2026-12-29 on one Apple silicon Mac: a sentence spoken by the second was understood by the first.) For a Linux host that should keep them running, `deploy/wyoming-faster-whisper` and `deploy/wyoming-piper` are components that the installer (`onmysayso setup`) turns into services; that is **not tested by us** on a machine outside the household this was built in.
+   *How to tell it worked:* each prints `Ready`. (Tried on 2026-12-29 on one Apple silicon Mac: a sentence spoken by the second was understood by the first.) For a Linux host that should keep them running, `deploy/wyoming-faster-whisper` and `deploy/wyoming-piper` are components that the installer (`onmysayso setup`) turns into services; see "Shortest path to one typed answer" above.
 5. **Run a satellite** (in terminal 2, Mac microphone and speaker — or see [`apps/esphome-satellite/README.md`](apps/esphome-satellite/README.md) for an ESPHome device):
    - Download the wake-word and VAD models (~18 MB) as shown in [`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) step 1.
    - Copy `apps/local-satellite/config.example.toml` to `~/.config/onmysayso/satellite.toml`. Set `[device]` from `uv run local-satellite devices`, `[core] device_id = "kitchen-satellite"`, and `[core] url = "ws://127.0.0.1:18765/ws"` (use an SSH tunnel or TLS if core runs on another host).
    - **Room identity warning:** `config.example.toml` defaults to `kind = "private"`, which treats **every** speaker at that microphone as `[room] account` (with that person's permissions and memory). For a **shared room**, set `kind = "shared"` and `account = "kitchen-unknown"` (it may do less than a `guest` account, the other choice for a shared room) — or add `[people]` with enrolled voices. Only set `kind = "private"` and `account = "kitchen-adult-one"` in a room only Adult One uses.
-   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate` to match what that voice sends (`local-satellite check` prints the server's rate on a mismatch; e.g., `22050` for `medium` Piper voices). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
+   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
    - Export the device token from step 2 in terminal 2, then check and run:
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="<token>"  # the token printed in step 2
@@ -98,7 +160,7 @@ This is the shortest path for a first try, separate from the contributor check g
    ```
    *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Librarian, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
 6. **Optional extras** (skip for a first spoken answer):
-   - Home Assistant control: set `ha.url`, `ha.token_env`, and `ha.dry_run: false`.
+   - Home Assistant control: set `ha.url`, `ha.token_env`, `ha.dry_run: false` and `ha.home_tool: true`. Without `home_tool` the only light it can switch is `light.office_lamp`.
    - Music via Music Assistant: set `media.music.backend` to `"music_assistant"` and your `media.speakers` entity.
    - Custom Lua policy: copy `docs/examples/hosted_allowed.lua` into a directory and configure `policy` in `household.json`.
    - Voice recognition (`[people]`): enroll voices with `local-satellite learn` (see [`apps/local-satellite/README.md`](apps/local-satellite/README.md)).

@@ -87,6 +87,8 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
             raise SetupError("core: decisions_local_url and decisions_local_model must both be set or both be none")
         if variables.get("decisions_router") == "local" and d_url == "none":
             raise SetupError("core: decisions_router='local' requires decisions_local_url and decisions_local_model")
+        if "state_dir" in variables and variables["state_dir"] != "/var/lib/onmysayso":
+            raise SetupError("core: state_dir must be /var/lib/onmysayso, which matches the service unit's StateDirectory=onmysayso")
 
 
 def listens(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[str]:
