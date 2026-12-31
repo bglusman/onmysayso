@@ -5375,7 +5375,10 @@
                 "type": "string"
                },
                "bytes": {
-                "type": "number"
+                "type": [
+                 "number",
+                 "null"
+                ]
                },
                "can_delete": {
                 "type": "boolean"
