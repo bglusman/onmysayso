@@ -76,7 +76,6 @@ export function rowTable(heads, rows) {
 // ---- roomy or compact: kept by this browser, and nothing else is
 
 const DENSE = "sayso-density";
-const roomForMouse = matchMedia("(min-width: 960px) and (pointer: fine)");
 
 function kept() {
   try {
@@ -86,7 +85,7 @@ function kept() {
   }
 }
 
-export const density = () => (["roomy", "compact"].includes(kept()) ? kept() : roomForMouse.matches ? "compact" : "roomy");
+export const density = () => (["roomy", "compact"].includes(kept()) ? kept() : "compact");
 
 export function useDensity(choice = null) {
   try {
@@ -101,10 +100,9 @@ export function useDensity(choice = null) {
     else b.setAttribute("aria-pressed", String(b.dataset.densityChoice === now));
   }
 }
-roomForMouse.addEventListener("change", () => useDensity());
 
 export function densitySwitch() {
-  const now = document.documentElement.dataset.density;
+  const now = document.documentElement.dataset.density || density();
   return h("div.density", { role: "group", "aria-label": "How dense the page is" }, [["roomy", "Roomy"], ["compact", "Compact"]].map(([v, words]) => h("button", {
     type: "button", "data-density-choice": v, "data-key": `density ${v}`, "aria-pressed": String(v === now), onclick: () => useDensity(v) }, words)));
 }
