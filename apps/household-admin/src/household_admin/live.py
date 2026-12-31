@@ -24,7 +24,7 @@ from onmysayso_tools.about import abouts
 from onmysayso_tools.ha import HaClient, HaError
 from onmysayso_tools.home import LOCK_DOMAINS
 from onmysayso_tools.skill_spec import Skill
-from onmysayso_voice.speakerid.policy import ProfileStore, changing
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map
 
 from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.store import Refused, Workspace, not_found, satellite_config
@@ -72,6 +72,7 @@ class Live(Protocol):
     def restart(self) -> bool: ...
     def beat(self) -> str: ...
     def voices(self) -> dict[str, list[str]]: ...
+    def close_voices(self) -> dict[str, dict[str, list[str]]]: ...
     def forget_voice(self, device_id: str, voice: str) -> None: ...
     def more_skills(self) -> tuple[Skill, ...]: ...
 
@@ -126,6 +127,24 @@ class RealLive:
                     out[device_id] = sorted(ProfileStore.load(file).roles)
                 except (OSError, ValueError, KeyError):
                     continue
+        return out
+
+    def close_voices(self) -> dict[str, dict[str, list[str]]]:
+        """For each satellite with a local voice file, voice -> voices it sounds close to or cannot be told apart from."""
+        out: dict[str, dict[str, list[str]]] = {}
+        for device_id, text in self._ws.current().draft.satellites.items():
+            try:
+                people = satellite_config(tomllib.loads(text)).people
+            except ValueError:
+                continue
+            if people is None or not people.profiles.is_file():
+                continue
+            try:
+                store = ProfileStore.load(people.profiles)
+                policy = Policy(threshold=people.threshold, margin=people.margin)
+                out[device_id] = close_map(store, policy, names={*people.accounts, *people.newcomers})
+            except (OSError, ValueError, KeyError):
+                continue
         return out
 
     def forget_voice(self, device_id: str, voice: str) -> None:

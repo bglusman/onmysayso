@@ -17,14 +17,24 @@ import logging
 import re
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from onmysayso_voice.speakerid.picker import MIN_RMS, PIECE_S, Embed, KnownBy, SavedVoices, VoicePicker, samples_of
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, changing, cosine
+from onmysayso_voice.speakerid.policy import (
+    Policy,
+    ProfileStore,
+    Role,
+    _best_own_score,
+    _unit,
+    changing,
+    collisions_for,
+    cosine,
+    unclear_pair,
+)
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 
 log = logging.getLogger("onmysayso_voice.speakerid.introduce")
@@ -92,6 +102,16 @@ _AGAIN = re.compile(_BEFORE + r"(?:meet|get to know|introduc|learn|train|start t
 _MY_VOICE = re.compile(_BEFORE + r"(?:re)?(?:learn|train on|practi[sc]e) my voice(?: (?:better|again|here|now|please))*\W*", re.I)
 _I_AM = re.compile(r"(?:.*[,.!?]\s*|\W*(?i:hi|hey|hello)\s+)?(?i:i'm|i’m|i am|this is|it's|it’s|my name is)\s+([A-Z][^\W\d_]+)\W*")
 _STRANGER = re.compile(rf"(?i:{_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO})([A-Z][^\W\d_]+)\W*")
+_STATUS_ASK = re.compile(
+    r"\W*(?:(?:are|have|did) you (?:done|finished|learn(?:ed|ing)?) (?:with |learning )?|"
+    r"(?:is|how(?:'s|’s| is)) )(?:my|(?P<name>[A-Za-z]+)(?:['’]s)?) voice(?: (?:done|finished|ready|learned|yet|going|coming along))*\W*", re.I)
+_WHO_AM_I = re.compile(r"\W*(?:who am i|what(?:'s|’s| is) my name|do you know who (?:this is|i am))\W*", re.I)
+_NAME_MATTERS = re.compile(r"\b(?:who am i|what(?:'s|’s| is) my name|remember|remind me|my (?:memory|memories|reminder|reminders|notes?|lists?|calendar|preferences?))\b", re.I)
+_SAID_CHOICE = re.compile(
+    r"\W*(?:(?:oh|hi|hey|hello|it's|it’s|it is|this is|i'm|i’m|i am|that's|that’s|that is|me)\W+)*"
+    r"([A-Za-z]+)(?:\s+speaking|\s+here)?\W*",
+    re.I,
+)
 
 
 def introduced(text: str, names: list[str]) -> list[str]:
@@ -134,6 +154,7 @@ class _Meeting:
     missed: int = 0  # turns that were no answer to whether the voice may be learned
     clips: list[np.ndarray] = field(default_factory=list[np.ndarray])
     marks: list[np.ndarray] = field(default_factory=list[np.ndarray])  # one embedding per clip
+    close_to: str = ""  # another known voice it sounds close to while still listening for more speech
 
     @property
     def seconds(self) -> float:
@@ -167,7 +188,7 @@ class Introductions:
         phrases = [r"\s+".join(map(re.escape, p.split())) for p in (*PRIVATE_WORDS, *private_phrases) if p.strip()]
         self._private = re.compile(rf"\b(?:{'|'.join(phrases)})\b", re.I)
         self._brain, self._embed, self._profiles = brain, embed, profiles
-        self._accounts, self._newcomers, self._clock = dict(accounts), dict(newcomers), clock
+        self._accounts, self._newcomers, self._unknown, self._clock = dict(accounts), dict(newcomers), unknown, clock
         self._meeting: _Meeting | None = None
         self._forgetting: tuple[str, str] | None = None  # whose voice, and the adult who asked and has yet to confirm
         self._touched = 0.0
@@ -175,9 +196,20 @@ class Introductions:
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
         self._pending_pick: tuple[bytes, bool, bool] | None = None
         self._own_line = False
+        self._saved_during_turn = False
+        self._meeting_tie = False
         self._still_learning, self._children = still_learning, frozenset(children)
         self._practice: dict[str, _Practice] = {}
         self._learning: asyncio.Task[None] | None = None
+        self._outcomes: dict[str, str] = {}
+        self._pending_notice: str | None = None
+        self._newly_close: set[str] = set()
+        self._asked_pair: tuple[str, ...] | None = None
+        self._asked_at: float = 0.0
+        self._asked_request: tuple[str, list[dict[str, str]], Any, dict[str, Any]] | None = None
+        self._pair_asked_once: set[frozenset[str]] = set()
+        self._pair_last_at: float = 0.0
+        self._said_in_pair: tuple[str, frozenset[str]] | None = None
         self._voices = SavedVoices(profiles, self._accounts | self._newcomers, unknown, picker)
 
     def __getattr__(self, name: str) -> Any:  # what a brain can do besides answering is up to the brain
@@ -235,6 +267,11 @@ class Introductions:
         if had_meeting:  # the next to speak is most likely somebody else
             self._voices.end_session()
         account = await self._voices.pick(pcm)
+        if self._voices.certain and self._voices.known_by.how == "voice":
+            self._expire_pair_state()
+            voice_now = self._voices.voice_of.get(account)
+            if self._asked_pair is None or voice_now not in self._asked_pair:
+                self._clear_pair_state()
         if not self._still_learning or had_meeting:
             return account
         keep = self._private.search(text) is None  # what is private is not learned from, and is still theirs
@@ -262,11 +299,17 @@ class Introductions:
             return voice
         mark = await asyncio.to_thread(self._embed, x)
         scores = self._voices.store.scores(mark)
+        close_pairs = self._voices.close_pairs
+        margin = self._voice_policy().margin
         if voice is None:
+            if self._voices.known_by.why == "between_two":
+                return None
             now = self._clock()
             alike = {n: cosine(np.mean(p.marks, axis=0), mark) for n, p in self._practice.items() if p.marks and p.until > now}
             name = max(alike, key=lambda n: alike[n], default=None)
             if name is None:
+                return None
+            if unclear_pair(name, scores, close_pairs, margin):
                 return None
             others = max((s for n, s in (scores | alike).items() if n != name), default=-1.0)
             log.info("like the one who said a name just before: %.2f, like others %.2f", alike[name], others)
@@ -276,7 +319,8 @@ class Introductions:
             if keep:
                 self._heard(name, x, mark, scores)
             return name
-        if keep and self._voices.certain and scores[voice] - max((s for n, s in scores.items() if n != voice), default=-1.0) >= 2 * APART_MIN:
+        if (keep and self._voices.certain and not unclear_pair(voice, scores, close_pairs, margin)
+                and scores[voice] - max((s for n, s in scores.items() if n != voice), default=-1.0) >= 2 * APART_MIN):
             self._heard(voice, x, mark, scores)
         return voice
 
@@ -300,6 +344,9 @@ class Introductions:
 
     def _believed(self, name: str, x: np.ndarray, mark: np.ndarray, *, keep: bool) -> bool:
         scores = self._voices.store.scores(mark)
+        if hits := unclear_pair(name, scores, self._voices.close_pairs, self._voice_policy().margin):
+            log.info("somebody says who they are: inside close pair %s, not believed", ", ".join(hits))
+            return False
         others = max((s for n, s in scores.items() if n != name), default=-1.0)
         good = len(x) >= MODEL_RATE and scores[name] >= CLAIM_MIN and scores[name] - others >= AHEAD_MIN
         log.info("somebody says who they are: like that voice %.2f, like others %.2f, %s", scores[name], others, "believed" if good else "not believed")
@@ -310,10 +357,64 @@ class Introductions:
         return good
 
     # -- the brain -------------------------------------------------------------------------------------------------------
+    def _voice_policy(self) -> Policy:
+        picker = self._voices._picker
+        return picker._policy if picker is not None else Policy(threshold=0.4)
+
+    def _pair_keep_s(self) -> float:
+        picker = self._voices._picker
+        return picker._keep_s if picker is not None else 180.0
+
+    def _clear_pair_state(self) -> None:
+        self._asked_pair = None
+        self._asked_at = 0.0
+        self._asked_request = None
+        self._pair_asked_once.clear()
+        self._pair_last_at = 0.0
+        self._said_in_pair = None
+
+    def _expire_pair_state(self) -> None:
+        now = self._clock()
+        if self._asked_pair is not None and now - self._asked_at > CONFIRM_S:
+            self._asked_pair = None
+            self._asked_at = 0.0
+            self._asked_request = None
+        if (self._pair_asked_once or self._said_in_pair is not None) and now - self._pair_last_at >= self._pair_keep_s():
+            self._clear_pair_state()
+
+    def _lowest_access(self, access: Any) -> Any:
+        if hasattr(access, "lower_to"):
+            return access.lower_to("unknown", "voice_lower", person=self._unknown, reason="meeting_tie")
+        return replace(access, person=self._unknown)
+
+    def _finish_meeting(self, m: _Meeting, outcome: str) -> None:
+        self._outcomes[m.name] = outcome
+        self._meeting = None
+
+    def _expire_notice(self, m: _Meeting) -> str:
+        name = m.name.title()
+        notice = f"I stopped trying to learn {name}'s voice because we ran out of time, so I saved nothing. Say meet {name} whenever you want to try again."
+        self._finish_meeting(m, f"No, learning {name}'s voice timed out before we finished, so I saved nothing.")
+        return notice
+
+    def waiting_quietly(self, _identity: str) -> bool:
+        """True while an introduction is waiting past its spoken reminders so ``VoiceCore`` keeps checking for expiry."""
+        return self._meeting is not None and self._clock() - self._touched <= EXPIRES_S
+
+    def take_notice(self, _identity: str) -> str:
+        """One-shot notice spoken as its own short utterance after a real reply (never prepended verbatim)."""
+        notice, self._pending_notice = self._pending_notice, None
+        return notice or ""
+
     async def game_timeout(self, identity: str) -> str:
         """Nobody has spoken for a while: a new person may need to be asked again."""
+        self._expire_pair_state()
         m = self._meeting
-        if m is None or self._clock() - self._touched > EXPIRES_S:
+        if m is not None and self._clock() - self._touched > EXPIRES_S:
+            log.info("introduction expired during quiet")
+            self._pending_notice = None
+            return self._expire_notice(m)
+        if m is None:
             inner = getattr(self._brain, "game_timeout", None)
             result = inner(identity) if inner is not None else ""
             line: str = await result if inspect.isawaitable(result) else result
@@ -323,14 +424,17 @@ class Introductions:
         m.silences += 1
         if m.silences > MOST_SILENCES:
             return ""
-        self._touched = self._clock()
         if m.silences == MOST_SILENCES:
             return f"I'll wait. When you're ready, {m.name.title()}, wake me and we'll go on."
         return f"Are you still there? {m.ask}" if self._is_child(m.name) and not m.agreed else f"{m.name.title()}, are you there? {m.ask}"
 
     def window_closed(self, identity: str) -> None:
         """Somebody said "stop"."""
+        if self._meeting is not None:
+            name = self._meeting.name.title()
+            self._outcomes[self._meeting.name] = f"No, we stopped before finishing {name}'s voice, so I saved nothing."
         self._meeting = self._forgetting = None
+        self._clear_pair_state()
         if (inner := getattr(self._brain, "window_closed", None)) is not None:
             inner(identity)
 
@@ -348,25 +452,130 @@ class Introductions:
 
     async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
         self._own_line = False
+        self._saved_during_turn = False
+        self._meeting_tie = False
+        self._expire_pair_state()
         try:
             unsure = self.known_by.how == "session" and not self.known_by.nearest
             taken = None if self._only_said else self._voices.voice_of.get(access.person or "")
-            line = await self._answer(text, None if unsure else taken, taken, samples_of(self._pcm))
+            line = await self._answer(text, None if unsure else taken, taken, samples_of(self._pcm),
+                                      history=history, access=access, kwargs=kwargs)
         except Exception as e:  # said aloud and logged, and the conversation goes on
             log.exception("introduction failed: %s", type(e).__name__)
-            line = ("Something went wrong while I was changing the voices I know. Please try again." if self._forgetting is not None else
-                    "Something went wrong while I was learning that voice. Nothing was saved. Please try again.")
+            if self._saved_during_turn:
+                if self._meeting is not None:
+                    name = self._meeting.name.title()
+                    self._outcomes[self._meeting.name] = f"Yes, I saved {name}'s voice, though something went wrong right after."
+                line = "Your voice was saved, though something went wrong right after. Ask me if I know your voice to check."
+            else:
+                if self._meeting is not None:
+                    name = self._meeting.name.title()
+                    self._outcomes[self._meeting.name] = f"No, something went wrong while learning {name}'s voice, so I saved nothing."
+                line = ("Something went wrong while I was changing the voices I know. Please try again." if self._forgetting is not None else
+                        "Something went wrong while I was learning that voice. Nothing was saved. Please try again.")
             self._meeting = self._forgetting = None
         if line is None:
+            if self._meeting is not None and (self._meeting_tie or self.known_by.why == "between_two"):
+                access = self._lowest_access(access)
             return await self._brain.reply(text, history, access, **kwargs)
         self._touched, self._own_line = self._clock(), True
         return line
 
-    async def _answer(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
+    def _status_answer(self, text: str, taken: str | None) -> str | None:
+        match = _STATUS_ASK.fullmatch(text)
+        if match is None:
+            return None
+        self._voices.refresh()
+        raw = match.group("name")
+        if raw:
+            name = raw.lower()
+            known = {*self._newcomers, *self._accounts, *self._voices.store.roles, *self._outcomes}
+            if name not in known:
+                return None
+        elif self._meeting is not None:
+            name = self._meeting.name
+        elif taken is not None:
+            name = taken
+        else:
+            return None
+        title = name.title()
+        if self._meeting is not None and self._meeting.name == name:
+            m = self._meeting
+            if not m.agreed:
+                who = "an adult" if self._is_child(m.name) else title
+                return f"Not yet — I'm still waiting for {who} to say yes so I can learn {title}'s voice."
+            need = max(0.0, ENOUGH_S - m.seconds)
+            left = max(0, MOST_TURNS - m.turns)
+            if m.close_to:
+                return (f"Still learning {title}'s voice. It sounds close to {m.close_to.title()}'s, "
+                        f"so I'm listening for up to {left} more {'answer' if left == 1 else 'answers'} to tell you apart.")
+            if need > 0:
+                return f"Still learning {title}'s voice — I need about {round(need)} more seconds of speech (up to {left} more {'answer' if left == 1 else 'answers'})."
+            return f"Still learning {title}'s voice — I have enough speech and I'm checking it now."
+        if name in self._voices.store.roles:
+            outcome = self._outcomes.get(name, "")
+            if outcome.startswith("Yes,"):
+                return outcome
+            return f"Yes, I already know {title}'s voice."
+        if name in self._outcomes:
+            if not self._outcomes[name].startswith("Yes,"):
+                return self._outcomes[name]
+            self._outcomes.pop(name, None)
+        return f"I haven't learned {title}'s voice yet."
+
+    @staticmethod
+    def _format_choices(names: tuple[str, ...]) -> str:
+        titles = [n.title() for n in names]
+        return titles[0] if len(titles) == 1 else (f"{titles[0]} or {titles[1]}" if len(titles) == 2 else f"{', '.join(titles[:-1])} or {titles[-1]}")
+
+    async def _pair_answer(self, text: str, history: list[dict[str, str]], access: Any, kwargs: dict[str, Any]) -> str | None:
+        self._expire_pair_state()
+        if self._asked_pair is not None:
+            pair, pending = self._asked_pair, self._asked_request
+            self._asked_pair = None
+            self._asked_at = 0.0
+            self._asked_request = None
+            match = _SAID_CHOICE.fullmatch(text)
+            word = match.group(1).lower() if match else ""
+            if word in pair:
+                self._said_in_pair = (word, frozenset(pair))
+                self._pair_last_at = self._clock()
+                if pending is not None:
+                    p_text, p_hist, p_access, p_kw = pending
+                    if _WHO_AM_I.fullmatch(p_text):
+                        scope = "both" if len(pair) == 2 else "all"
+                        return f"Got it, {word.title()}. Since your voices sound alike, I'm only using what you {scope} may do."
+                    inner = (await self._brain.reply(p_text, p_hist, p_access, **p_kw)).strip()
+                    if not inner:
+                        return f"Got it, {word.title()}. I couldn't do that with the rights you share."
+                    return f"Got it, {word.title()}. {inner}"
+                return f"Got it, {word.title()}. I'll keep that in mind for this conversation."
+            if self._voices.certain and self._voices.known_by.how == "voice":
+                self._clear_pair_state()
+        known = self._voices.known_by
+        if known.why == "between_two" and len(known.between) >= 2:
+            group = tuple(known.between)
+            key = frozenset(group)
+            self._pair_last_at = self._clock()
+            if self._said_in_pair is not None and self._said_in_pair[1] == key and _WHO_AM_I.fullmatch(text):
+                scope = "both" if len(group) == 2 else "all"
+                return f"You told me you're {self._said_in_pair[0].title()}. Since your voices sound alike, I'm only using what you {scope} may do."
+            if key not in self._pair_asked_once and _NAME_MATTERS.search(text):
+                self._pair_asked_once.add(key)
+                self._asked_pair = group
+                self._asked_at = self._clock()
+                saved_kw = {k: v for k, v in kwargs.items() if k not in ("on_delta", "on_interim")}
+                self._asked_request = (text, list(history), self._lowest_access(access), saved_kw)
+                return f"Is this {self._format_choices(group)}?"
+        return None
+
+    async def _answer(self, text: str, voice: str | None, taken: str | None, x: np.ndarray, *,
+                      history: list[dict[str, str]], access: Any,
+                      kwargs: dict[str, Any]) -> str | None:
         """``voice``: whose the picker says it is. ``taken``: also when it is only their session. None: this turn is not about an introduction."""
         if self._meeting is not None and self._clock() - self._touched > EXPIRES_S:
             log.info("introduction dropped: nobody went on with it")
-            self._meeting = None
+            self._pending_notice = self._expire_notice(self._meeting)
         if self._forgetting is not None:
             (name, asker), self._forgetting = self._forgetting, None  # what is no confirmation ends the question, and is answered as usual
             if taken == asker and self._clock() - self._touched <= CONFIRM_S:
@@ -377,17 +586,23 @@ class Introductions:
                     return f"I need to hear a little more to be sure it's you. Please say: yes, delete {name.title()}'s voice."
                 if _KEEP.fullmatch(text) or answered(text) is False:
                     return f"Okay, I kept {name.title()}'s voice."
+        if (status := self._status_answer(text, taken)) is not None:
+            return status
         if self._meeting is None:
+            if (pair_reply := await self._pair_answer(text, history, access, kwargs)) is not None:
+                return pair_reply
             return self._begin(text, voice, taken, x)
         m = self._meeting
         m.silences = 0
         if _CANCEL.fullmatch(text) or _WITHDRAWN.search(text):
-            self._meeting = None
+            self._finish_meeting(m, f"No, we stopped before finishing {m.name.title()}'s voice, so I saved nothing.")
             return "Okay, I stopped. I saved nothing."
-        if self._private.search(text):
-            return None  # for the core, and not kept
         mark = await asyncio.to_thread(self._embed, x)
         known = self._voices.store.scores(mark)
+        if self._private.search(text):
+            _, near_tie, _ = self._meeting_match(m, mark, known)
+            self._meeting_tie = near_tie
+            return None  # for the core, and not kept
         return self._consent(m, text, voice, x, mark, known) if not m.agreed else await self._gather(m, text, voice, x, mark, known)
 
     def _begin(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
@@ -459,6 +674,7 @@ class Introductions:
             return self._again(m, f"I need to hear a little more to be sure it's you. {m.ask}")
         if (voice == m.introducer or (answer is False and self._adult(voice)) if child else theirs) and answer is not None:
             if not answer:
+                self._outcomes[m.name] = f"No, I didn't learn {name}'s voice because you said no."
                 return self._next(m, f"That's fine. I won't learn {name}'s voice.")
             if not child and m.name in known and (len(x) < MODEL_RATE or known[m.name] < CLAIM_MIN):
                 return self._again(m, f"I can't tell yet that this is {name}. {m.ask}")
@@ -479,7 +695,9 @@ class Introductions:
         if m.missed < MOST_MISSED:
             return line
         log.info("introduction dropped: no answer")
-        self._meeting = None
+        name = m.name.title()
+        self._finish_meeting(m, f"No, I stopped trying to learn {name}'s voice because I didn't get an answer, so I saved nothing.")
+        self._pending_notice = f"I stopped trying to learn {name}'s voice because I didn't get an answer, so I saved nothing. Say meet {name} when you're ready."
         return None
 
     def _keep(self, m: _Meeting, x: np.ndarray, mark: np.ndarray) -> None:
@@ -487,33 +705,74 @@ class Introductions:
             m.clips.append(x)
             m.marks.append(mark)
 
+    def _meeting_match(self, m: _Meeting, mark: np.ndarray, known: Mapping[str, float]) -> tuple[bool, bool, str]:
+        other_scores = {n: s for n, s in known.items() if n != m.name}
+        closest_name = max(other_scores, key=lambda n: other_scores[n], default="")
+        closest = other_scores.get(closest_name, -1.0)
+        own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
+        margin = self._voice_policy().margin
+        matches_meeting = bool(m.marks) and own is not None and own >= SAME_VOICE_MIN and own > closest
+        near_tie = bool(m.marks) and own is not None and own >= SAME_VOICE_MIN and own >= closest - margin and not matches_meeting
+        return matches_meeting, near_tie, closest_name
+
     async def _gather(self, m: _Meeting, text: str, voice: str | None, x: np.ndarray, mark: np.ndarray, known: dict[str, float]) -> str | None:
         name = m.name.title()
-        if voice not in (None, m.name):
+        closest = max((s for n, s in known.items() if n != m.name), default=-1.0)
+        own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
+        matches_meeting, near_tie, closest_name = self._meeting_match(m, mark, known)
+        if voice not in (None, m.name) and not matches_meeting:
+            if near_tie and m.ask:
+                m.turns += 1
+                if m.turns >= MOST_TURNS:
+                    self._outcomes[m.name] = f"No, I couldn't tell {name} apart from {closest_name.title()}, so I saved nothing."
+                    return self._next(m, f"I can't tell {name} apart from {closest_name.title()}, so I saved nothing. We can try again later.")
+                return f"That sounded close to {closest_name.title()}. {name}, {m.ask[0].lower()}{m.ask[1:]}"
+            self._meeting_tie = near_tie
             return None  # somebody else, with something of their own
         if not _SKIP.fullmatch(text):
-            closest = max((s for n, s in known.items() if n != m.name), default=-1.0)
-            own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
             log.info("introduction: %.1f s, like the answers before %s, like a known voice %.2f", len(x) / MODEL_RATE,
                      "-" if own is None else f"{own:.2f}", closest)
             least = SAME_VOICE_MIN if m.marks else CLAIM_MIN
             if (own is None and closest >= OTHER_MAX) or (own is not None and (own < least or own <= closest)):
                 m.turns += 1
                 if m.turns >= MOST_TURNS:
+                    self._outcomes[m.name] = f"No, I couldn't hear {name} clearly enough, so I saved nothing."
                     return self._next(m, f"I can't hear {name} clearly enough, so I saved nothing. We can try again later.")
                 return f"I think that was somebody else. {name}, {m.ask[0].lower()}{m.ask[1:]}"
             self._keep(m, x, mark)
         m.turns += 1
         if m.seconds >= ENOUGH_S or m.turns >= MOST_TURNS:
             if m.seconds < LEAST_S:
+                self._outcomes[m.name] = f"No, I didn't hear enough of {name}'s voice to learn it, so I saved nothing."
                 return self._next(m, f"I didn't hear enough to learn your voice, {name}, so I saved nothing. We can try again later.")
             other = await asyncio.to_thread(self._learn, m.name, m.clips)
             if other == m.name:
+                self._outcomes[m.name] = f"No, that didn't sound enough like the {name} I already know, so I saved nothing."
                 return self._next(m, f"That didn't sound enough like the {name} I know, so I saved nothing.")
             if other is None:
-                return self._next(m, f"Thank you, {name}! I know your voice now. You can ask me anything you like.")
+                hits = collisions_for(self._voices.store, m.name, self._voice_policy())
+                device_names = set(self._voices.voice_of.values())
+                others = sorted({(h.b if h.a == m.name else h.a) for h in hits if (h.b if h.a == m.name else h.a) in device_names})
+                if others:
+                    titles = [o.title() for o in others]
+                    who = titles[0] if len(titles) == 1 else f"{', '.join(titles[:-1])} and {titles[-1]}"
+                    self._newly_close.add(m.name)
+                    line = (f"Thank you, {name}! I know your voice now. "
+                            f"To me you and {who} sound a lot alike. When I'm not sure, I'll ask who it is.")
+                    self._outcomes[m.name] = f"Yes, I finished learning {name}'s voice, though you and {who} sound a lot alike."
+                else:
+                    line = f"Thank you, {name}! I know your voice now. You can ask me anything you like."
+                    self._outcomes[m.name] = f"Yes, I finished learning {name}'s voice."
+                return self._next(m, line)
             if m.turns >= MOST_TURNS:
-                return self._next(m, f"{name}, you sound too much like {other.title()} for me to tell you apart, so I saved nothing.")
+                self._outcomes[m.name] = f"No, I could not learn {name}'s voice because it sounded too much like {other.title()}'s, so I saved nothing."
+                return self._next(m, f"{name}, you sound too much like {other.title()} for me to tell you apart, so I could not learn your voice yet and saved nothing. Try again closer to the microphone or in a quieter room.")
+            first_time = m.close_to != other
+            m.close_to = other
+            m.ask = self._question(m)
+            if first_time:
+                return f"{name}, you sound a lot like {other.title()} to me so far, so I'm going to listen a bit longer to try to tell you apart. {m.ask}"
+            return f"Still a bit too close to {other.title()} to tell you apart. {m.ask}"
         m.ask = self._question(m)
         if m.seconds >= ENOUGH_S / 2 and not m.halfway:
             m.halfway = True
@@ -533,23 +792,49 @@ class Introductions:
         if len(marks) < 2:
             raise ValueError("no speech in what was recorded")
         self._voices.refresh()
-        own = float(np.mean([cosine(np.mean(marks[:i] + marks[i + 1:], axis=0), e) for i, e in enumerate(marks)]))
-        scores = [self._voices.store.scores(e) for e in marks]
+        normed = [_unit(m) for m in marks]
+        own = float(np.mean([cosine(np.mean(normed[:i] + normed[i + 1:], axis=0), e) for i, e in enumerate(normed)]))
+        scores = [self._voices.store.scores(e) for e in normed]
         others = {n: float(np.mean([s[n] for s in scores])) for n in self._voices.store.roles if n != name}
+        new_print = _unit(np.mean(normed, axis=0))
+        reverse_gaps: dict[str, float] = {}
+        for n in others:
+            groups = self._voices.store.clip_groups_of(n)
+            prints_n = self._voices.store.prints_of(n)
+            group_means = [_unit(np.mean(g, axis=0)) for g in groups]
+            g_list = [
+                _best_own_score(e, gclips, j, [m for gj, m in enumerate(group_means) if gj != gi], prints_n) - cosine(new_print, e)
+                for gi, gclips in enumerate(groups) for j, e in enumerate(gclips)
+            ]
+            reverse_gaps[n] = float(np.mean(g_list)) if g_list else float("inf")
+        gaps = {n: min(own - others[n], reverse_gaps[n]) for n in others}
+        worst = min(gaps, key=lambda n: gaps[n]) if gaps else None
         nearest = max(others, key=lambda n: others[n]) if others else None
         log.info("learning from %.0f s of speech, like itself %.2f, like the nearest known voice %.2f", sum(len(c) for c in clips) / MODEL_RATE, own,
                  others[nearest] if nearest is not None else -1.0)
-        if nearest is not None and own - others[nearest] < APART_MIN:
-            return nearest
+        if worst is not None and gaps[worst] < APART_MIN:
+            return worst
         if name in self._voices.store.roles:
             alike = float(np.mean([s[name] for s in scores]))
             log.info("like the voice it is added to %.2f", alike)
             if alike < KNOWN_MIN or (nearest is not None and alike - others[nearest] < AHEAD_MIN):
                 return name
+        role = Role.CHILD if self._is_child(name) else self._voices.store.roles.get(name, Role.ADULT)
+        candidate = ProfileStore(
+            roles=dict(self._voices.store.roles),
+            _prints={k: list(v) for k, v in self._voices.store._prints.items()},
+            _clips={k: list(v) for k, v in self._voices.store._clips.items()},
+            _next_group=self._voices.store._next_group,
+        )
+        candidate.enroll(name, role, marks, add=True, practice=practice)
+        for col in collisions_for(candidate, name, self._voice_policy()):
+            if col.kind == "indistinguishable":
+                return col.b if col.a == name else col.a
         with changing(self._profiles) as store:
             if practice and name not in store.roles:
                 return None  # forgotten meanwhile
             store.enroll(name, Role.CHILD if self._is_child(name) else store.roles.get(name, Role.ADULT), marks, add=True, practice=practice)
+        self._saved_during_turn = True
         self._voices.refresh()
         return None
 
@@ -558,5 +843,7 @@ class Introductions:
             if name in store.roles:
                 store.forget(name)
         self._practice.pop(name, None)
+        self._outcomes.pop(name, None)
+        self._newly_close.discard(name)
         self._voices.refresh()
         return f"Okay, I no longer know {name.title()}'s voice."

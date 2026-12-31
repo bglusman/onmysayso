@@ -107,7 +107,8 @@ def test_music_assistant_play_searches_then_plays_the_matched_uri():
     assert ha.reads[-1] == ("/api/services/music_assistant/search?return_response",
                             {"config_entry_id": "ma-entry-1", "name": "Miles Davis", "limit": 10, "media_type": ["artist"]})
     assert ha.posts == [("/api/services/music_assistant/play_media",
-                         {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace", "entity_id": SOUNDBAR})]
+                         {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace",
+                          "radio_mode": False, "entity_id": SOUNDBAR})]
 
 
 @pytest.mark.parametrize(("query", "mtype", "uri", "spoken"), [
@@ -124,6 +125,287 @@ def test_music_assistant_plays_album_track_playlist_radio_and_titles_with_by(que
     assert ha.posts == [("/api/services/music_assistant/play_media",
                          {"media_id": uri, "media_type": mtype, "enqueue": "replace", "entity_id": SOUNDBAR})]
     assert len([p for p, _ in ha.reads if "search" in p]) == 1
+
+
+@pytest.mark.parametrize("said", [
+    "Shuffle the Beatles",
+    "play the Beatles on shuffle",
+    "only the Beatles",
+    "nothing but the Beatles",
+    "keep playing the Beatles",
+    "don't play anybody else",
+])
+def test_artist_only_shuffled_sends_radio_false_shuffle_and_repeat_all(said):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said=said)
+    assert out == "Playing only The Beatles, shuffled."
+    assert ha.posts == [
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://artist/42", "media_type": "artist", "enqueue": "replace",
+          "radio_mode": False, "shuffle": True, "entity_id": SOUNDBAR}),
+        ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR}),
+    ]
+
+
+def test_artist_plain_vs_something_like_and_mode_cleanup_never_touches_manual_modes():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Late Night Jazz", "library://playlist/5")],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    # 1. Start artist-only shuffled
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="Shuffle the Beatles")
+    ha.posts.clear()
+    # 2. Next different request clears ONLY the repeat/shuffle WE set
+    t.run({"action": "play", "kind": "music", "query": "Late Night Jazz", "media_type": "playlist"}, said="play Late Night Jazz")
+    assert ha.posts == [
+        ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}),
+        ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}),
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://playlist/5", "media_type": "playlist", "enqueue": "replace", "entity_id": SOUNDBAR}),
+    ]
+    # 3. Manual modes set by hand in the app are NEVER touched on the next request
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="play something like the Beatles")
+    assert ha.posts == [
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://artist/42", "media_type": "artist", "enqueue": "replace",
+          "radio_mode": True, "entity_id": SOUNDBAR}),
+    ]
+    # 4. If user manually changed repeat away from "all", we do not overwrite it (while restoring shuffle WE set)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    ha.posts.clear()
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "one", "shuffle": True}}
+    t.run({"action": "stop"}, said="stop")
+    assert [p for p, _ in ha.posts] == [
+        "/api/services/media_player/shuffle_set",
+        "/api/services/media_player/media_stop",
+    ]
+
+
+def test_artist_only_falls_back_honestly_on_older_server():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+
+    class OlderHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media" and data and ("radio_mode" in data or "shuffle" in data):
+                raise HaError("extra keys not allowed @ data['radio_mode']", status=400)
+            if service == "media_player/repeat_set":
+                raise HaError("service not found", status=400)
+            super().media_call(service, entity_id, data)
+
+    t, ha = tool(OlderHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert "Playing only The Beatles, shuffled" in out
+    assert "could not turn off similar music" in out
+    assert "could not turn on repeat" in out
+    assert ha.posts[0][0] == "/api/services/music_assistant/play_media"
+    assert "radio_mode" not in ha.posts[0][1] and "shuffle" not in ha.posts[0][1]
+
+
+@pytest.mark.parametrize(("query", "said", "extra_args"), [
+    ("The Only Ones", "Play The Only Ones", {"only": True}),
+    ("Nothing But Thieves", "Play Nothing But Thieves", {"only": True}),
+    ("The Beatles", "Play the Beatles only in the kitchen", {"only": True, "room": "kitchen"}),
+    ("The Beatles", "Don't shuffle, play the Beatles", {"shuffle": True}),
+])
+def test_only_and_shuffle_false_positives_do_not_turn_on_artist_only(query, said, extra_args):
+    cat = {"artists": [_ma_item("artist", query, "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": query, "media_type": "artist", **extra_args}, said=said)
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+    assert all(p != "/api/services/media_player/repeat_set" for p, _ in ha.posts)
+
+
+def test_time_limit_is_not_dropped_and_does_not_trigger_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist", "only": True},
+                said="Play the Beatles but only for half an hour")
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+    assert "time limit" in out.lower() and "half an hour" in out.lower()
+
+
+def test_shuffle_failure_does_not_contradict_and_playlist_shuffle_is_applied():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Workout", "library://playlist/7")],
+    }
+
+    class NoShuffleHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media" and data and "shuffle" in data:
+                raise HaError("extra keys not allowed @ data['shuffle']", status=400)
+            if service == "media_player/shuffle_set":
+                raise HaError("service not found", status=400)
+            super().media_call(service, entity_id, data)
+
+    t, _ = tool(NoShuffleHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert "shuffled" not in out.lower().replace("could not turn on shuffle", "")
+    assert "could not turn on shuffle" in out.lower()
+    # Workout playlist shuffle is actually applied!
+    t2, ha2 = tool(FakeHA(ma_catalog=cat))
+    out2 = t2.run({"action": "play", "kind": "music", "query": "Workout", "media_type": "playlist"}, said="shuffle my workout playlist")
+    assert "shuffled" in out2.lower()
+    assert ha2.posts[0][1].get("shuffle") is True
+
+
+def test_restores_previous_modes_clears_on_audiobook_and_handles_unsure_504():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Late Night Jazz", "library://playlist/5")],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "one", "shuffle": True}}
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.posts.clear()
+    # Next play restores repeat="one" and leaves shuffle=True alone (we didn't change shuffle).
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "Late Night Jazz", "media_type": "playlist"}, said="play Late Night Jazz")
+    assert ha.posts[0] == ("/api/services/media_player/repeat_set", {"repeat": "one", "entity_id": SOUNDBAR})
+    assert all(p != "/api/services/media_player/shuffle_set" for p, _ in ha.posts)
+
+    # Unsure 504 at repeat_set counts as ours so stop restores previous repeat="off".
+    class TimeoutRepeatHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "media_player/repeat_set" and data and data.get("repeat") == "all":
+                raise HaError("timeout", status=504, unsure=True)
+            super().media_call(service, entity_id, data)
+
+    ha_t = TimeoutRepeatHA(ma_catalog=cat)
+    ha_t.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t_t, _ = tool(ha_t)
+    t_t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha_t.posts.clear()
+    ha_t.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t_t.run({"action": "stop"}, said="stop")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha_t.posts
+
+    # Starting an audiobook clears what WE set.
+    from onmysayso_tools.audiobookshelf import AbsBook, AbsPlayback
+    from onmysayso_tools.media import MediaConfig
+
+    class FakeAbs:
+        def search(self, q):
+            return [AbsBook("b1", "Dune", "Frank Herbert")] if "dune" in q.lower() else []
+
+        def start(self, item_id, title=""):
+            return AbsPlayback("b1", "Dune", "http://abs/b1.mp3", 0.0, 0.0, 3600.0)
+
+    cfg = MediaConfig(speakers={"living room": SOUNDBAR, "kitchen": KITCHEN}, default_room="living room",
+                      music_backend="music_assistant", audiobooks=True)
+    ha_b = FakeHA(ma_catalog=cat)
+    ha_b.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t_b = MediaTool(ha_b, cfg, abs=FakeAbs())
+    t_b.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+            room_hint="living room", may_send_out=True, said="only the Beatles")
+    ha_b.posts.clear()
+    ha_b.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t_b.run({"action": "play", "kind": "audiobook", "query": "Dune"}, room_hint="living room", may_play_audiobooks=True, said="play audiobook Dune")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha_b.posts
+    assert ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}) in ha_b.posts
+
+
+def test_only_survives_room_confirmation_question():
+    from onmysayso_tools.media import ConfirmAsk
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    ha = FakeHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    asked = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                  room_hint="office", said="only the Beatles")
+    assert isinstance(asked, ConfirmAsk)
+    out = t.run({"_exact": asked.confirm[1]["_exact"]})
+    assert "Playing only The Beatles, shuffled" in out
+    assert ha.posts[0][1].get("shuffle") is True and ha.posts[0][1].get("radio_mode") is False
+    assert ha.posts[1] == ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR})
+
+
+@pytest.mark.parametrize(("said", "extra_args", "expect_time"), [
+    ("Play only the Beatles in the kitchen", {"only": True, "room": "kitchen"}, None),
+    ("Play only the Beatles in the kitchen", {}, None),
+    ("Play only the Beatles for an hour", {"only": True}, "for an hour"),
+    ("Play only the Beatles tonight", {"only": True}, None),
+    ("Play just the Beatles", {}, None),
+    ("Play just the Beatles in the kitchen", {"room": "kitchen"}, None),
+    ("Play the Beatles and nobody else", {}, None),
+])
+def test_artist_only_before_query_with_room_time_and_alt_wordings(said, extra_args, expect_time):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist", **extra_args}, said=said)
+    assert "Playing only The Beatles, shuffled" in out
+    assert ha.posts[0][1].get("radio_mode") is False
+    assert ha.posts[0][1].get("shuffle") is True
+    if expect_time:
+        assert expect_time in out.lower()
+
+
+def test_just_play_the_beatles_is_not_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                said="Just play the Beatles")
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+
+
+def test_until_word_time_limit_is_noticed_and_not_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    for phrase in ("until ten", "until ten thirty"):
+        ha.posts.clear()
+        out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                    said=f"Play the Beatles {phrase}")
+        assert "Playing only" not in out
+        assert "shuffle" not in ha.posts[0][1]
+        assert "time limit" in out.lower() and phrase in out.lower()
+
+
+@pytest.mark.parametrize("said", [
+    "Play only the Beatles, don't shuffle",
+    "Play the Beatles in order, only them",
+])
+def test_artist_only_without_shuffle_respects_no_shuffle(said):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said=said)
+    assert out == "Playing only The Beatles."
+    assert "shuffled" not in out.lower()
+    assert ha.posts[0][1].get("radio_mode") is False
+    assert "shuffle" not in ha.posts[0][1]
+    assert ha.posts[1] == ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR})
+
+
+def test_two_only_requests_on_slow_server_keep_original_modes():
+    cat = {
+        "artists": [
+            _ma_item("artist", "The Beatles", "library://artist/42"),
+            _ma_item("artist", "Queen", "library://artist/99"),
+        ],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    # 1. First only request
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    # 2. Second only request while HA STILL reports OUR repeat="all", shuffle=True
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "Queen", "media_type": "artist"}, said="only Queen")
+    ha.posts.clear()
+    # 3. Stop must STILL restore user's original repeat="off", shuffle=False
+    t.run({"action": "stop"}, said="stop")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha.posts
+    assert ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}) in ha.posts
 
 
 def test_music_assistant_retries_title_by_artist_and_prefers_exact_match_across_categories():

@@ -59,7 +59,7 @@ ACTIONS: tuple[str, ...] = tuple(_CHANGES)
 # a second wish ("set a timer"), or how it is wanted ("quietly", "two songs").
 _PLAYER = "music song songs track album playlist audiobook book playback speaker speakers it this that the a some my".split()
 _PLAIN_WORDS: dict[str, frozenset[str]] = {a: frozenset([*_PLAYER, *w.split()]) for a, w in {
-    "play": "play put on start listen to hear by from again of soundtrack movie film show radio station",
+    "play": "play put on start listen to hear by from again of soundtrack movie film show radio station shuffle shuffled artists",
     "pause": "pause hold stop playing", "resume": "resume continue unpause go on play playing keep", "stop": "stop playing",  # not "turn off": with a room's name it is a wish of its own
     "next": "next skip one forward go to", "previous": "previous last back go to one again",
     "volume": "volume turn up down louder quieter softer lower raise make set to percent bit little too loud quiet its is sound more",
@@ -67,6 +67,59 @@ _PLAIN_WORDS: dict[str, frozenset[str]] = {a: frozenset([*_PLAYER, *w.split()]) 
 RESUMING = "resuming at"
 SAME_AGAIN_S = 300.0  # asked for the same words again so soon: more likely the wrong song than a favourite
 _AGAIN = re.compile(r"\b(?:again|repeat|replay|one more time|once more|from the (?:start|beginning|top)|start (?:it |that )?over)\b", re.IGNORECASE)
+_WORD_HOUR = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+(?:o['’]?clock|fifteen|thirty|forty[- ]five))?(?:\s*[ap]\.?m\.?)?"
+_TIME_LIMIT = re.compile(
+    r"\b(?:for\s+(?:about\s+|around\s+|the\s+next\s+)?(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|fifteen|twenty|thirty|forty|forty[- ]five|half\s+an?|quarter\s+of\s+an?)\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|"
+    rf"until\s+(?:\d{{1,2}}(?::\d{{2}})?(?:\s*[ap]\.?m\.?)?|{_WORD_HOUR}|midnight|noon|bedtime))\b",
+    re.IGNORECASE,
+)
+_NO_SHUFFLE = re.compile(
+    r"\b(?:don['’]t|do\s+not|without|never|no|not|turn\s+off|stop)\s+(?:use\s+|using\s+|on\s+|putting\s+it\s+on\s+)?(?:shuffl(?:e|ing|ed))"
+    r"|\bin\s+order\b(?!\s+to\b)|\bno\s+shuffl(?:e|ing)\b",
+    re.IGNORECASE,
+)
+_SHUFFLE_REQ = re.compile(r"\b(?:shuffle|shuffled|on\s+shuffle)\b", re.IGNORECASE)
+_QUERY_MARK = "\x00"
+_ONLY_ARTIST = re.compile(
+    r"\bonly\b(?!\s+(?:in|on|at|for|until|till|once|after|before|if|when|while|during|from|with|without|one|two|three|first|last|today|tonight|now)\b)"
+    rf"|\bjust\s+(?:{_QUERY_MARK}|(?:them|him|her|that|this|those)\b)"
+    r"|\bnothing\s+(?:but|else)\b|\bkeep\s+playing\b"
+    r"|\b(?:don['’]t\s+play\s+)?(?:anybody|anyone|nobody|no\s+one)\s+else\b|\bno\s+other\s+artists?\b",
+    re.IGNORECASE,
+)
+_LIKE_ARTIST = re.compile(
+    r"\b(?:something like|music like|songs? like|artists? like|similar to)\b", re.IGNORECASE)
+
+
+def _parse_play_modifiers(said: str, query: str, rooms: Iterable[str] = ()) -> tuple[bool, bool, bool, str]:
+    """Parse ``(wants_shuffle, wants_only, negated_shuffle, time_limit)`` from ``said`` after replacing ``query``
+    with a marker and removing room/duration phrases so band names and clauses never trigger artist-only shuffle."""
+    if not said:
+        return False, False, False, ""
+    rem = said.replace(_QUERY_MARK, " ")
+    q = query.strip()
+    if q:
+        variants = [q]
+        if q.lower().startswith("the "):
+            variants.append(q[4:].strip())
+        for v in variants:
+            if v:
+                rem = re.sub(rf"(?<!\w)(?:the\s+)?{re.escape(v)}(?!\w)", f" {_QUERY_MARK} ", rem, flags=re.IGNORECASE)
+    time_limit = ""
+    if tm := _TIME_LIMIT.search(rem):
+        time_limit = tm.group(0).strip()
+        rem = re.sub(rf"(?:\bbut\s+)?(?:\bonly\s+)?{re.escape(tm.group(0))}", " ", rem, flags=re.IGNORECASE)
+    rem = re.sub(r"\b(?:only|just)\s+(?:in|on|at)\s+(?:the\s+)?[a-z0-9]+(?:\s+room)?\b", " ", rem, flags=re.IGNORECASE)
+    for r in rooms:
+        if r.strip():
+            rem = re.sub(rf"\b(?:only|just)\s+(?:in|on|at)\s+(?:the\s+)?{re.escape(r.strip())}\b", " ", rem, flags=re.IGNORECASE)
+    negated_shuffle = bool(_NO_SHUFFLE.search(rem))
+    if negated_shuffle:
+        rem = _NO_SHUFFLE.sub(" ", rem)
+    wants_shuffle = not negated_shuffle and bool(_SHUFFLE_REQ.search(rem))
+    wants_only = not bool(_LIKE_ARTIST.search(rem)) and bool(_ONLY_ARTIST.search(rem))
+    return wants_shuffle, wants_only, negated_shuffle, time_limit
 # Words that, with the names of the speakers, make a turn one about this skill.
 WORDS: tuple[str, ...] = ("play", "pause", "resume", "skip", "music", "song", "album", "track", "playlist", "radio", "audiobook",
                           "volume", "louder", "quieter", "speaker")
@@ -440,7 +493,10 @@ def media_schema(config: MediaConfig) -> dict[str, Any]:
             **({"from": {"type": "string", "description": "music only: the film, show, game, album or artist it is from. Always give "
                          "it when the user said one, and keep it out of query"},
                 "known_for": {"type": "string", "description": "song only: for a song named without an artist, film or album, "
-                              "the artist of its best-known recording if you know one (a hint only)"}}
+                              "the artist of its best-known recording if you know one (a hint only)"},
+                "shuffle": {"type": "boolean", "description": "music only: shuffle the artist's tracks"},
+                "only": {"type": "boolean", "description": "music only: play only this artist on shuffle and repeat"},
+                "radio_mode": {"type": "boolean", "description": "music only: true for 'something like <artist>', false to stay on the artist"}}
                if config.music_backend == "music_assistant" else {}),
             "media_type": {"type": "string", "enum": list(MUSIC_TYPES),
                            "description": "music only: what the query names, when the user said (an album, a playlist)"},
@@ -512,6 +568,16 @@ def decide_media_room(facts: MediaRoomFacts) -> MediaRoomOutcome:
 
 
 @dataclass(frozen=True)
+class _OwnModes:
+    """Previous repeat/shuffle values to restore after WE changed them (``None`` means we did not change that mode)."""
+
+    repeat_prev: str | None = None
+    shuffle_prev: bool | None = None
+    repeat_set: str = "all"
+    shuffle_set: bool = True
+
+
+@dataclass(frozen=True)
 class MediaAction:
     """Exact resolved play call ready to run on yes (no new search or word parsing)."""
     room: str
@@ -523,6 +589,10 @@ class MediaAction:
     query: str = ""
     media_type: str | None = None
     needs_egress: bool = False
+    shuffle: bool = False
+    only: bool = False
+    radio_mode: bool | None = None
+    time_limit: str = ""
 
 
 class ConfirmAsk(Looked):
@@ -690,6 +760,7 @@ class MediaTool:
     _books: dict[str, _Playing] = field(default_factory=dict)  # speaker entity -> the audiobook we started on it
     _last_played: dict[str, tuple[tuple[str, ...], float]] = field(default_factory=dict)  # speaker entity -> music we started, when
     _music: dict[str, _Music] = field(default_factory=dict)  # speaker entity -> music we started (all backends)
+    _own_modes: dict[str, _OwnModes] = field(default_factory=dict)  # entity -> previous modes to restore when WE changed them
     _started: dict[str, float] = field(default_factory=dict)  # speaker entity -> when we last started something on it
     _acted: dict[str, int] = field(default_factory=dict)  # speaker entity -> sequence of our last command on it
     _act_seq: int = 0
@@ -801,7 +872,7 @@ class MediaTool:
         try:
             if (refused := self._someone_elses(act.room, act.entity)) is not None:
                 return refused
-            out = (NO_BOOKS if not (self.config.audiobooks and self.abs) else self._start_book(act.item_id, act.title, act.room, act.entity, elsewhere=True)) if act.kind == "audiobook" else self._play_music(act.query, act.media_type, act.found, act.room, act.entity, elsewhere=True)
+            out = (NO_BOOKS if not (self.config.audiobooks and self.abs) else self._start_book(act.item_id, act.title, act.room, act.entity, elsewhere=True)) if act.kind == "audiobook" else self._play_music(act.query, act.media_type, act.found, act.room, act.entity, elsewhere=True, shuffle=act.shuffle, only=act.only, radio_mode=act.radio_mode, time_limit=act.time_limit)
             if isinstance(out, Changed):
                 if act.kind == "music" and act.found is not None:
                     self._last_played[act.entity] = (act.found.uris, time.monotonic())
@@ -1192,11 +1263,22 @@ class MediaTool:
                 return Failed(f"refused: {found.spoken} is playing already, so it is probably not the one they mean. Nothing was changed. "
                               "Ask who it is by, or what film or album it is from, then call again with from.",
                               f"that is the one playing now, {found.spoken}. Who is yours by, or what is it from")
+        wants_shuffle, wants_only, negated_shuffle, time_limit = _parse_play_modifiers(
+            said, query, (*self.config.speakers, *self.config.aliases)
+        )
+        said_had_only = bool(said and re.search(r"\bonly\b|\bnothing\s+but\b", said, re.IGNORECASE))
+        effective_only = wants_only or (args.get("only") is True and not said_had_only)
+        effective_shuffle = False if negated_shuffle else (args.get("shuffle") is True or wants_shuffle or effective_only)
+        effective_radio = True if (args.get("radio_mode") is True or bool(_LIKE_ARTIST.search(said))) else None
+        if effective_radio is True:
+            effective_only = False
         act = MediaAction(room, entity, kind="music", title=found.spoken if found is not None else query, found=found,
-                          query=query, media_type=mtype, needs_egress=self.config.music_backend in ("spotify", "music_assistant"))
+                          query=query, media_type=mtype, needs_egress=self.config.music_backend in ("spotify", "music_assistant"),
+                          shuffle=effective_shuffle, only=effective_only, radio_mode=effective_radio, time_limit=time_limit)
         if (asked := self._maybe_ask(act, room_ask)) is not None:
             return asked
-        out = self._play_music(query, mtype, found, room, entity, elsewhere=elsewhere)
+        out = self._play_music(query, mtype, found, room, entity, elsewhere=elsewhere,
+                               shuffle=effective_shuffle, only=effective_only, radio_mode=effective_radio, time_limit=time_limit)
         if found is not None and isinstance(out, Changed):
             self._last_played[entity] = (found.uris, time.monotonic())
         return out
@@ -1230,18 +1312,155 @@ class MediaTool:
                         found = _ma_pick({**results, "tracks": [*(results.get("tracks") or ()), *song]}, query, mtype, origin, known_for=known_for)
         return found, nearest
 
+    def _clear_own_modes(self, entity: str) -> None:
+        """Restore only the repeat/shuffle that WE changed, never what a person set by hand."""
+        with self._lock:
+            mode = self._own_modes.pop(entity, None)
+        if mode is None or (mode.repeat_prev is None and mode.shuffle_prev is None):
+            return
+        attrs = _attrs(self._state(entity))
+        if mode.repeat_prev is not None and attrs.get("repeat") in (None, mode.repeat_set):
+            try:
+                self._command("media_player/repeat_set", entity, {"repeat": mode.repeat_prev})
+            except (HaError, AllowlistError) as e:
+                log.warning("could not restore repeat: %s", _log_reason(e))
+        if mode.shuffle_prev is not None and attrs.get("shuffle") in (None, mode.shuffle_set):
+            try:
+                self._command("media_player/shuffle_set", entity, {"shuffle": mode.shuffle_prev})
+            except (HaError, AllowlistError) as e:
+                log.warning("could not restore shuffle: %s", _log_reason(e))
+
+    def _play_ma(self, found: Found, room: str, entity: str, *, elsewhere: bool,
+                 shuffle: bool, only: bool, radio_mode: bool | None, time_limit: str = "") -> str:
+        """Music Assistant play_media with artist-only lock, shuffle, repeat, and graceful fallback on older servers."""
+        artist_only = (only or shuffle) and found.kind == "artist" and radio_mode is not True
+        want_shuffle = shuffle and (artist_only or found.kind in ("playlist", "album"))
+        effective_radio = True if radio_mode is True else (False if found.kind == "artist" else None)
+        prev_repeat: str | None = None
+        prev_shuffle: bool | None = None
+        prior: _OwnModes | None = None
+        if not (want_shuffle or artist_only):
+            self._clear_own_modes(entity)
+        else:
+            with self._lock:
+                prior = self._own_modes.get(entity)
+            attrs = _attrs(self._state(entity))
+            raw_rep = attrs.get("repeat")
+            if prior is not None and prior.repeat_prev is not None and raw_rep in (None, prior.repeat_set):
+                prev_repeat = prior.repeat_prev
+            elif isinstance(raw_rep, str) and raw_rep in ("off", "one", "all"):
+                prev_repeat = raw_rep
+            raw_shuf = attrs.get("shuffle")
+            if prior is not None and prior.shuffle_prev is not None and raw_shuf in (None, prior.shuffle_set):
+                prev_shuffle = prior.shuffle_prev
+            elif isinstance(raw_shuf, bool):
+                prev_shuffle = raw_shuf
+            if not want_shuffle and prior is not None and prior.shuffle_prev is not None and raw_shuf in (None, prior.shuffle_set):
+                try:
+                    self._command("media_player/shuffle_set", entity, {"shuffle": prior.shuffle_prev})
+                except (HaError, AllowlistError) as e:
+                    log.warning("could not restore shuffle: %s", _log_reason(e))
+            if not artist_only and prior is not None and prior.repeat_prev is not None and raw_rep in (None, prior.repeat_set):
+                try:
+                    self._command("media_player/repeat_set", entity, {"repeat": prior.repeat_prev})
+                except (HaError, AllowlistError) as e:
+                    log.warning("could not restore repeat: %s", _log_reason(e))
+        payload: dict[str, Any] = {"media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"}
+        if effective_radio is not None:
+            payload["radio_mode"] = effective_radio
+        if want_shuffle:
+            payload["shuffle"] = True
+        caveats: list[str] = []
+        sent_shuffle = want_shuffle
+        sent_radio = effective_radio is not None
+        while True:
+            try:
+                self._command("music_assistant/play_media", entity, payload, state="playing")
+                break
+            except HaError as e:
+                msg = str(e).lower()
+                if e.status != 400 and "extra keys" not in msg and "unexpected" not in msg:
+                    raise
+                drop_radio = sent_radio and "radio_mode" in payload and "radio_mode" in msg and "shuffle" not in msg
+                drop_shuffle = sent_shuffle and "shuffle" in payload and "shuffle" in msg and "radio_mode" not in msg
+                if drop_radio:
+                    payload.pop("radio_mode")
+                    sent_radio = False
+                    caveats.append("I could not turn off similar music" if effective_radio is False
+                                   else "I could not turn on similar music")
+                    continue
+                if drop_shuffle or (sent_shuffle and "shuffle" in payload):
+                    payload.pop("shuffle")
+                    sent_shuffle = False
+                    continue
+                if sent_radio and "radio_mode" in payload:
+                    payload.pop("radio_mode")
+                    sent_radio = False
+                    caveats.append("I could not turn off similar music" if effective_radio is False
+                                   else "I could not turn on similar music")
+                    continue
+                raise
+        shuffle_ok = sent_shuffle
+        shuffle_ours = sent_shuffle
+        repeat_ours = False
+        if want_shuffle and not sent_shuffle:
+            try:
+                self._command("media_player/shuffle_set", entity, {"shuffle": True})
+                shuffle_ok = shuffle_ours = True
+            except HaError as e:
+                if e.unsure:
+                    shuffle_ours = True
+                    caveats.append("I'm not sure whether shuffle turned on")
+                else:
+                    caveats.append("I could not turn on shuffle")
+            except AllowlistError:
+                caveats.append("I could not turn on shuffle")
+        if artist_only:
+            try:
+                self._command("media_player/repeat_set", entity, {"repeat": "all"})
+                repeat_ours = True
+            except HaError as e:
+                if e.unsure:
+                    repeat_ours = True
+                    caveats.append("I'm not sure whether repeat turned on")
+                else:
+                    caveats.append("I could not turn on repeat, so it may stop instead of starting over")
+            except AllowlistError:
+                caveats.append("I could not turn on repeat, so it may stop instead of starting over")
+        rec_repeat = (prev_repeat if prev_repeat is not None else "off") if (repeat_ours and prev_repeat != "all") else None
+        rec_shuffle = (prev_shuffle if prev_shuffle is not None else False) if (shuffle_ours and prev_shuffle is not True) else None
+        with self._lock:
+            if rec_repeat is not None or rec_shuffle is not None:
+                self._own_modes[entity] = _OwnModes(repeat_prev=rec_repeat, shuffle_prev=rec_shuffle)
+            else:
+                self._own_modes.pop(entity, None)
+        if time_limit:
+            caveats.append(f"I can't set a time limit ({time_limit}), so it will keep playing until you stop it")
+        self._record_music(entity, found.uris, found.kind, found.name)
+        if artist_only:
+            how = ", shuffled" if shuffle_ok else ""
+            base = f"Playing only {found.name}{how}" if not elsewhere else f"Playing only {found.name}{how} on the {room} speaker"
+        elif want_shuffle:
+            how = ", shuffled" if shuffle_ok else ""
+            base = f"Playing {found.spoken}{how} on the {room} speaker"
+        else:
+            base = f"Playing {found.spoken} on the {room} speaker"
+        if caveats:
+            return self._done(f"{base} ({'; '.join(caveats)})", heard=False)
+        return self._done(base, heard=not elsewhere)
+
     def _play_music(self, query: str, mtype: str | None, found: Found | None, room: str, entity: str, *,
-                    elsewhere: bool = False) -> str:
+                    elsewhere: bool = False, shuffle: bool = False, only: bool = False,
+                    radio_mode: bool | None = None, time_limit: str = "") -> str:
         backend = self.config.music_backend
         if backend == "plex" and mtype == "radio":
             return Untried("error: the Plex backend cannot play radio; ask for an artist, album, track or playlist")
         self._save_book_position(entity, forget=True)
         if backend == "music_assistant":
             assert found is not None
-            self._command("music_assistant/play_media", entity, {
-                "media_id": found.uris[0], "media_type": found.kind, "enqueue": "replace"}, state="playing")
-            self._record_music(entity, found.uris, found.kind, found.name)
-            return self._done(f"Playing {found.spoken} on the {room} speaker", heard=not elsewhere)
+            return self._play_ma(found, room, entity, elsewhere=elsewhere, shuffle=shuffle, only=only,
+                                 radio_mode=radio_mode, time_limit=time_limit)
+        self._clear_own_modes(entity)
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
@@ -1253,14 +1472,20 @@ class MediaTool:
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
             self._record_music(entity, found.uris, found.kind, found.name)
-            return self._done(f"Playing {found.spoken} on the {room} speaker", heard=not elsewhere)
+            base = f"Playing {found.spoken} on the {room} speaker"
+            if time_limit:
+                return self._done(f"{base} (I can't set a time limit ({time_limit}), so it will keep playing until you stop it)", heard=False)
+            return self._done(base, heard=not elsewhere)
         key = {"artist": "artist_name", "album": "album_name", "track": "track_name",
                "playlist": "playlist_name"}[mtype or "artist"]
         self._command("media_player/play_media", entity, {
             "media_content_type": "music",
             "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})}, state="playing")
         self._record_music(entity, (), mtype or "plex", query)
-        return self._done(f"Asked for {query} on the {room} speaker", heard=not elsewhere)
+        base = f"Asked for {query} on the {room} speaker"
+        if time_limit:
+            return self._done(f"{base} (I can't set a time limit ({time_limit}), so it will keep playing until you stop it)", heard=False)
+        return self._done(base, heard=not elsewhere)
 
     def _record_music(self, entity: str, uris: tuple[str, ...], kind: str, title: str) -> None:
         with self._lock:
@@ -1351,6 +1576,7 @@ class MediaTool:
             # nothing (the search above is a read).
             return self._done(f"Would play the audiobook {title or item_id} on the {room} speaker", heard=not elsewhere)
         self._save_book_position(entity, forget=True)
+        self._clear_own_modes(entity)
         pb = self.abs.start(item_id, title)
         self._command("media_player/play_media", entity, {
             "media_content_type": "music", "media_content_id": pb.url}, state="playing")
@@ -1439,6 +1665,7 @@ class MediaTool:
 
     def _stop(self, args: Mapping[str, Any], room: str, entity: str) -> str:
         self._save_book_position(entity, forget=True)
+        self._clear_own_modes(entity)
         out = self._simple("media_stop", "Stopped", args, room, entity, "idle")
         with self._lock:
             self._music.pop(entity, None)

@@ -664,6 +664,10 @@ class VoiceCore:
                 if teardowns != self._game_teardowns:
                     return
                 if not result:  # no game is waiting on this speaker: nothing is counting down any more
+                    if (waiting := getattr(self._brain, "waiting_quietly", None)) is not None and callable(waiting) and waiting(identity):
+                        if generation == self._game_generation:
+                            self._arm_game_timer(transport, identity)
+                        return
                     if generation == self._game_generation:
                         self._game_timer_identity = self._game_due = None
                     return
@@ -1523,6 +1527,7 @@ class VoiceCore:
                 return "no_wake"
             self._arm_game_timer(transport, who.identity)
             return "no_reply"
+        notice_text = str(take_notice(who.identity)) if callable(take_notice := getattr(self._brain, "take_notice", None)) else ""
         reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
         turn: _Turn | None = None
         if past is not None:
@@ -1532,8 +1537,13 @@ class VoiceCore:
             heard = await early.finish(reply)
             if heard and turn is not None:
                 turn.reply = reply
+            if heard and notice_text:
+                async with self._floor:
+                    await self._speak(transport, notice_text)
         else:
             async with self._floor:
+                if notice_text:
+                    await self._speak(transport, notice_text)
                 mark("tts_start")
                 heard = await self._speak(transport, reply, first_audio=lambda: mark("tts_first_audio"),
                                           first_queued=lambda: mark("tts_first_queued"))

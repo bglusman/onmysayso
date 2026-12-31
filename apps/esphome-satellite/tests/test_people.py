@@ -1005,3 +1005,38 @@ async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow
                            turn_source=lambda: TurnSource.FOLLOWUP)
     await picker.pick(b"")
     assert picker.ceiling == Tier.ADULT
+
+
+@pytest.mark.parametrize(("kind", "source", "between", "expected"), [
+    ("shared", TurnSource.WAKE, ("alex", "kid"), Tier.RESTRICTED),
+    ("private", TurnSource.WAKE, ("alex", "kid"), Tier.RESTRICTED),
+    ("shared", TurnSource.FOLLOWUP, ("alex", "kid"), Tier.RESTRICTED),
+    ("private", TurnSource.FOLLOWUP, ("alex", "kid"), Tier.RESTRICTED),
+    ("shared", TurnSource.WAKE, ("alex", "teen"), Tier.TEEN),
+    ("shared", TurnSource.WAKE, (), Tier.RESTRICTED),  # missing pair fails closed
+])
+async def test_between_two_caps_ceiling_at_lowest_of_pair_even_when_unknown_ceiling_is_adult(tmp_path, kind, source, between, expected):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("teen", Role.TEEN, [np.array([0.0, 1.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.5, 0.5])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "adult", "children": ["kid"],
+                                   "newcomers": {"teen": "kitchen-teen"}},
+        room={"name": "den", "kind": kind},
+    )
+
+    class Between:
+        known_by = KnownBy("none", "between_two", "", ("alex", "kid", "teen"), between=between)
+        certain = False
+        alike = False
+
+        async def pick(self, pcm):
+            return SOMEONE
+
+    assert cfg.people is not None
+    picker = CeilingPicker(Between(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: source)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == expected

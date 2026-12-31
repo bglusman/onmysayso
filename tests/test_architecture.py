@@ -716,7 +716,7 @@ def test_check_announce_must_guard_the_exact_path_written_before_the_write():
 MEDIA_SERVICES_REVIEWED = frozenset({
     "media_player/media_pause", "media_player/media_play", "media_player/media_stop", "media_player/media_next_track",
     "media_player/media_previous_track", "media_player/volume_set", "media_player/media_seek", "media_player/play_media",
-    "music_assistant/play_media"})
+    "media_player/repeat_set", "media_player/shuffle_set", "music_assistant/play_media"})
 
 
 def test_the_closed_list_of_media_services_is_exactly_the_reviewed_one():

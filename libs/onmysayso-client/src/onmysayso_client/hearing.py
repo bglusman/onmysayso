@@ -235,7 +235,11 @@ class CeilingPicker:
         known = getattr(self._inner, "known_by", None)
         recognized = known.how != "none" if known is not None else account != self._people.unknown
         roles = await asyncio.to_thread(self.roles)
-        self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=recognized)
+        between = known.between if known is not None else ()
+        if known is not None and known.why == "between_two" and not between:
+            self.ceiling = Tier.RESTRICTED  # fail closed when between_two omits the colliding voices
+        else:
+            self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=recognized, between=between)
         self.drop = False
         if not self._carried_rights(known, account):
             self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before

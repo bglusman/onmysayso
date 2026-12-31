@@ -20,7 +20,7 @@ from household_admin.words import CAPS, SENSITIVE, satellite_name
 _RIGHT = thing({"right": STR, "words": STR, "note": STR, "allowed": flag(), "answer": choice("yes", "no", "depends", what="what the core answers; depends: your script decides by the moment"), "setting": flag("what is set here; a script may say otherwise"), "sensitive": flag(), "possible": flag(), "where": listing(STR)})
 _PERSON = thing({
     "name": STR, "role": STR, "roles": listing(STR), "where": listing(thing({"satellite": STR, "name": STR, "role": STR})), "rights": listing(_RIGHT),
-    "style": STR, "ask_first": flag(), "remember": flag(), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag()})
+    "style": STR, "ask_first": flag(), "remember": flag(), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR)})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
 
 # One sentence for each kind of thing people ask for: what it needs, and what happens when the answer is no.
@@ -49,6 +49,23 @@ def _voices(ctx: Context) -> dict[str, list[dict[str, str]]]:
     return found
 
 
+def _close_to(ctx: Context) -> dict[str, list[str]]:
+    """Person -> sorted names of people whose voice sounds close to theirs on any satellite."""
+    draft, found = ctx.ws.current().draft, dict[str, set[str]]()
+    for device_id, pairs in ctx.live.close_voices().items():
+        people = tomllib.loads(draft.satellites.get(device_id, "")).get("people", {})
+        accounts = {**people.get("accounts", {}), **people.get("newcomers", {})}
+        who = next((d.get("attested_accounts") or {} for d in draft.household.get("devices", []) if d.get("device_id") == device_id), {})
+        for voice, others in pairs.items():
+            person = str((who.get(accounts.get(voice, "")) or {}).get("person", ""))
+            if not person:
+                continue
+            for other in others:
+                other_person = str((who.get(accounts.get(other, "")) or {}).get("person", "")) or other
+                found.setdefault(person, set()).add(other_person)
+    return {p: sorted(o) for p, o in found.items()}
+
+
 @registry.read("people.list", "Lists the people of the household: what each counts as, may do and prefers, and whose voice is saved.",
                gives=thing({"people": listing(_PERSON), "unknown": listing(thing({"satellite": STR, "name": STR, "may": STR, "rights": listing(STR), "depends": listing(STR)})), "voices_known": flag(), "own_rule": flag("a script of the household decides who may do what")}))
 def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
@@ -59,6 +76,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         if s.who not in (UNKNOWN, GUEST):
             by_name.setdefault(s.who, []).append(s)
     voices = _voices(ctx)
+    close_to = _close_to(ctx)
     to_meet: set[str] = set()
     for device_id, source in draft.satellites.items():
         people = tomllib.loads(source).get("people", {})
@@ -87,7 +105,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                        for c, (w, note) in CAPS.items()],
             "own_devices": [satellite_name(draft.labels, p.device) for p in own], "style": prefs.style if prefs else "", "ask_first": bool(prefs and prefs.ask_first),
             "remember": bool(prefs and prefs.memory) if role == "child" else answer("MEMORY_WRITE") != "no",
-            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine})
+            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, [])})
     unknown = []
     for s in everybody:
         if s.who == UNKNOWN:
