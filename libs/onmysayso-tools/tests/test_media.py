@@ -9,7 +9,7 @@ import pytest
 
 from onmysayso_tools.audiobookshelf import AbsClient, AbsError
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_media, http_reason
-from onmysayso_tools.media import _PLAIN, REFUSED_BOOK, MediaConfig, MediaTool, TvSource, parse_tv
+from onmysayso_tools.media import _PLAIN, REFUSED_BOOK, Found, MediaConfig, MediaTool, TvSource, parse_tv
 from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE
 from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Untried
 
@@ -77,6 +77,20 @@ class FakeHA(HaClient):
             self.reads.append((path, data))
             return self._ma_search(data)
         self.posts.append((path, data))
+        entity_id = data.get("entity_id")
+        if isinstance(entity_id, str):
+            cur = self.states.get(entity_id)
+            cur_state = str((cur or {}).get("state") or "idle").strip().lower()
+            if cur_state not in ("unavailable", "unknown"):
+                if path == "/api/services/media_player/repeat_set" and "repeat" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})
+                    entry.setdefault("attributes", {})["repeat"] = data["repeat"]
+                elif path == "/api/services/media_player/shuffle_set" and "shuffle" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})
+                    entry.setdefault("attributes", {})["shuffle"] = data["shuffle"]
+                elif path == "/api/services/music_assistant/play_media" and "shuffle" in data:
+                    entry = self.states.setdefault(entity_id, {"state": "playing", "attributes": {}})
+                    entry.setdefault("attributes", {})["shuffle"] = bool(data["shuffle"])
         return []
 
 
@@ -107,7 +121,8 @@ def test_music_assistant_play_searches_then_plays_the_matched_uri():
     assert ha.reads[-1] == ("/api/services/music_assistant/search?return_response",
                             {"config_entry_id": "ma-entry-1", "name": "Miles Davis", "limit": 10, "media_type": ["artist"]})
     assert ha.posts == [("/api/services/music_assistant/play_media",
-                         {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace", "entity_id": SOUNDBAR})]
+                         {"media_id": "library://artist/1", "media_type": "artist", "enqueue": "replace",
+                          "radio_mode": False, "entity_id": SOUNDBAR})]
 
 
 @pytest.mark.parametrize(("query", "mtype", "uri", "spoken"), [
@@ -124,6 +139,409 @@ def test_music_assistant_plays_album_track_playlist_radio_and_titles_with_by(que
     assert ha.posts == [("/api/services/music_assistant/play_media",
                          {"media_id": uri, "media_type": mtype, "enqueue": "replace", "entity_id": SOUNDBAR})]
     assert len([p for p, _ in ha.reads if "search" in p]) == 1
+
+
+@pytest.mark.parametrize("said", [
+    "Shuffle the Beatles",
+    "play the Beatles on shuffle",
+    "only the Beatles",
+    "nothing but the Beatles",
+    "keep playing the Beatles",
+    "don't play anybody else",
+])
+def test_artist_only_shuffled_sends_radio_false_shuffle_and_repeat_all(said):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said=said)
+    assert out == "Playing only The Beatles, shuffled."
+    assert ha.posts == [
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://artist/42", "media_type": "artist", "enqueue": "replace",
+          "radio_mode": False, "shuffle": True, "entity_id": SOUNDBAR}),
+        ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR}),
+    ]
+
+
+def test_artist_plain_vs_something_like_and_mode_cleanup_never_touches_manual_modes():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Late Night Jazz", "library://playlist/5")],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    # 1. Start artist-only shuffled
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="Shuffle the Beatles")
+    ha.posts.clear()
+    # 2. Next different request clears ONLY the repeat/shuffle WE set
+    t.run({"action": "play", "kind": "music", "query": "Late Night Jazz", "media_type": "playlist"}, said="play Late Night Jazz")
+    assert ha.posts == [
+        ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}),
+        ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}),
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://playlist/5", "media_type": "playlist", "enqueue": "replace", "entity_id": SOUNDBAR}),
+    ]
+    # 3. Manual modes set by hand in the app are NEVER touched on the next request
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="play something like the Beatles")
+    assert ha.posts == [
+        ("/api/services/music_assistant/play_media",
+         {"media_id": "library://artist/42", "media_type": "artist", "enqueue": "replace",
+          "radio_mode": True, "entity_id": SOUNDBAR}),
+    ]
+    # 4. If user manually changed repeat away from "all", we do not overwrite it (while restoring shuffle WE set)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    ha.posts.clear()
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "one", "shuffle": True}}
+    t.run({"action": "stop"}, said="stop")
+    assert [p for p, _ in ha.posts] == [
+        "/api/services/media_player/media_stop",
+        "/api/services/media_player/shuffle_set",
+    ]
+
+
+def test_artist_only_falls_back_honestly_on_older_server():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+
+    class OlderHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media" and data and ("radio_mode" in data or "shuffle" in data):
+                raise HaError("extra keys not allowed @ data['radio_mode']", status=400)
+            if service == "media_player/repeat_set":
+                raise HaError("service not found", status=400)
+            super().media_call(service, entity_id, data)
+
+    t, ha = tool(OlderHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert "Playing only The Beatles, shuffled" in out
+    assert "could not turn off similar music" in out
+    assert "could not turn on repeat" in out
+    assert ha.posts[0][0] == "/api/services/music_assistant/play_media"
+    assert "radio_mode" not in ha.posts[0][1] and "shuffle" not in ha.posts[0][1]
+
+
+@pytest.mark.parametrize(("query", "said", "extra_args"), [
+    ("The Only Ones", "Play The Only Ones", {"only": True}),
+    ("Nothing But Thieves", "Play Nothing But Thieves", {"only": True}),
+    ("The Beatles", "Play the Beatles only in the kitchen", {"only": True, "room": "kitchen"}),
+    ("The Beatles", "Don't shuffle, play the Beatles", {"shuffle": True}),
+])
+def test_only_and_shuffle_false_positives_do_not_turn_on_artist_only(query, said, extra_args):
+    cat = {"artists": [_ma_item("artist", query, "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": query, "media_type": "artist", **extra_args}, said=said)
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+    assert all(p != "/api/services/media_player/repeat_set" for p, _ in ha.posts)
+
+
+def test_time_limit_is_not_dropped_and_does_not_trigger_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist", "only": True},
+                said="Play the Beatles but only for half an hour")
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+    assert "time limit" in out.lower() and "half an hour" in out.lower()
+
+
+def test_shuffle_failure_does_not_contradict_and_playlist_shuffle_is_applied():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Workout", "library://playlist/7")],
+    }
+
+    class NoShuffleHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media" and data and "shuffle" in data:
+                raise HaError("extra keys not allowed @ data['shuffle']", status=400)
+            if service == "media_player/shuffle_set":
+                raise HaError("service not found", status=400)
+            super().media_call(service, entity_id, data)
+
+    t, _ = tool(NoShuffleHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert "shuffled" not in out.lower().replace("could not turn on shuffle", "")
+    assert "could not turn on shuffle" in out.lower()
+    # Workout playlist shuffle is actually applied!
+    t2, ha2 = tool(FakeHA(ma_catalog=cat))
+    out2 = t2.run({"action": "play", "kind": "music", "query": "Workout", "media_type": "playlist"}, said="shuffle my workout playlist")
+    assert "shuffled" in out2.lower()
+    assert ha2.posts[0][1].get("shuffle") is True
+
+
+def test_clear_own_modes_retains_state_on_failure_and_stops_cleanly():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+
+    class FlakyModesHA(FakeHA):
+        fail_state = False
+        fail_repeat = False
+
+        def state(self, entity_id: str) -> dict[str, Any]:
+            if self.fail_state:
+                raise HaError("ha unavailable", status=503)
+            return super().state(entity_id)
+
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if self.fail_repeat and service == "media_player/repeat_set":
+                raise HaError("repeat failed", status=500)
+            super().media_call(service, entity_id, data)
+
+    ha = FlakyModesHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    # 1. State lookup failure does not crash stop or drop saved mode state.
+    ha.fail_state = True
+    t.run({"action": "stop"})
+    assert SOUNDBAR in t._own_modes
+    # 2. Repeat restore failure keeps repeat_prev while clearing shuffle_prev that succeeded.
+    ha.fail_state = False
+    ha.fail_repeat = True
+    t._clear_own_modes(SOUNDBAR)
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    assert t._own_modes[SOUNDBAR].shuffle_prev is None
+    # 3. Retry restores repeat cleanly and clears saved state.
+    ha.fail_repeat = False
+    ha.posts.clear()
+    t._clear_own_modes(SOUNDBAR)
+    assert SOUNDBAR not in t._own_modes
+    assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+
+
+def test_current_artist_can_be_shuffled_and_spotify_plex_refuse_unapplied_modifiers():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    ha = FakeHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="play the Beatles")
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"media_title": "The Beatles", "repeat": "off", "shuffle": False}}
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="shuffle the Beatles")
+    assert "Playing only The Beatles, shuffled." == out
+    # Plex refuses shuffle / artist-only instead of ignoring them and reporting success.
+    plex_cfg = MediaConfig(speakers={"kitchen": SOUNDBAR}, default_room="kitchen", music_backend="plex", plex_library="Music")
+    plex = MediaTool(FakeHA(), plex_cfg)
+    res_plex = plex.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert "doesn't support" in res_plex.lower() and "artist-only" in res_plex.lower()
+    # Spotify refuses shuffle / artist-only instead of ignoring them and reporting success.
+    class FakeSpotify:
+        def find(self, query, media_type=None):
+            return Found("artist", "The Beatles", "The Beatles", ("spotify:artist:1",), True)
+    sp_cfg = MediaConfig(speakers={"kitchen": SOUNDBAR}, default_room="kitchen", music_backend="spotify")
+    sp = MediaTool(FakeHA(), sp_cfg, spotify=FakeSpotify())
+    res_sp = sp.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                    said="shuffle the Beatles", may_send_out=True)
+    assert "doesn't support" in res_sp.lower() and "shuffle" in res_sp.lower()
+
+
+def test_overlapping_playback_on_same_speaker_is_serialized():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "albums": [_ma_item("album", "Kind of Blue", "library://album/9")],
+    }
+    in_call = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    class SlowHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            events.append(f"start:{service}:{data.get('media_type', data.get('repeat', data.get('shuffle', '')))}")
+            if service == "music_assistant/play_media" and data and data.get("media_type") == "artist":
+                in_call.set()
+                release.wait(timeout=3.0)
+            super().media_call(service, entity_id, data)
+            events.append(f"end:{service}")
+
+    ha = SlowHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    with ThreadPoolExecutor(2) as pool:
+        f1 = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+        assert in_call.wait(timeout=2.0)
+        f2 = pool.submit(t.run, {"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+        threading.Event().wait(0.05)
+        release.set()
+        f1.result(timeout=5.0)
+        f2.result(timeout=5.0)
+    # Second call must not interleave before first call finishes setting repeat_set.
+    first_repeat_end = next(i for i, e in enumerate(events) if e == "end:media_player/repeat_set")
+    second_album_start = next(i for i, e in enumerate(events) if "album" in e)
+    assert first_repeat_end < second_album_start
+    assert SOUNDBAR not in t._own_modes
+
+
+def test_persisted_playback_modes_recover_after_restart(tmp_path):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    state_file = tmp_path / "quiet.json"
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    cfg = MediaConfig(speakers={"kitchen": SOUNDBAR}, default_room="kitchen", music_backend="music_assistant")
+    t1 = MediaTool(ha, cfg, quiet_state_path=state_file)
+    t1.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+           said="only the Beatles", may_send_out=True)
+    # Simulate restart while speaker is now idle with repeat=all and shuffle=True left behind.
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+    ha.posts.clear()
+    t2 = MediaTool(ha, cfg, quiet_state_path=state_file)
+    t2.restore_stale()
+    assert SOUNDBAR not in t2._own_modes
+    assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+    assert any(p[0].endswith("shuffle_set") and p[1]["shuffle"] is False for p in ha.posts)
+
+
+def test_restores_previous_modes_clears_on_audiobook_and_handles_unsure_504():
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "playlists": [_ma_item("playlist", "Late Night Jazz", "library://playlist/5")],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "one", "shuffle": True}}
+    t, _ = tool(ha)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.posts.clear()
+    # Next play restores repeat="one" and leaves shuffle=True alone (we didn't change shuffle).
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "Late Night Jazz", "media_type": "playlist"}, said="play Late Night Jazz")
+    assert ha.posts[0] == ("/api/services/media_player/repeat_set", {"repeat": "one", "entity_id": SOUNDBAR})
+    assert all(p != "/api/services/media_player/shuffle_set" for p, _ in ha.posts)
+
+    # Unsure 504 at repeat_set counts as ours so stop restores previous repeat="off".
+    class TimeoutRepeatHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "media_player/repeat_set" and data and data.get("repeat") == "all":
+                raise HaError("timeout", status=504, unsure=True)
+            super().media_call(service, entity_id, data)
+
+    ha_t = TimeoutRepeatHA(ma_catalog=cat)
+    ha_t.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t_t, _ = tool(ha_t)
+    t_t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha_t.posts.clear()
+    ha_t.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t_t.run({"action": "stop"}, said="stop")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha_t.posts
+
+    # Starting an audiobook clears what WE set.
+    from onmysayso_tools.audiobookshelf import AbsBook, AbsPlayback
+    from onmysayso_tools.media import MediaConfig
+
+    class FakeAbs:
+        def search(self, q):
+            return [AbsBook("b1", "Dune", "Frank Herbert")] if "dune" in q.lower() else []
+
+        def start(self, item_id, title=""):
+            return AbsPlayback("b1", "Dune", "http://abs/b1.mp3", 0.0, 0.0, 3600.0)
+
+    cfg = MediaConfig(speakers={"living room": SOUNDBAR, "kitchen": KITCHEN}, default_room="living room",
+                      music_backend="music_assistant", audiobooks=True)
+    ha_b = FakeHA(ma_catalog=cat)
+    ha_b.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t_b = MediaTool(ha_b, cfg, abs=FakeAbs())
+    t_b.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+            room_hint="living room", may_send_out=True, said="only the Beatles")
+    ha_b.posts.clear()
+    ha_b.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t_b.run({"action": "play", "kind": "audiobook", "query": "Dune"}, room_hint="living room", may_play_audiobooks=True, said="play audiobook Dune")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha_b.posts
+    assert ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}) in ha_b.posts
+
+
+def test_only_survives_room_confirmation_question():
+    from onmysayso_tools.media import ConfirmAsk
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    ha = FakeHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    asked = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                  room_hint="office", said="only the Beatles")
+    assert isinstance(asked, ConfirmAsk)
+    out = t.run({"_exact": asked.confirm[1]["_exact"]})
+    assert "Playing only The Beatles, shuffled" in out
+    assert ha.posts[0][1].get("shuffle") is True and ha.posts[0][1].get("radio_mode") is False
+    assert ha.posts[1] == ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR})
+
+
+@pytest.mark.parametrize(("said", "extra_args", "expect_time"), [
+    ("Play only the Beatles in the kitchen", {"only": True, "room": "kitchen"}, None),
+    ("Play only the Beatles in the kitchen", {}, None),
+    ("Play only the Beatles for an hour", {"only": True}, "for an hour"),
+    ("Play only the Beatles tonight", {"only": True}, None),
+    ("Play just the Beatles", {}, None),
+    ("Play just the Beatles in the kitchen", {"room": "kitchen"}, None),
+    ("Play the Beatles and nobody else", {}, None),
+])
+def test_artist_only_before_query_with_room_time_and_alt_wordings(said, extra_args, expect_time):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist", **extra_args}, said=said)
+    assert "Playing only The Beatles, shuffled" in out
+    assert ha.posts[0][1].get("radio_mode") is False
+    assert ha.posts[0][1].get("shuffle") is True
+    if expect_time:
+        assert expect_time in out.lower()
+
+
+def test_just_play_the_beatles_is_not_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                said="Just play the Beatles")
+    assert "Playing only" not in out
+    assert "shuffle" not in ha.posts[0][1]
+
+
+def test_until_word_time_limit_is_noticed_and_not_artist_only():
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    for phrase in ("until ten", "until ten thirty"):
+        ha.posts.clear()
+        out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                    said=f"Play the Beatles {phrase}")
+        assert "Playing only" not in out
+        assert "shuffle" not in ha.posts[0][1]
+        assert "time limit" in out.lower() and phrase in out.lower()
+
+
+@pytest.mark.parametrize("said", [
+    "Play only the Beatles, don't shuffle",
+    "Play the Beatles in order, only them",
+])
+def test_artist_only_without_shuffle_respects_no_shuffle(said):
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    t, ha = tool(FakeHA(ma_catalog=cat))
+    out = t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said=said)
+    assert out == "Playing only The Beatles."
+    assert "shuffled" not in out.lower()
+    assert ha.posts[0][1].get("radio_mode") is False
+    assert "shuffle" not in ha.posts[0][1]
+    assert ha.posts[1] == ("/api/services/media_player/repeat_set", {"repeat": "all", "entity_id": SOUNDBAR})
+
+
+def test_two_only_requests_on_slow_server_keep_original_modes():
+    cat = {
+        "artists": [
+            _ma_item("artist", "The Beatles", "library://artist/42"),
+            _ma_item("artist", "Queen", "library://artist/99"),
+        ],
+    }
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    # 1. First only request
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    # 2. Second only request while HA STILL reports OUR repeat="all", shuffle=True
+    ha.states[SOUNDBAR] = {"state": "playing", "attributes": {"repeat": "all", "shuffle": True}}
+    t.run({"action": "play", "kind": "music", "query": "Queen", "media_type": "artist"}, said="only Queen")
+    ha.posts.clear()
+    # 3. Stop must STILL restore user's original repeat="off", shuffle=False
+    t.run({"action": "stop"}, said="stop")
+    assert ("/api/services/media_player/repeat_set", {"repeat": "off", "entity_id": SOUNDBAR}) in ha.posts
+    assert ("/api/services/media_player/shuffle_set", {"shuffle": False, "entity_id": SOUNDBAR}) in ha.posts
 
 
 def test_music_assistant_retries_title_by_artist_and_prefers_exact_match_across_categories():
@@ -1542,3 +1960,584 @@ def test_known_for_from_a_second_search_does_not_beat_the_band_either(query: str
 
 def test_plain_stop_pause_pattern_is_shared_with_voice_library() -> None:
     assert _PLAIN is PLAIN_STOP_PAUSE
+
+
+# -- Review alike4 fixes & surviving rule tests ----------------------------------------------------------------------
+
+
+def test_p2_4_ordinary_ma_play_retains_unconfirmed_modes_on_failure(tmp_path) -> None:
+    """P2-4: ordinary album/playlist plays never pop unconfirmed playback modes after restore or state-read failure,
+    and a 200 OK restore whose state read still disagrees keeps the entry."""
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "albums": [_ma_item("album", "Kind of Blue", "library://album/9")],
+        "playlists": [_ma_item("playlist", "Workout", "library://playlist/5")],
+    }
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+
+    class FlakyHA(FakeHA):
+        fail_repeat = False
+        fail_state = False
+        ignore_repeat = False
+
+        def state(self, entity_id: str) -> dict[str, Any]:
+            if self.fail_state:
+                raise HaError("ha down", status=503)
+            return super().state(entity_id)
+
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "media_player/repeat_set":
+                if self.fail_repeat:
+                    raise HaError("repeat failed", status=500)
+                if self.ignore_repeat:
+                    self.posts.append((f"/api/services/{service}", {"entity_id": entity_id, **(data or {})}))
+                    return  # does not change state!
+            super().media_call(service, entity_id, data)
+
+    # 1. Artist -> album while repeat_set fails keeps repeat_prev="off" in memory and file; later stop restores it.
+    ha = FlakyHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    cfg_ = cfg()
+    t = Tool(ha, cfg_, quiet_state_path=state_file)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_repeat = True
+    t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    assert modes_file.exists()
+    ha.fail_repeat = False
+    ha.posts.clear()
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes and not modes_file.exists()
+    assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+
+    # 2. Artist -> album while state() fails keeps both repeat_prev and shuffle_prev.
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_state = True
+    t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+    assert SOUNDBAR in t._own_modes
+    assert t._own_modes[SOUNDBAR].repeat_prev == "off" and t._own_modes[SOUNDBAR].shuffle_prev is False
+    ha.fail_state = False
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes
+
+    # 3. Artist -> shuffled playlist while repeat_set fails keeps repeat_prev="off".
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.fail_repeat = True
+    t.run({"action": "play", "kind": "music", "query": "Workout", "media_type": "playlist"}, said="shuffle my workout playlist")
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    ha.fail_repeat = False
+    t.run({"action": "stop"}, said="stop")
+    assert SOUNDBAR not in t._own_modes
+
+    # 4. 200 OK restore whose state read still reports repeat="all" MUST keep the saved entry.
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    ha.ignore_repeat = True
+    t._clear_own_modes(SOUNDBAR)
+    assert SOUNDBAR in t._own_modes and t._own_modes[SOUNDBAR].repeat_prev == "off"
+    assert modes_file.exists()
+
+
+@pytest.mark.parametrize("bad_state", ["unavailable", "unknown"])
+def test_p2_5_unavailable_and_unknown_speaker_keep_modes_and_retry(tmp_path, bad_state: str) -> None:
+    """P2-5: unavailable/unknown at start sends no commands, keeps entry & file, and restores once speaker returns."""
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    cfg_ = cfg()
+    t1 = Tool(ha, cfg_, quiet_state_path=state_file)
+    t1.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert modes_file.exists()
+
+    state_reads = [0]
+    orig_state = ha.state
+
+    def count_state(entity_id: str) -> dict[str, Any]:
+        state_reads[0] += 1
+        return orig_state(entity_id)
+
+    ha.state = count_state
+    ha.states[SOUNDBAR] = {"state": bad_state, "attributes": {}}
+    ha.posts.clear()
+    t2 = Tool(ha, cfg_, quiet_state_path=state_file)
+    try:
+        t2.restore_stale()
+        assert ha.posts == [] and state_reads[0] == 1
+        assert SOUNDBAR in t2._own_modes and modes_file.exists()
+        assert ("modes", SOUNDBAR) in t2._timers
+        # Once speaker comes back idle with repeat="all", next cleanup restores and clears.
+        ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+        t2._clear_own_modes(SOUNDBAR)
+        assert SOUNDBAR not in t2._own_modes and not modes_file.exists()
+        assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+    finally:
+        t2.close_timers()
+
+
+def test_p3_crash_window_persists_modes_before_play_command(tmp_path) -> None:
+    """P3: modes file is already written before play_media runs."""
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    seen_during_play: list[bool] = []
+
+    class InspectHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media":
+                seen_during_play.append(modes_file.exists())
+            super().media_call(service, entity_id, data)
+
+    ha = InspectHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+    assert seen_during_play == [True]
+
+
+def test_p3_unreadable_modes_dir_unknown_speaker_and_playing_recovery(tmp_path) -> None:
+    """Covers unreadable modes file, unlink failure (directory), unknown speaker entry, and restore-only-when-idle."""
+    import json
+
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    quiet_payload = {
+        SOUNDBAR: {"volume": 0.5, "quiet_volume": 0.1, "resume": False, "at": 0.0,
+                   "content_id": "", "source": "", "app_name": ""},
+    }
+    state_file.write_text(json.dumps(quiet_payload), encoding="utf-8")
+
+    # 1. Corrupt modes JSON is removed and quiet.json is still restored.
+    modes_file.write_text("{not json", encoding="utf-8")
+    ha = FakeHA()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"volume_level": 0.1}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    t.restore_stale()
+    assert not modes_file.exists()
+    assert any(p[0].endswith("volume_set") and p[1]["volume_level"] == 0.5 for p in ha.posts)
+
+    # 2. Directory at modes path (unlink raises OSError) still restores quiet.json without crashing.
+    modes_file.mkdir()
+    state_file.write_text(json.dumps(quiet_payload), encoding="utf-8")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"volume_level": 0.1}}
+    t2 = Tool(ha, cfg(), quiet_state_path=state_file)
+    t2.restore_stale()
+    assert any(p[0].endswith("volume_set") and p[1]["volume_level"] == 0.5 for p in ha.posts)
+    modes_file.rmdir()
+
+    # 3. Unknown speaker entry is ignored/dropped while configured speaker is restored.
+    modes_file.write_text(json.dumps({
+        "media_player.stranger": {"repeat_prev": "off", "shuffle_prev": False, "repeat_set": "all", "shuffle_set": True},
+        SOUNDBAR: {"repeat_prev": "off", "shuffle_prev": None, "repeat_set": "all", "shuffle_set": True},
+    }), encoding="utf-8")
+    ha.posts.clear()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all"}}
+    t3 = Tool(ha, cfg(), quiet_state_path=state_file)
+    t3.restore_stale()
+    assert all(p[1].get("entity_id") != "media_player.stranger" for p in ha.posts)
+    assert any(p[0].endswith("repeat_set") and p[1].get("entity_id") == SOUNDBAR for p in ha.posts)
+    assert "media_player.stranger" not in t3._own_modes
+
+    # 4. Speaker playing/buffering at start keeps modes untouched.
+    for active in ("playing", "buffering"):
+        modes_file.write_text(json.dumps({
+            SOUNDBAR: {"repeat_prev": "off", "shuffle_prev": None, "repeat_set": "all", "shuffle_set": True},
+        }), encoding="utf-8")
+        ha.posts.clear()
+        ha.states[SOUNDBAR] = {"state": active, "attributes": {"repeat": "all"}}
+        t4 = Tool(ha, cfg(), quiet_state_path=state_file)
+        t4.restore_stale()
+        assert ha.posts == [] and SOUNDBAR in t4._own_modes and modes_file.exists()
+
+
+def test_p3_stop_does_not_wait_for_slow_play() -> None:
+    """P3: stop sends media_stop immediately without blocking behind an in-flight play."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+
+    class SlowPlayHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+            super().media_call(service, entity_id, data)
+
+    ha = SlowPlayHA(ma_catalog=cat)
+    t, _ = tool(ha)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                                 said="only the Beatles")
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5), "stop waited for slow play"
+            release_play.set()
+            f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+    finally:
+        t.close_timers()
+
+
+def test_surviving_clear_own_modes_serializes_with_play_ma() -> None:
+    """Surviving rule: _clear_own_modes acquires the speaker lock so it does not interleave with _play_ma."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    events: list[str] = []
+
+    class TraceHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            events.append(f"call:{service}")
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=2.0)
+            super().media_call(service, entity_id, data)
+
+    ha = TraceHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+    t, _ = tool(ha)
+    from onmysayso_tools.media import _OwnModes
+    t._own_modes[SOUNDBAR] = _OwnModes(repeat_prev="off", shuffle_prev=False)
+    with ThreadPoolExecutor(2) as pool:
+        f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                             said="only the Beatles")
+        assert in_play.wait(timeout=2.0)
+        f_clear = pool.submit(t._clear_own_modes, SOUNDBAR)
+        threading.Event().wait(0.05)
+        # While play_media holds the lock, _clear_own_modes must not have posted repeat_set yet.
+        assert events == ["call:music_assistant/play_media"]
+        release_play.set()
+        f_play.result(timeout=3.0)
+        f_clear.result(timeout=3.0)
+    assert events.index("call:media_player/repeat_set") > events.index("call:music_assistant/play_media")
+
+
+def test_p3_stop_during_slow_play_sends_stop_again_and_leaves_idle() -> None:
+    """P3: when stop arrives during a slow play_media, play checks afterwards, sends media_stop again,
+    skips shuffle_set/repeat_set, and leaves the speaker idle with no leftover playback state."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+    calls: list[str] = []
+
+    class SlowPlayStateHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls.append(service)
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "playing"
+                return
+            if service == "media_player/media_stop":
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "idle"
+                return
+            super().media_call(service, entity_id, data)
+
+    ha = SlowPlayStateHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                                 said="only the Beatles")
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5), "stop waited for slow play"
+            release_play.set()
+            play_out = f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+        assert calls.count("media_player/media_stop") == 2, f"expected second stop after slow play: {calls}"
+        assert "media_player/shuffle_set" not in calls and "media_player/repeat_set" not in calls
+        assert ha.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t._music and SOUNDBAR not in t._last_played and SOUNDBAR not in t._own_modes
+        assert "stopped" in play_out.lower()
+    finally:
+        t.close_timers()
+
+
+def test_p3_stop_during_slow_spotify_play_stops_queue_and_sends_stop_again() -> None:
+    """P3: on Spotify multi-track play, a stop during track 1 sends stop again and does not queue track 2."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+    calls: list[tuple[str, str | None]] = []
+
+    class SlowSpotifyHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls.append((service, (data or {}).get("media_content_id")))
+            if service == "media_player/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "playing"
+                return
+            if service == "media_player/media_stop":
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "idle"
+                return
+            super().media_call(service, entity_id, data)
+
+    class TwoTrackSpotify:
+        def find(self, name: str, mtype: str | None) -> Found:
+            return Found("album", "Help", "Help", ("spotify:track:1", "spotify:track:2"), True)
+
+    ha = SlowSpotifyHA()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t = Tool(ha, cfg(music_backend="spotify"), spotify=TwoTrackSpotify())
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "Help", "media_type": "album"},
+                                 said="play Help", may_send_out=True)
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5)
+            release_play.set()
+            play_out = f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+        play_ids = [cid for svc, cid in calls if svc == "media_player/play_media"]
+        stop_count = sum(1 for svc, _ in calls if svc == "media_player/media_stop")
+        assert play_ids == ["spotify:track:1"]
+        assert stop_count == 2
+        assert ha.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t._music and SOUNDBAR not in t._last_played
+        assert "stopped" in play_out.lower()
+    finally:
+        t.close_timers()
+
+
+@pytest.mark.parametrize("bad_state", ["unavailable", "unknown"])
+def test_unavailable_speaker_at_stop_or_play_keeps_saved_modes(tmp_path, bad_state: str) -> None:
+    """Point 4d: unavailable/unknown speaker at stop or play sends no mode commands and keeps saved modes."""
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "albums": [_ma_item("album", "Kind of Blue", "library://album/9")],
+    }
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    try:
+        t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Unavailable/unknown at stop: keeps entry and file, sends no repeat_set/shuffle_set.
+        ha.states[SOUNDBAR] = {"state": bad_state, "attributes": {}}
+        ha.posts.clear()
+        t.run({"action": "stop"}, said="stop")
+        assert not any(p[0].endswith(("repeat_set", "shuffle_set")) for p in ha.posts)
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Unavailable/unknown at ordinary play: keeps entry and file, sends no repeat_set/shuffle_set.
+        ha.posts.clear()
+        t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+        assert not any(p[0].endswith(("repeat_set", "shuffle_set")) for p in ha.posts)
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Once speaker returns idle with repeat="all"/shuffle=True, stop restores both and clears file.
+        ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+        ha.posts.clear()
+        t.run({"action": "stop"}, said="stop")
+        assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+        assert any(p[0].endswith("shuffle_set") and p[1]["shuffle"] is False for p in ha.posts)
+        assert SOUNDBAR not in t._own_modes and not modes_file.exists()
+    finally:
+        t.close_timers()
+
+
+def test_audiobook_start_checks_stop_and_second_play_survives_late_first_return() -> None:
+    """Point 5: starting an audiobook checks for an intervening stop, and a second play started after
+    stop is never stopped or cleared by the first play returning late."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from onmysayso_tools.audiobookshelf import AbsBook, AbsPlayback
+
+    def make_shelf(on_start):
+        class SlowShelf:
+            def search(self, query: str) -> list[AbsBook]:
+                if "two" in query.lower():
+                    return [AbsBook("b2", "Book Two", "Author B")]
+                return [AbsBook("b1", "Book One", "Author A")]
+
+            def start(self, item_id: str, title: str) -> AbsPlayback:
+                on_start(item_id)
+                return AbsPlayback(item_id, title, f"http://abs.invalid/track/{item_id}.mp3", 120.0, 0.0, 1200.0, 1200.0)
+
+            def save_progress(self, *args: Any) -> None:
+                pass
+
+        return SlowShelf()
+
+    # A. Stop arrives while abs.start() is running -> no play_media, no media_seek, no _books.
+    in_start = threading.Event()
+    release_start = threading.Event()
+    calls_a: list[str] = []
+
+    class TrackHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls_a.append(service)
+            super().media_call(service, entity_id, data)
+
+    ha_a = TrackHA()
+    ha_a.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_a = Tool(ha_a, cfg(audiobooks=True), abs=make_shelf(lambda _id: (in_start.set(), release_start.wait(timeout=3.0))))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_book = pool.submit(t_a.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                 may_play_audiobooks=True)
+            assert in_start.wait(timeout=2.0)
+            t_a.run({"action": "stop"}, said="stop")
+            release_start.set()
+            out_a = f_book.result(timeout=3.0)
+        assert "media_player/play_media" not in calls_a
+        assert "media_player/media_seek" not in calls_a
+        assert SOUNDBAR not in t_a._books
+        assert "stopped" in out_a.lower()
+    finally:
+        t_a.close_timers()
+
+    # B. Stop arrives while audiobook play_media is running -> sends second stop, skips seek, leaves idle.
+    in_play_b = threading.Event()
+    release_play_b = threading.Event()
+    calls_b: list[str] = []
+
+    class SlowBookHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls_b.append(service)
+            if service == "media_player/play_media":
+                in_play_b.set()
+                release_play_b.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    ha_b = SlowBookHA()
+    ha_b.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_b = Tool(ha_b, cfg(audiobooks=True), abs=make_shelf(lambda _id: None))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_book = pool.submit(t_b.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                 may_play_audiobooks=True)
+            assert in_play_b.wait(timeout=2.0)
+            t_b.run({"action": "stop"}, said="stop")
+            release_play_b.set()
+            out_b = f_book.result(timeout=3.0)
+        assert calls_b.count("media_player/media_stop") == 2
+        assert "media_player/media_seek" not in calls_b
+        assert ha_b.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t_b._books
+        assert "stopped" in out_b.lower()
+    finally:
+        t_b.close_timers()
+
+    # C. Second audiobook play starts after stop; first audiobook returning late must NOT stop or clear it.
+    in_play_c = threading.Event()
+    release_play_c = threading.Event()
+    calls_c: list[tuple[str, str | None]] = []
+
+    class LateFirstBookHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            cid = (data or {}).get("media_content_id")
+            calls_c.append((service, cid))
+            if service == "media_player/play_media" and cid and "b1" in cid:
+                in_play_c.set()
+                release_play_c.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/play_media":
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    ha_c = LateFirstBookHA()
+    ha_c.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_c = Tool(ha_c, cfg(audiobooks=True), abs=make_shelf(lambda _id: None))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_first = pool.submit(t_c.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                  may_play_audiobooks=True)
+            assert in_play_c.wait(timeout=2.0)
+            t_c.run({"action": "stop"}, said="stop")
+            out_second = t_c.run({"action": "play", "kind": "audiobook", "query": "Book Two"},
+                                 may_play_audiobooks=True)
+            assert out_second.startswith("Playing Book Two")
+            release_play_c.set()
+            f_first.result(timeout=3.0)
+        assert sum(1 for svc, _ in calls_c if svc == "media_player/media_stop") == 1
+        assert ha_c.states[SOUNDBAR]["state"] == "playing"
+        assert SOUNDBAR in t_c._books and t_c._books[SOUNDBAR].item_id == "b2"
+    finally:
+        t_c.close_timers()
+
+    # D. Second Spotify play starts after stop; first Spotify play returning late must NOT stop or queue track 2.
+    in_play_d = threading.Event()
+    release_play_d = threading.Event()
+    calls_d: list[tuple[str, str | None]] = []
+
+    class LateFirstSpotifyHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            cid = (data or {}).get("media_content_id")
+            calls_d.append((service, cid))
+            if service == "media_player/play_media" and cid == "spotify:track:first1":
+                in_play_d.set()
+                release_play_d.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/play_media":
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    class TwoQuerySpotify:
+        def find(self, name: str, mtype: str | None) -> Found:
+            if name == "Second":
+                return Found("album", "Second", "Second", ("spotify:track:second1",), True)
+            return Found("album", "First", "First", ("spotify:track:first1", "spotify:track:first2"), True)
+
+    ha_d = LateFirstSpotifyHA()
+    ha_d.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_d = Tool(ha_d, cfg(music_backend="spotify"), spotify=TwoQuerySpotify())
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_first = pool.submit(t_d.run, {"action": "play", "kind": "music", "query": "First", "media_type": "album"},
+                                  said="play First", may_send_out=True)
+            assert in_play_d.wait(timeout=2.0)
+            t_d.run({"action": "stop"}, said="stop")
+            out_second = t_d.run({"action": "play", "kind": "music", "query": "Second", "media_type": "album"},
+                                 said="play Second", may_send_out=True)
+            assert out_second.startswith("Playing Second")
+            release_play_d.set()
+            f_first.result(timeout=3.0)
+        assert sum(1 for svc, _ in calls_d if svc == "media_player/media_stop") == 1
+        assert all(cid != "spotify:track:first2" for _, cid in calls_d)
+        assert ha_d.states[SOUNDBAR]["state"] == "playing"
+        assert SOUNDBAR in t_d._music and t_d._music[SOUNDBAR].title == "Second"
+    finally:
+        t_d.close_timers()

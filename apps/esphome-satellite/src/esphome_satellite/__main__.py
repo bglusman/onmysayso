@@ -28,6 +28,7 @@ from esphome_satellite.config import Config, load_config
 from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
 from onmysayso_client.people import check_people, learn_voice, who
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
 from esphome_satellite.record_room import record_room
 from esphome_satellite.replay import load_requests, load_runs, replay
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
@@ -81,6 +82,12 @@ async def check(cfg: Config) -> int:
     if cfg.people is not None:
         try:
             report(True, check_people(cfg.people))
+            store = ProfileStore.load(cfg.people.profiles)
+            for c in find_collisions(store, Policy(threshold=cfg.people.threshold, margin=cfg.people.margin), names={*cfg.people.accounts, *cfg.people.newcomers}):
+                if c.kind == "indistinguishable":
+                    report(False, f"voices {c.a} and {c.b} cannot be told apart ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused)")
+                else:
+                    print(f"note     voices {c.a} and {c.b} sound close ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused); I will ask who it is when unsure")
         except ConfigError as e:
             report(False, str(e))
     if format_sources := [s for s in cfg.playback.sources if is_audio_input_format(s)]:

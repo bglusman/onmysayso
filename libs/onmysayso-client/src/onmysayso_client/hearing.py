@@ -189,6 +189,36 @@ class RecordingPicker:
     def too_short(self) -> bool:
         return bool(getattr(self._picker, "too_short", False))
 
+    @property
+    def meeting_restricted(self) -> bool:
+        return bool(getattr(self._picker, "meeting_restricted", False))
+
+
+def _apply_voice_guards(
+    inner: Any,
+    people: People,
+    unknown_ceiling: Tier,
+    account: str,
+    known: KnownBy | None,
+    roles: Mapping[str, Role],
+) -> tuple[str, bool, Tier, bool]:
+    """Apply the ``meeting_restricted`` and ``between`` rules shared by ``CeilingPicker`` and ``CallAccountPicker``.
+
+    Returns ``(account, recognized, ceiling, guarded)`` where ``guarded`` is True when either rule fired
+    (so a call must not fall back to the caller's authenticated account or ceiling)."""
+    recognized = known.how != "none" if known is not None else account != people.unknown
+    between = known.between if known is not None else ()
+    if getattr(inner, "meeting_restricted", False):
+        return people.unknown, False, Tier.RESTRICTED, True
+    is_between = known is not None and (known.why == "between_two" or len(between) >= 2)
+    if is_between:
+        account = people.unknown
+        recognized = False
+    if known is not None and known.why == "between_two" and not between:
+        return account, False, Tier.RESTRICTED, True  # fail closed when between_two omits the colliding voices
+    ceiling = voice_ceiling(people, unknown_ceiling, account, roles, recognized=recognized, between=between)
+    return account, recognized, ceiling, is_between
+
 
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
@@ -236,9 +266,10 @@ class CeilingPicker:
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
-        recognized = known.how != "none" if known is not None else account != self._people.unknown
         roles = await asyncio.to_thread(self.roles)
-        self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=recognized)
+        account, recognized, self.ceiling, _ = _apply_voice_guards(
+            self._inner, self._people, self._unknown_ceiling, account, known, roles,
+        )
         self.drop = False
         if not self._carried_rights(known, account):
             self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
@@ -300,15 +331,31 @@ class CallAccountPicker:
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
-        recognized = known.how != "none" if known is not None else account != self._people.unknown
         roles = await asyncio.to_thread(self.roles)
+        is_between_nonempty = (
+            not getattr(inner, "meeting_restricted", False)
+            and known is not None
+            and (known.why == "between_two" or len(known.between) >= 2)
+            and bool(known.between)
+        )
+        unk_ceiling = (
+            default_speaker.ceiling
+            if is_between_nonempty and default_speaker is not None
+            else self._unknown_ceiling
+        )
+        account, recognized, picked_ceiling, guarded = _apply_voice_guards(
+            inner, self._people, unk_ceiling, account, known, roles,
+        )
+        if guarded:
+            # Never fall back to the caller's authenticated account/ceiling while guarded.
+            self.ceiling = min(picked_ceiling, default_speaker.ceiling) if default_speaker is not None else picked_ceiling
+            return account
         if not recognized or account == self._people.unknown:
             if default_speaker is not None:
                 self.ceiling = default_speaker.ceiling
                 return default_speaker.identity
-            self.ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False)
+            self.ceiling = picked_ceiling
             return account
-        picked_ceiling = voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=True)
         if default_speaker is not None:
             # Never widen rights beyond the authenticated account's ceiling.
             if picked_ceiling > default_speaker.ceiling:

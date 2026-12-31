@@ -20,6 +20,7 @@ from pathlib import Path
 
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import check_people, learn_voice, who
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
@@ -143,6 +144,12 @@ async def check(cfg: Config) -> int:
     if cfg.people is not None:
         try:
             report(True, check_people(cfg.people))
+            store = ProfileStore.load(cfg.people.profiles)
+            for c in find_collisions(store, Policy(threshold=cfg.people.threshold, margin=cfg.people.margin), names={*cfg.people.accounts, *cfg.people.newcomers}):
+                if c.kind == "indistinguishable":
+                    report(False, f"voices {c.a} and {c.b} cannot be told apart ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused)")
+                else:
+                    print(f"note     voices {c.a} and {c.b} sound close ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused); I will ask who it is when unsure")
         except ConfigError as e:
             report(False, str(e))
     token = secret(cfg.core.token_env)

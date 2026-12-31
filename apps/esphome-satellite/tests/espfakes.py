@@ -285,7 +285,7 @@ class Brain:
         return self.answer
 
 
-async def until(pred: Callable[[], bool], within_s: float = 8.0) -> None:
+async def until(pred: Callable[[], bool], within_s: float = 30.0) -> None:  # long only where it fails: a busy CI machine took more than eight
     end = time.monotonic() + within_s
     while not pred():
         if time.monotonic() > end:

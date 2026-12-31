@@ -296,6 +296,7 @@ class _EarlyReply(_Talk):
         self._task: asyncio.Task[bool] | None = None
         self.first: str | None = None  # the first sentence; "" when an interim line was said before there was one
         self._spoken = ""  # everything queued so far, always the start of the reply
+        self.heard_len = 0  # chars of ``_spoken`` from non-interim playbacks that finished draining
         self.closed = False  # finish or abort has run: nothing is left to clean up
         self._reply_ready = False  # the brain returned: an unstarted interim line is already out of date
 
@@ -367,13 +368,23 @@ class _EarlyReply(_Talk):
                     if first:
                         self._mark("tts_start")
                     self._on_talk(self)
+                    end_pos = len(self._spoken)
+
+                    async def tracked_source(first_part: str) -> AsyncIterator[str]:
+                        nonlocal end_pos
+                        async for piece in self._source(first_part):
+                            end_pos = len(self._spoken)
+                            yield piece
+
                     heard = await self._core._speak(
-                        self._transport, "", pieces=self._source(part), talk=self,
+                        self._transport, "", pieces=tracked_source(part), talk=self,
                         first_audio=(lambda: self._mark("tts_first_audio")) if first else None,
                         first_queued=(lambda: self._mark("tts_first_queued")) if first else None)
                     first = False
                     if not heard:
                         return False
+                    if not interim:
+                        self.heard_len = max(self.heard_len, end_pos)
             interim = False
             while (more := self._more()) is None:  # the floor is free here
                 if self._over:
@@ -748,6 +759,10 @@ class VoiceCore:
                 if teardowns != self._game_teardowns:
                     return
                 if not result:  # no game is waiting on this speaker: nothing is counting down any more
+                    if (waiting := getattr(self._brain, "waiting_quietly", None)) is not None and callable(waiting) and waiting(identity):
+                        if generation == self._game_generation:
+                            self._arm_game_timer(transport, identity)
+                        return
                     if generation == self._game_generation:
                         self._game_timer_identity = self._game_due = None
                     return
@@ -1836,6 +1851,8 @@ class VoiceCore:
                 if src == "followup" and spoken_q is not None and getattr(self._brain, "accepts_spoken_question", False):
                     kwargs["spoken_question"] = spoken_q
         told: str | None = None
+        taken_untold: list[tuple[str, Cap, float]] = []
+        untold_heard = False
 
         def with_untold(start: str) -> str:
             """The start of the answer, after what came of every request this person talked over (failures first)."""
@@ -1853,9 +1870,20 @@ class VoiceCore:
                 else:
                     self._untold.pop(who.identity, None)
                 if ready:
+                    taken_untold.extend(ready)
                     ordered = sorted(ready, key=lambda e: 0 if _is_action_failure(e[0]) else 1)
                     told = " ".join(e[0] for e in ordered) + " "
             return told + start
+
+        def restore_untold() -> None:
+            if not taken_untold or untold_heard:
+                return
+            now = self._clock()
+            still_fresh = [e for e in taken_untold if e[2] > now]
+            taken_untold.clear()
+            if still_fresh:
+                existing = self._untold.get(who.identity, [])
+                self._untold[who.identity] = [*still_fresh, *existing]
 
         early: _EarlyReply | None = None
         stream = self._stream_first and getattr(self._brain, "accepts_stream", False)
@@ -1879,74 +1907,96 @@ class VoiceCore:
         if state is not None and gen is not None and state.active_gen == gen:
             state.in_brain, state.asker = True, who.identity
         try:
-            reply = (await self._brain.reply(text, messages, access, **kwargs)).strip()
-        except asyncio.CancelledError:
-            if is_superseded() and past is not None:
-                past.append(_Turn(access.caps, text))
-                del past[:-HISTORY_TURNS]
-            raise
-        finally:
-            if early is not None:
-                early.mark_done()
-            if state is not None and gen is not None and state.active_gen == gen:
-                state.in_brain = False
-            if wait_task is not None:
-                wait_task.cancel()  # not waited for: whatever comes with the answer (a due timer) would take the floor before it
-        mark("brain_end")
-        verbatim = callable(take := getattr(self._brain, "take_verbatim", None)) and bool(take(who.identity))
-        self._apply_listening_request(who, access)
-        if (self._turn_checker is not None and getattr(self._brain, "accepts_check", False)
-                and hasattr(self._turn_checker, "second_look") and hasattr(self._brain, "late_check")):
-            last_ref_fn = getattr(self._brain, "last_turn_ref", None)
-            turn_ref = last_ref_fn(who.identity) if callable(last_ref_fn) else (who.identity, f"t-{self._turn_seq}")
-            if turn_ref is not None:
-                bg = asyncio.create_task(self._run_second_look(who, utt, check, turn_ref))
-                self._bg_tasks.add(bg)
-                bg.add_done_callback(self._bg_tasks.discard)
-                if bg_tasks is not None:
-                    bg_tasks.add(bg)
-                    bg.add_done_callback(bg_tasks.discard)
-        if is_superseded():  # only now: what it changed about listening counts, and so does the second look at the voice
-            if early is not None:
-                await early.abort(cancelled=True)
-            if past is not None:
-                past.append(_Turn(access.caps, text, reply or None))
-                del past[:-HISTORY_TURNS]
-            if reply:
-                self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S))
-            log.info("detached action turn finished for %s", who.identity)
-            return "superseded"
-        if not reply:
-            if early is not None and early.first is not None:
-                await early.finish("")
-            if callable(take_ig := getattr(self._brain, "take_ignored", None)) and bool(take_ig(who.identity)):
-                self._gate.close_window(who.identity)
-                return "no_wake"
-            self._arm_game_timer(transport, who.identity)
-            return "no_reply"
-        reply = with_untold(reply) if told is None else told + reply
-        reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
-        turn: _Turn | None = None
-        if past is not None:
-            turn = _Turn(access.caps, text)
-            past.append(turn)
-        if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
-            heard = await early.finish(reply)
-            if heard and turn is not None:
-                turn.reply = reply
-        else:
-            talk = _Talk()
-            set_talk(talk)
-            async with self._floor:
-                if is_superseded():
-                    return "superseded"
-                mark("tts_start")
-                heard = await self._speak(transport, reply, talk=talk, first_audio=lambda: mark("tts_first_audio"),
-                                          first_queued=lambda: mark("tts_first_queued"))
+            try:
+                reply = (await self._brain.reply(text, messages, access, **kwargs)).strip()
+            except asyncio.CancelledError:
+                if is_superseded() and past is not None:
+                    past.append(_Turn(access.caps, text))
+                    del past[:-HISTORY_TURNS]
+                if early is not None:
+                    await early.abort(cancelled=True)
+                raise
+            except Exception:
+                if early is not None:
+                    await early.abort(cancelled=False)
+                raise
+            finally:
+                if early is not None:
+                    early.mark_done()
+                if state is not None and gen is not None and state.active_gen == gen:
+                    state.in_brain = False
+                if wait_task is not None:
+                    wait_task.cancel()  # not waited for: whatever comes with the answer (a due timer) would take the floor before it
+            mark("brain_end")
+            verbatim = callable(take := getattr(self._brain, "take_verbatim", None)) and bool(take(who.identity))
+            self._apply_listening_request(who, access)
+            if (self._turn_checker is not None and getattr(self._brain, "accepts_check", False)
+                    and hasattr(self._turn_checker, "second_look") and hasattr(self._brain, "late_check")):
+                last_ref_fn = getattr(self._brain, "last_turn_ref", None)
+                turn_ref = last_ref_fn(who.identity) if callable(last_ref_fn) else (who.identity, f"t-{self._turn_seq}")
+                if turn_ref is not None:
+                    bg = asyncio.create_task(self._run_second_look(who, utt, check, turn_ref))
+                    self._bg_tasks.add(bg)
+                    bg.add_done_callback(self._bg_tasks.discard)
+                    if bg_tasks is not None:
+                        bg_tasks.add(bg)
+                        bg.add_done_callback(bg_tasks.discard)
+            if is_superseded():  # only now: what it changed about listening counts, and so does the second look at the voice
+                if early is not None:
+                    await early.abort(cancelled=True)
+                if past is not None:
+                    past.append(_Turn(access.caps, text, reply or None))
+                    del past[:-HISTORY_TURNS]
+                if reply:
+                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S))
+                log.info("detached action turn finished for %s", who.identity)
+                return "superseded"
+            if not reply:
+                if early is not None and early.first is not None:
+                    await early.finish("")
+                if callable(take_ig := getattr(self._brain, "take_ignored", None)) and bool(take_ig(who.identity)):
+                    self._gate.close_window(who.identity)
+                    return "no_wake"
+                self._arm_game_timer(transport, who.identity)
+                return "no_reply"
+            notice_text = ""
+            notice_heard = False
+            try:
+                reply = with_untold(reply) if told is None else told + reply
+                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
+                defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
+                if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
+                    notice_text = str(take_notice(who.identity))
+                turn: _Turn | None = None
+                if past is not None:
+                    turn = _Turn(access.caps, text)
+                    past.append(turn)
+                # In one utterance with the reply: after a second one a speaker would not listen, and the note may be a question.
+                said = f"{reply} {notice_text}" if notice_text else reply
+                if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
+                    heard = await early.finish(said)
+                else:
+                    talk = _Talk()
+                    set_talk(talk)
+                    async with self._floor:
+                        if is_superseded():
+                            return "superseded"
+                        mark("tts_start")
+                        heard = await self._speak(transport, said, talk=talk, first_audio=lambda: mark("tts_first_audio"),
+                                                  first_queued=lambda: mark("tts_first_queued"))
+                notice_heard = heard
+                untold_heard = heard
                 if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
                     turn.reply = reply
+            finally:
+                if notice_text and not notice_heard and callable(restore_notice := getattr(self._brain, "restore_notice", None)):
+                    restore_notice(who.identity, notice_text)
+        finally:
+            if not untold_heard and told and early is not None and early.heard_len >= len(told.rstrip()):
+                untold_heard = True
+            restore_untold()
         mark("playout_end")
-        self._spoken_question = last_question(plain_speech(reply)) if heard and who.identity not in self._rest else None
+        self._spoken_question = last_question(plain_speech(notice_text or reply)) if heard and who.identity not in self._rest else None
         if not stop_core:
             self._gate.touch(who.identity)
         if heard:

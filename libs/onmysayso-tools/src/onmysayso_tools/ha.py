@@ -155,7 +155,8 @@ def check_announce(path: str) -> None:
 MEDIA_SERVICES: frozenset[str] = frozenset({
     "media_player/media_pause", "media_player/media_play", "media_player/media_stop",
     "media_player/media_next_track", "media_player/media_previous_track", "media_player/volume_set",
-    "media_player/media_seek", "media_player/play_media", "music_assistant/play_media"})
+    "media_player/media_seek", "media_player/play_media", "media_player/repeat_set",
+    "media_player/shuffle_set", "music_assistant/play_media"})
 _MEDIA_ENTITY = re.compile(r"media_player\.[a-z0-9_]{1,80}")
 
 

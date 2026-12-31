@@ -502,8 +502,9 @@ async def test_stop_ends_an_introduction_at_the_device(tmp_path, monkeypatch):
 
 async def test_a_households_own_words_for_private_reach_the_running_device(tmp_path, monkeypatch):
     said = [(2, "Meet Robin."), (6, "Yes."), (6, "Between us, I was ill.")]
-    _, brain, _ = await talk(tmp_path, monkeypatch, said, private_phrases=["between us"])
+    tts, brain, _ = await talk(tmp_path, monkeypatch, said, private_phrases=["between us"])
     assert brain.asked == ["Between us, I was ill."]
+    assert tts.said[-1].startswith("Here is the answer. Robin, what did you do today?")  # one utterance: after it the device listens
 
 
 @pytest.mark.parametrize("recorded", [False, True])
@@ -979,12 +980,37 @@ async def test_in_a_shared_room_a_turn_carried_over_keeps_the_rights_only_if_it_
     assert picker.ceiling == ceiling
 
 
-@pytest.mark.parametrize("name", ["alike", "certain"])
+@pytest.mark.parametrize("name", ["alike", "certain", "meeting_restricted"])
 def test_recording_passes_on_what_the_voice_check_says_about_a_turn(name):
     class Says:
-        known_by, certain, alike = KnownBy("session", nearest="alex"), True, True
+        known_by, certain, alike, meeting_restricted = KnownBy("session", nearest="alex"), True, True, True
 
     assert getattr(RecordingPicker(Says(), None), name) is True
+
+
+async def test_recording_picker_forwards_meeting_restricted_to_ceiling_picker(tmp_path):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
+                 room={"name": "den", "kind": "shared"})
+
+    class Restricted:
+        known_by, certain, alike, meeting_restricted = KnownBy("none", "not_alike"), False, False, True
+
+        async def pick(self, pcm):
+            return ALEX
+
+    class QuietRecorder:
+        def recognized(self, *args, **kwargs):
+            pass
+
+    assert cfg.people is not None
+    rec_picker = RecordingPicker(Restricted(), QuietRecorder())
+    picker = CeilingPicker(rec_picker, cfg.people, private=False, unknown_ceiling=Tier.ADULT,
+                           turn_source=lambda: TurnSource.WAKE)
+    got = await picker.pick(b"")
+    assert got == SOMEONE and picker.ceiling is Tier.RESTRICTED
 
 
 async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow_up_like_anybody(tmp_path):
@@ -1005,3 +1031,91 @@ async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow
                            turn_source=lambda: TurnSource.FOLLOWUP)
     await picker.pick(b"")
     assert picker.ceiling == Tier.ADULT
+
+
+@pytest.mark.parametrize(("kind", "source", "between", "expected"), [
+    ("shared", TurnSource.WAKE, ("alex", "kid"), Tier.RESTRICTED),
+    ("private", TurnSource.WAKE, ("alex", "kid"), Tier.RESTRICTED),
+    ("shared", TurnSource.FOLLOWUP, ("alex", "kid"), Tier.RESTRICTED),
+    ("private", TurnSource.FOLLOWUP, ("alex", "kid"), Tier.RESTRICTED),
+    ("shared", TurnSource.WAKE, ("alex", "teen"), Tier.TEEN),
+    ("shared", TurnSource.WAKE, (), Tier.RESTRICTED),  # missing pair fails closed
+])
+async def test_between_two_caps_ceiling_at_lowest_of_pair_even_when_unknown_ceiling_is_adult(tmp_path, kind, source, between, expected):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("teen", Role.TEEN, [np.array([0.0, 1.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.5, 0.5])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "adult", "children": ["kid"],
+                                   "newcomers": {"teen": "kitchen-teen"}},
+        room={"name": "den", "kind": kind},
+    )
+
+    class Between:
+        known_by = KnownBy("none", "between_two", "", ("alex", "kid", "teen"), between=between)
+        certain = False
+        alike = False
+
+        async def pick(self, pcm):
+            return SOMEONE
+
+    assert cfg.people is not None
+    picker = CeilingPicker(Between(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: source)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == expected
+
+
+async def test_between_with_non_between_why_still_forces_unknown_account(tmp_path):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("robin", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "adult",
+                                   "accounts": {"alex": ALEX, "robin": "kitchen-robin"}},
+        room={"name": "den", "kind": "shared"},
+    )
+
+    class SessionBetween:
+        known_by = KnownBy("session", "", "", ("alex", "robin"), between=("alex", "robin"))
+        certain = False
+        alike = True
+
+        async def pick(self, pcm):
+            return ALEX
+
+    assert cfg.people is not None
+    picker = CeilingPicker(SessionBetween(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.FOLLOWUP)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == Tier.ADULT  # both are adults, yet account is strictly unknown (no private memory)
+
+
+async def test_between_two_adults_with_restricted_unknown_ceiling_sets_restricted(tmp_path):
+    """Covers recognized=False in CeilingPicker when unknown_ceiling is restricted."""
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("robin", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(
+        people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz"), "unknown_ceiling": "restricted",
+                                   "accounts": {"alex": ALEX, "robin": "kitchen-robin"}},
+        room={"name": "den", "kind": "shared"},
+    )
+
+    class BetweenAdults:
+        known_by = KnownBy("none", "between_two", "", ("alex", "robin"), between=("alex", "robin"))
+        certain = False
+        alike = False
+
+        async def pick(self, pcm):
+            return ALEX
+
+    assert cfg.people is not None
+    picker = CeilingPicker(BetweenAdults(), cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                           turn_source=lambda: TurnSource.WAKE)
+    assert await picker.pick(b"") == SOMEONE
+    assert picker.ceiling == Tier.RESTRICTED
