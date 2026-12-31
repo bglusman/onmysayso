@@ -128,12 +128,14 @@ class RealLive:
     def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """All that can be known from here is when a satellite last wrote something into the record of requests."""
         if (records := self._records()) is None:
-            return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": ""} for i in ids}
+            return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": "",
+                        "version_state": "unknown", "version_says": "not known"} for i in ids}
         last: dict[str, float] = {}
         for turn in self._turns(records):
             device = str(turn.get("device_id") or "")
             last[device] = max(last.get(device, 0.0), _when(turn))
-        return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": ""} for i in ids}
+        return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": "",
+                    "version_state": "unknown", "version_says": "not known"} for i in ids}
 
     def _voice_file(self, device_id: str) -> Path | None:
         text = self._ws.current().draft.satellites.get(device_id)

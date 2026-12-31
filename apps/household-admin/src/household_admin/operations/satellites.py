@@ -21,7 +21,8 @@ _LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(
 _ONE = thing({
     "id": STR, "name": STR, "kind": STR, "room": STR, "place": STR, "room_kind": STR, "owner": STR, "who": listing(_WHO), "privacy": STR,
     "unknown_may": STR, "tells_voices_apart": flag(), "records": flag(), "listening": maybe(_LISTENING), "problem": STR, "settings_here": flag(),
-    "state": STR, "says": STR, "playing": STR, "last_seen": maybe(number()), "muted": maybe(flag())})
+    "state": STR, "says": STR, "playing": STR, "last_seen": maybe(number()), "muted": maybe(flag()),
+    "version_state": STR, "version_says": STR})
 
 
 def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
@@ -44,7 +45,8 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
         "kind": "voice" if "host" in raw.get("device", {}) else "computer" if raw else "voice" if device.get("gateway") else "web",
         "room": str(raw.get("room", {}).get("name") or label.get("room", "")), "room_kind": str(raw.get("room", {}).get("kind", "")),
         "owner": "", "unknown_may": "", "tells_voices_apart": False, "records": False, "listening": None,
-        "state": now["state"], "says": now["says"], "playing": now["playing"], "last_seen": now["last_seen"], "muted": now["muted"]}
+        "state": now["state"], "says": now["says"], "playing": now["playing"], "last_seen": now["last_seen"], "muted": now["muted"],
+        "version_state": now["version_state"], "version_says": now["version_says"]}
     if cfg is None:
         return out
     voice = hasattr(cfg, "playback")

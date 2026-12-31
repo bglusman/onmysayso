@@ -314,14 +314,18 @@ def active_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
 
 
 _SOURCE: Callable[[str], bytes] | None = None   # commit -> `git archive` bytes; set by the command that has the repo
+_SOURCE_DATE: Callable[[str], str] | None = None   # commit -> YYYY-MM-DD; optional companion to _SOURCE
 
 
-def set_source_provider(fn: Callable[[str], bytes] | None) -> None:
-    global _SOURCE
+def set_source_provider(fn: Callable[[str], bytes] | None, *, date_fn: Callable[[str], str] | None = None) -> None:
+    global _SOURCE, _SOURCE_DATE
     _SOURCE = fn
+    _SOURCE_DATE = date_fn
 
 
 _COMMIT = "/.onmysayso-commit"
+_COMMIT_DATE = "/.onmysayso-commit-date"
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -361,6 +365,10 @@ def tree_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     t.make_dir(dest, 0o755)
     t.extract_tar(dest, source)
     t.write_file(dest + _COMMIT, (str(p["commit"]) + "\n").encode(), 0o644)
+    if _SOURCE_DATE is not None:
+        date = _SOURCE_DATE(str(p["commit"])).strip()
+        if _ISO_DATE.fullmatch(date):
+            t.write_file(dest + _COMMIT_DATE, (date + "\n").encode(), 0o644)
     return {"created": not existed, **({"previous_commit": previous} if previous else {})}
 
 
