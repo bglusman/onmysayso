@@ -170,15 +170,16 @@ async def test_a_murmur_silences_a_reply_until_it_is_known_to_be_one():
 
 
 async def test_words_cut_a_reply_and_a_murmur_does_not():
-    for said, answers in (("um", ["talk"]), ("what about tomorrow", ["talk", "what about tomorrow"])):
-        async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", said), tts=Tts(4.0)) as r:
+    for said, answers in (("um", ["talk"]), ("what about tomorrow", ["talk", "what about tomorrow"])):  # the recogniser reads a long one twice
+        async with Running(FakeRoom(), config(echo={"mode": "device"}), stt=Stt("Librarian, talk", said, said), tts=Tts(4.0)) as r:
             cuts = _count_cuts(r)
             r.room.speak(wake_and())
             await until(lambda r=r: r.s._playing and r.room.sounding())
             await asyncio.sleep(0.6)
-            r.room.speak(np.concatenate([noise(0.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
+            r.room.speak(np.concatenate([noise(2.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))  # goes on after it was understood
             await until(lambda r=r: len(r.stt.heard) == 2)
-            await until(lambda r=r: not r.s.busy, 12)
+            # A sentence that goes on after it has cut the reply leaves nothing running for a while: wait for what it leads to.
+            await until(lambda r=r, a=answers: len(r.brain.asked) == len(a) and not r.s.busy, 12)
             assert r.brain.asked == answers and len(cuts) == len(answers) - 1
 
 
