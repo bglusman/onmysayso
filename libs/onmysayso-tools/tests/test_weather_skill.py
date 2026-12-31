@@ -362,7 +362,8 @@ def test_the_forecast_is_read_with_the_get_forecasts_service(home_assistant: tup
     assert ("POST", "/api/services/weather/get_forecasts?return_response", {"entity_id": "weather.forecast_home", "type": "daily"}) in server.asked
     assert _tool(ha, day="now") == "It's cloudy and 4 degrees Celsius outside."
     server.daily = None  # an integration that has none of them answers with an error
-    assert _tool(ha, day="tomorrow") == "I don't have a forecast for tomorrow."
+    # In the small hours it names the day as well ("tomorrow, Friday"), and this test runs by the real clock.
+    assert re.fullmatch(r"I don't have a forecast for tomorrow(, \w+day)?\.", _tool(ha, day="tomorrow"))
 
 
 def _slow(state_s: float, forecast_s: float, *, left: float | None = None) -> tuple[Any, list[str]]:
@@ -399,7 +400,7 @@ def test_only_what_the_question_needs_is_asked_for_and_all_at_once(args: dict[st
 def test_a_slow_home_assistant_is_named_within_the_time_of_the_turn() -> None:
     began = time.monotonic()
     late = dispatch("weather", {"day": "tomorrow"}, _slow(0, 1.5, left=1.2)[0])
-    assert late == "Home Assistant took too long to give me the forecast for tomorrow."
+    assert re.fullmatch(r"Home Assistant took too long to give me the forecast for tomorrow(, \w+day)?\.", late)
     assert dispatch("weather", {"day": "now"}, _slow(1.5, 0, left=1.2)[0]) == "Home Assistant took too long to tell me the weather."
     assert time.monotonic() - began < 1.4
 
