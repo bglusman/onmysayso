@@ -128,24 +128,25 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
 
     for tool in BY_NAME.values():
         monkeypatch.setattr(tool, "fn", body)
-    assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes, forgetting=forgetting)
+    assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes,
+                                forgetting=forgetting, skills=skills)
     ctx = ToolContext(assistant, None, "Alice", "s1", private=d.holds_private, no_store=d.no_store,  # type: ignore[arg-type]
                       guest=d.guest, child=d.child)
-    from household.authority import skill_refusal
+    from dataclasses import replace
+
+    from household.authority import dispatch_skill
+    from onmysayso_tools.skill_spec import SkillResult, SkillStatus
 
     tool_names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe"]
     assert set(tool_names) == set(TOOL_CAP), "a tool was added: give it a row in spec/dafny/Policy.dfy"
-    skill_map = {s.name: s for s in skills.all()}
+    skill_map = {s.name: replace(s, run=lambda _a, _c: SkillResult(SkillStatus.OK, value="OK")) for s in skills.all()}
     skill_names = ("announce", "alarms", "reminders")
     names = [*tool_names, *skill_names, "no_such_tool"]
 
     def call(name: str, *, valid: bool) -> str:
         if name in skill_map:
-            skill = skill_map[name]
-            if not valid and skill.cap != Cap.LOCAL_ANSWER:
-                return f"refused: {name} is not permitted for this turn"
-            refusal = skill_refusal(skill, decision=d)
-            return "OK" if refusal is None else refusal
+            res = dispatch_skill(skill_map[name], {}, ctx, decision=d, still_valid=lambda: valid)
+            return "OK" if res.status is SkillStatus.OK else (res.reason or "refused")
         args = {k: "x" for k in BY_NAME[name].required} if name in BY_NAME else {"code": "x"}
         if name == "set_timer":
             args["label"] = "pasta"

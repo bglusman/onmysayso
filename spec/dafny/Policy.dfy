@@ -162,9 +162,10 @@ module Policy {
   // The rule a tool has besides its cap and the network rule.
   datatype Rule =
     | Ordinary
-    | NotPrivateTurn  // withheld on a turn the speaker made private; an earlier private turn does not withhold it
-    | Game            // a verified player on a normal turn
-    | Listening       // an identified adult only
+    | NotPrivateTurn   // withheld on a turn the speaker made private; an earlier private turn does not withhold it
+    | NotPrivateSkill  // skill-routed entry: withheld on a private turn, and always refused on mid-turn withdrawal
+    | Game             // a verified player on a normal turn
+    | Listening        // an identified adult only
 
   datatype Tool = Tool(name: string, cap: Cap, network: bool, rule: Rule)
 
@@ -182,8 +183,8 @@ module Policy {
     Tool("home_assistant", DeviceControl, false, Ordinary), Tool("run_program", DeviceControl, false, NotPrivateTurn),
     Tool("questions_game", LocalAnswer, false, Game), Tool("set_listening_mode", DeviceControl, false, Listening),
     Tool("media", DeviceControl, false, NotPrivateTurn), Tool("recipe", WebEgress, true, Ordinary),
-    Tool("announce", LocalAnswer, false, NotPrivateTurn), Tool("alarms", Timers, false, NotPrivateTurn),
-    Tool("reminders", Timers, false, NotPrivateTurn)]
+    Tool("announce", LocalAnswer, false, NotPrivateSkill), Tool("alarms", Timers, false, NotPrivateSkill),
+    Tool("reminders", Timers, false, NotPrivateSkill)]
 
   const AllTools: seq<Tool> := Tools + OptionalTools
 
@@ -206,7 +207,7 @@ module Policy {
   predicate Permits(d: Decision, t: Tool) {
     && Allows(d.access, t.cap)
     && (t.network ==> !HoldsPrivate(d) && !ChildTurn(d))
-    && (t.rule == NotPrivateTurn ==> !PrivateTurn(d))
+    && ((t.rule == NotPrivateTurn || t.rule == NotPrivateSkill) ==> !PrivateTurn(d))
     && (t.rule == Game ==> !PrivateTurn(d) && !GuestTurn(d))
     && (t.rule == Listening ==> MaySetListening(d))
   }
@@ -243,11 +244,11 @@ module Policy {
     else if t.v.rule == Listening && !MaySetListening(d) then RefusedListening
     else if !Allows(d.access, t.v.cap) then RefusedCaps
     else if t.v.rule == Game && (PrivateTurn(d) || GuestTurn(d)) then RefusedGame
-    else if t.v.rule == NotPrivateTurn && PrivateTurn(d) then RefusedPrivate
+    else if (t.v.rule == NotPrivateTurn || t.v.rule == NotPrivateSkill) && PrivateTurn(d) then RefusedPrivate
     else if t.v.network && HoldsPrivate(d) then RefusedPrivate
     else if t.v.network && ChildTurn(d) then RefusedChild
-    // the identity was withdrawn in the middle of the turn: only local answers go on, and the game is not one of them
-    else if !valid && (t.v.cap != LocalAnswer || t.v.rule == Game) then RefusedWithdrawn
+    // the identity was withdrawn in the middle of the turn: only local answers go on, and games/skills are not among them
+    else if !valid && (t.v.cap != LocalAnswer || t.v.rule == Game || t.v.rule == NotPrivateSkill) then RefusedWithdrawn
     else Allowed
   }
 
