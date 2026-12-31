@@ -1,0 +1,162 @@
+"""The page in a real browser. `uv sync --package household-admin --group browser`, then `uv run playwright install chromium`.
+
+Without Playwright or without a browser these tests are skipped and say so. With ``ADMIN_BROWSERS`` set, as in CI, whatever it names has to
+be there: nothing is skipped. After a failure there is a trace in ``ADMIN_BROWSER_TRACES`` (or in the test's temporary folder):
+`uv run playwright show-trace <file>`."""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
+ASKED = [b for b in os.environ.get("ADMIN_BROWSERS", "").split(",") if b]
+EVERY = ("chromium", "firefox", "webkit")
+
+try:
+    import playwright.sync_api as pw
+except ModuleNotFoundError:
+    if ASKED:
+        raise
+    pw = None  # type: ignore[assignment]
+
+
+class _NotHere(pytest.File):
+    """A file of these tests on a computer without Playwright: one test that says why it did not run."""
+
+    def collect(self) -> Iterator[pytest.Item]:
+        yield _Skipped.from_parent(self, name="in_a_browser")
+
+
+class _Skipped(pytest.Item):
+    def runtest(self) -> None:
+        pytest.skip("Playwright is not installed: uv sync --package household-admin --group browser")
+
+
+def pytest_pycollect_makemodule(module_path: Path, parent: pytest.Collector) -> pytest.File | None:
+    return _NotHere.from_parent(parent, path=module_path) if pw is None and module_path.parent == Path(__file__).parent else None
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "everywhere: in every browser that is asked for or installed, and not only in Chromium.")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Only what is asked for: a run for the other browsers leaves out what is tried in Chromium alone."""
+    def in_another(item: pytest.Item) -> bool:
+        ids = getattr(getattr(item, "callspec", None), "id", "").split("-")
+        return bool(ASKED) and Path(__file__).parent in item.path.parents and ids[0] in EVERY and ids[0] not in ASKED
+    if out := [i for i in items if in_another(i)]:
+        config.hook.pytest_deselected(items=out)
+        items[:] = [i for i in items if i not in out]
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "kind" in metafunc.fixturenames:
+        every = [b for b in EVERY if not ASKED or b in ASKED]
+        metafunc.parametrize("kind", every if metafunc.definition.get_closest_marker("everywhere") else ["chromium"], scope="package")
+
+
+@pytest.fixture(scope="package")
+def driver() -> Iterator[Any]:
+    with pw.sync_playwright() as p:
+        yield p
+
+
+@pytest.fixture(scope="package")
+def browser(driver: Any, kind: str) -> Iterator[Any]:
+    try:
+        opened = getattr(driver, kind).launch()
+    except pw.Error as exc:
+        if kind in ASKED or "Executable doesn't exist" not in str(exc):
+            raise
+        pytest.skip(f"{kind} is not installed here: uv run playwright install {kind}")
+    yield opened
+    opened.close()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Iterator[None]:
+    report = yield
+    if report.when == "call":
+        item.stash[FAILED] = report.failed
+    return report
+
+
+FAILED = pytest.StashKey[bool]()
+
+
+@pytest.fixture(autouse=True)
+def only_this_machine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The server runs in this process: whatever it wants from anywhere else is refused, and the test fails."""
+    here, asked, look_up, connect = {"127.0.0.1", "::1", "localhost", None, ""}, list[str](), socket.getaddrinfo, socket.socket.connect
+
+    def look(host: Any, *a: Any, **k: Any) -> Any:
+        name = host.decode() if isinstance(host, bytes) else host
+        if name not in here:
+            asked.append(str(name))
+            raise socket.gaierror(8, "not from a test")
+        return look_up(host, *a, **k)
+
+    def to(self: socket.socket, address: Any) -> None:
+        if isinstance(address, tuple) and address[0] not in here:
+            asked.append(str(address[0]))
+            raise OSError("not from a test")
+        connect(self, address)
+    monkeypatch.setattr(socket, "getaddrinfo", look)
+    monkeypatch.setattr(socket.socket, "connect", to)
+    yield
+    assert asked == [], "the server wanted something from another machine"
+
+
+@pytest.fixture
+def houses(tmp_path: Path) -> Iterator[Callable[..., Any]]:
+    from browser_rig import House
+    made = list[House]()
+
+    def make(**how: Any) -> House:
+        where = tmp_path / f"house-{len(made)}"
+        where.mkdir()
+        made.append(House(where, **how))
+        return made[-1]
+    yield make
+    for h in made:
+        h.close()
+
+
+@pytest.fixture
+def house(houses: Callable[..., Any]) -> Any:
+    return houses()
+
+
+@pytest.fixture
+def visit(browser: Any, kind: str, request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., Any]]:
+    """Somebody comes with a browser of their own. ``size``: of the window; a phone has a touch screen."""
+    from browser_rig import DESKTOP, Visitor
+    came = list[Visitor]()
+
+    def come(address: str, *, size: tuple[int, int] = DESKTOP, **more: Any) -> Visitor:
+        phone = {"has_touch": True, **({} if kind == "firefox" else {"is_mobile": True})} if size[0] < 700 else {}
+        context = browser.new_context(viewport={"width": size[0], "height": size[1]}, reduced_motion="reduce", locale="en-GB", **{**phone, **more})
+        context.tracing.start(screenshots=True, snapshots=True)
+        came.append(Visitor(context, address))
+        return came[-1]
+    yield come
+    failed = request.node.stash.get(FAILED, True)
+    wrong = [w for v in came for w in v.wrong]
+    keep = Path(os.environ.get("ADMIN_BROWSER_TRACES") or tmp_path)
+    for n, v in enumerate(came):
+        name = keep / f"{re.sub(r'[^a-z0-9]+', '-', request.node.name.lower())[:90]}-{n}.zip"
+        v.context.tracing.stop(**({"path": name} if failed or wrong else {}))
+        if failed or wrong:
+            print(f"trace: {name}")
+        v.context.close()
+    assert failed or wrong == []

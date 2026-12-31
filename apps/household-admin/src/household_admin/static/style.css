@@ -314,6 +314,7 @@ dialog::backdrop { background: rgb(23 19 15 / .55); }
 .toast { pointer-events: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; max-width: 560px; background: var(--ink); color: var(--paper); padding: 11px 18px; border-radius: 16px 16px 16px 0; font-weight: 600; box-shadow: 0 0 0 3px var(--paper); }
 .toast[data-tone="no"] { background: var(--no); color: var(--on-colour); }
 .toast .sign { margin-right: 8px; }
+body:has(.toast) main { padding-bottom: calc(190px + env(safe-area-inset-bottom)) !important; } /* the last control of a screen can be scrolled out from under it */
 .toast .btn { border-color: currentColor; color: inherit; min-height: 44px; }
 .toast .btn:focus-visible { outline-color: currentColor; }
 .toast .btn:hover { background: transparent; text-decoration: underline; }

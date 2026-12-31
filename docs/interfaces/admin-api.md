@@ -27,7 +27,7 @@ with what would change (`changes`), what it lets happen (`widens`), what needs a
 `"confirm": number` does it. A number works once, for five minutes, for the same caller, the same input and unchanged settings.
 `"look": true` asks for the same answer for any edit; the page always does that. Asking the same thing again gives a new number and another five
 minutes, and the old number is void. That is how the page gives somebody more time, as often as they need: it warns a minute before the end.
-When the words of a question changed meanwhile, the page takes no yes that began in the first second after the new ones appeared. Every caller has
+The page takes no yes that began in the first second after the words of a question appeared or changed: the second of two fast taps is no answer. Every caller has
 room for 50 open questions of its own: with more of them the oldest of that caller is void, and never one of somebody else.
 
 Which change is which stands in one list, `household_admin/classes.py`: every setting of the household and of the satellites is there as

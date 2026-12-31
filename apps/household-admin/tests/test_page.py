@@ -102,7 +102,8 @@ def test_a_second_press_never_agrees_to_words_that_nobody_can_have_read(served: 
     begun = time.time()
     monkeypatch.setattr(Clock, "__call__", lambda self: self.now + time.time() - begun)
     got = run(served, "twice", how=how, late=late)
-    assert got["usable_at_once"] and got["waits"] and not got["disabled"]  # it says that it waits, and keeps the focus
+    assert got["waits_at_first"] and got["at_once"] == 0  # the first question as well: a double tap on what opens it is no yes
+    assert got["waits"] and not got["disabled"]  # it says that it waits, and keeps the focus
     assert (got["second"]["sent"], got["second"]["asks"], got["second"]["focus"]) == (0, True, True) and got["second"]["says"].startswith("These words are new")
     assert got["begun_early"] == 0 and got["usable"] and got["then"] == 1 and got["done"].startswith("Done")
     assert (got["first"], got["word"]) == ("Do it", "Yes, allow it")
@@ -166,6 +167,11 @@ def test_what_was_done_without_an_answer_is_shown_when_the_line_is_back(served: 
     got = run(served, "lost", silent=silent, dialog=dialog)
     assert got["down"] == {"teen": False, "text": "half a thought", "banner": True} and "nobody knows yet whether it was done" in got["says"]
     assert got["up"] == {"teen": True, "text": "half a thought", "banner": False} and got["focus"] and got["open"] is dialog
+
+
+def test_a_read_that_never_arrives_is_not_asked_for_without_a_pause(served: Served) -> None:
+    got = run(served, "part", ms=7000)
+    assert 2 <= got["asked"] <= 2 * (got["ms"] // 2900 + 1)  # it goes on trying, about every three seconds
 
 
 def test_a_new_drawing_keeps_what_was_typed_and_opened_and_opens_nothing_else(served: Served) -> None:

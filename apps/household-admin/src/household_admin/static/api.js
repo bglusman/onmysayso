@@ -6,21 +6,28 @@ const listeners = { offline: () => {}, back: () => {}, signedOut: () => {} };
 // While something was out of reach the page may have missed what changed, its own changes included. When it is there again, by whatever road
 // that shows, it says so once.
 const ASK_EVERY_MS = 3000;
-let missed = false, asking = 0;
+let missed = false, asking = 0, drawn = -ASK_EVERY_MS;
+const ask = () => { if (document.visibilityState !== "hidden") send("GET", "/api/v1/session").catch(() => {}); };
 
 function lost() {
   missed = true;
   listeners.offline(true);
-  asking ||= setInterval(() => { if (document.visibilityState !== "hidden") send("GET", "/api/v1/session").catch(() => {}); }, ASK_EVERY_MS);
+  asking ||= setInterval(ask, ASK_EVERY_MS);
   return new Refused(0, { code: "offline", message: "SaySo cannot be reached." });
 }
 
 function here() {
+  listeners.offline(false);
+  // One read that never arrives beside others that do would make this go round as fast as the line can: not sooner than the next asking.
+  if (missed && performance.now() - drawn < ASK_EVERY_MS - 100) {
+    asking ||= setInterval(ask, ASK_EVERY_MS);
+    return;
+  }
   clearInterval(asking);
   asking = 0;
-  listeners.offline(false);
   if (missed) {
     missed = false;
+    drawn = performance.now();
     listeners.back();
   }
 }

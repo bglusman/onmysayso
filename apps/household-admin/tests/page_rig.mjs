@@ -59,6 +59,9 @@ class Element extends EventTarget {
   select() {}
   dispatchEvent(event) { // it goes up, as in a page
     let done = true;
+    const seen_first = new Event(event.type, { cancelable: true });
+    Object.defineProperties(seen_first, { target: { value: this }, repeat: { value: Boolean(event.repeat) }, key: { value: event.key }, timeStamp: { value: event.timeStamp } });
+    if (event.bubbles && this.isConnected) document.hear(seen_first, first);
     for (let e = this; e; e = event.bubbles ? e.parentElement ?? (e === document.documentElement ? document : null) : null) {
       const now = new Event(event.type, { cancelable: true });
       Object.defineProperties(now, { target: { value: this }, currentTarget: { value: e }, repeat: { value: Boolean(event.repeat) }, key: { value: event.key }, timeStamp: { value: event.timeStamp } });
@@ -87,7 +90,7 @@ Object.defineProperty(Element.prototype, "value", { // of a select: only what is
   get() { return this.localName === "select" ? this.picked ?? this.querySelector("option")?.getAttribute("value") ?? "" : this.typed ?? this.getAttribute("value") ?? ""; },
   set(v) { if (this.localName === "option") this.setAttribute("value", v); else if (this.localName === "select") this.picked = v; else this.typed = String(v); } });
 
-const root = new Element("html"), body = new Element("body"), heard = new EventTarget();
+const root = new Element("html"), body = new Element("body"), heard = new EventTarget(), first = new EventTarget(); // `first`: who listens on the way down
 for (const id of ["app", "toasts"]) { const el = new Element("div"); el.id = id; body.append(el); }
 const place = new URL(base);
 const address = { get pathname() { return place.pathname; }, get search() { return place.search; }, get hash() { return place.hash; }, get origin() { return place.origin; } };
@@ -98,7 +101,7 @@ const seen = [];
 Object.assign(globalThis, {
   document: { documentElement: root, body, activeElement: body, visibilityState: "visible", title: "", createElement: (n) => new Element(n), createElementNS: (_ns, n) => new Element(n),
     getElementById: (id) => (id ? root.querySelector(`#${id}`) : null), querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), contains: (e) => root.contains(e),
-    addEventListener: (k, f) => heard.addEventListener(k, (e) => f(e.of)), removeEventListener() {}, hear(e) { const o = new Event(e.type, { cancelable: true }); o.of = e; heard.dispatchEvent(o); return !e.defaultPrevented; } },
+    addEventListener: (k, f, down) => (down ? first : heard).addEventListener(k, (e) => f(e.of)), removeEventListener() {}, hear(e, by = heard) { const o = new Event(e.type, { cancelable: true }); o.of = e; by.dispatchEvent(o); return !e.defaultPrevented; } },
   window: globalThis, location: address, history: { pushState: move, replaceState: move }, localStorage: { getItem: () => null, setItem() {} }, matchMedia: () => ({ matches: true, addEventListener() {} }),
   CSS: { escape: (s) => s }, EventSource: class News extends EventTarget { static CLOSED = 2; readyState = 0; constructor() { super(); News.last = this; } close() {} }, scrollTo() {}, addEventListener() {}, removeEventListener() {},
   fetch: async (path, options) => {
@@ -129,7 +132,8 @@ const begin = (el, how) => el.dispatchEvent(Object.assign(new Event(how === "fin
 const finish = (el, how) => { el.click(); if (how !== "held") el.dispatchEvent(new Event(how === "finger" ? "pointerup" : "keyup", { bubbles: true })); };
 const by = (el, how) => { if (how === "reader") return el.click(); begin(el, how); return finish(el, how); };
 const waits = (el) => el.getAttribute("aria-disabled") === "true";
-const agree = () => press(sheet().querySelectorAll("button").find((b) => /^(Yes|Do it)/.test(nameOf(b))));
+const agree = async () => { await until(() => !waits(assent()), "time to read"); press(assent()); };
+const assent = () => sheet().querySelectorAll("button").find((b) => /^(Yes|Do it)/.test(nameOf(b)));
 const type = (el, text) => { el.focus(); el.value = text; el.dispatchEvent(new Event("input", { bubbles: true })); };
 const focus = () => (document.activeElement === body ? "" : document.activeElement.dataset.key || nameOf(document.activeElement) || document.activeElement.tagName);
 const open = async (path) => { window.SaySoPage.go(path); await until(() => location.pathname === path.split("?")[0] && document.querySelector("main h1") && !document.querySelector(".loading"), path); await quiet(); };
@@ -184,11 +188,11 @@ const RUN = {
     const after = { text: find("main form textarea").value, teen: find('[data-key="role teen"]').checked === true, focus: focus() };
     press(named(find("main form"), "Save")); await until(sheet, "a question"); named(sheet(), "Leave it").click(); await sleep(5); await quiet();
     after.declined = find("main form textarea").value;
-    press(named(find("main form"), "Save")); await until(sheet, "a question"); agree(); await sleep(5); await quiet();
+    press(named(find("main form"), "Save")); await until(sheet, "a question"); await agree(); await sleep(5); await quiet();
     return { ...after, saved: find("main form textarea").value, dirty: document.querySelectorAll("[data-dirty]").length, focus_after: focus() };
   },
   /** A new name stands in the heading at once. */
-  async rename() { await open(`/rooms/${args.satellite}`); type(find("main form input"), "Another name"); press(named(find("main form"), "Save")); await quiet(); if (sheet()) agree(); await sleep(5); await quiet(); return { heading: find("main h1").textContent }; },
+  async rename() { await open(`/rooms/${args.satellite}`); type(find("main form input"), "Another name"); press(named(find("main form"), "Save")); await quiet(); if (sheet()) await agree(); await sleep(5); await quiet(); return { heading: find("main h1").textContent }; },
   /** Something the server does not accept is said in the form, and stays. */
   async refused() {
     await open("/privacy"); const days = find("main input[type=number]"); type(days, "9999"); press(named(days.closest("form"), "Save")); await sleep(5); await quiet();
@@ -226,7 +230,7 @@ const RUN = {
     const yes = () => sheet().querySelectorAll("button").find((b) => /^(Yes|Do it)/.test(b.textContent)), days = () => seen.filter((c) => c.confirm).length;
     const post = (path, body) => fetch(`/api/v1/${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
     await open("/settings/file"); const text = find("main textarea"); type(text, text.value.replace('"keep_days": 7', '"keep_days": 5')); press(named(text.closest("form"), "Look at the change")); await until(sheet, "a question"); await quiet();
-    const out = { first: yes().textContent, usable_at_once: !waits(yes()) }; const before = sheet();
+    const out = { first: yes().textContent, waits_at_first: waits(yes()) }; const before = sheet(), counted = days(); by(yes(), "reader"); await quiet(); out.at_once = days() - counted; await until(() => !waits(yes()), "time to read");
     await post("privacy/set_record", { on: false }); if (args.late) await until(() => /^The time is over/.test(before.querySelector("[role=alert]").textContent), "the end");
     const start = yes(); start.focus(); if (args.how === "held") begin(start, "key");
     by(start, args.how); await until(() => sheet() && waits(yes()), "other words"); await quiet();
@@ -244,8 +248,10 @@ const RUN = {
       await open(path); const before = shows();
       const bad = async (at, o) => { if (how === "gone") { globalThis.fetch = async () => { throw new TypeError("no line"); }; return globalThis.fetch(); } return new Response('{"error":{"code":"broken","message":"Something went wrong."}}', { status: 500 }); };
       globalThis.fetch = (at, o) => (o.method === "POST" && o.body.includes(when === "look" ? '"look"' : '"confirm"') ? bad(at, o) : real_fetch(at, o));
-      press(find(`[data-key="${key}"]`)); if (when === "yes") { await until(sheet, "a question"); await quiet(); agree(); } await sleep(10); await quiet(); await sleep(10);
-      const now = shows(); out.push({ how, when, key, right: JSON.stringify(now) === JSON.stringify(before), says: find("#toasts").textContent, focus: focus() }); globalThis.fetch = real_fetch; find("#toasts").replaceChildren(); EventSource.last.onopen(); await quiet();
+      press(find(`[data-key="${key}"]`)); if (when === "yes") { await until(sheet, "a question"); await quiet(); await agree(); } await sleep(10); await quiet();
+      const so = () => JSON.stringify(shows()) === JSON.stringify(before) && !sheet() && (find("#toasts").textContent || (how === "gone" && when === "look")); // as soon as it is, and no longer than two seconds
+      for (const end = Date.now() + 2000; !so() && Date.now() < end;) await sleep(10);
+      out.push({ how, when, key, right: JSON.stringify(shows()) === JSON.stringify(before), says: find("#toasts").textContent, focus: focus() }); globalThis.fetch = real_fetch; find("#toasts").replaceChildren(); EventSource.last.onopen(); await quiet();
     }
     return out;
   },
@@ -253,7 +259,7 @@ const RUN = {
   async lost() {
     await open("/people/Theo"); type(find("main form textarea"), "half a thought"); const f = globalThis.fetch;
     globalThis.fetch = async (at, o) => { if (o.method === "POST" && o.body.includes('"confirm"')) { await f(at, o); globalThis.fetch = async () => { throw new TypeError("no line"); }; } if (globalThis.fetch !== cut) return globalThis.fetch(at, o); return f(at, o); };
-    const cut = globalThis.fetch; press(find('[data-key="role teen"]')); await until(sheet, "a question"); await quiet(); agree(); await until(() => find("#toasts").textContent, "a word"); await sleep(20);
+    const cut = globalThis.fetch; press(find('[data-key="role teen"]')); await until(sheet, "a question"); await quiet(); await agree(); await until(() => find("#toasts").textContent, "a word"); await sleep(20);
     const at = () => ({ teen: find('main [data-key="role teen"]').checked === true, text: find("main form textarea").value, banner: !find(".offline").hidden }); const out = { down: at(), says: find("#toasts").textContent };
     globalThis.fetch = f; if (args.dialog) { press(document.querySelectorAll("button").find((b) => b.dataset.key === "more")); } else find("main form textarea").focus();
     const focused = document.activeElement; if (args.silent) await until(() => find('main [data-key="role teen"]').checked, "the truth"); else { EventSource.last.onerror(); EventSource.last.onopen(); } await sleep(5); await quiet();
@@ -261,7 +267,8 @@ const RUN = {
   },
   /** Names typed for a new satellite, and one opened entry of the history, when the screen is drawn again. */
   async again() {
-    const rename = async (name) => { await fetch("/api/v1/satellites/rename", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify({ satellite: "office-mac", name }) }); EventSource.last.onerror(); EventSource.last.onopen(); await sleep(5); await quiet(); };
+    const rename = async (name) => { await fetch("/api/v1/satellites/rename", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify({ satellite: "office-mac", name }) }); news(name); await sleep(5); await quiet(); };
+    const news = (name) => { if (name === "One") { EventSource.last.onerror(); EventSource.last.onopen(); } else EventSource.last.dispatchEvent(Object.assign(new Event("change"), { data: "{}" })); };
     await open("/rooms/new"); press(named(find("main"), "Go on")); const texts = ["Bedroom lamp", "bedroom", "x.local"]; document.querySelectorAll(".wizard input").forEach((i, n) => type(i, texts[n])); const old = find(".wizard"); await rename("One"); const out = { new_drawing: find(".wizard") !== old, texts: document.querySelectorAll(".wizard input").map((i) => i.value) };
     for (const n of ["Two", "Three", "Four"]) await rename(n); await open("/history"); const one = document.querySelectorAll("main details")[1]; one.open = true; one.querySelector("summary").focus(); const key = one.dataset.key; await rename("Five");
     return { ...out, entries: document.querySelectorAll("main details").length, open: document.querySelectorAll("main details[open]").map((d) => d.dataset.key), key, focus: document.activeElement.parentElement?.dataset.key };
@@ -270,8 +277,14 @@ const RUN = {
   async forgotten() {
     await open(`/people/${args.name}`); press(find('[data-key="role teen"]')); await until(sheet, "a question"); const f = globalThis.fetch; let once = true;
     globalThis.fetch = (path, o) => f(path, once && o.body?.includes('"confirm"') ? { ...o, body: ((once = false), o.body.replace(/"confirm":"[^"]+"/, '"confirm":"gone"')) } : o);
-    const first = sheet(); named(first, "Yes").click(); await until(() => sheet() && sheet() !== first, "a second question"); const says = sheet().querySelector("[role=alert]").textContent; await until(() => !waits(named(sheet(), "Yes")), "time to read"); named(sheet(), "Yes").click(); await sleep(5); await quiet();
+    const first = sheet(); await agree(); await until(() => sheet() && sheet() !== first, "a second question"); const says = sheet().querySelector("[role=alert]").textContent; await agree(); await sleep(5); await quiet();
     return { says, done: find("#toasts").textContent };
+  },
+  /** One of the reads of a screen never arrives, and the others do. How often is it all asked again? */
+  async part() {
+    await open("/privacy"); const f = globalThis.fetch; let asked = 0;
+    globalThis.fetch = async (at, o) => { if (at.includes("settings/checks")) { asked++; throw new TypeError("no line"); } return f(at, o); };
+    window.SaySoPage.go("/settings"); EventSource.last.onerror(); const from = Date.now(); await sleep(args.ms); return { asked, ms: Date.now() - from };
   },
   /** Open every sheet: it can be closed, the focus is in it, and goes back to where it came from. */
   async sheets() {
