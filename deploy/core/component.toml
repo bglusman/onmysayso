@@ -203,7 +203,7 @@ id = "venv"
 kind = "run"
 # uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
 # (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
-argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client", "--package", "onmysayso-books"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
 undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
 creates = ["${app_dir}/.venv"]

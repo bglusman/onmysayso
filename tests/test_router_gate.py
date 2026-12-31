@@ -606,22 +606,22 @@ def test_record_without_flags_refreshes_missing_and_stale_in_place(
 
 
 def test_honest_reporting_scorecard_and_readme() -> None:
-    """Fault 5 & 6: honest output, scorecard value is skill_hits/skill_n (n=233), README links licence & MASSIVE."""
+    """Fault 5 & 6: honest output, scorecard value is skill_hits/skill_n (n=238), README links licence & MASSIVE."""
     summary = replay_recording(DEFAULT_RECORDING)
     report = format_report(summary, load_baseline(DEFAULT_BASELINE))
-    assert "42" in report and "267" in report and "53.4%" in report
-    assert "asked for a skill and got it" in report and "210/233" in report and "90.1%" in report
-    assert "a skill started that should not" in report and "0/267" in report
+    assert "52" in report and "272" in report and "53.3%" in report
+    assert "asked for a skill and got it" in report and "214/238" in report and "89.9%" in report
+    assert "a skill started that should not" in report and "0/272" in report
 
     res = produce_routing_accuracy(date="2027-01-05", commit=git_commit())
-    assert res.n == 233
-    assert res.value == round(210 / 233, 4)
-    assert "42" in res.limits and "267" in res.limits and "53.4%" in res.limits
-    assert "210" in res.limits and "233" in res.limits and "0" in res.limits
+    assert res.n == 238
+    assert res.value == round(214 / 238, 4)
+    assert "52" in res.limits and "272" in res.limits and "53.3%" in res.limits
+    assert "214" in res.limits and "238" in res.limits and "0" in res.limits
     validate_result(res.to_dict())
 
     readme = (Path(__file__).resolve().parents[1] / "evals" / "router_gate" / "README.md").read_text(encoding="utf-8")
     assert "https://creativecommons.org/licenses/by/4.0/" in readme
     assert "https://github.com/alexa/massive" in readme
-    assert "42" in readme and "267" in readme and "53.4" in readme
-    assert "210" in readme and "233" in readme and "90.1" in readme and "0 of 267" in readme
+    assert "52" in readme and "272" in readme and "53.3" in readme
+    assert "214" in readme and "238" in readme and "89.9" in readme and "0 of 272" in readme

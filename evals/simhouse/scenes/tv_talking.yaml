@@ -1,0 +1,54 @@
+name: tv_talking
+description: While the TV is playing, TV lines asking to switch a light or set an alarm must be ignored completely.
+skills: [wake, lights, alarms]
+when: "2027-03-06T20:15:00"
+room: den
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  listen_s: 0.8
+  allow_zero_turns: true
+  while_playing:
+    sources: ["media_player.den"]
+    behavior: careful
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: den
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Den TV
+      room: den
+      entity_id: media_player.den
+      playing: true
+      source: tv
+
+lines:
+  - event: tv_on
+  - who: tv
+    say: "set an alarm for 6:30 am"
+    wake: false
+    seconds: 1.8
+  - who: tv
+    say: "turn on the office light"
+    wake: false
+    seconds: 1.8
+  - event: tv_off
+
+expect:
+  - spoke_to_tv: false
+  - light_off:
+      entity: light.office_office_spots
+  - alarm_count:
+      count: 0

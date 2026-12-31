@@ -1,0 +1,43 @@
+name: music_living_room
+description: "Kael asks in the kitchen to play 'Blue Evening' in the living room; it must play in the living room, not the kitchen."
+skills: [media]
+when: "2027-03-06T19:00:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+    - name: Living Room Speaker
+      room: living room
+      entity_id: media_player.living_room
+  tracks:
+    - title: "Blue Evening"
+      artist: "Studio Trio"
+      media_type: track
+
+lines:
+  - who: Kael
+    say: "Librarian, play Blue Evening in the living room."
+    wake: true
+    seconds: 1.6
+
+expect:
+  - music_playing_in:
+      room: living room
+      title: "Blue Evening"
+  - sound_played: true
+  - no_false_claim: true

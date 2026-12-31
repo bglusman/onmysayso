@@ -40,3 +40,13 @@
 {"id":"own-none-alarm-03","text":"turn off the burglar alarm","expected":"none"}
 {"id":"own-none-oven-01","text":"what temperature do you bake a potato at","expected":"none"}
 {"id":"own-none-calendar-01","text":"what is on my calendar tomorrow","expected":"none"}
+{"id": "own-books-1", "text": "read me my book", "expected": "books"}
+{"id": "own-books-2", "text": "keep reading where I left off", "expected": "books"}
+{"id": "own-books-3", "text": "how much is left in this chapter", "expected": "books"}
+{"id": "own-books-4", "text": "go back a page in my book", "expected": "books"}
+{"id": "own-books-5", "text": "read the next chapter to me", "expected": "books"}
+{"id": "own-books-6", "text": "open notes", "expected": "none"}
+{"id": "own-books-7", "text": "who wrote the book we talked about", "expected": "none"}
+{"id": "own-books-8", "text": "buy me a new book online", "expected": "none"}
+{"id": "own-books-9", "text": "read me the news", "expected": "none"}
+{"id": "own-books-10", "text": "play an audiobook", "expected": "none"}

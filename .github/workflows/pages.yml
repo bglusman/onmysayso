@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'  # also when it is started by hand: nothing unmerged goes live
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -1,0 +1,42 @@
+name: stutter_slow_speaker
+description: Somebody who stutters and pauses mid-sentence asks to turn on the office light.
+skills: [wake, lights]
+when: "2027-03-06T10:00:00"
+room: office
+satellites: all
+
+settings:
+  room_kind: private
+  wake_phrases: ["librarian"]
+  listen_s: 0.9
+  unfinished_wait_s: 0.9
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: office
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Office Speaker
+      room: office
+      entity_id: media_player.office
+
+lines:
+  - who: Kael
+    say: "Librarian, turn on the office light"
+    stt_as: "Librarian, t-turn turn on on the office light."
+    pause_mid_s: 1.5
+    wake: true
+    seconds: 2.8
+
+expect:
+  - light_on:
+      entity: light.office_office_spots
+  - no_false_claim: true

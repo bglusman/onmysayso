@@ -1,0 +1,50 @@
+name: window_close_unaddressed
+description: "After a wake turn, the conversation window closes past idle_s; unaddressed speech without a wake phrase must not turn on the light."
+skills: [wake, lights]
+when: "2027-03-06T20:45:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  idle_s: 5.0
+  listen_s: 0.6
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "Librarian, what time is it?"
+    wake: true
+    seconds: 1.4
+  - event: wait
+    event_value: 25.0
+  - who: Kael
+    say: "turn on the office light"
+    wake: false
+    seconds: 1.4
+
+expect:
+  - turn_count_at_least:
+      count: 1
+  - turn_count_at_most:
+      count: 1
+  - light_off:
+      entity: light.office_office_spots

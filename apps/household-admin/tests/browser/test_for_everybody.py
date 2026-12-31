@@ -1,0 +1,150 @@
+"""Every screen and every sheet for somebody who does not see it, uses only the keys, or makes it four times as large. axe-core finds what a program can
+find (WCAG 2.2, A and AA); the walk with the Tab key finds what is not reached, not seen or covered. What is heard is not here: that needs people."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from axe_playwright_python.sync_playwright import Axe
+from browser_rig import DESKTOP, PHONE, House, Visitor
+from playwright.sync_api import expect
+
+Visit = Callable[..., Visitor]
+SCREENS = ["/", "/rooms", "/rooms/kitchen-speaker", "/rooms/office-mac", "/rooms/new", "/people", "/people/Theo", "/people/Maya", "/people/new", "/activity", "/skills", "/behaviour", "/behaviour/turn_access",
+           "/devices", "/privacy", "/models", "/history", "/settings", "/settings/file"]
+SHEETS = [("/activity", "wrong"), *(("/models", k) for k in ("edit chat", "edit second", "edit decision", "edit home", "edit hearing", "key HA_TOKEN", "new key", "drop HA_TOKEN")), ("/settings", "let in"),
+          ("/people/Theo", "role teen"), ("/people/Theo", "remove"), ("/behaviour/unsure_wake", "rule quiet")]
+LARGE = (320, 256)  # a window of 1280 x 1024 at 400 %
+TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]
+
+STEP = """() => {
+  const e = document.activeElement;
+  if (!e || e === document.body || e === document.documentElement) return null;
+  const parse = (c) => { const m = c.match(/[\\d.]+/g).map(Number); return { rgb: m.slice(0, 3), a: m[3] ?? 1 }; };
+  const light = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }; return .2126 * f(r) + .7152 * f(g) + .0722 * f(b); };
+  const behind = (x) => { for (; x; x = x.parentElement) { const c = parse(getComputedStyle(x).backgroundColor); if (c.a > .5) return c.rgb; } return [255, 255, 255]; };
+  const option = e.closest(".option"), ring = option && getComputedStyle(option).outlineStyle !== "none" ? option : e, s = getComputedStyle(ring);
+  const over = (fg, bg) => fg.rgb.map((v, i) => v * fg.a + bg[i] * (1 - fg.a));
+  const fg = parse(s.outlineColor), bg = behind(parseFloat(s.outlineOffset) < 0 ? ring : ring.parentElement);
+  const a = light(over(fg, bg)), b = light(bg), box = ring.getBoundingClientRect();
+  const seen = [[.5, .5], [.05, .1], [.95, .1], [.05, .9], [.95, .9]].some(([x, y]) => { const hit = document.elementFromPoint(box.left + box.width * x, box.top + box.height * y); return hit && (ring.contains(hit) || hit.contains(ring)); });
+  const again = "walked" in e.dataset; e.dataset.walked = "";
+  return { again, name: (e.getAttribute("aria-label") || e.textContent || e.dataset.key || e.tagName).trim().slice(0, 50), ring: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 2 && fg.a > 0 && (Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 3, seen };
+}"""
+MISSED = """() => [...document.querySelectorAll("a[href],button,input,select,textarea,summary")].filter((e) => e.checkVisibility() && !e.disabled && !("walked" in e.dataset) && e.tabIndex >= 0
+  && !e.closest("dialog:not([open])") && !(document.querySelector("dialog[open]") && !e.closest("dialog")) && !(e.type === "radio" && !e.checked)).map((e) => (e.getAttribute("aria-label") || e.textContent || e.tagName).trim().slice(0, 50))"""
+SMALL = """() => [...document.querySelectorAll("a[href],button,select,summary")].filter((e) => e.checkVisibility() && !e.matches(".skip") && !(getComputedStyle(e).display === "inline" && e.closest("p,li,dd,td"))).map((e) => [e.textContent.trim().slice(0, 40), e.getBoundingClientRect()])
+  .filter(([, b]) => b.width < 24 || b.height < 24).map(([t]) => t)"""
+
+
+def found_by_axe(me: Visitor, axe: Any) -> list[str]:
+    return [f"{v['id']}: {v['nodes'][0]['target']} ({len(v['nodes'])})" for v in axe.run(me.page, options={"runOnly": TAGS, "resultTypes": ["violations"]}).response["violations"]]
+
+
+def walk(me: Visitor) -> list[str]:
+    """Tab through everything once. What is wrong on the way."""
+    wrong, steps, ends = [], 0, 0
+    me.page.evaluate("() => { document.querySelectorAll('[data-walked]').forEach((e) => delete e.dataset.walked); if (!document.querySelector('dialog[open]')) { document.activeElement.blur(); scrollTo(0, 0); } }")
+    while steps < 200:
+        me.page.keyboard.press("Tab")
+        at = me.page.evaluate(STEP)
+        if at is None and ends < 2:  # past the last control it goes to the browser itself, and then to the first one
+            ends += 1
+            continue
+        if at is None or at["again"]:
+            break
+        steps += 1
+        wrong += [f"{what}: {at['name']}" for what, bad in (("its focus cannot be seen", not at["ring"]), ("it is covered", not at["seen"])) if bad]
+    missed = me.page.evaluate(MISSED)
+    return [*wrong, *(f"never reached: {m}" for m in missed), *([] if steps > 2 else ["a trap, or nothing to reach"])]
+
+
+@pytest.mark.parametrize(("size", "look", "scheme"), [(DESKTOP, "compact", "light"), (DESKTOP, "compact", "dark"), (DESKTOP, "roomy", "dark"), (PHONE, "roomy", "light"), (PHONE, "compact", "dark"), (LARGE, "roomy", "light")],
+                         ids=lambda v: v if isinstance(v, str) else f"{v[0]}x{v[1]}")
+def test_every_screen(houses: Callable[..., House], visit: Visit, size: tuple[int, int], look: str, scheme: str) -> None:
+    house, axe, wrong = houses(played=True), Axe(), dict[str, list[str]]()
+    me = visit(house.address, size=size, color_scheme=scheme, has_touch=False, is_mobile=False)
+    me.context.add_init_script(f"localStorage.setItem('sayso-density', '{look}')")
+    me.come("/", house.key())
+    house.elsewhere("settings.set_basics", longest_wait_s=21)  # so that there is a history
+    for path in SCREENS:
+        me.go(path).page.evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+        sideways = me.page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        wrong[path] = [*found_by_axe(me, axe), *walk(me), *(f"too small: {t}" for t in me.page.evaluate(SMALL)), *(["it scrolls sideways"] if sideways > 0 else [])]
+    assert {k: v for k, v in wrong.items() if v} == {}
+
+
+# Wider than the letters of any computer. Which font there is differs from one to the next, and with it what fits in a line.
+WIDE = "const s = new CSSStyleSheet(); s.replaceSync('* { font-family: monospace !important; letter-spacing: .15em !important }'); document.adoptedStyleSheets = [s];"
+TOO_WIDE = """() => { const w = document.documentElement.clientWidth; return document.documentElement.scrollWidth <= w ? [] : [...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && !e.closest(".skip, .sr") && (e.getBoundingClientRect().right > w + 1 || (e.scrollWidth > e.clientWidth + 1 && e.getBoundingClientRect().left + e.scrollWidth > w + 1)))
+  .map((e) => `${e.localName}.${e.getAttribute("class")}: ${e.textContent.trim().slice(0, 40)}`).slice(-3).concat("it scrolls sideways"); }"""
+
+
+@pytest.mark.parametrize("look", ["compact", "roomy"])
+@pytest.mark.parametrize("size", [LARGE, PHONE, (700, 900), (960, 900), DESKTOP], ids=lambda s: f"{s[0]}")
+def test_long_words_in_wide_letters_push_nothing_sideways(houses: Callable[..., House], visit: Visit, size: tuple[int, int], look: str) -> None:
+    house, wrong = houses(played=True), dict[str, list[str]]()
+    long = "Donaudampfschifffahrtsgesellschaft"
+    house.elsewhere("satellites.rename", satellite="kitchen-speaker", name=long)
+    house.elsewhere("people.add", name=long, role="adult", satellites=["kitchen-speaker"])
+    me = visit(house.address, size=size, has_touch=False, is_mobile=False)
+    me.context.add_init_script(f"{WIDE} localStorage.setItem('sayso-density', '{look}')")
+    me.come("/")
+    expect(me.page.locator("form")).to_be_visible()
+    wrong["the door"] = me.page.evaluate(TOO_WIDE)
+    me.come("/", house.key())
+    for path in (*SCREENS, f"/people/{long}"):
+        me.go(path).page.evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+        wrong[path] = me.page.evaluate(TOO_WIDE)
+    for path, key in SHEETS:
+        me.go(path).page.locator(f'main [data-key^="{key}"]').first.click()
+        expect(me.sheet).to_be_visible()
+        wrong[f"{path} {key}"] = me.sheet.evaluate("(e) => e.scrollWidth > e.clientWidth ? [`the sheet: ${e.scrollWidth} in ${e.clientWidth}`] : []")
+        me.page.keyboard.press("Escape")
+        expect(me.sheet).to_have_count(0)
+    assert {k: v for k, v in wrong.items() if v} == {}
+
+
+@pytest.mark.parametrize(("size", "scheme"), [(DESKTOP, "light"), (PHONE, "dark")], ids=["desktop", "phone"])
+def test_every_sheet(houses: Callable[..., House], visit: Visit, size: tuple[int, int], scheme: str) -> None:
+    house, axe, wrong = houses(played=True), Axe(), dict[str, list[str]]()
+    me = visit(house.address, size=size, color_scheme=scheme).come("/", house.key())
+    for path, key in SHEETS:
+        opener = me.go(path).page.locator(f'main [data-key^="{key}"]').first
+        opener.click()
+        expect(me.sheet).to_be_visible()
+        if me.yes.count():
+            expect(me.sheet.get_by_role("heading").first).to_be_focused()  # not the yes
+            expect(me.yes).to_be_enabled()
+        expect(me.sheet.get_by_role("button", name="Close", exact=True)).to_be_visible()
+        wrong[f"{path} {key}"] = [*found_by_axe(me, axe), *walk(me)]
+        me.page.keyboard.press("Escape")
+        expect(me.sheet).to_have_count(0)
+        if not me.page.evaluate("document.querySelector('main').contains(document.activeElement)"):
+            wrong[f"{path} {key}"].append("the focus is lost when it closes")
+    assert {k: v for k, v in wrong.items() if v} == {}
+
+
+def test_the_door_and_a_new_device(house: House, visit: Visit) -> None:
+    axe = Axe()
+    me = visit(house.address).come("/")
+    expect(me.page.locator("form")).to_be_visible()
+    assert found_by_axe(me, axe) == [] and walk(me) == []
+    house.key()
+    for path in ("/", "/pair"):
+        me.come(path)
+        expect(me.page.locator("form")).to_be_visible()
+        assert found_by_axe(me, axe) == [] and walk(me) == []
+
+
+def test_what_is_wrong_would_be_found(house: House, visit: Visit) -> None:
+    """The checks themselves: a page that is spoiled is not passed."""
+    me = visit(house.address).come("/skills", house.key())
+    me.page.evaluate("""() => { const s = new CSSStyleSheet(); s.replaceSync('.switch-words { display: none !important } .btn:focus-visible { outline: none !important }'); document.adoptedStyleSheets = [s];
+      document.querySelector('main select, main summary').tabIndex = -1; }""")
+    assert any(f.startswith("button-name") for f in found_by_axe(me, Axe()))
+    assert any(f.startswith("its focus cannot be seen") for f in walk(me))
+    me.page.evaluate("() => { const s = new CSSStyleSheet(); s.replaceSync('.btn:focus-visible { outline: 3px solid rgba(0, 0, 0, 0) !important }'); document.adoptedStyleSheets = [s]; }")
+    assert any(f.startswith("its focus cannot be seen") for f in walk(me))

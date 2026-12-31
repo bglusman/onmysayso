@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
 from onmysayso_tools.announce_skill import ANNOUNCE_SKILL
+from onmysayso_tools.books_skill import BOOKS_SKILL
 from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
@@ -15,6 +16,7 @@ TARGET_PICKERS: tuple[str, ...] = ("model", "exact")
 
 BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "announce": (ANNOUNCE_SKILL,),
+    "books": (BOOKS_SKILL,),
     "timers": TIMER_ROUTES,
     "lights": (LIGHTS_SKILL,),
     "weather": (WEATHER_SKILL,),

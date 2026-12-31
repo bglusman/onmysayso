@@ -39,6 +39,20 @@ no way to it. It is there when the core does not start, which is when it is need
 imports the core's parser, rules and policy engine (`core.py`), never the reverse. The price: what goes on right now can only be seen
 from outside. `live.py` names what the core cannot tell or do yet (`GAPS`), and the page shows those words where a button would be.
 
+## Tried in a browser
+
+`tests/browser` uses the page from start to end, in a real browser and against the real server with a made-up household on the disk: what people do, what
+once went wrong, and every screen and sheet for the keyboard and for axe-core (WCAG 2.2 A and AA). CI runs the core flows (marked `everywhere`) in
+Chromium, Firefox and WebKit, and the full screen-and-sheet accessibility sweep in Chromium.
+
+```
+uv sync --package household-admin --group browser && uv run --no-sync playwright install chromium
+ADMIN_BROWSERS=chromium uv run --no-sync pytest apps/household-admin/tests/browser
+```
+
+`uv sync` alone puts the usual environment back. With `ADMIN_BROWSER_SLOW=6` the page has a sixth of its speed in Chromium, as on a busy machine; the tests
+have to hold there too. A test that fails leaves a trace and says where: `uv run --no-sync playwright show-trace <file>`.
+
 ## Inside
 
 | File | What |

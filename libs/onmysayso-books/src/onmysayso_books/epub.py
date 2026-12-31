@@ -23,7 +23,20 @@ DEFAULT_MAX_COMPRESSION_RATIO = 100.0
 DEFAULT_RATIO_MIN_BYTES = 64 * 1024
 DEFAULT_MAX_XML_DEPTH = 200
 DEFAULT_MAX_XML_NODES = 200_000
+DEFAULT_MAX_HTML_DEPTH = 8192
+DEFAULT_MAX_HTML_NODES = 200_000
+DEFAULT_MAX_AFE_LENGTH = 64
 DEFAULT_MAX_COVER_BYTES = 8 * 1024 * 1024
+
+_FONT_OBFUSCATION_ALGORITHMS = frozenset({
+    "http://www.idpf.org/2008/embedding",
+    "http://ns.adobe.com/pdf/enc#RC",
+})
+_FONT_MEDIA_TYPES = frozenset({
+    "font/ttf", "font/otf", "font/woff", "font/woff2",
+    "application/x-font-ttf", "application/x-font-truetype", "application/x-font-opentype",
+    "application/font-woff", "application/font-woff2", "application/vnd.ms-opentype",
+})
 
 _READ_CHUNK = 64 * 1024
 _SYMLINK_MODE = 0o120000
@@ -75,7 +88,43 @@ _BLOCK_TAGS = frozenset({
 })
 _HEADING_TAGS = frozenset({"h1", "h2", "h3"})
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+_HTML5_VOID_TAGS = _VOID_TAGS | frozenset({"basefont", "bgsound", "frame", "keygen"})
+_HTML5_HEAD_TAGS = frozenset({"base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"})
+_HTML5_FORMATTING_TAGS = frozenset({"a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"})
+_HTML5_AFE_MARKERS = frozenset({"applet", "caption", "marquee", "object", "table", "td", "template", "th"})
+_HTML5_BODY_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_HTML5_SCOPE_TAGS = frozenset({"applet", "caption", "html", "marquee", "object", "table", "td", "template", "th"})
+_HTML5_BUTTON_SCOPE = _HTML5_SCOPE_TAGS | frozenset({"button"})
+_HTML5_LIST_SCOPE = _HTML5_SCOPE_TAGS | frozenset({"ol", "ul"})
+_HTML5_SPECIAL_END_STOP = frozenset({
+    "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body",
+    "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt",
+    "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3",
+    "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "keygen",
+    "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript",
+    "object", "ol", "p", "param", "plaintext", "pre", "script", "search", "section", "select", "source",
+    "style", "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title",
+    "tr", "track", "ul", "wbr", "xmp",
+})
+_P_CLOSERS = frozenset({
+    "address", "article", "aside", "blockquote", "dd", "details", "dialog", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "hgroup", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "table", "ul",
+})
+_HTML5_P_CLOSERS = _P_CLOSERS | frozenset({"center", "dir", "listing", "menu", "plaintext", "search", "summary", "xmp"})
+_HTML5_TABLE_ROW_PARENTS = frozenset({"table", "tbody", "thead", "tfoot"})
+_HTML5_RAW_HEAD_CONTENT = frozenset({"title", "style", "script", "noframes", "template"})
+_HTML5_PRE_STRIP_NEWLINE = frozenset({"pre", "listing", "textarea"})
+_HTML5_SCOPE_END_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "button", "center", "dd", "details", "dialog",
+    "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "header",
+    "hgroup", "listing", "main", "menu", "nav", "ol", "pre", "search", "section", "summary", "ul",
+})
+_HTML5_INLINE_RECONSTRUCT = frozenset({"br", "img", "input", "embed", "span", "sub", "sup", "abbr", "cite", "dfn", "kbd", "mark", "q", "samp", "time", "var", "wbr", "ins", "del", "ruby", "rt", "rp", "bdi", "bdo", "data", "label", "output", "progress", "meter"})
 _FOOTNOTE_SUP_RE = re.compile(r"^[\s\[\]()*†‡§¶#\d]+$|^[ivxlcdm]+$", re.I)
+_SPACED_ELLIPSIS_RE = re.compile(r"\.\s+\.\s+\.")
+_SPACED_ELLIPSIS_FULL_RE = re.compile(r"\.(?:\s+\.){2,}")
+_WORD_PREFIX_RE = re.compile(r"[A-Za-z]+")
 
 _STRONG_ABBREVS = frozenset({
     "mr", "mrs", "ms", "mx", "dr", "prof", "sr", "jr", "st", "rev", "fr",
@@ -101,6 +150,10 @@ class EpubError(ValueError):
     """Raised when an EPUB is malformed, unsafe, or exceeds safety limits."""
 
 
+class EpubDrmError(EpubError):
+    """Raised when an EPUB contains encrypted content documents (DRM)."""
+
+
 @dataclass(frozen=True)
 class EpubLimits:
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
@@ -110,6 +163,9 @@ class EpubLimits:
     ratio_min_bytes: int = DEFAULT_RATIO_MIN_BYTES
     max_xml_depth: int = DEFAULT_MAX_XML_DEPTH
     max_xml_nodes: int = DEFAULT_MAX_XML_NODES
+    max_html_depth: int = DEFAULT_MAX_HTML_DEPTH
+    max_html_nodes: int = DEFAULT_MAX_HTML_NODES
+    max_afe_length: int = DEFAULT_MAX_AFE_LENGTH
     max_cover_bytes: int = DEFAULT_MAX_COVER_BYTES
 
 
@@ -637,16 +693,37 @@ class _ChapterParser(HTMLParser):
         record_positions: bool = False,
         skip_ids: dict[str, str] | None = None,
         include_skipped: bool = False,
+        browser_html: bool = False,
+        limits: EpubLimits | None = None,
     ) -> None:
         super().__init__(convert_charrefs=True)
         self._record_positions = record_positions
         self._skip_ids: dict[str, str] = skip_ids or {}
         self._include_skipped = include_skipped
+        self._browser_html = browser_html
+        self._limits = limits if limits is not None else EpubLimits()
+        self._html_nodes = 0
+        self._pending_cr = False
+        self._skip_next_newline = False
         self._order = 0
         self.root = _DomElem("#root", {}, None, 1, 0)
         self.body: _DomElem = self.root
         self._stack: list[_DomElem] = [self.root]
+        self._stack_ids: set[int] = {id(self.root)}
+        self._stack_tag_counts: dict[str, int] = {self.root.tag: 1}
         self._finalized = False
+        self._mode = "body"
+        self._html: _DomElem | None = None
+        self._head: _DomElem | None = None
+        self._body: _DomElem | None = None
+        self._afe: list[tuple[str, list[tuple[str, str | None]], _DomElem] | None] = []
+        if browser_html:
+            self._html = self._new_child(self.root, "html", [])
+            self._head = self._new_child(self._html, "head", [])
+            self._body = self._new_child(self._html, "body", [])
+            self.body = self._body
+            self._set_stack([self.root, self._html])
+            self._mode = "initial"
 
         self.paragraphs: list[str] = []
         self.headings: list[str] = []
@@ -700,34 +777,458 @@ class _ChapterParser(HTMLParser):
         self._order += 1
         return self._order
 
-    def _add_elem(self, tag: str, attrs: list[tuple[str, str | None]]) -> _DomElem:
-        t = _local_name(tag)
-        parent = self._stack[-1]
+    def feed(self, data: str) -> None:
+        if not data:
+            return
+        if self._pending_cr:
+            self._pending_cr = False
+            if data[0] == "\n":
+                data = data[1:]
+                if not data:
+                    return
+        if data.endswith("\r"):
+            self._pending_cr = True
+        if "\r" in data:
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
+        super().feed(data)
+
+    def _set_stack(self, new_stack: list[_DomElem]) -> None:
+        self._stack = new_stack
+        self._stack_ids = {id(e) for e in new_stack}
+        counts: dict[str, int] = {}
+        for e in new_stack:
+            counts[e.tag] = counts.get(e.tag, 0) + 1
+        self._stack_tag_counts = counts
+
+    def _push_stack(self, elem: _DomElem) -> None:
+        if len(self._stack) >= self._limits.max_html_depth:
+            raise EpubError(f"HTML depth limit exceeded ({self._limits.max_html_depth})")
+        self._stack.append(elem)
+        self._stack_ids.add(id(elem))
+        self._stack_tag_counts[elem.tag] = self._stack_tag_counts.get(elem.tag, 0) + 1
+
+    def _pop_stack(self) -> _DomElem:
+        elem = self._stack.pop()
+        self._stack_ids.discard(id(elem))
+        self._dec_tag(elem.tag)
+        return elem
+
+    def _dec_tag(self, tag: str) -> None:
+        cnt = self._stack_tag_counts.get(tag, 0) - 1
+        if cnt > 0:
+            self._stack_tag_counts[tag] = cnt
+        else:
+            self._stack_tag_counts.pop(tag, None)
+
+    def _trunc_stack(self, idx: int) -> None:
+        for e in self._stack[idx:]:
+            self._stack_ids.discard(id(e))
+            self._dec_tag(e.tag)
+        del self._stack[idx:]
+
+    def _remove_from_stack(self, elem: _DomElem) -> None:
+        self._stack.remove(elem)
+        self._stack_ids.discard(id(elem))
+        self._dec_tag(elem.tag)
+
+    def _new_child(self, parent: _DomElem, t: str, attrs: list[tuple[str, str | None]]) -> _DomElem:
+        self._html_nodes += 1
+        if self._html_nodes > self._limits.max_html_nodes:
+            raise EpubError(f"HTML node limit exceeded ({self._limits.max_html_nodes})")
         sib_idx = parent.tag_counts.get(t, 0) + 1
         parent.tag_counts[t] = sib_idx
         elem = _DomElem(t, {k: (v or "") for k, v in attrs}, parent, sib_idx, self._next_order())
         parent.children.append(elem)
         return elem
 
+    def _add_elem(self, tag: str, attrs: list[tuple[str, str | None]]) -> _DomElem:
+        t = tag.lower() if self._browser_html else _local_name(tag)
+        return self._new_child(self._stack[-1], t, attrs)
+
+    @staticmethod
+    def _merge_attrs(elem: _DomElem, attrs: list[tuple[str, str | None]]) -> None:
+        for k, v in attrs:
+            if k not in elem.attrs:
+                elem.attrs[k] = v or ""
+
+    def _reindex_children(self, parent: _DomElem) -> None:
+        counts: dict[str, int] = {}
+        text_count = 0
+        for child in parent.children:
+            if isinstance(child, _DomElem):
+                child.parent = parent
+                idx = counts.get(child.tag, 0) + 1
+                counts[child.tag] = idx
+                child.sibling_index = idx
+            else:
+                child.parent = parent
+                text_count += 1
+                child.text_index = text_count
+        parent.tag_counts = counts
+        parent.text_count = text_count
+
+    def _in_scope(self, target: str | frozenset[str], scope: frozenset[str] = _HTML5_SCOPE_TAGS) -> int:
+        targets = (target,) if isinstance(target, str) else target
+        if not any(t in self._stack_tag_counts for t in targets):
+            return -1
+        for i in range(len(self._stack) - 1, 0, -1):
+            cur = self._stack[i].tag
+            if cur in targets:
+                return i
+            if cur in scope:
+                return -1
+        return -1
+
+    def _clear_to(self, ctx: frozenset[str]) -> None:
+        idx = next((i for i in range(len(self._stack) - 1, 0, -1) if self._stack[i].tag in ctx), -1)
+        if idx < 0 or self._stack[idx].tag == "html":
+            return
+        self._close_from(idx + 1)
+
+    def _close_from(self, idx: int) -> None:
+        markers = sum(1 for e in self._stack[idx:] if e.tag in _HTML5_AFE_MARKERS)
+        self._trunc_stack(idx)
+        for _ in range(markers):
+            while self._afe and self._afe.pop() is not None:
+                pass
+
+    def _ensure_body(self) -> None:
+        assert self._html is not None and self._body is not None
+        if self._mode != "body":
+            self._mode = "body"
+            self._set_stack([self.root, self._html, self._body])
+
+    def _close_p_if_in_button_scope(self) -> None:
+        idx = self._in_scope("p", _HTML5_BUTTON_SCOPE)
+        if idx >= 0:
+            self._trunc_stack(idx)
+
+    def _afe_find_last(self, tag: str) -> int:
+        for i in range(len(self._afe) - 1, -1, -1):
+            entry = self._afe[i]
+            if entry is None:
+                return -1
+            if entry[0] == tag:
+                return i
+        return -1
+
+    def _push_afe(self, tag: str, attrs: list[tuple[str, str | None]], elem: _DomElem) -> None:
+        attr_key = tuple(sorted((k.lower(), v or "") for k, v in attrs))
+        matches: list[int] = []
+        for i in range(len(self._afe) - 1, -1, -1):
+            entry = self._afe[i]
+            if entry is None:
+                break
+            if entry[0] == tag and tuple(sorted((k.lower(), v or "") for k, v in entry[1])) == attr_key:
+                matches.append(i)
+        if len(matches) >= 3:
+            del self._afe[matches[-1]]
+        if len(self._afe) >= self._limits.max_afe_length:
+            # Bound active formatting elements to avoid quadratic reconstruction on hostile markup.
+            raise EpubError(f"HTML active formatting element limit exceeded ({self._limits.max_afe_length})")
+        self._afe.append((tag, attrs, elem))
+
+    def _reconstruct_afe(self) -> None:
+        if not self._afe or self._afe[-1] is None:
+            return
+        if id(self._afe[-1][2]) in self._stack_ids:
+            return
+        idx = len(self._afe) - 1
+        while idx > 0:
+            prev = self._afe[idx - 1]
+            if prev is None or id(prev[2]) in self._stack_ids:
+                break
+            idx -= 1
+        while idx < len(self._afe):
+            entry = self._afe[idx]
+            assert entry is not None
+            tag, attrs, _old = entry
+            cloned = self._new_child(self._stack[-1], tag, attrs)
+            self._push_stack(cloned)
+            self._afe[idx] = (tag, attrs, cloned)
+            idx += 1
+
+    def _adoption_agency(self, tag: str) -> None:
+        for _ in range(8):
+            afe_idx = self._afe_find_last(tag)
+            if afe_idx < 0:
+                return
+            entry = self._afe[afe_idx]
+            assert entry is not None
+            fmt_elem = entry[2]
+            if fmt_elem not in self._stack:
+                del self._afe[afe_idx]
+                return
+            fmt_stack_idx = self._stack.index(fmt_elem)
+            if self._in_scope(tag) < 0:
+                return
+            furthest_idx = -1
+            for j in range(fmt_stack_idx + 1, len(self._stack)):
+                if self._stack[j].tag in _HTML5_SPECIAL_END_STOP:
+                    furthest_idx = j
+                    break
+            if furthest_idx < 0:
+                self._trunc_stack(fmt_stack_idx)
+                del self._afe[afe_idx]
+                return
+            furthest = self._stack[furthest_idx]
+            common = self._stack[fmt_stack_idx - 1]
+            bookmark = afe_idx
+            node_idx = furthest_idx
+            last_node = furthest
+            for inner in range(1, 4):
+                node_idx -= 1
+                if node_idx < 0:
+                    break
+                cur = self._stack[node_idx]
+                if cur is fmt_elem:
+                    break
+                cur_afe_idx = next((k for k, e in enumerate(self._afe) if e is not None and e[2] is cur), -1)
+                if inner > 3 or cur_afe_idx < 0:
+                    if cur_afe_idx < 0:
+                        removed = self._stack.pop(node_idx)
+                        self._stack_ids.discard(id(removed))
+                        self._dec_tag(removed.tag)
+                    continue
+                cur_entry = self._afe[cur_afe_idx]
+                assert cur_entry is not None
+                new_elem = _DomElem(cur_entry[0], {k: (v or "") for k, v in cur_entry[1]}, None, 1, self._next_order())
+                self._afe[cur_afe_idx] = (cur_entry[0], cur_entry[1], new_elem)
+                self._stack_ids.discard(id(self._stack[node_idx]))
+                self._dec_tag(self._stack[node_idx].tag)
+                self._stack[node_idx] = new_elem
+                self._stack_ids.add(id(new_elem))
+                self._stack_tag_counts[new_elem.tag] = self._stack_tag_counts.get(new_elem.tag, 0) + 1
+                if last_node is furthest:
+                    bookmark = cur_afe_idx + 1
+                if last_node.parent is not None and last_node in last_node.parent.children:
+                    last_node.parent.children.remove(last_node)
+                    self._reindex_children(last_node.parent)
+                new_elem.children.append(last_node)
+                self._reindex_children(new_elem)
+                last_node = new_elem
+            if last_node.parent is not None and last_node in last_node.parent.children:
+                last_node.parent.children.remove(last_node)
+                self._reindex_children(last_node.parent)
+            common.children.append(last_node)
+            self._reindex_children(common)
+            creator = _DomElem(entry[0], {k: (v or "") for k, v in entry[1]}, furthest, 1, self._next_order())
+            moved = list(furthest.children)
+            furthest.children.clear()
+            furthest.tag_counts.clear()
+            furthest.text_count = 0
+            creator.children.extend(moved)
+            self._reindex_children(creator)
+            furthest.children.append(creator)
+            self._reindex_children(furthest)
+            del self._afe[afe_idx]
+            if bookmark > afe_idx:
+                bookmark -= 1
+            self._afe.insert(min(bookmark, len(self._afe)), (entry[0], entry[1], creator))
+            self._remove_from_stack(fmt_elem)
+            new_pos = self._stack.index(furthest) + 1
+            self._stack.insert(new_pos, creator)
+            self._stack_ids.add(id(creator))
+            self._stack_tag_counts[creator.tag] = self._stack_tag_counts.get(creator.tag, 0) + 1
+
+    def _handle_html5_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        self._skip_next_newline = False
+        assert self._html is not None and self._head is not None and self._body is not None
+        if t == "html":
+            self._merge_attrs(self._html, attrs)
+            return
+        if t == "head":
+            if self._mode == "initial":
+                self._merge_attrs(self._head, attrs)
+                self._mode = "head"
+                self._set_stack([self.root, self._html, self._head])
+            return
+        if t == "body":
+            self._merge_attrs(self._body, attrs)
+            self._ensure_body()
+            return
+        if self._mode in ("initial", "head") and t in _HTML5_HEAD_TAGS:
+            if self._mode == "initial":
+                self._mode = "head"
+                self._set_stack([self.root, self._html, self._head])
+            elem = self._new_child(self._stack[-1], t, attrs)
+            if t not in _HTML5_VOID_TAGS:
+                self._push_stack(elem)
+            return
+        if self._mode == "head":
+            self._mode = "after_head"
+            self._set_stack([self.root, self._html])
+        if self._mode == "after_head" and t in _HTML5_HEAD_TAGS:
+            elem = self._new_child(self._head, t, attrs)
+            if t not in _HTML5_VOID_TAGS:
+                self._push_stack(elem)
+            return
+        self._ensure_body()
+        if t in _HTML5_P_CLOSERS and t != "table":
+            self._close_p_if_in_button_scope()
+        if t in _HTML5_BODY_HEADINGS and self._stack[-1].tag in _HTML5_BODY_HEADINGS:
+            self._pop_stack()
+        elif t in ("li", "dd", "dt"):
+            same = ("li",) if t == "li" else ("dd", "dt")
+            for i in range(len(self._stack) - 1, 0, -1):
+                cur = self._stack[i].tag
+                if cur in same:
+                    self._trunc_stack(i)
+                    break
+                if cur in _HTML5_SPECIAL_END_STOP and cur not in ("address", "div", "p"):
+                    break
+        elif t in ("td", "th"):
+            self._clear_to(frozenset({"tr", "tbody", "thead", "tfoot", "table", "template", "html"}))
+            if self._stack[-1].tag == "table":
+                self._push_stack(self._new_child(self._stack[-1], "tbody", []))
+            if self._stack[-1].tag in ("tbody", "thead", "tfoot"):
+                self._push_stack(self._new_child(self._stack[-1], "tr", []))
+        elif t == "tr":
+            self._clear_to(frozenset({"tbody", "thead", "tfoot", "table", "template", "html"}))
+            if self._stack[-1].tag == "table":
+                self._push_stack(self._new_child(self._stack[-1], "tbody", []))
+        elif t in ("tbody", "thead", "tfoot"):
+            self._clear_to(frozenset({"table", "template", "html"}))
+        elif t == "a":
+            if self._afe_find_last("a") >= 0:
+                self._adoption_agency("a")
+                idx = self._afe_find_last("a")
+                if idx >= 0:
+                    entry = self._afe.pop(idx)
+                    if entry is not None and id(entry[2]) in self._stack_ids:
+                        self._remove_from_stack(entry[2])
+        if t in _HTML5_FORMATTING_TAGS or t in _HTML5_INLINE_RECONSTRUCT:
+            self._reconstruct_afe()
+        elem = self._new_child(self._stack[-1], t, attrs)
+        if t not in _HTML5_VOID_TAGS:
+            self._push_stack(elem)
+            if t in _HTML5_PRE_STRIP_NEWLINE:
+                self._skip_next_newline = True
+            if t in _HTML5_FORMATTING_TAGS:
+                self._push_afe(t, attrs, elem)
+            elif t in _HTML5_AFE_MARKERS:
+                self._afe.append(None)
+
+    def _handle_html5_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        self._skip_next_newline = False
+        assert self._html is not None and self._head is not None and self._body is not None
+        if t == "head":
+            if self._mode == "head":
+                self._mode = "after_head"
+                self._set_stack([self.root, self._html])
+            return
+        if t in ("body", "html"):
+            return
+        if t in _HTML5_RAW_HEAD_CONTENT and self._mode == "head":
+            for i in range(len(self._stack) - 1, 1, -1):
+                if self._stack[i].tag == t:
+                    self._trunc_stack(i)
+                    break
+            return
+        if self._mode != "body":
+            self._ensure_body()
+        if t == "br":
+            self._reconstruct_afe()
+            self._new_child(self._stack[-1], "br", [])
+            return
+        if t == "p":
+            if self._in_scope("p", _HTML5_BUTTON_SCOPE) < 0:
+                self._new_child(self._stack[-1], "p", [])
+            else:
+                self._close_p_if_in_button_scope()
+            return
+        if t in _HTML5_FORMATTING_TAGS:
+            self._adoption_agency(t)
+            return
+        if t in _HTML5_BODY_HEADINGS:
+            idx = self._in_scope(_HTML5_BODY_HEADINGS)
+            if idx >= 0:
+                self._trunc_stack(idx)
+            return
+        if t in ("table", "tr", "tbody", "thead", "tfoot"):
+            idx = self._in_scope(t, frozenset({"table", "template", "html"}))
+            if idx >= 0:
+                self._close_from(idx)
+            return
+        if t in _HTML5_AFE_MARKERS:
+            idx = self._in_scope(t)
+            if idx >= 0:
+                markers = sum(1 for e in self._stack[idx:] if e.tag in _HTML5_AFE_MARKERS)
+                self._trunc_stack(idx)
+                for _ in range(markers):
+                    while self._afe and self._afe.pop() is not None:
+                        pass
+            return
+        if t == "li":
+            idx = self._in_scope("li", _HTML5_LIST_SCOPE)
+            if idx >= 0:
+                self._trunc_stack(idx)
+            return
+        if t in _HTML5_SCOPE_END_TAGS:
+            idx = self._in_scope(t)
+            if idx >= 0:
+                self._trunc_stack(idx)
+            return
+        for i in range(len(self._stack) - 1, 0, -1):
+            cur = self._stack[i].tag
+            if cur == t:
+                self._trunc_stack(i)
+                break
+            if cur in _HTML5_SPECIAL_END_STOP:
+                break
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._browser_html:
+            self._handle_html5_starttag(tag, attrs)
+            return
         elem = self._add_elem(tag, attrs)
         if elem.tag not in _VOID_TAGS:
-            self._stack.append(elem)
+            self._push_stack(elem)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._browser_html:
+            # In HTML5 text/html parsing, trailing '/' on non-void tags is ignored.
+            self._handle_html5_starttag(tag, attrs)
+            return
         self._add_elem(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
+        if self._browser_html:
+            self._handle_html5_endtag(tag)
+            return
         t = _local_name(tag)
         for i in range(len(self._stack) - 1, 0, -1):
             if self._stack[i].tag == t:
-                del self._stack[i:]
+                self._trunc_stack(i)
                 break
 
     def handle_data(self, data: str) -> None:
         if not data:
             return
-        parent = self._stack[-1]
+        if self._browser_html:
+            if "\x00" in data:
+                data = data.replace("\x00", "")
+            if self._skip_next_newline:
+                self._skip_next_newline = False
+                if data.startswith("\n"):
+                    data = data[1:]
+                    if not data:
+                        return
+            if self._mode == "head" and self._stack[-1].tag in _HTML5_RAW_HEAD_CONTENT:
+                parent = self._stack[-1]
+            elif self._mode != "body":
+                if not data.strip():
+                    return
+                self._ensure_body()
+                self._reconstruct_afe()
+                parent = self._stack[-1]
+            else:
+                self._reconstruct_afe()
+                parent = self._stack[-1]
+        else:
+            parent = self._stack[-1]
         if parent.children and isinstance(parent.children[-1], _DomText):
             parent.children[-1].text += data
         else:
@@ -748,7 +1249,11 @@ class _ChapterParser(HTMLParser):
     def _record(self, node: _DomText | None, raw_off: int, pos: tuple[int, int]) -> None:
         if node is None:
             return
-        arr = self.text_to_pos.setdefault(id(node), [pos] * len(node.text))
+        nid = id(node)
+        arr = self.text_to_pos.get(nid)
+        if arr is None:
+            arr = [pos] * len(node.text)
+            self.text_to_pos[nid] = arr
         arr[raw_off] = pos
 
     def _flush(self) -> None:
@@ -925,7 +1430,7 @@ def _is_abbrev_no_split(text: str, dot_index: int, next_idx: int) -> bool:
     if low in _GEO_DOTTED:
         if nxt_char.islower() or nxt_char.isdigit() or nxt_char in ",;:":
             return True
-        nxt_word_m = re.match(r"[A-Za-z]+", text[next_idx:])
+        nxt_word_m = _WORD_PREFIX_RE.match(text, next_idx)
         if nxt_word_m and nxt_word_m.group(0).lower() not in _SENTENCE_STARTERS:
             return True
         return False
@@ -972,11 +1477,11 @@ def split_sentences(text: str) -> list[tuple[int, int, str]]:
                 is_ellipsis = True
                 while punct_end + 1 < n and text[punct_end + 1] == ".":
                     punct_end += 1
-            elif re.match(r"\.\s+\.\s+\.", text[i:]):
+            elif _SPACED_ELLIPSIS_RE.match(text, i):
                 is_ellipsis = True
-                m = re.match(r"\.(?:\s+\.){2,}", text[i:])
+                m = _SPACED_ELLIPSIS_FULL_RE.match(text, i)
                 if m:
-                    punct_end = i + m.end() - 1
+                    punct_end = m.end() - 1
         else:
             # Collapse "?!", "!!", "!?"
             while punct_end + 1 < n and text[punct_end + 1] in "!?":
@@ -1225,6 +1730,46 @@ def _collect_skip_fragments(
     return nav_titles, landmark_reasons, guide_reasons, skip_frags
 
 
+def _check_encryption(
+    archive: _SafeArchive,
+    limits: EpubLimits,
+    manifest: dict[str, _ManifestItem],
+) -> None:
+    """Refuse EPUBs whose ``META-INF/encryption.xml`` encrypts content documents (font obfuscation is allowed)."""
+    if not archive.has("META-INF/encryption.xml"):
+        return
+    enc_root = _safe_parse_xml(archive.read("META-INF/encryption.xml"), limits, label="META-INF/encryption.xml")
+    media_by_path = {item.path: item.media_type for item in manifest.values()}
+    for node in enc_root.iter_nodes():
+        if node.local != "encrypteddata":
+            continue
+        algo = ""
+        uris: list[str] = []
+        for sub in node.iter_nodes():
+            if sub.local == "encryptionmethod":
+                algo = sub.attrs.get("Algorithm", "").strip()
+            elif sub.local == "cipherreference":
+                uri = sub.attrs.get("URI", "").strip()
+                if uri:
+                    uris.append(uri)
+        for uri in uris:
+            try:
+                norm_path = _validate_zip_path(urllib.parse.unquote(uri.split("#", 1)[0]))
+            except EpubError as exc:
+                raise EpubDrmError(f"EPUB encryption.xml references invalid path: {uri!r}") from exc
+            mt = media_by_path.get(norm_path, "")
+            is_font_obfuscation = algo in _FONT_OBFUSCATION_ALGORITHMS and (
+                mt in _FONT_MEDIA_TYPES
+                or (not mt and norm_path.lower().endswith((".ttf", ".otf", ".woff", ".woff2")))
+            )
+            if is_font_obfuscation:
+                continue
+            if mt in _XHTML_MEDIA_TYPES or norm_path.lower().endswith((".xhtml", ".html", ".htm", ".xml")):
+                raise EpubDrmError(f"EPUB is DRM-protected (encrypted content document {norm_path!r}); refusing to open")
+            if algo not in _FONT_OBFUSCATION_ALGORITHMS:
+                raise EpubDrmError(f"EPUB is DRM-protected (encrypted entry {norm_path!r}); refusing to open")
+
+
 def _read_spine_context(
     path: str | Path,
     *,
@@ -1236,6 +1781,7 @@ def _read_spine_context(
         opf_path = _find_opf_path(archive, eff)
         opf_root = _safe_parse_xml(archive.read(opf_path), eff, label=opf_path)
         manifest, spine_refs, _ = _parse_manifest_spine(opf_root, opf_path)
+        _check_encryption(archive, eff, manifest)
         if not spine_refs:
             raise EpubError("OPF spine is empty")
         _, _, _, skip_ids_by_path = _collect_skip_fragments(archive, opf_root, opf_path, manifest)
@@ -1286,6 +1832,7 @@ def read_epub(path: str | Path, *, limits: EpubLimits = EpubLimits(), include_sk
         identifier = ""
         cover_meta_id = ""
         manifest, spine_refs, spine_toc_id = _parse_manifest_spine(opf_root, opf_path)
+        _check_encryption(archive, limits, manifest)
 
         for child in opf_root.children:
             if child.local == "metadata":
@@ -1346,6 +1893,7 @@ def read_epub(path: str | Path, *, limits: EpubLimits = EpubLimits(), include_sk
             parser = _ChapterParser(
                 skip_ids=skip_ids_by_path.get(item.path),
                 include_skipped=include_skipped,
+                limits=limits,
             )
             parser.feed(raw_html)
             parser.close()

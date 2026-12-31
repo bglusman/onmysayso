@@ -12,13 +12,13 @@ from household_admin.core import at_home
 from household_admin.engine import Context
 from household_admin.operations import registry
 from household_admin.operations.common import STR
-from household_admin.shapes import flag, listing, number, thing
+from household_admin.shapes import flag, listing, maybe, number, thing
 from household_admin.store import Draft, satellite_config
 from household_admin.words import host_of, satellite_name
 
 _WAY = thing({"what": STR, "to": STR, "outside": flag(), "why": STR})
 _WHO = thing({"who": STR, "says": STR, "model": STR, "outside": flag(), "kept": STR})
-_KEPT = thing({"id": STR, "title": STR, "says": STR, "bytes": number(), "can_delete": flag(), "why_not": STR})
+_KEPT = thing({"id": STR, "title": STR, "says": STR, "bytes": maybe(number()), "can_delete": flag(), "why_not": STR})
 
 
 def _at(url: str) -> str:
