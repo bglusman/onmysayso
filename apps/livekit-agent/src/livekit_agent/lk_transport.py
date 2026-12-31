@@ -51,6 +51,7 @@ class LiveKitTransport(Transport):
         self._bg_buf = bytearray()
         self._bg_task: asyncio.Task[None] | None = None
         self._voice_active = False
+        self._draining = 0  # how many wait for the end of a reply
 
     async def join(self) -> None:
         self._source = self._audio_source(self._rate, 1)
@@ -122,7 +123,8 @@ class LiveKitTransport(Transport):
         step = self._rate * FRAME_MS // 1000 * 2
         while self._bg_buf and (src := self._source) is not None:
             # Little in advance, or a reply would wait behind it; and none before a reply has been heard to its end (``drain``).
-            if src.queued_duration > (0.0 if self._voice_active else STREAM_AHEAD_S) or not self._sounding.is_set():
+            # While ``drain`` waits for an empty queue nothing is added, or the two race and the reply may never end.
+            if self._draining or src.queued_duration > (0.0 if self._voice_active else STREAM_AHEAD_S) or not self._sounding.is_set():
                 await asyncio.sleep(FRAME_MS / 1000)
                 continue
             chunk = bytes(self._bg_buf[:step]).ljust(step, b"\0")
@@ -153,7 +155,11 @@ class LiveKitTransport(Transport):
     async def drain(self) -> None:
         while (src := self._source) is not None:
             await self._sounding.wait()
-            await src.wait_for_playout()  # also returns when ``hold`` takes the queue back
+            self._draining += 1
+            try:
+                await src.wait_for_playout()  # also returns when ``hold`` takes the queue back
+            finally:
+                self._draining -= 1
             if self._sounding.is_set():
                 self._voice_active = False
                 return
