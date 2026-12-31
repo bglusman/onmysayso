@@ -9,7 +9,7 @@ from typing import Any
 from household_admin.core import at_home
 from household_admin.destinations import SERVICES, Destination, key_words
 from household_admin.engine import Context
-from household_admin.files import hide_text, read_env, set_env
+from household_admin.files import hide_text, read_env, read_json, set_env, write_atomic
 from household_admin.operations import registry
 from household_admin.operations.common import ADDRESS, KEY_NAME, SATELLITE, STR, plain_address, say_satellite, section
 from household_admin.registry import Restart, Right
@@ -161,6 +161,18 @@ def set_speech(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     return f"Change the speech servers of {say_satellite(draft, args['satellite'])}"
 
 
+def _update_deleted_keys(ctx: Context, *, add: str | None = None, remove: str | None = None) -> None:
+    path = ctx.ws.admin / "deleted-keys.json"
+    current = read_json(path, [])
+    names = {str(x) for x in current if isinstance(x, str)} if isinstance(current, list) else set()
+    if add:
+        names.add(add)
+    if remove:
+        names.discard(remove)
+    import json as _json
+    write_atomic(path, _json.dumps(sorted(names), indent=1) + "\n", mode=0o600)
+
+
 @registry.act("models.set_key", "Stores a key for one service. It goes to that service where it is now, and nowhere else. It is never shown again.", needs=("name", "value"), takes={
     "name": KEY_NAME, "value": text("the key itself", longest=4096), "service": choice(*SERVICES, what="what the key opens; may be left out for a key that is known")}, gives=thing({"name": STR, "set": flag(), "service": STR}),
     right=Right.OWNER, restart=Restart.CORE, page_only="A key must not pass through a model or an app.")
@@ -175,6 +187,7 @@ def set_key(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         if used := {d.kind for d in there if name in d.keys} - {kind}:
             raise Refused(f"{name} is in use for {service_words(used)}.", hint="Give the new key a name of its own.")
         set_env(ctx.ws.secrets_path, name, args["value"].strip())
+        _update_deleted_keys(ctx, remove=name)
         ctx.ws.keys.typed(name, kind, there)
         ctx.ws.note_change("models.set_key", f"Set the key {name}, for {service_words([kind])}", by=ctx.caller.name, restart={"core": True, "satellites": []})
     return {"name": name, "set": True, "service": kind}
@@ -213,6 +226,7 @@ def remove_key(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         if needed and args["name"] not in ctx.ws._environ:
             raise Refused(f"The settings still name {args['name']}, and the core would not start without it.", hint="Choose another model or key name first.")
         set_env(ctx.ws.secrets_path, args["name"], None)
+        _update_deleted_keys(ctx, add=args["name"])
         ctx.ws.keys.forget(args["name"])
         ctx.ws.note_change("models.remove_key", f"Take the key {args['name']} away", by=ctx.caller.name, restart={"core": True, "satellites": []})
     return {"name": args["name"], "set": False}

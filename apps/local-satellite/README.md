@@ -31,6 +31,8 @@ Only the config file changes this. Asking it to listen all the time does nothing
 
 ## First try
 
+On Linux first: `sudo apt install libportaudio2 bzip2`.
+
 1. **Models** (once, about 18 MB, both Apache-2.0 or MIT). The satellite looks in `~/.local/share/onmysayso/models` unless `[listening] models_dir`
    says otherwise:
    ```
@@ -44,6 +46,12 @@ Only the config file changes this. Asking it to listen all the time does nothing
    ```
    security add-generic-password -s onmysayso-satellite -a "$USER" -w
    printf %s "$(security find-generic-password -s onmysayso-satellite -w)" | shasum -a 256 | awk '{print $1}'
+   ```
+   Linux has no Keychain: keep the token in a file that only you can read, and put its hash into the next step.
+   ```sh
+   mkdir -p ~/.config
+   (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > ~/.config/onmysayso-satellite.token)
+   sha256sum < ~/.config/onmysayso-satellite.token
    ```
 3. **Tell the core about the device.** Add this to `devices` in the core's config file and restart the core. It is a gateway entry
    because that is how a voice client says who is speaking; it lists one account, so this device can never speak for anyone else.
@@ -63,8 +71,15 @@ Only the config file changes this. Asking it to listen all the time does nothing
      -L 18765:127.0.0.1:18765 -L 10300:<stt address>:10300 -L 10210:<tts address>:10210 <user>@<host>
    ```
 6. **Check, then talk.** `check` neither listens nor makes a sound.
-   ```
+   On macOS:
+   ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="$(security find-generic-password -s onmysayso-satellite -w)"
+   uv run local-satellite check
+   uv run local-satellite run
+   ```
+   On Linux:
+   ```sh
+   export ONMYSAYSO_SATELLITE_TOKEN="$(cat ~/.config/onmysayso-satellite.token)"
    uv run local-satellite check
    uv run local-satellite run
    ```

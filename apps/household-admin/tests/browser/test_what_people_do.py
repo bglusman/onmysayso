@@ -42,17 +42,31 @@ def program(folder: Path, port: int, out: Path, *more: str) -> Iterator[Callable
             assert runs.wait(20) == 0
 
 
+def one_time_code(folder: Path, *more: str) -> tuple[str, str]:
+    """What somebody gets in a shell on the computer it runs on: the code, and the address to open."""
+    said = subprocess.run([sys.executable, "-m", "household_admin", "code", "--folder", str(folder), *more], capture_output=True, text=True, timeout=40, check=False)
+    assert said.returncode == 0, said.stderr
+    return re.findall(r"One-time code: (\S+)", said.stdout)[0], re.findall(r"Open: (\S+)", said.stdout)[0]
+
+
 # ------------------------------------------------------------------ getting in
 
 @pytest.mark.everywhere
 @pytest.mark.no_trace
 def test_the_first_start_and_a_forgotten_password(visit: Visit, tmp_path: Path) -> None:
-    folder, port, code = household(tmp_path), closed_port(), r"One-time code: (\S+)"
+    folder, port = household(tmp_path), closed_port()
     me = visit(f"http://127.0.0.1:{port}")
     with program(folder, port, tmp_path / "terminal-1") as terminal:
-        first = terminal(code)
-        me.come("/#code=" + first)
+        command = terminal(r"To pair, run in a shell on this computer:\s+(household-admin code .*)")
+        first, address = one_time_code(folder)
+        assert address == f"{me.address}/#code={first}" and first not in (tmp_path / "terminal-1").read_text()  # whoever reads the log is not let in
+        me.come("/")
+        expect(me.page.get_by_role("heading", name="Open the one-time code on the computer it runs on")).to_be_visible()
+        expect(me.page.locator("main code")).to_have_text(command)
         fields = me.page.locator("input[type=password]")
+        expect(fields).to_have_count(0)
+        assert first not in me.page.content()
+        me.page.goto(address)  # in the same tab, where the entrance is open already
         expect(fields).to_have_count(2)
         assert "code" not in me.page.url and first.lower() not in me.page.url.lower(), "the one-time code stayed in the address"
         fields.nth(0).fill(PASSWORD)
@@ -64,9 +78,14 @@ def test_the_first_start_and_a_forgotten_password(visit: Visit, tmp_path: Path) 
         expect(me.page.locator("nav").first).to_be_visible()
         assert PASSWORD not in "".join(p.read_text() for p in (folder / "admin").glob("*.json"))
     with program(folder, port, tmp_path / "terminal-2", "--reset-password") as terminal:
-        new = terminal(code)
+        terminal("To pair")
+        old = one_time_code(folder)[0]
+        new, address = one_time_code(folder, "--new")
+        assert len({first, old, new}) == 3
         me.page.reload()
-        me.page.get_by_label("One-time code").fill("ABCD-EFGH")
+        expect(me.page.locator("main code")).to_have_text(command)
+        me.page.goto(address)
+        me.page.get_by_label("One-time code").fill(old)
         for f in (0, 1):
             fields.nth(f).fill("quite another password")
         me.button("Set the password").click()
@@ -326,7 +345,7 @@ def test_a_key_is_never_shown_again(house: House, visit: Visit, caplog: pytest.L
     expect(field).to_have_attribute("type", "password")
     field.fill(secret)
     me.sheet.get_by_role("button", name="Store it").click()
-    me.told("The key is set")
+    me.told("The key is saved as a draft")
     assert secret in (house.folder / "secrets.env").read_text()
     texts = list[str]()
     for path in (*SCREENS.values(), "/settings/file", "/rooms/kitchen-speaker"):
@@ -467,3 +486,47 @@ def test_a_page_of_somebody_else_reads_and_changes_nothing(house: House, visit: 
 
 def starts_like(house: House, tmp_path: Path) -> None:
     starts(house, tmp_path)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ saved is not yet in use
+
+@pytest.mark.everywhere
+@pytest.mark.parametrize("size", [PHONE, DESKTOP], ids=["phone", "desktop"])
+def test_every_screen_says_that_a_change_is_not_in_use_until_it_is(house: House, visit: Visit, size: tuple[int, int]) -> None:
+    me = visit(house.address, size=size).come("/settings", house.key())
+    line = me.page.locator(".draft-banner")
+    expect(me.page.get_by_text(re.compile("^In use since"))).to_be_visible()
+    expect(line).to_be_hidden()
+    me.key("games").click()
+    me.agree()
+    expect(line).to_be_visible()
+    expect(me.page.locator("main h1")).to_have_text("Saved here, not in use yet.")
+    for path in (*SCREENS.values(), "/people/Theo", "/rooms/new", "/settings/file"):
+        me.go(path)
+        expect(line).to_be_visible()
+        expect(line).to_contain_text("Saved here, not in use yet. To use it, run this on the machine: sudo onmysayso-admin-apply")
+        box, main, wide = line.bounding_box(), me.page.locator("main").bounding_box(), me.page.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+        assert box and main and wide[0] <= wide[1]
+        assert (box["x"], box["width"]) == (main["x"], main["width"]) and abs(box["y"] + box["height"] - main["y"]) <= 1  # right above the screen, and as wide as it
+    expect(line.get_by_role("button")).to_have_count(0)  # a person types it: a page that was taken over could copy another one
+    me.go("/settings")
+    house.apply(restarted=False)
+    expect(line).to_be_hidden(timeout=30000)  # it was applied in a terminal, and the open page finds out by itself
+    expect(me.page.locator("main h1")).to_have_text("Applied. Waiting for the assistant to restart.")
+    house.core_started = ("made-up", house.applied + 1)
+    expect(me.page.get_by_text(re.compile("^In use since"))).to_be_visible(timeout=30000)
+    me.go("/people")
+    expect(line).to_be_hidden()
+
+
+def test_the_line_about_a_draft_is_read_out_once(house: House, visit: Visit) -> None:
+    me = visit(house.address).come("/", house.key())
+    me.page.evaluate("""() => { window.heard = 0; new MutationObserver((all) => { window.heard += all.length; }).observe(document.querySelector('.draft-banner'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] }); }""")
+    house.elsewhere("settings.set_basics", longest_wait_s=21)
+    line = me.page.locator(".draft-banner")
+    expect(line).to_be_visible()
+    heard = me.page.evaluate("window.heard")
+    for path in ("/people", "/rooms", "/settings", "/"):
+        me.go(path)
+        expect(line).to_be_visible()
+    assert me.page.evaluate("window.heard") == heard > 0

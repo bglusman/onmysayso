@@ -452,6 +452,7 @@ def test_every_committed_manifest_builds_an_install_plan_with_every_placeholder_
     from onmysayso_infra.site import load_site
     manifests = load_manifests(PATHS)
     given = {"core": 'commit = "' + "a" * 40 + '"\nllm_url = "http://192.0.2.20:8080"\nllm_model = "m"\n',
+             "household-admin": 'commit = "' + "a" * 40 + '"\n',
              "atom-echo-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.31"\n',
              "voice-pe-firmware": 'commit = "' + "a" * 40 + '"\ndevice_address = "192.0.2.30"\n',
              "esphome-satellite": 'commit = "' + "a" * 40 + '"\n',
@@ -660,7 +661,7 @@ def test_undoing_a_new_address_leaves_the_homeserver_as_it_was(tmp_path, refused
     assert not m.change("127.0.0.1", "one").failed and m.running == "127.0.0.1"
     m.running, m.refused = m.running if ran else "", refused
     result = m.change("192.0.2.7", "two")
-    assert bool(result.failed) == bool(refused) and ("Undo the whole run" in result.why) == bool(refused)
+    assert bool(result.failed) == bool(refused) and ("only the unit file was put back" in result.why and "still there" in result.why) == bool(refused)
     attention = m.undo("two")[1]
     assert m.running == ("127.0.0.1" if ran else "") and '"127.0.0.1"' in m.config.read_text()
     assert attention == ([result.failed] if refused else []) and m.journal.to_restart("two") == []
@@ -1154,3 +1155,11 @@ def test_household_takes_a_local_decision_key_only_with_a_site_endpoint(tmp_path
     res, _ = _run_merge(tmp_path, cfg, envf, applied, decisions_local_api_key_env="LOCAL_KEY")
     assert res.returncode != 0 and "household.json" in res.stdout + res.stderr
     assert cfg.read_text() == before
+
+
+def test_a_service_of_this_repository_has_a_home_of_its_own():
+    """Under DynamicUser, Python finds no home directory on a system without nss-systemd (Debian 12), and the core stopped at its start."""
+    ours = [p for p in (ROOT / "deploy").glob("*/*.service.tmpl") if "${app_dir}/.venv" in p.read_text() and "DynamicUser=yes" in p.read_text()]
+    assert {p.parent.name for p in ours} == {"core", "esphome-satellite"}
+    for p in ours:
+        assert "\nEnvironment=HOME=${state_dir}\n" in p.read_text(), p

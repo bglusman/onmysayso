@@ -103,7 +103,7 @@ function remember(state) {
  * Over plain http a browser opens six connections to one address, for all its tabs together, and an open stream uses one up. So only a page
  * that is looked at has one: it ends when the page is left or hidden, and when the page comes back it starts again, with one look at what
  * changed meanwhile. */
-export function listen({ change, beat, bye }) {
+export function listen({ change, apply, beat, bye }) {
   let source = null;
   const end = () => { source?.close(); source = null; };
   const begin = () => {
@@ -111,6 +111,7 @@ export function listen({ change, beat, bye }) {
     const mine = new EventSource("/api/v1/events");
     source = mine;
     mine.addEventListener("change", (e) => change(JSON.parse(e.data)));
+    mine.addEventListener("apply", () => apply());
     mine.addEventListener("beat", () => beat());
     mine.addEventListener("bye", () => { stop(); bye(); });
     mine.onopen = here;

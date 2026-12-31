@@ -32,7 +32,7 @@ function setKey({ name, service }) {
     const args = { name: which.value.trim(), value: value.value.trim(), ...(service === "" && opens.value ? { service: opens.value } : {}) };
     value.value = "";
     box.close();
-    await change("models.set_key", args, { ask: false, done: "The key is set. It counts after a restart of the assistant." });
+    await change("models.set_key", args, { ask: false, done: "The key is saved as a draft. It is not in use yet: apply it under Settings, then restart the assistant." });
   }, "Store it"));
   (name ? value : which).focus();
 }

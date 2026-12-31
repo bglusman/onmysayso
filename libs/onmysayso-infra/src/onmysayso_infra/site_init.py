@@ -4,6 +4,7 @@ a channel (how people talk to it) is opt-in; with no model endpoint given, the l
 from __future__ import annotations
 
 import os
+import platform
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,16 @@ _URL = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?")
 
 class InitError(ValueError):
     pass
+
+
+def small_model_problem() -> str:
+    """Why the ready-made llama.cpp of `deploy/llama-server` cannot run on this computer, or "". Known before anything is downloaded."""
+    name, version = platform.libc_ver()
+    numbers = [int(n) for n in version.split(".")[:2] if n.isdigit()]
+    if platform.machine() not in ("aarch64", "arm64") or name != "glibc" or not numbers or numbers >= [2, 38]:
+        return ""
+    return ("the small model does not run on this computer: on a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer. Take a model "
+            "server that does run, such as Ollama (https://ollama.com/download), and give its address and model here")
 
 
 def _q(value: str) -> str:
@@ -48,7 +59,7 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
         lines += [f"address = {_q(address)}", f"user = {_q(user or 'root')}"]
         if identity_file:
             lines.append(f"identity_file = {_q(identity_file)}")
-    comps = ["core"] + (["wyoming-faster-whisper", "wyoming-piper"]) + (["llama-server"] if local_model else [])
+    comps = ["core", "household-admin"] + (["wyoming-faster-whisper", "wyoming-piper"]) + (["llama-server"] if local_model else [])
     for ch in channels:
         comps += CHANNELS[ch]
     for cid in comps:
@@ -57,6 +68,8 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
             lines += ["[components.core.config]", f"commit = {_q(commit)}",
                       *(["turn_deadline_s = 60   # the small model is slow, most of all on the first question"] if local_model else []),
                       f"llm_url = {_q(llm_url or 'http://127.0.0.1:18090')}", f"llm_model = {_q(llm_model or 'qwen3.5-0.8b')}"]
+        if cid == "household-admin":
+            lines += ["[components.household-admin.config]", f"commit = {_q(commit)}"]
         if cid == "livekit-sfu":
             lines += ["[components.livekit-sfu.config]", 'node_ip = "CHANGE-ME"   # the LAN address other devices reach this host on (not 127.0.0.1)']
         if cid == "matrix-homeserver":
@@ -64,7 +77,7 @@ def render(*, host: str, transport: str, address: str, user: str, identity_file:
     return "\n".join(lines) + "\n"
 
 
-def run_init(answers: dict[str, str], out: Path, ask: Callable[[str, str], str], *, force: bool = False) -> str:
+def run_init(answers: dict[str, str], out: Path, ask: Callable[[str, str], str], *, force: bool = False, checked_out: str = "") -> str:
     """Fill missing answers by asking (each question has a default and a one-line why), then write `out` (0600)."""
     if out.exists() and not force:
         raise InitError(f"{out} exists; choose another --out or pass --force")
@@ -74,14 +87,16 @@ def run_init(answers: dict[str, str], out: Path, ask: Callable[[str, str], str],
         if key not in a:   # ask only for what is missing
             a[key] = ask(question, default)
 
-    need("transport", "Where will the Librarian run: on this computer (local) or on another one reached over ssh (ssh)?", "local")
+    need("transport", "Where will the assistant run: on this computer (local) or on another one reached over ssh (ssh)?", "local")
     if a["transport"] == "ssh":
         need("address", "What is that computer's address?", "")
         need("user", "Which user should the installer log in as?", "root")
         need("identity_file", "Path of the ssh private key to use (the key itself is never read or stored)", "")
-    need("commit", "Which version to install (a full 40-character commit sha of the repository)?", "")
+    need("commit", "Which version to install? A full 40-character commit sha of this repository; empty takes the one that is checked out here", checked_out)
     need("llm_url", "Model server URL? Empty installs a small model on this computer: it needs no key, but it can take 30 seconds to answer on a small computer and "
          "often misunderstands. It is good for a first try. For daily use, give the address of a stronger one", "")
+    if not a["llm_url"] and a["transport"] == "local" and (why := small_model_problem()):
+        raise InitError(why)
     if a["llm_url"]:
         need("llm_model", "Model name at that server?", "")
     chans = a.get("channels")

@@ -40,6 +40,7 @@ KNOWN = "sayso_known"  # opens nothing: it only keeps strangers from using up th
 MAX_BODY = 1_000_000
 MOST_STREAMS = 20
 LOOK_EVERY_S = 1.0
+APPLIED_EVERY = 5  # looks: whether the draft is in use costs a little more to find out
 HEADERS = [
     (b"content-security-policy", b"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; "
                                  b"form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
@@ -74,9 +75,23 @@ class Reply:
 
 
 class AdminApp:
-    def __init__(self, engine: Engine, origins: frozenset[str]) -> None:
-        self.engine, self.origins = engine, origins
-        self.hosts = {urlsplit(o).netloc for o in origins}
+    def __init__(
+        self,
+        engine: Engine,
+        origins: frozenset[str],
+        *,
+        tls_self_signed: bool = False,
+        code_command: str = "",
+    ) -> None:
+        self.engine = engine
+        self.origins = frozenset(o.lower() for o in origins)
+        self.hosts = {urlsplit(o).netloc.lower() for o in self.origins}
+        http_hosts = {urlsplit(o).netloc.lower() for o in self.origins if o.startswith("http://")}
+        https_hosts = {urlsplit(o).netloc.lower() for o in self.origins if o.startswith("https://")}
+        if overlap := sorted(http_hosts & https_hosts):
+            log.warning("origins list both http and https for %s; refusing to drop Secure silently", ", ".join(overlap))
+        self.tls_self_signed = tls_self_signed
+        self.code_command = code_command
         self.mcp = McpServer(engine)
         self.routes: dict[tuple[str, str], Operation] = {(o.method, o.path): o for o in engine.registry.all()}
         self.files = _static_files()
@@ -124,21 +139,23 @@ class AdminApp:
 
     def _read(self, scope: Scope) -> Request:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        if headers.get("host", "") not in self.hosts:
+        host = headers.get("host", "").lower()
+        if host not in self.hosts:
             raise Refused("This name is not one this program answers to. Start it with --allow-origin for another name.", code="wrong_host", status=421)
         origin = headers.get("origin")
-        if (origin is not None and origin not in self.origins) or (scope["path"].startswith("/api/") and headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")):
+        if (origin is not None and origin.lower() not in self.origins) or (scope["path"].startswith("/api/") and headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")):
             raise Refused("This came from another page.", code="wrong_origin", status=403)
         cookies = SimpleCookie()
         try:
             cookies.load(headers.get("cookie", ""))
         except CookieError:
             cookies = SimpleCookie()
-        found = cookies.get(f"__Host-{COOKIE}") or cookies.get(COOKIE)
-        mark = cookies.get(f"__Host-{KNOWN}") or cookies.get(KNOWN)
         client = scope.get("client") or ("unknown", 0)
-        # Behind a proxy that adds TLS the connection here is plain; the name it was asked by says what the browser sees.
-        secure = scope.get("scheme") == "https" or (f"https://{headers['host']}" in self.origins and f"http://{headers['host']}" not in self.origins)
+        # Behind a proxy that adds TLS the connection here is plain; the origin list says what the browser sees.
+        secure = scope.get("scheme") == "https" or (f"https://{host}" in self.origins and f"http://{host}" not in self.origins)
+        # Never accept __Host- cookie values over plain HTTP.
+        found = (cookies.get(f"__Host-{COOKIE}") or cookies.get(COOKIE)) if secure else cookies.get(COOKIE)
+        mark = (cookies.get(f"__Host-{KNOWN}") or cookies.get(KNOWN)) if secure else cookies.get(KNOWN)
         return Request(scope["method"], scope["path"], headers, parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True, max_num_fields=50),
                        str(client[0]), secure, found.value if found else "", mark.value if mark else "")
 
@@ -169,7 +186,7 @@ class AdminApp:
             if kind.lower() != "bearer" or not token:
                 raise Refused("Only a bearer token is understood here.", code="unknown_token", status=401)
             return self.engine.auth.bearer(token.strip(), request.address), None
-        session = self.engine.auth.session(request.cookie)
+        session = self.engine.auth.session(request.cookie, secure=request.secure)
         if session is None:
             return ANYBODY, None
         if request.method != "GET":
@@ -222,7 +239,7 @@ class AdminApp:
         auth = self.engine.auth
         match request.path.removeprefix("/api/v1/"):
             case "session":
-                return self._session_reply(auth.session(request.cookie))
+                return self._session_reply(auth.session(request.cookie, secure=request.secure), tls=request.secure)
             case "session/set-up" | "session/sign-in" as door:
                 if request.headers.get("origin") is None:
                     raise Refused("The password is typed on the page, nowhere else.", code="wrong_origin", status=403)
@@ -230,15 +247,15 @@ class AdminApp:
                 if not isinstance(password, str) or not isinstance(code, str):
                     raise Refused("Send the password as text.", code="bad_input", status=400)
                 if door == "session/set-up":
-                    key, session = await asyncio.to_thread(auth.set_up, code, password, request.address)
+                    key, session = await asyncio.to_thread(auth.set_up, code, password, request.address, secure=request.secure)
                 else:
-                    key, session = await asyncio.to_thread(auth.sign_in, password, request.address, request.mark)
+                    key, session = await asyncio.to_thread(auth.sign_in, password, request.address, request.mark, secure=request.secure)
                 marks = [] if auth.knows(request.mark) else [(b"set-cookie", self._cookie(request, auth.remember(), KNOWN, "; Max-Age=31536000").encode())]
-                return self._session_reply(session, [(b"set-cookie", self._cookie(request, key).encode()), *marks])
+                return self._session_reply(session, [(b"set-cookie", self._cookie(request, key).encode()), *marks], tls=request.secure)
             case "session/sign-out":
                 self._who(request)
                 auth.sign_out(request.cookie)
-                return self._session_reply(None, [(b"set-cookie", self._cookie(request, "").encode())])
+                return self._session_reply(None, [(b"set-cookie", self._cookie(request, "").encode())], tls=request.secure)
             case "openapi.json":
                 self._signed_in(request)
                 return Reply(200, openapi(self.engine.registry))
@@ -257,12 +274,23 @@ class AdminApp:
             raise Refused("Sign in first.", code="sign_in", status=401)
         return caller
 
-    def _session_reply(self, session: Session | None, headers: list[tuple[bytes, bytes]] | None = None) -> Reply:
-        body = {"set_up": self.engine.auth.is_set_up, "signed_in": session is not None, "demo": self.engine.live.demo, "csrf": session.csrf if session else ""}
+    def _session_reply(self, session: Session | None, headers: list[tuple[bytes, bytes]] | None = None, *, tls: bool = False) -> Reply:
+        set_up = self.engine.auth.is_set_up
+        body = {
+            "set_up": set_up,
+            "signed_in": session is not None,
+            "demo": self.engine.live.demo,
+            "csrf": session.csrf if session else "",
+            "tls": tls,
+            "tls_self_signed": self.tls_self_signed,
+            "code_command": self.code_command if not set_up else "",
+        }
         return Reply(200, body, headers or [])
 
     @staticmethod
     def _cookie(request: Request, key: str, called: str = COOKIE, more: str = "") -> str:
+        # Over loopback plain HTTP, browsers reject Secure cookies and the __Host- prefix.
+        # On the home network TLS is required, so __Host- and Secure are always set there.
         name = f"__Host-{called}" if request.secure else called
         return f"{name}={key}; Path=/; HttpOnly; SameSite=Strict{'; Secure' if request.secure else ''}{more if key else '; Max-Age=0'}"
 
@@ -303,7 +331,7 @@ class AdminApp:
 
     def _still_in(self, request: Request, caller: Caller) -> bool:
         if caller.owner:
-            return self.engine.auth.session(request.cookie, touch=False) is not None
+            return self.engine.auth.session(request.cookie, touch=False, secure=request.secure) is not None
         return any(f"token:{t['id']}" == caller.id for t in self.engine.auth.tokens())
 
     @staticmethod
@@ -316,9 +344,16 @@ class AdminApp:
         a program on the same computer, or somebody with an editor."""
         ws, live = self.engine.ws, self.engine.live
         pulse, beat = ws.pulse(), live.beat()
+        applied, looks = "", 0
         while self._streams:
             await asyncio.sleep(LOOK_EVERY_S)
             try:
+                looks += 1
+                if looks % APPLIED_EVERY == 1:  # applied or started outside this program: no file of the page says so
+                    state = (await asyncio.to_thread(live.apply_status))["state"]
+                    if applied and state != applied:
+                        self._tell("apply", {})
+                    applied = state
                 now, tick = await asyncio.to_thread(lambda: (ws.pulse(), live.beat()))
                 if now != pulse:
                     latest = await asyncio.to_thread(ws.history, 1)

@@ -29,7 +29,19 @@ uv run household-admin --folder ~/my-household
 **Work on a copy first.** Changes count after a restart of the core or the satellite, which this app cannot do: it says what waits. A satellite
 reads its own file on its own computer, so carry a changed file over.
 
-To reach it from a phone, put a TLS proxy in front (`tailscale serve 8790`) and add `--allow-origin https://<that name>`, or give
+## Not there yet
+
+Applying settings directly from the web page is not there yet. The page only saves drafts in its own folder; **type** `sudo onmysayso-admin-apply` yourself on the machine (do not copy or paste it from the page, because a compromised page could offer another command) to review every difference, validate, apply, undo (`--undo`), or pull current `/etc/onmysayso` state into the page (`--refresh-page`).
+
+To reach it on your home network like Home Assistant (`https://sayso.local` and `https://onmysayso.local`), TLS is required:
+
+```
+uv run household-admin --folder ~/my-household --host 0.0.0.0 --auto-port --self-signed
+```
+
+Plain HTTP beyond loopback is refused (`--plain-lan` is rejected). On port 80, only a static HTTPS guide page is served (no session or cookies). Pass `--name <label>` to choose another `.local` name, or `--name off` to disable mDNS. Run `household-admin check` to see reachable names, addresses, port choices, and firewall status, and `household-admin code --folder ~/my-household` on the host to print the one-time pairing code (add `--new` to rotate it) and the SHA-256 certificate fingerprint. See [`SECURITY.md`](SECURITY.md) for details.
+
+To reach it from outside the home, put a TLS proxy in front (`tailscale serve 8790`) and add `--allow-origin https://<that name>`, or give
 `--host`, `--tls-cert` and `--tls-key`. Forgotten password: `--reset-password`, also while another copy runs: it ends every session there.
 
 ## Where it runs, and why

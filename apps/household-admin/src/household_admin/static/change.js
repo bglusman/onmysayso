@@ -34,7 +34,7 @@ function trouble(error, sent) {
 
 function restartWords(need, names) {
   const what = [...(need.core ? ["the assistant"] : []), ...need.satellites.map((s) => names[s] || s.replaceAll("-", " "))];
-  return what.length ? `It counts after a restart of ${list(what)}. You choose when.` : "It counts at once.";
+  return what.length ? `Saved as a draft, not in use yet. Apply it under Settings, then restart ${list(what)}.` : "Saved locally on this page.";
 }
 
 function told(q, names) {

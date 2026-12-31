@@ -19,6 +19,24 @@ _SECRET_KEYS = re.compile(r"(?:^|_)(?:api_?key|apikey|key|token|secret|password|
 _SECRET_ARG = re.compile(r"key|token|secret|passw|auth|credential|bearer", re.I)
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 _ENV_VALUE = re.compile(r"[!-~]{4,4096}")
+FORBIDDEN_ENV_EXACT = frozenset({
+    "PATH", "IFS", "ENV", "BASH_ENV", "CDPATH", "SHELL", "HOME", "USER", "LOGNAME",
+    "TMPDIR", "TEMP", "TMP", "TERM", "LANG", "TZ",
+    "NOTIFY_SOCKET", "CREDENTIALS_DIRECTORY", "CORE_DEVICE_TOKEN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "NLSPATH", "GCONV_PATH",
+})
+FORBIDDEN_ENV_PREFIXES = (
+    "LD_", "PYTHON", "LC_", "XDG_", "GCONV_", "GLIBC_", "OPENSSL_", "SSL_",
+    "NODE_", "PERL", "RUBY", "JAVA_", "SYSTEMD_", "ONMYSAYSO_ADMIN_", "BASH_FUNC_",
+    "GIT_", "CURL_", "REQUESTS_", "LUA_", "LISTEN_",
+)
+
+
+def is_forbidden_env_name(name: str) -> bool:
+    """True when ``name`` must never be written into ``secrets.env`` (loader, runtime, or proxy variables)."""
+    upper = name.upper()
+    return upper in FORBIDDEN_ENV_EXACT or upper.startswith(FORBIDDEN_ENV_PREFIXES)
 
 
 class FileError(ValueError):
@@ -232,6 +250,8 @@ def set_env(path: Path, name: str, value: str | None) -> None:
     """Set one key, or remove it with None. The value is never part of an error."""
     if not _ENV_NAME.fullmatch(name):
         raise FileError("a key's name has capital letters, digits and _ only")
+    if is_forbidden_env_name(name):
+        raise FileError(f"{name} is reserved by the runtime and cannot be stored in secrets.env")
     if value is not None and (not _ENV_VALUE.fullmatch(value) or set(value) & set("\"'\\`$")):
         raise FileError("that does not look like a key: it must be one line of 4 characters or more, without blanks or quotes")
     old = path.read_text(encoding="utf-8").splitlines() if path.exists() else []

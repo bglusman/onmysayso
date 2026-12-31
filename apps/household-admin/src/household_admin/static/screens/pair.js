@@ -30,7 +30,7 @@ function given(app, got) {
 }
 
 export function enter(app) {
-  const code = input({ value: decodeURIComponent(location.hash.slice(1)), autocapitalize: "characters", placeholder: "ABCD-EFGH" });
+  const code = input({ value: decodeURIComponent(location.hash.slice(1)), autocapitalize: "characters", placeholder: "ABCD-EFGH-JKMN-PQRS" });
   if (location.hash) window.history.replaceState({}, "", location.pathname);
   app.replaceChildren(h("main.entrance", { id: "main" }, h("p.mark.big", {}, "On My ", h("span", {}, "Say-So")), h("div", {}, h("h1.big", {}, "A new voice in the house."),
     h("p.lead", {}, "Type the code from the page where you added this device. It works once."), form([field("One-time code", code)], async () => {

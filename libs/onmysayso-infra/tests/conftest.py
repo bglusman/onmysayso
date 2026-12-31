@@ -11,6 +11,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    from onmysayso_infra import engine
+    monkeypatch.setattr(engine, "_sleep", lambda s: None)
+
+
 @pytest.fixture
 def write(tmp_path):
     def _write(name: str, text: str) -> Path:

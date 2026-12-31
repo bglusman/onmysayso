@@ -46,8 +46,8 @@ def _doctor(a: argparse.Namespace) -> int:
     site_path = find_site_file(a.site, os.environ, Path.cwd(), xdg)
     if site_path is None:
         print("onmysayso doctor: error: no site file found (looked for --site, $ONMYSAYSO_SITE, "
-              f"./onmysayso.site.toml, {xdg / 'onmysayso' / 'site.toml'}). Copy "
-              "libs/onmysayso-infra/examples/onmysayso.site.example.toml to onmysayso.site.toml and edit it.",
+              f"./onmysayso.site.toml, {xdg / 'onmysayso' / 'site.toml'}). "
+              "Write one with `onmysayso site init`.",
               file=sys.stderr)
         return 2
     try:
@@ -79,11 +79,12 @@ def _init(a: argparse.Namespace) -> int:
             raise site_init.InitError("nobody is here to answer; give every answer as an option (onmysayso site init --help)") from None
         return got or default
     try:
-        text = site_init.run_init(given, Path(a.out), ask, force=a.force)
+        text = site_init.run_init(given, Path(a.out), ask, force=a.force, checked_out=ssh.git_head(_root(None)))
     except site_init.InitError as e:
         print(f"onmysayso site init: error: {e}", file=sys.stderr)
         return 2
-    print(f"Wrote {a.out} (mode 0600). Next: onmysayso doctor --site {a.out}, then onmysayso setup plan --site {a.out}.")
+    print(f"Wrote {a.out} (mode 0600). Next: uv run onmysayso setup plan --site {a.out}, which changes nothing. "
+          f"When it is installed: uv run onmysayso doctor --site {a.out}.")
     if "CHANGE-ME" in text:
         print("Edit the file: the Matrix server name must be set before planning.")
     return 0
@@ -150,7 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     tr.add_argument("host", help="host name from the site file")
     tr.add_argument("--replace", action="store_true", help="the host's key legitimately changed (reinstalled): replace the trusted key. Compare the fingerprint out of band first.")
     tr.add_argument("--site", help="site file")
-    args = p.parse_args(argv)
+    typed = list(sys.argv[1:] if argv is None else argv)
+    args = p.parse_args(typed)
+    args.typed = typed   # so that a command can be repeated to the person, ready to paste
     try:
         if args.command in ("setup", "repair"):
             return setup_cli.run(args, RUNNER)

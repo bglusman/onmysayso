@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import socket
 import sys
 import threading
@@ -14,6 +15,26 @@ from household_admin.server import AdminApp
 sys.path.insert(0, str(Path(__file__).parent))
 
 from admin_rig import Home, Page
+
+
+@pytest.fixture(autouse=True)
+def _forbid_non_loopback_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guarantee no test (even under a broken mutant) can ever bind a socket beyond loopback."""
+    real_bind = socket.socket.bind
+
+    def guarded_bind(self: socket.socket, address: object) -> None:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
+            host = str(address[0])
+            if host != "localhost":
+                try:
+                    ok = ipaddress.ip_address(host).is_loopback
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise AssertionError(f"test tried to bind non-loopback address {address!r}")
+        return real_bind(self, address)
+
+    monkeypatch.setattr(socket.socket, "bind", guarded_bind)
 
 
 @pytest.fixture

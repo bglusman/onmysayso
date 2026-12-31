@@ -51,13 +51,44 @@ def test_the_first_password_needs_the_code_from_the_terminal_once(home: Home) ->
     assert page.last["error"]["code"] == "set_up_already"
 
 
-def test_guessing_the_code_makes_it_worthless(home: Home, capsys: pytest.CaptureFixture[str]) -> None:
+def test_wrong_codes_are_throttled_never_rotate_never_print_and_cannot_block_owner(home: Home, capsys: pytest.CaptureFixture[str]) -> None:
     page, code = Page(home), home.auth.setup_code
-    for n in range(5):
-        page.post("/api/v1/session/set-up", {"code": "NOPE", "password": PASSWORD}, address=f"10.0.0.{n}")
-    assert home.auth.setup_code != code and home.auth.setup_code in capsys.readouterr().out
-    page.post("/api/v1/session/set-up", {"code": code, "password": PASSWORD})
-    assert page.last["error"]["code"] == "wrong_code"
+    # Single stranger gets slowed down after 5 wrong guesses.
+    codes = [page.post("/api/v1/session/set-up", {"code": f"WRON-G{n}", "password": PASSWORD}, address="10.0.0.50")["error"]["code"] for n in range(6)]
+    assert codes[:5] == ["wrong_code"] * 5 and codes[5] == "slow_down" and page.last_status == 429
+    # Many strangers exhaust the global wrong-guess bucket without rotating the code or printing it to stdout.
+    for n in range(40):
+        page.post("/api/v1/session/set-up", {"code": "NOPE-NOPE", "password": PASSWORD}, address=f"10.0.1.{n}")
+    assert home.auth.setup_code == code
+    assert capsys.readouterr().out == ""
+    assert code not in capsys.readouterr().err
+    # Strangers are now globally throttled on wrong codes...
+    assert page.post("/api/v1/session/set-up", {"code": "NOPE-NOPE", "password": PASSWORD}, address="10.0.2.1")["error"]["code"] == "slow_down"
+    # ...yet the owner with the real code is NOT blocked.
+    page.post("/api/v1/session/set-up", {"code": code, "password": PASSWORD}, address="10.0.2.2")
+    assert page.last_status == 200 and page.last["signed_in"] is True
+
+
+def test_setup_code_expires_after_one_hour_and_second_auth_reuses_it(home: Home) -> None:
+    admin_dir = home.folder / "admin"
+    code = home.auth.setup_code
+    # A second program on the same folder (like mcp) must keep the waiting code.
+    other = Auth(admin_dir, clock=home.clock)
+    assert other.setup_code == code
+    assert Auth.read_setup_code(admin_dir, clock=home.clock) == code
+    # Just under 1 hour: still valid.
+    home.clock.now += 3599
+    assert Auth.read_setup_code(admin_dir, clock=home.clock) == code
+    # At/past 1 hour: expired and refused.
+    home.clock.now += 2
+    assert Auth.read_setup_code(admin_dir, clock=home.clock) == ""
+    assert Auth.is_setup_code_expired(admin_dir, clock=home.clock) is True
+    page = Page(home)
+    assert page.post("/api/v1/session/set-up", {"code": code, "password": PASSWORD})["error"]["code"] == "code_expired"
+    assert page.last_status == 403
+    # Explicit rotation issues a fresh valid code.
+    fresh = Auth.rotate_setup_code(admin_dir, clock=home.clock)
+    assert fresh != code and Auth.read_setup_code(admin_dir, clock=home.clock) == fresh
 
 
 def test_wrong_passwords_are_slowed_down_for_that_address_only(home: Home) -> None:
@@ -140,7 +171,15 @@ def test_the_cookie_is_secure_behind_a_proxy_that_adds_tls(home: Home) -> None:
     home.app = AdminApp(home.engine, frozenset({ORIGIN, "https://home.example"}))
     page = home.owner()
     page.post("/api/v1/session/sign-in", {"password": PASSWORD}, headers={"host": "home.example", "origin": "https://home.example"})
-    assert page.last_headers["set-cookie"].startswith("__Host-") and "; Secure" in page.last_headers["set-cookie"]
+    cookie_header = page.last_headers["set-cookie"]
+    assert cookie_header.startswith("__Host-") and "; Secure" in cookie_header
+    https_pair = cookie_header.partition(";")[0]
+    https_val = https_pair.partition("=")[2]
+    # An HTTPS session must never be accepted over plain HTTP (neither __Host- nor bare name).
+    assert Page(home).get("/api/v1/people/list", scheme="http", headers={"cookie": https_pair})["error"]["code"] == "sign_in"
+    assert Page(home).get("/api/v1/people/list", scheme="http", headers={"cookie": f"sayso_admin={https_val}"})["error"]["code"] == "sign_in"
+    # Same cookie works over HTTPS.
+    assert Page(home).get("/api/v1/people/list", scheme="https", headers={"host": "home.example", "cookie": https_pair})["status"] == "done"
 
 
 def test_a_reset_beside_a_running_program_ends_everything_in_it(home: Home, page: Page, capsys: pytest.CaptureFixture[str]) -> None:
@@ -157,7 +196,7 @@ def test_a_reset_beside_a_running_program_ends_everything_in_it(home: Home, page
     fresh.csrf = fresh.last["csrf"]
     fresh.do("admin.let_in", {"name": "Other"})  # a write by the running program brings nothing old back
     assert Page(home).post("/api/v1/session/sign-in", {"password": PASSWORD}, address="x")["error"]["code"] == "wrong_password"
-    assert "one-time code" in capsys.readouterr().out
+    assert capsys.readouterr().out == ""  # never leaks a pairing code to stdout/journal
 
 
 def test_access_taken_away_by_another_program_ends_here_at_once_with_its_questions(home: Home, page: Page) -> None:
@@ -335,7 +374,22 @@ def test_an_unexpected_error_says_nothing(home: Home, page: Page, monkeypatch: p
     assert page.last_status == 500 and "made-up" not in json.dumps(page.last) and "made-up" not in caplog.text
 
 
-@pytest.mark.parametrize("args", [["--demo", "--host", "0.0.0.0"], ["--demo", "--folder", "x"], [], ["--demo", "--allow-origin", "http://home.example"], ["--demo", "--tls-cert", "x"]])
+@pytest.mark.parametrize("bad_name", ["LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PATH", "SYSTEMD_EXEC_PID", "CORE_DEVICE_TOKEN", "HTTP_PROXY"])
+def test_models_set_key_refuses_dangerous_runtime_env_names(home: Home, page: Page, bad_name: str) -> None:
+    err = page.refused("models.set_key", {"name": bad_name, "value": "something-long", "service": "chat"})
+    assert "reserved" in err["message"].lower()
+
+
+@pytest.mark.parametrize("args", [
+    ["--demo", "--host", "0.0.0.0"],
+    ["--demo", "--host", "0.0.0.0", "--plain-lan"],
+    ["--demo", "--host", "0.0.0.0", "--tls-mode", "off"],
+    ["--demo", "--folder", "x"],
+    [],
+    ["--demo", "--allow-origin", "http://home.example"],
+    ["--demo", "--allow-origin", "https://127.0.0.1:8790"],
+    ["--demo", "--tls-cert", "x"],
+])
 def test_an_unsafe_start_is_refused(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as stop:
         main(args)
@@ -369,3 +423,9 @@ def test_the_demo_starts_with_one_line_and_leaves_nothing_behind(tmp_path: Path,
 
 def test_the_origin_of_the_test_is_the_default_one() -> None:
     assert ORIGIN.endswith(str(parser().parse_args(["--demo"]).port))
+
+
+def test_a_folder_without_settings_says_what_to_do(tmp_path, capsys):
+    assert main(["--folder", str(tmp_path)]) == 1
+    said = capsys.readouterr().err
+    assert "There is no household.json" in said and "Copy the one that your core uses" in said and "sudo onmysayso-admin-apply --refresh-page" in said and "--demo" in said

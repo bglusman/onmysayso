@@ -7381,13 +7381,25 @@
           },
           "csrf": {
            "type": "string"
+          },
+          "tls": {
+           "type": "boolean"
+          },
+          "tls_self_signed": {
+           "type": "boolean"
+          },
+          "code_command": {
+           "type": "string"
           }
          },
          "required": [
           "set_up",
           "signed_in",
           "demo",
-          "csrf"
+          "csrf",
+          "tls",
+          "tls_self_signed",
+          "code_command"
          ],
          "additionalProperties": false
         }
@@ -7445,13 +7457,25 @@
           },
           "csrf": {
            "type": "string"
+          },
+          "tls": {
+           "type": "boolean"
+          },
+          "tls_self_signed": {
+           "type": "boolean"
+          },
+          "code_command": {
+           "type": "string"
           }
          },
          "required": [
           "set_up",
           "signed_in",
           "demo",
-          "csrf"
+          "csrf",
+          "tls",
+          "tls_self_signed",
+          "code_command"
          ],
          "additionalProperties": false
         }
@@ -7534,13 +7558,25 @@
           },
           "csrf": {
            "type": "string"
+          },
+          "tls": {
+           "type": "boolean"
+          },
+          "tls_self_signed": {
+           "type": "boolean"
+          },
+          "code_command": {
+           "type": "string"
           }
          },
          "required": [
           "set_up",
           "signed_in",
           "demo",
-          "csrf"
+          "csrf",
+          "tls",
+          "tls_self_signed",
+          "code_command"
          ],
          "additionalProperties": false
         }
@@ -7618,13 +7654,25 @@
           },
           "csrf": {
            "type": "string"
+          },
+          "tls": {
+           "type": "boolean"
+          },
+          "tls_self_signed": {
+           "type": "boolean"
+          },
+          "code_command": {
+           "type": "string"
           }
          },
          "required": [
           "set_up",
           "signed_in",
           "demo",
-          "csrf"
+          "csrf",
+          "tls",
+          "tls_self_signed",
+          "code_command"
          ],
          "additionalProperties": false
         }
@@ -8313,11 +8361,51 @@
             },
             "done": {
              "type": "boolean"
+            },
+            "apply": {
+             "type": "object",
+             "properties": {
+              "state": {
+               "type": "string",
+               "enum": [
+                "draft",
+                "applied",
+                "in_use"
+               ]
+              },
+              "message": {
+               "type": "string"
+              },
+              "command": {
+               "type": "string"
+              },
+              "applied_at": {
+               "type": [
+                "number",
+                "null"
+               ]
+              },
+              "in_use_since": {
+               "type": [
+                "number",
+                "null"
+               ]
+              }
+             },
+             "required": [
+              "state",
+              "message",
+              "command",
+              "applied_at",
+              "in_use_since"
+             ],
+             "additionalProperties": false
             }
            },
            "required": [
             "waiting",
-            "done"
+            "done",
+            "apply"
            ],
            "additionalProperties": false
           },
@@ -8635,7 +8723,7 @@
   "/api/v1/settings/show": {
    "get": {
     "operationId": "settings.show",
-    "summary": "Shows language, waiting times, time zone, version, and what waits for a restart.",
+    "summary": "Shows language, waiting times, time zone, version, apply state, and what waits for a restart.",
     "tags": [
      "settings"
     ],
@@ -8739,6 +8827,45 @@
               "how"
              ],
              "additionalProperties": false
+            },
+            "apply": {
+             "type": "object",
+             "properties": {
+              "state": {
+               "type": "string",
+               "enum": [
+                "draft",
+                "applied",
+                "in_use"
+               ]
+              },
+              "message": {
+               "type": "string"
+              },
+              "command": {
+               "type": "string"
+              },
+              "applied_at": {
+               "type": [
+                "number",
+                "null"
+               ]
+              },
+              "in_use_since": {
+               "type": [
+                "number",
+                "null"
+               ]
+              }
+             },
+             "required": [
+              "state",
+              "message",
+              "command",
+              "applied_at",
+              "in_use_since"
+             ],
+             "additionalProperties": false
             }
            },
            "required": [
@@ -8753,7 +8880,8 @@
             "folder",
             "problem",
             "unseen_keys",
-            "waiting"
+            "waiting",
+            "apply"
            ],
            "additionalProperties": false
           }

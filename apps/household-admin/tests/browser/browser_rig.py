@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import re
 import shutil
@@ -18,7 +19,7 @@ import uvicorn
 from household_admin import demo
 from household_admin.auth import Auth
 from household_admin.engine import Caller, Engine
-from household_admin.live import RealLive
+from household_admin.live import STAMP_FILE, RealLive
 from household_admin.operations import registry
 from household_admin.pairing import Pairings
 from household_admin.server import COOKIE, AdminApp
@@ -27,6 +28,7 @@ from playwright.sync_api import APIResponse, BrowserContext, ConsoleMessage, Loc
 
 PASSWORD = "a few made up words"
 PHONE, DESKTOP = (390, 844), (1280, 900)
+CODE_COMMAND = "sudo -u onmysayso-admin /opt/onmysayso-admin-venv/bin/household-admin code --folder /var/lib/onmysayso-admin --host 127.0.0.1 --port 8790"  # as it is once installed
 YES = re.compile("^(Yes, allow it|Do it)$")
 
 
@@ -41,6 +43,15 @@ def household(where: Path) -> Path:
     doc["state_dir"] = str(folder / "state")
     (folder / "household.json").write_text(json.dumps(doc, indent=2))
     return folder
+
+
+def _apply_program() -> Any:
+    """`onmysayso-admin-apply`, as it is installed beside the core."""
+    found = importlib.util.spec_from_file_location("onmysayso_admin_apply", Path(__file__).parents[4] / "deploy/household-admin/onmysayso-admin-apply.py")
+    assert found and found.loader
+    program = importlib.util.module_from_spec(found)
+    found.loader.exec_module(program)
+    return program
 
 
 def closed_port() -> int:
@@ -127,20 +138,45 @@ class House:
     that stands still, so that every screen has something on it and none changes by itself."""
 
     def __init__(self, where: Path, *, played: bool = False) -> None:
+        # In a thread of its own, as everything of the server is: the check by the core starts a loop, and the browser's driver has one in this.
+        with ThreadPoolExecutor(1) as other:
+            other.submit(self._build, where, played).result()
+
+    def _build(self, where: Path, played: bool) -> None:
         self.folder, self.clock = household(where), Clock()
         self.ws = Workspace(self.folder, environ={})
         self.auth = Auth(self.ws.admin, clock=self.clock, device_digests=lambda: [str(d["token_sha256"]) for d in self.doc["devices"]])
+        self.etc = where / "etc"  # what the core runs with
+        self.etc.mkdir()
+        self.core_started: tuple[str, int] | None = None
+        self.apply()
         self.served = list[tuple[str, bool, int]]()
         begun = time.time()
-        live = demo.DemoLive(self.ws, clock=lambda: begun + 100) if played else RealLive(self.ws, core=("127.0.0.1", 1), clock=self.clock)
+        live = demo.DemoLive(self.ws, clock=lambda: begun + 100) if played else RealLive(self.ws, core=("127.0.0.1", 1), clock=self.clock, core_start=lambda: self.core_started, config_dir=str(self.etc))
         port = closed_port()
         self.line = Line(port)
         self.address = f"http://127.0.0.1:{self.line.port}"
         self.engine = Engine(self.ws, live, self.auth, Pairings(self.clock), registry, self.clock, page_address=self.address, core_url="ws://127.0.0.1:1/ws")
-        self.server = uvicorn.Server(uvicorn.Config(self._noted(AdminApp(self.engine, frozenset({self.address}))), host="127.0.0.1", port=port, log_level="info", lifespan="off", timeout_graceful_shutdown=1))
+        self.server = uvicorn.Server(uvicorn.Config(self._noted(AdminApp(self.engine, frozenset({self.address}), code_command=CODE_COMMAND)), host="127.0.0.1", port=port, log_level="info", lifespan="off", timeout_graceful_shutdown=1))
         self.thread = threading.Thread(target=self.server.run, daemon=True)
         self.thread.start()
         wait_for(lambda: self.server.started, "the server")
+
+    def apply(self, *, restarted: bool = True) -> None:
+        """What `sudo onmysayso-admin-apply` leaves behind: the settings of the core, and the stamp, made by the program itself. ``restarted``:
+        and then the core is started again."""
+        text = self.ws.household_path.read_text()
+        (self.etc / "household.json").write_text(text)
+        policies = {p.relative_to(self.folder / "policies").as_posix(): p.read_bytes() for p in (self.folder / "policies").rglob("*.lua")}
+        satellites = {p.name: p.read_bytes() for p in (self.folder / "satellites").glob("*.toml")}
+        secrets = self.ws.secrets_path.read_bytes()
+        stamp = _apply_program()._stamp_for(json.loads(text), policies, satellites, secrets, secrets, hh_stat=(self.etc / "household.json").lstat())
+        self.applied = getattr(self, "applied", 0) + 1000
+        (self.etc / STAMP_FILE).write_text(json.dumps({**stamp, "boot_id": "made-up", "monotonic_us": self.applied}))
+        for marks in ("deleted-keys.json", "deleted-files.json"):
+            (self.ws.admin / marks).unlink(missing_ok=True)
+        if restarted:
+            self.core_started = ("made-up", self.applied + 1)
 
     def _noted(self, app: AdminApp) -> Any:
         """The app, and beside it what was asked of it: the address, whether the cookie came along, and the status."""

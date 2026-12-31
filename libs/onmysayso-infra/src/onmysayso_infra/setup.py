@@ -64,7 +64,7 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
             raise SetupError(f"{cid}: setting {k.key!r} may use letters, digits and . _ : / @ + = , - only (spaces, quotes, % and $ would change how it is read in a unit or config file)")
         if isinstance(v, str) and re.search(r"CHANGE-?ME", v, re.I):
             raise SetupError(f"{cid}: setting {k.key!r} still holds a placeholder; edit the site file")
-        if k.key == "bind" and ":" in str(v):
+        if cid != "household-admin" and k.key == "bind" and ":" in str(v):
             raise SetupError(f"{cid}: setting 'bind' must be an IPv4 address")
         if k.key == "llm_url" and not _local_endpoint(str(v)) and not variables.get("llm_remote_ok"):
             raise SetupError(f"{cid}: llm_url points outside this machine and the private network, and the core sends EVERY turn there, including private, off-the-record and guest turns. "
@@ -81,19 +81,76 @@ def _validate(cid: str, m: Manifest, variables: Mapping[str, Any]) -> None:
             u = urlsplit(str(v))
             if u.username or u.password or u.query or u.fragment:
                 raise SetupError(f"{cid}: setting {k.key!r} may not carry credentials, a query string or a fragment (they would be written to files other users can read)")
+    if cid == "household-admin":
+        bind = str(variables.get("bind", "127.0.0.1"))
+        try:
+            is_loopback = bind == "localhost" or ipaddress.ip_address(bind).is_loopback
+        except ValueError:
+            raise SetupError("household-admin: setting 'bind' must be localhost or an IP address") from None
+        if not is_loopback and str(variables.get("tls", "off")) != "self-signed":
+            raise SetupError("household-admin: non-loopback 'bind' requires tls = \"self-signed\" (plain HTTP on the home network is not allowed)")
+        allow_raw = str(variables.get("allow_origin", "none")).strip()
+        if allow_raw.lower() not in ("", "none"):
+            for item in (p.strip() for p in allow_raw.split(",") if p.strip()):
+                u = urlsplit(item)
+                if u.scheme not in ("http", "https") or not u.hostname or u.path not in ("", "/") or u.query or u.fragment or u.username:
+                    raise SetupError("household-admin: setting 'allow_origin' entries must be http(s)://<name> origins")
+                if u.scheme == "http" and u.hostname not in ("localhost", "127.0.0.1", "::1"):
+                    raise SetupError("household-admin: setting 'allow_origin' requires https:// for non-loopback origins")
+        proxy_raw = str(variables.get("proxy", "none")).strip()
+        if proxy_raw.lower() not in ("", "none"):
+            for item in (p.strip() for p in proxy_raw.split(",") if p.strip()):
+                try:
+                    ipaddress.ip_address(item)
+                except ValueError:
+                    raise SetupError("household-admin: setting 'proxy' entries must be IP addresses") from None
     if cid == "core":
         d_url, d_model = variables.get("decisions_local_url", "none"), variables.get("decisions_local_model", "none")
         if (d_url == "none") != (d_model == "none"):
             raise SetupError("core: decisions_local_url and decisions_local_model must both be set or both be none")
         if variables.get("decisions_router") == "local" and d_url == "none":
             raise SetupError("core: decisions_router='local' requires decisions_local_url and decisions_local_model")
+        if "state_dir" in variables and variables["state_dir"] != "/var/lib/onmysayso":
+            raise SetupError("core: state_dir must be /var/lib/onmysayso, which matches the service unit's StateDirectory=onmysayso")
+
+
+def _is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
 
 
 def listens(site: Site, manifests: Mapping[str, Manifest], host: str, only: list[str] | None = None) -> list[str]:
-    """One line for each component on `host` with a `bind` setting: who can reach it."""
+    """One line for each component on `host` with a `bind` setting (or the household admin page): who can reach it."""
     out = []
     for cid, placed in site.components.items():
-        if placed.host != host or (only and cid not in only) or cid not in manifests or not any(k.key == "bind" for k in manifests[cid].config):
+        if placed.host != host or (only and cid not in only) or cid not in manifests:
+            continue
+        if cid == "household-admin":
+            v = component_variables(site, manifests, cid)
+            bind = str(v.get("bind", "127.0.0.1"))
+            name = str(v.get("mdns_name", "sayso"))
+            tls_mode = str(v.get("tls", "off"))
+            fallback = v.get("port", 8790)
+            user = v.get("service_user", "onmysayso-admin")
+            config_dir = v.get("config_dir", "/etc/onmysayso")
+            data_dir = v.get("data_dir", "/var/lib/onmysayso-admin")
+            is_loopback = bind == "localhost" or (ipaddress.ip_address(bind).is_loopback if _is_ip(bind) else False)
+            if is_loopback:
+                reach = f"loopback only ({bind}:{fallback}; no plain HTTP on the home network)"
+                tls_text = "self-signed TLS (fingerprint in shell)" if tls_mode == "self-signed" else "HTTP on loopback only (use a TLS proxy or SSH tunnel)"
+            else:
+                names_text = "mDNS disabled" if name == "off" else f"advertises {name}.local (or {name}-2.local if taken) and onmysayso.local"
+                reach = f"{bind} https port 443 when free/allowed else {fallback} (port 80 shows an HTTPS guide page with no session), {names_text}"
+                tls_text = "self-signed TLS (fingerprint shown in shell only)"
+            out.append(
+                f"household-admin: user {user} (StateDirectory in {data_dir}; {config_dir} stays root-owned; manual apply only: sudo onmysayso-admin-apply; CAP_NET_BIND_SERVICE only), "
+                f"{reach}; {tls_text}."
+            )
+            continue
+        if not any(k.key == "bind" for k in manifests[cid].config):
             continue
         v = component_variables(site, manifests, cid)
         address = ipaddress.ip_address(v["bind"])

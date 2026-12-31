@@ -109,7 +109,10 @@ class ErrorCategory(StrEnum):
 
     AUTH = "auth"
     BAD_REQUEST = "bad_request"
+    QUOTA = "quota"
     RATE_LIMITED = "rate_limited"
+    REGION = "region"
+    REDIRECT = "redirect"
     SERVER = "server"
     TIMEOUT = "timeout"
     NETWORK = "network"
@@ -119,6 +122,7 @@ class ErrorCategory(StrEnum):
 _STATUS_CATEGORIES = {
     400: ErrorCategory.BAD_REQUEST,
     401: ErrorCategory.AUTH,
+    402: ErrorCategory.QUOTA,
     403: ErrorCategory.AUTH,
     404: ErrorCategory.BAD_REQUEST,
     408: ErrorCategory.TIMEOUT,
@@ -127,7 +131,55 @@ _STATUS_CATEGORIES = {
 }
 
 
-def _category_for_status(status: int) -> ErrorCategory:
+def _error_fields(problem: bytes) -> tuple[str, str, str]:
+    """Lowercased (code, type, message) from an OpenAI-style JSON error body, or empty strings."""
+    try:
+        data = json.loads(problem.decode("utf-8", "replace"))
+    except ValueError:
+        return "", "", ""
+    if not isinstance(data, dict):
+        return "", "", ""
+    err = data.get("error")
+    if isinstance(err, dict):
+        return (
+            str(err.get("code") or "").lower(),
+            str(err.get("type") or "").lower(),
+            str(err.get("message") or "").lower(),
+        )
+    if isinstance(err, str):
+        return "", "", err.lower()
+    return "", "", str(data.get("message") or "").lower()
+
+
+def _category_for_error_body(problem: bytes) -> ErrorCategory:
+    code, etype, msg = _error_fields(problem)
+    text = f"{code} {etype} {msg}"
+    if any(w in text for w in ("insufficient_quota", "quota", "credit", "billing")):
+        return ErrorCategory.QUOTA
+    if any(w in text for w in ("rate_limit", "too many requests")):
+        return ErrorCategory.RATE_LIMITED
+    if any(w in text for w in ("unsupported_country_region_territory", "country", "region", "territory")):
+        return ErrorCategory.REGION
+    if any(w in text for w in ("invalid_api_key", "unauthorized", "authentication")):
+        return ErrorCategory.AUTH
+    return ErrorCategory.SERVER
+
+
+def _category_for_status(status: int, problem: bytes = b"") -> ErrorCategory:
+    if 300 <= status < 400:
+        return ErrorCategory.REDIRECT
+    if status == 429:
+        code, etype, msg = _error_fields(problem)
+        text = f"{code} {etype} {msg}"
+        if any(w in text for w in ("insufficient_quota", "quota", "credit", "billing")):
+            return ErrorCategory.QUOTA
+        return ErrorCategory.RATE_LIMITED
+    if status == 403:
+        code, etype, msg = _error_fields(problem)
+        text = f"{code} {etype} {msg}"
+        if any(w in text for w in ("unsupported_country_region_territory", "country", "region", "territory")):
+            return ErrorCategory.REGION
+        return ErrorCategory.AUTH
     if (cat := _STATUS_CATEGORIES.get(status)) is not None:
         return cat
     if 500 <= status < 600:
@@ -426,6 +478,8 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                     cancel.register(conn=conn, sock=sock, resp=resp)
                 if saved is not None:
                     saved.status = resp.status
+                if 300 <= resp.status < 400:
+                    raise BrainError(f"{self.name}: HTTP {resp.status}", category=ErrorCategory.REDIRECT)
                 if resp.status >= 400:
                     problem = resp.read(2048)
                     if saved is not None:
@@ -439,7 +493,7 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                             if saved is not None:
                                 saved.end(f"retrying without {', '.join(sorted(rejected))}")
                             continue
-                    raise BrainError(f"{self.name}: HTTP {resp.status}", category=_category_for_status(resp.status))
+                    raise BrainError(f"{self.name}: HTTP {resp.status}", category=_category_for_status(resp.status, problem))
 
                 if pending_drop and not (cancel is not None and cancel.is_set()):
                     with self._drop_lock:
@@ -452,6 +506,10 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                     if cancel is not None and cancel.is_set():
                         raise TurnCancelled("turn cancelled")
                     data = json.loads(raw.decode("utf-8", "replace"))
+                    if isinstance(data, dict) and data.get("error"):
+                        if saved is not None:
+                            saved.other.append(raw.decode("utf-8", "replace"))
+                        raise BrainError(f"{self.name}: error in response body", category=_category_for_error_body(raw))
                     if saved is not None:
                         msg = (data.get("choices") or [{}])[0].get("message") or {}
                         saved.heard(text=msg.get("content"), calls=msg.get("tool_calls"))
@@ -480,6 +538,11 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
                         complete = True
                         break
                     chunk = json.loads(chunk_raw)
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        if saved is not None:
+                            saved.other.append(chunk_raw)
+                        raise BrainError(f"{self.name}: error in stream",
+                                         category=_category_for_error_body(chunk_raw.encode("utf-8", "replace")))
                     ch = chunk.get("choices") or [{}]
                     if ch[0].get("finish_reason") is not None:
                         complete = True

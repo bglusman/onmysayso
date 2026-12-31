@@ -8,12 +8,13 @@ import os
 from collections.abc import Mapping
 from typing import Any
 import secrets
+import shlex
 import sys
 import time
 from pathlib import Path
 
 from onmysayso_infra import ssh_transport as ssh
-from onmysayso_infra.engine import (Journal, Plan, Step, StepError, apply, make_plan, rollback,
+from onmysayso_infra.engine import (Journal, Plan, Step, StepError, apply, host_lock, make_plan, rollback,
                                      set_source_provider, changed_in_place, installed_versions, valid_commit)
 from onmysayso_infra.manifest import Manifest, ManifestError, find_manifests, load_manifests
 from onmysayso_infra.repairs import REPAIRS, RepairError, repair_steps
@@ -102,6 +103,21 @@ def describe_undo(kind: str, p: Mapping[str, Any]) -> str:
     return f"undo {kind}"
 
 
+def _again(a: argparse.Namespace, command: str, site_path: Path, *extra: str) -> str:
+    """What was typed, ready to paste, with `command` in place of the one it had. sudo finds neither `uv` nor a virtualenv, and does not
+    keep $ONMYSAYSO_SITE or the home directory, so the program and the site file are named by their places."""
+    group, _, *rest = a.typed
+    if not any(w == "--site" or w.startswith("--site=") for w in rest):
+        rest = ["--site", str(site_path.resolve()), *rest]
+    return shlex.join([*_program(a), group, command, *rest, *extra])
+
+
+def _program(a: argparse.Namespace) -> list[str]:
+    """This program by its place, with sudo when it changes this computer. (Under sudo now, the next command is still typed without.)"""
+    sudo = ["sudo"] if a.needs_root and (os.geteuid() != 0 or "SUDO_UID" in os.environ) else []
+    return [*sudo, str(Path(sys.executable).with_name("onmysayso"))]
+
+
 def _confirmed(question: str) -> bool:
     try:
         return input(question).strip() == "yes"
@@ -134,13 +150,18 @@ def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = Tru
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     site_path = find_site_file(a.site, os.environ, Path.cwd(), xdg)
     if site_path is None:
-        raise SetupError("no site file found")
+        raise SetupError("no site file found: write one with `onmysayso site init`, or name yours with --site")
     site = load_site(site_path)
     root = _root_of(a.root)
     manifests = load_manifests(find_manifests(root))
     host = a.host or (next(iter(site.hosts)) if len(site.hosts) == 1 else "")
     if host not in site.hosts:
         raise SetupError("choose a host with --host (one of: " + ", ".join(site.hosts) + ")")
+    a.needs_root = site.hosts[host].transport == "local" and not a.destdir
+    a.site_path = site_path
+    a.summaries = {cid: m.summary for cid, m in manifests.items()}
+    if a.setup_command != "plan" and a.needs_root and os.geteuid() != 0:
+        raise SetupError("this changes the system, so it needs root. Run it again as:\n  " + _again(a, a.setup_command, site_path))
     state = ssh.state_dir(dict(os.environ), Path.home())
     set_source_provider(lambda commit: ssh.git_archive(Path(a.repo) if getattr(a, "repo", None) else root, commit))
     target: LocalTarget | SshTarget
@@ -155,9 +176,29 @@ def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = Tru
     else:
         target = LocalTarget(Path(a.destdir) if a.destdir else None, runner)
     host_id = f"{host}@{site.hosts[host].address}"
-    plan = make_plan(_steps(a, site, manifests, host), target, host_id) if need_plan else Plan((), "")   # a rollback reads the journal, not the current site
+    try:
+        plan = make_plan(_steps(a, site, manifests, host), target, host_id) if need_plan else Plan((), "")   # a rollback reads the journal, not the current site
+    except PermissionError as e:
+        if not a.needs_root or os.geteuid() == 0:
+            raise
+        raise SetupError(f"what is installed can only be compared by root ({e.filename}). Run it again as:\n  " + _again(a, a.setup_command, site_path)) from e
     only = [a.component] if isinstance(a.component, str) else a.component or None
     return plan, target, host_id, state, listens(site, manifests, host, only) if a.setup_command == "plan" else []
+
+
+def _print_go_back(updates: Mapping[str, str | None], journal: Journal, host: str) -> None:
+    print("To go back, set the version you want in the site file and apply it:")
+    for comp, replaced in updates.items():
+        if replaced:
+            print(f'  {comp}: this run replaced {replaced}: `commit = "{replaced}"`')
+        print(f"  {comp}: versions installed on this host, newest first:")
+        versions = installed_versions(journal, comp, host=host)[:6]
+        for commit, run_id, outcome in versions:
+            print(f"    {commit}  run {run_id}  {outcome}")
+        if not versions:
+            print("    none is recorded")
+    print("  Then run: onmysayso setup plan")
+    print("  Then run: onmysayso setup apply --plan-hash <hash>")
 
 
 def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> int:
@@ -175,8 +216,13 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
                 print(f"        {describe(ps.step)}")
         for line in reachable:
             print(line)
+        print("In short:")
+        for comp in dict.fromkeys(ps.step.id.split("/", 1)[0] for ps in plan.steps):
+            left = sum(ps.step.id.split("/", 1)[0] == comp for ps in todo)
+            print(f"  {comp}: {a.summaries.get(comp, '')} - " + (f"{left} step(s) to do" if left else "nothing to do"))
         print(f"{len(todo)} of {len(plan.steps)} step(s) to do on {host}. Plan hash: {plan.hash}")
-        print("Dry run: nothing was changed. Apply with: onmysayso setup apply --plan-hash <hash>")
+        print("Dry run: nothing was changed. Apply with:")
+        print("  " + _again(a, "apply", a.site_path, "--plan-hash", plan.hash))
         return 0
     state.mkdir(parents=True, exist_ok=True)
     state.chmod(0o700)
@@ -190,18 +236,7 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
         updates = changed_in_place(journal, a.run_id)
         if updates:
             print(f"Refusing to roll back run {a.run_id}: it replaced code on an existing installation.")
-            print("To go back, set the version you want in the site file and apply it:")
-            for comp, replaced in updates.items():
-                if replaced:
-                    print(f'  {comp}: this run replaced {replaced}: `commit = "{replaced}"`')
-                print(f"  {comp}: versions installed on this host, newest first:")
-                versions = installed_versions(journal, comp, host=host)[:6]
-                for commit, run_id, outcome in versions:
-                    print(f"    {commit}  run {run_id}  {outcome}")
-                if not versions:
-                    print("    none is recorded")
-            print("  Then run: onmysayso setup plan")
-            print("  Then run: onmysayso setup apply --plan-hash <hash>")
+            _print_go_back(updates, journal, host)
             print("Nothing was changed.")
             return 1
         done = [sid for sid in reversed(journal.steps_done(a.run_id)) if journal.state(a.run_id, sid) == "done"]
@@ -209,6 +244,9 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
         unfinished = [sid for sid in journal.steps_done(a.run_id) if journal.state(a.run_id, sid) in ("started", "failed")]
         if not done and not restart:
             print(f"Run {a.run_id} has nothing to undo (unknown run, or nothing finished).")
+            known = [r for r in journal.runs(host) if r != a.run_id]
+            if known:
+                print("Runs on this host, newest first: " + ", ".join(known))
             if unfinished:
                 print(f"Look at what did not finish: {', '.join(unfinished)}")
             return 1 if unfinished else 0
@@ -221,10 +259,16 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
         if not getattr(a, "yes", False) and not _confirmed("Undo these? Type 'yes': "):
             print("Nothing was changed.")
             return 1
+        lock_site = getattr(a, "site_path", None) or (state / "journal.jsonl")
         try:
-            undone, attention = rollback(plan, target, journal, a.run_id, host=host)
-        except (StepError, OSError, ssh.TransportError) as e:
-            print(f"onmysayso setup: error: {e}. The undo is not finished: run the same command again", file=sys.stderr)
+            with host_lock(state, lock_site, host):
+                try:
+                    undone, attention = rollback(plan, target, journal, a.run_id, host=host)
+                except (StepError, OSError, ssh.TransportError) as e:
+                    print(f"onmysayso setup: error: {e}. The undo is not finished: run the same command again", file=sys.stderr)
+                    return 2
+        except (StepError, OSError) as e:
+            print(f"onmysayso setup: error: {e}", file=sys.stderr)
             return 2
         print(f"Undid {len(undone)} step(s): {', '.join(undone) or 'none'}.")
         if attention:
@@ -240,7 +284,14 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
         print("Nothing was changed.")
         return 1
     run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(2)
-    res = apply(plan, a.plan_hash, target, journal, run_id, host=host)
+    lock_site = getattr(a, "site_path", None) or (state / "journal.jsonl")
+    try:
+        with host_lock(state, lock_site, host):
+            print("Downloading and installing can take ten minutes or more.")
+            res = apply(plan, a.plan_hash, target, journal, run_id, host=host, starting=lambda step: print(f"  {step.id} ...", flush=True))
+    except (StepError, OSError) as e:
+        print(f"onmysayso setup: error: {e}", file=sys.stderr)
+        return 2
     print(f"Run {run_id}: done {len(res.done)}, already fine {len(res.skipped)}" + (f", FAILED at {res.failed}" if res.failed else ""))
     for sid in res.done:
         rec = journal.recorded(run_id, sid)
@@ -253,6 +304,22 @@ def run(a: argparse.Namespace, runner: ssh.Runner = ssh.subprocess_runner) -> in
     if res.failed:
         if res.why:
             print(f"  {res.why}")
-        print(f"Roll back with: onmysayso setup rollback {run_id}")
+        updates = changed_in_place(journal, run_id)
+        if updates:
+            print("When that is put right, plan and apply again: what is done is not done twice.")
+            print("The new program files are still on the host, so the service may not run until you go back or install again; rolling back this run would be refused.")
+            _print_go_back(updates, journal, host)
+            return 1
+        print("When that is put right, plan and apply again: what is done is not done twice. Or undo this run with:")
+        print("  " + shlex.join([*_program(a), a.command, "rollback", *([a.repair, "--component", a.component] if a.command == "repair" else []),
+                                 "--site", str(a.site_path.resolve()),
+                                 "--host", host.split("@", 1)[0],
+                                 *(["--root", str(Path(a.root).resolve())] if a.root else []),
+                                 *(["--destdir", str(Path(a.destdir).resolve())] if a.destdir else []),
+                                 run_id]))
         return 1
+    doctor_cmd = shlex.join([str(Path(sys.executable).with_name("onmysayso")), "doctor",
+                             "--site", str(a.site_path.resolve()),
+                             *(["--root", str(Path(a.root).resolve())] if a.root else [])])
+    print(f"To check that everything is running properly: {doctor_cmd}")
     return 0

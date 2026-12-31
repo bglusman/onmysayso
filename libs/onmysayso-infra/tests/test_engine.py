@@ -685,3 +685,309 @@ def test_a_run_stopped_at_a_check_is_still_an_unfinished_update(stopped_at):
     j.add(run="retry", step="core/unit", state="started", kind="unit", params={}, host="h", existed=True)
     j.add(run="retry", step="core/unit", state="done", receipt={})
     assert engine.changed_in_place(j, "retry") == {"core": None}
+
+
+def test_a_failed_command_says_which_one_and_what_it_said_but_the_journal_does_not():
+    t = FakeTarget()
+    t.run = lambda argv, timeout=30: RunResult(1, "", "Reading lists...\nE: Unable to locate package nope\n")
+    plan = make_plan([Step("x", "run", {"argv": ["apt-get", "install", "nope"], "check": ["never"], "undo": "none"})], t)
+    j = Journal()
+    why = apply(plan, plan.hash, t, j, "r1").why
+    assert "apt-get install nope" in why and "Unable to locate package nope" in why
+    assert "Unable to locate" not in json.dumps(j.events)
+
+
+def test_a_failed_script_is_not_repeated_in_full():
+    t = FakeTarget()
+    t.run = lambda argv, timeout=30: RunResult(3, "")
+    plan = make_plan([Step("x", "run", {"argv": ["sh", "-c", "one\ntwo\nthree"], "check": ["never"], "undo": "none"})], t)
+    why = apply(plan, plan.hash, t, Journal(), "r1").why
+    assert "two" not in why and "exit code 3" in why
+
+
+def test_a_source_that_cannot_be_read_says_why_and_leaves_no_empty_directory():
+    from onmysayso_infra import engine
+    t = FakeTarget()
+
+    def refused(commit):
+        raise OSError("git archive failed: fatal: detected dubious ownership")
+    engine.set_source_provider(refused)
+    try:
+        plan = make_plan([Step("src", "tree", {"dest": "/opt/x", "commit": "a" * 40})], t)
+        res = apply(plan, plan.hash, t, Journal(), "r1")
+    finally:
+        engine.set_source_provider(None)
+    assert res.failed == "src" and "dubious ownership" in res.why and "/opt/x" not in t.dirs
+
+
+def test_each_step_is_named_before_it_runs():
+    t = FakeTarget()
+    named = []
+    plan = make_plan([Step("a", "dir", {"path": "/srv/a", "mode": "0755"})], t)
+    apply(plan, plan.hash, t, Journal(), "r1", starting=lambda s: named.append((s.id, "/srv/a" in t.dirs)))
+    assert named == [("a", False)]
+
+
+def test_a_service_that_dies_right_after_its_start_is_a_failed_step_and_is_taken_away_again():
+    t = FakeTarget()
+    asked = []
+    known = t.run
+
+    def run(argv, timeout=30):
+        if argv[:2] == ["systemctl", "is-active"] and t.units.get("x.service") == "active":
+            asked.append(argv)
+            if len(asked) == 3:                                            # up twice, then it is being started again
+                return RunResult(3, "activating")
+        return known(argv)
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "[Service]\n"})], t)
+    res = apply(plan, plan.hash, t, Journal(), "r1")
+    assert res.failed == "u" and "journalctl -u x.service" in res.why
+    assert "only the unit file was put back" in res.why and "still there" in res.why
+    assert "Undo the whole run" not in res.why
+    assert "/etc/systemd/system/x.service" not in t.files and t.units["x.service"] == "inactive"
+
+
+def test_unit_apply_waits_full_eight_seconds_and_catches_death_on_last_check(monkeypatch):
+    from onmysayso_infra import engine
+    sleeps: list[float] = []
+    monkeypatch.setattr(engine, "_sleep", lambda s: sleeps.append(s))
+
+    t = FakeTarget()
+    asked = []
+    known = t.run
+
+    def run(argv, timeout=30):
+        if argv[:2] == ["systemctl", "is-active"] and t.units.get("x.service") == "active":
+            asked.append(argv)
+            if len(asked) == 8:
+                return RunResult(3, "inactive")
+        return known(argv)
+
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "[Service]\n"})], t)
+    res = apply(plan, plan.hash, t, Journal(), "r1")
+    assert res.failed == "u" and len(asked) == 8 and sleeps == [1] * 8
+
+    sleeps.clear()
+    t2 = FakeTarget()
+    plan2 = make_plan([Step("u", "unit", {"name": "x.service", "content": "[Service]\n"})], t2)
+    res2 = apply(plan2, plan2.hash, t2, Journal(), "r2")
+    assert not res2.failed and sleeps == [1] * 8
+
+
+def test_unit_apply_treats_exit_255_as_lost_connection_not_dead_service():
+    t = FakeTarget()
+    known = t.run
+    t.files["/etc/systemd/system/x.service"] = (b"old", 0o644)
+    t.units["x.service"] = "inactive"
+
+    def run(argv, timeout=30):
+        if argv[:2] == ["systemctl", "is-active"] and t.units.get("x.service") == "active":
+            return RunResult(255, "")
+        return known(argv)
+
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "new"})], t)
+    j = Journal()
+    res = apply(plan, plan.hash, t, j, "r1")
+    assert res.failed == "u"
+    assert "connection to the host was lost" in res.why
+    assert "stops soon" not in res.why
+    assert t.files["/etc/systemd/system/x.service"][0] == b"new"   # unit_undo was NOT called over a dead link
+    assert [e for e in j.events if e["state"] == "failed"][0]["error"] == "TransportError"
+
+    # Also during systemctl start itself
+    t2 = FakeTarget()
+    known2 = t2.run
+    t2.files["/etc/systemd/system/x.service"] = (b"old", 0o644)
+    t2.run = lambda argv, timeout=30: RunResult(255, "") if argv[:2] == ["systemctl", "start"] else known2(argv, timeout)
+    plan2 = make_plan([Step("u", "unit", {"name": "x.service", "content": "new"})], t2)
+    res2 = apply(plan2, plan2.hash, t2, Journal(), "r2")
+    assert res2.failed == "u" and "connection to the host was lost" in res2.why
+
+
+def test_a_service_that_is_slow_to_stop_is_put_back_and_no_lost_connection():
+    t = FakeTarget()
+    known = t.run
+    t.files["/etc/systemd/system/x.service"] = (b"old", 0o644)
+    t.units["x.service"] = "active"
+    stops = []
+
+    def run(argv, timeout=30):
+        if argv[:2] == ["systemctl", "stop"] and not stops:
+            stops.append(argv)
+            return RunResult(255, "", "", timed_out=True)
+        return known(argv)
+
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "new"})], t)
+    res = apply(plan, plan.hash, t, Journal(), "r1")
+    assert res.failed == "u" and stops and "connection" not in res.why
+    assert t.files["/etc/systemd/system/x.service"][0] == b"old" and t.units["x.service"] == "active"
+
+
+def test_oserror_and_transport_error_report_their_reason_without_leaking_to_journal():
+    import errno
+    from onmysayso_infra.ssh_transport import TransportError
+
+    t = FakeTarget()
+
+    def full_disk(path, data, mode):
+        raise OSError(errno.ENOSPC, "No space left on device", path)
+
+    t.write_file = full_disk
+    plan = make_plan([Step("f", "file", {"path": "/var/lib/x", "mode": "0644", "content": "hi"})], t)
+    j = Journal()
+    res = apply(plan, plan.hash, t, j, "r1")
+    assert res.failed == "f" and "No space left on device" in res.why and "/var/lib/x" in res.why
+    assert "No space left" not in json.dumps(j.events)
+
+    t2 = FakeTarget()
+
+    def dropped(path):
+        raise TransportError("link dropped")
+
+    plan2 = make_plan([Step("d", "dir", {"path": "/var/lib/x", "mode": "0755"})], t2)
+    t2.stat = dropped
+    j2 = Journal()
+    res2 = apply(plan2, plan2.hash, t2, j2, "r2")
+    assert res2.failed == "d" and res2.why == "link dropped"
+
+
+def test_run_step_timeout_says_it_took_too_long():
+    t = FakeTarget()
+    t.run = lambda argv, timeout=30: RunResult(255, "", "", timed_out=True)
+    plan = make_plan([Step("x", "run", {"argv": ["slow"], "check": ["never"], "undo": "none"})], t)
+    res = apply(plan, plan.hash, t, Journal(), "r1")
+    assert res.failed == "x" and "it took too long" in res.why and "exit code 255" not in res.why
+
+
+def test_journal_runs_filters_by_host_and_orders_newest_first():
+    j = Journal()
+    j.add(run="r-a1", step="s", state="started", host="host-a")
+    j.add(run="r-a1", step="s", state="done")
+    j.add(run="r-b1", step="s", state="started", host="host-b")
+    j.add(run="r-b1", step="s", state="done")
+    j.add(run="r-a2", step="s", state="started", host="host-a")
+    j.add(run="r-a2", step="s", state="done")
+    j.add(run="r-a3", step="s", state="started", host="host-a")
+    j.add(run="r-a3", step="s", state="done")
+    j.add(run="r-a3", step="s", state="undone")
+    assert j.runs("host-a") == ["r-a2", "r-a1"]
+    assert j.runs("host-b") == ["r-b1"]
+    assert j.runs("host-c") == []
+
+
+@pytest.mark.parametrize("fail_cmd", ["stop", "disable"])
+def test_failed_fresh_unit_rollback_keeps_unit_file_and_receipt(fail_cmd):
+    t = FakeTarget()
+    known = t.run
+
+    def run(argv, timeout=30):
+        if argv[:2] == ["systemctl", "start"]:
+            return RunResult(1, "")
+        if argv[:2] == ["systemctl", fail_cmd]:
+            return RunResult(1, "")
+        return known(argv)
+
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "[Service]\n"})], t)
+    j = Journal()
+    res = apply(plan, plan.hash, t, j, "r1")
+    assert res.failed == "u"
+    assert "/etc/systemd/system/x.service" in t.files
+    assert "NOT put back" in res.why
+    assert "journalctl -u x.service" in res.why and f"systemctl {fail_cmd} x.service" in res.why
+    failed = [e for e in j.events if e["state"] == "failed"][0]
+    assert failed["receipt"] and failed["receipt"]["existed"] is False
+
+
+@pytest.mark.parametrize("fail_at", ["stop", "daemon-reload", "enable", "start", "is-active-after-start"])
+def test_failed_existing_unit_rollback_keeps_backup_and_receipt(fail_at):
+    t = FakeTarget()
+    t.files["/etc/systemd/system/x.service"] = (b"old", 0o644)
+    t.units["x.service"] = "active"
+    t.enabled["x.service"] = True
+    known = t.run
+    starts = 0
+    stops = 0
+    reloads = 0
+    enables = 0
+    in_undo = False
+
+    def run(argv, timeout=30):
+        nonlocal starts, stops, reloads, enables, in_undo
+        if argv[:2] == ["systemctl", "start"]:
+            starts += 1
+            if starts == 1:
+                in_undo = True
+                return RunResult(1, "")
+            if fail_at == "start":
+                return RunResult(1, "")
+            t.units[argv[3]] = "active"
+            return RunResult(0, "")
+        if argv[:2] == ["systemctl", "is-active"] and in_undo:
+            if fail_at == "is-active-after-start":
+                return RunResult(3, "failed")
+            return known(argv)
+        if argv[:2] == ["systemctl", "stop"] and in_undo:
+            stops += 1
+            if fail_at == "stop":
+                return RunResult(1, "")
+        if argv[:2] == ["systemctl", "daemon-reload"] and in_undo:
+            reloads += 1
+            if fail_at == "daemon-reload":
+                return RunResult(1, "")
+        if argv[:2] == ["systemctl", "enable"] and in_undo:
+            enables += 1
+            if fail_at == "enable":
+                return RunResult(1, "")
+        return known(argv)
+
+    t.run = run
+    plan = make_plan([Step("u", "unit", {"name": "x.service", "content": "new"})], t)
+    j = Journal()
+    res = apply(plan, plan.hash, t, j, "r1")
+    assert res.failed == "u"
+    backups = [k for k in t.files if ".onmysayso-prev" in k]
+    assert len(backups) == 1 and t.files[backups[0]][0] == b"old"
+    assert "x.service is NOT as it was before" in res.why
+    assert "journalctl -u x.service" in res.why
+    assert "systemctl start x.service" in res.why
+    failed = [e for e in j.events if e["state"] == "failed"][0]
+    assert failed["receipt"] and failed["receipt"]["backup"] == backups[0]
+
+
+def test_run_step_error_redacts_secrets_in_why_and_journal():
+    t = FakeTarget()
+    t.run = lambda argv, timeout=30: RunResult(1, "", "bad LLM_API_KEY=bbbb2222 and Bearer jwtToken9876543210abcdef\n")
+    plan = make_plan([Step("x", "run", {"argv": ["curl", "http://127.0.0.1"], "check": ["never"], "undo": "none"})], t)
+    j = Journal()
+    res = apply(plan, plan.hash, t, j, "r1")
+    assert res.failed == "x"
+    assert "bbbb2222" not in res.why and "jwtToken9876543210abcdef" not in res.why
+    assert "<redacted>" in res.why
+    assert "bbbb2222" not in json.dumps(j.events)
+
+
+def test_host_lock_blocks_same_site_and_host_only(tmp_path):
+    from onmysayso_infra.engine import host_lock
+
+    site_a = tmp_path / "a.toml"
+    site_b = tmp_path / "b.toml"
+    site_a.write_text("")
+    site_b.write_text("")
+    state = tmp_path / "state"
+    state.mkdir()
+    with host_lock(state, site_a, "h1@127.0.0.1"):
+        with pytest.raises(StepError, match="another setup is running"):
+            with host_lock(state, site_a, "h1@127.0.0.1"):
+                pass
+        # Different host or different site is allowed
+        with host_lock(state, site_a, "h2@127.0.0.1"):
+            with host_lock(state, site_b, "h1@127.0.0.1"):
+                pass
+    # Released after exiting the context
+    with host_lock(state, site_a, "h1@127.0.0.1"):
+        pass

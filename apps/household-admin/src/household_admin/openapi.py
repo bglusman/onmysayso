@@ -11,7 +11,15 @@ from household_admin.registry import CHANGE_MADE, QUESTION, Kind, Operation, Reg
 from household_admin.shapes import Shape, flag, text, thing
 
 ERROR = thing({"error": thing({"code": {"type": "string"}, "message": {"type": "string"}, "hint": {"type": "string"}})})
-SESSION = thing({"set_up": flag(), "signed_in": flag(), "demo": flag(), "csrf": {"type": "string"}})
+SESSION = thing({
+    "set_up": flag(),
+    "signed_in": flag(),
+    "demo": flag(),
+    "csrf": {"type": "string"},
+    "tls": flag(),
+    "tls_self_signed": flag(),
+    "code_command": {"type": "string"},
+})
 CONFIRM = text("the number of the question that this answers with yes", longest=40)
 LOOK = flag("only say what would change, and give a number to do it with")
 

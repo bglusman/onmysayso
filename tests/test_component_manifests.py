@@ -3,6 +3,8 @@ config check. Nothing here touches a network or a host (a fake host answers ever
 
 from pathlib import Path
 
+import pytest
+
 from onmysayso_infra.doctor import run_doctor
 from onmysayso_infra.manifest import find_manifests, load_manifests
 from onmysayso_infra.probes import FileStat, HttpOutcome, TcpOutcome
@@ -11,7 +13,7 @@ from onmysayso_infra.site import load_site
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "libs/onmysayso-infra/examples/onmysayso.site.example.toml"
 IDS = {"ha-voice-shim", "livekit-voice", "wyoming-stt", "wyoming-tts"}   # what the example site places
-ALL = IDS | {"core", "esphome-satellite", "voice-pe-firmware", "atom-echo-firmware", "lk-jwt", "llama-server", "livekit-sfu", "matrix-agent", "matrix-homeserver", "wyoming-faster-whisper",
+ALL = IDS | {"core", "household-admin", "esphome-satellite", "voice-pe-firmware", "atom-echo-firmware", "lk-jwt", "llama-server", "livekit-sfu", "matrix-agent", "matrix-homeserver", "wyoming-faster-whisper",
              "wyoming-piper"}   # every committed manifest (the wizard installs the second group)
 
 
@@ -318,3 +320,188 @@ def test_voice_pe_room_recording_switch_defaults_and_safety():
     assert {"switch.turn_off": "room_recording"} in va_end[0]["if"]["then"]
     va_err = overlay["voice_assistant"]["on_error"]
     assert {"switch.turn_off": "room_recording"} in va_err[0]["if"]["then"]
+
+
+def _stub_bin(directory: Path, name: str, body: str) -> None:
+    p = directory / name
+    p.write_text("#!/bin/sh\n" + body + "\n")
+    p.chmod(0o755)
+
+
+def test_llama_server_binary_step_verifies_arch_specific_checksum_and_version(tmp_path):
+    """Run the actual shell scripts from deploy/llama-server/component.toml with stub programs on PATH."""
+    import hashlib
+    import os
+    import subprocess
+    import tomllib
+
+    manifest = tomllib.loads((ROOT / "deploy/llama-server/component.toml").read_text())
+    cfg = {c["key"]: c["default"] for c in manifest["config"] if "default" in c}
+    step = next(s for s in manifest["install"] if s["id"] == "binary")
+    dl_argv, _tar_argv, ver_argv, _stamp_argv = step["argv"]
+
+    def run_dl(arch: str, payload: bytes, x64_sum: str, arm_sum: str) -> subprocess.CompletedProcess[str]:
+        bindir = tmp_path / f"bin-{arch}-{len(payload)}-{x64_sum[:4]}-{arm_sum[:4]}"
+        outdir = tmp_path / f"out-{arch}-{len(payload)}-{x64_sum[:4]}-{arm_sum[:4]}"
+        bindir.mkdir()
+        outdir.mkdir()
+        (tmp_path / "payload").write_bytes(payload)
+        _stub_bin(bindir, "uname", f'echo "{arch}"')
+        _stub_bin(bindir, "curl", f'while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; cp "{tmp_path / "payload"}" "$out"')
+        # Real SHA-256 verification using Python hashlib (works on macOS and Linux)
+        import sys
+        _stub_bin(
+            bindir,
+            "sha256sum",
+            f'exec "{sys.executable}" -c \'import hashlib,sys\n'
+            'want, path = sys.stdin.read().split(None, 1)\n'
+            'got = hashlib.sha256(open(path.strip(), "rb").read()).hexdigest()\n'
+            'sys.exit(0 if got == want else 1)\'',
+        )
+        env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+        values = {
+            "${bin_dir}": str(outdir),
+            "${build}": cfg["build"],
+            "${build_sha256}": x64_sum,
+            "${build_sha256_arm64}": arm_sum,
+        }
+        return subprocess.run([values.get(a, a) for a in dl_argv], env=env, capture_output=True, text=True, check=False)
+
+    arm_data = b"arm64-archive"
+    x64_data = b"x64-archive"
+    arm_sha = hashlib.sha256(arm_data).hexdigest()
+    x64_sha = hashlib.sha256(x64_data).hexdigest()
+    assert arm_sha != x64_sha
+
+    # Correct arch-specific checksums pass
+    assert run_dl("aarch64", arm_data, x64_sha, arm_sha).returncode == 0
+    assert run_dl("x86_64", x64_data, x64_sha, arm_sha).returncode == 0
+    # Swapped / wrong checksums fail (catches removed checksum check AND ARM given x64 checksum)
+    bad_arm = run_dl("aarch64", arm_data, arm_sha, x64_sha)
+    assert bad_arm.returncode != 0 and "checksum" in bad_arm.stderr
+    bad_x64 = run_dl("x86_64", x64_data, arm_sha, x64_sha)
+    assert bad_x64.returncode != 0 and "checksum" in bad_x64.stderr
+    bad_tampered = run_dl("x86_64", b"tampered", x64_sha, arm_sha)
+    assert bad_tampered.returncode != 0 and "checksum" in bad_tampered.stderr
+
+    # Old glibc on 64-bit ARM fails BEFORE downloading (curl is never called); 2.38+ downloads
+    model_step = next(s for s in manifest["install"] if s["id"] == "model")
+    assert "binary" in model_step.get("after", [])
+
+    def run_dl_glibc(arch: str, glibc: str) -> tuple[subprocess.CompletedProcess[str], bool]:
+        tag = f"g-{arch}-{glibc}".replace(" ", "-")
+        bindir = tmp_path / f"bin-{tag}"
+        outdir = tmp_path / f"out-{tag}"
+        marker = outdir / "curl-called"
+        bindir.mkdir()
+        outdir.mkdir()
+        (tmp_path / "payload").write_bytes(arm_data)
+        _stub_bin(bindir, "uname", f'echo "{arch}"')
+        _stub_bin(bindir, "getconf", f'echo "{glibc}"')
+        _stub_bin(bindir, "curl", f'touch "{marker}"; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; cp "{tmp_path / "payload"}" "$out"')
+        import sys
+        _stub_bin(
+            bindir,
+            "sha256sum",
+            f'exec "{sys.executable}" -c \'import hashlib,sys\n'
+            'want, path = sys.stdin.read().split(None, 1)\n'
+            'got = hashlib.sha256(open(path.strip(), "rb").read()).hexdigest()\n'
+            'sys.exit(0 if got == want else 1)\'',
+        )
+        env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+        values = {"${bin_dir}": str(outdir), "${build}": cfg["build"], "${build_sha256}": x64_sha, "${build_sha256_arm64}": arm_sha}
+        res = subprocess.run([values.get(a, a) for a in dl_argv], env=env, capture_output=True, text=True, check=False)
+        return res, marker.exists()
+
+    for old in ("glibc 2.36", "glibc 2.37"):
+        res, called = run_dl_glibc("aarch64", old)
+        assert res.returncode != 0 and "Debian 13" in res.stderr and not called
+    res_ok, called_ok = run_dl_glibc("aarch64", "glibc 2.38")
+    assert res_ok.returncode == 0 and called_ok
+    res_arm64, called_arm64 = run_dl_glibc("arm64", "glibc 2.36")
+    assert res_arm64.returncode != 0 and "Debian 13" in res_arm64.stderr and not called_arm64
+
+    # Now test the --version "does it run here" script
+    def run_ver(arch: str, exit_code: int, err_text: str) -> subprocess.CompletedProcess[str]:
+        bindir = tmp_path / f"vbin-{arch}-{exit_code}"
+        outdir = tmp_path / f"vout-{arch}-{exit_code}"
+        bindir.mkdir(exist_ok=True)
+        outdir.mkdir(exist_ok=True)
+        _stub_bin(bindir, "uname", f'echo "{arch}"')
+        _stub_bin(outdir, "llama-server", f'echo "{err_text}" >&2; exit {exit_code}')
+        env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+        return subprocess.run([str(outdir) if a == "${bin_dir}" else a for a in ver_argv], env=env, capture_output=True, text=True, check=False)
+
+    assert run_ver("aarch64", 0, "").returncode == 0
+    arm_fail = run_ver("aarch64", 1, "libggml.so: GLIBC_2.38 not found")
+    assert arm_fail.returncode != 0
+    assert "GLIBC_2.38 not found" in arm_fail.stderr
+    assert "Debian 13" in arm_fail.stderr
+    x64_fail = run_ver("x86_64", 1, "missing libgomp.so.1")
+    assert x64_fail.returncode != 0
+    assert "missing libgomp.so.1" in x64_fail.stderr
+    assert "Debian 13" not in x64_fail.stderr
+
+
+def test_core_household_step_redacts_credentials_in_disagrees_error(tmp_path):
+    """A hand-written credentialed decisions.local.url must never print its password in the disagrees error."""
+    import json
+    import subprocess
+    import sys
+    import tomllib
+
+    manifest = tomllib.loads((ROOT / "deploy/core/component.toml").read_text())
+    step = next(s for s in manifest["install"] if s["id"] == "household")
+    py_argv = step["argv"][1]
+    assert py_argv[:2] == ["python3", "-c"]
+    script = py_argv[2]
+
+    env_file = tmp_path / "core.env"
+    env_file.write_text("CORE_DEVICE_TOKEN=tok-123\n")
+    out_file = tmp_path / "household.json"
+    applied_file = tmp_path / "household.applied"
+    applied_file.write_text("decisions_local_url=http://127.0.0.1:8080/v1\ndecisions_local_model=m1\n")
+
+    for bad_url in ("https://user:secretpass@host/v1", "https://user:p@ss@host/v1"):
+        out_file.write_text(json.dumps({"decisions": {"local": {"url": bad_url, "model": "m1"}}}))
+        args = [
+            str(env_file), str(out_file), "/var/lib/onmysayso", "dev", "owner",
+            "http://127.0.0.1:18090/v1", "m", "http://127.0.0.1:8123", "20",
+            "none", "none", str(applied_file), "auto",
+            "http://127.0.0.1:9090/v1", "m1", "none", "none",
+        ]
+        res = subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, check=False)
+        assert res.returncode != 0
+        assert "disagrees with" in res.stderr
+        assert "secretpass" not in res.stderr and "p@ss" not in res.stderr
+        assert "https://***@host/v1" in res.stderr
+
+    # A URL with @ only in the query string is not mangled
+    out_file.write_text(json.dumps({"decisions": {"local": {"url": "https://host/v1?x=a@b", "model": "m1"}}}))
+    res_q = subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, check=False)
+    assert res_q.returncode != 0 and "https://host/v1?x=a@b" in res_q.stderr
+
+
+def test_core_state_dir_outside_systemd_folder_is_refused_at_plan_time(tmp_path):
+    from onmysayso_infra.manifest import load_manifest
+    from onmysayso_infra.setup import SetupError, steps_for_host
+
+    repo_root = Path(__file__).resolve().parents[1]
+    core_manifest = load_manifest(repo_root / "deploy" / "core" / "component.toml")
+    sha = "a" * 40
+    for bad in ("/var/lib/custom-core", "/var/lib/onmysayso/"):
+        s = tmp_path / "site.toml"
+        s.write_text(
+            f'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'
+            f'[components.core]\nhost = "h"\n[components.core.config]\n'
+            f'commit = "{sha}"\nllm_url = "http://127.0.0.1:8080"\nllm_model = "m"\nstate_dir = "{bad}"\n'
+        )
+        with pytest.raises(SetupError, match="/var/lib/onmysayso"):
+            steps_for_host(load_site(s), {"core": core_manifest}, "h")
+    s_ok = tmp_path / "site_ok.toml"
+    s_ok.write_text(
+        f'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n'
+        f'[components.core]\nhost = "h"\n[components.core.config]\n'
+        f'commit = "{sha}"\nllm_url = "http://127.0.0.1:8080"\nllm_model = "m"\nstate_dir = "/var/lib/onmysayso"\n'
+    )
+    assert steps_for_host(load_site(s_ok), {"core": core_manifest}, "h")

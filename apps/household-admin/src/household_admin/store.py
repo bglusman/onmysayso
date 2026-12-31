@@ -212,7 +212,8 @@ class Workspace:
         self.root = root.expanduser().resolve()
         self.satellite_dir = self.root / "satellites"
         if not self.household_path.is_file():
-            raise Refused(f"There is no household.json in {self.root}.", code="no_settings")
+            raise Refused(f"There is no household.json in {self.root}.", code="no_settings",
+                          hint="Copy the one that your core uses into that folder first, or run: sudo onmysayso-admin-apply --refresh-page. To only look around: household-admin --demo")
         self.admin = private_dir(self.root / "admin")
         self.history_dir = private_dir(self.admin / "history")
         self._environ = os.environ if environ is None else environ
@@ -578,8 +579,23 @@ class Workspace:
             journal.unlink(missing_ok=True)
             raise Refused(f"The files could not be written ({type(exc).__name__}). Nothing was changed.", code="not_written", status=500) from exc
         self.keys.agree(agree)
+        self._note_deleted_files(plan)
         self._finish(entry)
         journal.unlink(missing_ok=True)
+
+    def _note_deleted_files(self, plan: list[tuple[Path, str | None, str | None]]) -> None:
+        sat_changes = [(p, before, after) for p, before, after in plan if p.parent == self.satellite_dir and p.suffix == ".toml"]
+        if not sat_changes:
+            return
+        path = self.admin / "deleted-files.json"
+        data = read_json(path, {})
+        sats = dict(data.get("satellites") or {}) if isinstance(data.get("satellites"), dict) else {}
+        for p, before, after in sat_changes:
+            if after is None and before is not None:
+                sats[p.name] = hashlib.sha256(before.encode("utf-8")).hexdigest()
+            elif after is not None:
+                sats.pop(p.name, None)
+        write_atomic(path, json.dumps({**data, "satellites": sats}, indent=1) + "\n", mode=0o600)
 
     def _finish(self, entry: dict[str, Any]) -> None:
         if not (self.history_dir / f"{entry['id']}.json").exists():

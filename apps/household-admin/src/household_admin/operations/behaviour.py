@@ -65,7 +65,7 @@ def try_out(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
 
 
 @registry.edit("behaviour.set_script", "Uses a script for one decision in place of the built-in rule.", takes={"decision": DECISION, "script": SCRIPT}, needs=("decision", "script"),
-               confirm="It is used for every request from the next start of the assistant on. If it fails, the most cautious answer counts.")
+               confirm="Saved as a draft, not in use yet. After you apply it under Settings and restart the assistant, it is used for every request. If it fails, the most cautious answer counts.")
 def set_script(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     rule, script = BY_NAME[args["decision"]], args["script"].replace("\r\n", "\n")
     if problem := check_script(rule.name, script, rule.delegates):

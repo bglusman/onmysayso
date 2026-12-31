@@ -7,19 +7,22 @@ written only by `secret-file`, whose value is made on the target and never reach
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat as statmod
 import tarfile
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from onmysayso_infra.probes import FileStat
-from onmysayso_infra.ssh_transport import RunResult, TransportError, check_remote_path
+from onmysayso_infra.ssh_transport import RunResult, TransportError, check_remote_path, last_words
 
 
 class Target(Protocol):
@@ -43,6 +46,26 @@ class Target(Protocol):
 
 class StepError(Exception):
     """A step failed. The message never contains output from the host."""
+
+    def __init__(self, message: str = "", *, receipt: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.receipt = receipt
+
+
+@contextmanager
+def host_lock(state: Path, site_path: Path, host: str) -> Iterator[None]:
+    """Serialize setup apply/rollback for one site and host on this computer (for ssh hosts too)."""
+    key = hashlib.sha256(f"{site_path.resolve()}\0{host}".encode()).hexdigest()[:16]
+    lock_path = state / f"setup-{key}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StepError(f"another setup is running for {host}") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -167,6 +190,10 @@ def _check_unit_env(t: Target, p: Mapping[str, Any]) -> None:
         raise StepError(f"missing {', '.join(missing)} in {env_file}; add NAME=value (mode 0600) before applying")
 
 
+SETTLE_S = 8   # seconds a started service has to stay up: the core reads its settings for two or three before it can fail
+_sleep = time.sleep   # a seam: tests do not wait
+
+
 def unit_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     _check_unit_env(t, p)
     existed = t.stat(_unit_path(p)) is not None
@@ -182,30 +209,72 @@ def unit_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
         steps.append(["systemctl", "stop", "--", str(p["name"])])   # a running service keeps its old unit and config until stopped
     steps.append(["systemctl", "start", "--", str(p["name"])])
     for argv in steps:
-        if t.run(argv).code != 0:
-            unit_undo(t, p, receipt)   # a failed step leaves no half-installed unit behind: the retry starts from the real prior state
-            raise StepError(f"{' '.join(argv[:2])} failed; the unit was put back as it was. Undo the whole run to put back the files it reads")
+        r = t.run(argv)
+        if r.code == 255 and not r.timed_out:   # a service that is slow to stop is no lost connection
+            raise TransportError("connection to the host was lost while starting the service")
+        if r.code != 0:
+            left = _unit_back(t, p, receipt)   # a failed step leaves no half-installed unit behind: the retry starts from the real prior state
+            raise StepError(f"{' '.join(argv[:2])} failed; only the unit file was put back, any new program or setting files from this run are still there. "
+                            f"Why it failed: journalctl -u {p['name']} -n 40.{left}", receipt=receipt if left else None)
+    for _ in range(SETTLE_S):   # `start` succeeds as soon as the program runs, also when it dies a moment later and is started again and again
+        _sleep(1)
+        check = t.run(["systemctl", "is-active", "--", str(p["name"])])
+        if check.code == 255 and not check.timed_out:
+            raise TransportError("connection to the host was lost while checking whether the service stayed up")
+        if check.code != 0:
+            left = _unit_back(t, p, receipt)
+            raise StepError(f"{p['name']} stops soon after its start; only the unit file was put back, any new program or setting files from this run are still there. "
+                            f"Why it stopped: journalctl -u {p['name']} -n 40.{left}", receipt=receipt if left else None)
     return receipt
 
 
 def unit_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
-    """Put the unit back as it was: stop it, restore (or remove) the file, reload systemd, then restore enabled and running."""
+    """The unit's part of a rollback. A service that does not run yet is no reason to stop there: the files it reads are put back after it,
+    and the rollback starts it again at its end and names it when that fails."""
+    _unit_back(t, p, r)
+
+
+def _unit_back(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> str:
+    """Put the unit back as it was: stop it, restore (or remove) the file, reload systemd, then restore enabled and running. Returns what
+    did not work, in words for a person, or ""."""
     name = str(p["name"])
-    t.run(["systemctl", "stop", "--", name])
     if not r.get("existed"):
-        t.run(["systemctl", "disable", "--", name])
+        if t.run(["systemctl", "stop", "--", name]).code != 0:
+            raise StepError(f"{name} was NOT put back to its old state (systemctl stop failed); {_unit_path(p)} was kept for manual recovery. "
+                            f"Look: journalctl -u {name} -n 40. Repair: systemctl stop {name} && systemctl disable {name}",
+                            receipt=dict(r))
+        if t.run(["systemctl", "disable", "--", name]).code != 0:
+            raise StepError(f"{name} was NOT put back to its old state (systemctl disable failed); {_unit_path(p)} was kept for manual recovery. "
+                            f"Look: journalctl -u {name} -n 40. Repair: systemctl disable {name} && rm -f {_unit_path(p)}",
+                            receipt=dict(r))
         t.remove_file(_unit_path(p))
-        t.run(["systemctl", "daemon-reload"])
-        return
+        if t.run(["systemctl", "daemon-reload"]).code != 0:
+            raise StepError(f"{name} was NOT put back to its old state (systemctl daemon-reload failed); manual recovery is needed. "
+                            f"Look: journalctl -u {name} -n 40. Repair: systemctl daemon-reload",
+                            receipt=dict(r))
+        return ""
     backup = str(r["backup"])
     if t.stat(backup) is None:
-        raise StepError("the saved copy of the previous unit is gone; restore it by hand")
+        raise StepError("the saved copy of the previous unit is gone; restore it by hand", receipt=dict(r))
+    failed: list[str] = []
+    if t.run(["systemctl", "stop", "--", name]).code != 0:
+        failed.append("systemctl stop")
     t.copy_file(backup, _unit_path(p), 0o644)
-    t.run(["systemctl", "daemon-reload"])   # before any start: systemd must read the restored file first
-    t.run(["systemctl", "enable" if r.get("was_enabled") else "disable", "--", name])
-    if r.get("was_active"):
-        t.run(["systemctl", "start", "--", name])
+    reloaded = t.run(["systemctl", "daemon-reload"]).code == 0   # before any start: systemd must read the restored file first
+    if not reloaded:
+        failed.append("systemctl daemon-reload")
+    toggle = "enable" if r.get("was_enabled") else "disable"
+    if t.run(["systemctl", toggle, "--", name]).code != 0:
+        failed.append(f"systemctl {toggle}")
+    if r.get("was_active") and reloaded:
+        if t.run(["systemctl", "start", "--", name]).code != 0 or t.run(["systemctl", "is-active", "--", name]).code != 0:
+            failed.append("systemctl start")
+    if failed:
+        action = f"systemctl start {name}" if r.get("was_active") else f"systemctl stop {name}"
+        return (f" {name} is NOT as it was before ({', '.join(failed)} failed); a copy of its old unit was kept: {backup}. "
+                f"To repair, after its files are right: cp {backup} {_unit_path(p)} && systemctl daemon-reload && {action}")
     t.remove_file(backup)   # last: an undo that is cut off before this can be run again
+    return ""
 
 
 def mode_check(t: Target, p: Mapping[str, Any]) -> bool:
@@ -285,8 +354,12 @@ def tree_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     dest = _path(p, "dest")
     existed = t.stat(dest) is not None
     previous = valid_commit(t.read_file(dest + _COMMIT)) if existed else None
+    try:
+        source = _SOURCE(str(p["commit"]))
+    except OSError as e:
+        raise StepError(str(e)) from e
     t.make_dir(dest, 0o755)
-    t.extract_tar(dest, _SOURCE(str(p["commit"])))
+    t.extract_tar(dest, source)
     t.write_file(dest + _COMMIT, (str(p["commit"]) + "\n").encode(), 0o644)
     return {"created": not existed, **({"previous_commit": previous} if previous else {})}
 
@@ -321,6 +394,12 @@ def _argvs(v: Any) -> list[list[str]]:
     return [[str(a) for a in c] for c in v] if v and isinstance(v[0], list) else [[str(a) for a in v]]
 
 
+def _short(argv: list[str]) -> str:
+    """Enough of a command to recognise it: a script given to `sh -c` or `python3 -c` is not repeated."""
+    words = [a if "\n" not in a and len(a) <= 120 else "..." for a in argv[:8]]
+    return " ".join(words) + (" ..." if len(argv) > 8 else "")
+
+
 def run_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
     pre = [c for c in p.get("creates", []) if t.stat(check_remote_path(str(c))) is not None]   # what already existed is not ours to undo
     saved: dict[str, dict[str, Any]] = {}
@@ -336,8 +415,10 @@ def run_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
         else:
             saved[path] = {"existed": False}
     for argv in _argvs(p["argv"]):
-        if t.run(argv, float(p.get("timeout", 900))).code != 0:
-            raise StepError("command failed")
+        r = t.run(argv, float(p.get("timeout", 900)))
+        if r.code != 0:
+            said = "it took too long" if r.timed_out else last_words(r.stderr) or f"exit code {r.code}, and it said nothing"
+            raise StepError(f"`{_short(argv)}` failed: {said}")
     return {"preexisting": pre, **({"restore": saved} if saved else {})}
 
 
@@ -415,6 +496,11 @@ class Journal:
             with os.fdopen(fd, "a") as f:
                 f.write(json.dumps(event, sort_keys=True) + "\n")
 
+    def runs(self, host: str) -> list[str]:
+        """The runs on this host that still have something in place, newest first."""
+        here = dict.fromkeys(str(e.get("run", "")) for e in self.events if e.get("state") == "started" and e.get("host") == host)
+        return [r for r in reversed(here) if any(self.state(r, s) == "done" for s in self.steps_done(r))]
+
     def state(self, run: str, step: str) -> str:
         last = ""
         for e in self.events:
@@ -461,10 +547,19 @@ class ApplyResult:
     why: str = ""   # what a person should know about the failure, when the step says
 
 
+def _failure_why(e: BaseException) -> str:
+    if isinstance(e, (StepError, TransportError)):
+        return str(e)
+    if isinstance(e, OSError):
+        return (e.strerror + (f" ({e.filename})" if e.filename else "")) if e.strerror else (str(e) or type(e).__name__)
+    return ""
+
+
 def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run: str, *,
-          resume: bool = False, host: str = "") -> ApplyResult:
+          resume: bool = False, host: str = "", starting: Callable[[Step], None] = lambda step: None) -> ApplyResult:
     """Run the unsatisfied steps in order. `expected_hash` is the hash the person reviewed. A step whose check
-    already passes is skipped. On failure the run stops and says which step; nothing later runs."""
+    already passes is skipped. On failure the run stops and says which step; nothing later runs. `starting` is told
+    of each step before it runs: some take minutes."""
     if expected_hash != plan.hash:
         raise StepError("the plan changed since it was reviewed; plan again")
     out = ApplyResult(run)
@@ -484,13 +579,14 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
             existed = not already and any(target.stat(path) is not None for path in paths)
         except (StepError, TransportError, tarfile.TarError, OSError, ValueError, KeyError) as e:   # a dropped link while asking the host
             journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=False, receipt={})
-            out.failed = s.id
+            out.failed, out.why = s.id, _failure_why(e)
             return out
         if already:
             out.skipped.append(s.id)
             continue
         journal.add(run=run, step=s.id, state="started", kind=s.kind, params=dict(s.params), host=host, running=running,
                     existed=existed)
+        starting(s)
         receipt: dict[str, Any] | None = None
         try:
             receipt = do(target, {**s.params, "_run": run})   # `_run` names this run's backups; it is never part of the plan hash
@@ -507,8 +603,9 @@ def apply(plan: Plan, expected_hash: str, target: Target, journal: Journal, run:
                         undone = True
                 except (StepError, TransportError, OSError, ValueError, KeyError):
                     undone = False
-            journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=undone, receipt=receipt or {})
-            out.failed, out.why = s.id, str(e) if isinstance(e, StepError) else ""
+            saved_receipt = receipt if receipt is not None else (e.receipt if isinstance(e, StepError) and e.receipt else {})
+            journal.add(run=run, step=s.id, state="failed", error=type(e).__name__, undone=undone, receipt=saved_receipt)
+            out.failed, out.why = s.id, _failure_why(e)
             return out
         journal.add(run=run, step=s.id, state="done", receipt=receipt)
         out.done.append(s.id)
