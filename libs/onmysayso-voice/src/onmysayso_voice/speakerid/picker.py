@@ -175,7 +175,7 @@ class VoicePicker:
     def _pick(self, x: np.ndarray, *, defer: bool = False, fresh: bool = False) -> str:
         seconds, now = len(x) / MODEL_RATE, self._clock()
         scores = self._store.scores(self._embed(x), channel=self._channel) if len(x) else {}
-        d = decide(scores, self._store.roles, seconds, self._policy)
+        d = decide(scores, self._store.roles, seconds, self._policy) if len(x) else Decision.fail_closed("no_audio")
         best = max(scores, key=lambda n: scores[n], default="")
         voice, why, how = d.label, d.reason, "voice"
         unclear = d.reason in ("too_short", "below_threshold") and self._keep_s > 0 and self._sessions()

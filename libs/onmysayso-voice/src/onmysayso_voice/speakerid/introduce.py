@@ -1192,9 +1192,26 @@ class Introductions:
             return line
         return self._again(m, line)
 
+    def _introducer_clear(self, m: _Meeting, mark: np.ndarray, scores: Mapping[str, float], intro_score: float) -> bool:
+        """True when ``intro_score`` clears any close pair and leads every other saved voice and the newcomer by ``AHEAD_MIN``."""
+        if unclear_pair(m.introducer, scores, self._voices.close_pairs, self._voice_policy().margin):
+            return False
+        other_saved = max((s for n, s in scores.items() if n != m.introducer), default=-1.0)
+        if intro_score - other_saved <= AHEAD_MIN:
+            return False
+        return not (m.marks and intro_score - cosine(np.mean(m.marks, axis=0), mark) <= AHEAD_MIN)
+
+    async def _introducer_leads(self, m: _Meeting, x: np.ndarray) -> bool:
+        """True when ``x`` leads every other saved voice and the newcomer's sample for ``m.introducer``."""
+        if not len(x):
+            return False
+        mark = await asyncio.to_thread(self._embed, x)
+        scores = self._voices.store.scores(mark, channel=self._channel)
+        return self._introducer_clear(m, mark, scores, scores.get(m.introducer, -1.0))
+
     async def _short_yes_ok(self, m: _Meeting, x: np.ndarray) -> bool:
         """Accept a too-short yes when the last clear turn in this introduction was the introducer's
-        and this utterance is alike enough to them and not more like somebody else."""
+        and this utterance is alike enough to them and clearly ahead of everybody else and the newcomer."""
         if m.last_clear_voice != m.introducer or not len(x):
             return False
         if float(np.sqrt(np.mean(np.square(x)))) < MIN_RMS:
@@ -1205,12 +1222,7 @@ class Introductions:
         short_threshold = float(getattr(self._voices._picker, "_short_threshold", 0.3))
         if intro_score < short_threshold:
             return False
-        if unclear_pair(m.introducer, scores, self._voices.close_pairs, self._voice_policy().margin):
-            return False
-        other_saved = max((s for n, s in scores.items() if n != m.introducer), default=-1.0)
-        if intro_score <= other_saved:
-            return False
-        return not (m.marks and intro_score <= cosine(np.mean(m.marks, axis=0), mark))
+        return self._introducer_clear(m, mark, scores, intro_score)
 
     async def _confirm_same_person(self, m: _Meeting, text: str, voice: str | None, *,
                                    x: np.ndarray | None = None,
@@ -1228,6 +1240,8 @@ class Introductions:
             if m.awaiting_introducer:
                 c_voice = consent_voice if consent_voice is not None else voice
                 if c_voice == m.introducer and c_voice != m.name and self._adult(c_voice) and consent_certain:
+                    if x is None or not await self._introducer_leads(m, x):
+                        return self._confirm_retry(m, f"I need {m.introducer.title()} to confirm that was {name}. {m.ask}")
                     m.awaiting_same_person = False
                     m.awaiting_introducer = False
                     m.confirm_fails = 0

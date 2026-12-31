@@ -121,7 +121,7 @@ def _list_timers(c: ToolContext, a: dict[str, Any]) -> str:
 
 def _cancel_timer(c: ToolContext, a: dict[str, Any]) -> str:
     label = str(a.get("label") or "")
-    if not label and getattr(c.memory, "unsure_whose", False):  # all of them
+    if not label and getattr(c.memory, "session_unsure", False):  # all of them: session turn without alike
         return Failed("It is not certain enough whose voice this is, so no timer was cancelled. Ask them to say it again in a full sentence.",
                       "I need to hear a little more to be sure it's you, so no timer was cancelled. Please say it again in a full sentence")
     n = c.assistant.timers.cancel_label(label) if label else c.assistant.timers.cancel_all()
@@ -425,8 +425,11 @@ def _remember(c: ToolContext, a: dict[str, Any]) -> str:
     if c.memory.name == "none":
         return Failed("Memory is turned off (--memory none); nothing was stored.", "memory is turned off, so nothing was stored")
     if getattr(c.memory, "unsure_whose", False):
-        return Failed("It is not certain enough whose voice this is, so nothing was stored. Ask them to say it again in a full sentence.",
-                      "I need to hear a little more to be sure it's you, so nothing was stored. Please say it again in a full sentence")
+        if (who := getattr(c.assistant, "no_voice_for", None)):
+            return Failed(f"I don't know {who}'s voice yet, so nothing was stored.",
+                          f"I don't know your voice yet, so nothing was stored. Please ask somebody I know to say: meet {who}.")
+        return Failed("It is not sure who is speaking, so nothing was stored.",
+                      "I'm not sure who is speaking, so I didn't save that.")
     vis = "person" if c.private or c.person_visibility else "household"
     event = Event(session_id=c.session, said_by=c.user, kind="remember", text=fact, turn_id=c.turn_id, visibility=vis)
     can_store = getattr(c.memory, "can_store", None)

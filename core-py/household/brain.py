@@ -74,7 +74,7 @@ from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, H
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
-from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
+from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
@@ -238,6 +238,7 @@ class _AssistantAdapter:
         last_devices: Callable[[Viewer], tuple[tuple[str, ...], bool]] = lambda viewer: ((), False),
         forgetting: ForgetRequest | None = None,
         speaker_voice: m.SpeakerVoice | None = None,
+        no_voice_for: str | None = None,
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
@@ -263,6 +264,7 @@ class _AssistantAdapter:
         self.skill_order, self.skill_words, self.offer_timeout_s = skill_order, skill_words or {}, offer_timeout_s
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
+        self.no_voice_for = no_voice_for  # person name when others have saved voices and this person does not
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
         self.books_offered = books_offered  # the turn just before listed audiobooks: "pick one" means one of them
@@ -877,7 +879,8 @@ class HouseholdAgent(Agent):
                 and forgetting._before is not None
                 and (forgetting._before.private or forgetting._before.local)
             )
-            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=_carried_confirm_assumed(decision, voice))) is not None:
+            no_voice_for: str | None = getattr(self.assistant, "no_voice_for", None)
+            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=_carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
                 if was_private_before:
                     turn_log.private_context = True
                     turn_log.core_private_reply = True
@@ -890,6 +893,7 @@ class HouseholdAgent(Agent):
                 on_tool(True)
                 try:
                     reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
+                                       no_voice_for=no_voice_for,
                                        may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
                 finally:
                     on_tool(False)
@@ -2701,6 +2705,7 @@ class HouseholdBrain:
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
             unsure_whose=m.voice_is_assumed(voice),
+            session_unsure=voice is not None and voice.how == "session" and voice.alike is not True,
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
@@ -2866,6 +2871,7 @@ class HouseholdBrain:
             forgetting=forgetting,
             mcp=turn_mcp,
             speaker_voice=voice,
+            no_voice_for=unknown_voice_name(voice, decision.person) if m.voice_is_assumed(voice) else None,
             skills=self._skills,
             skill_router=self._skill_router,
             form_store=self._form_store,

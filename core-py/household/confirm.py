@@ -9,9 +9,33 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from onmysayso_protocol.messages import SpeakerVoice
+
 ANSWER_S = 60.0  # for the yes
 ASSUMED_REFUSAL = "I need to be sure it's you before I do that. Please say: yes, please do that."
 ASSUMED_GAVE_UP = "I still couldn't tell whose voice that was, so I haven't done it."
+
+
+def unknown_voice_name(voice: SpeakerVoice | None, person: str | None) -> str | None:
+    """When others have saved voices on this device and ``person`` does not, return ``person`` formatted for speech."""
+    if voice is None or not voice.saved or not person:
+        return None
+    name = person.strip()
+    if not name or name.lower() in {s.lower() for s in voice.saved}:
+        return None
+    return name.title() if name.islower() else name
+
+
+def assumed_refusal(*, request: str = "", voice: SpeakerVoice | None = None, person: str | None = None) -> str:
+    """Spoken refusal when an assumed voice hits a high-harm action or an open confirmation."""
+    if (who := unknown_voice_name(voice, person)) is not None:
+        return f"I don't know your voice yet. Please ask somebody I know to say: meet {who}."
+    clean = request.strip().rstrip(".!?").strip()
+    if clean:
+        if len(clean) >= 2 and clean[0].isupper() and clean[1].islower():
+            clean = clean[0].lower() + clean[1:]
+        return f"I'm not sure who is speaking. Please say: {clean}."
+    return ASSUMED_REFUSAL
 
 _LEAD = r"\W*(?:(?:oh|ok|okay|actually|please|well|hey|just|sorry|um|uh|hm+)\b\W*)*"
 _IT = r"(?:it|that|this|them|those|these|(?:the|that|this) (?:whole )?(?:thing|one)|about (?:it|that|this))"
@@ -22,8 +46,11 @@ _REFUSAL = (r"(?:no|nope|nah|no way|not now|not yet|not that|absolutely not|defi
 _NO = re.compile(_LEAD + rf"{_REFUSAL}\b(?:\W+(?:{_REFUSAL}|{_IT}|do (?:it|that)|alone|as it is|then|please|thanks|thank you|sorry|ok|okay)\b)*\W*", re.I)
 _STARTS_YES = re.compile(_LEAD + r"(?:yes|yeah|yep|yup|sure)\b", re.I)
 _YES_ACTION_LEAD = re.compile(_LEAD + r"(?:yes|yeah|yep|yup|sure)\b\W*(?:(?:ok|okay|please|go ahead|and)\b\W*)*", re.I)
-_ACTION_FILLER = frozenset(("the", "a", "an", "my", "our", "your", "to", "for", "in", "on", "at", "of", "from", "with",
-                            "it", "that", "this", "them", "those", "these", "go", "ahead", "and", "do", "please"))
+_DIR_WORDS = frozenset(("from", "to", "into", "onto", "toward", "towards", "in", "out", "on", "off", "up", "down",
+                         "before", "after", "between", "over", "under"))
+_ARTICLES = frozenset(("the", "a", "an", "my", "our", "your", "it", "that", "this", "them", "those", "these",
+                       "go", "ahead", "and", "do", "please"))
+_ACTION_FILLER = _ARTICLES | _DIR_WORDS | frozenset(("for", "at", "of", "with"))
 _TAIL_POLITE = frozenset(("please", "thanks", "thank", "you", "ok", "okay"))
 _NOT_ACTION_YES = frozenset(("no", "not", "don't", "dont", "never", "but", "wait", "except", "unless", "cancel", "stop",
                              "instead", "maybe", "if", "later", "only", "or"))
@@ -58,8 +85,15 @@ class ConfirmOffer:
     asked_with: Any
 
 
+def _direction_pairs(tokens: list[str]) -> list[tuple[str, str]]:
+    """Pair each direction word with the next non-article token (or '' when trailing)."""
+    compact = [w for w in tokens if w not in _ARTICLES]
+    return [(w, compact[i + 1] if i + 1 < len(compact) else "") for i, w in enumerate(compact) if w in _DIR_WORDS]
+
+
 def _repeats_action(said: str, action: str) -> bool:
-    """True when ``said`` starts with yes and every remaining word only repeats ``action`` (plus filler/politeness)."""
+    """True when ``said`` starts with yes and every remaining word only repeats ``action`` (plus filler/politeness),
+    with matching direction-word targets."""
     m_lead = _YES_ACTION_LEAD.match(said)
     if m_lead is None:
         return False
@@ -68,13 +102,23 @@ def _repeats_action(said: str, action: str) -> bool:
         rest.pop()
     if not rest:
         return False
-    if any(w in _NOT_ACTION_YES for w in rest):
-        return False
-    act_words = set(_WORDS.findall(action.lower().replace("’", "'"))) - _NOT_ACTION_YES
+    act_tokens = _WORDS.findall(action.lower().replace("’", "'"))
+    act_words = set(act_tokens) - _NOT_ACTION_YES
     act_content = act_words - _ACTION_FILLER
     if not act_content:
         return False
-    return all(w in act_words or w in _ACTION_FILLER for w in rest) and any(w in act_content for w in rest)
+    if not (all(w in act_words or w in _ACTION_FILLER for w in rest) and any(w in act_content for w in rest)):
+        return False
+    act_pairs = _direction_pairs(act_tokens)
+    act_dirs = {d for d, _ in act_pairs}
+    act_pair_set = set(act_pairs)
+    for d, target in _direction_pairs(rest):
+        if target:
+            if (d, target) not in act_pair_set:
+                return False
+        elif d not in act_dirs:
+            return False
+    return True
 
 
 def read_answer(said: str, *, action: str = "") -> Answer | None:

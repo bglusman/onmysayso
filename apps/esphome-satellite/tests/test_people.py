@@ -665,6 +665,9 @@ async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_p
     ("none", False, Tier.RESTRICTED, False),
 ])
 async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path, how, plays, ceiling, drop):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
                  while_playing={"sources": ["media_player.den"]})
 

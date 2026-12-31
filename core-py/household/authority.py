@@ -29,7 +29,7 @@ from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
-from household.confirm import ASSUMED_REFUSAL
+from household.confirm import assumed_refusal
 
 from household.mcp_config import McpServerConfig, McpToolConfig, Who
 from household.skill_spec import FALLBACK_SPOKEN, Skill, SkillRegistry, SkillResult, SkillStatus, safe_speak
@@ -507,10 +507,13 @@ def dispatch_tool(
     if asked := getattr(out, "asked_rooms", ()):
         ctx.assistant.asked_rooms = asked
     if decision.assumed_high_harm:
+        voice = getattr(ctx.assistant, "speaker_voice", None)
         if isinstance(out, Failed) and str(out).startswith("refused: locks and covers"):
-            return Failed(str(out), ASSUMED_REFUSAL)
+            req = str(args.get("request") or "") if name == HOME_TOOL else str(getattr(ctx.assistant, "said", "") or "")
+            return Failed(str(out), assumed_refusal(request=req, voice=voice, person=decision.person))
         if not isinstance(out, (Outcome, Looked)) and str(out).startswith("refused") and (cap_for_tool(name) & HIGH_HARM):
-            return Failed(str(out), ASSUMED_REFUSAL)
+            req = str(getattr(ctx.assistant, "said", "") or "")
+            return Failed(str(out), assumed_refusal(request=req, voice=voice, person=decision.person))
     skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
     if not may_change(name, args, skills=skills):
         if isinstance(out, Failed):

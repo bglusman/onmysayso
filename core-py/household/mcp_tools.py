@@ -468,7 +468,7 @@ class TurnMcp:
         return f"{'One thing is not done yet. ' if after_words else ''}This is what I would do. In {self.asked.words}. Shall I do it?"
 
     def answer(self, said: str, *, person: str | None, may: Callable[[McpServerConfig, McpToolConfig], bool],
-               assumed: bool) -> str | None:
+               assumed: bool, no_voice_for: str | None = None) -> str | None:
         """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over.
         ``assumed``: it is taken for the person recognized a moment ago, and does not sound clearly most like them."""
         before, self._before = self._before, None
@@ -476,7 +476,7 @@ class TurnMcp:
         if before is None or found is None or before.person != person:
             return None
         tool_part = before.name.split("__", 1)[-1].replace("_", " ")
-        action_text = " ".join([tool_part, *(str(v) for v in before.args.values())])
+        action_text = " ".join([tool_part, *(f"{k.replace('_', ' ')} {v}" for k, v in before.args.items())])
         answer = read_answer(said, action=action_text)
         if answer is None:
             return None
@@ -493,6 +493,8 @@ class TurnMcp:
             if before.more:
                 return ASSUMED_GAVE_UP
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
+            if no_voice_for:
+                return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
             return ASSUMED_REFUSAL
         server, tool = found
         if not may(server.cfg, tool) or before.name not in server.definitions:

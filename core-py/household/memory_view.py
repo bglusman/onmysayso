@@ -158,8 +158,10 @@ class NoMemoryView:
         session_id: str = "",
         open_items_fn: Callable[[], list[str]] | None = None,
         unsure_whose: bool = False,
+        session_unsure: bool = False,
     ) -> None:
         self.unsure_whose = unsure_whose  # as in ``TurnMemoryView``: a child without a memory has timers, too
+        self.session_unsure = session_unsure
         self._history = history
         self._session = session_id
         self._open_items_fn = open_items_fn
@@ -216,8 +218,10 @@ class TurnMemoryView:
         private: bool = False,
         own_only: bool = False,
         unsure_whose: bool,
+        session_unsure: bool = False,
     ) -> None:
         self.unsure_whose = unsure_whose  # the words may be somebody else's: they are not written down as this person's
+        self.session_unsure = session_unsure  # a session turn without alike: not certain whose turn this is
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
         self._allow_private_reads = True
@@ -332,6 +336,7 @@ def memory_for_turn(
     private: bool = False,
     own_only: bool = False,
     unsure_whose: bool,
+    session_unsure: bool = False,
 ) -> NoMemoryView | TurnMemoryView:
     """Build the memory view for one turn.
 
@@ -339,7 +344,8 @@ def memory_for_turn(
     ``ConnectionHistory`` via ``recent()`` and never touches ``MemoryPolicy``.
     """
     if not access.allows(Cap.MEMORY_READ):
-        return NoMemoryView(history, session_id=session_id, open_items_fn=open_items_fn, unsure_whose=unsure_whose)
+        return NoMemoryView(history, session_id=session_id, open_items_fn=open_items_fn,
+                            unsure_whose=unsure_whose, session_unsure=session_unsure)
     return TurnMemoryView(
         policy,
         history,
@@ -352,4 +358,5 @@ def memory_for_turn(
         private=private,
         own_only=own_only,
         unsure_whose=unsure_whose,
+        session_unsure=session_unsure,
     )

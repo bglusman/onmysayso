@@ -340,7 +340,7 @@ def test_what_may_be_somebody_elses_words_is_not_written_to_the_persons_memory(t
                 return [e.text for e in kept[0]._memory_policy.search("spare key garage tulips", Viewer("Alice", local=True), limit=50)]
 
             line = await call.say(f"Remember this: {fact}", voice=True, how="session")
-            assert "a little more" in line and "full sentence" in line
+            assert "not sure who is speaking" in line and "didn't save" in line
             await call.say("I like tulips.", voice=True, how="session")
             assert found() == []
             await call.say("I like tulips.", voice=True, how="session", nearest="alice")

@@ -252,6 +252,7 @@ class CeilingPicker:
         self._private = private
         self._unknown_ceiling = unknown_ceiling
         self._roles: dict[str, Role] = {}
+        self._had_store = False  # the profile file was read at least once
         self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
 
@@ -262,14 +263,23 @@ class CeilingPicker:
     def known_by(self) -> KnownBy | None:
         return self._known_by if self._known_by is not None else getattr(self._inner, "known_by", None)
 
-    def roles(self) -> dict[str, Role]:
+    def _load_store(self) -> tuple[dict[str, Role], bool]:
+        """The roles, and whether they can be relied on. No file yet is a household that has introduced nobody; a file that was there
+        and is gone, or one that could never be read, is not."""
         try:
             self._roles = ProfileStore.load(self._people.profiles).roles
+            self._had_store = True
+            return self._roles, True
         except FileNotFoundError:
             self._roles = {}
+            return self._roles, not self._had_store
         except (OSError, ValueError, KeyError) as e:
             log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
-        return self._roles
+            return self._roles, self._had_store
+
+    def roles(self) -> dict[str, Role]:
+        roles, _ = self._load_store()
+        return roles
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
         """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
@@ -284,12 +294,18 @@ class CeilingPicker:
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
-        roles = await asyncio.to_thread(self.roles)
+        roles, store_ok = await asyncio.to_thread(self._load_store)
         account, recognized, self.ceiling, _ = _apply_voice_guards(
             self._inner, self._people, self._unknown_ceiling, account, known, roles,
         )
         self.drop = False
-        if not self._carried_rights(known, account):
+        if not store_ok:
+            # Gone or never readable: fails closed like in a call (never counts as "nobody_saved").
+            self._known_by = KnownBy("none", "failed", saved=known.saved if known is not None else ())
+            self.ceiling = min(self.ceiling, self._unknown_ceiling)
+            account = self._people.unknown
+            recognized = False
+        elif not self._carried_rights(known, account):
             if known is not None and known.how == "session":
                 self._known_by = replace(known, nearest="", alike=False)
             if not self._private:
@@ -424,6 +440,7 @@ class CallAccountPicker:
             self.ceiling = min(picked_ceiling, default_speaker.ceiling) if default_speaker is not None else picked_ceiling
             return account
         if not store_ok:
+            self._known_by = KnownBy("none", "failed", saved=known.saved if known is not None else ())
             self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling) if default_speaker is not None else picked_ceiling
             return self._people.unknown
         if not recognized or account == self._people.unknown:
