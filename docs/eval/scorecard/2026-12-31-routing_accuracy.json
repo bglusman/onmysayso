@@ -7,7 +7,7 @@
   "method": "router-gate-replay-v1",
   "limits": "Offline text replay of 510 requests (52 made up by us, 272 of 510 need no skill so doing nothing scores 53.3%); value is asked for a skill and got it (214 of 238), wrong starts 0 of 272, no live speech or chat fallback.",
   "source": "evals/router_gate/replay.py",
-  "commit": "08e3838",
+  "commit": "346bb9e",
   "date": "2026-12-31",
   "cases_hash": "2a6350f6b941a9bb",
   "parts": {
