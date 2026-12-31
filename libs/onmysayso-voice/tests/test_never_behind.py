@@ -12,6 +12,7 @@ import itertools
 import json
 import logging
 import random
+import time
 import unittest.mock as mock
 
 import pytest
@@ -80,7 +81,12 @@ class SimClock:
             raise
 
     async def pump_until(self, done: asyncio.Future[object] | asyncio.Task[object], max_t: float = 2000.0) -> None:
+        # No asyncio.wait_for around this: it would set its alarm by the real clock and be judged by this one, so that a machine that was
+        # started less than a quarter of an hour ago (every CI runner) runs into the time limit at once.
+        give_up = time.monotonic() + 60
         while not done.done():
+            if time.monotonic() > give_up:
+                raise RuntimeError(f"SimClock got nowhere at t={self.t:.3f}")
             for _ in range(25):
                 await self._real_sleep(0)
                 if done.done():
@@ -656,7 +662,7 @@ def test_wait_sign_fires_once_after_two_seconds_and_not_when_brain_sent_interim(
             await clock.pump_until(fut)
             return await fut
 
-        assert asyncio.run(asyncio.wait_for(run_one(), 10)) == expect_wait
+        assert asyncio.run(run_one()) == expect_wait
 
 
 # ---------------------------------------------------------------------------- 4. speakers never cross-merge or cancel
@@ -887,5 +893,5 @@ def test_six_minute_replay_never_runs_behind(two_people):
                 assert stop_wait_s <= s["core_s"] + 1.0, f"stop wait={stop_wait_s:.2f}s > core+1.0"
         return {"answered": len(answered), "stops": len(stops)}
 
-    result = asyncio.run(asyncio.wait_for(run_scenario(), 15))
+    result = asyncio.run(run_scenario())
     assert result["answered"] >= 5
