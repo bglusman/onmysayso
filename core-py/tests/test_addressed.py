@@ -209,10 +209,11 @@ def test_wake_gate_tracks_kind_per_turn_and_speaker() -> None:
     # Engaged turn is labelled "engaged", not "followup".
     d_eng = g.admit("a", "is it an animal", b"", engaged=True)
     assert d_eng.action == "pass" and d_eng.kind == "engaged"
-    # Always mode leaves kind unset.
+    # Without a wake word a turn is told apart too, so that the check whether it was meant for the assistant runs.
     g_always = WakeGate(mode="always")
     d_always = g_always.admit("a", "hello", b"")
-    assert d_always.action == "pass" and d_always.kind is None
+    assert d_always.action == "pass" and d_always.kind == "followup"
+    assert g_always.admit("a", "Librarian, hello", b"").kind == "wake"
 
 
 # ---------------------------------------------------------------------------- config & startup
