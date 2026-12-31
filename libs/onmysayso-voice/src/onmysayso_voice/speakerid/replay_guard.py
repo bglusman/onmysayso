@@ -13,7 +13,6 @@ import hashlib
 import secrets
 import sqlite3
 import time
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -27,6 +26,9 @@ DEFAULT_MAX_ENTRIES = 500
 DEFAULT_MATCH_RATIO = 0.15
 DEFAULT_MIN_MATCHED_HASHES = 8
 MIN_SAMPLES = 4000  # 0.25 s at 16 kHz
+MAX_DURATION_S = 30.0
+MAX_SAMPLES = int(MAX_DURATION_S * MODEL_RATE)
+_MAX_TIMES_PER_HASH = 64
 
 # Constellation parameters tuned for 16 kHz speech.
 _FRAME_LEN = 512
@@ -61,12 +63,15 @@ def pcm16_to_float(pcm: bytes) -> np.ndarray:
 
 
 def _stft_log_mag(samples: np.ndarray) -> np.ndarray:
-    if len(samples) < _FRAME_LEN:
+    arr = np.ascontiguousarray(samples, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"expected 1D audio array, got shape {arr.shape}")
+    if len(arr) < _FRAME_LEN or not bool(np.all(np.isfinite(arr))):
         return np.empty((0, _MAX_BIN - _MIN_BIN), dtype=np.float32)
-    peak = float(np.max(np.abs(samples)))
+    peak = float(np.max(np.abs(arr)))
     if peak < 1e-4:
         return np.empty((0, _MAX_BIN - _MIN_BIN), dtype=np.float32)
-    norm = samples / peak
+    norm = arr / peak
     window = np.hanning(_FRAME_LEN).astype(np.float32)
     n_frames = 1 + (len(norm) - _FRAME_LEN) // _HOP_LEN
     strides = (norm.strides[0] * _HOP_LEN, norm.strides[0])
@@ -115,13 +120,24 @@ def _hash_pair(f1: int, f2: int, dt: int, salt: bytes) -> int:
     return int.from_bytes(digest, "big")
 
 
+def _validate_salt(salt: bytes) -> None:
+    if not 16 <= len(salt) <= 64:
+        raise ValueError("salt must be between 16 and 64 bytes")
+
+
 def fingerprint_samples(samples: np.ndarray, *, salt: bytes, sample_rate: int = MODEL_RATE) -> dict[int, list[int]]:
     """Return ``{hash_int: [anchor_frame, ...]}`` for ``samples`` (no raw audio retained)."""
     if sample_rate != MODEL_RATE:
         raise ValueError(f"expected sample_rate={MODEL_RATE}, got {sample_rate}")
-    if len(samples) < MIN_SAMPLES:
+    _validate_salt(salt)
+    arr = np.ascontiguousarray(samples, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"expected 1D audio array, got shape {arr.shape}")
+    if len(arr) > MAX_SAMPLES:
+        raise ValueError(f"audio exceeds max duration of {MAX_DURATION_S:.0f}s")
+    if len(arr) < MIN_SAMPLES:
         return {}
-    log_mag = _stft_log_mag(np.asarray(samples, dtype=np.float32))
+    log_mag = _stft_log_mag(arr)
     peaks = _pick_peaks(log_mag)
     if len(peaks) < 2:
         return {}
@@ -137,7 +153,9 @@ def fingerprint_samples(samples: np.ndarray, *, salt: bytes, sample_rate: int = 
             if dt > _MAX_DT:
                 break
             h = _hash_pair(f1, f2, dt, salt)
-            hashes.setdefault(h, []).append(t1)
+            bucket = hashes.setdefault(h, [])
+            if (not bucket or bucket[-1] != t1) and len(bucket) < _MAX_TIMES_PER_HASH:
+                bucket.append(t1)
             paired += 1
             if paired >= _FANOUT:
                 break
@@ -145,19 +163,21 @@ def fingerprint_samples(samples: np.ndarray, *, salt: bytes, sample_rate: int = 
 
 
 def _aligned_overlap(query: dict[int, list[int]], ref: dict[int, list[int]]) -> int:
-    """Count matching hashes sharing the modal frame-offset alignment (Shazam-style voting)."""
-    offsets: Counter[int] = Counter()
+    """Count distinct matched query occurrences sharing the modal frame-offset alignment."""
+    # Map each centered 40 ms offset bucket to the set of matched (hash, query_time) pairs so
+    # repeated tonal hashes cannot inflate match_score above 1.0 via Cartesian products.
+    buckets: dict[int, set[tuple[int, int]]] = {}
     for h, q_times in query.items():
         r_times = ref.get(h)
         if not r_times:
             continue
         for qt in q_times:
             for rt in r_times:
-                # Bucket offset to 40 ms to tolerate tiny resampling/frame-jitter shifts.
-                offsets[(qt - rt) // 4] += 1
-    if not offsets:
+                b = round((qt - rt) / 4.0)
+                buckets.setdefault(b, set()).add((h, qt))
+    if not buckets:
         return 0
-    return max(offsets.values())
+    return max(len(pairs) for pairs in buckets.values())
 
 
 @dataclass(frozen=True)
@@ -219,6 +239,8 @@ class ReplayGuard:
             raise ValueError("match_ratio must be in (0, 1]")
         if min_matched_hashes <= 0:
             raise ValueError("min_matched_hashes must be positive")
+        if salt is not None:
+            _validate_salt(salt)
         self._ttl_s = ttl_s
         self._max_entries = max_entries
         self._match_ratio = match_ratio
@@ -227,20 +249,21 @@ class ReplayGuard:
         self._db_path = db_path
         self._conn = sqlite3.connect(str(db_path) if db_path is not None else ":memory:")
         self._init_schema()
+        row = self._conn.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
         if salt is not None:
-            if len(salt) < 16:
-                raise ValueError("salt must be at least 16 bytes")
+            if row is not None and bytes(row[0]) != salt:
+                self._conn.close()
+                raise ValueError("provided salt does not match existing replay guard database salt")
             self._salt = salt
-            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('salt', ?)", (salt,))
-            self._conn.commit()
-        else:
-            row = self._conn.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
-            if row is not None:
-                self._salt = bytes(row[0])
-            else:
-                self._salt = secrets.token_bytes(32)
-                self._conn.execute("INSERT INTO meta(key, value) VALUES('salt', ?)", (self._salt,))
+            if row is None:
+                self._conn.execute("INSERT INTO meta(key, value) VALUES('salt', ?)", (salt,))
                 self._conn.commit()
+        elif row is not None:
+            self._salt = bytes(row[0])
+        else:
+            self._salt = secrets.token_bytes(32)
+            self._conn.execute("INSERT INTO meta(key, value) VALUES('salt', ?)", (self._salt,))
+            self._conn.commit()
 
     def _init_schema(self) -> None:
         self._conn.execute(
@@ -263,15 +286,20 @@ class ReplayGuard:
     def close(self) -> None:
         self._conn.close()
 
-    def _prune(self, *, now: float) -> None:
+    def _prune(self, *, now: float, device_id: str | None = None, speaker_id: str | None = None) -> None:
         cutoff = now - self._ttl_s
         self._conn.execute("DELETE FROM fingerprints WHERE created_at < ?", (cutoff,))
-        self._conn.execute(
-            """DELETE FROM fingerprints WHERE id NOT IN (
-                SELECT id FROM fingerprints ORDER BY created_at DESC, id DESC LIMIT ?
-            )""",
-            (self._max_entries,),
-        )
+        if device_id is not None and speaker_id is not None:
+            # Enforce max_entries strictly per (device_id, speaker_id) so one noisy scope cannot evict others.
+            self._conn.execute(
+                """DELETE FROM fingerprints
+                   WHERE device_id = ? AND speaker_id = ? AND id NOT IN (
+                       SELECT id FROM fingerprints
+                       WHERE device_id = ? AND speaker_id = ?
+                       ORDER BY created_at DESC, id DESC LIMIT ?
+                   )""",
+                (device_id, speaker_id, device_id, speaker_id, self._max_entries),
+            )
         self._conn.commit()
 
     def _entries_for(self, device_id: str, speaker_id: str) -> list[_Entry]:
@@ -284,7 +312,7 @@ class ReplayGuard:
 
     def check_and_record(
         self,
-        pcm: bytes | np.ndarray,
+        pcm: bytes | bytearray | memoryview | np.ndarray,
         *,
         device_id: str,
         speaker_id: str,
@@ -292,12 +320,15 @@ class ReplayGuard:
     ) -> ReplayCheck:
         """Check whether ``pcm`` matches a prior sensitive command; record only when novel."""
         now = self._clock()
-        self._prune(now=now)
-        samples = pcm16_to_float(pcm) if isinstance(pcm, (bytes, bytearray)) else np.asarray(pcm, dtype=np.float32)
+        self._prune(now=now, device_id=device_id, speaker_id=speaker_id)
+        if isinstance(pcm, (bytes, bytearray, memoryview)):
+            samples = pcm16_to_float(bytes(pcm))
+        else:
+            samples = np.asarray(pcm, dtype=np.float32)
         query = fingerprint_samples(samples, salt=self._salt)
         total = sum(len(v) for v in query.values())
-        if total == 0:
-            return ReplayCheck(replayed=False, match_score=0.0, matched_hashes=0, total_hashes=0)
+        if total < self._min_matched_hashes:
+            return ReplayCheck(replayed=False, match_score=0.0, matched_hashes=0, total_hashes=total)
 
         best_ratio = 0.0
         best_hits = 0
@@ -308,7 +339,7 @@ class ReplayGuard:
             if denom == 0:
                 continue
             hits = _aligned_overlap(query, entry.hashes)
-            ratio = hits / denom
+            ratio = min(1.0, hits / denom)
             if hits > best_hits or (hits == best_hits and ratio > best_ratio):
                 best_hits = hits
                 best_ratio = ratio
@@ -321,7 +352,7 @@ class ReplayGuard:
                 (device_id, speaker_id, now, _encode_hashes(query)),
             )
             self._conn.commit()
-            self._prune(now=now)
+            self._prune(now=now, device_id=device_id, speaker_id=speaker_id)
         return ReplayCheck(
             replayed=replayed,
             match_score=best_ratio,

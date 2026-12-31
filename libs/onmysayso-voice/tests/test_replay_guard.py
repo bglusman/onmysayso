@@ -91,21 +91,53 @@ def test_different_command_and_natural_respeak_are_allowed() -> None:
 def test_scope_isolation_and_ttl_and_max_entries() -> None:
     now = [1000.0]
     guard = ReplayGuard(ttl_s=300.0, max_entries=2, clock=lambda: now[0])
-    cmd = _synth_command(5)
+    cmd1 = _synth_command(5)
+    cmd2 = _synth_command(6)
+    cmd3 = _synth_command(8)
 
-    assert not guard.check_and_record(cmd, device_id="door", speaker_id="alice").replayed
-    # Different speaker/device scope is independent.
-    assert not guard.check_and_record(cmd, device_id="door", speaker_id="bob").replayed
-    assert guard.entry_count() == 2
-
-    # Adding a third entry evicts the oldest via max_entries=2.
-    assert not guard.check_and_record(_synth_command(6), device_id="kitchen", speaker_id="bob").replayed
-    assert guard.entry_count() == 2
+    assert not guard.check_and_record(cmd1, device_id="door", speaker_id="alice").replayed
+    # High activity in another scope must NOT evict (door, alice).
+    assert not guard.check_and_record(cmd1, device_id="door", speaker_id="bob").replayed
+    assert not guard.check_and_record(cmd2, device_id="door", speaker_id="bob").replayed
+    assert not guard.check_and_record(cmd3, device_id="door", speaker_id="bob").replayed
+    assert guard.entry_count() == 3  # 1 for alice + 2 for bob
+    # Alice's entry is still protected; bob's oldest (cmd1) was evicted inside bob's scope.
+    assert guard.check_and_record(cmd1, device_id="door", speaker_id="alice").replayed
+    assert not guard.check_and_record(cmd1, device_id="door", speaker_id="bob", record=False).replayed
+    assert guard.check_and_record(cmd3, device_id="door", speaker_id="bob").replayed
 
     # Advance past TTL: all entries expire.
     now[0] += 400.0
-    assert not guard.check_and_record(cmd, device_id="door", speaker_id="alice").replayed
+    assert not guard.check_and_record(cmd1, device_id="door", speaker_id="alice").replayed
     assert guard.entry_count() == 1
+
+
+def test_validation_edges_and_record_false(tmp_path: Path) -> None:
+    db_path = tmp_path / "salt.sqlite"
+    salt1 = b"a" * 32
+    salt2 = b"b" * 32
+    g = ReplayGuard(db_path=db_path, salt=salt1)
+    g.close()
+    with pytest.raises(ValueError, match="does not match"):
+        ReplayGuard(db_path=db_path, salt=salt2)
+    with pytest.raises(ValueError, match="between 16 and 64"):
+        ReplayGuard(salt=b"short")
+    with pytest.raises(ValueError, match="between 16 and 64"):
+        ReplayGuard(salt=b"x" * 65)
+    with pytest.raises(ValueError, match="1D"):
+        fingerprint_samples(np.zeros((2, 5000), dtype=np.float32), salt=salt1)
+    with pytest.raises(ValueError, match="max duration"):
+        fingerprint_samples(np.zeros(16000 * 31, dtype=np.float32), salt=salt1)
+
+    guard = ReplayGuard()
+    cmd = _synth_command(10)
+    # NaN/Inf/too-short/odd-length PCM all fail safely without crashing or recording.
+    assert not guard.check_and_record(np.array([np.nan] * 8000, dtype=np.float32), device_id="d", speaker_id="a").replayed
+    assert not guard.check_and_record(b"\x00\x01\x02", device_id="d", speaker_id="a").replayed
+    assert guard.entry_count() == 0
+    # record=False does not store the fingerprint.
+    assert not guard.check_and_record(memoryview(_to_pcm16(cmd)), device_id="d", speaker_id="a", record=False).replayed
+    assert guard.entry_count() == 0
 
 
 def test_persists_only_compact_hashes_no_raw_audio(tmp_path: Path) -> None:
