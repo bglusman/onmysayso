@@ -423,7 +423,12 @@ class PolicyDispatcher:
             raise _BuiltinError(exc) from exc
 
     def _make_delegate(self, *, current: str, current_facts: Any, current_plain: PlainDict,
-                       allowed: frozenset[str], depth: int, active: frozenset[str]) -> DelegateFn:
+                       allowed: frozenset[str], depth: int, active: frozenset[str],
+                       guard_tripped: list[str] | None = None) -> DelegateFn:
+        def trip(reason: str) -> None:
+            if guard_tripped is not None:
+                guard_tripped.append(reason)
+
         def overridden(override: PlainDict, schema: Mapping[str, FieldSpec]) -> PlainDict:
             # Lua cannot hold nil in a table: a left-out nullable fact keeps its current value; `null` clears it.
             kept = {k: current_plain[k] for k, spec in schema.items() if spec in ("bool?", "str?") and k in current_plain}
@@ -431,10 +436,13 @@ class PolicyDispatcher:
 
         def delegate(target: str, override: PlainDict | None = None) -> PlainDict:
             if type(target) is not str:
+                trip("bad_target_type")
                 raise TypeError("delegate target must be str")
             if depth >= self._limits.max_delegate_depth:
+                trip("depth_exceeded")
                 raise ValueError("delegate depth exceeded")
             if target not in allowed:
+                trip("undeclared_target")
                 raise ValueError(f"undeclared delegate target {target!r}")
             try:
                 if target == "builtin":
@@ -443,6 +451,7 @@ class PolicyDispatcher:
                     run = self._run_builtin_propagating if override is None else self._run_builtin
                     return _encode_outcome(_ALL_SCHEMAS[current], unwrap_decision(run(current, typed, depth=depth, active=active)))
                 if target in active:
+                    trip("runtime_cycle")
                     raise ValueError(f"delegation cycle involving {target!r}")
                 schema = _ALL_SCHEMAS[target]
                 sub_typed = schema.facts_type(**(_decode(current_plain, schema.in_fields) if override is None
@@ -465,11 +474,17 @@ class PolicyDispatcher:
             if depth > 0:
                 return self._run_builtin_propagating(name, facts, depth=depth, active=active)
             return self._run_builtin(name, facts, depth=depth, active=active)
+        guard_tripped: list[str] = []
         try:
             plain_facts = _encode(facts, spec.in_fields)
             delegate = self._make_delegate(current=name, current_facts=facts, current_plain=plain_facts,
-                                           allowed=frozenset(policy_spec.delegates), depth=depth, active=active)
-            return _validate_result(name, self._compiled[name](plain_facts, delegate), facts=facts)
+                                           allowed=frozenset(policy_spec.delegates), depth=depth, active=active,
+                                           guard_tripped=guard_tripped)
+            result = _validate_result(name, self._compiled[name](plain_facts, delegate), facts=facts)
+            if guard_tripped:
+                log.warning("policy decision=%s error=DelegateGuardTripped reason=%s", name, guard_tripped[0])
+                return DecisionResult(status=DecisionStatus.DECIDED, value=spec.fallback(facts))
+            return result
         except TimeoutError as exc:
             now = time.monotonic()
             last = self._last_timeout_warn.get(name)

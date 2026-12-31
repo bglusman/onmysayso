@@ -17,3 +17,6 @@
 {"kind":"policy_delegation","id":"pd-17-builtin-error-with-override","input":{"decision":"hosted_allowed","case":"builtin_error_with_override"},"expected":{"outcome":"allowed:false"}}
 {"kind":"policy_delegation","id":"pd-18-undeclared-builtin","input":{"decision":"hosted_allowed","case":"undeclared_builtin"},"expected":{"outcome":"allowed:false"}}
 {"kind":"policy_delegation","id":"pd-19-model-route-nested-builtin-error","input":{"decision":"model_route","case":"model_route_nested_builtin_error"},"expected":{"outcome":"builtin_error"}}
+{"kind":"policy_delegation","id":"pd-20-model-route-nested-value-error","input":{"decision":"model_route","case":"model_route_nested_value_error"},"expected":{"outcome":"local_only:not_kept"}}
+{"kind":"policy_delegation","id":"pd-21-builtin-depth-exceeded","input":{"decision":"hosted_allowed","case":"builtin_depth_exceeded"},"expected":{"outcome":"allowed:false"}}
+{"kind":"policy_delegation","id":"pd-22-caught-guard-violation","input":{"decision":"hosted_allowed","case":"caught_guard_violation"},"expected":{"outcome":"allowed:false"}}

@@ -180,13 +180,15 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
     delegates: tuple[str, ...] = ()
     guard_errors: list[str] = []
     expected_guard: str | None = None
+    boom_calls: list[str] = []
+    expect_boom_call = False
 
-    def expect_guard(d: Any, target: str, override: Any, match: str) -> Any:
+    def expect_guard(d: Any, target: str, override: Any, match: str, exc_type: type[Exception] = ValueError) -> Any:
         nonlocal expected_guard
         expected_guard = match
         try:
             return d(target, override)
-        except ValueError as exc:
+        except exc_type as exc:
             guard_errors.append(str(exc))
             raise
 
@@ -216,9 +218,22 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
 
         def run(f: Any, d: Any) -> Any:
             return expect_guard(d, "open_question", None, "delegate depth exceeded")
+    elif case == "builtin_depth_exceeded":
+        delegates = ("builtin",)
+        limits = PolicyLimits(max_delegate_depth=0)
+
+        def run(f: Any, d: Any) -> Any:
+            return expect_guard(d, "builtin", None, "delegate depth exceeded")
     elif case == "runtime_cycle":
         def run(f: Any, d: Any) -> Any:
             return expect_guard(d, "hosted_allowed", None, "delegation cycle")
+    elif case == "caught_guard_violation":
+        def run(f: Any, d: Any) -> Any:
+            try:
+                d("turn_access", None)
+            except ValueError:
+                pass
+            return {"allowed": True}
     elif case == "builtin_error_no_override":
         delegates = ("builtin",)
 
@@ -231,14 +246,16 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
             return d("builtin", None)
     elif case == "builtin_error_with_override":
         delegates = ("builtin",)
+        expect_boom_call = True
 
-        def boom(*_a: Any, **_kw: Any) -> Any:
+        def boom(name: str, *_a: Any, **_kw: Any) -> Any:
+            boom_calls.append(name)
             raise RuntimeError("builtin boom")
 
         monkeypatch.setattr("household.policy_engine.decide", boom)
 
         def run(f: Any, d: Any) -> Any:
-            return d("builtin", {"guest": True})
+            return d("builtin", {**f, "guest": True})
     elif case == "model_route_nested_builtin_error":
         delegates = ("builtin",)
 
@@ -251,11 +268,25 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
 
         def run(f: Any, d: Any) -> Any:
             return d("builtin", {**f, "prefer_hosted": False})
+    elif case == "model_route_nested_value_error":
+        delegates = ("builtin",)
+        expect_boom_call = True
+
+        def boom(name: str, _facts: Any) -> Any:
+            boom_calls.append(name)
+            if name == "hosted_allowed":
+                raise ValueError("nested value boom")
+            raise AssertionError(f"unexpected decision {name}")
+
+        monkeypatch.setattr("household.policy_engine.decide", boom)
+
+        def run(f: Any, d: Any) -> Any:
+            return d("builtin", {**f, "prefer_hosted": False})
     elif case == "builtin_bad_override":
         delegates = ("builtin",)
 
         def run(f: Any, d: Any) -> Any:
-            return d("builtin", {"guest": "not-a-bool"})
+            return expect_guard(d, "builtin", {**f, "guest": "not-a-bool"}, "guest must be bool", TypeError)
     else:
         raise AssertionError(f"unknown case {case!r}")
 
@@ -278,3 +309,47 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
     assert _tag_for_value(decision, res.value) == expected
     if expected_guard is not None:
         assert len(guard_errors) == 1 and expected_guard in guard_errors[0], guard_errors
+    if expect_boom_call:
+        assert len(boom_calls) == 1, boom_calls
+
+
+def test_multihop_runtime_cycle_fails_closed() -> None:
+    """a -> b -> a runtime cycle trips the accumulated active set even when static validation is bypassed."""
+    import dataclasses
+
+    hits: list[str] = []
+    guard_errors: list[str] = []
+
+    def run_a(f: Any, d: Any) -> Any:
+        hits.append("a")
+        return d("open_question", dataclasses.asdict(SAMPLE_FACTS["open_question"]))
+
+    def run_b(f: Any, d: Any) -> Any:
+        hits.append("b")
+        try:
+            return d("hosted_allowed", dataclasses.asdict(SAMPLE_FACTS["hosted_allowed"]))
+        except ValueError as exc:
+            guard_errors.append(str(exc))
+            raise
+
+    class _MapEngine:
+        name = "fake"
+
+        def compile(self, source: str, *, name: str, limits: PolicyLimits) -> Any:
+            del source, limits
+            return run_a if name == "hosted_allowed" else run_b
+
+    dispatcher = PolicyDispatcher(
+        engines={"fake": _MapEngine()},
+        policies={
+            "hosted_allowed": PolicySpec(engine="fake", source="a", delegates=("open_question",)),
+            "open_question": PolicySpec(engine="fake", source="b", delegates=()),
+        },
+        limits=PolicyLimits(max_delegate_depth=3),
+    )
+    dispatcher._policies["open_question"] = PolicySpec(engine="fake", source="b", delegates=("hosted_allowed",))
+    res = dispatcher.decide("hosted_allowed", SAMPLE_FACTS["hosted_allowed"])
+    assert res.status is DecisionStatus.DECIDED
+    assert res.value == HostedAllowedOutcome(allowed=False)
+    assert hits == ["a", "b"]
+    assert len(guard_errors) == 1 and "delegation cycle" in guard_errors[0], guard_errors

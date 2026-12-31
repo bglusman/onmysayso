@@ -62,13 +62,13 @@ input where the interesting case really occurs, so the statement is not vacuous.
 | 6 | One decision per turn: a known tool dispatches exactly when it is offered under that decision; an offered network tool implies web egress allowed, nothing private in the prompt, not a child | `Policy.OfferedIsAllowedDispatch`, `OfferedNetworkSafety`, `DecisionSafety` |
 | 7 | Private content left in the prompt by an earlier turn takes away every way out of the house (network tools, hosted model, text in logs, a streaming search, a spoken timer label) and no local tool | `Policy.PrivateContextStaysHome` |
 | 8 | When the speaker's identity is withdrawn mid-turn, dispatch only loses tools, and what is left is a local answer | `Policy.WithdrawalOnlyLowers` |
-| 9 | Policy delegation guards (single-step): depth bounds, undeclared targets (incl. `builtin`), runtime cycles, timeout/error/invalid-shape fail-closed fallbacks, restrictiveness marker on every core fallback, and direct vs. nested builtin error propagation | `PolicyDelegation.P1_*` ... `P6_*` |
+| 9 | Policy delegation guards (single-step): depth bounds (incl. `builtin`), undeclared targets (incl. `builtin`), runtime cycles, timeout/error/invalid-shape/caught-guard fail-closed fallbacks, restrictiveness marker on every core fallback (`P5`; concrete fields pinned in Python), and direct vs. nested `(ValueError, TypeError)` builtin error propagation | `PolicyDelegation.P1_*` ... `P6_*`, `Witness_PolicyDelegation` |
 
 ## What only the vectors test
 
 That core-py implements the model is tested on the vectors, not proved. The in-process runner calls the real `decide_turn`,
 `GatewayRegistry`, `offered_tools`, `dispatch_tool`, `may_use_hosted`, `HomeTool`, `resolve_access`, `ZoneRouter` and
-`run_program` with stub tool bodies; `spec_adapter.py` copies no rule. `test_spec_seeded_defects.py` breaks one permission at
+`run_program` and `PolicyDispatcher` with stub tool bodies; `spec_adapter.py` copies no rule. `test_spec_seeded_defects.py` breaks one permission at
 a time in a copy of the sources and requires a named vector to fail.
 
 | kind (count) | input | expected | run against |
@@ -83,7 +83,7 @@ a time in a copy of the sources and requires a named vector to fail.
 | `zone_route` (307) | zones, rules, per-turn hit flags (session 0 = empty id; tie-breaks) | routed zone per turn | `onmysayso_memory.zones` |
 | `zone_read` (30) | zones with readers, roster, events per zone, routed zone, person | allowed, events read | `onmysayso_memory.zones`, real log-engine zones |
 | `sandbox_budget` (578) | limits, call/sleep/tick ops (trailing ticks included) | per-op success, abort code, calls, sleep | `onmysayso_programs.runner` |
-| `policy_delegation` (19) | core decision, delegation/error case | fail-closed fallback outcome or propagated builtin error | `PolicyDispatcher` |
+| `policy_delegation` (22) | core decision, delegation/error case | fail-closed fallback outcome or propagated builtin error | `PolicyDispatcher` |
 | `room_policy` (1014) | room kind, recording consent, has_people, unknown_ceiling, person state (enrolled/role/is_child), recognized, recording flags (960 base + 54 unrecognized slice) | ceiling, ceiling_rank, recording_active | `esphome_satellite.config.Config`, `local_satellite.config.Config.speaker`, `local_satellite.session.recording_check` |
 
 ## What is not covered
