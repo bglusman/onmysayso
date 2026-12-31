@@ -411,6 +411,10 @@ class Skill:
             limits=self.limits,
         )
 
+    def is_for(self, who: Asker) -> bool:
+        """Whether the skill's own policy decision leaves anything of it for ``who``."""
+        return all(limit.otherwise or limit.allows(who) for limit in self.limits)
+
     def leaves_house(self) -> str:
         return leaves_house_text(self.egress, self.egress_note)
 

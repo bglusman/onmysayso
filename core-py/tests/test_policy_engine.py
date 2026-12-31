@@ -624,7 +624,7 @@ def test_real_device_and_gateway_turns_dispatch_every_policy_decision(tmp_path: 
                 ],
             )
             gw_names = [n for n, _ in rec_policy.calls]
-            assert gw_names.count("turn_access") >= 3  # _gateway_timer_owner + reply + game_timeout
+            assert gw_names.count("turn_access") >= 3  # _gateway_owner + reply + game_timeout
             assert {"turn_access", "hosted_allowed", "model_route", "memory_reads",
                     "memory_start", "ask_first", "memory_visibility", "memory_keep"} <= set(gw_names)
         finally:

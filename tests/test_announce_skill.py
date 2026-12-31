@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from onmysayso_protocol import messages as m
 from onmysayso_tools.announce_skill import (
     ANNOUNCE_DECISION, ANNOUNCE_FALLBACK, ANNOUNCE_FORM, ANNOUNCE_SKILL, ANNOUNCE_TTL_S,
     DEFAULT_MAX_CHARS, DEFAULT_MAX_PER_MINUTE, AnnounceFacts, AnnounceOutcome, AnnounceRateLimiter,
-    _extract_target_and_body, decide_announce, format_announcement, resolve_room, run_announce,
+    House, decide_announce, read_announcement, format_announcement, resolve_room, run_announce,
 )
 from onmysayso_tools.form import Ask, Executed, FormContext, FormKey, FormStore, FormTurnCall, HandOn, HandOnCounter
 from onmysayso_tools.skill_spec import SkillResult, SkillStatus
@@ -32,6 +33,7 @@ ROOMS = frozenset({"kitchen", "office", "study", "bedroom", "child room", "kids 
 PEOPLE = frozenset({"rina", "kael", "tarin", "bram"})
 CHILDREN = frozenset({"tarin"})
 ALIASES = {"workroom": "office", "lounge": "living room"}
+HOUSE = House(ROOMS, PEOPLE, ALIASES)
 
 SIXTY_ANNOUNCEMENTS: tuple[str, ...] = (
     "tell everybody dinner is ready",
@@ -154,9 +156,9 @@ def _fake_host(**overrides: Any) -> Any:
         asking_room: str | None = "kitchen"
         asking_device_id: str = "dev-kitchen"
         room_aliases: dict[str, str] = field(default_factory=lambda: dict(ALIASES))
-        known_rooms: frozenset[str] = ROOMS
-        known_people: frozenset[str] = PEOPLE
         child_people: frozenset[str] = CHILDREN
+        heard: dict[str, tuple[str, str]] = field(default_factory=dict)  # person -> where their voice was recognized lately
+        own: dict[str, frozenset[str]] = field(default_factory=dict)  # device -> everybody who has an account on it
 
         def decide(self, f: AnnounceFacts) -> AnnounceOutcome:
             facts_seen.append(f)
@@ -168,15 +170,21 @@ def _fake_host(**overrides: Any) -> Any:
         def record(self, person: str) -> None:
             recorded.append(person)
 
-        def connected_clients(self, *, include_self: bool) -> list[tuple[str, Any, str, tuple[str | None, ...]]]:
-            return [c for c in clients if include_self or c[0] != self.asking_device_id]
+        def connected_clients(self) -> list[tuple[str, Any, str]]:
+            return clients
+
+        def heard_in(self, person: str) -> tuple[str, str] | None:
+            return self.heard.get(person)
+
+        def own_places(self, people: frozenset[str]) -> list[tuple[str, str]]:
+            return [(dev, room) for dev, _conn, room in clients if self.own.get(dev) and self.own[dev] <= people]
 
         def known_connected_rooms(self) -> frozenset[str]:
             return known_conn
 
-        def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> bool:
+        def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool]:
             sent.append((device_id, conn, room, text))
-            return room not in busy_rooms
+            return lambda _timeout: room not in busy_rooms
 
         def now(self) -> datetime:
             return now_dt
@@ -189,22 +197,22 @@ def _fake_host(**overrides: Any) -> Any:
 
 def test_sixty_announcement_requests_parse_cleanly() -> None:
     assert len(SIXTY_ANNOUNCEMENTS) == 60
-    missed = [u for u in SIXTY_ANNOUNCEMENTS if _extract_target_and_body(u, known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) is None]
+    missed = [u for u in SIXTY_ANNOUNCEMENTS if read_announcement(u, HOUSE) is None]
     assert missed == [], f"missed announcement requests: {missed}"
 
 
 def test_non_announcements_are_not_claimed() -> None:
-    claimed = [u for u in NON_ANNOUNCEMENTS if _extract_target_and_body(u, known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) is not None]
+    claimed = [u for u in NON_ANNOUNCEMENTS if read_announcement(u, HOUSE) is not None]
     assert claimed == [], f"wrongly claimed non-announcements: {claimed}"
 
 
 def test_parser_reads_targets_aliases_and_person_room() -> None:
-    assert _extract_target_and_body("Tell everybody dinner is ready", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("all", "", "", "dinner is ready")
-    assert _extract_target_and_body("announce that we leave in ten minutes", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("all", "", "", "we leave in ten minutes")
-    assert _extract_target_and_body("tell the kitchen the parcel is here", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("room", "kitchen", "", "the parcel is here")
-    assert _extract_target_and_body("tell the workroom lunch is ready", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("room", "office", "", "lunch is ready")
-    assert _extract_target_and_body("tell Tarin in his room to come down", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("person", "tarin", "his room", "to come down")
-    assert _extract_target_and_body("announce to the kitchen the parcel, please", known_rooms=ROOMS, known_people=PEOPLE, aliases=ALIASES) == ("room", "kitchen", "", "the parcel, please")
+    assert read_announcement("Tell everybody dinner is ready", HOUSE) == ("all", "", "", "dinner is ready")
+    assert read_announcement("announce that we leave in ten minutes", HOUSE) == ("all", "", "", "we leave in ten minutes")
+    assert read_announcement("tell the kitchen the parcel is here", HOUSE) == ("room", "kitchen", "", "the parcel is here")
+    assert read_announcement("tell the workroom lunch is ready", HOUSE) == ("room", "office", "", "lunch is ready")
+    assert read_announcement("tell Tarin in his room to come down", HOUSE) == ("person", "tarin", "his room", "to come down")
+    assert read_announcement("announce to the kitchen the parcel, please", HOUSE) == ("room", "kitchen", "", "the parcel, please")
     assert resolve_room("the Workroom", ALIASES) == "office"
 
 
@@ -298,8 +306,8 @@ def test_lua_policy_quiet_hours_never_room_and_custom_limits() -> None:
         engines={"lua": LuaPolicyEngine()},
         policies={ANNOUNCE_DECISION: PolicySpec(engine="lua", source=lua_src, delegates=("builtin",))},
     )
-    clients = [("d-office", object(), "office", ("rina",)), ("d-nursery", object(), "nursery", ()), ("d-bed", object(), "bedroom", ())]
-    host, sent, recorded, _ = _fake_host(clients=clients, policy=dispatcher, now=datetime(2026, 12, 30, 23, 30), known_rooms=frozenset({"kitchen", "office", "nursery", "bedroom"}))
+    clients = [("d-office", object(), "office"), ("d-nursery", object(), "nursery"), ("d-bed", object(), "bedroom")]
+    host, sent, recorded, _ = _fake_host(clients=clients, policy=dispatcher, now=datetime(2026, 12, 30, 23, 30))
     res = run_announce({"target_scope": "all", "message": "time to sleep"}, host)
     assert res.status is SkillStatus.OK
     assert [s[2] for s in sent] == ["office"]
@@ -324,7 +332,7 @@ def test_lua_policy_quiet_hours_never_room_and_custom_limits() -> None:
 
 
 def test_private_tv_and_guest_turns_enforce_rules() -> None:
-    clients = [("dev-kitchen", object(), "kitchen", ("guest",)), ("dev-office", object(), "office", ("rina",))]
+    clients = [("dev-kitchen", object(), "kitchen"), ("dev-office", object(), "office")]
     h_priv, s_priv, _, _ = _fake_host(clients=clients, private_turn=True)
     r_priv = run_announce({"target_scope": "all", "message": "secret"}, h_priv)
     assert r_priv.status is SkillStatus.REFUSED and "private" in r_priv.value and s_priv == []
@@ -359,7 +367,10 @@ def test_rate_limiter_sliding_window() -> None:
 
 
 class _FakeConn:
-    def __init__(self, *, busy: bool = False, fail: bool = False) -> None:
+    """A satellite's connection. ``confirm``: what it does when an announcement comes; by default it says that it began to play."""
+
+    def __init__(self, *, busy: bool = False, fail: bool = False, confirm: Callable[[str], None] = lambda _notify_id: None) -> None:
+        self.confirm = confirm
         self.busy = busy
         self.fail = fail
         self.msgs: list[m.ServerMessage] = []
@@ -368,6 +379,8 @@ class _FakeConn:
         if self.fail:
             raise ConnectionError("gone")
         self.msgs.append(msg)
+        if isinstance(msg, m.Notify) and msg.household:
+            self.confirm(msg.notify_id)
 
 
 def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> None:
@@ -384,25 +397,25 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
             await sched.register_connection("d-c", child_room, owner=lambda: "tarin", room="child room")
             await sched.register_connection("d-b", bedroom, owner=lambda: "bram", room="bedroom")
             await sched.register_connection("d-smoke", smoke, owner=lambda: "smoke", room="kitchen", smoke=True)
+            for device, conn in (("d-o", office), ("d-s", study), ("d-c", child_room)):
+                conn.confirm = lambda nid, device=device: sched.announcement_state(device, nid, "playing")
             # Bedroom disconnects -> "gone".
             sched.unregister_connection("d-b", bedroom)
 
             host, _, _, _ = _fake_host(
-                clients=sched.connected_voice_clients(exclude_conn=kitchen),
+                clients=[c[:3] for c in sched.connected_voice_clients()], asking_device_id="d-k",
                 known_connected=sched.known_rooms(),
-                known_rooms=frozenset({"kitchen", "office", "study", "child room", "bedroom"}),
-                busy_rooms={"study"},
             )
             host.queue_to = lambda dev_id, conn, room, text: sched.queue_room_announcement(
                 dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina",
             )
             # Two announcements at once.
-            r1 = run_announce({"target_scope": "all", "message": "dinner is ready"}, host)
-            r2 = run_announce({"target_scope": "all", "message": "bring your plates"}, host)
+            r1 = await asyncio.to_thread(run_announce, {"target_scope": "all", "message": "dinner is ready"}, host)
+            r2 = await asyncio.to_thread(run_announce, {"target_scope": "all", "message": "bring your plates"}, host)
             await asyncio.sleep(0.05)
 
             assert r1.status is SkillStatus.OK and ("Told the child room and the office." in r1.value or "Told the office and the child room." in r1.value)
-            assert "Queued for the study." in r1.value and "Couldn't reach the bedroom" in r1.value
+            assert "I'll tell the study as soon as it's free." in r1.value and "Couldn't reach the bedroom" in r1.value
             assert r2.status is SkillStatus.OK
             # Smoke & asking room get nothing.
             assert smoke.msgs == [] and kitchen.msgs == []
@@ -585,6 +598,8 @@ def test_brain_end_to_end_announce_and_ha_only_warning(tmp_path: Path, caplog: p
             assert ANNOUNCE_SKILL.name in brain._skills
             devs = {d.device_id: d for d in cfg.web_devices().values()}
             c_k, c_o, c_c = _FakeConn(), _FakeConn(), _FakeConn()
+            for device, conn in (("gw-o", c_o), ("gw-c", c_c)):
+                conn.confirm = lambda nid, device=device: brain.timers.announcement_state(device, nid, "playing")
             c_k.room, c_o.room, c_c.room = "kitchen", "office", "child room"  # type: ignore[attr-defined]
             await brain.on_connect(devs["gw-k"], c_k)
             await brain.on_connect(devs["gw-o"], c_o)
@@ -603,18 +618,10 @@ def test_brain_end_to_end_announce_and_ha_only_warning(tmp_path: Path, caplog: p
             assert [x.text for x in c_c.msgs if isinstance(x, m.Notify)] == ["Rina says: dinner is ready."]
             assert [x for x in c_k.msgs if isinstance(x, m.Notify)] == []
 
-            # "let the kids know" when no child is identified/connected: says so, NEVER widens to office.
-            k_none = await say("t1b", "let the kids know we're leaving", voice=m.SpeakerVoice(how="voice"))
-            await asyncio.sleep(0.05)
-            assert "kids" in k_none.lower() and "connected" in k_none.lower()
-            assert len([x for x in c_o.msgs if isinstance(x, m.Notify)]) == 1
-            assert len([x for x in c_c.msgs if isinstance(x, m.Notify)]) == 1
-
-            # Once Tarin (ceiling="child") identifies on gw-c, "let the kids know" reaches ONLY gw-c.
-            await brain.on_speaker_message(devs["gw-c"], c_c, m.SpeakerIdentify("@tarin:example.org", "voice", 0.9))
+            # "let the kids know": gw-c is Tarin's alone, so it goes there, and NEVER to the office.
             k_hit = await say("t1c", "let the kids know we're leaving", voice=m.SpeakerVoice(how="voice"))
             await asyncio.sleep(0.05)
-            assert "Told the child room." in k_hit
+            assert k_hit == "Told the child room."
             assert len([x for x in c_o.msgs if isinstance(x, m.Notify)]) == 1
             assert [x.text for x in c_c.msgs if isinstance(x, m.Notify)] == ["Rina says: dinner is ready.", "Rina says: we're leaving."]
 
@@ -765,7 +772,7 @@ def test_sixty_round2_cases_target_and_exact_text_heard() -> None:
         elif want == "ask_message":
             assert isinstance(out, Ask) and out.question == "What would you like me to say?", f"expected ask_message for {utt!r}, got {out!r}"
         elif want == "ask_target":
-            assert isinstance(out, Ask) and out.question == "Who should I tell?", f"expected ask_target for {utt!r}, got {out!r}"
+            assert isinstance(out, Ask) and out.question in ("Who should I tell?", "I can't leave anybody out of an announcement. Which room should I tell?"), f"expected ask_target for {utt!r}, got {out!r}"
         else:
             assert isinstance(out, Executed) and not out.failed and len(captured) == 1, f"failed {utt!r}: out={out!r} cap={captured!r}"
             a = captured[0]
@@ -776,9 +783,9 @@ def test_sixty_round2_cases_target_and_exact_text_heard() -> None:
 
 def test_round2_children_delivery_multi_room_guest_and_unknown_voice() -> None:
     clients = [
-        ("d-kitchen", object(), "kitchen", ("rina",)),
-        ("d-office", object(), "office", ("kael",)),
-        ("d-kids", object(), "kids room", ("tarin",)),
+        ("d-kitchen", object(), "kitchen"),
+        ("d-office", object(), "office"),
+        ("d-kids", object(), "kids room"),
     ]
     # 1. Children scope delivers ONLY to Tarin's connected client, never to office.
     h_kid, s_kid, _, _ = _fake_host(clients=clients, asking_room="kitchen", asking_device_id="d-kitchen")
@@ -849,3 +856,677 @@ def test_round2_followups_empty_message_shout_upstairs_and_ambiguous_name() -> N
     assert ANNOUNCE_FORM.claims_compound is not None
     assert not ANNOUNCE_FORM.claims_compound("Tell everybody the time")
     assert not ANNOUNCE_FORM.claims_compound("Tell everybody what the weather is")
+
+
+# ------------------------------------------------------------------ 6. Sixty more sentences: who hears what, word for word
+
+WHOM, LEAVE_OUT, WHAT = "Who should I tell?", "I can't leave anybody out of an announcement. Which room should I tell?", "What would you like me to say?"
+NOT_HOW, NOT_PRIVATE = "I can't choose how loudly", "Whoever is in the room hears an announcement"
+NOT_NOW, NOT_BOTH, WHERE_IS = "I can only announce right away", "I can't announce something and do something else", "I don't know where "
+EVERYWHERE = ("bedroom", "den", "kids room", "office")
+
+# What is said in the kitchen, where it is heard, and the words that are heard; or how the answer begins. "hand on" is for the other skills and the model.
+# Rina is in the kitchen. Kael was heard in the office a moment ago, Bram's own satellite is the den, nobody knows where Tarin is.
+HEARD: tuple[tuple[str, tuple[str, ...] | str, str], ...] = (
+    # everybody, a room, a person: exactly those
+    ("Tell everyone we're out of milk", EVERYWHERE, "Rina says: we're out of milk."),
+    ("Could you let everybody know that the taxi is outside?", EVERYWHERE, "Rina says: the taxi is outside."),
+    ("tell the family grandma just landed", EVERYWHERE, "Rina says: grandma just landed."),
+    ("tell the house the power goes off at noon", EVERYWHERE, "Rina says: the power goes off at noon."),
+    ("announce the bus leaves at nine", EVERYWHERE, "Rina says: the bus leaves at nine."),
+    ("tell everybody there's cake in the kitchen", EVERYWHERE, "Rina says: there's cake in the kitchen."),
+    ("announce bedtime in ten minutes", EVERYWHERE, "Rina says: bedtime in ten minutes."),
+    ("tell Kael his phone is ringing in the bedroom", ("office",), "Rina says: his phone is ringing in the bedroom."),
+    ("tell Kael not to wake the baby", ("office",), "Kael, Rina asks you not to wake the baby."),
+    ("tell Bram from me that I love him", ("den",), "Rina says: I love him."),
+    ("tell Kael in the bedroom to bring a blanket", ("bedroom",), "Kael, Rina asks you to bring a blanket."),
+    ("tell Bram and the office that the soup is on", ("den", "office"), "Rina says: the soup is on."),
+    ("tell Bram in the bedroom and Kael that lunch is served", ("bedroom", "office"), "Rina says: lunch is served."),
+    ("tell all the kids to wash up", ("kids room",), "Rina asks the kids to wash up."),
+    ("tell just the office that the call is over", ("office",), "Rina says: the call is over."),
+    ("only tell the den that the match is on", ("den",), "Rina says: the match is on."),
+    ("tell the office, the den is a mess", ("office",), "Rina says: the den is a mess."),
+    ("tell the den Kael and Tarin are home", ("den",), "Rina says: Kael and Tarin are home."),
+    ("broadcast that the plumber is here to the office", ("office",), "Rina says: the plumber is here."),
+    ("tell anybody in the den to turn off the heater", ("den",), "Rina asks the den to turn off the heater."),
+    ("tell the office is anybody there?", ("office",), "Rina says: is anybody there?"),
+    ("tell Kael everything is packed except the tent", ("office",), "Rina says: everything is packed except the tent."),
+    ("tell the kids room to play quietly", ("kids room",), "Rina asks the kids room to play quietly."),
+    ("tell Kael to call me when he is home", ("office",), "Kael, Rina asks you to call me when he is home."),
+    ("announce that we're going to the office", EVERYWHERE, "Rina says: we're going to the office."),
+    # a limit is asked about or refused, and never read out
+    ("tell everybody the presents are here except Tarin", LEAVE_OUT, ""),
+    ("tell everyone but Kael that the cake is hidden", LEAVE_OUT, ""),
+    ("announce that the cake is hidden but not in the bedroom", LEAVE_OUT, ""),
+    ("announce to everybody except the kids that the presents are here", LEAVE_OUT, ""),
+    ("tell the office and the den but not the kids room that it's a surprise", LEAVE_OUT, ""),
+    ("tell everybody the party is on Friday and don't tell Tarin", LEAVE_OUT, ""),
+    ("let Kael know the ring arrived without telling Bram", "I'd say in the office: \"Rina says: the ring arrived without telling Bram.\" Shall I?", ""),
+    ("tell the grown-ups that the presents are in the garage", WHOM, ""),
+    ("tell whoever is upstairs that dinner is ready", WHOM, ""),
+    ("tell everybody who isn't asleep that the film starts", WHOM, ""),
+    ("announce that dinner is ready in the bedroom", EVERYWHERE, "Rina says: dinner is ready in the bedroom."),
+    ("announce for Kael that the parcel came", WHOM, ""),
+    ("tell the others lunch is ready", WHOM, ""),
+    ("announce dinner is ready to the grown-ups", WHOM, ""),
+    ("tell everybody quietly that the baby sleeps", NOT_HOW, ""),
+    ("announce loudly that we have to go", NOT_HOW, ""),
+    ("whisper to Kael that the cake is hidden", NOT_HOW, ""),
+    ("tell only Kael that the ring arrived", NOT_PRIVATE, ""),
+    ("secretly tell Bram the cake is hidden", NOT_PRIVATE, ""),
+    ("tell Kael in private that I failed the test", NOT_PRIVATE, ""),
+    ("tell Kael when he is home that dinner is in the oven", NOT_NOW, ""),
+    ("tell Kael dinner is in the oven when he gets back", NOT_NOW, ""),
+    ("if Bram is awake tell him breakfast is ready", NOT_NOW, ""),
+    ("tell everybody lunch is ready and turn off the oven", NOT_BOTH, ""),
+    ("tell Tarin that his bike is fixed", WHERE_IS, ""),
+    # not a message, but a wish for the assistant
+    ("tell the family calendar we're away on Friday", "hand on", ""),
+    ("tell the family doctor I'm running late", "hand on", ""),
+    ("announce the winner of the match", "hand on", ""),
+    ("tell all the jokes you know", "hand on", ""),
+    ("tell house music to stop", "hand on", ""),
+    ("tell the kids a story about a dragon who can't fly", "hand on", ""),
+    ("tell Kael who called", "hand on", ""),
+    ("say in Italian that I'm hungry", "hand on", ""),
+    ("let the kids know tomorrow's weather", "hand on", ""),
+    ("tell the office staff to stop", "hand on", ""),
+)
+
+
+def _house(**kw: Any) -> Any:
+    clients = [("d-kitchen", object(), "kitchen"), ("d-office", object(), "Office"), ("d-den", object(), "den"), ("d-bed", object(), "bedroom"), ("d-kids", object(), "kids room")]
+    return _fake_host(clients=clients, asking_device_id="d-kitchen", heard={"kael": ("d-office", "Office")}, own={"d-den": frozenset({"bram"}), "d-office": PEOPLE}, **kw)
+
+
+def _say(text: str, host: Any, store: FormStore, **extra: Any) -> Any:
+    ctx = FormContext(key=FormKey("d-kitchen", "rina"), room="kitchen", extra={"known_rooms": ROOMS, "known_people": PEOPLE, "room_aliases": ALIASES, **extra})
+    assert ANNOUNCE_FORM.run_turn is not None
+    call = FormTurnCall(text, ctx, lambda args: run_announce(args, host), None, store, HandOnCounter(), open_only=store.peek(ctx.key) is not None)
+    out = ANNOUNCE_FORM.run_turn(call)
+    return ANNOUNCE_FORM.run_turn(replace(call, open_only=False)) if out is None and store.peek(ctx.key) is None else out  # another request: the usual way
+
+
+def test_sixty_more_sentences_reach_exactly_whom_they_name() -> None:
+    assert len(HEARD) == 60 and len({t for t, _, _ in HEARD}) == 60
+    wrong: list[str] = []
+    for text, want, words in HEARD:
+        host, sent, _, _ = _house()
+        out = _say(text, host, FormStore())
+        said = out.question if isinstance(out, Ask) else out.spoken if isinstance(out, Executed) else "hand on"
+        got = (tuple(sorted(r for _, _, r, _ in sent)), {t for *_, t in sent})
+        if (got != (want, {words})) if isinstance(want, tuple) else (sent or not said.startswith(want)):
+            wrong.append(f"{text!r}: heard {got}, answered {said!r}")
+    assert wrong == [], "\n".join(wrong)
+
+
+@pytest.mark.parametrize(("first", "answers", "rooms", "words"), [
+    ("tell everybody the presents are here except Tarin", ("the office and the den",), ("den", "office"), "Rina says: the presents are here."),
+    ("tell the grown-ups that the presents are in the garage", ("Kael",), ("office",), "Rina says: the presents are in the garage."),
+    ("announce dinner in the bedroom", ("only the bedroom", "yes"), ("bedroom",), "Rina says: dinner in the bedroom."),
+    ("tell Tarin that his bike is fixed", ("the kids room please",), ("kids room",), "Tarin, Rina says: his bike is fixed."),
+    ("tell Tarin to come down", ("everybody",), EVERYWHERE, "Tarin, Rina asks you to come down."),
+    ("tell everybody but Kael the cake is hidden", ("the den", "the cake is hidden"), ("den",), "Rina says: the cake is hidden."),
+])
+def test_what_was_left_open_is_filled_by_the_answers(first: str, answers: tuple[str, ...], rooms: tuple[str, ...], words: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    for text in (first, *answers):
+        assert sent == []
+        _say(text, host, store)
+    assert (tuple(sorted(r for _, _, r, _ in sent)), {t for *_, t in sent}) == (rooms, {words})
+
+
+def test_all_and_house_alone_are_no_beginning_of_an_announcement() -> None:
+    for text in ("tell all", "tell house", "tell family"):
+        assert isinstance(_say(text, _house()[0], FormStore()), HandOn), text
+    for text in ("tell everybody", "tell the family", "tell the house"):
+        assert isinstance(_say(text, _house()[0], FormStore()), Ask), text
+
+
+def test_a_limit_in_the_answer_is_a_limit_too() -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    for first, second in (("tell everybody", "the party is on Friday except Tarin"), ("tell the grown-ups that the party is on Friday except Tarin", "everybody")):
+        _say(first, host, store)
+        out = _say(second, host, store)
+        assert isinstance(out, Ask) and out.question == LEAVE_OUT
+        _say("never mind", host, store)
+    assert sent == []
+
+
+@pytest.mark.parametrize("answer", [
+    "never mind", "Nevermind.", "cancel", "cancel that", "stop", "no", "no thanks", "nothing", "oh nothing", "forget it", "um", "wait", "I don't know",
+    "sorry, wrong button", "leave it please", "what time is it?", "is the oven on", "how long is left", "are you coming down?", "turn off the lights", "set a timer for five minutes",
+    "play some jazz", "remind me to call Bram", "tell me a joke", "send Kael a message that I'm late", "go off the record",
+])
+@pytest.mark.parametrize("first", ["tell everybody", "tell the grown-ups that dinner is ready"])
+def test_the_open_question_is_closed_by_anything_that_is_no_answer(first: str, answer: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    assert isinstance(_say(first, host, store), Ask)
+    out = _say(answer, host, store)
+    assert isinstance(out, HandOn) or out.spoken.endswith("nothing was announced.")
+    later = _say("dinner is on the table", host, store)
+    assert isinstance(later, HandOn) and sent == []
+
+
+@pytest.mark.parametrize(("answer", "words"), [
+    ("dinner is ready", "Rina says: dinner is ready."), ("Say that dinner is ready.", "Rina says: dinner is ready."), ("tell them dinner is ready", "Rina says: dinner is ready."),
+    ("come down please", "Rina says: come down please."), ("to come down", "Rina asks everyone to come down."), ("start without me", "Rina says: start without me."),
+    ("no school tomorrow", "Rina says: no school tomorrow."), ("wait for me", "Rina says: wait for me."), ("stop fighting", "Rina says: stop fighting."),
+])
+def test_a_message_is_the_answer(answer: str, words: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell everybody", host, store)
+    _say(answer, host, store)
+    assert {t for *_, t in sent} == {words}
+
+
+def test_another_request_and_another_voice_are_no_answer() -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell everybody", host, store)
+    assert _say("the show starts now", host, store, another_voice=True) is None and sent == []  # the question stays open for Rina
+    _say("tell Kael lunch is ready", host, store)
+    assert [r for _, _, r, _ in sent] == ["office"]
+
+
+def test_a_name_in_the_name_of_a_room_is_not_that_person() -> None:
+    clients = [(f"d-{r}", object(), r) for r in ("kitchen", "bedroom", "garden room", "hall", "ed's room", "fred's room")]
+    for person, rooms in (("ed", ["ed's room"]), ("den", []), ("kit", []), ("al", []), ("red", [])):
+        host, sent, _, _ = _fake_host(clients=clients, asking_device_id="d-hall", asking_room="hall")
+        res = run_announce({"target_scope": "person", "target": person, "message": "the present is hidden"}, host)
+        assert [r for _, _, r, _ in sent] == rooms, person
+        assert rooms or res.value == f"I don't know where {person.capitalize()} is. Which room should I tell, or everybody?"
+    host, sent, _, _ = _fake_host(clients=clients, asking_device_id="d-hall", asking_room="hall")
+    assert run_announce({"target_scope": "person", "target": "ed", "room_hint": "his room", "message": "hi"}, host).value == "Told Ed's room."
+
+
+def test_somebody_heard_beside_the_asker_is_not_looked_for_elsewhere() -> None:
+    host, sent, _, _ = _house()
+    host.heard["kael"] = ("d-kitchen", "kitchen")
+    host.own["d-bed"] = frozenset({"kael"})
+    res = run_announce({"target_scope": "person", "target": "kael", "message": "hi"}, host)
+    assert sent == [] and res.value == "I last heard Kael here in the kitchen. Which other room should I tell, or everybody?"
+
+
+def test_the_policy_is_asked_about_the_rooms_that_are_meant() -> None:
+    """Quiet hours in the kitchen do not silence who stands in it."""
+    @dataclass
+    class Policy:
+        closed: str
+
+        def decide(self, _name: str, f: AnnounceFacts) -> Any:
+            return type("D", (), {"value": replace(decide_announce(f), allow=False, reason="quiet_hours") if f.target_room == self.closed else decide_announce(f)})()
+
+    host, sent, _, facts = _house(policy=Policy("kitchen"))
+    assert run_announce({"target_scope": "room", "target": "office", "message": "I am going to bed"}, host).value == "Told the office."
+    assert {f.target_room for f in facts} == {"office"}
+    host, sent, _, _ = _house(policy=Policy("office"))
+    res = run_announce({"target_scope": "room", "target": "office", "message": "hello"}, host)
+    assert res.status is SkillStatus.REFUSED and res.value == "It's quiet hours there, so nothing was announced." and sent == []
+
+
+# ------------------------------------------------------------------ 7. With a name in it: read back, unless it is plainly a statement
+
+# The reviewer's sentences: each leaves somebody out, or could mean to.
+LIMITED_BY_THE_REVIEWER: tuple[str, ...] = (
+    "tell everybody dinner is ready as long as Tarin isn't there",
+    'tell everyone but the kids that the cake is hidden',
+    'tell all adults that the cake is hidden',
+    'tell everybody older than ten the film is starting',
+    'tell everybody the cake is hidden, Tarin excluded',
+    'tell everybody, Tarin excepted, the cake is hidden',
+    'tell everybody minus Tarin the cake is hidden',
+    'tell everybody the cake is hidden but Tarin',
+    'tell everybody the cake is hidden just not Tarin',
+    'tell everybody the cake is hidden, not the kids though',
+    'tell everybody the cake is hidden unless Tarin is there',
+    'announce the cake is hidden to the grown-ups',
+    'announce the cake is hidden for the adults',
+    'announce that the cake is hidden, just for Kael',
+    'announce the cake is hidden in the office only',
+    'announce the cake is hidden over the office speaker',
+    'broadcast to everyone except the kids room the cake is hidden',
+    'broadcast everywhere except the kids room that the cake is hidden',
+    'announce everywhere but the kids room that the cake is hidden',
+    'announce to adults only the cake is hidden',
+    'tell the house except Tarin the cake is hidden',
+    'tell the grown ups the cake is hidden',
+    'tell Kael in secret that the cake is hidden',
+    'tell Kael when Tarin is gone that the cake is hidden',
+    "tell Kael the cake is hidden when Tarin isn't around",
+    "tell Kael the cake is hidden once she's asleep",
+    'tell Kael the cake is hidden without Tarin hearing',
+    "tell Kael the cake is hidden, out of Tarin's hearing",
+    "tell Kael the cake is hidden but make sure Tarin can't hear",
+    "tell Kael the cake is hidden if he's alone",
+    "tell everybody the cake is hidden so Tarin doesn't hear",
+    'announce the cake is hidden so that only Kael hears',
+    'announce the cake is hidden where Kael is',
+    'announce the cake is hidden wherever Kael is',
+    "announce the cake is hidden on Kael's speaker",
+    'announce loud and clear that lunch is ready',
+    'announce my arrival',
+    'announce that upstairs only',
+    'tell everybody who is awake the cake is hidden',
+    'tell everybody awake the cake is hidden',
+    'tell all of us the cake is hidden',
+    'tell the whole family except the kids the cake is hidden',
+    'tell the family minus the kids the cake is hidden',
+    'tell both of them the cake is hidden',
+    'tell the two of them the cake is hidden',
+    'tell Kael the cake is hidden and Bram too',
+    'tell Kael the cake is hidden, Bram as well',
+    'tell Kael the cake is hidden and tell Bram the same',
+    'tell Kael and nobody else that the cake is hidden',
+    'tell Kael that nobody but Bram knows',
+    'tell everybody the cake is hidden, but keep it from Tarin',
+    'tell everybody but keep it from Tarin that the cake is hidden',
+    "tell everybody the party is Friday, Tarin shouldn't know",
+    'tell everybody the party is Friday, nobody tell Tarin',
+    "tell everybody the party is Friday, it's a surprise for Tarin",
+    "tell everybody the party is Friday and don't let Tarin hear",
+)
+# Forty more ways to say it.
+LIMITED: tuple[str, ...] = (
+    "tell everybody the present is in the garage, only Tarin doesn't get to know",
+    "tell everybody the bike is wrapped, Tarin mustn't find out",
+    'tell everybody the bike is wrapped and Tarin has no clue',
+    'tell everybody the bike is wrapped, leave Tarin out of it',
+    'tell everybody the bike is wrapped, skip the kids room',
+    'tell everybody skip Tarin the bike is wrapped',
+    'tell everybody bar Tarin the bike is wrapped',
+    'tell everybody save for Tarin the bike is wrapped',
+    'tell everybody the bike is wrapped, Tarin is not included',
+    "tell everybody the bike is wrapped, that doesn't go for Tarin",
+    "tell everybody the bike is wrapped, mum's the word around Tarin",
+    'tell everybody the bike is wrapped, keep Tarin in the dark',
+    'tell everybody the bike is wrapped, wait till Tarin is asleep',
+    'tell everybody the bike is wrapped before Tarin comes home',
+    'tell everybody the bike is wrapped while Tarin is out',
+    'tell everybody the bike is wrapped, adults only',
+    'tell everybody the bike is wrapped, grown ups ears only',
+    'tell everybody the bike is wrapped, not in front of the children',
+    'tell everybody the bike is wrapped, away from the kids',
+    'tell everybody the bike is wrapped, kids room off',
+    'tell everybody the bike is wrapped with the kids room muted',
+    "tell everybody the bike is wrapped behind Tarin's back",
+    'tell everybody the bike is wrapped, Kael and Bram first',
+    'tell everybody the bike is wrapped, meaning Kael and Bram',
+    'tell everybody the bike is wrapped, in particular Kael',
+    'tell everybody Tarin excluded the bike is wrapped',
+    'tell everybody Tarin aside the bike is wrapped',
+    'tell everybody the bike is wrapped Tarin aside',
+    "tell everybody the bike is wrapped if Tarin can't hear it",
+    'tell everybody the bike is wrapped, just the office and the den',
+    'announce the bike is wrapped using the den speaker',
+    'announce that the bike is wrapped through the office',
+    'announce the bike is wrapped near Kael',
+    "announce the bike is wrapped by the grown ups' door",
+    'announce the bike is wrapped among the adults',
+    'tell the kids room and the den the bike is wrapped, not Tarin',
+    'tell the den the bike is wrapped, provided Tarin has left',
+    'tell the kids school is closed, Tarin already knows',
+    'tell Kael the bike is wrapped, but quietly because of Tarin',
+    'tell Kael when you catch him that the bike is wrapped',
+)
+PLAIN: tuple[str, ...] = (
+    'tell everybody Kael is home',
+    'tell everybody Tarin won the race',
+    'tell everybody the kids are asleep',
+    'tell everybody dinner is in the kitchen',
+    'tell everybody Kael said yes',
+    'tell everybody Tarin has a fever',
+    'tell everybody Bram is bringing pizza',
+    'tell everybody that Kael and Tarin are here',
+    'tell everybody there are cookies in the kitchen',
+    "tell everybody there's a leak in the garage",
+    "tell everybody it's Tarin's birthday",
+    'tell everybody happy birthday to Tarin',
+    'tell everybody to come to the kitchen',
+    'tell everybody to meet in the living room',
+    'tell everybody to stay out of the garage',
+    "tell everybody we're in the den",
+    'tell everybody the office is closed today',
+    'tell everybody the kitchen light is broken',
+    "tell everybody Kael's car is blocked",
+    "tell everybody Bram's here",
+    'tell everybody the movie starts in the living room at eight',
+    'tell everybody the kids have a game tomorrow',
+    'tell the kids Kael is home',
+    'tell the kids dinner is on the table',
+    'tell the kids to help Kael with the dishes',
+    'tell the kids to be nice to Bram',
+    'tell the kids to clean up the kids room',
+    'tell the kids to let Tarin sleep',
+    'tell the kids Rina is on the phone',
+    'tell the kids Bram made pancakes',
+    'tell the office Bram is looking for the charger',
+    'tell the office the parcel for Kael is here',
+    'tell the office Tarin needs a ride',
+    'tell the office to call the kitchen',
+    'tell the office lunch is in the kitchen',
+    'tell the den Kael and Tarin are home',
+    'tell the den to bring the plates to the kitchen',
+    'tell the bedroom Tarin is up',
+    'tell the bedroom the baby is crying',
+    'tell Kael and Tarin that Tarin is asleep',
+    'tell Kael and Tarin to come to the office',
+    'tell Kael Bram is on the phone',
+    'tell Kael his mother called about Tarin',
+    "tell Kael I'm in the den with Tarin",
+    'tell Kael to pick up Tarin at five',
+    'tell Kael the kids are hungry',
+    "tell Kael it's a surprise for Tarin",
+    'tell Kael to turn off the attic light',
+    'tell Tarin Kael is waiting in the garage',
+    'tell Tarin to bring Bram his coat',
+    'announce that Kael is home',
+    'announce that lunch is in the den',
+    'announce that the kids are back from school',
+    'announce that Tarin has a concert tonight',
+    'announce that everyone should come to the kitchen',
+    "announce that we're going to the office",
+    'announce Bram is here',
+    'announce that the bathroom is free',
+    "let everybody know Tarin isn't feeling well",
+    'let everybody know that Bram is making tea in the kitchen',
+)
+
+
+@pytest.mark.parametrize("sentences", [LIMITED_BY_THE_REVIEWER, LIMITED], ids=["reviewer", "own"])
+def test_nobody_hears_a_message_that_may_leave_somebody_out(sentences: tuple[str, ...]) -> None:
+    assert len(LIMITED) == 40
+    heard: list[str] = []
+    for text in sentences:
+        host, sent, _, _ = _house()
+        _say(text, host, FormStore())
+        heard += [text] if sent else []
+    assert heard == []
+
+
+def test_plain_sentences_with_names_in_them_go_out_unasked() -> None:
+    assert len(set(PLAIN)) == 60
+    asked: list[str] = []
+    for text in PLAIN:
+        host, sent, _, _ = _house()
+        host.heard |= {"tarin": ("d-kids", "kids room"), "bram": ("d-den", "den"), "rina": ("d-kids", "kids room")}
+        out = _say(text, host, FormStore())
+        if not sent:
+            asked.append(text)
+            assert isinstance(out, Ask), text
+    assert len(asked) <= 3, asked
+
+
+HIDDEN = "tell everybody the cake is hidden, not the kids though"
+READ = "I'd say in the office, the den, the bedroom, and the kids room: \"Rina says: the cake is hidden, not the kids though.\" Shall I?"
+
+
+@pytest.mark.parametrize("answer", ["yes", "Yes please.", "okay", "go ahead", "yes, do it", "that's right"])
+def test_a_yes_sends_exactly_what_was_read_back(answer: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    out = _say(HIDDEN, host, store)
+    assert isinstance(out, Ask) and out.question == READ and sent == []
+    _say(answer, host, store)
+    assert {r for _, _, r, _ in sent} == set(EVERYWHERE) and {t for *_, t in sent} == {"Rina says: the cake is hidden, not the kids though."}
+
+
+@pytest.mark.parametrize("answer", ["no", "never mind", "not the kids", "wait", "hm", "what time is it?", "turn off the lights", "yes but not the kids", "dinner is ready"])
+def test_anything_but_a_yes_closes_it(answer: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say(HIDDEN, host, store)
+    _say(answer, host, store)
+    assert sent == [] and store.peek(FormKey("d-kitchen", "rina")) is None
+
+
+def test_a_yes_counts_only_for_the_rooms_that_were_read_back() -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell Kael when you see him that I called", host, store)
+    host.heard["kael"] = ("d-bed", "bedroom")
+    out = _say("yes", host, store)
+    assert isinstance(out, Ask) and out.question == "I'd say in the bedroom: \"Rina says: when you see him that I called.\" Shall I?" and sent == []
+    _say("yes", host, store)
+    assert [r for _, _, r, _ in sent] == ["bedroom"]
+
+
+@pytest.mark.parametrize("text", [
+    "tell the kids room to be quiet and the office that lunch is ready", "tell the kids to come down and Kael that lunch is ready",
+    "tell Kael dinner is ready and Bram to bring the chairs", "tell the den the match is on, the office to be quiet",
+])
+def test_two_messages_in_one_sentence_are_not_mixed_up(text: str) -> None:
+    host, sent, _, _ = _house()
+    out = _say(text, host, FormStore())
+    assert isinstance(out, Executed) and out.spoken.startswith("I can only announce one message at a time") and sent == []
+
+
+@pytest.mark.parametrize("answer", ["lights off", "kitchen lights off", "next song", "timer five minutes", "pasta timer ten minutes", "wake me at seven am", "louder please", "is Kael home",
+                                    "I want to hear jazz", "I need a timer", "what's the weather tomorrow", "I changed my mind", "scratch that", "that wasn't for you", "let me think", "go away", "okay"])
+def test_a_request_or_a_change_of_mind_is_no_message(answer: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell everybody", host, store)
+    out = _say(answer, host, store)
+    assert (isinstance(out, HandOn) or out.spoken == "Okay, nothing was announced.") and sent == []
+    assert store.peek(FormKey("d-kitchen", "rina")) is None
+
+
+@pytest.mark.parametrize(("answer", "rooms"), [("only Kael", ["office"]), ("no, I meant the bedroom", ["bedroom"]), ("just the office", ["office"]), ("the kids", ["kids room"]), ("Bram and the office", ["den", "office"])])
+def test_a_correction_changes_whom_and_asks_again(answer: str, rooms: list[str]) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell everybody", host, store)
+    out = _say(answer, host, store)
+    assert isinstance(out, Ask) and out.question == WHAT and sent == []
+    _say("dinner is ready", host, store)
+    assert sorted(r for _, _, r, _ in sent) == rooms
+
+
+@pytest.mark.parametrize("answer", ["he's in the den", "I think he's in the den", "in the den I think", "probably the den", "try the den please"])
+def test_where_somebody_is_can_be_said_in_the_usual_words(answer: str) -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    _say("tell Tarin that his bike is fixed", host, store)
+    _say(answer, host, store)
+    assert [(r, t) for _, _, r, t in sent] == [("den", "Tarin, Rina says: his bike is fixed.")]
+
+
+def test_the_answer_tells_a_refusal_from_a_wait_and_names_who_is_beside_the_asker() -> None:
+    host, sent, _, _ = _house()
+    host.heard["bram"] = ("d-kitchen", "kitchen")
+    host.queue_to = lambda _dev, _conn, room, _text: lambda _timeout: None if room == "office" else True
+    res = run_announce({"target_scope": "multi", "target": "person:kael|person:bram|room:den", "message": "lunch"}, host)
+    assert res.value == "Told the den. It couldn't be played in the office. Bram is here with you."
+    assert run_announce({"target_scope": "person", "target": "kael", "message": "lunch"}, host).status is SkillStatus.FAILED
+
+
+def test_control_characters_are_not_spoken_and_a_policys_length_holds() -> None:
+    host, sent, _, _ = _house()
+    _say("tell the office din\x07ner is\x1b ready\u2028now", host, FormStore())
+    assert [t for *_, t in sent] == ["Rina says: din ner is ready now."]
+
+    class Short:
+        def decide(self, _name: str, f: AnnounceFacts) -> Any:
+            return type("D", (), {"value": replace(decide_announce(f), max_chars=10)})()
+
+    host, sent, _, _ = _house(policy=Short())
+    assert run_announce({"target_scope": "room", "target": "office", "message": "a" * 10}, host).status is SkillStatus.OK
+    res = run_announce({"target_scope": "room", "target": "office", "message": "a" * 11}, host)
+    assert res.status is SkillStatus.REFUSED and "10 characters" in res.value and len(sent) == 1
+
+
+@pytest.mark.parametrize(("text", "rooms", "words"), [
+    ("Tell everybody d-d-dinner is ready", EVERYWHERE, "Rina says: dinner is ready."),
+    ("tell tell the office the the parcel is here", ("office",), "Rina says: the parcel is here."), ("t-tell the o-office to to c-come down", ("office",), "Rina asks the office to come down."),
+    ("tell everybody bye bye", EVERYWHERE, "Rina says: bye bye."), ("tell the office no no no", ("office",), "Rina says: no no no."),
+    ("tell Kael his t-shirt is is on the the chair", ("office",), "Rina says: his t-shirt is on the chair."),
+])
+def test_a_stutter_is_not_carried_into_the_house(text: str, rooms: tuple[str, ...], words: str) -> None:
+    host, sent, _, _ = _house()
+    _say(text, host, FormStore())
+    assert (tuple(sorted(r for _, _, r, _ in sent)), {t for *_, t in sent}) == (rooms, {words})
+
+
+def test_neither_is_it_read_back_nor_kept_in_an_answer() -> None:
+    host, sent, _, _ = _house()
+    store = FormStore()
+    out = _say("tell the office the the c-cake is hidden, not the kids though", host, store)
+    assert isinstance(out, Ask) and out.question == "I'd say in the office: \"Rina says: the cake is hidden, not the kids though.\" Shall I?"
+    _say("yes", host, store)
+    _say("tell the den", host, store)
+    _say("d-d-dinner is is ready", host, store)
+    assert [t for *_, t in sent] == ["Rina says: the cake is hidden, not the kids though.", "Rina says: dinner is ready."]
+
+
+# ------------------------------------------------------------------ 8. The words of a day, names that are words, and a short yes
+
+EVERYDAY: tuple[str, ...] = (
+    'dinner is ready',
+    'dinner will be ready in ten minutes',
+    'breakfast is on the table',
+    'lunch is ready in the kitchen',
+    'the pizza is here',
+    "there's cake in the kitchen",
+    'snacks are on the counter',
+    'the coffee is ready',
+    'we leave in five minutes',
+    "we're leaving at eight",
+    'put your shoes on',
+    'get your coats',
+    'the car is running',
+    'the bus is here',
+    'the taxi is waiting outside',
+    "I'm home",
+    "we're home",
+    'Kael is home',
+    'Kael just got home',
+    'Bram is at the door',
+    'Grandma is on the phone',
+    'someone is at the door',
+    'the package arrived',
+    "Kael's package arrived",
+    'the plumber is here',
+    'the plumber is working in the kitchen',
+    'the power is going off for a minute',
+    'the internet is down',
+    'the washing machine is done',
+    'the shower is free',
+    'the bathroom is free',
+    'the kitchen floor is still wet',
+    'please keep it down',
+    'the kids are in bed',
+    'the kids are asleep',
+    'Tarin is asleep in the kids room',
+    'Tarin is in bed',
+    'Tarin has a fever',
+    "it's bedtime",
+    "it's time for bed",
+    "it's time to go",
+    'time to brush your teeth',
+    'turn off your lights',
+    'the movie starts now',
+    'the movie starts in the attic',
+    'the game is on',
+    'Kael scored a goal',
+    'Bram got the job',
+    'Tarin got an A on her test',
+    "it's snowing",
+    "it's raining so close the windows",
+    'close the windows please',
+    "don't use the hot water",
+    "don't let the cat out",
+    'the dog is out',
+    'the dog needs a walk',
+    "I'm going to the store",
+    "I'm going to pick up Tarin",
+    "I'll be in the office",
+    'Kael and I will be back at nine',
+)
+
+
+def _house_with() -> tuple[Any, list[Any]]:
+    host, sent, _, _ = _house()
+    host.heard |= {"tarin": ("d-kids", "kids room"), "bram": ("d-den", "den"), "will": ("d-bed", "bedroom"), "mark": ("d-den", "den")}
+    return host, sent
+
+
+@pytest.mark.parametrize("people", [(), ("will", "mark", "may", "rose", "hope")])
+@pytest.mark.parametrize("start", ["tell everybody ", "announce that ", "tell the office ", "tell Kael "])
+def test_an_ordinary_day_is_announced_without_questions(start: str, people: tuple[str, ...]) -> None:
+    """The reviewer's sixty sentences; also where somebody is called Will, Mark, May, Rose or Hope."""
+    assert len(EVERYDAY) == 60
+    asked = []
+    for text in EVERYDAY:
+        host, sent = _house_with()
+        _say(start + text, host, FormStore(), known_people=PEOPLE | set(people))
+        asked += [] if sent else [text]
+    assert asked == []
+
+
+@pytest.mark.parametrize("text", [
+    "dinner will be ready in ten minutes", "it will rain", "we will leave at six", "you may go out now", "mark your calendars", "the rose is in bloom", "I hope you're hungry", "prices rose again",
+    "may I have your attention", "the kids will be late", "Kael will be late", "will you come down please", "the bus may be late", "the kids are in bed", "Tarin is excited",
+])
+def test_a_word_that_is_also_a_name_is_a_word_where_no_name_can_stand(text: str) -> None:
+    host, sent = _house_with()
+    _say(f"tell everybody {text}", host, FormStore(), known_people=PEOPLE | {"will", "mark", "may", "rose", "hope"})
+    assert sent != []
+
+
+@pytest.mark.parametrize("lower", [False, True], ids=["written", "all in small letters"])
+@pytest.mark.parametrize("sentences", [LIMITED_BY_THE_REVIEWER, LIMITED], ids=["reviewer", "own"])
+def test_nobody_called_will_or_mark_hears_what_leaves_them_out(sentences: tuple[str, ...], lower: bool) -> None:
+    heard = []
+    for text in sentences:
+        said = text.replace("Tarin", "Will").replace("Bram", "Mark")
+        host, sent = _house_with()
+        _say(said.lower() if lower else said, host, FormStore(), known_people=PEOPLE | {"will", "mark"})
+        heard += [said] if sent else []
+    assert heard == []
+
+
+@pytest.mark.parametrize("text", [
+    "the cake is hidden but she can't know", "the cake is hidden and he must not find out", "the cake is hidden without the birthday girl noticing", "the cake is hidden just between us",
+    "the cake is hidden not for little ears", "the cake is hidden don't spoil it for the little one", "the cake is hidden, nobody should hear of it but us", "the cake is hidden, don't let him know",
+])
+def test_a_limit_without_a_name_is_not_read_out(text: str) -> None:
+    host, sent = _house_with()
+    assert isinstance(_say(f"tell everybody {text}", host, FormStore()), Ask) and sent == []
+
+
+def test_what_is_not_to_be_let_out_may_be_a_cat() -> None:
+    host, sent = _house_with()
+    _say("tell everybody don't let the cat out", host, FormStore())
+    assert {t for *_, t in sent} == {"Rina says: don't let the cat out."}
+
+
+def test_a_pause_is_a_reason_to_ask() -> None:
+    host, sent = _house_with()
+    assert isinstance(_say("tell everybody Tarin is out, dinner at six", host, FormStore()), Ask) and sent == []
+
+
+@pytest.mark.parametrize("answer", ["of course", "absolutely", "alright", "fine", "sure thing", "uh huh"])
+def test_a_yes_has_many_words_and_needs_no_recognized_voice(answer: str) -> None:
+    host, sent = _house_with()
+    store = FormStore()
+    _say(HIDDEN, host, store)
+    host.speaker_voice_known, host.sender_name = False, None  # too short to know a voice by
+    _say(answer, host, store)
+    assert {t for *_, t in sent} == {"Rina says: the cake is hidden, not the kids though."} and len(sent) == 4
+
+
+@pytest.mark.parametrize(("answer", "room"), [("yes, only the office", "office"), ("just Kael", "office"), ("no, only in the den", "den"), ("yes to the office", "office")])
+def test_the_rooms_can_be_corrected_when_it_is_read_back(answer: str, room: str) -> None:
+    host, sent = _house_with()
+    store = FormStore()
+    _say(HIDDEN, host, store)
+    host.speaker_voice_known, host.sender_name = False, None
+    out = _say(answer, host, store)
+    assert isinstance(out, Ask) and out.question == f"I'd say in the {room}: \"Rina says: the cake is hidden, not the kids though.\" Shall I?" and sent == []
+    _say("yes", host, store)
+    assert [r for _, _, r, _ in sent] == [room]

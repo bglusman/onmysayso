@@ -10,6 +10,7 @@ from pathlib import Path
 from evals.coverage.report import summarize
 from evals.coverage.table import BY_INTENT, COVERAGE, COVERAGE_DISCLAIMER, NOT_MEASURED
 from evals.massive_forms.schema import SCENARIO_TO_GROUP
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 from onmysayso_tools.skill_index import ABILITY_BY_ID
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +27,7 @@ def test_every_row_points_to_valid_class_target_and_one_line_reason() -> None:
     for row in COVERAGE:
         assert row.note.strip() and "\n" not in row.note, f"{row.intent}: needs a one-line reason"
         if row.status == "own_skill":
-            assert row.target in ABILITY_BY_ID, f"{row.intent}: unknown ability {row.target!r}"
+            assert row.target in ABILITY_BY_ID or row.target in BUILTIN_ROUTE_NAMES, f"{row.intent}: unknown ability {row.target!r}"
             assert row.measured.strip(), f"{row.intent}: own_skill must name eval+number or 'not measured'"
         elif row.status == "chat_tool":
             assert row.target in ABILITY_BY_ID, f"{row.intent}: unknown ability {row.target!r}"
@@ -48,6 +49,15 @@ def test_every_row_points_to_valid_class_target_and_one_line_reason() -> None:
     assert "weather_eval.py" in BY_INTENT["weather_query"].measured
 
 
+def test_the_table_does_not_say_of_a_skill_that_it_is_not_built() -> None:
+    """A row was left saying "not built yet" in the change that built it."""
+    built = {"alarm": "alarms", "weather": "weather", "datetime": "time"}
+    for row in COVERAGE:
+        if row.kind in built and row.target == built[row.kind]:
+            assert row.status == "own_skill"
+        assert not (row.status == "not_yet" and any(row.kind in name for name in BUILTIN_ROUTE_NAMES)), row.intent
+
+
 def test_report_cli_prints_four_classes_apart_without_served_sum(tmp_path: Path) -> None:
     sample = tmp_path / "sample.jsonl"
     rows = [
@@ -55,7 +65,8 @@ def test_report_cli_prints_four_classes_apart_without_served_sum(tmp_path: Path)
         {"intent": "weather_query"},
         {"intent": "news_query"},
         {"intent": "general_greet"},
-        {"intent": "alarm_set"},
+        {"intent": "lists_query"},
+        {"intent": "play_game"},
         {"intent": "social_post"},
     ]
     sample.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
@@ -64,7 +75,8 @@ def test_report_cli_prints_four_classes_apart_without_served_sum(tmp_path: Path)
         cwd=ROOT, capture_output=True, text=True, check=True, timeout=30,
     ).stdout
     assert COVERAGE_DISCLAIMER in out
-    assert "Headline — own skill (rows): 2/6 (33.3%)" in out
+    assert "Headline — own skill (rows): 3/7 (42.9%)" in out
+    assert "with a measured skill: 2, not measured: 1" in out
     assert "chat tool (not measured)=1" in out
     assert "chat only=1" in out
     assert "not yet=1" in out

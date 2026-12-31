@@ -100,7 +100,12 @@ class Clip:
         self.path = f"/{secrets.token_urlsafe(18)}.{self.encoder.kind}"
         self.bytes, self.closed = 0, False
         self.fetched_at: float | None = None
+        self.fetched = asyncio.Event()
         self._chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def fetch(self) -> None:
+        self.fetched_at = time.monotonic()
+        self.fetched.set()
 
     def add(self, pcm: bytes) -> None:
         if not self.closed and pcm:
@@ -173,7 +178,7 @@ class AudioServer:
                 writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 await writer.drain()
                 return
-            clip.fetched_at = time.monotonic()
+            clip.fetch()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/%b\r\nCache-Control: no-store\r\n"
                          b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" % clip.encoder.kind.encode())
 

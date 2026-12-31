@@ -45,11 +45,11 @@ def skill_listing(text: str, available: Iterable[str], *, socratic_available: bo
                            "show your skills", "what are you able to do"):
         return None
     descriptions = spoken_abilities(names)
+    if socratic_available and descriptions:
+        descriptions.append("teach you something if you say start learning mode")
     descriptions += sorted({f"use {name.partition('__')[0].replace('_', ' ')}" for name in names if "__" in name})  # MCP servers
     if not descriptions and socratic_available:
         return "Socratic learning mode is available. Say start learning mode to try it."
-    if socratic_available:
-        descriptions.append("use learning mode")
     return _join_short(descriptions) if descriptions else "I have no tools available on this turn."
 
 

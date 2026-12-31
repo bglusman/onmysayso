@@ -24,6 +24,7 @@ MODES = ("normal", "private", "off_the_record")  # least to most restrictive (sa
 SPEAKER_LIMITS = ("teen", "restricted")
 HINTS = ("normal", "private", "off_the_record", "guest", *SPEAKER_LIMITS)  # "normal" asks for nothing
 NOTIFY_KINDS = ("timer", "announcement", "alarm", "reminder")
+NOTIFY_STATES = ("playing", "dropped")  # what became of a household announcement on a satellite
 DONE_REASONS = ("complete", "cancelled", "error")
 AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
@@ -243,6 +244,7 @@ class Hello:
     room: str | None = None
     watch: list[str] | None = None  # home players whose state this device asks to be told (``playback.state``)
     smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
+    in_house: bool | None = None  # True: ``room`` is a room of the house and this device speaks in it (a satellite; never a chat or a call)
     type: str = "hello"
 
 
@@ -317,6 +319,14 @@ class ListenStart:
 class ListenEnd:
     """The satellite stopped listening for this turn or follow-up window. Carries nothing that was said."""
     type: str = "listen.end"
+
+
+@dataclass(frozen=True)
+class NotifyState:
+    """What became of a household announcement: it began to play in the room, or it was dropped and nobody will hear it."""
+    notify_id: str
+    state: str
+    type: str = "notify.state"
 
 
 @dataclass(frozen=True)
@@ -408,6 +418,7 @@ class Notify:
     label: str | None = None
     duration_s: int | None = None
     household: bool | None = None  # True: room-wide household announcement (keep text intact; open no follow-up window)
+    expires_in_s: int | None = None  # do not begin to speak it later than this after it arrived; then it is dropped
     type: str = "notify"
 
 
@@ -452,7 +463,7 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
                  | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | Error)
 
@@ -473,7 +484,8 @@ def _watch(value: Any) -> list[str]:
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
-                      "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke"))}),
+                      "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke")),
+                      "in_house": _opt(_bool("in_house"))}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
@@ -491,6 +503,7 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                                      "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
     "listen.start": (ListenStart, {"source": _opt(_enum("source", LISTEN_SOURCES))}),
     "listen.end": (ListenEnd, {}),
+    "notify.state": (NotifyState, {"notify_id": _ident_check("notify_id"), "state": _enum("state", NOTIFY_STATES)}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "playback.state": (PlaybackState, {"on": _bool("on")}),
@@ -513,7 +526,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                                "program_running": _opt(_bool("program_running"))}),
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
-                        "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household"))}),
+                        "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household")),
+                        "expires_in_s": _opt(_int("expires_in_s", 0, 3600))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
     "listening.mode": (ListeningMode, {"turn_id": _ident_check("turn_id"), "mode": _enum("mode", LISTENING_MODES)}),

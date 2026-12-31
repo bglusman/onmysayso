@@ -209,6 +209,16 @@ class EspTransport(Transport):
         return ((self._gate.mode == "always" or self._gate.window_open(self.speaker.identity))
                 and time.monotonic() - self._began < self._longest_s)
 
+    async def begun(self) -> bool:
+        """Whether the device came for what is being said: until then it plays nothing."""
+        if (clip := self._clip) is None:
+            return False
+        try:
+            await asyncio.wait_for(clip.fetched.wait(), FETCH_S)
+        except TimeoutError:
+            return False
+        return True
+
     async def drain(self) -> None:
         clip = self._clip
         if clip is None:

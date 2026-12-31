@@ -2,12 +2,12 @@
 
 Classes:
 - ``own_skill``: dedicated built-in skill or deterministic route (headline number only).
-  Records the eval and its measured number, or ``"not measured"``.
+  Records the eval and its measured number, or ``"not measured"``; the report counts the two apart.
 - ``chat_tool``: a tool the chat model may call (always ``"not measured"`` here).
 - ``chat_only``: answered directly by the chat model with no tool needed.
 - ``not_yet`` (issue number) / ``not_planned`` (reason): not handled today.
 
-Note: Household announcements have no matching MASSIVE intent.
+Note: Announcements inside the house (the announce skill) have no matching MASSIVE intent.
 """
 
 from __future__ import annotations
@@ -24,22 +24,25 @@ class CoverageRow:
     intent: str
     kind: str  # MASSIVE scenario
     status: CoverageStatus
-    target: str = ""  # ability id for own_skill/chat_tool, issue number for not_yet
+    target: str = ""  # ability or skill id for own_skill/chat_tool, issue number for not_yet
     note: str = ""  # one-line reason checked against what the tools really do
     measured: str = ""  # eval name + number for own_skill, or "not measured"
 
 
 COVERAGE: tuple[CoverageRow, ...] = (
-    CoverageRow("alarm_query", "alarm", "not_yet", "2", "Alarms are not built yet (timers only)."),
-    CoverageRow("alarm_remove", "alarm", "not_yet", "2", "Alarms are not built yet (timers only)."),
-    CoverageRow("alarm_set", "alarm", "not_yet", "2", "Alarms are not built yet (timers only)."),
+    CoverageRow("alarm_query", "alarm", "own_skill", "alarms", "Says which alarms are set; what the code does not read goes to the chat model, which cannot.",
+                "evals/alarms/run.py on 2026-12-30: alarms and reminders together 498/995 right, 6 wrong, 109 asked back, 4 wrong claims in 14821"),
+    CoverageRow("alarm_remove", "alarm", "own_skill", "alarms", "Cancels an alarm by its time, day or name; what the code does not read goes to the chat model, which cannot.",
+                "evals/alarms/run.py on 2026-12-30: alarms and reminders together 498/995 right, 6 wrong, 109 asked back, 4 wrong claims in 14821"),
+    CoverageRow("alarm_set", "alarm", "own_skill", "alarms", "Sets an alarm, once or repeating; what the code does not read goes to the chat model, which cannot.",
+                "evals/alarms/run.py on 2026-12-30: alarms and reminders together 498/995 right, 6 wrong, 109 asked back, 4 wrong claims in 14821"),
     CoverageRow("audio_volume_down", "audio", "chat_tool", "media", "Chat model calls media volume down; no standalone volume route.", NOT_MEASURED),
     CoverageRow("audio_volume_mute", "audio", "chat_tool", "media", "Chat model sets media volume to 0; no mute toggle or restore.", NOT_MEASURED),
     CoverageRow("audio_volume_other", "audio", "chat_tool", "media", "Chat model calls media volume on configured speakers.", NOT_MEASURED),
     CoverageRow("audio_volume_up", "audio", "chat_tool", "media", "Chat model calls media volume up; no standalone volume route.", NOT_MEASURED),
-    CoverageRow("calendar_query", "calendar", "not_yet", "2", "Calendar is not built yet."),
-    CoverageRow("calendar_remove", "calendar", "not_yet", "2", "Calendar is not built yet."),
-    CoverageRow("calendar_set", "calendar", "not_yet", "2", "Calendar is not built yet."),
+    CoverageRow("calendar_query", "calendar", "not_yet", "2", "No calendar. A spoken reminder can be set, listed and cancelled (reminders skill), which is not an event."),
+    CoverageRow("calendar_remove", "calendar", "not_yet", "2", "No calendar. A spoken reminder can be set, listed and cancelled (reminders skill), which is not an event."),
+    CoverageRow("calendar_set", "calendar", "not_yet", "2", "No calendar. A spoken reminder can be set, listed and cancelled (reminders skill), which is not an event."),
     CoverageRow("cooking_query", "cooking", "chat_tool", "recipe", "No general cooking Q&A tool; chat model uses recipe tool or web search.", NOT_MEASURED),
     CoverageRow("cooking_recipe", "cooking", "own_skill", "recipe", "Recipe route searches TheMealDB or household recipes and reads steps.", NOT_MEASURED),
     CoverageRow("datetime_convert", "datetime", "not_yet", "2", "No timezone conversion tool yet (only local clock time)."),
@@ -94,7 +97,7 @@ COVERAGE: tuple[CoverageRow, ...] = (
         "weather",
         "own_skill",
         "weather",
-        "Strict whole-sentence weather skill (home only; offers web search for other places).",
+        "Strict whole-sentence weather skill with Home Assistant's daily and hourly forecast (home only; offers web search for other places).",
         "evals/coverage/weather_eval.py --all: 361/855 matched, 0/184 wrong day (0.0%), 0/89 wrong place (0.0%), 0/400 wrong claims",
     ),
 )

@@ -15,18 +15,22 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, assert_never
 
 from onmysayso_protocol import messages as m
-from onmysayso_tools.alarm_time import format_clock, next_occurrence, resolve_tz
+from onmysayso_tools.alarm_pick import hour_minute, skipped_days
+from onmysayso_tools.alarm_skills import QUIET_S, VISITOR_S
+from onmysayso_tools.alarm_time import day_of, format_clock, next_occurrence, recur_is_known, resolve_local_dt, resolve_tz
 from onmysayso_tools.announce import announcement
+from onmysayso_tools.announce_skill import normalize_room
 from onmysayso_tools.logic import _norm_label, describe_duration
 
 from household.authority import ProfileName
@@ -41,23 +45,36 @@ if TYPE_CHECKING:
 log = logging.getLogger("core_py.timers")
 
 UNKNOWN_OWNER = "~unknown"
+VISITOR = "~visitor:"  # + room: alarms and reminders of guests and unknown voices belong to the room, not to one connection
 DEVICE_OWNER = "~device"  # timers set on a shared household device, which outlive any one connection
 TIMER_PENDING = 0
 TIMER_FIRED = 1
-TIMER_GAVE_UP = 2
+ENTRY_GAVE_UP = 2
 ENTRY_RINGING = 3
 ALARM_RING_INTERVAL_S, ALARM_RING_MAX_S, ALARM_RING_MAX_COUNT, DEFAULT_SNOOZE_S = 60.0, 600.0, 10, 540
 DEFAULT_MAX_ATTEMPTS = 6
 DEFAULT_LATE_AFTER_S = 30.0
-NOTICE_KEPT_S = 3600.0  # a notice nobody could hear for this long is old news
-_TABLE, _PEND, _DONE, _RING = "timers", 0, 1, 3
+SATELLITE_GRACE_S = 3.0  # a satellite drops an announcement by its own clock, and says so: it is given this long
+MISSED_AFTER_S = 7200.0  # an alarm that comes later than this (the core was off, the clock jumped) is told as missed; before, it rings
+LOOK_AGAIN_S = 30.0  # never sleep longer without looking at the clock: it may have been set
+WORDS_KEPT_S = 86400.0  # what a finished entry was about
+UNHEARD_S = 600.0  # a reminder for somebody else that nobody heard: tell the one who set it
+NOTICE_KEPT_S = 3600.0  # a notice nobody could hear for this long is old news ...
+UNHEARD_KEPT_S = 86400.0  # ... but that a reminder was not heard is worth knowing for a day
+VISITOR_TOLD_S = 7 * 86400.0  # an alarm of a visitor that never rang is told as missed when somebody is there again
+_TABLE, _PEND, _DONE, _RING, _KINDS = "timers", 0, 1, 3, ("timer", "alarm", "reminder")
 
 
-def _alarm_text(wall_time: str, label: str, *, quiet: bool, missed: bool) -> str:
+def _is_nobody(owner: str | None) -> bool:
+    """An owner that names no person."""
+    return not owner or owner.startswith(("~unknown", VISITOR))
+
+
+def _alarm_text(wall_time: str, label: str, *, quiet: bool, missed: bool, late: bool = False) -> str:
     if quiet or (not wall_time and not label):
         return "You missed an alarm (late)." if missed else "Your alarm is ringing."
     name = f"{format_clock(*(int(p) for p in wall_time.split(':', 1)))} alarm" if ":" in wall_time else (f"{label} alarm" if label else "alarm")
-    return f"You missed your {name} (late)." if missed else f"Your {name} is ringing."
+    return f"You missed your {name} (late)." if missed else f"Your {name} is ringing{' (late)' if late else ''}."
 
 
 def _reminder_text(label: str, *, quiet: bool, late: bool) -> str:
@@ -129,12 +146,15 @@ class _Notice:
     owner: str
     text: str
     at: float
+    kept_s: float = NOTICE_KEPT_S
+    household: bool = False  # nothing private in it: it is said as it is, whoever is in the room
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class _QueuedAnnouncement:
+    """For a room, not for one of its connections: a satellite that comes back is told what waited for it."""
+
     device_id: str
-    conn_id: int
     room: str
     notify_id: str
     text: str
@@ -142,6 +162,18 @@ class _QueuedAnnouncement:
     expires_after_s: float
     asker_device_id: str
     asker_owner: str
+    sent: bool = False  # the satellite has it, and says when it begins to play it
+    known: threading.Event = field(default_factory=threading.Event)  # it began to play, or it is lost
+    playing: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    asking: bool = False  # the asker's answer still waits for this: they hear there that it is lost, and not once more
+
+    def state(self, timeout: float) -> bool | None:
+        """Whether it has begun to play, after waiting up to so many seconds; None: nobody will hear it."""
+        self.known.wait(timeout)
+        with self.lock:
+            self.asking = False
+            return self.playing if self.playing or not self.known.is_set() else None
 
 
 class PersistentTimerScheduler:
@@ -163,8 +195,8 @@ class PersistentTimerScheduler:
         tz_name: str | None = None,
     ) -> None:
         self._on_alert = on_alert
+        self.name_of: Callable[[str], str] = str.capitalize  # how a person is called
         self._on_ringing = on_ringing  # an alarm on that device began to ring, rang again, or ended
-        self._rang_in: dict[int, frozenset[str]] = {}  # ringing alarm -> the rooms it was heard in
         self.tz_name = tz_name
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -196,17 +228,24 @@ class PersistentTimerScheduler:
                 tz TEXT NOT NULL DEFAULT '',
                 ring_count INTEGER NOT NULL DEFAULT 0,
                 ring_until REAL NOT NULL DEFAULT 0.0,
-                target_owner TEXT NOT NULL DEFAULT ''
+                target_owner TEXT NOT NULL DEFAULT '',
+                room TEXT NOT NULL DEFAULT '',
+                skips TEXT NOT NULL DEFAULT '',
+                quieted INTEGER NOT NULL DEFAULT 0,
+                unsaid INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS timers_pending ON timers(fired, due_epoch);
         """)
         self._migrate()
+        self._mend()
         self._db.commit()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
         self._closed = False
         self._conns: dict[str, list[NotifyTarget]] = {}
         self._connection_owner: dict[int, Callable[[], str | tuple[str | None, ...] | None]] = {}
+        self._belongs_to: dict[int, Callable[[], str | None]] = {}
+        self._sure: dict[int, Callable[[], bool]] = {}
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._in_flight: set[int] = set()
@@ -214,7 +253,8 @@ class PersistentTimerScheduler:
         self._notices: list[_Notice] = []  # not heard yet; event loop only
         self._room_lock = threading.Lock()
         self._conn_rooms: dict[int, str] = {}
-        self._known_rooms: set[str] = set()
+        self._house_rooms: dict[int, str] = {}  # id() of a satellite's connection -> its room of the house: never a chat or a call
+        self._known_rooms: dict[str, str] = {}  # device -> its room, also while it is away
         self._room_queue: list[_QueuedAnnouncement] = []  # FIFO; event loop only
         self._expiry_handles: list[asyncio.TimerHandle] = []
         self._waiting_on_tool: set[int] = set()  # id() of voice connections whose turn is only waiting for a tool
@@ -237,9 +277,52 @@ class PersistentTimerScheduler:
             ("ring_count", "INTEGER NOT NULL DEFAULT 0"),
             ("ring_until", "REAL NOT NULL DEFAULT 0.0"),
             ("target_owner", "TEXT NOT NULL DEFAULT ''"),
+            ("room", "TEXT NOT NULL DEFAULT ''"),
+            ("skips", "TEXT NOT NULL DEFAULT ''"),
+            ("quieted", "INTEGER NOT NULL DEFAULT 0"),
+            ("unsaid", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {col} {ddl}")
+
+    def _mend(self) -> None:
+        """One damaged row must not stop the others. What can still ring, rings; the rest is kept aside."""
+        for eid, due, kind, wt, recur, tz, skips in self._db.execute(
+                f"SELECT id, due_epoch, kind, wall_time, recur, tz, skips FROM {_TABLE} WHERE fired IN (?, ?)", (_PEND, _RING)).fetchall():
+            fixes: dict[str, object] = {}
+            if not isinstance(due, (int, float)) or not math.isfinite(due) or kind not in _KINDS:
+                fixes = {"fired": ENTRY_GAVE_UP}
+            else:
+                try:
+                    resolve_tz(str(tz) or self.tz_name)
+                except (ValueError, OSError, KeyError):
+                    fixes["tz"] = ""
+                if wt and hour_minute(str(wt)) is None:
+                    local = dt.datetime.fromtimestamp(float(due), resolve_tz("" if "tz" in fixes else str(tz) or self.tz_name))
+                    fixes["wall_time"] = f"{local.hour:02d}:{local.minute:02d}"
+                if recur and not recur_is_known(str(recur)):
+                    fixes["recur"] = ""
+                try:
+                    skipped_days({"skips": skips})
+                except ValueError:
+                    fixes["skips"] = ""
+            if fixes:
+                log.warning("damaged entry id=%s: %s", eid, "left out" if "fired" in fixes else f"mended {', '.join(sorted(fixes))}")
+                self._db.execute(f"UPDATE {_TABLE} SET {', '.join(f'{k} = ?' for k in fixes)} WHERE id = ?", (*fixes.values(), eid))
+
+    def drop_words(self) -> None:
+        """What is over keeps its words for a day, for "what was it?", and no longer."""
+        with self._db_lock:
+            if not self._closed:
+                with self._db:
+                    self._db.execute(f"UPDATE {_TABLE} SET label = '', unsaid = 0 WHERE fired IN (?, ?) AND label != '' AND due_epoch < ?",
+                                     (_DONE, ENTRY_GAVE_UP, self._clock() - WORDS_KEPT_S))
+                    self._db.execute(f"UPDATE {_TABLE} SET fired = ? WHERE fired = ? AND owner LIKE '{VISITOR}%' AND due_epoch < ?", (ENTRY_GAVE_UP, _PEND, self._clock() - VISITOR_TOLD_S))
+
+    async def _drop_words_every_hour(self) -> None:
+        while not self._closed:
+            self.drop_words()
+            await asyncio.sleep(3600.0)
 
     @property
     def started(self) -> bool:
@@ -258,6 +341,9 @@ class PersistentTimerScheduler:
             ).fetchall()
         for tid, due_epoch in rows:
             self._schedule_task(int(tid), float(due_epoch))
+        words = loop.create_task(self._drop_words_every_hour())
+        self._bg_tasks.add(words)
+        words.add_done_callback(self._bg_tasks.discard)
 
     async def shutdown(self) -> None:
         """Cancel in-memory wakeup and delivery tasks (leaving unfired timers in SQLite) and close SQLite."""
@@ -280,16 +366,25 @@ class PersistentTimerScheduler:
     async def register_connection(
         self, device_id: str, conn: NotifyTarget, *,
         owner: Callable[[], str | tuple[str | None, ...] | None] = lambda: "",
+        belongs_to: Callable[[], str | None] = lambda: None,
+        sure: Callable[[], bool] = lambda: True,
         smoke: bool = False,
         room: str | None = None,
+        in_house: bool = True,
     ) -> None:
         """Register a connected device after ``hello.ok`` and schedule overdue delivery without blocking.
 
+        ``owner``: for whom it speaks now, that is who spoke there last. ``belongs_to``: whose account it is, whoever spoke last.
+        ``sure``: False when the last voice there may have been somebody else's; then no words of a reminder are said.
+
         When ``smoke`` is True, the connection is excluded from household delivery targets and overdue delivery is not
         scheduled on connect; only notifications created for its own session owner may reach it.
+        ``in_house`` False: ``room`` is a chat or a call and no room of the house, so nothing is announced there.
         """
         with self._room_lock:
             self._connection_owner[id(conn)] = owner
+            self._belongs_to[id(conn)] = belongs_to
+            self._sure[id(conn)] = sure
             if smoke:
                 self._smoke.add(id(conn))
                 for o in self._owners_of(conn):
@@ -299,7 +394,9 @@ class PersistentTimerScheduler:
                 self._smoke.discard(id(conn))
                 if isinstance(room, str) and room.strip():
                     self._conn_rooms[id(conn)] = room.strip()
-                    self._known_rooms.add(room.strip())
+                    if in_house:
+                        self._house_rooms[id(conn)] = room.strip()
+                        self._known_rooms[device_id] = room.strip()
             conns = self._conns.setdefault(device_id, [])
             if conn not in conns:
                 conns.append(conn)
@@ -316,7 +413,10 @@ class PersistentTimerScheduler:
                         if o and not self._has_pending(device_id, o):
                             self._smoke_owners.discard(o)
             self._connection_owner.pop(id(conn), None)
+            self._belongs_to.pop(id(conn), None)
+            self._sure.pop(id(conn), None)
             self._conn_rooms.pop(id(conn), None)
+            self._house_rooms.pop(id(conn), None)
             self._waiting_on_tool.discard(id(conn))
             self._smoke.discard(id(conn))
             conns = self._conns.get(device_id)
@@ -351,123 +451,165 @@ class PersistentTimerScheduler:
             and (owner is None or owner in self._owners_of(c))
         ]
 
-    def _owner_targets(self, target_owner: str) -> list[tuple[str, NotifyTarget]]:
-        return [(d, c) for d, cs in list(self._conns.items()) for c in list(cs)
-                if (not c.busy or id(c) in self._waiting_on_tool) and id(c) not in self._smoke and target_owner in self._owners_of(c)]
+    def _idle(self, conn: NotifyTarget) -> bool:
+        return (not conn.busy or id(conn) in self._waiting_on_tool) and id(conn) not in self._smoke
+
+    def _account_targets(self, device_id: str, owner: str) -> list[NotifyTarget]:
+        """Idle connections of ``owner``'s own account on which somebody else spoke last: they are heard there, their words are not."""
+        return [c for c in list(self._conns.get(device_id, ())) if self._idle(c) and not _is_nobody(owner) and self._belongs_to.get(id(c), lambda: None)() == owner]
+
+    def _room_targets(self, device_id: str, room: str) -> list[NotifyTarget]:
+        """One idle connection of this device in ``room``, whoever it is for."""
+        return [c for c in list(self._conns.get(device_id, ())) if self._idle(c) and (not room or self._conn_rooms.get(id(c)) == room)][:1]
+
+    def _targets_of(self, target_owner: str) -> list[tuple[str, NotifyTarget, bool]]:
+        """Where somebody can be told something: ``(device, connection, it speaks for them now)``."""
+        out = [(d, c, target_owner in self._owners_of(c)) for d, cs in list(self._conns.items()) for c in list(cs)
+               if self._idle(c) and (target_owner in self._owners_of(c) or self._belongs_to.get(id(c), lambda: None)() == target_owner)]
+        return out
 
     def set_entry(self, device_id: str, *, kind: str, due_epoch: float, label: str = "", owner: str = "", quiet: bool = False,
-                  wall_time: str = "", recur: str = "", tz: str = "", target_owner: str = "", duration_s: int = 0) -> int:
-        """Schedule a persisted alarm or reminder on the shared scheduler."""
+                  wall_time: str = "", recur: str = "", tz: str = "", target_owner: str = "", duration_s: int = 0, room: str = "") -> int:
+        """Schedule a persisted alarm or reminder on the shared scheduler. The same one twice is one."""
         stored = "" if quiet else (label or "").strip()
+        if (same := self.same_entry(device_id, kind=kind, due_epoch=due_epoch, label=stored, owner=owner, wall_time=wall_time, recur=recur, target_owner=target_owner, room=room)) is not None:
+            return same
         with self._db_lock:
             with self._db:
                 cur = self._db.execute(
                     f"INSERT INTO {_TABLE}(device_id, owner, label, duration_s, due_epoch, fired, quiet, attempts, "
-                    "kind, wall_time, recur, tz, ring_count, ring_until, target_owner) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,0,0.0,?)",
+                    "kind, wall_time, recur, tz, ring_count, ring_until, target_owner, room) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,0,0.0,?,?)",
                     (device_id, owner, stored, int(duration_s), float(due_epoch), _PEND, 1 if quiet else 0,
-                     kind, wall_time, recur, tz or self.tz_name or "", target_owner))
+                     kind, wall_time, recur, tz or self.tz_name or "", target_owner, room))
                 eid = int(cur.lastrowid or 0)
         self._schedule_from_any_thread(eid, float(due_epoch))
         return eid
 
-    def list_entries(self, device_id: str, *, kind: str, owner: str = "") -> list[dict[str, object]]:
-        """List pending/ringing alarms or reminders visible to ``(device_id, owner)``."""
+    def same_entry(self, device_id: str, *, kind: str, due_epoch: float, label: str, owner: str, wall_time: str, recur: str, target_owner: str, room: str, but: int = 0) -> int | None:
+        """One that is equal: a repeating one also while it rings, is snoozed or leaves out a day. A reminder without words is equal to none."""
+        if not wall_time or (kind == "reminder" and not label):
+            return None
         with self._db_lock:
-            rows = self._db.execute(
-                f"SELECT id, device_id, owner, label, due_epoch, fired, quiet, wall_time, recur, tz, target_owner FROM {_TABLE} "
-                "WHERE kind = ? AND fired IN (?, ?) AND ((device_id = ? AND owner = ? AND target_owner = '') OR (target_owner = ? AND target_owner != '')) ORDER BY due_epoch ASC",
-                (kind, _PEND, _RING, device_id, owner, owner)).fetchall()
-        keys = ("id", "device_id", "owner", "label", "due_epoch", "fired", "quiet", "wall_time", "recur", "tz", "target_owner")
-        return [{k: (bool(v) if k == "quiet" else v) for k, v in zip(keys, r, strict=True)} for r in rows]
+            row = None if self._closed else self._db.execute(
+                f"SELECT id FROM {_TABLE} WHERE device_id = ? AND owner = ? AND room = ? AND kind = ? AND wall_time = ? AND recur = ? AND label = ? AND target_owner = ? AND id != ? "
+                "AND fired IN (?, ?) AND (recur != '' OR ABS(due_epoch - ?) < 60)", (device_id, owner, room, kind, wall_time, recur, label, target_owner, but, _PEND, _RING, float(due_epoch))).fetchone()
+        return int(row[0]) if row is not None else None
 
-    def cancel_entries(self, device_id: str, *, kind: str, owner: str = "", wall_time: str | None = None,
-                       label: str | None = None, entry_id: int | None = None, quiet_only: bool = False,
-                       target_date: str | None = None, weekday: int | None = None, recur: str | None = None,
-                       period: str | None = None) -> list[dict[str, object]]:
-        """Cancel matching alarms or reminders and return the removed records."""
-        want = (label or "").strip().lower()
-        p_hi = {"morning": (5, 11), "afternoon": (12, 17), "evening": (17, 21), "night": (19, 23), "tonight": (18, 23)}
-        def _ok(r: dict[str, object]) -> bool:
-            if (quiet_only and not r["quiet"]) or (entry_id is not None and r["id"] != entry_id) or (wall_time is not None and r["wall_time"] != wall_time) or (recur is not None and str(r.get("recur") or "") != recur) or (want and want not in str(r["label"]).lower()):
-                return False
-            if target_date is None and weekday is None and period is None:
-                return True
-            due = dt.datetime.fromtimestamp(float(str(r["due_epoch"])), resolve_tz(str(r.get("tz") or "") or self.tz_name))
-            lo, hi = p_hi.get(period, (0, -1)) if period else (0, 23)
-            return (target_date is None or due.date().isoformat() == target_date) and (weekday is None or due.weekday() == weekday) and (period is None or lo <= due.hour <= hi)
-        matched = [r for r in self.list_entries(device_id, kind=kind, owner=owner) if _ok(r)]
-        if matched:
-            self.cancel_ids([int(str(r["id"])) for r in matched])
-        return matched
-
-    def update_entry_time(self, entry_id: int, device_id: str, *, owner: str, due_epoch: float,
-                          wall_time: str = "", recur: str | None = None, tz: str = "") -> bool:
-        """Move an existing pending reminder or alarm to a new time."""
+    def bring_back(self, entry_id: int, day: dt.date | None = None) -> bool:
+        """Days that were left out (``day``, or all) come again. False: none was."""
         with self._db_lock:
             with self._db:
-                row = self._db.execute(
-                    f"SELECT recur, tz FROM {_TABLE} WHERE id = ? AND fired IN (?, ?) AND "
-                    "((device_id = ? AND owner = ? AND target_owner = '') OR (target_owner = ? AND target_owner != ''))",
-                    (entry_id, _PEND, _RING, device_id, owner, owner)).fetchone()
-                if row is None:
+                wt, recur, tz, skips, due, fired = self._db.execute(f"SELECT wall_time, recur, tz, skips, due_epoch, fired FROM {_TABLE} WHERE id = ?", (entry_id,)).fetchone()
+                left = [x for x in str(skips).split(",") if x]
+                kept = ",".join(x for x in left if day is not None and x != day.isoformat())
+                if kept == ",".join(left):
                     return False
-                self._db.execute(
-                    f"UPDATE {_TABLE} SET due_epoch = ?, wall_time = ?, recur = ?, tz = ?, fired = ?, ring_count = 0, ring_until = 0.0 WHERE id = ?",
-                    (float(due_epoch), wall_time, str(row[0]) if recur is None else recur, tz or str(row[1]) or self.tz_name or "", _PEND, entry_id))
+                soonest = min(float(due), next_occurrence(str(wt), str(recur), str(tz) or self.tz_name, after_epoch=self._clock(), skips=kept)[0])
+                self._db.execute(f"UPDATE {_TABLE} SET skips = ?, due_epoch = ? WHERE id = ?", (kept, soonest, entry_id))
+        if fired == _PEND:
+            self._schedule_from_any_thread(entry_id, soonest)
+        return True
+
+    def list_entries(self, device_id: str, *, kind: str, owner: str = "", room: str | None = None) -> list[dict[str, object]]:
+        """Alarms or reminders still to come that ``owner`` may see: theirs on this device, those they set for somebody else or somebody set
+        for them, and those a voice nobody knew set in ``room`` (they carry no words)."""
+        keys = ("id", "device_id", "owner", "label", "due_epoch", "fired", "quiet", "wall_time", "recur", "tz", "target_owner", "skips", "kind", "room")
+        with self._db_lock:
+            rows = self._db.execute(
+                f"SELECT {', '.join(keys)} FROM {_TABLE} WHERE kind = ? AND fired IN (?, ?) AND ("
+                "(device_id = ? AND owner = ? AND target_owner = '') OR (target_owner != '' AND target_owner = ?) OR (target_owner != '' AND owner = ? AND ?) "
+                "OR (device_id = ? AND owner = ?)) ORDER BY due_epoch ASC",
+                (kind, _PEND, _RING, device_id, owner, owner, owner, not _is_nobody(owner) and owner != DEVICE_OWNER, device_id, f"{VISITOR}{room or ''}")).fetchall()
+        return [{k: (bool(v) if k == "quiet" else v) for k, v in zip(keys, r, strict=True)} for r in rows]
+
+    def skip_day(self, entry_id: int, day: dt.date) -> float:
+        """Leave out one day of a repeating entry. Returns when it comes next."""
+        with self._db_lock:
+            with self._db:
+                wt, recur, tz, skips, due = self._db.execute(f"SELECT wall_time, recur, tz, skips, due_epoch FROM {_TABLE} WHERE id = ?", (entry_id,)).fetchone()
+                now = self._clock()
+                today = dt.datetime.fromtimestamp(now, resolve_tz(str(tz) or self.tz_name)).date().isoformat()
+                kept = ",".join(sorted({*(x for x in str(skips).split(",") if x >= today), day.isoformat()}))
+                zone = resolve_tz(str(tz) or self.tz_name)
+                due = float(due)
+                if moves := day_of(dt.datetime.fromtimestamp(due, zone), (hour_minute(str(wt)) or (0, 0))[0]) == day:  # else what is snoozed, or comes before that day, stays
+                    due, _ = next_occurrence(str(wt), str(recur), str(tz) or self.tz_name, after_epoch=now, skips=kept)
+                self._db.execute(f"UPDATE {_TABLE} SET skips = ? WHERE id = ?", (kept, entry_id))
+                if moves:
+                    self._db.execute(f"UPDATE {_TABLE} SET due_epoch = ?, fired = ?, ring_count = 0 WHERE id = ?", (due, _PEND, entry_id))
+        if moves:
+            self._schedule_from_any_thread(entry_id, due)
+        h, m = hour_minute(str(wt)) or (0, 0)
+        after = max(now, resolve_local_dt(day, h, m, zone)[0].timestamp())
+        return next_occurrence(str(wt), str(recur), str(tz) or self.tz_name, after_epoch=after, skips=kept)[0]
+
+    def update_entry_time(self, entry_id: int, *, due_epoch: float, wall_time: str = "", recur: str = "") -> bool:
+        """Move a pending reminder or alarm to a new time. Whose it is, is for the caller to know (``DeviceTimers``)."""
+        with self._db_lock:
+            with self._db:
+                cur = self._db.execute(
+                    f"UPDATE {_TABLE} SET due_epoch = ?, wall_time = ?, recur = ?, skips = '', fired = ?, ring_count = 0, attempts = 0 WHERE id = ? AND fired IN (?, ?)",
+                    (float(due_epoch), wall_time, recur, _PEND, entry_id, _PEND, _RING))
+                if cur.rowcount != 1:
+                    return False
         self._schedule_from_any_thread(entry_id, float(due_epoch))
         return True
 
-    def is_ringing(self, device_id: str, *, owner: str | None = None, room: str | None = None) -> bool:
-        """True when an alarm is actively ringing on ``device_id``; with ``owner`` or ``room``, one that is theirs or rang there."""
+    def is_smoke(self, owner: str) -> bool:
+        return owner in self._smoke_owners
+
+    def ringing(self, device_id: str, *, owner: str | None = None, room: str | None = None) -> list[dict[str, object]]:
+        """Alarms that ring on ``device_id``: all of them, or ``owner``'s and those of ``room``. As with an alarm clock, whoever is in the
+        room may end one."""
+        keys = ("id", "owner", "room", "quieted", "wall_time", "recur", "tz", "skips")
         with self._db_lock:
-            return not self._closed and self._active_alarm(device_id, owner or "", room=room) is not None
+            rows = [] if self._closed else self._db.execute(
+                f"SELECT {', '.join(keys)} FROM {_TABLE} WHERE device_id = ? AND kind = 'alarm' AND fired = ? ORDER BY due_epoch ASC", (device_id, _RING)).fetchall()
+        found: list[dict[str, object]] = [dict(zip(keys, r, strict=True)) for r in rows]
+        return [r for r in found if (owner is None and room is None) or r["owner"] == owner or (r["room"] == (room or "") and (room or _is_nobody(str(r["owner"]))))]
 
-    def _active_alarm(self, device_id: str, owner: str, *, room: str | None = None) -> tuple[int, str, str, str, str] | None:
-        """``owner``'s alarm, else one that was heard in ``room``: as with an alarm clock, whoever is in the room may end it."""
-        rows = self._db.execute(
-            f"SELECT id, wall_time, label, recur, tz, owner FROM {_TABLE} WHERE device_id = ? AND kind = 'alarm' AND fired = ? "
-            "ORDER BY due_epoch ASC", (device_id, _RING)).fetchall()
-        anybody = not owner and room is None
-        mine = [r for r in rows if anybody or str(r[5]) == owner or str(r[5]).startswith("~unknown:")]
-        here = [r for r in rows if room is not None and room in self._rang_in.get(int(r[0]), ())]
-        row = next(iter([*mine, *here]), None)
-        return (int(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4])) if row is not None else None
+    def is_ringing(self, device_id: str, *, owner: str | None = None, room: str | None = None) -> bool:
+        """True when an alarm is actively ringing on ``device_id``; with ``owner`` or ``room``, one that is theirs or rings there."""
+        return bool(self.ringing(device_id, owner=owner, room=room))
 
-    def _alarm_over(self, entry_id: int, device_id: str) -> None:
-        self._rang_in.pop(entry_id, None)
+    def end_ringing(self, entry_ids: list[int], device_id: str, *, again_in_s: int = 0, quieted: bool = False) -> None:
+        """Stop these ringing alarms (a repeating one rings again on its next day), or let them ring again in ``again_in_s``."""
+        now, wake, over = self._clock(), dict[int, float](), list[int]()
+        with self._db_lock:
+            if self._closed:
+                return
+            with self._db:
+                for eid in entry_ids:
+                    row = self._db.execute(f"SELECT wall_time, recur, tz, skips FROM {_TABLE} WHERE id = ? AND fired = ?", (eid, _RING)).fetchone()
+                    if row is None:
+                        continue
+                    wt, recur, tz, skips = (str(x) for x in row)
+                    if again_in_s > 0:
+                        wake[eid] = now + again_in_s
+                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, attempts = 0, quieted = CASE WHEN ? THEN quieted + 1 ELSE 0 END WHERE id = ?",
+                                         (_PEND, wake[eid], quieted, eid))
+                    elif recur and wt:
+                        wake[eid], _ = next_occurrence(wt, recur, tz or self.tz_name, after_epoch=now, skips=skips)
+                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, attempts = 0, quieted = 0 WHERE id = ?", (_PEND, wake[eid], eid))
+                    else:
+                        over.append(eid)
+                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, ring_count = 0 WHERE id = ?", (_DONE, eid))
+        self._cancel_tasks_from_any_thread(over)
+        for eid, due in wake.items():
+            self._schedule_from_any_thread(eid, due)
         if self._on_ringing is not None:
             self._on_ringing(device_id)
 
-    def snooze_ringing(self, device_id: str, *, owner: str = "", room: str | None = None, seconds: int = DEFAULT_SNOOZE_S) -> dict[str, object] | None:
-        """Snooze the currently ringing alarm while preserving any recurring ``wall_time``."""
-        due = self._clock() + max(1, int(seconds))
+    def tell_unsaid(self, owner: str) -> list[tuple[str, str, float, str]]:
+        """Reminders that came without their words because others were there: ``(label, wall time, due, tz)``. Told once."""
         with self._db_lock:
+            if self._closed or _is_nobody(owner):
+                return []
             with self._db:
-                if (row := self._active_alarm(device_id, owner, room=room)) is None:
-                    return None
-                self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, ring_until = 0.0, attempts = 0 WHERE id = ?", (_PEND, float(due), row[0]))
-        self._schedule_from_any_thread(row[0], float(due))
-        self._alarm_over(row[0], device_id)
-        return {"id": row[0], "wall_time": row[1], "label": row[2], "recur": row[3], "snooze_s": int(seconds)}
-
-    def stop_ringing(self, device_id: str, *, owner: str = "", room: str | None = None) -> dict[str, object] | None:
-        """Stop an actively ringing alarm; repeating alarms advance strictly after ``now``."""
-        now, next_due = self._clock(), None
-        with self._db_lock:
-            with self._db:
-                if (row := self._active_alarm(device_id, owner, room=room)) is None:
-                    return None
-                eid, wt, label, recur, tz = row
-                if recur and wt:
-                    next_due, _ = next_occurrence(wt, recur, tz or self.tz_name, after_epoch=now, allow_today_past_fold=False)
-                    self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, ring_until = 0.0, attempts = 0 WHERE id = ?", (_PEND, float(next_due), eid))
-                else:
-                    self._db.execute(f"UPDATE {_TABLE} SET fired = ?, ring_count = 0, ring_until = 0.0 WHERE id = ?", (_DONE, eid))
-        self._cancel_tasks_from_any_thread([eid])
-        if next_due is not None:
-            self._schedule_from_any_thread(eid, next_due)
-        self._alarm_over(eid, device_id)
-        return {"id": eid, "wall_time": wt, "label": label, "recur": recur}
+                rows = self._db.execute(f"SELECT id, label, wall_time, due_epoch, tz FROM {_TABLE} WHERE unsaid != 0 AND label != '' AND (target_owner = ? OR (owner = ? AND target_owner = '')) "
+                                        "ORDER BY due_epoch ASC", (owner, owner)).fetchall()
+                self._db.executemany(f"UPDATE {_TABLE} SET unsaid = 0 WHERE id = ?", [(r[0],) for r in rows])
+        return [(str(r[1]), str(r[2]), float(r[3]), str(r[4])) for r in rows]
 
     def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, *, waiting: bool) -> None:
         """A turn on ``conn`` started (or finished) running a tool. While it waits, a due timer is delivered to it as if it
@@ -483,13 +625,13 @@ class PersistentTimerScheduler:
         mine = self._connection_owner.get(id(conn), lambda: None)()
         return mine if isinstance(mine, tuple) else (mine,)
 
-    def tell(self, device_id: str, owner: str, text: str) -> None:
+    def tell(self, device_id: str, owner: str, text: str, *, kept_s: float = NOTICE_KEPT_S, household: bool = False) -> None:
         """Say ``text`` to ``owner`` on a connection of theirs: now, or once they are connected and idle. Never on the house speaker,
         whatever the mode: it is about what this person asked for. Thread-safe."""
         loop = self._loop
         if loop is None or self._closed or loop.is_closed():
             return
-        notice = _Notice(device_id, owner, text, self._clock())
+        notice = _Notice(device_id, owner, text, self._clock(), kept_s, household)
 
         def queue() -> None:
             self._notices.append(notice)
@@ -505,10 +647,10 @@ class PersistentTimerScheduler:
             if notice not in self._notices:
                 continue  # another delivery has it
             self._notices.remove(notice)
-            if self._clock() - notice.at > NOTICE_KEPT_S:
+            if self._clock() - notice.at > notice.kept_s:
                 continue
             heard = False
-            msg = m.Notify(kind="announcement", notify_id=f"notice-{uuid.uuid4().hex[:12]}", text=notice.text)
+            msg = m.Notify(kind="announcement", notify_id=f"notice-{uuid.uuid4().hex[:12]}", text=notice.text, household=True if notice.household else None)
             for target in self._idle_targets(device_id, notice.owner):
                 try:
                     await target.send_msg(msg)
@@ -649,12 +791,8 @@ class PersistentTimerScheduler:
     async def _wait_and_fire(self, tid: int, wake_epoch: float) -> None:
         me = asyncio.current_task()
         try:
-            delay = wake_epoch - self._clock()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            extra = wake_epoch - self._clock()
-            if extra > 0:
-                await asyncio.sleep(extra)
+            while (delay := wake_epoch - self._clock()) > 0:  # noqa: ASYNC110 - it waits for the clock on the wall
+                await asyncio.sleep(min(delay, LOOK_AGAIN_S))
             await self._try_fire(tid)
         except asyncio.CancelledError:
             raise
@@ -666,58 +804,88 @@ class PersistentTimerScheduler:
         """Snapshot ``(device_id, conn, room, owners)`` for connected non-smoke voice clients."""
         with self._room_lock:
             return [(dev_id, c, room, self._owners_of(c)) for dev_id, conns in self._conns.items() for c in conns
-                    if id(c) not in self._smoke and c is not exclude_conn and (room := self._conn_rooms.get(id(c)))]
+                    if c is not exclude_conn and (room := self._house_rooms.get(id(c)))]
+
+    def satellite_rooms(self) -> dict[str, str]:
+        """device -> the room of the house it speaks in, also while it is away."""
+        with self._room_lock:
+            return dict(self._known_rooms)
 
     def known_rooms(self) -> frozenset[str]:
         with self._room_lock:
-            return frozenset(self._known_rooms)
+            return frozenset(self._known_rooms.values())
 
-    def queue_room_announcement(self, device_id: str, conn: NotifyTarget, room: str, text: str, *, asker_device_id: str, asker_owner: str, expires_after_s: float = 120.0) -> bool:
-        """Queue one announcement for ``conn`` (FIFO, once per client). Returns True if idle now."""
+    def queue_room_announcement(self, device_id: str, conn: NotifyTarget, room: str, text: str, *, asker_device_id: str, asker_owner: str,
+                                expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
+        """Announce something in ``room`` through ``conn``'s device, after what waits there already. What is returned waits up to so many
+        seconds (never on the event loop) and says whether it has begun to play (None: it was dropped); it is to be called once. Where somebody is talking it does not wait: not yet."""
         loop = self._loop
         if loop is None or self._closed or loop.is_closed():
-            return False
-        entry = _QueuedAnnouncement(device_id, id(conn), room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner)
+            return lambda _timeout: False
+        entry = _QueuedAnnouncement(device_id, room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner)
         idle_now = not conn.busy
+        entry.asking = idle_now
 
         def enqueue() -> None:
             if not self._closed:
                 self._room_queue.append(entry)
-                self._expiry_handles.append(loop.call_later(expires_after_s + 0.01, self.sweep_expired_announcements))
+                for after in (expires_after_s + 0.01, expires_after_s + SATELLITE_GRACE_S + 0.01):
+                    self._expiry_handles.append(loop.call_later(after, self.sweep_expired_announcements))
                 self.schedule_deliver_due(device_id)
 
         try:
             loop.call_soon_threadsafe(enqueue)
         except RuntimeError:
-            return False
-        return idle_now
+            return lambda _timeout: False
+        return entry.state if idle_now else lambda _timeout: entry.state(0)
+
+    def announcement_state(self, device_id: str, notify_id: str, state: str) -> None:
+        """A satellite says what became of an announcement (``notify.state``). Event loop only."""
+        entry = next((e for e in self._room_queue if e.notify_id == notify_id and e.device_id == device_id and e.sent), None)
+        if entry is None:
+            return
+        self._room_queue.remove(entry)
+        if state == "playing":
+            entry.playing = True
+            entry.known.set()
+        else:
+            self._announcement_lost(entry)
+
+    def _announcement_lost(self, entry: _QueuedAnnouncement) -> None:
+        with entry.lock:
+            entry.known.set()
+            if entry.asking:
+                return
+        self.tell(entry.asker_device_id, entry.asker_owner, f"My announcement to the {entry.room} expired before it could be played.", household=True)
 
     def sweep_expired_announcements(self) -> None:
         if self._closed:
             return
-        self._expiry_handles = [h for h in self._expiry_handles if not h.cancelled()]
-        now, kept, expired = self._clock(), list[_QueuedAnnouncement](), list[_QueuedAnnouncement]()
-        for entry in self._room_queue:
-            (expired if now - entry.at > entry.expires_after_s else kept).append(entry)
-        self._room_queue = kept
-        for entry in expired:
-            self.tell(entry.asker_device_id, entry.asker_owner, f"My announcement to the {entry.room} expired before it could be played.")
+        self._expiry_handles = [h for h in self._expiry_handles if not h.cancelled() and h.when() > self._loop_time()]
+        now = self._clock()
+        for entry in [e for e in self._room_queue if now - e.at > e.expires_after_s + (SATELLITE_GRACE_S if e.sent else 0.0)]:
+            self._room_queue.remove(entry)
+            self._announcement_lost(entry)
+
+    def _loop_time(self) -> float:
+        return self._loop.time() if self._loop is not None else 0.0
 
     async def _deliver_room_queue(self, device_id: str) -> None:
         self.sweep_expired_announcements()
         for entry in [e for e in self._room_queue if e.device_id == device_id]:
-            if entry not in self._room_queue:
-                continue
-            target = next((c for c in list(self._conns.get(device_id, ())) if id(c) == entry.conn_id and id(c) not in self._smoke), None)
-            if target is None or target.busy:
-                continue
-            self._room_queue.remove(entry)
-            try:
-                await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True))
-            except (ConnectionError, OSError, RuntimeError):
-                log.warning("announcement delivery failed device=%s", device_id)
-                self.unregister_connection(device_id, target)
-                self.tell(entry.asker_device_id, entry.asker_owner, f"Couldn't reach the {entry.room} for your announcement.")
+            if entry.sent or entry not in self._room_queue:
+                continue  # another delivery has it
+            here = [c for c in self._idle_targets(device_id) if normalize_room(self._house_rooms.get(id(c), "")) == normalize_room(entry.room)]
+            for target in here:
+                entry.sent = True
+                left = max(0, int(entry.expires_after_s - (self._clock() - entry.at)))
+                try:
+                    await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True, expires_in_s=left))
+                    break
+                except (ConnectionError, OSError, RuntimeError):
+                    log.warning("announcement delivery failed device=%s", device_id)
+                    entry.sent = False  # it waits for the satellite to come back
+                    self.unregister_connection(device_id, target)
 
     async def deliver_due(self, device_id: str, *, owner: str | None = None) -> None:
         """Deliver due, unfired timers belonging to ``device_id`` (optionally restricted to ``owner``)."""
@@ -769,7 +937,7 @@ class PersistentTimerScheduler:
             smoke_owned = owner in self._smoke_owners
             if smoke_owned and self.mode == AnnounceMode.HA_ONLY:
                 return
-            if (self.mode == AnnounceMode.WS_ONLY or smoke_owned) and not self._idle_targets(device_id, owner):
+            if (self.mode == AnnounceMode.WS_ONLY or smoke_owned) and not self._idle_targets(device_id, owner) and not self._account_targets(device_id, owner):
                 return  # keep unfired until the device next connects or finishes its active turn
             claimed = self._claim(tid)
             if claimed is None:
@@ -829,6 +997,8 @@ class PersistentTimerScheduler:
     ) -> bool:
         targets = self._idle_targets(device_id, owner)
         if not targets:
+            targets, quiet = self._account_targets(device_id, owner), True
+        if not targets:
             return False
         if quiet:
             clean_label: str | None = None
@@ -880,99 +1050,112 @@ class PersistentTimerScheduler:
     async def _try_fire_entry(self, tid: int, *, now: float, owner: str, kind: str, target_owner: str) -> None:
         with self._db_lock:
             row = None if self._closed else self._db.execute(
-                f"SELECT device_id, label, due_epoch, fired, quiet, wall_time, recur, tz, ring_count, ring_until FROM {_TABLE} WHERE id = ? AND fired IN (?, ?)",
+                f"SELECT device_id, label, due_epoch, quiet, wall_time, recur, tz, ring_count, room, attempts FROM {_TABLE} WHERE id = ? AND fired IN (?, ?)",
                 (tid, _PEND, _RING)).fetchone()
         if row is None:
             return
-        dev_id, label, due_ep, _fired, quiet, wt, recur, tz, rcnt, runtil = str(row[0]), str(row[1]), float(row[2]), int(row[3]), bool(row[4]), str(row[5]), str(row[6]), str(row[7]), int(row[8]), float(row[9])
-        eff_owner, is_cross = target_owner or owner, bool(target_owner)
+        dev_id, label, due, quiet, wt, recur, tz, rings, room, attempts = str(row[0]), str(row[1]), float(row[2]), bool(row[3]), str(row[4]), str(row[5]), str(row[6]), int(row[7]), str(row[8]), int(row[9])
+        late = (now - due) > self.late_after_s
+        smoke = owner in self._smoke_owners
         if kind == "alarm":
-            missed = (rcnt == 0 and (now - due_ep) > ALARM_RING_MAX_S) or (runtil > 0 and now >= runtil) or rcnt >= ALARM_RING_MAX_COUNT
-            text, ha_text = _alarm_text(wt, label, quiet=quiet, missed=missed), _alarm_text(wt, label, quiet=True, missed=missed)
-            ok = await self._deliver_entry(tid, dev_id, text, due_ep, owner=eff_owner, kind=kind, ha_text=ha_text, allow_ha=not is_cross and owner not in self._smoke_owners)
-            if not ok and not missed:
-                self._next_try[tid] = (wake := now + self._backoff_fn(0))
-                self._schedule_task(tid, wake)
+            missed = (now - due) > MISSED_AFTER_S
+            ha_text = _alarm_text(wt, label, quiet=True, missed=missed, late=late)
+            targets = self._idle_targets(dev_id, owner) or ([] if smoke else self._account_targets(dev_id, owner) or self._room_targets(dev_id, room))
+            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text)
+            if not ok:
+                if not missed:
+                    self._try_again(tid, now)
                 return
             self._next_try.pop(tid, None)
-            if ok and not missed and self._on_alert is not None:
-                self._on_alert(dev_id)
-            if not ok and missed:
-                return
-            if missed or rcnt + 1 >= ALARM_RING_MAX_COUNT:
+            if missed or rings + 1 >= ALARM_RING_MAX_COUNT:
                 self._finish_entry(tid, now=now, wall_time=wt, recur=recur, tz=tz)
-                self._alarm_over(tid, dev_id)
             else:
                 next_ring = now + ALARM_RING_INTERVAL_S
                 with self._db_lock:
                     if not self._closed:
                         with self._db:
-                            self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = ?, ring_until = ? WHERE id = ? AND fired IN (?, ?)",
-                                             (_RING, float(next_ring), rcnt + 1, float(runtil if runtil > 0 else now + ALARM_RING_MAX_S), tid, _PEND, _RING))
+                            self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = ? WHERE id = ? AND fired IN (?, ?)", (_RING, next_ring, rings + 1, tid, _PEND, _RING))
                 self._schedule_task(tid, next_ring)
-                if self._on_ringing is not None:
-                    self._on_ringing(dev_id)
+                if self._on_alert is not None:
+                    self._on_alert(dev_id)
+            if self._on_ringing is not None:
+                self._on_ringing(dev_id)
             return
-        late = (now - due_ep) > self.late_after_s
-        ws_txt, ha_txt = _reminder_text(label, quiet=quiet or eff_owner.startswith("~unknown"), late=late), _reminder_text("", quiet=True, late=late)
-        ok = await (self._deliver_cross_person(tid, eff_owner, ws_txt, ha_txt, due_ep) if is_cross else self._deliver_entry(tid, dev_id, ws_txt, due_ep, owner=eff_owner, kind=kind, ha_text=ha_txt, allow_ha=owner not in self._smoke_owners))
-        if ok:
+        person = target_owner or owner
+        text, least = _reminder_text(label, quiet=quiet or _is_nobody(person), late=late), _reminder_text("", quiet=True, late=late)
+        whole: list[tuple[str, NotifyTarget, str]] = []
+        if target_owner:
+            whole = [(d, c, text if theirs and self._is_sure(c) and not self._others_there(d, person) else least) for d, c, theirs in self._targets_of(person)]
+        elif found := self._idle_targets(dev_id, person):
+            whole = [(dev_id, c, text if self._is_sure(c) and not self._others_there(dev_id, person) else least) for c in found]
+        elif not smoke:
+            whole = [(dev_id, c, least) for c in (self._room_targets(dev_id, room) if _is_nobody(person) else self._account_targets(dev_id, person))]
+        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least):
             self._next_try.pop(tid, None)
             if self._on_alert is not None:
                 self._on_alert(dev_id)
-            self._finish_entry(tid, now=now, wall_time=wt, recur=recur, tz=tz)
+            said = any(t == text for _, _, t in whole)
+            self._finish_entry(tid, now=now, wall_time=wt, recur=recur, tz=tz, unsaid=bool(label) and not quiet and not said)
+        elif target_owner:
+            self._tell_unheard(tid, dev_id, owner, target_owner, due=due, wall_time=wt, now=now, told=attempts > 0)
+        elif self.mode != AnnounceMode.WS_ONLY:
+            self._try_again(tid, now)
 
-    def _finish_entry(self, tid: int, *, now: float, wall_time: str, recur: str, tz: str) -> None:
+    def _try_again(self, tid: int, now: float) -> None:
+        self._next_try[tid] = (wake := now + self._backoff_fn(0))
+        self._schedule_task(tid, wake)
+
+    def _tell_unheard(self, tid: int, device_id: str, owner: str, target: str, *, due: float, wall_time: str, now: float, told: bool) -> None:
+        """Nobody has heard it for ten minutes: the one who set it should know. It is still given when that person is there."""
+        if told:
+            return
+        if now - due < UNHEARD_S:
+            self._schedule_task(tid, due + UNHEARD_S)
+            return
+        with self._db_lock:
+            if self._closed:
+                return
+            with self._db:
+                self._db.execute(f"UPDATE {_TABLE} SET attempts = 1 WHERE id = ?", (tid,))
+        hm = hour_minute(wall_time)
+        self.tell(device_id, owner, f"{self.name_of(target)} hasn't heard the {format_clock(*hm) + ' ' if hm else ''}reminder yet. I'll say it when I can reach them.", kept_s=UNHEARD_KEPT_S)
+
+    def _finish_entry(self, tid: int, *, now: float, wall_time: str, recur: str, tz: str, unsaid: bool = False) -> None:
         next_due: float | None = None
         with self._db_lock:
             if not self._closed:
                 with self._db:
                     if recur and wall_time:
-                        next_due, _ = next_occurrence(wall_time, recur, tz or self.tz_name, after_epoch=now, allow_today_past_fold=False)
-                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, ring_until = 0.0, attempts = 0 WHERE id = ? AND fired IN (?, ?)", (_PEND, float(next_due), tid, _PEND, _RING))
+                        skips = str(self._db.execute(f"SELECT skips FROM {_TABLE} WHERE id = ?", (tid,)).fetchone()[0])
+                        next_due, _ = next_occurrence(wall_time, recur, tz or self.tz_name, after_epoch=now, skips=skips)
+                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, due_epoch = ?, ring_count = 0, attempts = 0, quieted = 0, unsaid = ? WHERE id = ? AND fired IN (?, ?)", (_PEND, float(next_due), unsaid, tid, _PEND, _RING))
                     else:
-                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, ring_count = 0, ring_until = 0.0 WHERE id = ? AND fired IN (?, ?)", (_DONE, tid, _PEND, _RING))
+                        self._db.execute(f"UPDATE {_TABLE} SET fired = ?, ring_count = 0, unsaid = ? WHERE id = ? AND fired IN (?, ?)", (_DONE, unsaid, tid, _PEND, _RING))
         if next_due is not None:
             self._schedule_task(tid, next_due)
 
+    def _is_sure(self, conn: NotifyTarget) -> bool:
+        return self._sure.get(id(conn), lambda: True)()
+
     def _others_there(self, device_id: str, owner: str) -> bool:
         """Somebody else the core knows by name is connected to this device, and would hear it too."""
-        return any(o and not o.startswith("~unknown:") and o != owner
-                   for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
+        return any(o and not _is_nobody(o) and o != owner for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
 
-    async def _deliver_cross_person(self, tid: int, target_owner: str, text: str, least: str, due: float) -> bool:
-        targets, ok = self._owner_targets(target_owner), False
-        for dev_id, conn in targets:
-            msg = _entry_notify("reminder", tid, due, least if self._others_there(dev_id, target_owner) else text)
+    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None) -> bool:
+        """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that."""
+        ok = False
+        for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
             try:
-                await conn.send_msg(msg)
+                await conn.send_msg(_entry_notify(kind, tid, due, text))
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
-                log.warning("reminder notify delivery failed id=%d device=%s", tid, dev_id)
+                log.warning("entry notify delivery failed id=%d device=%s", tid, dev_id)
                 self.unregister_connection(dev_id, conn)
-        return ok
-
-    async def _deliver_entry(self, tid: int, device_id: str, text: str, due: float, *, owner: str, kind: str, ha_text: str, allow_ha: bool) -> bool:
-        ok = False
-        targets = self._idle_targets(device_id, owner) if self.mode != AnnounceMode.HA_ONLY else []
-        if kind == "alarm":  # the house speaker is heard in every room of this device
-            heard_by = targets or list(self._conns.get(device_id, ()))
-            self._rang_in[tid] = frozenset(r for c in heard_by if (r := self._conn_rooms.get(id(c))))
-        if targets:
-            shared = kind == "reminder" and self._others_there(device_id, owner)
-            msg = _entry_notify(kind, tid, due, ha_text if shared else text)
-            for target in targets:
-                try:
-                    await target.send_msg(msg)
-                    ok = True
-                except (ConnectionError, OSError, RuntimeError):
-                    log.warning("entry notify delivery failed id=%d device=%s", tid, device_id)
-                    self.unregister_connection(device_id, target)
-        if not ok and allow_ha and self.mode in (AnnounceMode.WS_THEN_HA, AnnounceMode.HA_ONLY) and self._announcer is not None:
+        if not ok and ha_text is not None and self.mode != AnnounceMode.WS_ONLY and self._announcer is not None:
             try:
                 ok = bool(await asyncio.to_thread(self._announcer, ha_text))
             except Exception as exc:  # noqa: BLE001
-                log.warning("entry ha delivery failed id=%d device=%s err=%s", tid, device_id, type(exc).__name__)
+                log.warning("entry ha delivery failed id=%d err=%s", tid, type(exc).__name__)
         return ok
 
     def _peek(self, tid: int) -> tuple[str, float, str, str, str] | None:
@@ -1013,7 +1196,7 @@ class PersistentTimerScheduler:
                 with self._db:
                     self._db.execute(
                         "UPDATE timers SET fired = ?, attempts = ? WHERE id = ? AND fired = ?",
-                        (TIMER_GAVE_UP, new_attempts, tid, TIMER_FIRED),
+                        (ENTRY_GAVE_UP, new_attempts, tid, TIMER_FIRED),
                     )
                 log.error("timer delivery gave up timer=%d device=%s attempts=%d", tid, device_id, new_attempts)
                 return None
@@ -1041,8 +1224,15 @@ class DeviceTimers:
         known_people: Mapping[str, str] | None = None,
         remind_others_fn: Callable[[], bool] | None = None,
         room: str | None = None,
+        ids: Mapping[str, str] | None = None,
+        stop_rule: Callable[[bool, bool, int], str] | None = None,
     ) -> None:
-        self._room = room
+        """``room``: where this turn was said. ``ids``: spoken name -> the owner that person's connections have. ``stop_rule(own, snooze,
+        how often it was only put off)``: ``end``, ``quiet`` or ``ignore`` (policy ``alarm_stop``)."""
+        self._room = room or ""
+        self._ids, self._stop_rule = dict(ids or {}), stop_rule
+        self._visitor = owner.startswith("~unknown") and not scheduler.is_smoke(owner)
+        self._entries_owner = f"{VISITOR}{self._room}" if self._visitor else owner
         self._scheduler = scheduler
         self._device_id = device_id
         self._owner = owner
@@ -1067,48 +1257,115 @@ class DeviceTimers:
     def can_remind_others(self) -> bool:
         return bool(self._remind_others_fn()) if self._remind_others_fn is not None else False
 
-    def _set_entry(self, **entry: Any) -> int:
-        """Kept at once, unlike a countdown, but gone again with a turn that is broken off."""
+    def _set_entry(self, *, kind: str, due_epoch: float, recur: str, **entry: Any) -> int | str | tuple[bool, str]:
+        """Kept at once, unlike a countdown, but gone again with a turn that is broken off. For a voice we do not know: once, and soon;
+        ``(kept or not, what to say about it)``. There is one like it: what to say, and nothing is made."""
+        note = ""
+        if self._visitor:
+            if due_epoch > self._scheduler._clock() + VISITOR_S:
+                return False, f"I don't know your voice, so I can only keep {'an alarm' if kind == 'alarm' else 'a reminder'} for the next 24 hours"
+            note, recur = ("I don't know your voice, so it comes only this once." if recur else ""), ""
         with self._lock:
             if self._cancel is not None and self._cancel.is_set():
                 from household.llm import TurnCancelled
                 raise TurnCancelled("turn cancelled")
-            made = self._scheduler.set_entry(self._device_id, **entry)
+            label = "" if entry.get("quiet") else str(entry.get("label") or "").strip()
+            if (same := self._scheduler.same_entry(self._device_id, kind=kind, due_epoch=due_epoch, label=label, owner=self._entries_owner, wall_time=str(entry.get("wall_time") or ""), recur=recur,
+                                                   target_owner=str(entry.get("target_owner") or ""), room=self._room)) is not None:
+                return "You already have that one, and now it leaves out no day." if self._scheduler.bring_back(same) else "You already have that one."
+            made = self._scheduler.set_entry(self._device_id, kind=kind, due_epoch=due_epoch, owner=self._entries_owner, recur=recur, room=self._room, **entry)
             self._made.append(made)
-            return made
+        if kind == "reminder" and entry.get("quiet") and entry.get("label"):
+            note = f"{note} Then I'll only say that you have a reminder.".strip()
+        return (True, note) if note else made
 
-    def set_alarm(self, due_epoch: float, *, wall_time: str = "", recur: str = "", label: str = "") -> int:
-        return self._set_entry(kind="alarm", due_epoch=due_epoch, label=label, owner=self._owner, quiet=self._quiet, wall_time=wall_time, recur=recur)
+    def unsure(self) -> bool:
+        """This turn has a child's, a guest's or a lowered view of what may be somebody's own."""
+        return self._quiet
+
+    def now(self) -> float:
+        return self._scheduler._clock()
+
+    def set_alarm(self, due_epoch: float, *, wall_time: str = "", recur: str = "", label: str = "") -> int | str | tuple[bool, str]:
+        return self._set_entry(kind="alarm", due_epoch=due_epoch, label=label, quiet=self._quiet, wall_time=wall_time, recur=recur)
+
+    def set_reminder(self, due_epoch: float, *, label: str, wall_time: str = "", recur: str = "", target_owner: str = "") -> int | str | tuple[bool, str]:
+        return self._set_entry(kind="reminder", due_epoch=due_epoch, label=label, quiet=self._quiet if not target_owner else False, wall_time=wall_time, recur=recur,
+                               target_owner=self._ids.get(target_owner, target_owner))
+
+    def entries(self, kind: str, *, to_change: bool = False) -> list[dict[str, object]]:
+        """What this turn may hear of, or (``to_change``) cancel and move. A quiet view (a child, a guest, a voice that is not sure) hears no
+        words of a fuller one and changes nothing of it, as with countdowns."""
+        rows = self._scheduler.list_entries(self._device_id, kind=kind, owner=self._entries_owner, room=self._room)
+        out = []
+        for r in rows:
+            if self._quiet and not r["quiet"]:
+                if to_change:
+                    continue
+                r["label"] = ""
+            if r["target_owner"] and r["target_owner"] != self._entries_owner:
+                r["target_name"] = self._scheduler.name_of(str(r["target_owner"]))
+            out.append(r)
+        return out
 
     def list_alarms(self) -> list[dict[str, object]]:
-        return self._scheduler.list_entries(self._device_id, kind="alarm", owner=self._owner)
-
-    def cancel_alarms(self, *, wall_time: str | None = None, label: str | None = None,
-                      target_date: str | None = None, weekday: int | None = None, recur: str | None = None,
-                      period: str | None = None) -> list[dict[str, object]]:
-        return self._scheduler.cancel_entries(self._device_id, kind="alarm", owner=self._owner, wall_time=wall_time, label=label, quiet_only=self._quiet,
-                                              target_date=target_date, weekday=weekday, recur=recur, period=period)
-
-    def snooze_alarm(self, seconds: int = DEFAULT_SNOOZE_S) -> dict[str, object] | None:
-        return self._scheduler.snooze_ringing(self._device_id, owner=self._owner, room=self._room, seconds=seconds)
-
-    def stop_alarm(self) -> dict[str, object] | None:
-        return self._scheduler.stop_ringing(self._device_id, owner=self._owner, room=self._room)
-
-    def has_ringing(self) -> bool:
-        return self._scheduler.is_ringing(self._device_id, owner=self._owner, room=self._room)
-
-    def set_reminder(self, due_epoch: float, *, label: str, wall_time: str = "", recur: str = "", target_owner: str = "") -> int:
-        return self._set_entry(kind="reminder", due_epoch=due_epoch, label=label, owner=self._owner, quiet=self._quiet if not target_owner else False, wall_time=wall_time, recur=recur, target_owner=target_owner)
+        return self.entries("alarm")
 
     def list_reminders(self) -> list[dict[str, object]]:
-        return self._scheduler.list_entries(self._device_id, kind="reminder", owner=self._owner)
+        return self.entries("reminder")
 
-    def cancel_reminders(self, *, label: str | None = None, entry_id: int | None = None) -> list[dict[str, object]]:
-        return self._scheduler.cancel_entries(self._device_id, kind="reminder", owner=self._owner, label=label, entry_id=entry_id, quiet_only=self._quiet)
+    def _mine(self, entry_id: int) -> bool:
+        return any(r["id"] == entry_id for kind in ("alarm", "reminder") for r in self.entries(kind, to_change=True))
 
-    def update_reminder(self, entry_id: int, due_epoch: float, *, wall_time: str = "", recur: str | None = None) -> bool:
-        return self._scheduler.update_entry_time(entry_id, self._device_id, owner=self._owner, due_epoch=due_epoch, wall_time=wall_time, recur=recur)
+    def remove(self, ids: list[int]) -> None:
+        self._scheduler.cancel_ids([i for i in ids if self._mine(i)])
+
+    def skip(self, entry_id: int, day: dt.date) -> float:
+        if not self._mine(entry_id):
+            raise PermissionError("not theirs to change")
+        return self._scheduler.skip_day(entry_id, day)
+
+    def unskip(self, entry_id: int, day: dt.date) -> bool:
+        return self._mine(entry_id) and self._scheduler.bring_back(entry_id, day)
+
+    def move(self, entry_id: int, due_epoch: float, *, wall_time: str, recur: str) -> str:
+        """``moved``, ``merged`` with an equal one, or "" when nothing moved."""
+        row = next((r for kind in ("alarm", "reminder") for r in self.entries(kind, to_change=True) if r["id"] == entry_id), None)
+        if row is None:
+            return ""
+        same = self._scheduler.same_entry(str(row["device_id"]), kind=str(row["kind"]), due_epoch=due_epoch, label=str(row["label"]), owner=str(row["owner"]), wall_time=wall_time, recur=recur,
+                                          target_owner=str(row["target_owner"]), room=str(row["room"]), but=entry_id)
+        if same is not None:
+            self._scheduler.cancel_ids([entry_id])
+            return "merged"
+        return "moved" if self._scheduler.update_entry_time(entry_id, due_epoch=due_epoch, wall_time=wall_time, recur=recur) else ""
+
+    def copy_once(self, row: Mapping[str, object], due_epoch: float, *, wall_time: str) -> int:
+        """The one day of a repeating entry that was moved."""
+        return self._scheduler.set_entry(self._device_id, kind=str(row["kind"]), due_epoch=due_epoch, label=str(row["label"]), owner=str(row["owner"]), quiet=bool(row["quiet"]),
+                                         wall_time=wall_time, target_owner=str(row["target_owner"]), room=str(row["room"]))
+
+    def has_ringing(self) -> bool:
+        return self._scheduler.is_ringing(self._device_id, owner=self._entries_owner, room=self._room)
+
+    def end_ringing(self, snooze_s: int = 0) -> str | None:
+        """Everything that rings here: ``ended``, ``snoozed`` or only put off (``quiet``); None: nothing rings, or it is not theirs to end."""
+        did: str | None = None
+        for r in self._scheduler.ringing(self._device_id, owner=self._entries_owner, room=self._room):
+            rule = self._stop_rule(r["owner"] == self._entries_owner, snooze_s > 0, int(str(r["quieted"]))) if self._stop_rule is not None else "end"
+            if rule == "ignore":
+                continue
+            quiet = rule == "quiet"
+            self._scheduler.end_ringing([int(str(r["id"]))], self._device_id, again_in_s=QUIET_S if quiet else snooze_s, quieted=quiet)
+            did = "quiet" if quiet else ("snoozed" if snooze_s > 0 else "ended")
+        return did
+
+    def tell_unsaid(self) -> str:
+        """ "It was: check the oven, at 5:00 PM.": only to the person themselves, when their voice is known."""
+        if self._quiet or self._visitor:
+            return ""
+        told = [f"{label}, at {format_clock(*hm)}" if (hm := hour_minute(wt)) else label for label, wt, _due, _tz in self._scheduler.tell_unsaid(self._entries_owner)]
+        return f"Your last reminder{'s were' if len(told) > 1 else ' was'}: {'; '.join(told)}." if told else ""
 
     def set(self, seconds: int, label: str = "") -> int:
         with self._lock:

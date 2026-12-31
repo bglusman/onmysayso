@@ -74,7 +74,9 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     hello(protocol="1"), hello(protocol=True), hello(device_id="a b"), hello(device_id="x" * 65),
     hello(token=""), hello(token="x" * 257), hello(client_kind="toaster"), hello(capabilities=[]),
     hello(capabilities={"audio_in": "pcm"}),
-    hello(smoke="yes"), hello(smoke=1),
+    hello(smoke="yes"), hello(smoke=1), hello(in_house="yes"), hello(in_house=1),
+    '{"type":"notify.state","notify_id":"ann-1"}', '{"type":"notify.state","notify_id":"ann-1","state":"heard"}',
+    '{"type":"notify.state","notify_id":"a b","state":"playing"}',
     '{"type":"turn.start","turn_id":"t1","input":"video"}',
     '{"type":"turn.start","turn_id":"t1","input":"text"}',
     '{"type":"turn.start","turn_id":"t1","input":"text","text":"   "}',
@@ -307,3 +309,14 @@ def test_turn_start_playing_round_trips_and_requires_bool():
     for bad in ('"yes"', '1', '0', '{}'):
         with pytest.raises(m.ProtocolError):
             m.parse_client(f'{{"type":"turn.start","turn_id":"t1","input":"text","text":"hi","playing":{bad}}}')
+
+
+def test_a_household_announcement_says_how_long_it_may_wait_and_is_answered():
+    note = m.Notify("announcement", "ann-1", "Alice says: hi.", household=True, expires_in_s=119)
+    assert m.parse_server(m.encode(note)) == note
+    with pytest.raises(m.ProtocolError):
+        m.parse_server(json.dumps({**json.loads(m.encode(note)), "expires_in_s": -1}))
+    for state in m.NOTIFY_STATES:
+        assert m.parse_client(m.encode(m.NotifyState("ann-1", state))) == m.NotifyState("ann-1", state)
+    assert m.parse_client(hello(in_house=True)).in_house is True
+    assert m.parse_client(hello()).in_house is None

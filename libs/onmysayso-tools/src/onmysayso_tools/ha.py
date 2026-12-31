@@ -9,7 +9,8 @@ Reads (``state``) have their own allowlist, separate from the write allowlist: t
 office sensors (``sensor.office_*``), the office light itself, and anything added to ``read_allowlist``. A hard
 domain denylist (locks, alarms, cameras, people, device trackers) applies to guests and children even if such an
 entity is listed. Dry-run governs service calls only: a read on the allowlist is a GET with no side effect, and
-the weather skill needs the real value.
+the weather skill needs the real value. A forecast is read the same way, with the one service call that answers with
+it (``weather_forecast``).
 
 Credentials come from the environment (``HOME_ASSISTANT_TOKEN``, set by the launcher) and are
 never printed. The URL defaults to http://homeassistant.local:8123 (``HOME_ASSISTANT_URL`` overrides).
@@ -39,6 +40,7 @@ READ_ALLOWLIST: frozenset[str] = frozenset({WEATHER_ENTITY}) | OFFICE_LIGHTS
 READ_PATTERNS: tuple[str, ...] = (r"sensor\.office_[a-z0-9_]+",)
 RESTRICTED_READ_DOMAINS: frozenset[str] = frozenset(
     {"lock", "alarm_control_panel", "camera", "person", "device_tracker"})
+FORECAST_KINDS: frozenset[str] = frozenset({"daily", "hourly"})
 PLAYER_FREE: frozenset[str] = frozenset({"paused", "idle", "standby", "off"})
 DEFAULT_URL = "http://homeassistant.local:8123"
 
@@ -170,6 +172,14 @@ def check_readable(entity_id: str, read_allowlist: frozenset[str] = READ_ALLOWLI
     raise AllowlistError(f"entity {entity_id!r} is not on the read allowlist")
 
 
+def check_forecast(entity_id: str, kind: str, read_allowlist: frozenset[str] = READ_ALLOWLIST) -> None:
+    """Raise AllowlistError unless this asks for the forecast of one readable weather entity. Home Assistant offers a forecast only as the
+    answer of a service call, which changes nothing."""
+    if not re.fullmatch(r"weather\.[a-z0-9_]{1,80}", entity_id or "") or kind not in FORECAST_KINDS:
+        raise AllowlistError(f"{entity_id!r} ({kind!r}) is not a weather forecast")
+    check_readable(entity_id, read_allowlist)
+
+
 def _body(e: urllib.error.HTTPError) -> str:
     try:
         return e.read(4000).decode("utf-8", "replace")
@@ -277,6 +287,17 @@ class HaClient:
     def state(self, entity_id: str) -> dict[str, Any]:
         """Read-only GET of one entity's state."""
         return self._req("GET", f"/api/states/{entity_id}")
+
+    def weather_forecast(self, entity_id: str, kind: str) -> list[dict[str, Any]]:
+        """The ``daily`` or ``hourly`` forecast of a weather entity: a forecast is no part of its state. Read only."""
+        check_forecast(entity_id, kind, self.read_allowlist)
+        out = self._req("POST", "/api/services/weather/get_forecasts?return_response", {"entity_id": entity_id, "type": kind})
+        resp = out.get("service_response") if isinstance(out, dict) else None
+        mine = resp.get(entity_id) if isinstance(resp, dict) else None
+        entries = mine.get("forecast") if isinstance(mine, dict) else None
+        if not isinstance(entries, list):
+            raise HaError("weather.get_forecasts did not return a forecast", "Home Assistant has no such forecast")
+        return [e for e in entries if isinstance(e, dict)]
 
     def any_playing(self, players: list[str]) -> bool | None:
         """Is any of these playing: a media player, a soundbar input carrying sound, a ``..._playing`` binary sensor? None: none of them could be read. Read only, and nothing but the answer."""

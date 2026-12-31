@@ -78,7 +78,7 @@ class Session:
         self._turn_source_var: contextvars.ContextVar[TurnSource | None] = contextvars.ContextVar("turn_source", default=None)
         self._follow_lock = asyncio.Lock()
         self._following: set[asyncio.Task[None]] = set()
-        self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room,
+        self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room, in_house=True,
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
                                           is_playing=(lambda: self.playback.active) if cfg.playback.sources else None)

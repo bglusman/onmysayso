@@ -228,15 +228,14 @@ def test_alarm_snooze_preserves_recurrence_and_stop_advances_after_outage(tmp_pa
         assert sched.is_ringing("dev1")
 
         # Snooze default 9 min
-        sn = sched.snooze_ringing("dev1", owner="alice")
-        assert sn is not None and sn["snooze_s"] == 540 and not sched.is_ringing("dev1")
+        alice = DeviceTimers(sched, "dev1", "alice")
+        assert handle_ringing(_FakeAssistant(alice), "snooze") == "Alarm snoozed for 9 minutes." and not sched.is_ringing("dev1")
         clock.now += 540
         await sched._try_fire(eid)
         assert sched.is_ringing("dev1") and len(conn.sent) == 2
 
         # Stop advances repeating alarm to Thursday 07:00 (original wall_time preserved, not 07:09)
-        stopped = sched.stop_ringing("dev1", owner="alice")
-        assert stopped is not None and not sched.is_ringing("dev1")
+        assert alice.end_ringing() == "ended" and not sched.is_ringing("dev1")
         rows = sched.list_entries("dev1", kind="alarm", owner="alice")
         assert len(rows) == 1
         assert dt.datetime.fromtimestamp(float(str(rows[0]["due_epoch"])), NY) == dt.datetime(2026, 6, 11, 7, 0, tzinfo=NY)
@@ -399,10 +398,10 @@ def test_full_skill_scenes_ampm_followup_list_cancel_change_and_exact_name(tmp_p
     assert "not to forget the milk" in r_neg.spoken
     r_chg = _run_skill(REMINDER_SKILL, "move my milk reminder to 6 pm", dt_adult, tmp_path=tmp_path, store=store, key=key)
     assert "6:00 PM" in r_chg.spoken
-    assert sched.list_entries("dev1", kind="reminder", owner="alice")[0]["wall_time"] == "18:00"
+    assert [r["wall_time"] for r in sched.list_entries("dev1", kind="reminder", owner="alice") if "milk" in str(r["label"])] == ["18:00"]
     r_can = _run_skill(REMINDER_SKILL, "cancel my milk reminder", dt_adult, tmp_path=tmp_path, store=store, key=key)
     assert "Cancelled reminder" in r_can.spoken
-    assert sched.list_entries("dev1", kind="reminder", owner="alice") == []
+    assert [r["label"] for r in sched.list_entries("dev1", kind="reminder", owner="alice")] == ["feed the cat"]  # hers for Sam is still there
 
     # 5. Model fallback validates choice strictly
     bad_model = _FakeDecisionClient({"action": "explode"})
@@ -568,3 +567,94 @@ def test_round2_time_formats_questions_cancel_safety_labels_and_past_dates(tmp_p
 ])
 def test_a_reminder_is_named_without_the_words_of_asking(said: str, kept: str) -> None:
     assert _tidy_label(said) == kept
+
+
+@pytest.mark.parametrize(("said", "day", "label"), [
+    ("remind me tonight that tomorrow is trash day", 10, "tomorrow is trash day"),
+    ("remind me tonight to call mom tomorrow", 10, "call mom tomorrow"),
+    ("remind me on friday that the plumber comes on monday", 12, "the plumber comes on monday"),
+    ("remind me in an hour that tomorrow is a holiday", 10, "tomorrow is a holiday"),
+    ("remind me at 5 pm to call mom tomorrow", 11, "call mom"),  # here the day belongs to the time
+    ("remind me tomorrow evening to call robin", 11, "call robin"),
+])
+def test_a_day_inside_the_message_is_not_the_day_of_the_reminder(said: str, day: int, label: str) -> None:
+    from evals.alarms.run import _run
+    from onmysayso_tools.form import Ask
+
+    out, calls = _run(REMINDER_SKILL, said)
+    if not calls:  # "on friday": it asks for the time and keeps the words
+        assert isinstance(out, Ask) and out.form.values["label"] == label
+        return
+    assert dt.datetime.fromtimestamp(calls[0]["due_epoch"], ZoneInfo("America/New_York")).day == day
+    assert calls[0]["label"] == label
+
+
+@pytest.mark.parametrize("said", [
+    "remind me the morning of the wedding at 8 am to press my shirt", "remind me the day of the party at 6 pm to buy ice",
+    "remind me at 6 pm the night of the party to bring ice",
+    "remind me at 8 am the morning of the wedding to press my shirt",
+])
+def test_the_morning_of_something_is_a_day_we_do_not_know(said: str) -> None:
+    from evals.alarms.run import _run
+
+    out, calls = _run(REMINDER_SKILL, said)
+    assert calls == [] and getattr(out, "question", "") == "What day is that?"
+
+
+@pytest.mark.parametrize(("said", "label"), [
+    ("remind me of my dentist appointment at 5 pm", "my dentist appointment"), ("remind me at 5 pm of my dentist appointment", "my dentist appointment"),
+    ("remind me tomorrow morning of my appointment", "my appointment"),
+])
+def test_of_still_begins_what_it_is_for(said: str, label: str) -> None:
+    from evals.alarms.run import _run
+
+    _, calls = _run(REMINDER_SKILL, said)
+    assert [c["label"] for c in calls] == [label]
+
+
+@pytest.mark.parametrize(("said", "day"), [
+    ("remind me on friday at midnight to call", (13, "in the night from Friday to Saturday")), ("remind me at midnight on friday to call", (13, "in the night from Friday to Saturday")),
+    ("remind me at midnight tonight to call", (11, "tonight")), ("remind me at midnight to call", (11, "tonight")),
+])
+def test_midnight_on_a_day_is_the_end_of_it_and_the_answer_says_which_night(said: str, day: tuple[int, str]) -> None:
+    from evals.alarms.run import _run
+
+    out, calls = _run(REMINDER_SKILL, said)
+    due = dt.datetime.fromtimestamp(calls[0]["due_epoch"], ZoneInfo("America/New_York"))
+    assert (due.day, due.hour, due.minute) == (day[0], 0, 0) and day[1] in out.spoken
+
+
+@pytest.mark.parametrize(("said", "label"), [
+    ("remind me tomorrow at ten am to c-c-call mom", "call mom"), ("remind me at five pm to c-call mom", "call mom"),
+    ("remind me at five pm to call m-m-mom about the p-p-party", "call mom about the party"), ("remind me at five pm to st-st-start the car", "start the car"),
+    ("remind me at five pm to re-read the letter", "re-read the letter"), ("remind me at five pm to wash the t-shirt", "wash the t-shirt"),
+    ("remind me at five pm to say so-so", "say so-so"), ("remind me at five pm to say bye bye", "say bye bye"), ("remind me at five pm to buy an x-ray book", "buy an x-ray book"),
+])
+def test_a_stutter_is_never_said_back(said: str, label: str) -> None:
+    from evals.alarms.run import _run
+
+    out, calls = _run(REMINDER_SKILL, said)
+    assert [c["label"] for c in calls] == [label]
+    assert label in out.spoken
+
+
+@pytest.mark.parametrize(("first", "answers", "day", "hour"), [
+    ("remind me tomorrow to call the dentist", ("at nine",), 11, 9), ("remind me tomorrow to call the dentist", ("ten",), 11, 10),
+    ("remind me on friday to pay the rent", ("nine",), 12, 9), ("remind me every monday to put the bins out", ("at eight",), 15, 8),
+    ("remind me on my birthday at nine to call bea", ("the 13th",), 13, 9), ("remind me on my birthday to call bea", ("the 13th", "at eleven"), 13, 11),
+])
+def test_an_hour_given_in_the_evening_for_another_day_is_not_tonights(first: str, answers: tuple[str, ...], day: int, hour: int) -> None:
+    zone = "America/New_York"
+    now = dt.datetime(2026, 6, 10, 20, 10, tzinfo=ZoneInfo(zone)).timestamp()
+    store, sent = FormStore(), []
+
+    def say(text: str) -> None:
+        REMINDER_SKILL.form.run_turn(FormTurnCall(  # type: ignore[union-attr,misc]
+            text=text, ctx=FormContext(key=FormKey("d", "rina"), extra={"now_epoch": now, "tz_name": zone, "known_people": {}, "can_remind_others": True}),
+            dispatch=lambda a: sent.append(dict(a)) or SkillResult(SkillStatus.OK, "ok"), decision_client=None, store=store, handons=HandOnCounter()))
+
+    for text in (first, *answers):
+        assert sent == []
+        say(text)
+    due = dt.datetime.fromtimestamp(sent[0]["due_epoch"], ZoneInfo(zone))
+    assert (due.day, due.hour) == (day, hour)

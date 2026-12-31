@@ -153,10 +153,10 @@ def test_household_writes_decisions_default_preserves_explicit_and_manages_local
     cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
     envf.write_text("CORE_DEVICE_TOKEN=tok\n")
 
-    # Fresh file gets router="auto" and routes=["timers", "lights"].
+    # Fresh file gets router="auto" and no list of routes: the core then offers every built-in one.
     res, _ = _run_merge(tmp_path, cfg, envf, applied)
     assert res.returncode == 0, res.stderr
-    assert json.loads(cfg.read_text())["decisions"] == {"router": "auto", "routes": ["timers", "lights"]}
+    assert json.loads(cfg.read_text())["decisions"] == {"router": "auto"}
 
     # Owner's explicit values in household.json survive re-apply when site didn't change decisions_router.
     data = json.loads(cfg.read_text())
@@ -176,6 +176,37 @@ def test_household_writes_decisions_default_preserves_explicit_and_manages_local
     from onmysayso_infra.setup import SetupError
     with pytest.raises(SetupError, match="private network"):
         _core_steps(tmp_path, decisions_local_url="https://public.example.com/v1", decisions_local_model="q")
+
+
+def test_a_new_install_has_every_built_in_skill_and_its_time_zone(tmp_path):
+    """One list, the core's own: a skill added to it needs no change of the installer."""
+    import json
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core-py"))
+    from household.config import parse_config
+    from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
+
+    cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
+    envf.write_text("CORE_DEVICE_TOKEN=tok\n")
+
+    def merged(**site):
+        res, inputs = _run_merge(tmp_path, cfg, envf, applied, **site)
+        assert res.returncode == 0, res.stderr
+        applied.write_text(inputs)
+        return parse_config(json.loads(cfg.read_text()), environ={})
+
+    fresh = merged(timezone="America/New_York")
+    assert fresh.decisions.routes == BUILTIN_ROUTE_NAMES and fresh.timezone == "America/New_York"
+    # An earlier installer wrote this short list into every file.
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "decisions": {"router": "auto", "routes": ["timers", "lights"]}}))
+    assert merged(timezone="Europe/Berlin").decisions.routes == BUILTIN_ROUTE_NAMES
+    assert json.loads(cfg.read_text())["timezone"] == "Europe/Berlin"
+    assert merged().timezone is None  # taken out of the site file again
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "timezone": "Asia/Tokyo"}))  # by hand
+    assert merged().timezone == "Asia/Tokyo"
+    res, _ = _run_merge(tmp_path, cfg, envf, applied, timezone="Europe/Berlin")
+    assert res.returncode != 0 and "Asia/Tokyo" in res.stderr
 
 
 def test_household_decisions_site_change_never_silently_ignored_and_default_keeps_hand_edits(tmp_path):

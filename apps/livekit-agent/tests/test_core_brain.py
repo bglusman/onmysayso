@@ -1643,3 +1643,61 @@ async def test_how_a_shared_microphone_knows_the_speaker_goes_to_the_core() -> N
     assert sent[0]["speaker"]["voice"] == {"how": "none", "why": "not_alike", "nearest": "alex", "saved": ["alex", "sam"]}
     assert "voice" not in sent[1]["speaker"]
     assert all(m.parse_client(json.dumps(s)) for s in sent)
+
+
+# ------------------------------------------------------------------ household announcements
+
+
+async def test_an_announcement_goes_to_satellites_only_and_comes_back_as_told_when_it_plays(tmp_path: Path) -> None:
+    """The real endpoint: two satellites and an open Matrix chat. The chat is no room of the house, and one satellite never plays it."""
+    core_proc = CoreProcess(tmp_path)
+    core_proc.start()
+    cfg = _core_cfg(core_proc.ws_url)
+    kitchen, office = (CoreBrain(cfg, GW_TOKEN, room=room, in_house=True) for room in ("kitchen", "office"))
+    chat = CoreBrain(cfg, GW_TOKEN, room="!room:example.org")
+    heard: list[tuple[str, str, int | None]] = []
+    plays, alice = True, dataclasses.replace(access_for(Tier.ADULT, None), person=ALICE.identity)
+
+    def office_hears(account: str, notify_id: str, text: str, keep_s: int | None) -> None:
+        heard.append(("office", text, keep_s))
+        if plays:
+            office.notify_state(account, notify_id, "playing")
+
+    office.set_household_notify_sink(office_hears)
+    chat.set_notify_sink(lambda *a: heard.append(("chat", a[2], None)))
+    try:
+        for brain, who in ((kitchen, ALICE), (office, BOB), (chat, BOB)):
+            assert await brain.ensure_connected(who.identity) is None
+        said = await kitchen.reply("tell everybody dinner is ready", [], alice)
+        assert said == "Told the office."
+        assert [(room, text) for room, text, _ in heard] == [("office", "From the kitchen: dinner is ready.")]
+        assert heard[0][2] is not None and 110 <= heard[0][2] <= 120
+        plays = False
+        assert await kitchen.reply("tell the office lunch is ready", [], alice) == "I'll tell the office as soon as it's free."
+    finally:
+        for brain in (kitchen, office, chat):
+            await brain.close()
+        core_proc.stop()
+
+
+async def test_a_client_that_cannot_speak_an_announcement_says_so_and_shows_it_to_nobody() -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeWs:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            sent.append(json.loads(data))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    client = _CoreClient(_core_cfg("ws://127.0.0.1:9/ws"), "tok", "!room:example.org", ALICE.identity, lambda: None)
+    client._ws = FakeWs()  # type: ignore[assignment]
+    told: list[Any] = []
+    client.notify_sink = lambda *a: told.append(a)
+    frame = {"type": "notify", "kind": "announcement", "notify_id": "ann-1", "text": "Alice says: hi.", "household": True}
+    assert client._dispatch_notify(frame) is True
+    assert client._dispatch_notify({**frame, "notify_id": "ann-2", "expires_in_s": "soon"}) is False
+    await asyncio.sleep(0.02)
+    assert told == [] and sent == [{"type": "notify.state", "notify_id": "ann-1", "state": "dropped"}]

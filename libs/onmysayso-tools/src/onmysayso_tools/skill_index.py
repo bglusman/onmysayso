@@ -165,12 +165,22 @@ DESCRIBED_TOOLS: frozenset[str] = frozenset(t for a in ABILITY_TABLE for t in a.
 
 
 def spoken_abilities(available: Iterable[str]) -> list[str]:
-    """Unique spoken labels for the tools present in ``available``, preserving table order."""
+    """Unique spoken labels for the tools and skills present in ``available``, preserving table order."""
     names = set(available)
     labels: list[str] = []
     for entry in ABILITY_TABLE:
-        if entry.spoken_label and entry.tools and (names & set(entry.tools)) and entry.spoken_label not in labels:
-            labels.append(entry.spoken_label)
+        label = entry.spoken_label
+        if entry.id == "timers":
+            kinds = [kind for kind, there in (("timers", names & set(entry.tools)), ("alarms", "alarms" in names), ("reminders", "reminders" in names)) if there]
+            label = "set " + (", ".join(kinds[:-1]) + " and " + kinds[-1] if len(kinds) > 1 else "".join(kinds))
+            if not kinds:
+                continue
+        elif not (label and entry.tools and names & set(entry.tools)):
+            continue
+        if label not in labels:
+            labels.append(label)
+        if entry.id == "timers" and "announce" in names:
+            labels.append("make announcements")
     return labels
 
 

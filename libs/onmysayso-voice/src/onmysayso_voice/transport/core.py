@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from onmysayso_voice.handsfree import looks_unfinished
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -44,6 +44,7 @@ NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a
 NOTIFY_LEAST = {"timer": "A timer is done.", "alarm": "An alarm is ringing.", "reminder": "You have a reminder."}
 # A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
 ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
+HOUSEHOLD_KEPT_S = 120.0  # what somebody announces to a room is not begun later than this after it came
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
@@ -212,6 +213,10 @@ class _Turn:
 
 
 SYNTH_LEAD_S = 1.0  # how long before the audio runs out the next early sentence is synthesized
+
+
+class _TooLate(Exception):
+    """An announcement whose time has passed: it is dropped, not said late."""
 
 
 class _Talk:
@@ -1568,19 +1573,33 @@ class VoiceCore:
             self._arm_game_timer(transport, who.identity)
         return "heard" if heard else "cut"
 
-    def _on_household_notify(self, account: str, text: str) -> None:
-        self._on_notify(account, "announcement", text, None, None, household=True)
+    def _on_household_notify(self, account: str, notify_id: str, text: str, expires_in_s: float | None) -> None:
+        """Somebody in another room announced something here. The core hears whether it began to play, or was dropped."""
+        report = getattr(self._brain, "notify_state", None)
 
-    def _on_notify(self, account: str, kind: str, text: str, label: str | None, duration_s: int | None,
-                   *, household: bool = False) -> None:
+        def became(state: str) -> None:
+            if callable(report):
+                report(account, notify_id, state)
+
+        transport = self._transport
+        if transport is None:
+            became("dropped")
+            return
+        until = asyncio.get_running_loop().time() + (HOUSEHOLD_KEPT_S if expires_in_s is None else expires_in_s)
+        self._keep(self._announce(transport, account, "announcement", text, household=True, until=until, became=became))
+
+    def _keep(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _on_notify(self, account: str, kind: str, text: str, label: str | None, duration_s: int | None) -> None:
         """The core announced something outside a turn (a timer is due): speak it into the call. Called from the
         brain's reader, so it only schedules; the floor lock queues it behind a reply that is playing."""
         transport = self._transport
         if transport is None:
             return
-        task = asyncio.create_task(self._announce(transport, account, kind, text, household=household))
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._keep(self._announce(transport, account, kind, text))
 
     async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str,
                                  *, household: bool = False) -> str:
@@ -1608,28 +1627,59 @@ class VoiceCore:
             return least
         return text
 
-    async def _announce(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False) -> None:
+    async def _announce(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False,
+                        until: float | None = None, became: Callable[[str], None] = lambda _state: None) -> None:
+        """``until``: a time of the event loop after which it is not begun any more. A household announcement always has one."""
+        now = asyncio.get_running_loop().time
+        if household and until is None:
+            until = now() + HOUSEHOLD_KEPT_S
         for wait in (*ANNOUNCE_RETRY_S, None):
             try:
-                await self._announce_once(transport, account, kind, text, household=household)
+                await self._announce_once(transport, account, kind, text, household=household, until=until, became=became)
+                return
+            except _TooLate:
+                log.warning("announcement dropped kind=%s: its time had passed", kind)
+                became("dropped")
                 return
             except Exception as e:  # noqa: BLE001 - an announcement must not end the call
-                if wait is None:
+                if wait is None or (until is not None and now() + wait >= until):
                     log.error("announcement given up kind=%s: %s", kind, type(e).__name__)
+                    became("dropped")
                     return
                 log.warning("announcement failed kind=%s: %s; trying again in %g s", kind, type(e).__name__, wait)
             await asyncio.sleep(wait)  # without the floor: the call goes on meanwhile
 
-    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False) -> None:
+    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False,
+                             until: float | None = None, became: Callable[[str], None] = lambda _state: None) -> None:
+        def in_time() -> None:
+            if until is not None and asyncio.get_running_loop().time() >= until:
+                raise _TooLate
+
+        queued = False
+
+        def on_queued() -> None:
+            nonlocal queued
+            queued = True
+            if household:
+                self._keep(begun())
+
+        async def begun() -> None:
+            wait = getattr(transport, "begun", None)  # a device that fetches what it plays has not begun by being told to
+            if not callable(wait) or bool(await cast(Awaitable[bool], wait())):
+                became("playing")
+
         talk = _Talk()
         talk.announcement = True
         talk.household = household
         async with self._floor:
+            in_time()  # the reply before it may have been long
             # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
             owner = self._speakers.get(account.lower())
             self._tell("announce", account)
             spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
-            heard = await self._speak(transport, spoken_text, talk=talk)
+            heard = await self._speak(transport, spoken_text, talk=talk, first_audio=in_time, first_queued=on_queued)
+        if not queued:  # stopped before a sound of it was played
+            became("dropped")
         if heard and owner is not None and not household:
             self._gate.open_window(owner.identity, NOTIFY_FOLLOWUP_S)
         log.info("announcement spoken kind=%s heard=%s", kind, heard)

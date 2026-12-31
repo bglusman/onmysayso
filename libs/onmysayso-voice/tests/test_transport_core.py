@@ -20,6 +20,7 @@ from onmysayso_voice.transport import (
     ceiling_for, count_real_words,
 )
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
 from onmysayso_voice.transport.core import spoken_times
 from onmysayso_voice.transport.raw_audio import CallAudioLog
@@ -2719,3 +2720,114 @@ def test_the_voice_gets_the_time_in_words_and_the_history_keeps_the_digits(strea
 def test_money_and_units_that_cannot_be_read_whole_are_left_as_written(written):
     said = spoken_times(f"About {written} here.")
     assert said == f"About {written} here."
+
+
+# ------------------------------------------------------------------ household announcements: in time, or not at all
+
+
+class AnnouncingBrain(StubBrain):
+    """Keeps what the core is told of each announcement."""
+
+    def __init__(self):
+        super().__init__("hello there")
+        self.states: list[tuple[str, str]] = []
+
+    def notify_state(self, _account, notify_id, state):
+        self.states.append((notify_id, state))
+
+
+def announcing(**kw):
+    brain = AnnouncingBrain()
+    t, _, core = gated_make(StubTranscriber(), brain=brain, **kw)
+    return t, brain, core
+
+
+def test_the_core_hears_that_an_announcement_plays_only_once_it_does():
+    t, brain, core = announcing()
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.05)
+        async with core._floor:  # a reply is being spoken
+            core._on_household_notify(ADULT.identity, "ann-1", "Alice says: dinner is ready.", 120)
+            await asyncio.sleep(0.1)
+            assert brain.states == []
+        await asyncio.sleep(0.1)
+        assert brain.states == [("ann-1", "playing")]
+
+    run(drive(core, t, script))
+    assert core._tts.said == ["Alice says: dinner is ready."]
+
+
+def test_an_announcement_that_waited_too_long_for_the_floor_is_dropped():
+    t, brain, core = announcing()
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.05)
+        async with core._floor:
+            core._on_household_notify(ADULT.identity, "ann-1", "Alice says: dinner is ready.", 0.1)
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert core._tts.said == [] and brain.states == [("ann-1", "dropped")]
+
+
+def test_an_announcement_whose_speech_took_too_long_to_make_is_not_played():
+    t, brain, core = announcing()
+    make_speech = core._tts.synthesize_pcm
+
+    async def slow(text):
+        await asyncio.sleep(0.2)
+        async for chunk in make_speech(text):
+            yield chunk
+
+    core._tts.synthesize_pcm = slow
+
+    async def script():
+        t.add_speaker(ADULT)
+        await asyncio.sleep(0.05)
+        core._on_household_notify(ADULT.identity, "ann-1", "Alice says: dinner is ready.", 0.1)
+        await asyncio.sleep(0.4)
+
+    run(drive(core, t, script))
+    assert t.played == [] and brain.states == [("ann-1", "dropped")]
+
+
+def test_an_announcement_is_tried_again_only_within_its_time_and_a_timer_for_longer(monkeypatch):
+    waits: list[float] = []
+    clock = [1000.0]
+
+    async def later(s):
+        waits.append(s)
+        clock[0] += s
+
+    async def scenario():
+        _, brain, core = announcing()
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+        monkeypatch.setattr(transport_core.asyncio, "sleep", later)
+
+        async def broken(*_a, **_kw):
+            raise ConnectionError("no speech")
+
+        core._announce_once = broken
+        states: list[str] = []
+        await core._announce(None, "x", "announcement", "Alice says: dinner is ready.", household=True, became=states.append)
+        assert states == ["dropped"] and sum(waits) < 120
+        waits.clear()
+        await core._announce(None, "x", "timer", "The timer is done.")
+        assert sum(waits) > 600
+        monkeypatch.undo()
+
+    run(scenario())
+
+
+def test_an_announcement_that_comes_when_nobody_is_listening_is_dropped_at_once():
+    async def scenario():
+        _, brain, core = announcing()
+        core._on_household_notify(ADULT.identity, "ann-1", "Alice says: dinner is ready.", 120)
+        assert brain.states == [("ann-1", "dropped")]
+
+    run(scenario())

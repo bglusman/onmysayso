@@ -141,6 +141,16 @@ RULES: tuple[Rule, ...] = (
          (("An adult on a normal turn", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": False, "perhaps_the_tv": False}),
           ("A child tries to remind someone else", {"profile": "child", "lowered": False, "guest": False, "child": True, "private_turn": False, "perhaps_the_tv": False}),
           ("A private turn tries to remind someone else", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": True, "perhaps_the_tv": False}))),
+    Rule("alarm_stop", "Who may stop an alarm", "An alarm rings, and somebody in the room says stop or snooze.",
+         "Anybody in the room may, as with an alarm clock. A voice that may be the television, without a wake word, only puts it off: it rings again after five minutes, at most twice.",
+         (("Its owner says stop", {"profile": "adult", "own": True, "perhaps_the_tv": False, "woke": False, "snooze": False, "quieted": 0}),
+          ("A child in the room says stop", {"profile": "child", "own": False, "perhaps_the_tv": False, "woke": False, "snooze": False, "quieted": 0}),
+          ("Perhaps the television says stop", {"profile": "unknown", "own": False, "perhaps_the_tv": True, "woke": False, "snooze": False, "quieted": 0}),
+          ("Perhaps the television, for the third time", {"profile": "unknown", "own": False, "perhaps_the_tv": True, "woke": False, "snooze": False, "quieted": 2})),
+         (Choice("owner", "Only whoever set it", "For others in the room it is put off for five minutes and rings again.",
+                 'function decide(facts)\n    if facts.own then\n        return delegate("builtin", facts)\n    end\n    return { action = "quiet" }\nend\n'),
+          Choice("anybody", "Any voice at all", "Also what may be the television ends it.",
+                 'function decide(facts)\n    return { action = "end" }\nend\n')), everyday=True),
 )
 BY_NAME = {r.name: r for r in RULES}
 # These decide who may do what, what is kept and which model hears it. A script for them is the owner's, on the page.

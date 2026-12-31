@@ -225,7 +225,7 @@ class SceneDevice(FakeDevice):
         clip = self._server.take(url)
         if clip is None:
             return
-        clip.fetched_at = time.monotonic()
+        clip.fetch()
         buf = bytearray()
         async for pcm in clip.chunks():
             buf += pcm
@@ -378,7 +378,8 @@ class HouseholdBridge:
         self._conns: dict[str, _BridgeConn] = {}
         self._identified: set[str] = set()
         self._notify_sink: Callable[[str, str, str, str | None, int | None], None] | None = None
-        self._household_sink: Callable[[str, str], None] | None = None
+        self.notify_states: list[tuple[str, str]] = []
+        self._household_sink: Callable[[str, str, str, int | None], None] | None = None
         self._seen_notify: set[str] = set()
         self._turn_seq = 0
         self._ignored: dict[str, bool] = {}
@@ -417,15 +418,19 @@ class HouseholdBridge:
     def set_notify_sink(self, sink: Callable[[str, str, str, str | None, int | None], None] | None) -> None:
         self._notify_sink = sink
 
-    def set_household_notify_sink(self, sink: Callable[[str, str], None] | None) -> None:
+    def set_household_notify_sink(self, sink: Callable[[str, str, str, int | None], None] | None) -> None:
         self._household_sink = sink
+
+    def notify_state(self, _account: str, notify_id: str, state: str) -> None:
+        self.notify_states.append((notify_id, state))
+        self.brain.timers.announcement_state(self.hh_dev.device_id, notify_id, state)
 
     def _deliver_notify(self, account: str, msg: m.Notify) -> None:
         if msg.notify_id in self._seen_notify or self._notify_sink is None:
             return
         self._seen_notify.add(msg.notify_id)
         if msg.household and self._household_sink is not None:
-            self._household_sink(account, msg.text)
+            self._household_sink(account, msg.notify_id, msg.text, msg.expires_in_s)
             return
         self._notify_sink(account, msg.kind, msg.text, msg.label, msg.duration_s)
 
@@ -1254,8 +1259,10 @@ async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question
         await wait_listening(rig, within_s=2.0)
         timers = rig.hh_brain.timers
         conn = rig.bridge._conns[MAYA]
-        assert timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin")
+        began = timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin")
         await until(lambda: "Robin says: dinner is ready." in rig.tts.said, 4.0)
+        await until(lambda: began(0), 4.0)  # the device came for the sound: only now has the room been told
+        assert [state for _, state in rig.bridge.notify_states] == ["playing"]
         await wait_listening(rig, within_s=2.0)  # the question is still open, so the microphone is too
         await rig.speak(Step("maya", "a.m.", wake=False, seconds=0.9))
         await until(lambda: len(rig.tts.said) >= 3, 4.0)

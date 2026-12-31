@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from evals.coverage.table import BY_INTENT, COVERAGE, COVERAGE_DISCLAIMER
+from evals.coverage.table import BY_INTENT, COVERAGE, COVERAGE_DISCLAIMER, NOT_MEASURED
 
 _CLASSES = ("own_skill", "chat_tool", "chat_only", "not_yet", "not_planned")
 
@@ -31,6 +31,7 @@ def summarize(weights: dict[str, int] | None = None) -> dict[str, Any]:
         share = round(c["own_skill"] / c["total"], 3) if c["total"] else 0.0
         kinds_out[kind] = {**c, "own_skill_share": share}
     headline_share = round(overall["own_skill"] / overall["total"], 3) if overall["total"] else 0.0
+    measured = sum(1 if weights is None else weights.get(r.intent, 0) for r in COVERAGE if r.status == "own_skill" and r.measured != NOT_MEASURED)
     own_skills = [
         {"intent": r.intent, "target": r.target, "measured": r.measured}
         for r in COVERAGE if r.status == "own_skill"
@@ -38,7 +39,8 @@ def summarize(weights: dict[str, int] | None = None) -> dict[str, Any]:
     return {
         "weighted_by_rows": weights is not None,
         "disclaimer": COVERAGE_DISCLAIMER,
-        "headline": {"own_skill": overall["own_skill"], "total": overall["total"], "own_skill_share": headline_share},
+        "headline": {"own_skill": overall["own_skill"], "total": overall["total"], "own_skill_share": headline_share,
+                     "measured": measured, "not_measured": overall["own_skill"] - measured},
         "classes": {c: overall[c] for c in _CLASSES},
         "own_skill_evals": own_skills,
         "by_kind": kinds_out,
@@ -72,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     cl = report["classes"]
     print(COVERAGE_DISCLAIMER)
     print(f"Headline — own skill ({unit}): {hl['own_skill']}/{hl['total']} ({hl['own_skill_share'] * 100:.1f}%)")
+    print(f"  of these with a measured skill: {hl['measured']}, not measured: {hl['not_measured']}")
     print(f"Other classes (not added up): chat tool (not measured)={cl['chat_tool']}, chat only={cl['chat_only']}, "
           f"not yet={cl['not_yet']}, not planned={cl['not_planned']}")
     print(f"{'Kind':<16} {'Own':>6} {'Tool':>6} {'Chat':>6} {'NotYet':>7} {'NoPlan':>7} {'Total':>6}")

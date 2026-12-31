@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import asyncio
 import hashlib
 import json
@@ -26,7 +27,7 @@ if str(CORE_PY) not in sys.path:
 
 import endpoint  # noqa: E402
 from household import policy_engine as pe  # noqa: E402
-from onmysayso_tools.alarm_skills import RemindOthersFacts  # noqa: E402
+from onmysayso_tools.alarm_skills import AlarmStopFacts, RemindOthersFacts  # noqa: E402
 from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
 from household.decisions import (  # noqa: E402
@@ -504,6 +505,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
     ("announce", _announce_facts()),
+    ("alarm_stop", AlarmStopFacts("child", own=False, perhaps_the_tv=False, woke=True, snooze=False, quieted=1)),
     ("remind_others", RemindOthersFacts("adult", lowered=False, guest=False, child=False, private_turn=False, perhaps_the_tv=False)),
 ]
 
@@ -1022,6 +1024,27 @@ def test_elapsed_time_jump_keeps_answer_and_wall_backstop_falls_back(caplog: pyt
         PolicyLimits(wall_ms=0)
     with pytest.raises(ValueError):
         PolicyLimits(wall_ms=-5)
+
+
+def test_a_garbage_collection_is_not_charged_to_the_rule(caplog: pytest.LogCaptureFixture) -> None:
+    heap = [[i] for i in range(600_000)]
+    spent = 0.0
+
+    def collect_at_every_look() -> float:
+        nonlocal spent
+        before = time.thread_time()
+        gc.collect()
+        spent += time.thread_time() - before
+        return 0.0
+
+    d = _dispatcher(
+        "function decide(f) return { allowed = true } end", limits=PolicyLimits(), engine=LuaPolicyEngine(wall_clock=collect_at_every_look),
+    )
+    spent = 0.0
+    with caplog.at_level(logging.WARNING, logger=pe.__name__):
+        res = d.decide("hosted_allowed", _guest_facts())
+    assert spent * 1000 > PolicyLimits().timeout_ms and heap, "the collector was too quick to prove anything"
+    assert res.value == HostedAllowedOutcome(allowed=True), caplog.text
 
 
 def test_nested_delegation_shares_wall_clock_budget(caplog: pytest.LogCaptureFixture) -> None:

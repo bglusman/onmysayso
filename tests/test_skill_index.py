@@ -26,7 +26,7 @@ from onmysayso_tools.skill_index import (
 from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, REMINDER_SKILL, RemindOthersFacts
 from onmysayso_tools.announce_skill import ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, SkillResult, SkillStatus, who_may_default
-from onmysayso_tools.tools import BY_NAME
+from onmysayso_tools.tools import BY_NAME, tool_decisions
 from onmysayso_voice.speakerid.access import Cap
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,6 +216,23 @@ def test_every_ability_row_matches_authority_across_all_profiles() -> None:
                 f"route {skill.name} for {label}: docs says {expected_allowed} ({who_text!r}), "
                 f"skill_refusal returned {skill_refusal(skill, decision=dec)!r}"
             )
+
+
+def test_a_skill_with_a_policy_decision_of_its_own_says_whom_it_leaves_out() -> None:
+    """Else the list would call a skill everybody's whose decision refuses some."""
+    for decision in tool_decisions():
+        skills = [s for s in vars(sys.modules[decision.builtin.__module__]).values() if isinstance(s, Skill)]
+        assert not skills or any(s.limits for s in skills), f"{decision.name}: no skill of its module declares limits"
+
+
+def test_what_can_you_do_names_alarms_reminders_announcements_the_game_and_learning() -> None:
+    names = _offered_names(_decision("adult", "AdultOne", False)) | {"alarms", "reminders", "announce"}
+    said = skill_listing("what can you do", names, socratic_available=True) or ""
+    for part in ("set timers, alarms and reminders", "make announcements", "Game of Questions", "say start learning mode"):
+        assert part in said, said
+    assert len(said.split()) <= MAX_SPOKEN_WORDS
+    assert "learning mode" in (skill_listing("what can you do", names | {f"srv{i}__tool" for i in range(3)}, socratic_available=True) or "")
+    assert "announcements" not in (skill_listing("what can you do", names - {"announce"}) or "")
 
 
 def test_spoken_what_can_you_do_is_at_most_45_words_and_per_person() -> None:

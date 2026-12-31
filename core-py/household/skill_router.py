@@ -904,12 +904,16 @@ def run_open_form(
     on_result: Callable[[str, dict[str, Any], str], None] | None = None,
 ) -> str | None:
     """Try an open form for ``form_key`` first; leaves it intact if unchanged, stopped, or bypassed."""
-    if not registry or form_store is None or form_key is None or is_stop_command:
+    if not registry or form_store is None or form_key is None:
         return None
     if cancel.is_set() or not still_valid():
         return None
     existing = form_store.peek(form_key)
     if existing is None:
+        return None
+    if is_stop_command:
+        if any(s.form is not None and s.form.name == existing.form_name and s.form.stop_closes for s in registry.all()):
+            form_store.clear(form_key)
         return None
     permitted = permitted_skills(registry, decision=decision, mcp=mcp)
     owner = next((s for s in permitted if s.form is not None and s.form.name == existing.form_name), None)

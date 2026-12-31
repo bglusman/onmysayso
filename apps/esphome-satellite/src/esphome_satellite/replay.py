@@ -172,7 +172,7 @@ class _Handed(AudioServer):
     """In place of the server the device fetches from: a reply counts as fetched as soon as there is one."""
 
     def offer(self, clip: Clip) -> str:
-        clip.fetched_at = time.monotonic()
+        clip.fetch()
         return ""
 
 

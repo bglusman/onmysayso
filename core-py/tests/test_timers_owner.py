@@ -33,7 +33,7 @@ from household.policy import decide_turn  # noqa: E402
 from household.timers import (  # noqa: E402
     DEVICE_OWNER,
     TIMER_FIRED,
-    TIMER_GAVE_UP,
+    ENTRY_GAVE_UP,
     TIMER_PENDING,
     UNKNOWN_OWNER,
     DeviceTimers,
@@ -530,7 +530,7 @@ def test_no_target_grows_attempts_then_gives_up_at_cap_and_logs_ids_only(
 
             with sqlite3.connect(db) as raw:
                 assert raw.execute("SELECT fired, attempts FROM timers WHERE id = ?", (tid,)).fetchone() == (
-                    TIMER_GAVE_UP, 6
+                    ENTRY_GAVE_UP, 6
                 )
             err_recs = [r for r in caplog.records if r.levelno == logging.ERROR]
             assert len(err_recs) == 1

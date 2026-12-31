@@ -32,7 +32,9 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
 
@@ -161,26 +163,58 @@ def _ha_state(c: ToolContext, a: dict[str, Any]) -> str:
     return json.dumps({"entity_id": eid, "state": s.get("state"), "attributes": attrs})
 
 
-def _weather(c: ToolContext, a: dict[str, Any]) -> str:
-    if any(a.get(k) for k in ("day", "place", "question")):
-        ha = getattr(getattr(c.assistant, "c", None), "ha", None)
-        if ha is not None:
-            from onmysayso_tools.ha import WEATHER_ENTITY
-            from onmysayso_tools.weather_skill import NO_PLACE_MESSAGE, format_weather_answer
+WEATHER_WAIT_S = 2.5  # for all that Home Assistant is asked about the weather, when the turn does not say how long it has
 
-            try:
-                state = ha.state(WEATHER_ENTITY)
-            except Exception:  # noqa: BLE001 - reported as unconfigured/unavailable
-                return NO_PLACE_MESSAGE
-            return format_weather_answer(
-                state,
-                day=str(a.get("day") or "now"),
-                part=str(a.get("part") or ""),
-                place=str(a.get("place") or ""),
-                question=str(a.get("question") or ""),
-                can_web_search=not c.private and not c.child,
-            )
-    return c.assistant._weather()
+
+def _weather(c: ToolContext, a: dict[str, Any]) -> str:
+    ha = getattr(getattr(c.assistant, "c", None), "ha", None)
+    if ha is None or not any(a.get(k) for k in ("day", "place", "question")):
+        return c.assistant._weather()
+    from onmysayso_tools.alarm_time import resolve_tz
+    from onmysayso_tools.ha import WEATHER_ENTITY, HaError
+    from onmysayso_tools.weather_skill import NO_PLACE_MESSAGE, forecasts_needed, format_weather_answer
+
+    day, part, place, question = str(a.get("day") or "now").strip().lower(), str(a.get("part") or ""), str(a.get("place") or ""), str(a.get("question") or "")
+    left: Callable[[], float] | None = getattr(c.assistant, "seconds_left", None)
+    until = time.monotonic() + (max(0.3, left() - 0.7) if left is not None else WEATHER_WAIT_S)  # the answer still has to be given
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="weather")
+    asked: dict[str, Future[Any]] = {}
+    late = False
+
+    def answer_to(what: str, call: Callable[..., Any], *args: str) -> Any:
+        if what not in asked:
+            asked[what] = pool.submit(call, *args)
+        return asked[what].result(timeout=max(0.0, until - time.monotonic()))
+
+    def forecast(kind: str) -> list[dict[str, Any]] | None:
+        nonlocal late
+        try:
+            return answer_to(kind, ha.weather_forecast, WEATHER_ENTITY, kind)
+        except TimeoutError:
+            late = True
+        except HaError as e:  # an integration may offer only one of the two
+            log.info("no %s weather forecast: %s", kind, e.reason)
+        return None
+
+    try:
+        for kind in () if place else forecasts_needed(day, part, question):  # all at once: one after the other they could take the whole turn
+            asked[kind] = pool.submit(ha.weather_forecast, WEATHER_ENTITY, kind)
+        try:
+            state = answer_to("state", ha.state, WEATHER_ENTITY)
+        except TimeoutError:
+            return "Home Assistant took too long to tell me the weather."
+        except HaError as e:
+            return NO_PLACE_MESSAGE if e.status == 404 else f"I can't look at the weather: {e.reason}."
+        now = datetime.now(resolve_tz(getattr(getattr(c.assistant, "timers", None), "tz_name", None)))
+
+        def answer(**more: str) -> str:
+            return format_weather_answer(state, day=day, part=part, place=place, question=question, now=now, forecast=forecast,
+                                         can_web_search=not c.private and not c.child, **more)
+
+        said = answer()
+        return answer(missing="Home Assistant took too long to give me the forecast for") if late else said
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 # ------------------------------------------------------------------------------------------- web
@@ -479,8 +513,8 @@ class ToolDecision:
 def tool_decisions() -> tuple[ToolDecision, ...]:
     """Policy decisions defined by tools in this package."""
     from onmysayso_tools.alarm_skills import (
-        REMIND_OTHERS_DECISION, REMIND_OTHERS_FALLBACK,
-        RemindOthersFacts, RemindOthersOutcome, decide_remind_others,
+        ALARM_STOP_DECISION, ALARM_STOP_FALLBACK, REMIND_OTHERS_DECISION, REMIND_OTHERS_FALLBACK,
+        AlarmStopFacts, AlarmStopOutcome, decide_alarm_stop, RemindOthersFacts, RemindOthersOutcome, decide_remind_others,
     )
     from onmysayso_tools.announce_skill import (
         ANNOUNCE_DECISION, ANNOUNCE_FALLBACK, AnnounceFacts, AnnounceOutcome, decide_announce,
@@ -491,6 +525,8 @@ def tool_decisions() -> tuple[ToolDecision, ...]:
         decide_listening_media, decide_media_room,
     )
     return (
+        ToolDecision(ALARM_STOP_DECISION, AlarmStopFacts, AlarmStopOutcome, decide_alarm_stop,
+                     lambda _f: ALARM_STOP_FALLBACK),
         ToolDecision(ANNOUNCE_DECISION, AnnounceFacts, AnnounceOutcome, decide_announce,
                      lambda _f: ANNOUNCE_FALLBACK),
         ToolDecision(LISTENING_DECISION, ListeningMediaFacts, ListeningMediaOutcome, decide_listening_media,

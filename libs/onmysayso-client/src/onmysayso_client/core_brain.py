@@ -44,6 +44,8 @@ SPOKEN_ERRORS: dict[str, str] = {
 
 # Called with (account, kind, text, label, duration_s) when the core announces something outside a turn.
 NotifySink = Callable[[str, str, str, str | None, int | None], None]
+# Called with (account, notify id, text, how many seconds it may wait) for a household announcement.
+HouseholdNotifySink = Callable[[str, str, str, int | None], None]
 
 
 class CoreProtocolError(RuntimeError):
@@ -100,11 +102,13 @@ class _CoreClient:
         get_session: Any,
         records_all: bool = True,
         smoke: bool = False,
+        in_house: bool = False,
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
         is_playing: Callable[[], bool] | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
+        self._in_house = in_house
         self._cfg = cfg
         self._records_all = records_all
         self._smoke = smoke
@@ -130,7 +134,8 @@ class _CoreClient:
         self._limit: str | None = "restricted"  # until a turn says otherwise
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
         self.notify_sink: NotifySink | None = None  # where a ``notify`` frame goes (the voice core speaks it into the call)
-        self.household_notify_sink: Callable[[str, str], None] | None = None  # room-wide household announcements
+        self.household_notify_sink: HouseholdNotifySink | None = None  # room-wide household announcements
+        self._reports: set[asyncio.Task[None]] = set()
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
@@ -198,7 +203,7 @@ class _CoreClient:
                 _require_local_peer(response)
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", room=self._room or None, watch=list(self._watch) or None,
-                            smoke=True if self._smoke else None)
+                            smoke=True if self._smoke else None, in_house=True if self._in_house else None)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -423,9 +428,11 @@ class _CoreClient:
         that is malformed is refused like any other; a notify with nowhere to go is logged by id only and dropped."""
         kind, nid, text = data.get("kind"), data.get("notify_id"), data.get("text")
         label, duration, household = data.get("label"), data.get("duration_s"), data.get("household")
+        keep_s = data.get("expires_in_s")
         if (kind not in m.NOTIFY_KINDS or not isinstance(nid, str) or not isinstance(text, str) or not text.strip()
                 or not (label is None or isinstance(label, str))
                 or not (duration is None or (isinstance(duration, int) and not isinstance(duration, bool)))
+                or not (keep_s is None or (isinstance(keep_s, int) and not isinstance(keep_s, bool)))
                 or not (household is None or isinstance(household, bool))):
             return False
         if nid in self._seen_notify:
@@ -433,13 +440,15 @@ class _CoreClient:
         self._seen_notify = [*self._seen_notify, nid][-32:]
         sink = self.notify_sink
         room_sink = self.household_notify_sink if household else None
-        if sink is None and room_sink is None:
+        if (room_sink if household else sink) is None:
             log.warning("core notify id=%s acct=%s dropped: nothing to speak it", nid, account_tag(self._account))
+            if household:
+                self.report_notify(nid, "dropped")
             return True
         log.info("core notify id=%s kind=%s acct=%s", nid, kind, account_tag(self._account))
         try:
             if room_sink is not None:
-                room_sink(self._account, text)
+                room_sink(self._account, nid, text, keep_s)
             elif sink is not None:
                 sink(self._account, str(kind), text, label, duration)
         except Exception as exc:  # noqa: BLE001 - a failing announcement must not close the gateway connection
@@ -615,6 +624,21 @@ class _CoreClient:
             except (aiohttp.ClientError, OSError, TimeoutError) as exc:
                 log.warning("core listen.start failed acct=%s: %s", account_tag(self._account), type(exc).__name__)
 
+    def report_notify(self, notify_id: str, state: str) -> None:
+        """Tell the core what became of a household announcement. When that cannot be sent, the core goes by the time that has passed."""
+        async def send() -> None:
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                await asyncio.wait_for(ws.send_str(m.encode(m.NotifyState(notify_id, state))), timeout=self._cfg.connect_timeout_s)
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+                log.warning("core notify.state failed acct=%s: %s", account_tag(self._account), type(exc).__name__)
+
+        task = asyncio.get_running_loop().create_task(send())
+        self._reports.add(task)
+        task.add_done_callback(self._reports.discard)
+
     async def send_listen_end(self) -> None:
         async with self._listen_lock:
             ws = self._ws
@@ -664,16 +688,18 @@ class CoreBrain:
         session: aiohttp.ClientSession | None = None,
         records_all: bool = False,
         smoke: bool = False,
+        in_house: bool = False,
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
         is_playing: Callable[[], bool] | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
+        ``in_house``: this device speaks in ``room``, a room of the house, so what is announced there may be said here.
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
         self._records_all = records_all
-        self._smoke = smoke
+        self._smoke, self._in_house = smoke, in_house
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._token = token
         self._room = room
@@ -687,7 +713,7 @@ class CoreBrain:
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
-        self._household_notify_sink: Callable[[str, str], None] | None = None
+        self._household_notify_sink: HouseholdNotifySink | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -724,6 +750,7 @@ class CoreBrain:
                 self._get_session,
                 self._records_all,
                 smoke=self._smoke,
+                in_house=self._in_house,
                 watch=self._watch,
                 on_playback=self._on_playback,
                 is_playing=self._is_playing,
@@ -747,7 +774,13 @@ class CoreBrain:
         for client in self._clients.values():
             client.notify_sink = sink
 
-    def set_household_notify_sink(self, sink: Callable[[str, str], None] | None) -> None:
+    def notify_state(self, account: str, notify_id: str, state: str) -> None:
+        """What became of a household announcement that came for ``account``: ``playing`` or ``dropped``."""
+        client = self._clients.get(account.strip().lower())
+        if client is not None:
+            client.report_notify(notify_id, state)
+
+    def set_household_notify_sink(self, sink: HouseholdNotifySink | None) -> None:
         """Where room-wide household announcements (``household: true``) go."""
         self._household_notify_sink = sink
         for client in self._clients.values():

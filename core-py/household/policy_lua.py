@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import threading
 import time
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
@@ -15,6 +17,30 @@ from household.policy_engine import (
 )
 
 _MAX_DEPTH, _MAX_NODES, _MAX_BYTES = 8, 256, 16_384
+
+
+class _Collector(threading.local):
+    """How long Python's garbage collector has worked in this thread."""
+
+    since: float | None = None
+    total: float = 0.0
+
+    def __call__(self, phase: str, _info: dict[str, int]) -> None:
+        if phase == "start":
+            self.since = time.thread_time()
+        elif self.since is not None:
+            self.total += time.thread_time() - self.since
+            self.since = None
+
+
+_collector = _Collector()
+gc.callbacks.append(_collector)
+
+
+def script_time() -> float:
+    """Processor time of this thread without the garbage collector: it starts whenever it likes, takes 170 ms with a large heap where a
+    rule takes 0.2 ms, and a rule that is out of time is answered by the fallback, which refuses."""
+    return time.thread_time() - _collector.total
 
 
 class PolicyStepLimitError(RuntimeError):
@@ -166,7 +192,7 @@ class LuaPolicyEngine:
     def __init__(
         self,
         *,
-        clock: Callable[[], float] = time.thread_time,
+        clock: Callable[[], float] = script_time,
         wall_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock

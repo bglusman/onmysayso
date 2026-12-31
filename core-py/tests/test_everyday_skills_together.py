@@ -32,9 +32,12 @@ class _Conn:
         self.room, self.busy, self.smoke = room, False, False
         self.sent: list[Any] = []
         self.stoppable: list[tuple[bool, bool]] = []
+        self.plays: Callable[[str], None] | None = None  # what a satellite says when it begins to play an announcement
 
     async def send_msg(self, msg: Any) -> None:
         self.sent.append(msg)
+        if isinstance(msg, m.Notify) and msg.household and self.plays is not None:
+            self.plays(msg.notify_id)
 
     async def send_stoppable(self, running: bool, here: bool) -> None:
         self.stoppable.append((running, here))
@@ -86,6 +89,7 @@ class House:
 
     async def enter(self, account: str, room: str) -> _Conn:
         conn = self.conns[(account, room)] = _Conn(room)
+        conn.plays = lambda notify_id: self.brain.timers.announcement_state(room, notify_id, "playing")
         await self.brain.on_connect(self.devices[room], conn)
         await self.brain.on_speaker_message(self.devices[room], conn, m.SpeakerIdentify(account, "voice", 0.9))
         return conn
@@ -185,9 +189,11 @@ def test_stop_ends_the_alarm_then_the_music_and_an_announcement_changes_nothing(
         assert rina.heard == ["Your 6:30 AM alarm is ringing."] and rina.stoppable[-1] == (False, True)
         assert "Told the kitchen" in await home.say("tell the kitchen that dinner is ready", KAEL, "office")
         assert rina.heard[-1] == "Kael says: dinner is ready."
-        # Beside music a short "stop" is no voice the core can be sure of; it must end the alarm all the same.
+        # Beside music a short "stop" is no voice the core can be sure of: it may be the television, so the alarm is only put off.
         asked.clear()
-        assert (await home.say("stop", source="followup", how="none", playing=True, hint="restricted")).endswith("Alarm stopped.")
+        assert (await home.say("stop", source="followup", how="none", playing=True, hint="restricted")).endswith("It will ring again in 5 minutes.")
+        await home.due()
+        assert (await home.say("stop", source="followup", how="none", hint="restricted")).endswith("Alarm stopped.")
         assert "stop" not in asked  # the music was not touched
         assert not home.brain.timers.is_ringing("kitchen") and rina.stoppable[-1][1] is False
         said = await home.say("stop", source="followup")
@@ -443,7 +449,7 @@ def test_what_the_list_says_people_may_do_is_what_the_core_does(tmp_path: Path, 
         home.brain.timers._db.execute("DELETE FROM timers")
         assert "Alarm for" in await home.say("set an alarm for 6:30 am", WHO) and listed(ALARM_SKILL)
         home.brain.on_disconnect(home.devices["kitchen"], home.conns[(WHO, "kitchen")])
-        assert (len(home.entries()) == 1) is listed(ALARM_SKILL, "only until this device disconnects")
+        assert len(home.entries()) == 1  # kept for a visitor too, but once: see test_alarms_understood
 
     scene(tmp_path, play, extra={WHO: {"person": "Marek", "ceiling": ceiling}})
 

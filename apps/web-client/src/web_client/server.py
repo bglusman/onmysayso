@@ -171,6 +171,7 @@ class Connection:
         self.caps: dict[str, list[str]] = {}
         self.room: str | None = None
         self.smoke = False
+        self.in_house = False  # a loudspeaker in ``room``, which is a room of the house
         self.watch: list[str] = []
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
@@ -236,6 +237,7 @@ class Connection:
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
         self.smoke = bool(hello.smoke)
+        self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
@@ -340,9 +342,12 @@ class Connection:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             else:
                 await self.cfg.brain.on_speaker_message(self.device, self, msg)
-        elif isinstance(msg, (m.ListenStart, m.ListenEnd)):
+        elif isinstance(msg, (m.ListenStart, m.ListenEnd, m.NotifyState)):
             if self.device is None or not self.device.gateway:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
+            elif isinstance(msg, m.NotifyState):
+                if self.cfg.brain is not None and hasattr(self.cfg.brain, "on_notify_state"):
+                    await self.cfg.brain.on_notify_state(self.device, self, msg)
             elif isinstance(msg, m.ListenStart) and self.cfg.brain is not None and hasattr(self.cfg.brain, "on_listen_start"):
                 await self.cfg.brain.on_listen_start(self.device, self, msg.source)
             elif isinstance(msg, m.ListenEnd) and self.cfg.brain is not None and hasattr(self.cfg.brain, "on_listen_end"):

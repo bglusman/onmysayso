@@ -416,6 +416,7 @@ class Form:
     run_turn: Callable[[FormTurnCall], FormTurnOutcome | None] | None = None
     is_full_request: Callable[[str], bool] | None = None
     claims_compound: Callable[[str], bool] | None = None
+    stop_closes: bool = False  # a bare "stop" is about this form's question as well: nothing said later is an answer to it
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _FIELD_NAME_RE.fullmatch(self.name):

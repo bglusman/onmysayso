@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from onmysayso_tools.logic import weather_say
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, speak_tool_result
@@ -23,9 +24,9 @@ _MONTHS: frozenset[str] = frozenset({
     "july", "august", "september", "october", "november", "december",
     "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
 })
-_RAIN_CONDS = frozenset({"rainy", "pouring", "lightning-rainy", "hail", "snowy-rainy"})
+_RAIN_CONDS = frozenset({"rainy", "pouring", "lightning-rainy", "snowy-rainy"})
 _SUN_CONDS = frozenset({"sunny", "partlycloudy", "clear"})
-_SNOW_CONDS = frozenset({"snowy", "snowy-rainy", "hail"})
+_SNOW_CONDS = frozenset({"snowy", "snowy-rainy"})
 NO_PLACE_MESSAGE = (
     "No weather place is set yet. Configure the Home Assistant weather entity "
     "(weather.forecast_home) or set your home location in Home Assistant."
@@ -42,11 +43,24 @@ _TAIL_POLITE_RE = re.compile(
 )
 _EXTRA_PUNCT_RE = re.compile(r"[^a-z0-9'., -]")
 
+# Days with a name: (month, day), or None where the year decides. They are days and no places, whatever is before them.
+NAMED_DAYS: Mapping[str, tuple[int, int] | None] = {
+    "christmas eve": (12, 24), "christmas": (12, 25), "boxing day": (12, 26), "new year's eve": (12, 31), "new year's day": (1, 1), "valentine's day": (2, 14),
+    "saint patrick's day": (3, 17), "independence day": (7, 4), "halloween": (10, 31), "easter": None, "thanksgiving": None, "mother's day": None, "father's day": None,
+    "memorial day": None, "labor day": None, "passover": None, "hanukkah": None, "diwali": None, "ramadan": None,
+}
+_NAMED_DAY_WORDS: Mapping[str, str] = {
+    "christmas eve": r"(?:christmas|xmas)\s+eve", "christmas": r"(?:christmas|xmas)(?:\s+day)?", "new year's eve": r"new\s+year'?s\s+eve", "new year's day": r"(?:the\s+)?new\s+year(?:'?s(?:\s+day)?)?",
+    "valentine's day": r"(?:saint\s+|st\.?\s+)?valentine'?s(?:\s+day)?", "saint patrick's day": r"(?:saint|st\.?)\s+patrick'?s(?:\s+day)?", "easter": r"easter(?:\s+(?:sunday|monday))?",
+    "thanksgiving": r"thanksgiving(?:\s+day)?", "mother's day": r"mother'?s\s+day", "father's day": r"father'?s\s+day",
+}
+
 # Day/time phrases consumed whole before place matching so "for the next few days" never becomes a place.
 # Tuple: (regex, canonical_day, optional_part). Longest/most specific first.
 _DAY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     (re.compile(rf"(?<!\w){p}(?!\w)", re.I), day, part)
     for p, day, part in (
+        *((rf"(?:(?:on|for|at|over|this|next|by|around)\s+)*{_NAMED_DAY_WORDS.get(name, name)}", name, "") for name in NAMED_DAYS),
         # Multi-day ("week")
         (r"(?:for\s+|over\s+)?the\s+rest\s+of\s+the\s+week", "week", ""),
         (r"(?:for\s+|over\s+)?rest\s+of\s+the\s+week", "week", ""),
@@ -76,8 +90,8 @@ _DAY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
         (r"(?:for\s+|in\s+)?this\s+(?P<part>morning|afternoon|evening|am)", "today", "match"),
         (r"(?:for\s+)?today(?:'s|s)?\s+(?P<part>morning|afternoon|evening)", "today", "match"),
         (r"(?:for\s+|on\s+)?today(?:'s|s)?", "today", ""),
-        (r"in\s+the\s+(?P<part>morning|afternoon|evening)", "today", "match"),
-        (r"at\s+noon", "today", "noon"),
+        (r"in\s+the\s+(?P<part>morning|afternoon|evening)", "today", "next"),
+        (r"at\s+noon", "today", "next noon"),
         # Coming hours
         (r"in\s+the\s+next\s+few\s+hours", "coming_hours", ""),
         (r"(?:the\s+)?next\s+few\s+hours", "coming_hours", ""),
@@ -93,8 +107,9 @@ _DAY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
         (r"current", "now", ""),
         (r"now", "now", ""),
         # Named weekdays (+ optional "this week" or part)
+        *((rf"(?:on\s+|for\s+)?next\s+{d}(?:'s|s)?(?:\s+(?P<part>morning|afternoon|evening|night))?", d, "following") for d in DAYS),
         *(
-            (rf"(?:on\s+|for\s+|this\s+|next\s+)?{d}(?:'s|s)?(?:\s+this\s+week|\s+(?P<part>morning|afternoon|evening|night))?", d, "match")
+            (rf"(?:on\s+|for\s+|this\s+)?{d}(?:'s|s)?(?:\s+this\s+week|\s+(?P<part>morning|afternoon|evening|night))?", d, "match")
             for d in DAYS
         ),
     )
@@ -179,7 +194,7 @@ _TEMP_CORE_RE = re.compile(
     re.I,
 )
 _HOW_ADJ_RE = re.compile(
-    r"^how\s+(?:cold|warm|hot|chilly|cool|windy|humid|sunny|cloudy|bad|nice|wet|dry|rainy|snowy)\s+"
+    r"^how\s+(?P<adj>cold|warm|hot|chilly|cool|windy|humid|sunny|cloudy|bad|nice|wet|dry|rainy|snowy)\s+"
     r"(?:is\s+it|(?P<fut>will\s+it\s+(?:be|get)|is\s+it\s+(?:going\s+to|gonna)\s+(?:be|get)|should\s+it\s+(?:be|get)|does\s+it\s+get))$",
     re.I,
 )
@@ -224,8 +239,10 @@ def _extract_single_day(text: str) -> tuple[str | None, str, str, bool]:
             if found_day is not None:
                 return None, "", text, False
             found_day = day
-            if part == "match":
-                found_part = (m.groupdict().get("part") or "").lower()
+            if part == "following":
+                found_part = f"following {(m.groupdict().get('part') or '').lower()}".strip()
+            elif part in ("match", "next"):
+                found_part = " ".join(w for w in (part.removeprefix("match"), (m.groupdict().get("part") or "").lower()) if w)
             else:
                 found_part = part
             work = " ".join((work[: m.start()] + " " + work[m.end() :]).split())
@@ -261,17 +278,16 @@ def _extract_place_or_home(text: str) -> tuple[str, str, bool]:
     return place, work, True
 
 
+_COND_TOPICS: tuple[tuple[str, str], ...] = (
+    ("freez|frost|icy", "freeze"), ("snow", "snow"), ("hail", "hail"), ("storm", "storm"), ("rain|drizzl|pour|wet", "rain"), ("fog", "fog"),
+    ("wind", "windy"), ("humid|muggy", "humid"), ("sunny", "sunny"), ("clear", "clear"), ("cloudy|overcast", "cloudy"), ("dry", "dry"),
+    ("nice|pleasant|good", "nice"), ("bad", "bad"), ("cold", "cold"), ("chilly|cool", "cool"), ("warm", "warm"), ("hot", "hot"),
+)
+
+
 def _cond_question(cond: str) -> str:
-    c = cond.lower()
-    if any(w in c for w in ("freez", "frost")):
-        return "freeze"
-    if any(w in c for w in ("rain", "drizzl", "pour", "hail", "storm", "wet")):
-        return "umbrella"
-    if any(w in c for w in ("nice", "pleasant", "good")):
-        return "nice"
-    if c == "cold":
-        return "cold"
-    return ""
+    """The topic of a yes/no question. Every word that ``_YESNO_COND_RE`` accepts has one (kept so by a test)."""
+    return next(topic for words, topic in _COND_TOPICS if re.search(words, cond.lower()))
 
 
 def parse_weather_args(text: str) -> dict[str, str] | None:
@@ -299,8 +315,9 @@ def parse_weather_args(text: str) -> dict[str, str] | None:
         future_core = bool(_FUTURE_RE.search(cleaned))
     elif (m := _HOW_ADJ_RE.fullmatch(core)) is not None:
         future_core = bool(m.group("fut"))
+        question = f"how_{adj}" if (adj := m.group("adj").lower()) in ("windy", "humid") else ""
     elif (m := _YESNO_COND_RE.fullmatch(core)) is not None:
-        future_core = bool(m.group("fut"))
+        future_core = bool(m.group("fut")) or re.search(r"\b(?:chances?|possibility|look)\b", core, re.I) is not None
         question = _cond_question(m.group("cond"))
     elif (m := _GEAR_CORE_RE.fullmatch(core)) is not None:
         future_core = True
@@ -321,117 +338,325 @@ def parse_weather_args(text: str) -> dict[str, str] | None:
     return out
 
 
-def _target_date(day: str, today: dt.date) -> dt.date | None:
-    if day in ("now", "coming_hours", "today", "tonight"):
-        return today
-    if day == "tomorrow":
-        return today + dt.timedelta(days=1)
-    if day == "weekend":
-        return today + dt.timedelta(days=(5 - today.weekday()) % 7)
-    if day in DAYS:
-        return today + dt.timedelta(days=((DAYS.index(day) - today.weekday()) % 7) or 7)
-    return None
-
-
 def _cond_label(raw: Any) -> str:
     s = str(raw or "unknown")
-    return {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(s, s).replace("-", " ")
+    return {"clear-night": "clear", "partlycloudy": "partly cloudy", "lightning-rainy": "stormy with rain", "lightning": "stormy",
+            "snowy-rainy": "a mix of snow and rain", "exceptional": "unusual"}.get(s, s).replace("-", " ")
 
 
-def _pick_forecast(state: Mapping[str, Any], target: dt.date) -> Mapping[str, Any] | None:
-    entries = (state.get("attributes") or {}).get("forecast")
-    if not isinstance(entries, list):
-        return None
-    iso = target.isoformat()
-    return next((e for e in entries if isinstance(e, Mapping) and str(e.get("datetime") or "")[:10] == iso), None)
+# ------------------------------------------------------------------ which hours are meant
 
 
-def _format_multi_day(entries: list[Mapping[str, Any]], *, when: str, unit: str, freeze_pt: float) -> str:
-    if not entries:
-        return f"I don't have forecast data for {when} from the configured weather entity."
-    highs = [e["temperature"] for e in entries if isinstance(e.get("temperature"), (int, float))]
-    lows = [e["templow"] for e in entries if isinstance(e.get("templow"), (int, float))]
-    bits: list[str] = []
-    for e in entries:
-        raw_dt = str(e.get("datetime") or "")[:10]
-        try:
-            d = dt.date.fromisoformat(raw_dt)
-            label = d.strftime("%A")
-        except ValueError:
-            label = raw_dt or "next"
-        c = _cond_label(e.get("condition"))
-        t = e.get("temperature")
-        bits.append(f"{label} is {c} around {t}" if isinstance(t, (int, float)) else f"{label} is {c}")
-    s1 = f"Over {when}, expect highs from {min(highs)} to {max(highs)} {unit}" if highs else f"Here is the outlook for {when}"
-    if highs and lows:
-        s1 += f" and lows from {min(lows)} to {max(lows)}."
+@dataclass(frozen=True)
+class _Span:
+    """What a question is about: the local hours ``start`` to ``end``, and how to say it. ``whole_day``: one calendar day."""
+
+    start: dt.datetime
+    end: dt.datetime
+    label: str
+    whole_day: bool = False
+
+
+_PART_HOURS: Mapping[str, tuple[int, int]] = {"morning": (6, 12), "am": (6, 12), "afternoon": (12, 18), "evening": (18, 22), "noon": (12, 14)}
+_NIGHT_ENDS = 6  # before this hour it is still the night that began yesterday
+COMING_HOURS = 12
+
+
+def _spoken_day(name: str) -> str:
+    return " ".join(w[:1].upper() + w[1:] for w in name.split())
+
+
+def _span(day: str, part: str, now: dt.datetime) -> _Span:
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def at(date: dt.date, hour: int) -> dt.datetime:
+        base = dt.datetime.combine(date, dt.time(), tzinfo=now.tzinfo)
+        return base.replace(hour=hour) if hour < 24 else dt.datetime.combine(date + dt.timedelta(days=1), dt.time(hour - 24), tzinfo=now.tzinfo)
+
+    today = midnight.date()
+    if day == "coming_hours":
+        return _Span(now, now + dt.timedelta(hours=COMING_HOURS), "over the coming hours")
+    if day == "tonight":
+        if now.hour < _NIGHT_ENDS:
+            return _Span(now, at(today, _NIGHT_ENDS), "tonight")
+        return _Span(max(now, at(today, 18)), at(today, 24 + _NIGHT_ENDS), "tonight")
+    if day == "today" and part.startswith("next "):  # "in the morning": the one that comes next
+        first, last = _PART_HOURS[part.removeprefix("next ")]
+        over = now >= at(today, last)
+        date = today + dt.timedelta(days=1) if over else today
+        word = part.removeprefix("next ")
+        named = ("tomorrow at noon" if over else "at noon") if word == "noon" else f"{'tomorrow' if over else 'this'} {word}"
+        return _Span(max(now, at(date, first)), at(date, last), named)
+    if day == "today":
+        if part == "later":
+            return _Span(now, at(today, 24), "later today")
+        if part in _PART_HOURS:
+            first, last = _PART_HOURS[part]
+            return _Span(max(now, at(today, first)), at(today, last), f"this {'morning' if part == 'am' else part}")
+        return _Span(now, at(today, 24), "today", True)
+    if day == "tomorrow":
+        date, base = today + dt.timedelta(days=1), "tomorrow"
+        if now.hour < _NIGHT_ENDS:  # just after midnight "tomorrow" can be heard two ways: say which day it is about
+            base = f"tomorrow, {date.strftime('%A')},"
+    elif day in NAMED_DAYS:
+        month, dom = NAMED_DAYS[day] or (today.month, today.day)  # one without a date is answered before this
+        date = next(d for y in (today.year, today.year + 1) if (d := dt.date(y, month, dom)) >= today)
+        base = f"on {_spoken_day(day)}"
+        if date == today:
+            return _Span(now, at(today, 24), base, True)
     else:
-        s1 += "."
-    s2 = "; ".join(bits[:4]) + "."
-    wet = any(str(e.get("condition") or "") in _RAIN_CONDS or (isinstance(e.get("precipitation_probability"), (int, float)) and e["precipitation_probability"] >= 40) for e in entries)
-    cold = any(isinstance(e.get("templow"), (int, float)) and e["templow"] <= freeze_pt for e in entries)
-    if wet and cold:
-        return f"{s1} {s2} Expect wet weather and possible freezing nights."
-    if wet:
-        return f"{s1} {s2} Bring an umbrella on the wetter days."
-    if cold:
-        return f"{s1} {s2} It may freeze overnight."
-    return f"{s1} {s2}"
+        following, part = part.startswith("following"), part.removeprefix("following").strip()
+        ahead = (DAYS.index(day) - today.weekday()) % 7
+        over = ahead == 0 and part in _PART_HOURS and now >= at(today, _PART_HOURS[part][1])
+        date, base = today + dt.timedelta(days=ahead if ahead or not (following or over) else 7), f"on {day.title()}"
+        if ahead == 0 and (following or over):
+            base = f"next {day.title()}"
+        elif ahead == 0:  # asked on that very day, it is about today
+            return _span("tonight" if part == "night" else "today", "" if part == "night" else part, now)
+    if part == "night":
+        return _Span(at(date, 18), at(date, 24 + _NIGHT_ENDS), f"{base} night")
+    if part in _PART_HOURS:
+        first, last = _PART_HOURS[part]
+        return _Span(at(date, first), at(date, last), f"{base} {part}")
+    return _Span(at(date, 0), at(date, 24), base, True)
 
 
-def _when_label(day: str, part: str) -> str:
-    base = {
-        "now": "right now", "coming_hours": "over the coming hours", "today": "today",
-        "tonight": "tonight", "tomorrow": "tomorrow", "weekend": "this weekend", "week": "the next few days",
-    }.get(day, f"on {day.title()}")
-    if part == "later":
-        return "later today" if day == "today" else f"later {base}"
-    if part in ("morning", "afternoon", "evening", "night", "am"):
-        prefix = "this" if day == "today" else base
-        return f"{prefix} {part}"
-    return base
+# ------------------------------------------------------------------ what the forecast says of them
+
+ForecastSource = Callable[[str], "Sequence[Mapping[str, Any]] | None"]
+_Timed = tuple[dt.datetime, Mapping[str, Any]]
+_NOTABLE = ("exceptional", "lightning-rainy", "lightning", "hail", "pouring", "snowy-rainy", "snowy", "rainy")
+_GAP = dt.timedelta(hours=3)  # some services give an entry for every third hour
 
 
-def _answer_question(question: str, source: Mapping[str, Any], *, when: str, cond: str, unit: str, freeze_pt: float) -> str | None:
-    is_f = "Fahrenheit" in unit
-    temp, low, prob, precip = source.get("temperature"), source.get("templow"), source.get("precipitation_probability"), source.get("precipitation")
-    raw_cond = str(source.get("condition") or "")
-    wet = raw_cond in _RAIN_CONDS or (isinstance(prob, (int, float)) and prob >= 30) or (isinstance(precip, (int, float)) and precip > 0)
-    snow_or_ice = raw_cond in _SNOW_CONDS or (isinstance(low, (int, float)) and low <= freeze_pt)
-    detail = f" ({int(prob)}% chance{' of rain' if not wet else ''})" if isinstance(prob, (int, float)) else ""
-    ref_temp = low if isinstance(low, (int, float)) else temp
+def _timed(entries: Any, tz: dt.tzinfo | None) -> list[_Timed]:
+    """The entries with their time at home, in order. Home Assistant gives UTC; midnight at home is another date there."""
+    out: list[_Timed] = []
+    for e in entries if isinstance(entries, list) else []:
+        try:
+            when = dt.datetime.fromisoformat(str(e.get("datetime"))) if isinstance(e, Mapping) else None
+        except ValueError:
+            when = None
+        if when is not None:
+            out.append((when.replace(tzinfo=tz) if when.tzinfo is None else when.astimezone(tz), e))
+    return sorted(out, key=lambda x: x[0])
 
-    if question == "umbrella":
-        return f"Yes, bring an umbrella {when}; expect {cond}{detail}." if wet else f"No umbrella needed {when}; it looks {cond}{detail}."
-    if question == "boots":
-        return f"Yes, wear boots {when}; expect {cond}{detail}." if (wet or snow_or_ice) else f"No boots needed {when}; it looks dry and {cond}."
+
+def _num(source: Mapping[str, Any], key: str) -> float | None:
+    v = source.get(key)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _sum_up(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Several entries as one: the highest and lowest values, and the condition worth knowing about."""
+    conds = [str(e.get("condition") or "") for e in entries if e.get("condition")]
+    notable = next((c for c in _NOTABLE if c in conds), None)
+    out: dict[str, Any] = {"condition": notable or (max(conds, key=conds.count) if conds else ""), "conds": frozenset(conds)}
+    temps = [t for e in entries if (t := _num(e, "temperature")) is not None]
+    lows = [t for e in entries if (t := _num(e, "templow")) is not None]
+    if temps:
+        out["temperature"], out["templow"] = max(temps), min(lows or temps)
+        if len(entries) == 1 and not lows:
+            del out["templow"]
+    for key in ("precipitation_probability", "precipitation", "wind_speed", "humidity", "uv_index"):
+        if values := [v for e in entries if (v := _num(e, key)) is not None]:
+            out[key] = max(values)
+    return out
+
+
+def _from_hours(hours: list[_Timed], start: dt.datetime, end: dt.datetime) -> dict[str, Any] | None:
+    """What the hourly forecast says of ``start`` to ``end``; None when it does not reach over all of it."""
+    inside = [(t, e) for t, e in hours if start - dt.timedelta(hours=1) < t < end]
+    if not inside or inside[0][0] > start + _GAP or inside[-1][0] < end - _GAP:
+        return None
+    return _sum_up([e for _, e in inside])
+
+
+class _Forecast:
+    """Home Assistant's daily and hourly forecast of the home, each asked for when it is needed first."""
+
+    def __init__(self, source: ForecastSource | None, now: dt.datetime) -> None:
+        self._source, self._now = source, now
+        self._have: dict[str, list[_Timed]] = {}
+
+    def entries(self, kind: str) -> list[_Timed]:
+        if kind not in self._have:
+            self._have[kind] = _timed(self._source(kind) if self._source is not None else None, self._now.tzinfo)
+        return self._have[kind]
+
+    def daily(self, date: dt.date) -> dict[str, Any] | None:
+        mine = [e for t, e in self.entries("daily") if t.date() == date]
+        return _sum_up(mine) if mine else None
+
+    def day(self, date: dt.date) -> dict[str, Any] | None:
+        """One calendar day, from its daily entry, else from its hours."""
+        if (mine := self.daily(date)) is not None:
+            return mine
+        start = dt.datetime.combine(date, dt.time(), tzinfo=self._now.tzinfo)
+        return _from_hours(self.entries("hourly"), max(start, self._now), start + dt.timedelta(days=1))
+
+    def hours(self, start: dt.datetime, end: dt.datetime) -> dict[str, Any] | None:
+        return _from_hours(self.entries("hourly"), start, end)
+
+
+# ------------------------------------------------------------------ what was asked
+
+
+@dataclass(frozen=True)
+class _Topic:
+    """How to say that something is so or not: in the forecast, and right now. ``lasting``: it holds for a time, or not at all of it."""
+
+    yes: str
+    no: str
+    now_yes: str
+    now_no: str
+    lasting: bool = False
+    detail: Literal["chance", "temperature", "wind", "humidity"] = "chance"
+
+
+def _being(adj: str, detail: Literal["chance", "temperature", "wind", "humidity"] = "chance") -> _Topic:
+    return _Topic(f"it looks {adj}", f"it doesn't look {adj}", f"it's {adj}", f"it isn't {adj}", True, detail)
+
+
+_TOPICS: Mapping[str, _Topic] = {
+    "rain": _Topic("rain is likely", "no rain is expected", "it's raining", "it isn't raining"),
+    "snow": _Topic("snow is likely", "no snow is expected", "it's snowing", "it isn't snowing"),
+    "hail": _Topic("hail is likely", "no hail is expected", "it's hailing", "it isn't hailing"),
+    "storm": _Topic("a storm is likely", "no storm is expected", "it's stormy", "it isn't stormy"),
+    "fog": _Topic("fog is likely", "no fog is expected", "it's foggy", "it isn't foggy"),
+    "sunny": _being("sunny"), "clear": _being("clear"), "cloudy": _being("cloudy"), "dry": _being("dry"), "nice": _being("nice", "temperature"), "bad": _being("bad"),
+    "windy": _being("windy", "wind"), "humid": _being("humid", "humidity"),
+    "cold": _being("cold", "temperature"), "cool": _being("cool", "temperature"), "warm": _being("warm", "temperature"), "hot": _being("hot", "temperature"),
+    "freeze": _Topic("it may freeze", "it shouldn't freeze", "it's freezing", "it isn't freezing", detail="temperature"),
+    "umbrella": _Topic("bring an umbrella", "you don't need an umbrella", "bring an umbrella", "you don't need an umbrella"),
+    "boots": _Topic("wear boots", "you don't need boots", "wear boots", "you don't need boots"),
+    "sunscreen": _Topic("wear sunscreen", "you probably don't need sunscreen", "wear sunscreen", "you probably don't need sunscreen"),
+    "coat": _Topic("bring a coat", "you don't need a coat", "bring a coat", "you don't need a coat", detail="temperature"),
+    "sweater": _Topic("a sweater is a good idea", "you probably don't need a sweater", "a sweater is a good idea", "you probably don't need a sweater", detail="temperature"),
+}
+_WINDY_FROM: Mapping[str, float] = {"km/h": 30, "mph": 19, "m/s": 8, "kn": 16, "ft/s": 27}
+
+
+def _holds(question: str, src: Mapping[str, Any], *, fahrenheit: bool, wind_unit: str) -> bool | None:
+    """Whether what was asked about is so; None when the data does not say."""
+    conds: frozenset[str] = src["conds"]
+    prob, high, low = _num(src, "precipitation_probability"), _num(src, "temperature"), _num(src, "templow")
+    low = high if low is None else low
+    snow_only = bool(conds & _SNOW_CONDS) and not conds & _RAIN_CONDS
+    falls = (prob is not None and prob >= 30) or (_num(src, "precipitation") or 0) > 0
+    rain = bool(conds & _RAIN_CONDS) or (falls and not snow_only)
+    snow = bool(conds & _SNOW_CONDS)
+
+    def upto(temp: float | None, celsius: float, fahr: float) -> bool | None:
+        return None if temp is None else temp <= (fahr if fahrenheit else celsius)
+
+    def over(temp: float | None, celsius: float, fahr: float) -> bool | None:
+        return None if temp is None else temp >= (fahr if fahrenheit else celsius)
+
+    freeze = upto(low, 0, 32)
+    if question in ("freeze", "cold", "cool", "warm", "hot", "sweater"):
+        return {"freeze": freeze, "cold": upto(high, 10, 50), "cool": upto(high, 16, 61), "warm": over(high, 20, 68), "hot": over(high, 27, 80),
+                "sweater": upto(low, 16, 61)}[question]
+    if question == "windy":
+        speed = _num(src, "wind_speed")
+        return True if conds & {"windy", "windy-variant"} else None if speed is None else speed >= _WINDY_FROM.get(wind_unit, 30)
+    if question == "humid":
+        humidity = _num(src, "humidity")
+        return None if humidity is None else humidity >= 70
     if question == "sunscreen":
-        sunny = raw_cond in _SUN_CONDS or (isinstance(source.get("uv_index"), (int, float)) and source["uv_index"] >= 3)
-        return f"Yes, wear sunscreen {when}; it looks {cond}." if sunny else f"Probably no sunscreen needed {when}; it looks {cond}."
-    if not isinstance(ref_temp, (int, float)):
-        return f"I don't have a temperature for {when}."
-    if question == "freeze":
-        return f"Yes, it may freeze {when} with a low of {ref_temp} {unit}." if ref_temp <= freeze_pt else f"No, it shouldn't freeze {when}; the low is {ref_temp} {unit}."
-    cold_pt = 50.0 if is_f else 10.0
+        return bool(conds & _SUN_CONDS) or (_num(src, "uv_index") or 0) >= 3
     if question == "coat":
-        if wet or ref_temp <= cold_pt:
-            return f"Yes, bring a coat {when}; it looks {cond} with temperatures down to {ref_temp} {unit}."
-        return f"No coat needed {when}; it looks {cond} and mild around {ref_temp} {unit}." if ref_temp >= (68.0 if is_f else 20.0) else f"A light jacket should do {when}; it looks {cond} with a low of {ref_temp} {unit}."
-    if question == "sweater":
-        return f"Yes, a sweater is a good idea {when}; temperatures dip to {ref_temp} {unit}." if ref_temp <= (61.0 if is_f else 16.0) else f"Probably no sweater needed {when}; it stays around {ref_temp} {unit}."
-    if question == "cold":
-        return f"Yes, it looks cold {when} at {ref_temp} {unit} and {cond}." if ref_temp <= cold_pt else f"No, it shouldn't feel cold {when}; around {ref_temp} {unit} and {cond}."
-    if question == "nice":
-        bad_temp = isinstance(temp, (int, float)) and (temp < cold_pt or temp > (95.0 if is_f else 35.0))
-        return f"Yes, {when} looks nice: {cond} around {temp} {unit}." if not wet and not bad_temp else f"Not especially — {when} looks {cond} and {temp} {unit}."
-    return None
+        return True if rain or snow else upto(low, 10, 50)
+    if not conds:
+        return None
+    storm = bool(conds & {"lightning", "lightning-rainy", "exceptional"})
+    rough = rain or snow or storm or "hail" in conds
+    if question in ("nice", "bad"):
+        nice = not rough and upto(high, 10, 50) is not True and over(high, 35, 95) is not True
+        return nice if question == "nice" else not nice
+    return {"rain": rain, "umbrella": rain or snow, "snow": snow, "hail": "hail" in conds, "storm": storm, "fog": "fog" in conds,
+            "sunny": bool(conds & _SUN_CONDS) and not rough, "clear": bool(conds & (_SUN_CONDS | {"clear-night"})) and not rough, "cloudy": bool(conds & {"cloudy", "partlycloudy"}),
+            "dry": not rough, "boots": rain or snow or bool(freeze)}[question]
+
+
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+@dataclass(frozen=True)
+class _Units:
+    temperature: str
+    fahrenheit: bool
+    wind: str
+
+
+def _temps(src: Mapping[str, Any], units: _Units) -> str:
+    high, low = _num(src, "temperature"), _num(src, "templow")
+    if high is None:
+        return ""
+    return f"{high} {units.temperature}" if low is None or low == high else f"a high of {high} and a low of {low} {units.temperature}"
+
+
+def _details(topic: _Topic, src: Mapping[str, Any], units: _Units) -> str:
+    cond, prob = _cond_label(src.get("condition")), _num(src, "precipitation_probability")
+    if topic.detail == "temperature" and (temps := _temps(src, units)):
+        return f"{cond}, {temps}"
+    if topic.detail == "wind" and (speed := _num(src, "wind_speed")) is not None:
+        return f"wind up to {speed:g} {units.wind}"
+    if topic.detail == "humidity" and (humidity := _num(src, "humidity")) is not None:
+        return f"humidity {humidity:g} percent"
+    return f"{cond}, {prob:g} percent chance of rain or snow" if prob is not None else cond
+
+
+def _yes_or_no(question: str, src: Mapping[str, Any], *, when: str, units: _Units, now: bool = False) -> str:
+    if question in ("how_windy", "how_humid"):
+        key, word = ("wind_speed", "wind") if question == "how_windy" else ("humidity", "humidity")
+        value = _num(src, key)
+        if value is None:
+            return f"I don't have the {word} for {'now' if now else when.rstrip(',')}."
+        return f"The {word} {'is' if now else 'reaches'} {value:g} {units.wind if key == 'wind_speed' else 'percent'} {when.rstrip(',')}."
+    topic = _TOPICS[question]
+    is_so = _holds(question, src, fahrenheit=units.fahrenheit, wind_unit=units.wind)
+    if is_so is None:
+        return f"I can't tell that for {'now' if now else when.rstrip(',')}: Home Assistant doesn't say."
+    words = (topic.now_yes if is_so else topic.now_no) if now else (topic.yes if is_so else topic.no)
+    return f"{'Yes' if is_so else 'No'}, {words} {when.rstrip(',')} ({_details(topic, src, units)})."
+
+
+def _several_days(days: Sequence[tuple[str, Mapping[str, Any]]], *, question: str, when: str, units: _Units) -> str:
+    if question in _TOPICS:
+        topic = _TOPICS[question]
+        found = [(name, _holds(question, src, fahrenheit=units.fahrenheit, wind_unit=units.wind)) for name, src in days]
+        if any(so is None for _, so in found):
+            return f"I can't tell that for {when}: Home Assistant doesn't say."
+        yes, no = [n for n, so in found if so], [n for n, so in found if not so]
+        if not yes:
+            return f"No, {topic.no} {when} ({_join(no)})."
+        if not no:
+            return f"Yes, {topic.yes} {when} ({_join(yes)})."
+        return f"Partly: {topic.yes} on {_join(yes)}, but not on {_join(no)}." if topic.lasting else f"Yes, {topic.yes} on {_join(yes)}."
+    bits = []
+    for name, src in days:
+        temps = _temps(src, units)
+        bits.append(f"{name} {_cond_label(src.get('condition'))}" + (f", {temps}" if temps else ""))
+    return f"{when[:1].upper()}{when[1:]}: " + "; ".join(bits) + "."
+
+
+def forecasts_needed(day: str, part: str, question: str) -> tuple[str, ...]:
+    """Which forecasts a question is answered from: none for now, days for whole days, hours (and else the day) for a part of one."""
+    if day == "now" or NAMED_DAYS.get(day, ()) is None:
+        return ()
+    whole = day in ("week", "weekend", "tomorrow", *DAYS, *NAMED_DAYS) and part in ("", "following") or (day == "today" and not part and not question)
+    return ("daily",) if whole else ("hourly", "daily")
 
 
 def format_weather_answer(
     state: Mapping[str, Any] | None, *, day: str = "now", part: str = "", place: str = "", question: str = "",
-    home_place: str = "", today: dt.date | None = None, can_web_search: bool = False,
+    home_place: str = "", now: dt.datetime | None = None, forecast: ForecastSource | None = None, can_web_search: bool = False,
+    missing: str = "I don't have a forecast for",
 ) -> str:
-    """Format a concise answer (1-2 sentences, 2-3 for multi-day) from an HA ``weather.*`` state dict."""
+    """One or two sentences about the weather at home. ``state`` is what Home Assistant's weather entity measures now and is only told as
+    that; anything to come is from ``forecast("daily" or "hourly")``, whose times are read in the time zone of ``now``."""
     if not state or str(state.get("state") or "") in ("", "unknown", "unavailable"):
         return NO_PLACE_MESSAGE
     attrs = state.get("attributes") or {}
@@ -446,53 +671,60 @@ def format_weather_answer(
         if can_web_search:
             return f"Home Assistant only has weather for {home_place}, not {place}. I can search the web for {place} if you'd like."
         return f"Home Assistant only has weather for {home_place}, not {place}, and web search isn't available on this turn."
-    if day == "now" and not question and not part:
-        return weather_say(dict(state))
+    fahrenheit = "F" in str(attrs.get("temperature_unit") or "°C").upper()
+    units = _Units("degrees Fahrenheit" if fahrenheit else "degrees Celsius", fahrenheit, str(attrs.get("wind_speed_unit") or "km/h"))
+    measured = {**attrs, "condition": state.get("state"), "conds": frozenset({str(state.get("state"))}), "templow": None}
+    if day not in ("now", "coming_hours", "today", "tonight", "tomorrow", "week", "weekend", *DAYS, *NAMED_DAYS):
+        return f"I can't tell the weather for {day}. Ask about today, tonight, tomorrow, a day of the week or the next few days."
+    if question and question not in _TOPICS and question not in ("how_windy", "how_humid"):
+        question = ""
+    if day == "now":
+        return _yes_or_no(question, measured, when="right now", units=units, now=True) if question else weather_say(dict(state))
 
-    unit, freeze_pt = ("degrees Fahrenheit", 32.0) if "F" in str(attrs.get("temperature_unit") or "°C").upper() else ("degrees Celsius", 0.0)
-    when = _when_label(day, part)
-    base_day = today or dt.date.today()
+    clock = now if now is not None else dt.datetime.now().astimezone()
+    fc = _Forecast(forecast, clock)
+    temp_now = _num(measured, "temperature")
+    only_now = f"right now it's {_cond_label(state.get('state'))}" + (f" and {temp_now} {units.temperature}." if temp_now is not None else ".")
+    if day in ("week", "weekend"):
+        today = clock.date()
+        to_saturday = 5 - today.weekday()  # -1 on a Sunday, when this weekend is only today
+        first, count = (0, 4) if day == "week" else (max(0, to_saturday), 1 if to_saturday < 0 else 2)
+        dates = [today + dt.timedelta(days=first + i) for i in range(count)]
+        days = [(d.strftime("%A"), src) for d in dates if (src := fc.day(d)) is not None]
+        when = "this weekend" if day == "weekend" else "over the next few days"
+        if not days or (day == "weekend" and len(days) < count):
+            return f"{missing} {'this weekend' if day == 'weekend' else 'the next few days'}."
+        return _several_days(days, question=question, when=when, units=units)
 
-    if day == "week":
-        entries = [e for e in (attrs.get("forecast") or []) if isinstance(e, Mapping)][:4]
-        return _format_multi_day(entries, when=when, unit=unit, freeze_pt=freeze_pt)
-    if day == "weekend":
-        sat = _target_date("weekend", base_day)
-        assert sat is not None
-        sun = sat + dt.timedelta(days=1)
-        wk = [e for d in (sat, sun) if (e := _pick_forecast(state, d)) is not None]
-        if len(wk) >= 2:
-            return _format_multi_day(wk, when=when, unit=unit, freeze_pt=freeze_pt)
-
-    target = _target_date(day, base_day)
-    entry = _pick_forecast(state, target) if target is not None else None
-    if entry is None and day == "coming_hours":
-        cond_now = _cond_label(state.get("state"))
-        temp_now = attrs.get("temperature")
-        if question:
-            source_fb = {"condition": state.get("state"), "temperature": temp_now, "templow": attrs.get("templow"),
-                         "precipitation_probability": attrs.get("precipitation_probability"), "uv_index": attrs.get("uv_index")}
-            ans = _answer_question(question, source_fb, when="right now (no hourly forecast available)", cond=cond_now, unit=unit, freeze_pt=freeze_pt)
-            if ans:
-                return ans
-        return (f"I don't have forecast data for the coming hours; right now it's {cond_now} and {temp_now} {unit}."
-                if isinstance(temp_now, (int, float)) else f"I don't have forecast data for the coming hours; right now it's {cond_now}.")
-
-    source: Mapping[str, Any] = entry if entry is not None else ({} if day not in ("now", "today", "tonight") else {
-        "condition": state.get("state"), "temperature": attrs.get("temperature"),
-        "templow": attrs.get("templow"), "precipitation_probability": attrs.get("precipitation_probability"),
-        "uv_index": attrs.get("uv_index"),
-    })
-    if not source:
-        return f"I don't have forecast data for {when} from the configured weather entity."
-
-    cond = _cond_label(source.get("condition") or state.get("state"))
-    if question and (ans := _answer_question(question, source, when=when, cond=cond, unit=unit, freeze_pt=freeze_pt)) is not None:
-        return ans
-    temp, low = source.get("temperature"), source.get("templow")
-    if isinstance(temp, (int, float)) and isinstance(low, (int, float)):
-        return f"{when.capitalize()} it looks {cond}, with a high of {temp} and a low of {low} {unit}."
-    return f"{when.capitalize()} it looks {cond} and {temp} {unit}." if isinstance(temp, (int, float)) else f"{when.capitalize()} it looks {cond}."
+    if day in NAMED_DAYS and NAMED_DAYS[day] is None:
+        return f"I don't know which day {_spoken_day(day)} is this year. Ask me for the day of the week."
+    if day in NAMED_DAYS and fc.day(_span(day, part, clock).start.date()) is None:
+        return f"{_spoken_day(day)} is too far ahead for the forecast." if fc.entries("daily") or fc.entries("hourly") else f"{missing} {_spoken_day(day)}."
+    span = _span(day, part, clock)
+    if span.end <= clock:
+        return f"{span.label.capitalize()} is over already; {only_now}"
+    when, lead = span.label, ""
+    source: Mapping[str, Any] | None
+    if span.whole_day and not (day == "today" and question):
+        source = fc.day(span.start.date())
+    else:
+        source = fc.hours(span.start, span.end)
+        if source is None and day == "tonight" and question == "freeze":  # the night belongs to both days: the lower of the two
+            evening = span.start.date() if span.end.date() != span.start.date() else span.start.date() - dt.timedelta(days=1)
+            both = [s for d in (evening, evening + dt.timedelta(days=1)) if d >= clock.date() and (s := fc.daily(d)) is not None]
+            source = {**_sum_up(both), "conds": frozenset()} if both else None
+        elif source is None and (source := fc.daily(span.start.date())) is not None and not span.whole_day:
+            date = span.start.date()
+            when = "today" if date == clock.date() else "tomorrow" if date == clock.date() + dt.timedelta(days=1) else f"on {date.strftime('%A')}"
+            lead = "I only have a forecast for the whole day. "
+    if source is None:
+        nothing = f"{missing} " + when.removeprefix("over ").removeprefix("on ").rstrip(",")
+        return f"{nothing}; {only_now}" if day in ("coming_hours", "today", "tonight") else f"{nothing}."
+    if question:
+        return lead + _yes_or_no(question, source, when=when, units=units)
+    temps = _temps(source, units)
+    with_temps = f", with {temps}" if temps.startswith("a high") else f" and {temps}" if temps else ""
+    return f"{lead}{when[:1].upper()}{when[1:]} it looks {_cond_label(source.get('condition'))}{with_temps}."
 
 
 WEATHER_SKILL = Skill(
