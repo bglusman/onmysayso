@@ -22,7 +22,6 @@ non-optional ``TurnAccess`` and ``NewType`` principals).
 import ast
 import re
 import subprocess
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -719,9 +718,9 @@ MEDIA_SERVICES_REVIEWED = frozenset({
     "media_player/repeat_set", "media_player/shuffle_set", "music_assistant/play_media"})
 
 
-def test_the_closed_list_of_media_services_is_exactly_the_reviewed_one():
+def test_the_closed_list_of_media_services_is_exactly_the_reviewed_one(monkeypatch):
     """Widening it (a cover, a switch, a lock) is a security decision: change the literal above in the same commit."""
-    sys.path.insert(0, str(ROOT / "libs" / "onmysayso-tools" / "src"))
+    monkeypatch.syspath_prepend(str(ROOT / "libs" / "onmysayso-tools" / "src"))
     from onmysayso_tools.ha import MEDIA_SERVICES, AllowlistError, check_media
 
     assert MEDIA_SERVICES == MEDIA_SERVICES_REVIEWED
@@ -739,8 +738,8 @@ def test_the_closed_list_of_media_services_is_exactly_the_reviewed_one():
         getattr(n, "id", "") for n in ast.walk(fn)}, "check_media must still refuse what is not on the list"
 
 
-def test_the_recipe_tool_talks_to_exactly_one_reviewed_host_and_opens_no_connection_itself():
-    sys.path.insert(0, str(ROOT / "libs" / "onmysayso-tools" / "src"))
+def test_the_recipe_tool_talks_to_exactly_one_reviewed_host_and_opens_no_connection_itself(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "libs" / "onmysayso-tools" / "src"))
     from onmysayso_tools.recipes import HOST
 
     assert HOST == "https://www.themealdb.com/api/json/v1"  # where a dish name goes: change only with a review
@@ -772,8 +771,8 @@ def open_meteo_violations(tools_src: str) -> list[str]:
     return bad
 
 
-def test_open_meteo_talks_to_exactly_one_reviewed_host_and_enforces_checks():
-    sys.path.insert(0, str(ROOT / "libs" / "onmysayso-tools" / "src"))
+def test_open_meteo_talks_to_exactly_one_reviewed_host_and_enforces_checks(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "libs" / "onmysayso-tools" / "src"))
     from onmysayso_tools.weather_skill import OPEN_METEO_HOST, OPEN_METEO_PATH, OPEN_METEO_URL
 
     assert OPEN_METEO_HOST == "api.open-meteo.com"

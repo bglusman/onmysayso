@@ -209,9 +209,37 @@ jobs:
           path: traces/
           retention-days: 7
 
+  # Help against new flaky tests on pull requests (~6 min budget). No retry, no allowed-to-fail list.
+  flaky:
+    name: flaky (changed tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - name: Repeat changed test files under varied conditions
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/check --flaky --base "$BASE" --budget 300
+      - name: Non-PR note
+        if: github.event_name != 'pull_request'
+        run: echo "flaky check runs on pull requests; nightly-flaky.yml runs the full suite on main"
+
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -237,6 +265,7 @@ jobs:
           R_core: ${{ needs.core.result }}
           R_rest: ${{ needs.rest.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
+          R_flaky: ${{ needs.flaky.result }}
         run: |
           python3 -c '
           import json, os, subprocess, sys

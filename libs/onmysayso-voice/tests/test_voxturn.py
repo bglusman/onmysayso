@@ -218,6 +218,24 @@ def test_numpy_scalar_probabilities_are_accepted() -> None:
 
 
 def test_load_voxturn_model_errors_and_local_module_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import logging
+    import warnings
+
+    before_loggers = set(logging.root.manager.loggerDict)
+    before_filters = list(warnings.filters)
+    try:
+        _run_load_voxturn_model_errors_and_local_module_import(tmp_path, monkeypatch)
+    finally:
+        warnings.filters[:] = before_filters
+        # Importing optional torch configures global torch.* loggers; restore them so later tests see clean defaults.
+        for name, obj in list(logging.root.manager.loggerDict.items()):
+            if name not in before_loggers and isinstance(obj, logging.Logger):
+                obj.setLevel(logging.NOTSET)
+                obj.disabled = False
+                obj.propagate = True
+
+
+def _run_load_voxturn_model_errors_and_local_module_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
     missing = tmp_path / "does-not-exist"

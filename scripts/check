@@ -7,6 +7,7 @@
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
 #   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
 #   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
+#   ./scripts/check --flaky [FILES]    # repeat changed (or given) test files under varied conditions up to --budget (300 s) or --runs (50)
 #   ./scripts/check --counts-out F  # write JSON test counts for --part pytest:K/N or --part pytest-count
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,7 +17,7 @@ unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
 export PYTHONDONTWRITEBYTECODE=1
 
-fast=0 range="" lib="" part="" counts_out="" impacted=0 base="" budget=""
+fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 base="" budget="" runs="" flaky_files=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
@@ -28,12 +29,33 @@ while [ $# -gt 0 ]; do
     --counts-out) counts_out="${2:?--counts-out needs a file path}"; shift ;;
     --counts-out=*) counts_out="${1#--counts-out=}" ;;
     --impacted) impacted=1; part="checks"; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then base="$2"; shift; fi ;;
+    --flaky) flaky=1 ;;
+    --base) base="${2:?--base needs a git ref}"; shift ;;
+    --runs) runs="${2:?--runs needs a positive integer}"; shift ;;
     --budget) budget="${2:?--budget needs seconds}"; shift ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *)
+      if [ "$flaky" -eq 1 ]; then
+        flaky_files+=("$1")
+      else
+        echo "unknown argument: $1" >&2; exit 2
+      fi
+      ;;
   esac
   shift
 done
+
+if [ "$flaky" -eq 1 ]; then
+  if [ -n "$part" ] || [ -n "$lib" ]; then
+    echo "--flaky cannot be combined with --part or --lib" >&2
+    exit 2
+  fi
+  flaky_args=()
+  [ -n "$base" ] && flaky_args+=(--base "$base")
+  [ -n "$budget" ] && flaky_args+=(--budget "$budget")
+  [ -n "$runs" ] && flaky_args+=(--runs "$runs")
+  exec uv run python -m checks.flaky ${flaky_args[@]+"${flaky_args[@]}"} ${flaky_files[@]+"${flaky_files[@]}"}
+fi
 
 if [ -n "$part" ] && [ -n "$lib" ]; then
   echo "--part and --lib cannot be combined" >&2

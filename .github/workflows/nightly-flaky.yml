@@ -1,0 +1,44 @@
+name: nightly-flaky
+
+# Runs the whole split suite three times on main (pass 1 plain, pass 2 plain, pass 3 busy) and fails when any test
+# passes in one run and fails in another. Opening an issue needs `issues: write`, so it is left out here (read-only).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  UV_VERSION: "0.14.0"
+
+jobs:
+  nightly-flaky:
+    name: nightly flaky (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8", "core"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - run: uv sync --locked --quiet
+      - name: Run part three times (plain, plain, busy) and report flips
+        env:
+          PART: ${{ matrix.part }}
+        run: uv run python -m checks.flaky --nightly-part "$PART"
