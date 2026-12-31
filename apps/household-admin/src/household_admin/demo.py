@@ -262,6 +262,9 @@ class DemoLive:
         there = self._ws.current().draft.satellites
         return {d: list(v) for d, v in self._voices.items() if d in there}
 
+    def close_voices(self) -> dict[str, dict[str, list[str]]]:
+        return {}
+
     def forget_voice(self, device_id: str, voice: str) -> None:
         if voice not in self._voices.get(device_id, []):
             raise not_found("saved voice of that name")

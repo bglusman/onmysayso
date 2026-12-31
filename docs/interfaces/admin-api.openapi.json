@@ -4679,6 +4679,13 @@
                },
                "to_meet": {
                 "type": "boolean"
+               },
+               "close_to": {
+                "type": "array",
+                "items": {
+                 "type": "string"
+                },
+                "maxItems": 1000
                }
               },
               "required": [
@@ -4693,7 +4700,8 @@
                "own_devices",
                "voice",
                "voices",
-               "to_meet"
+               "to_meet",
+               "close_to"
               ],
               "additionalProperties": false
              },

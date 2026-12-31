@@ -360,3 +360,222 @@ def test_deferred_pick_holds_session_and_unclear_audio_until_commit_or_discard(a
         assert adding._last is not None and adding._last[0] == "alex"
     finally:
         adding._embed = good
+
+
+# -- C: voice collision detection, close-pair handling, and relaxed first-turn guard ----------------------------------
+
+def test_collision_detection_uses_clips_not_only_means(tmp_path):
+    from onmysayso_voice.speakerid.policy import find_collisions
+
+    store = ProfileStore()
+    a1 = np.array([1.0, 0.0, 0.0, 0.0])
+    # B's mean is well apart from A, yet one clip of B overlaps A closely (score >= 0.4 and within margin).
+    b_near = np.array([0.75, 0.66, 0.0, 0.0])
+    b_far = np.array([0.0, 0.8, 0.6, 0.0])
+    b_far2 = np.array([0.0, 0.6, 0.8, 0.0])
+    store.enroll("a", Role.ADULT, [a1, a1])
+    store.enroll("b", Role.ADULT, [b_near, b_far, b_far2, b_far])
+    policy = Policy(threshold=0.4, margin=0.05)
+    found = find_collisions(store, policy)
+    assert len(found) == 1 and found[0].kind == "close" and (found[0].a, found[0].b) == ("a", "b")
+    assert found[0].b_as_a > 0.0
+    # Round-trip save/load preserves clip embeddings.
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    loaded = ProfileStore.load(path)
+    assert find_collisions(loaded, policy) == found
+    # Indistinguishable pair.
+    store.enroll("c", Role.ADULT, [a1, a1])
+    cols = find_collisions(store, policy)
+    assert any(c.kind == "indistinguishable" and {c.a, c.b} == {"a", "c"} for c in cols)
+    # Orthogonal voice is apart.
+    store.enroll("d", Role.ADULT, [np.array([0.0, 0.0, 0.0, 1.0])])
+    assert not any("d" in (c.a, c.b) for c in find_collisions(store, policy))
+    # Forget removes clips too.
+    store.forget("c")
+    assert "c" not in store._clips
+
+
+def test_close_pair_requires_double_margin_and_protects_child_from_parent_rights():
+    store = ProfileStore()
+    parent = np.array([1.0, 0.0, 0.0, 0.0])
+    kid_near = np.array([0.75, 0.66, 0.0, 0.0])
+    kid_far = np.array([0.0, 0.8, 0.6, 0.0])
+    store.enroll("parent", Role.ADULT, [parent, parent])
+    store.enroll("junior", Role.CHILD, [kid_near, kid_far, kid_far])
+    p = VoicePicker(embed, store, {"parent": "room-parent", "junior": "room-junior"}, "room-someone",
+                    policy=Policy(threshold=0.4, margin=0.05))
+    assert "junior" in p._close_pairs.get("parent", ())
+    # Parent leads junior by 0.08 (> margin 0.05, < 2*margin 0.10): MUST be between_two / unknown!
+    x = np.zeros(32000, "<i2")
+    x[:4] = np.array([0.80, 0.59, 0.0, 0.0]) * 8000
+    assert picks(p, x.tobytes()) == ["room-someone"]
+    assert p.known_by.why == "between_two" and set(p.known_by.between) == {"junior", "parent"}
+    # Clearly ahead (>= 2*margin): recognized normally.
+    xp = np.zeros(32000, "<i2")
+    xp[:4] = parent * 8000
+    assert picks(p, xp.tobytes()) == ["room-parent"]
+    # Personal device with only parent in accounts has no collision ambiguity.
+    solo = VoicePicker(embed, store, {"parent": "room-parent"}, "room-someone",
+                       policy=Policy(threshold=0.4, margin=0.05))
+    assert not solo._close_pairs
+    assert picks(solo, x.tobytes()) == ["room-parent"]
+
+
+def test_relaxed_first_turn_waits_for_more_speech_and_keeps_balanced_strict_defaults():
+    assert SENSITIVITY["balanced"].threshold == 0.4 and SENSITIVITY["balanced"].margin == 0.05
+    assert SENSITIVITY["strict"].threshold == 0.5 and SENSITIVITY["strict"].margin == 0.1
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0, 0.0, 0.0])])
+    lim = SENSITIVITY["relaxed"]
+    p = VoicePicker(mean, store, {"alex": "room-alex"}, "room-someone",
+                    policy=Policy(threshold=lim.threshold, margin=lim.margin),
+                    keep_s=lim.keep_s, stay_threshold=lim.stay_threshold, judge_s=lim.judge_s,
+                    short_threshold=lim.short_threshold,
+                    joined=Policy(threshold=lim.joined_threshold, margin=lim.joined_margin))
+    # First loose turn (score 0.35, above relaxed 0.3 but below joined 0.4) -> unknown!
+    loose = like(1.6, alex=0.35, guest=0.93)
+    assert picks(p, loose) == ["room-someone"]
+    assert p.known_by.why == "not_alike" and p.known_by.nearest == "alex"
+    # Second agreeing loose turn (each < 0.4, together > 0.4) -> accepted with certain=False.
+    more = like(1.6, alex=0.38, guest=-0.92)
+    assert picks(p, more) == ["room-alex"]
+    assert not p.certain
+
+
+def test_close_pair_joined_turns_still_require_double_margin():
+    store = ProfileStore()
+    parent = np.array([1.0, 0.0, 0.0, 0.0])
+    kid_near = np.array([0.75, 0.66, 0.0, 0.0])
+    kid_far = np.array([0.0, 0.8, 0.6, 0.0])
+    store.enroll("parent", Role.ADULT, [parent, parent])
+    store.enroll("junior", Role.CHILD, [kid_near, kid_far, kid_far])
+    p = VoicePicker(embed, store, {"parent": "room-parent", "junior": "room-junior"}, "room-someone",
+                    policy=Policy(threshold=0.4, margin=0.05),
+                    joined=Policy(threshold=0.5, margin=0.05),
+                    short_threshold=0.3)
+    # Two short/unclear turns where parent leads junior by 0.07 (> margin 0.05, < 2*margin 0.10).
+    x = np.zeros(12000, "<i2")
+    x[:4] = np.array([0.80, 0.59, 0.0, 0.0]) * 8000
+    assert picks(p, x.tobytes()) == ["room-someone"]
+    assert picks(p, x.tobytes()) == ["room-someone"]
+    assert p.known_by.why == "between_two" and set(p.known_by.between) == {"junior", "parent"}
+
+
+def test_close_pair_open_session_uses_double_margin_in_could_be():
+    store = ProfileStore()
+    parent = np.array([1.0, 0.0, 0.0, 0.0])
+    kid_near = np.array([0.75, 0.66, 0.0, 0.0])
+    kid_far = np.array([0.0, 0.8, 0.6, 0.0])
+    store.enroll("parent", Role.ADULT, [parent, parent])
+    store.enroll("junior", Role.CHILD, [kid_near, kid_far, kid_far])
+    p = VoicePicker(embed, store, {"parent": "room-parent", "junior": "room-junior"}, "room-someone",
+                    policy=Policy(threshold=0.4, margin=0.05))
+    # Establish parent's open session clearly.
+    xp = np.zeros(32000, "<i2")
+    xp[:4] = parent * 8000
+    assert picks(p, xp.tobytes()) == ["room-parent"]
+    # Follow-up below threshold (0.35 parent, ~0.28 junior -> gap ~0.07, > margin 0.05 but < 2*margin 0.10).
+    low = np.zeros(32000, "<i2")
+    low[:4] = np.array([0.35, 0.214, 0.0, 0.912]) * 8000
+    # Compute exact score vector directly via _could_be as well.
+    scores = store.scores(np.array([0.35, 0.214, 0.0, 0.912]))
+    assert "junior" in p._could_be("parent", scores)
+    assert picks(p, low.tobytes()) == ["room-someone"]
+    assert p.known_by.how == "none" and p.known_by.why == "between_two" and p.known_by.nearest == ""
+    assert set(p.known_by.between) == {"junior", "parent"}
+
+
+def test_relaxed_guard_depends_only_on_open_session_of_same_person():
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0, 0.0, 0.0])])
+    store.enroll("sam", Role.ADULT, [np.array([0.0, 1.0, 0.0, 0.0])])
+    lim = SENSITIVITY["relaxed"]
+    now = [0.0]
+    p = VoicePicker(mean, store, {"alex": "room-alex", "sam": "room-sam"}, "room-someone",
+                    policy=Policy(threshold=lim.threshold, margin=lim.margin),
+                    keep_s=lim.keep_s, stay_threshold=lim.stay_threshold, judge_s=lim.judge_s,
+                    short_threshold=lim.short_threshold,
+                    joined=Policy(threshold=lim.joined_threshold, margin=lim.joined_margin),
+                    clock=lambda: now[0])
+    # Alex speaks clearly, opening Alex's session.
+    assert picks(p, like(2.0, alex=0.9, guest=0.4)) == ["room-alex"]
+    # Someone else (matching Sam weakly at 0.35 < joined 0.4) right after Alex MUST still wait!
+    assert picks(p, like(2.0, sam=0.35, guest=0.93)) == ["room-someone"]
+    assert p.known_by.why == "not_alike"
+    # Even a day later, Alex's old session is expired so a loose 0.35 turn for Alex MUST wait too!
+    assert picks(p, like(2.0, alex=0.9, guest=0.4)) == ["room-alex"]
+    now[0] += 86400.0
+    assert picks(p, like(2.0, alex=0.35, guest=0.93)) == ["room-someone"]
+    # Within an open session of the SAME person (Alex), a 0.35 turn IS accepted.
+    assert picks(p, like(2.0, alex=0.9, guest=0.4)) == ["room-alex"]
+    now[0] += 10.0
+    assert picks(p, like(2.0, alex=0.35, guest=0.93)) == ["room-alex"]
+
+
+def test_collision_detection_scores_per_print_and_ignores_single_outlier(tmp_path):
+    from onmysayso_voice.speakerid.policy import _unit, find_collisions
+
+    rng = np.random.default_rng(123)
+    dim = 64
+
+    def with_cos(base: np.ndarray, c: float) -> np.ndarray:
+        noise = _unit(rng.normal(size=dim))
+        noise = _unit(noise - float(noise @ base) * base)
+        return _unit(c * base + np.sqrt(1 - c * c) * noise)
+
+    a = _unit(rng.normal(size=dim))
+    b = with_cos(a, 0.35)
+    mic_dirs = [_unit(rng.normal(size=dim)) for _ in range(2)]
+    store = ProfileStore()
+    for name, center in (("a", a), ("b", b)):
+        for m in range(2):
+            mc = _unit(0.85 * center + 0.52 * mic_dirs[m])
+            embs = [with_cos(mc, 0.78) for _ in range(16)]
+            if name == "b" and m == 0:
+                embs[0] = with_cos(a, 0.80)  # 1 stray outlier in 32 clips (3.1%)
+            store.enroll(name, Role.ADULT, embs, add=(m > 0))
+    policy = Policy(threshold=0.5, margin=0.1)
+    assert find_collisions(store, policy) == []
+    # Round-trip save/load preserves per-print clip_groups.
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    loaded = ProfileStore.load(path)
+    assert len(loaded.clip_groups_of("b")) == 2
+    assert find_collisions(loaded, policy) == []
+    # When 4 of 32 clips (12.5% >= 10%) collide, the pair IS flagged as close.
+    embs_bad = [with_cos(_unit(0.85 * b + 0.52 * mic_dirs[0]), 0.78) for _ in range(16)]
+    for i in range(4):
+        embs_bad[i] = with_cos(a, 0.80)
+    store.enroll("b", Role.ADULT, embs_bad, add=False)
+    store.enroll("b", Role.ADULT, [with_cos(_unit(0.85 * b + 0.52 * mic_dirs[1]), 0.78) for _ in range(16)], add=True)
+    cols = find_collisions(store, policy)
+    assert len(cols) == 1 and cols[0].kind == "close"
+
+
+def test_non_close_ambiguous_pair_reports_between_voices():
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0, 0.0, 0.0])])
+    store.enroll("kid", Role.CHILD, [np.array([0.0, 1.0, 0.0, 0.0])])
+    p = VoicePicker(embed, store, {"alex": "room-alex", "kid": "room-kid"}, "room-someone",
+                    policy=Policy(threshold=0.4, margin=0.05))
+    x = np.zeros(32000, "<i2")
+    x[:4] = np.array([0.65, 0.63, 0.42, 0.0]) * 8000
+    assert picks(p, x.tobytes()) == ["room-someone"]
+    assert p.known_by.why == "between_two" and set(p.known_by.between) == {"alex", "kid"}
+
+
+def test_unrelated_low_self_consistency_voice_not_flagged_indistinguishable():
+    """Two voices whose cross scores stay well below threshold with 0% confusion are not indistinguishable."""
+    from onmysayso_voice.speakerid.policy import _unit, find_collisions
+
+    # Orthogonal-ish weak-consistency voice vs another voice: cross scores ~0.20 (< threshold 0.5), 0 confused clips.
+    a = _unit(np.array([1.0, 0.0, 0.0, 0.0]))
+    b1 = _unit(np.array([0.20, 0.98, 0.0, 0.0]))
+    b2 = _unit(np.array([0.20, 0.0, 0.98, 0.0]))
+    b3 = _unit(np.array([0.20, 0.0, 0.0, 0.98]))
+    store = ProfileStore()
+    store.enroll("alpha", Role.ADULT, [a, a, a])
+    store.enroll("beta", Role.ADULT, [b1, b2, b3])
+    policy = Policy(threshold=0.5, margin=0.05)
+    assert find_collisions(store, policy) == []

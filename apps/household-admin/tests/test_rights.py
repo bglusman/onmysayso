@@ -123,3 +123,12 @@ def test_what_the_page_sets_for_unknown_voices_is_what_they_get(home: Home, page
     assert (Cap.DEVICE_CONTROL in core_says(home, "Unknown", "kitchen-speaker")) is (may != "restricted")
     row = next(u for u in page.op("people.list")["result"]["unknown"] if u["satellite"] == "kitchen-speaker")
     assert row["may"] == may and (CAPS["DEVICE_CONTROL"][0] in row["rights"]) is (may != "restricted")
+
+
+def test_people_list_reports_close_voices_from_live(home: Home, page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(home.live, "close_voices", lambda: {"kitchen-speaker": {"maya": ["ida"], "ida": ["maya"]}})
+    people = {p["name"]: p for p in page.op("people.list")["result"]["people"]}
+    assert people["Maya"]["close_to"] == ["Ida"]
+    assert people["Ida"]["close_to"] == ["Maya"]
+    assert people["Jonas"]["close_to"] == []
+    assert people["Theo"]["close_to"] == []

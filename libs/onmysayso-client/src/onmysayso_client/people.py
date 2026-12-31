@@ -16,7 +16,7 @@ from onmysayso_client.settings import ConfigError, flag, number
 from onmysayso_voice.speakerid.embedders import MODELS, load_embedder
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, SavedVoices, VoicePicker, learn
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, changing
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceCollision, changing, collisions_for, find_collisions
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 from onmysayso_voice.transport import Brain, Speaker
 
@@ -127,13 +127,10 @@ def unknown_ceiling_setting(section: dict[str, Any], errors: list[str]) -> Tier:
 
 
 def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Mapping[str, Role] | None, *,
-                  recognized: bool) -> Tier:
+                  recognized: bool, between: Iterable[str] = ()) -> Tier:
     """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
-    somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's."""
-    names = [n for n, a in (*people.accounts.items(), *people.newcomers.items()) if a == account]
-    if not recognized or not names:
-        return unknown_ceiling
-
+    somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's. When ``between`` names
+    voices the turn sits between, the ceiling never exceeds the lowest of them."""
     def of(name: str) -> Tier:
         if name in people.children:
             return Tier.RESTRICTED
@@ -142,7 +139,11 @@ def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Ma
         # an enrolled voice the profiles do not say otherwise about is an adult's; a newcomer not yet learnt is nobody's
         return Tier.ADULT if name in people.accounts else Tier.RESTRICTED
 
-    return min(of(n) for n in names)  # voices that share an account are told no more than the least of them
+    names = [n for n, a in (*people.accounts.items(), *people.newcomers.items()) if a == account]
+    ceiling = unknown_ceiling if (not recognized or not names) else min(of(n) for n in names)
+    if between:
+        ceiling = min(ceiling, *(of(n) for n in between))
+    return ceiling
 
 
 def people_speakers(people: People, unknown_ceiling: Tier, base_accounts: Iterable[str],
@@ -224,19 +225,32 @@ def read(path: Path) -> np.ndarray:
 
 def learn_voice(people: People, name: str, role: str, files: list[Path]) -> str:
     new = ProfileStore()
+    hits: list[VoiceCollision] = []
     try:
         seconds = learn(new, name, Role(role), [read(f) for f in files], _embedder(people.model))
         with changing(people.profiles) as store:  # a satellite may be running and learning voices, too
             store.replace(name, new)
+            hits = collisions_for(store, name, Policy(threshold=people.threshold, margin=people.margin))
     except (OSError, ValueError, KeyError) as e:
         raise ConfigError(f"cannot learn this voice: {e}") from e
-    return f"learned {name!r} ({role}) from {seconds:.0f} s of speech" + ("" if seconds >= 30 else ": 30 s or more works much better")
+    note = ""
+    if hits:
+        parts = []
+        for c in hits:
+            other = c.b if c.a == name else c.a
+            parts.append(f"{other} (cannot be told apart)" if c.kind == "indistinguishable" else other)
+        note = f"; sounds close to {', '.join(parts)} — when I'm not sure, I'll ask who it is"
+    return f"learned {name!r} ({role}) from {seconds:.0f} s of speech" + ("" if seconds >= 30 else ": 30 s or more works much better") + note
 
 
 def who(people: People, files: list[Path]) -> list[str]:
     embed, store = _embedder(people.model), _store(people.profiles)
+    policy = Policy(threshold=people.threshold, margin=people.margin)
     out = []
     for f in files:
         scores = sorted(store.scores(embed(read(f))).items(), key=lambda kv: -kv[1])
         out.append(f"{f.name}: " + ", ".join(f"{n} {s:.2f}" for n, s in scores))
+    for c in find_collisions(store, policy):
+        label = "cannot be told apart" if c.kind == "indistinguishable" else "sound close"
+        out.append(f"note: voices {c.a} and {c.b} {label} ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused at threshold {policy.threshold:g})")
     return out
