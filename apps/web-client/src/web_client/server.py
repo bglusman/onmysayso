@@ -720,6 +720,7 @@ async def http(scope: Scope, send: Send, *, receive: Receive | None = None, brai
                     msg = await receive()
                     if msg.get("type") == "http.disconnect":
                         return True
+                    await asyncio.sleep(0)  # whoever answers at once must not keep the sound from being sent
 
             if receive is not None:
                 disc_task = asyncio.create_task(_wait_disconnect())

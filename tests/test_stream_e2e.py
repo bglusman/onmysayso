@@ -312,7 +312,13 @@ async def test_web_client_asgi_streams_tone_and_blocks_bad_or_revoked_tokens() -
         sent: list[dict[str, Any]] = []
         scope = {"type": "http", "method": "GET", "path": path, "query_string": query, "headers": []}
 
+        asked = 0
+
         async def receive() -> dict[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked > 1:  # as a real server: after the request it answers again only when the listener has gone
+                await asyncio.Event().wait()
             return {"type": "http.request", "body": b""}
 
         async def send(ev: dict[str, Any]) -> None:
@@ -372,14 +378,14 @@ def test_a_long_stream_is_not_decoded_ahead_and_a_pause_keeps_the_place() -> Non
 
 @in_a_loop
 async def test_a_device_that_fetches_the_sound_itself_reports_how_long_it_has_played() -> None:
-    brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "kitchen-voice", "T"), "tok")
+    brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "kitchen-voice", "T", stream_url="http://192.0.2.10:8765"), "tok")  # an address the device can reach
     told: list[str] = []
     brain.set_stream_url_handlers(lambda _i, url, *_a: told.append(url), lambda _i, action, _v: told.append(action))
     client = brain._client_for("rina")
     said: list[tuple[str, float | None]] = []
     client.report_stream_state = lambda _i, state, pos=None, _v=None, _d=None: said.append((state, pos))  # type: ignore[method-assign]
     assert client._dispatch_server_msg({"type": "stream.play", "stream_id": "st-1", "url": "/stream/" + "a" * 32, "kind": "audiobook", "title": "B"})
-    assert told == ["http://127.0.0.1:1/stream/" + "a" * 32] and said == []  # not before the device says so
+    assert told == ["http://192.0.2.10:8765/stream/" + "a" * 32] and said == []  # not before the device says so
     brain.stream_url_state("ended")  # it was idle before
     brain.stream_url_state("playing")
     await asyncio.sleep(0.2)
