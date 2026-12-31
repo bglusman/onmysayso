@@ -424,10 +424,9 @@ class PolicyDispatcher:
 
     def _make_delegate(self, *, current: str, current_facts: Any, current_plain: PlainDict,
                        allowed: frozenset[str], depth: int, active: frozenset[str],
-                       guard_tripped: list[str] | None = None) -> DelegateFn:
+                       guard_tripped: list[str]) -> DelegateFn:
         def trip(reason: str) -> None:
-            if guard_tripped is not None:
-                guard_tripped.append(reason)
+            guard_tripped.append(reason)
 
         def overridden(override: PlainDict, schema: Mapping[str, FieldSpec]) -> PlainDict:
             # Lua cannot hold nil in a table: a left-out nullable fact keeps its current value; `null` clears it.
@@ -458,8 +457,13 @@ class PolicyDispatcher:
                                                  else overridden(override, schema.in_fields)))
                 res = self._decide_checked(target, sub_typed, depth=depth + 1, active=active | {target})
             except _BuiltinError as exc:
+                trip("builtin_error")
                 if override is not None and isinstance(exc.cause, (ValueError, TypeError)):
                     raise exc.cause from exc
+                raise
+            except Exception as exc:
+                if not guard_tripped:
+                    trip(f"delegate_error:{type(exc).__name__}")
                 raise
             if res.status is DecisionStatus.NEEDS_CONFIRMATION:
                 return {"status": res.status.value, **({"confirmation_reason": res.confirmation_reason}

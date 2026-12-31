@@ -67,8 +67,8 @@ input where the interesting case really occurs, so the statement is not vacuous.
 ## What only the vectors test
 
 That core-py implements the model is tested on the vectors, not proved. The in-process runner calls the real `decide_turn`,
-`GatewayRegistry`, `offered_tools`, `dispatch_tool`, `may_use_hosted`, `HomeTool`, `resolve_access`, `ZoneRouter` and
-`run_program` and `PolicyDispatcher` with stub tool bodies; `spec_adapter.py` copies no rule. `test_spec_seeded_defects.py` breaks one permission at
+`GatewayRegistry`, `offered_tools`, `dispatch_tool`, `may_use_hosted`, `HomeTool`, `resolve_access`, `ZoneRouter`,
+`run_program` and `PolicyDispatcher` (`PolicyDispatcher` uses stubbed decision/engine callbacks rather than tool bodies); `spec_adapter.py` copies no rule. `test_spec_seeded_defects.py` breaks one permission at
 a time in a copy of the sources and requires a named vector to fail.
 
 | kind (count) | input | expected | run against |

@@ -6,9 +6,10 @@
 //   1. Single-step guard semantics: EvalDelegateTarget takes childResult rather
 //      than recursively evaluating a policy graph.
 //   2. Sticky guard enforcement: Python records a guard_tripped flag inside
-//      PolicyDispatcher._make_delegate so even if a script catches delegate()
-//      ValueError/TypeError (e.g. Lua pcall), _decide_checked still fails closed
-//      to FallbackOf(current).
+//      PolicyDispatcher._make_delegate for every guard or delegate error
+//      (including invalid overrides and builtin errors), so even if a script
+//      catches and suppresses an exception (e.g. Lua pcall), _decide_checked
+//      still fails closed to FallbackOf(current).
 //   3. Direct vs. nested builtin errors: PolicyDispatcher._make_delegate wraps
 //      un-overridden builtin calls with _run_builtin_propagating, and only
 //      unwraps (ValueError, TypeError) when override is not None; a nested
@@ -229,6 +230,10 @@ module PolicyDelegation {
 
   // Non-vacuity witnesses (matches spec/README.md convention).
   lemma Witness_PolicyDelegation()
+    ensures EvalDelegateTarget(HostedAllowed, OpenQuestion, {OpenQuestion}, 0, 0, {HostedAllowed}, Decided("ok", false)) == FallbackOf(HostedAllowed)
+    ensures EvalDelegateTarget(HostedAllowed, TurnAccess, {}, 0, 1, {HostedAllowed}, Decided("ok", false)) == FallbackOf(HostedAllowed)
+    ensures EvalDelegateTarget(HostedAllowed, HostedAllowed, {HostedAllowed}, 0, 1, {HostedAllowed}, Decided("ok", false)) == FallbackOf(HostedAllowed)
+    ensures FallbackOf(HostedAllowed).Decided? && FallbackOf(HostedAllowed).isMostRestrictive
     ensures EvalScript(HostedAllowed, {}, 0, 0, {HostedAllowed}, DelegateBuiltin(true, false, false, true, false, false, "allowed:true", false)) == FallbackOf(HostedAllowed)
     ensures EvalScript(ModelRoute, {}, 0, 1, {ModelRoute}, DelegateBuiltin(true, true, false, true, true, false, "local_only:not_kept", true)) == PropagatedBuiltinError
     ensures EvalScript(ModelRoute, {}, 0, 1, {ModelRoute}, DelegateBuiltin(true, true, false, true, true, true, "local_only:not_kept", true)) == FallbackOf(ModelRoute)
