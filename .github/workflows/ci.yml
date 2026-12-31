@@ -17,6 +17,7 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   UV_VERSION: "0.14.0"
+  PYTEST_PARTS: "8"
   # gitleaks: latest release as of 2026-12-08 (v8.30.1, 2026-03-21); sha256 from its checksums.txt.
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # linux_x64
@@ -26,20 +27,111 @@ env:
   DAFNY_LINUX_X64_SHA256: "a46a9ff7cdd720f7955854c78e95df13f4cfe6b80691b05f8654fe19e8267179"  # dafny-4.11.0-x64-ubuntu-22.04.zip
 
 jobs:
-  # One gate: CI runs ./scripts/check, the same script people run on their own machine. Tests that need models, microphones, GPUs or the
-  # network skip without them. Only the push-to-main guard is CI-only.
-  check:
-    needs: admin-browser
-    if: ${{ !cancelled() }}  # a skipped job would count as passed: it runs, and fails at its first step
+  # All CI checks run ./scripts/check (with --part). Tests that need models, microphones, GPUs or the
+  # network skip without them. Only the push-to-main guard and the count/result gate are CI-only.
+
+  # Cheap checks first, in their own job, so formatting, lint, typing, privacy or commit mistakes fail in ~1-2 minutes.
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      pull-requests: read  # for the push-to-main guard
+    timeout-minutes: 10
     steps:
-      - name: The admin page in a browser has to pass
-        if: needs.admin-browser.result != 'success'
-        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gl.tgz" | sha256sum -c -
+          tar xzf gl.tgz gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # The privacy scan runs without a list of household names: there is none to share with a public repository or a fork. Everything else
+      # it looks for is checked. On your own machine, keep a .privacy-names file (CONTRIBUTING.md).
+      - name: ./scripts/check --part checks (with the commit messages and commits of the pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/check --part checks --range "$BASE..$HEAD"
+      - name: ./scripts/check --part checks
+        if: github.event_name != 'pull_request'
+        env:
+          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
+        run: ./scripts/check --part checks
+
+  # Full pytest collection count so the closing `check` job proves the shards ran every single collected test.
+  pytest-count:
+    name: pytest count
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      counts: ${{ steps.count.outputs.counts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      - id: count
+        run: |
+          ./scripts/check --part pytest-count --counts-out "$RUNNER_TEMP/full.json"
+          printf 'counts=%s\n' "$(cat "$RUNNER_TEMP/full.json")" >> "$GITHUB_OUTPUT"
+
+  pytest-1:
+    name: pytest (1/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "1/8" }
+
+  pytest-2:
+    name: pytest (2/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "2/8" }
+
+  pytest-3:
+    name: pytest (3/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "3/8" }
+
+  pytest-4:
+    name: pytest (4/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "4/8" }
+
+  pytest-5:
+    name: pytest (5/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "5/8" }
+
+  pytest-6:
+    name: pytest (6/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "6/8" }
+
+  pytest-7:
+    name: pytest (7/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "7/8" }
+
+  pytest-8:
+    name: pytest (8/8)
+    uses: ./.github/workflows/pytest-part.yml
+    with: { part: "8/8" }
+
+  core:
+    name: core-py tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -53,13 +145,26 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
-      - name: Install gitleaks (pinned, checksum-verified)
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSLo gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  gl.tgz" | sha256sum -c -
-          tar xzf gl.tgz gitleaks
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: ./scripts/check --part core
+
+  rest:
+    name: conformance, sim, dafny, latency
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
       - name: Install Dafny (pinned, checksum-verified)
         run: |
           cd "$RUNNER_TEMP"
@@ -69,25 +174,7 @@ jobs:
           unzip -q dafny-dl/dafny.zip -d dafny-dl
           echo "$RUNNER_TEMP/dafny-dl/dafny" >> "$GITHUB_PATH"
           echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
-      # The privacy scan runs without a list of household names: there is none to share with a public repository or a fork. Everything else
-      # it looks for is checked. On your own machine, keep a .privacy-names file (CONTRIBUTING.md).
-      - name: ./scripts/check (with the commit messages and commits of the pull request)
-        if: github.event_name == 'pull_request'
-        env:
-          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: ./scripts/check --range "$BASE..$HEAD"
-      - name: ./scripts/check
-        if: github.event_name != 'pull_request'
-        env:
-          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
-        run: ./scripts/check
-      - name: Direct push to main detection
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m checks.main_push_guard "${{ github.sha }}" "${{ github.event.before }}"
+      - run: ./scripts/check --part rest
 
   # The admin page, used from start to end in a real browser against the real server (apps/household-admin/tests/browser): core flows (marked
   # `everywhere`) in Chromium, Firefox and WebKit, and the full screen-and-sheet axe-core and keyboard sweep in Chromium. On GitHub's own Ubuntu,
@@ -121,6 +208,73 @@ jobs:
           name: admin-browser-traces-${{ strategy.job-index }}
           path: traces/
           retention-days: 7
+
+  # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
+  check:
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read  # for the push-to-main guard
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every required job succeeded
+        env:
+          R_checks: ${{ needs.checks.result }}
+          R_pytest_count: ${{ needs.pytest-count.result }}
+          R_pytest_1: ${{ needs.pytest-1.result }}
+          R_pytest_2: ${{ needs.pytest-2.result }}
+          R_pytest_3: ${{ needs.pytest-3.result }}
+          R_pytest_4: ${{ needs.pytest-4.result }}
+          R_pytest_5: ${{ needs.pytest-5.result }}
+          R_pytest_6: ${{ needs.pytest-6.result }}
+          R_pytest_7: ${{ needs.pytest-7.result }}
+          R_pytest_8: ${{ needs.pytest-8.result }}
+          R_core: ${{ needs.core.result }}
+          R_rest: ${{ needs.rest.result }}
+          R_admin_browser: ${{ needs.admin-browser.result }}
+        run: |
+          python3 -c '
+          import json, os, subprocess, sys
+          results = {k[2:].replace("_", "-"): v for k, v in os.environ.items() if k.startswith("R_")}
+          expected = ",".join(sorted(results))
+          sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "check-needs", "--expected", expected, "--results", json.dumps(results)]))
+          '
+      - name: Every collected pytest test ran
+        env:
+          PYTEST_PARTS: ${{ env.PYTEST_PARTS }}
+          COUNT_FULL: ${{ needs.pytest-count.outputs.counts }}
+          COUNT_PART_1: ${{ needs.pytest-1.outputs.counts }}
+          COUNT_PART_2: ${{ needs.pytest-2.outputs.counts }}
+          COUNT_PART_3: ${{ needs.pytest-3.outputs.counts }}
+          COUNT_PART_4: ${{ needs.pytest-4.outputs.counts }}
+          COUNT_PART_5: ${{ needs.pytest-5.outputs.counts }}
+          COUNT_PART_6: ${{ needs.pytest-6.outputs.counts }}
+          COUNT_PART_7: ${{ needs.pytest-7.outputs.counts }}
+          COUNT_PART_8: ${{ needs.pytest-8.outputs.counts }}
+        run: |
+          python3 -c '
+          import os, pathlib, subprocess, sys
+          n = int(os.environ["PYTEST_PARTS"])
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"]) / "pytest-counts"
+          tmp.mkdir(parents=True, exist_ok=True)
+          (tmp / "full.json").write_text(os.environ["COUNT_FULL"], encoding="utf-8")
+          parts = []
+          for i in range(1, n + 1):
+              p = tmp / f"part-{i}.json"
+              p.write_text(os.environ[f"COUNT_PART_{i}"], encoding="utf-8")
+              parts.append(str(p))
+          sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
+          '
+      - name: Direct push to main detection
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m checks.main_push_guard "${{ github.sha }}" "${{ github.event.before }}"
 
   # Each lib's tests, standalone: a sparse clone holding only the lib and its deps (docs/STRUCTURE.md), so a lib
   # that secretly depends on root-level code fails here. Path filter: `libs` lists only the libs a PR touches,
