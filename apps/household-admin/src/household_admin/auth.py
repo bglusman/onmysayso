@@ -26,6 +26,7 @@ from household_admin.store import Refused, not_found
 
 SCRYPT = {"n": 2**15, "r": 8, "p": 1}
 SESSION_S, IDLE_S = 12 * 3600, 2 * 3600
+SETUP_CODE_TTL_S = 3600  # one-time pairing code expires after one hour
 SHORTEST = 10
 FREE_TRIES, WAIT_S = 5, 10.0
 KNOWN_BROWSERS = 20
@@ -35,7 +36,7 @@ CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # nothing that looks like some
 
 
 def one_time_code() -> str:
-    return "-".join("".join(secrets.choice(CODE_LETTERS) for _ in range(4)) for _ in range(2))
+    return "-".join("".join(secrets.choice(CODE_LETTERS) for _ in range(4)) for _ in range(4))
 
 
 def plain_code(code: str) -> str:
@@ -49,6 +50,7 @@ class Session:
     made: float
     used: float
     password: str = ""  # which password it was opened with: another one ends it
+    secure: bool = False  # True when created over HTTPS; never accepted over plain HTTP
 
 
 class Tries:
@@ -94,7 +96,13 @@ class Auth:
         self._stamp: tuple[int, int, int] | None = None
         self._last: dict[str, Any] = {"tokens": []}
         self._setup_wrong = 0
-        self.setup_code = "" if self.is_set_up else one_time_code()
+        self._code_path = private_dir(folder) / "setup-code"
+        self._code_at_path = private_dir(folder) / "setup-code.at"
+        if self.is_set_up:
+            self.setup_code = ""
+            self._clear_code()
+        else:
+            self._ensure_code()
 
     @property
     def _data(self) -> dict[str, Any]:
@@ -119,9 +127,82 @@ class Auth:
                 self._stamp, self._last = stamp, data
             return self._last
 
+    def _clear_code(self) -> None:
+        self._code_path.unlink(missing_ok=True)
+        self._code_at_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _read_code_and_age(folder: Path, now: float) -> tuple[str, bool]:
+        """Return ``(code, expired)`` from ``setup-code`` and ``setup-code.at``."""
+        code_path = folder / "setup-code"
+        at_path = folder / "setup-code.at"
+        try:
+            code = code_path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return "", False
+        if not code:
+            return "", False
+        try:
+            made = float(at_path.read_text(encoding="utf-8").strip())
+        except (FileNotFoundError, ValueError):
+            made = code_path.stat().st_mtime
+        return code, (now - made) >= SETUP_CODE_TTL_S
+
+    def _write_code(self, code: str, now: float) -> None:
+        write_atomic(self._code_path, code + "\n", mode=0o600)
+        write_atomic(self._code_at_path, f"{now}\n", mode=0o600)
+        self.setup_code = code
+
+    def _ensure_code(self) -> str:
+        """Keep a valid existing code on disk so a second program (e.g. mcp) never overwrites it."""
+        with self._lock, (self._path.parent / "access.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            now = self._clock()
+            code, expired = self._read_code_and_age(self._path.parent, now)
+            if code and not expired:
+                self.setup_code = code
+                return code
+            fresh = one_time_code()
+            self._write_code(fresh, now)
+            return fresh
+
     @staticmethod
     def reset(folder: Path) -> None:
         (folder / "access.json").unlink(missing_ok=True)
+        (folder / "setup-code").unlink(missing_ok=True)
+        (folder / "setup-code.at").unlink(missing_ok=True)
+
+    @staticmethod
+    def has_password(folder: Path) -> bool:
+        try:
+            data = json.loads((folder / "access.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except (ValueError, OSError) as exc:
+            raise Refused(f"{folder / 'access.json'} is damaged. Repair it, or start with --reset-password.", code="damaged_access", status=503) from exc
+        return isinstance(data, dict) and "password" in data
+
+    @staticmethod
+    def read_setup_code(folder: Path, *, clock: Callable[[], float] = time.time) -> str:
+        code, expired = Auth._read_code_and_age(folder, clock())
+        return "" if expired else code
+
+    @staticmethod
+    def is_setup_code_expired(folder: Path, *, clock: Callable[[], float] = time.time) -> bool:
+        code, expired = Auth._read_code_and_age(folder, clock())
+        return bool(code and expired)
+
+    @staticmethod
+    def rotate_setup_code(folder: Path, *, clock: Callable[[], float] = time.time) -> str:
+        """Explicitly create a new one-time code in the 0600 file (never printed by Auth)."""
+        folder = private_dir(folder)
+        with (folder / "access.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            code = one_time_code()
+            now = clock()
+            write_atomic(folder / "setup-code", code + "\n", mode=0o600)
+            write_atomic(folder / "setup-code.at", f"{now}\n", mode=0o600)
+            return code
 
     @property
     def is_set_up(self) -> bool:
@@ -156,26 +237,32 @@ class Auth:
         p = self._data["password"]
         return hmac.compare_digest(self._hash(password[:200], base64.b64decode(p["salt"])), base64.b64decode(p["hash"]))
 
-    def set_up(self, code: str, password: str, address: str) -> tuple[str, Session]:
+    def set_up(self, code: str, password: str, address: str, *, secure: bool = False) -> tuple[str, Session]:
         with self._lock:
             if self.is_set_up:
                 raise Refused("There is a password already. Sign in with it.", code="set_up_already", status=409)
-            if not self.setup_code:  # the password was reset by another program while this one runs
-                self._new_code("The password was reset.")
-            self.code_tries.begin(address)
+            now = self._clock()
+            disk_code, expired = self._read_code_and_age(self._path.parent, now)
+            if disk_code:
+                self.setup_code = disk_code
+            elif not self.setup_code:  # the password was reset by another program while this one runs
+                self._new_code()
+                expired = False
+            if expired:
+                raise Refused("This one-time code has expired. Run the code command with --new to make a new one.", code="code_expired", status=403)
+            # Check the code before throttling so strangers exhausting wrong guesses can never block the owner.
             if not hmac.compare_digest(plain_code(code).encode(), plain_code(self.setup_code).encode()):
+                self.code_tries.begin(address)
                 self._setup_wrong += 1
-                if self._setup_wrong >= FREE_TRIES:
-                    self._new_code("Too many wrong codes.")
-                raise Refused("That is not the code. It is in the terminal where this program runs.", code="wrong_code", status=403)
-            self.code_tries.right(address)
+                raise Refused("That is not the code. Open the one-time code on the computer it runs on.", code="wrong_code", status=403)
             self._set(password, first=True)
             self.setup_code = ""
-            return self._begin()
+            self._clear_code()
+            return self._begin(secure=secure)
 
-    def _new_code(self, why: str) -> None:
-        self.setup_code, self._setup_wrong = one_time_code(), 0
-        print(f"\n{why} The new one-time code is {self.setup_code}\n", flush=True)
+    def _new_code(self) -> None:
+        self._setup_wrong = 0
+        self._write_code(one_time_code(), self._clock())
 
     def knows(self, mark: str) -> bool:
         """Whether a browser was signed in here before. That opens nothing: it only gives it tries of its own."""
@@ -191,7 +278,7 @@ class Auth:
             data["browsers"] = [*(known if isinstance(known, list) else []), hashlib.sha256(mark.encode()).hexdigest()][-KNOWN_BROWSERS:]
         return mark
 
-    def sign_in(self, password: str, address: str, mark: str = "") -> tuple[str, Session]:
+    def sign_in(self, password: str, address: str, mark: str = "", *, secure: bool = False) -> tuple[str, Session]:
         if not self.is_set_up:
             raise Refused("Set a password first.", code="set_up_first", status=403)
         own = self.knows(mark)
@@ -201,7 +288,7 @@ class Auth:
             raise Refused("That password is not right.", code="wrong_password", status=403)
         self.tries.right(who, own=own)
         with self._lock:
-            return self._begin()
+            return self._begin(secure=secure)
 
     def change_password(self, old: str, new: str, caller: Caller) -> None:
         self.tries.begin(f"change:{caller.id}", own=True)
@@ -221,11 +308,11 @@ class Auth:
         """Tells one password from another, without saying anything about it."""
         return hashlib.sha256(str(self._data.get("password", {}).get("hash", "")).encode()).hexdigest()
 
-    def _begin(self) -> tuple[str, Session]:
+    def _begin(self, *, secure: bool = False) -> tuple[str, Session]:
         now = self._clock()
         self._sessions = {k: s for k, s in self._sessions.items() if self._alive(s, now)}
         key = secrets.token_urlsafe(32)
-        session = Session(Caller("page:" + secrets.token_hex(6), "you, on the page", owner=True), secrets.token_urlsafe(24), now, now, self._which())
+        session = Session(Caller("page:" + secrets.token_hex(6), "you, on the page", owner=True), secrets.token_urlsafe(24), now, now, self._which(), secure=secure)
         self._sessions[hashlib.sha256(key.encode()).hexdigest()] = session
         return key, session
 
@@ -233,9 +320,11 @@ class Auth:
     def _alive(s: Session, now: float) -> bool:
         return now - s.made < SESSION_S and now - s.used < IDLE_S
 
-    def session(self, key: str, *, touch: bool = True) -> Session | None:
+    def session(self, key: str, *, touch: bool = True, secure: bool) -> Session | None:
         s = self._sessions.get(hashlib.sha256(key.encode()).hexdigest()) if key else None
         if s is None or not self._alive(s, self._clock()) or not self.is_set_up or s.password != self._which():
+            return None
+        if s.secure and not secure:
             return None
         if touch:
             s.used = self._clock()

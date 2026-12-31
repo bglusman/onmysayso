@@ -71,6 +71,7 @@ def test_every_screen(houses: Callable[..., House], visit: Visit, size: tuple[in
     house.elsewhere("settings.set_basics", longest_wait_s=21)  # so that there is a history
     for path in SCREENS:
         me.go(path).page.evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+        expect(me.page.locator(".draft-banner")).to_be_visible()  # it is on every screen, and part of what is looked at here
         sideways = me.page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
         wrong[path] = [*found_by_axe(me, axe), *walk(me), *(f"too small: {t}" for t in me.page.evaluate(SMALL)), *(["it scrolls sideways"] if sideways > 0 else [])]
     assert {k: v for k, v in wrong.items() if v} == {}
@@ -91,7 +92,11 @@ def test_long_words_in_wide_letters_push_nothing_sideways(houses: Callable[..., 
     house.elsewhere("people.add", name=long, role="adult", satellites=["kitchen-speaker"])
     me = visit(house.address, size=size, has_touch=False, is_mobile=False)
     me.context.add_init_script(f"{WIDE} localStorage.setItem('sayso-density', '{look}')")
-    me.come("/")
+    first = visit(houses().address, size=size, has_touch=False, is_mobile=False)
+    first.context.add_init_script(WIDE)
+    expect(first.come("/").page.locator("main code")).to_be_visible()
+    wrong["before the code"] = first.page.evaluate(TOO_WIDE)
+    me.come(f"/#code={house.auth.setup_code}")
     expect(me.page.locator("form")).to_be_visible()
     wrong["the door"] = me.page.evaluate(TOO_WIDE)
     me.come("/", house.key())
@@ -130,6 +135,9 @@ def test_every_sheet(houses: Callable[..., House], visit: Visit, size: tuple[int
 def test_the_door_and_a_new_device(house: House, visit: Visit) -> None:
     axe = Axe()
     me = visit(house.address).come("/")
+    expect(me.page.get_by_role("heading", name="Open the one-time code on the computer it runs on")).to_be_visible()
+    assert found_by_axe(me, axe) == []  # there is nothing to press yet
+    me.come(f"/#code={house.auth.setup_code}")
     expect(me.page.locator("form")).to_be_visible()
     assert found_by_axe(me, axe) == [] and walk(me) == []
     house.key()

@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import stat
+import subprocess
 import time
 import tomllib
 from collections.abc import Callable, Iterable
@@ -27,10 +30,17 @@ from onmysayso_tools.skill_spec import Skill
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map
 
 from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
+from household_admin.files import read_json
 from household_admin.store import Refused, Workspace, not_found, satellite_config
 from household_admin.words import host_of, satellite_name
 
 TIMEOUT_S = 2.0
+APPLY_COMMAND = "sudo onmysayso-admin-apply"
+REFRESH_COMMAND = "sudo onmysayso-admin-apply --refresh-page"
+CORE_UNIT = "onmysayso-core.service"
+STAMP_FILE = ".onmysayso-stamp.json"
+DEFAULT_CONFIG_DIR = "/etc/onmysayso"
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 MOST_READ = 20_000_000  # bytes of the record that are read for one look
 PRIVATE = {"private": True, "satellite": "", "person": "", "heard": "", "reply": "", "did": "", "why": "", "skill": "", "outcome": "", "ms": None}
 GAPS = {
@@ -71,6 +81,7 @@ class Live(Protocol):
     def mute(self, device_id: str, *, muted: bool) -> None: ...
     def stored(self) -> list[dict[str, Any]]: ...
     def restart(self) -> bool: ...
+    def apply_status(self) -> dict[str, Any]: ...
     def beat(self) -> str: ...
     def voices(self) -> dict[str, list[str]]: ...
     def close_voices(self) -> dict[str, dict[str, list[str]]]: ...
@@ -90,8 +101,19 @@ def device_view(name: str, entity: str, domain: str, *, offered: bool, shown: bo
 class RealLive:
     demo = False
 
-    def __init__(self, ws: Workspace, *, core: tuple[str, int], probes: Probes | None = None, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        ws: Workspace,
+        *,
+        core: tuple[str, int],
+        probes: Probes | None = None,
+        clock: Callable[[], float] = time.time,
+        core_start: Callable[[], tuple[str, int] | None] | None = None,
+        config_dir: str = DEFAULT_CONFIG_DIR,
+    ) -> None:
         self._ws, self._core, self._probes, self._clock = ws, core, probes or LocalProbes(), clock
+        self._core_start_fn = core_start
+        self._config_dir = config_dir
         self._devices: dict[str, Any] = {"known": False, "devices": [], "says": "Home Assistant has not been asked yet."}
         self._services: tuple[float, str, list[dict[str, Any]]] = (0.0, "", [])
 
@@ -105,8 +127,10 @@ class RealLive:
 
     def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """All that can be known from here is when a satellite last wrote something into the record of requests."""
+        if (records := self._records()) is None:
+            return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": ""} for i in ids}
         last: dict[str, float] = {}
-        for turn in self._turns():
+        for turn in self._turns(records):
             device = str(turn.get("device_id") or "")
             last[device] = max(last.get(device, 0.0), _when(turn))
         return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": ""} for i in ids}
@@ -117,7 +141,10 @@ class RealLive:
             people = satellite_config(tomllib.loads(text)).people if text is not None else None
         except ValueError:
             return None
-        return people.profiles if people is not None and people.profiles.is_file() else None
+        try:
+            return people.profiles if people is not None and people.profiles.is_file() else None
+        except PermissionError:
+            return None
 
     def voices(self) -> dict[str, list[str]]:
         """The names of the voices each satellite knows, for the voice files that are on this computer."""
@@ -240,9 +267,10 @@ class RealLive:
         except PermissionError:
             return None
 
-    def _turns(self) -> list[dict[str, Any]]:
+    def _turns(self, records: list[Path] | None = None) -> list[dict[str, Any]]:
         left, out = MOST_READ, list[dict[str, Any]]()
-        for path in self._records() or ():
+        files = self._records() if records is None else records
+        for path in files or ():
             if left <= 0:
                 break
             try:
@@ -264,12 +292,12 @@ class RealLive:
 
     def activity(self) -> tuple[list[dict[str, Any]], str]:
         cfg = self._ws.config()
-        if self._records() is None:
+        if (files := self._records()) is None:
             return [], NOT_VISIBLE
         if not cfg.debug.save_requests:
             says = "The record of requests is off, so there is nothing to show. You can switch it on under Privacy."
-            return [_shown(t) for t in self._turns()], says
-        return [_shown(t) for t in self._turns()], ""
+            return [_shown(t) for t in self._turns(files)], says
+        return [_shown(t) for t in self._turns(files)], ""
 
     def delete_activity(self) -> int:
         if (files := self._records()) is None:
@@ -313,6 +341,170 @@ class RealLive:
 
     def restart(self) -> bool:
         return False
+
+    def _core_start(self) -> tuple[str, int] | None:
+        if self._core_start_fn is not None:
+            return self._core_start_fn()
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+            proc = subprocess.run(
+                ["systemctl", "show", CORE_UNIT, "--property=ActiveState", "--property=ActiveEnterTimestampMonotonic"],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if not boot_id or proc.returncode != 0:
+            return None
+        props = {k: v for line in proc.stdout.splitlines() if "=" in line for k, _, v in (line.partition("="),)}
+        raw_mono = props.get("ActiveEnterTimestampMonotonic", "").strip()
+        if props.get("ActiveState") != "active" or not raw_mono.isdigit() or int(raw_mono) <= 0:
+            return None
+        return boot_id, int(raw_mono)
+
+    def _read_stamp(self) -> dict[str, Any] | None:
+        path = Path(self._config_dir) / STAMP_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        keys = ("digest", "household_sha", "policies_sha", "satellites_sha", "secrets_sha", "page_secrets_sha")
+        if not all(isinstance(data.get(k), str) and _HEX64.fullmatch(data[k]) for k in keys):
+            return None
+        want = hashlib.sha256(f"{data['household_sha']}\n{data['policies_sha']}\n{data['satellites_sha']}\n{data['secrets_sha']}".encode()).hexdigest()
+        if data["digest"] != want:
+            return None
+        return data
+
+    def _draft_hashes(self) -> tuple[str, str, str, str] | None:
+        try:
+            hh = json.loads(self._ws.household_path.read_text(encoding="utf-8"))
+            if not isinstance(hh, dict):
+                return None
+            pol = hh.get("policy")
+            if isinstance(pol, dict) and isinstance(pol.get("dir"), str) and (pol["dir"] == "policies" or pol["dir"].replace("\\", "/").endswith("/policies")):
+                pol["dir"] = "policies"
+            hh_sha = hashlib.sha256(json.dumps(hh, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+            pol_dir = self._ws.root / "policies"
+            pol_items = sorted(
+                (p.relative_to(pol_dir).as_posix(), p.read_bytes())
+                for p in (pol_dir.rglob("*.lua") if pol_dir.is_dir() else ())
+                if p.is_file() and not any(part.startswith(".") for part in p.relative_to(pol_dir).parts)
+            )
+            pol_sha = hashlib.sha256("".join(f"{k}\0{hashlib.sha256(v).hexdigest()}\n" for k, v in pol_items).encode("utf-8")).hexdigest()
+            sat_dir = self._ws.satellite_dir
+            sat_items = sorted(
+                (p.name, p.read_bytes())
+                for p in (sat_dir.glob("*.toml") if sat_dir.is_dir() else ())
+                if p.is_file() and not p.name.startswith(".")
+            )
+            sat_sha = hashlib.sha256("".join(f"{k}\0{hashlib.sha256(v).hexdigest()}\n" for k, v in sat_items).encode("utf-8")).hexdigest()
+            sec_raw = self._ws.secrets_path.read_bytes() if self._ws.secrets_path.is_file() else b""
+            sec_sha = hashlib.sha256(sec_raw).hexdigest()
+            return hh_sha, pol_sha, sat_sha, sec_sha
+        except (OSError, ValueError):
+            return None
+
+    def _has_pending_deletions(self) -> bool:
+        dk = read_json(self._ws.admin / "deleted-keys.json", [])
+        df = read_json(self._ws.admin / "deleted-files.json", {})
+        return bool(dk) or any(bool(v) for v in df.values() if isinstance(v, dict))
+
+    def apply_status(self) -> dict[str, Any]:
+        stamp = self._read_stamp()
+        raw_at = stamp.get("applied_at") if stamp else None
+        applied_at = float(raw_at) if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(raw_at) else None
+        if stamp is None:
+            return {
+                "state": "draft",
+                "message": f"Saved here, not in use yet. To use it, run this on the machine: {APPLY_COMMAND}",
+                "command": APPLY_COMMAND,
+                "applied_at": None,
+                "in_use_since": None,
+            }
+        try:
+            hh_stat = os.lstat(Path(self._config_dir) / "household.json")
+        except OSError:
+            hh_stat = None
+        if hh_stat is None or not stat.S_ISREG(hh_stat.st_mode):
+            return {
+                "state": "draft",
+                "message": f"Changed outside this page: run {REFRESH_COMMAND}",
+                "command": REFRESH_COMMAND,
+                "applied_at": applied_at,
+                "in_use_since": None,
+            }
+        meta_keys = ("household_mtime_ns", "household_size", "household_ino")
+        has_meta = all(isinstance(stamp.get(k), int) and not isinstance(stamp.get(k), bool) for k in meta_keys)
+        changed_outside = (
+            (hh_stat.st_mtime_ns, hh_stat.st_size, hh_stat.st_ino) != (stamp["household_mtime_ns"], stamp["household_size"], stamp["household_ino"])
+            if has_meta
+            else (applied_at is None or hh_stat.st_mtime > applied_at)
+        )
+        if changed_outside:
+            return {
+                "state": "draft",
+                "message": f"Changed outside this page: run {REFRESH_COMMAND}",
+                "command": REFRESH_COMMAND,
+                "applied_at": applied_at,
+                "in_use_since": None,
+            }
+        now = self._clock()
+        if applied_at is None or applied_at > now or hh_stat.st_mtime > now:
+            return {
+                "state": "draft",
+                "message": f"The stamp time does not match the clock: run {REFRESH_COMMAND}",
+                "command": REFRESH_COMMAND,
+                "applied_at": applied_at,
+                "in_use_since": None,
+            }
+        hashes = self._draft_hashes()
+        if (
+            hashes is None
+            or self._has_pending_deletions()
+            or hashes != (stamp["household_sha"], stamp["policies_sha"], stamp["satellites_sha"], stamp["page_secrets_sha"])
+        ):
+            return {
+                "state": "draft",
+                "message": f"Saved here, not in use yet. To use it, run this on the machine: {APPLY_COMMAND}",
+                "command": APPLY_COMMAND,
+                "applied_at": applied_at,
+                "in_use_since": None,
+            }
+        stamp_boot = stamp.get("boot_id") if isinstance(stamp.get("boot_id"), str) else ""
+        stamp_mono = stamp.get("monotonic_us")
+        core = self._core_start()
+        same_boot_after = (
+            core is not None
+            and bool(stamp_boot)
+            and core[0] == stamp_boot
+            and isinstance(stamp_mono, int)
+            and not isinstance(stamp_mono, bool)
+            and stamp_mono > 0
+            and core[1] >= stamp_mono
+        )
+        rebooted = core is not None and bool(stamp_boot) and bool(core[0]) and core[0] != stamp_boot
+        if same_boot_after or rebooted:
+            in_use_since = (
+                applied_at + (core[1] - stamp_mono) / 1_000_000.0
+                if same_boot_after and core is not None and isinstance(stamp_mono, int) and not isinstance(stamp_mono, bool)
+                else None
+            )
+            return {
+                "state": "in_use",
+                "message": "The assistant started with these settings.",
+                "command": APPLY_COMMAND,
+                "applied_at": applied_at,
+                "in_use_since": in_use_since,
+            }
+        return {
+            "state": "applied",
+            "message": "Applied to the assistant's settings. Restart the assistant to put them in use.",
+            "command": APPLY_COMMAND,
+            "applied_at": applied_at,
+            "in_use_since": None,
+        }
 
     # ---------------------------------------------------------------- what is kept
 

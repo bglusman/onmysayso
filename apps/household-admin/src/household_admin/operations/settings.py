@@ -18,22 +18,33 @@ from household_admin.words import satellite_name, sound_labels
 
 _CHECK = thing({"id": STR, "title": STR, "state": choice("ok", "warn", "bad", "unknown"), "says": STR, "next": STR})
 _WAITING = thing({"core": maybe(number()), "satellites": listing(thing({"id": STR, "name": STR, "since": number()})), "how": STR})
+_APPLY = thing({
+    "state": choice("draft", "applied", "in_use"),
+    "message": STR,
+    "command": STR,
+    "applied_at": maybe(number()),
+    "in_use_since": maybe(number()),
+})
 
 
-def waiting(ctx: Context) -> dict[str, Any]:
+def waiting(ctx: Context, *, apply_state: dict[str, Any] | None = None) -> dict[str, Any]:
     now, labels = ctx.ws.waiting(), ctx.ws.current().draft.labels
-    return {"core": now["core"], "satellites": [{"id": i, "name": satellite_name(labels, i), "since": t} for i, t in now["satellites"].items()], "how": ctx.live.gaps().get("restart", "")}
+    state = apply_state if apply_state is not None else ctx.live.apply_status()
+    core = None if state["state"] == "in_use" else now["core"]
+    return {"core": core, "satellites": [{"id": i, "name": satellite_name(labels, i), "since": t} for i, t in now["satellites"].items()], "how": ctx.live.gaps().get("restart", "")}
 
 
-@registry.read("settings.show", "Shows language, waiting times, time zone, version, and what waits for a restart.",
+@registry.read("settings.show", "Shows language, waiting times, time zone, version, apply state, and what waits for a restart.",
                gives=thing({"language": maybe(STR), "longest_wait_s": number(), "one_moment_after_s": number(), "children_games": flag(), "time_zone": STR, "time_zone_note": STR, "version": STR,
-                            "demo": flag(), "folder": STR, "problem": STR, "unseen_keys": listing(STR), "waiting": _WAITING}))
+                            "demo": flag(), "folder": STR, "problem": STR, "unseen_keys": listing(STR), "waiting": _WAITING, "apply": _APPLY}))
 def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     now = ctx.ws.current()
     h = now.draft.household
+    apply_state = ctx.live.apply_status()
     return {"language": h.get("language", "English"), "longest_wait_s": h.get("turn_deadline_s", 3.0), "one_moment_after_s": h.get("wait_line_after_s", 1.0),
             "children_games": bool(h.get("questions_allow_children", False)), "time_zone": time.strftime("%Z"), "time_zone_note": ctx.live.gaps().get("time_zone", ""), "version": live.version(),
-            "demo": ctx.live.demo, "folder": "a made-up household" if ctx.live.demo else str(ctx.ws.root), "problem": now.problem, "unseen_keys": list(now.unseen_keys), "waiting": waiting(ctx)}
+            "demo": ctx.live.demo, "folder": "a made-up household" if ctx.live.demo else str(ctx.ws.root), "problem": now.problem, "unseen_keys": list(now.unseen_keys), "waiting": waiting(ctx, apply_state=apply_state),
+            "apply": apply_state}
 
 
 @registry.edit("settings.set_basics", "Changes the language of the answers, how long it may take, and whether children may play the question game.", needs=(), takes={
@@ -81,11 +92,12 @@ def checks(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
 
 
 @registry.act("settings.restarted", "Restarts what waits for it where that is possible, or notes that you have restarted it yourself.", needs=(), takes={"core": flag(), "satellites": listing(SATELLITE, most=100)},
-              gives=thing({"waiting": _WAITING, "done": flag()}))
+              gives=thing({"waiting": _WAITING, "done": flag(), "apply": _APPLY}))
 def restarted(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     done = ctx.live.restart()
     ctx.ws.restarted(core=args.get("core", True), satellites=args.get("satellites", list(ctx.ws.waiting()["satellites"])))
-    return {"waiting": waiting(ctx), "done": done}
+    apply_state = ctx.live.apply_status()
+    return {"waiting": waiting(ctx, apply_state=apply_state), "done": done, "apply": apply_state}
 
 
 # ------------------------------------------------------------------ the files themselves

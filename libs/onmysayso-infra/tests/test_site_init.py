@@ -14,8 +14,9 @@ BASE = dict(host="librarian", transport="local", address="", user="", identity_f
 
 def test_no_channel_plans_the_core_its_speech_services_and_the_local_model_only():
     comps = tomllib.loads(render(**BASE))["components"]
-    assert sorted(comps) == ["core", "llama-server", "wyoming-faster-whisper", "wyoming-piper"]
+    assert sorted(comps) == ["core", "household-admin", "llama-server", "wyoming-faster-whisper", "wyoming-piper"]
     assert comps["core"]["config"]["llm_url"] == "http://127.0.0.1:18090"
+    assert comps["household-admin"]["config"]["commit"] == SHA
 
 
 def test_a_channel_is_opt_in_and_a_given_model_endpoint_replaces_the_local_model():
@@ -28,7 +29,7 @@ def test_the_written_file_loads_as_a_site(tmp_path):
     out = tmp_path / "s.toml"
     run_init({**{k: v for k, v in BASE.items() if k != "channels"}, "channels": "none"}, out, lambda q, d: d)
     site = load_site(out)
-    assert set(site.components) == {"core", "llama-server", "wyoming-faster-whisper", "wyoming-piper"}
+    assert set(site.components) == {"core", "household-admin", "llama-server", "wyoming-faster-whisper", "wyoming-piper"}
     assert statmod.S_IMODE(out.stat().st_mode) == 0o600
 
 

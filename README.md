@@ -91,6 +91,16 @@ sudo grep '^CORE_DEVICE_TOKEN=' /etc/onmysayso/core.env       # what comes after
 
 Until Home Assistant is connected, nothing is switched, but **the answer may still say that it was**: that is `dry_run`.
 
+**Admin page.** Open `http://localhost:8790/` on that computer (from another one, `ssh -L 8790:127.0.0.1:8790 <user>@<that computer>`).
+This prints the one-time code to choose a password:
+
+```sh
+sudo -u onmysayso-admin /opt/onmysayso-admin-venv/bin/household-admin code --folder /var/lib/onmysayso-admin
+```
+
+Changes saved on the page stay drafts until you run `sudo onmysayso-admin-apply`. After editing `/etc/onmysayso/household.json` by hand,
+run `sudo onmysayso-admin-apply --refresh-page` so the page sees the file.
+
 **Change, update, remove.** Always `sudo .venv/bin/onmysayso setup plan`, and then the command in its last line.
 
 - Settings are in `onmysayso.site.toml`; every one is described in `deploy/<component>/component.toml`.
@@ -101,7 +111,8 @@ Until Home Assistant is connected, nothing is switched, but **the answer may sti
   `sudo systemctl stop onmysayso-core && sudo systemctl start onmysayso-core`. (Not tried by us from a new installation.)
 - Remove: `sudo .venv/bin/onmysayso setup rollback <run>` with the run of the first installation (any other word there lists the runs).
   Left behind are what was said and remembered (`/var/lib/private/onmysayso`), the downloaded voice and speech model
-  (`/var/lib/private/wyoming-*`), a small model (`/opt/llama-server`), your `secrets.env`, and the list of runs (`/root/.local/state/onmysayso`).
+  (`/var/lib/private/wyoming-*`), a small model (`/opt/llama-server`), the admin page's folder (`/var/lib/onmysayso-admin`), your
+  `secrets.env`, and the list of runs (`/root/.local/state/onmysayso`).
 
 **A microphone and a speaker** for this core: do step 5 of the next section, with `ws://127.0.0.1:8765/ws` as `[core] url`. The device needs
 an entry of its own in `/etc/onmysayso/household.json`, as steps 2 and 3 of
