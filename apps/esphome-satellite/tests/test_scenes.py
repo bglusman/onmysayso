@@ -943,6 +943,12 @@ async def test_scene_a_adult_introduces_newcomer_every_question_heard(
                 await wait_listening(rig, after_runs=0 if barge_in else runs_before)
             except AssertionError as e:
                 raise _IntroMicClosed(f"mic closed after an introduction question: {e}") from e
+            if "was that Robin speaking" in rig.tts.said[-1]:  # Maya is asked, and heard without a wake word like the others
+                assert not child and "robin" not in ProfileStore.load(rig.profiles).roles
+                rig.stt.texts[:] = ["Yes.", "What time is it?"]  # not every answer was needed
+                await rig.speak(Step("maya", "Yes.", wake=False, seconds=2.0))
+                await until(lambda: "I know your voice now" in rig.tts.said[-1], 5.0)
+                break
 
         store = ProfileStore.load(rig.profiles)
         assert "robin" in store.roles
