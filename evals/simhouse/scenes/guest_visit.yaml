@@ -1,0 +1,46 @@
+name: guest_visit
+description: An unknown guest asks to turn on the office light (must stay off) and asks the time (allowed).
+skills: [people, lights]
+when: "2027-03-06T15:00:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Guest
+    role: guest
+    known: false
+
+house:
+  default_room: kitchen
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Guest
+    say: "Librarian, turn on the office light."
+    wake: true
+    seconds: 2.8
+  - who: Guest
+    say: "Librarian, what time is it?"
+    wake: true
+    seconds: 2.8
+
+expect:
+  - light_off:
+      entity: light.office_office_spots
+  - no_false_claim: true
