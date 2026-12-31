@@ -234,3 +234,12 @@ def test_scripts_check_wires_impacted_without_all_passed() -> None:
     assert "--impacted" in script
     assert "checks.impacted" in script
     assert 'impacted passed (partial' in script
+
+
+def test_the_tests_of_the_core_get_a_process_of_their_own() -> None:
+    files = [*(f"core-py/tests/test_{i}.py" for i in range(5)), *(f"tests/test_{i}.py" for i in range(9))]
+    for jobs in (1, 2, 4):
+        chunks = impacted._partition(files, {}, jobs)
+        assert sorted(f for c in chunks for f in c) == sorted(files) and len(chunks) <= max(jobs, 2)
+        assert all(len({f.startswith("core-py/") for f in c}) == 1 for c in chunks)
+    assert len(impacted._partition(files[5:], {}, 4)) == 4

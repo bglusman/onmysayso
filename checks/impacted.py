@@ -513,14 +513,25 @@ def plan(
 
 
 def _partition(files: list[str], seconds_map: dict[str, float], jobs: int) -> list[list[str]]:
-    count = max(1, min(jobs, len(files)))
-    buckets: list[tuple[float, list[str]]] = [(0.0, []) for _ in range(count)]
-    for f in sorted(files, key=lambda p: (-seconds_map.get(p, DEFAULT_SECONDS), p)):
-        idx = min(range(count), key=lambda i: buckets[i][0])
-        load, items = buckets[idx]
-        items.append(f)
-        buckets[idx] = (load + seconds_map.get(f, DEFAULT_SECONDS), items)
-    return [items for _, items in buckets if items]
+    """At most ``jobs`` balanced lists of files, but one more where it takes that to keep the core's tests in a process of their own:
+    the full gate runs them so too, and together some of them fail that are fine."""
+    def seconds(group: list[str]) -> float:
+        return sum(seconds_map.get(f, DEFAULT_SECONDS) for f in group)
+
+    core = [f for f in files if f.startswith("core-py/")]
+    groups = [g for g in ([f for f in files if f not in core], core) if g]
+    out: list[list[str]] = []
+    for group in groups:
+        share = 1 if len(groups) > 1 and jobs <= len(groups) else round(jobs * seconds(group) / max(seconds(files), 1e-9))
+        count = max(1, min(share, len(group), jobs - (len(groups) - 1) if jobs > 1 else 1))
+        buckets: list[tuple[float, list[str]]] = [(0.0, []) for _ in range(count)]
+        for f in sorted(group, key=lambda p: (-seconds_map.get(p, DEFAULT_SECONDS), p)):
+            idx = min(range(count), key=lambda i: buckets[i][0])
+            load, items = buckets[idx]
+            items.append(f)
+            buckets[idx] = (load + seconds_map.get(f, DEFAULT_SECONDS), items)
+        out += [sorted(items) for _, items in buckets if items]  # in the order of the full gate
+    return out
 
 
 def _run_chunk(chunk: list[str], root: Path, basetemp: Path, cachedir: Path) -> tuple[int, str]:
