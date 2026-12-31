@@ -516,3 +516,85 @@ def test_cover_entry_with_more_than_200_words_outside_links_is_read(tmp_path: Pa
     assert [c.skip_reason for c in book.chapters] == ["cover", None, None, None]
     assert book.chapters[1].word_count == 201
     assert book.chapters[2].word_count == 201
+
+
+def test_encrypted_epub_refused_while_font_obfuscation_allowed(tmp_path: Path) -> None:
+    import zipfile
+
+    from onmysayso_books.epub import EpubDrmError
+
+    base_epub = make_epub3(tmp_path / "base.epub", chapters=[("c1", "ch1.xhtml", "<p>Hello world.</p>")])
+
+    # 1. Encrypted content document -> EpubDrmError.
+    drm_epub = tmp_path / "drm.epub"
+    enc_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"'
+        ' xmlns:enc="http://www.w3.org/2001/04/xmlenc#">'
+        "<enc:EncryptedData>"
+        '<enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>'
+        '<enc:CipherData><enc:CipherReference URI="OEBPS/text/ch1.xhtml"/></enc:CipherData>'
+        "</enc:EncryptedData></encryption>"
+    )
+    with zipfile.ZipFile(base_epub, "r") as zin, zipfile.ZipFile(drm_epub, "w") as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("META-INF/encryption.xml", enc_xml)
+    with pytest.raises(EpubDrmError, match="DRM-protected"):
+        read_epub(drm_epub)
+
+    # 2. IDPF font obfuscation alone -> allowed!
+    font_epub = tmp_path / "font_obf.epub"
+    font_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"'
+        ' xmlns:enc="http://www.w3.org/2001/04/xmlenc#">'
+        "<enc:EncryptedData>"
+        '<enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+        '<enc:CipherData><enc:CipherReference URI="OEBPS/fonts/body.woff"/></enc:CipherData>'
+        "</enc:EncryptedData></encryption>"
+    )
+    with zipfile.ZipFile(base_epub, "r") as zin, zipfile.ZipFile(font_epub, "w") as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("META-INF/encryption.xml", font_xml)
+    book = read_epub(font_epub)
+    assert book.active_chapters
+
+
+def test_html_parser_afe_and_depth_limits_under_and_past() -> None:
+    import time
+
+    from onmysayso_books.epub import _ChapterParser
+
+    # Just under AFE limit succeeds; past raises EpubError quickly.
+    ok_afe = "".join(f'<b a="{i}">' for i in range(4)) + "<p>ok</p>"
+    p_ok = _ChapterParser(browser_html=True, limits=EpubLimits(max_afe_length=4))
+    p_ok.feed(ok_afe)
+    p_ok.close()
+    assert p_ok.finalize()
+
+    bad_afe = "".join(f'<b a="{i}">' for i in range(5)) + "<p>no</p>"
+    t0 = time.monotonic()
+    with pytest.raises(EpubError, match="active formatting element limit"):
+        p_bad = _ChapterParser(browser_html=True, limits=EpubLimits(max_afe_length=4))
+        p_bad.feed(bad_afe)
+    assert time.monotonic() - t0 < 0.2
+
+    # Hostile 87 KB of unclosed <b> tags refused fast with default limits.
+    hostile_b = "".join(f'<b a="{i}">' for i in range(8000)) + "<p>hi</p>"
+    t1 = time.monotonic()
+    with pytest.raises(EpubError, match="active formatting element limit"):
+        ph = _ChapterParser(browser_html=True)
+        ph.feed(hostile_b)
+    assert time.monotonic() - t1 < 0.2
+
+    # Depth limit just under and past.
+    p_d_ok = _ChapterParser(browser_html=True, limits=EpubLimits(max_html_depth=10))
+    p_d_ok.feed("<div>" * 7 + "ok" + "</div>" * 7)
+    p_d_ok.close()
+    assert p_d_ok.finalize()
+
+    with pytest.raises(EpubError, match="HTML depth limit"):
+        p_d_bad = _ChapterParser(browser_html=True, limits=EpubLimits(max_html_depth=10))
+        p_d_bad.feed("<div>" * 9 + "no" + "</div>" * 9)

@@ -1211,3 +1211,127 @@ def test_missing_chapter_file_keeps_koreader_docfragment_number(tmp_path: Path) 
 
     xp, _pct = position_to_xpointer(patched, TextPlace(ch3.index, 0, 0))
     assert xp.startswith("/body/DocFragment[3]/")
+
+
+def test_default_transport_rejects_body_shorter_than_content_length(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+    import io
+    from onmysayso_books.booklore import BookloreClient
+    from onmysayso_books.place import _default_transport
+
+    # In-process real http.client.HTTPResponse over a fake socket (no real socket needed).
+    raw_http = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/epub+zip\r\n"
+        b"Content-Length: 1000\r\n"
+        b"\r\n"
+        + b"PK\x03\x04"
+        + b"x" * 100
+    )
+
+    class _FakeSock:
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def makefile(self, _mode: str = "r", _buffering: int | None = None, **_kw: object) -> io.BytesIO:
+            return io.BytesIO(raw_http)
+
+    class _FakeConn:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            self.sock = _FakeSock()
+            self.response_class = http.client.HTTPResponse
+
+        def request(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def getresponse(self) -> http.client.HTTPResponse:
+            r = self.response_class(self.sock)  # type: ignore[arg-type]
+            r.begin()
+            return r
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("http.client.HTTPConnection", _FakeConn)
+    with pytest.raises(PlaceResponseError, match="Content-Length"):
+        _default_transport("GET", "http://127.0.0.1:8080/api/v1/books/1/content", {}, None, 2.0)
+
+    # Also prove a cut-off download through BookloreClient.fetch never replaces a good cached file.
+    good = make_epub3(tmp_path / "good.epub")
+    cached = tmp_path / "cache" / "1.epub"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(good.read_bytes())
+    client = BookloreClient("http://127.0.0.1:8080", "reader", SECRET_PW)
+    client._access_token = "tok"
+    with pytest.raises(PlaceResponseError, match="Content-Length"):
+        client.fetch("1", dest=cached)
+    assert cached.read_bytes() == good.read_bytes()
+
+
+def test_default_transport_loopback_connection_close_slow_body_and_truncated() -> None:
+    import socket
+    import threading
+    import time
+    from onmysayso_books.place import _default_transport
+
+    # 1. Connection: close without Content-Length (tests keeping socket open via makefile).
+    payload_close = b"{" + b'"k":"' + (b"a" * 80_000) + b'"}'
+
+    def _serve_close(conn: socket.socket) -> None:
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n")
+        conn.sendall(payload_close[:20_000])
+        time.sleep(0.05)
+        conn.sendall(payload_close[20_000:])
+        conn.close()
+
+    # 2. Slow body: headers arrive at once, each chunk takes 0.25s (< 0.6s timeout), total takes 2.5s.
+    def _serve_slow(conn: socket.socket) -> None:
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+        for _ in range(10):
+            try:
+                conn.sendall(b"0123456789")
+            except OSError:
+                break
+            time.sleep(0.25)
+        conn.close()
+
+    # 3. Truncated Content-Length: claims 1000 bytes, sends 100 and closes.
+    def _serve_trunc(conn: socket.socket) -> None:
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + b"x" * 100)
+        conn.close()
+
+    def _run_one(handler) -> int:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _accept() -> None:
+            try:
+                c, _ = srv.accept()
+                handler(c)
+            finally:
+                srv.close()
+
+        threading.Thread(target=_accept, daemon=True).start()
+        return port
+
+    port_close = _run_one(_serve_close)
+    resp = _default_transport("GET", f"http://127.0.0.1:{port_close}/close", {}, None, 2.0)
+    assert resp.status == 200 and resp.body == payload_close
+
+    port_slow = _run_one(_serve_slow)
+    t0 = time.monotonic()
+    with pytest.raises(PlaceUnreachableError, match="timed out"):
+        _default_transport("GET", f"http://127.0.0.1:{port_slow}/slow", {}, None, 0.6)
+    assert time.monotonic() - t0 < 1.5
+
+    port_trunc = _run_one(_serve_trunc)
+    with pytest.raises(PlaceResponseError, match="Content-Length"):
+        _default_transport("GET", f"http://127.0.0.1:{port_trunc}/trunc", {}, None, 2.0)

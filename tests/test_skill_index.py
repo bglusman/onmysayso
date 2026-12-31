@@ -25,6 +25,7 @@ from onmysayso_tools.skill_index import (
 )
 from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, REMINDER_SKILL, RemindOthersFacts
 from onmysayso_tools.announce_skill import ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts
+from onmysayso_tools.books_skill import BOOKS_DECISION, BooksFacts
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, SkillResult, SkillStatus, who_may_default
 from onmysayso_tools.tools import BY_NAME, tool_decisions
 from onmysayso_voice.speakerid.access import Cap
@@ -155,6 +156,15 @@ def _may_announce(dec: Any, *, own_room: bool) -> bool:
     return PolicyDispatcher().decide(ANNOUNCE_DECISION, facts).value.allow  # type: ignore[union-attr]
 
 
+def _may_books(dec: Any) -> bool:
+    facts = BooksFacts(
+        speaker_profile=dec.profile.value, speaker_guest=dec.guest, speaker_child=dec.child,
+        speaker_voice_known=dec.profile.value != "unknown", perhaps_the_tv=dec.perhaps_the_tv,
+        private_turn=dec.private_turn,
+    )
+    return PolicyDispatcher().decide(BOOKS_DECISION, facts).value.allow  # type: ignore[union-attr]
+
+
 def _may_remind_others(dec: Any) -> bool:
     facts = RemindOthersFacts(profile=dec.profile.value, lowered=dec.lowered, guest=dec.guest, child=dec.child,
                               private_turn=dec.private_turn, perhaps_the_tv=dec.perhaps_the_tv)
@@ -211,7 +221,11 @@ def test_every_ability_row_matches_authority_across_all_profiles() -> None:
         for label, ceiling, user, guest_hint in _ALL_PROFILES:
             dec = _decision(ceiling, user, guest_hint, private=False)
             expected_allowed = label in who_text.split(" (")[0].split(", ")
-            actual_allowed = skill_refusal(skill, decision=dec) is None and (skill.name != "announce" or _may_announce(dec, own_room=True))
+            actual_allowed = (
+                skill_refusal(skill, decision=dec) is None
+                and (skill.name != "announce" or _may_announce(dec, own_room=True))
+                and (skill.name != "books" or _may_books(dec))
+            )
             assert actual_allowed is expected_allowed, (
                 f"route {skill.name} for {label}: docs says {expected_allowed} ({who_text!r}), "
                 f"skill_refusal returned {skill_refusal(skill, decision=dec)!r}"
