@@ -1,0 +1,526 @@
+"""Tests for weather without Home Assistant (Open-Meteo seam, bounds, fallback, config, and admin metadata)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import sys
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+from onmysayso_memory.memory import MemoryPolicy
+from onmysayso_tools.ha import HaClient, HaError, _NoRedirect
+from onmysayso_tools.tools import ToolContext, dispatch, fetch_open_meteo
+from onmysayso_tools.weather_skill import (
+    DEFAULT_OPEN_METEO_CACHE,
+    OPEN_METEO_ATTRIBUTION,
+    OPEN_METEO_CACHE_TTL_S,
+    OPEN_METEO_MAX_BYTES,
+    SET_PLACE_MESSAGE,
+    WEATHER_OFF_MESSAGE,
+    WEATHER_SKILL,
+    OpenMeteoCache,
+    WeatherPlace,
+    WeatherProviderError,
+    build_open_meteo_url,
+    check_open_meteo_url,
+    format_weather_answer,
+    parse_open_meteo_response,
+    wmo_condition,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+CORE_PY = ROOT / "core-py"
+if str(CORE_PY) not in sys.path:
+    sys.path.insert(0, str(CORE_PY))
+
+HOME = ZoneInfo("America/New_York")
+PLACE = WeatherPlace(name="Boston", latitude=42.3601, longitude=-71.0589)
+
+
+def _open_meteo_json(
+    *,
+    temp_unit: str = "°C",
+    wind_unit: str = "km/h",
+    cur_code: int = 3,
+    cur_temp: float = 4.2,
+    cur_is_day: int = 1,
+    utc_offset_s: int = -18000,
+    start_date: dt.date | None = None,
+) -> dict[str, Any]:
+    """Recorded-looking Open-Meteo /v1/forecast JSON body."""
+    base = start_date or dt.datetime.now(HOME).date()
+    days = [(base + dt.timedelta(days=i)).isoformat() for i in range(7)]
+    hours: list[str] = []
+    h_codes: list[int] = []
+    h_temps: list[float] = []
+    h_probs: list[int] = []
+    h_precip: list[float] = []
+    h_winds: list[float] = []
+    h_hum: list[int] = []
+    for d_idx, d_str in enumerate(days):
+        for hr in range(24):
+            hours.append(f"{d_str}T{hr:02d}:00")
+            if d_idx == 0 and hr >= 18:
+                h_codes.append(0)
+                h_temps.append(-3.0)
+                h_probs.append(10)
+                h_precip.append(0.0)
+            elif d_idx == 1:
+                h_codes.append(61)
+                h_temps.append(5.5)
+                h_probs.append(80)
+                h_precip.append(2.4)
+            else:
+                h_codes.append(0)
+                h_temps.append(8.0)
+                h_probs.append(5)
+                h_precip.append(0.0)
+            h_winds.append(12.0)
+            h_hum.append(65)
+    return {
+        "latitude": 42.4,
+        "longitude": -71.1,
+        "utc_offset_seconds": utc_offset_s,
+        "timezone": "America/New_York",
+        "timezone_abbreviation": "EST",
+        "current_units": {
+            "time": "iso8601",
+            "temperature_2m": temp_unit,
+            "relative_humidity_2m": "%",
+            "precipitation": "mm",
+            "weather_code": "wmo code",
+            "wind_speed_10m": wind_unit,
+            "is_day": "",
+        },
+        "current": {
+            "time": f"{days[0]}T12:00",
+            "temperature_2m": cur_temp,
+            "relative_humidity_2m": 72,
+            "precipitation": 0.0,
+            "weather_code": cur_code,
+            "wind_speed_10m": 15.0,
+            "is_day": cur_is_day,
+        },
+        "hourly_units": {
+            "time": "iso8601",
+            "temperature_2m": temp_unit,
+            "relative_humidity_2m": "%",
+            "precipitation_probability": "%",
+            "precipitation": "mm",
+            "weather_code": "wmo code",
+            "wind_speed_10m": wind_unit,
+        },
+        "hourly": {
+            "time": hours,
+            "temperature_2m": h_temps,
+            "relative_humidity_2m": h_hum,
+            "precipitation_probability": h_probs,
+            "precipitation": h_precip,
+            "weather_code": h_codes,
+            "wind_speed_10m": h_winds,
+        },
+        "daily_units": {
+            "time": "iso8601",
+            "weather_code": "wmo code",
+            "temperature_2m_max": temp_unit,
+            "temperature_2m_min": temp_unit,
+            "precipitation_probability_max": "%",
+            "precipitation_sum": "mm",
+            "wind_speed_10m_max": wind_unit,
+            "uv_index_max": "",
+        },
+        "daily": {
+            "time": days,
+            "weather_code": [3, 61, 0, 71, 2, 0, 3],
+            "temperature_2m_max": [6.0, 7.5, 9.0, 1.0, 8.0, 10.0, 6.0],
+            "temperature_2m_min": [-2.0, 2.0, 1.0, -5.0, 0.0, 2.0, 1.0],
+            "precipitation_probability_max": [20, 85, 5, 90, 15, 0, 30],
+            "precipitation_sum": [0.0, 6.5, 0.0, 4.0, 0.0, 0.0, 0.5],
+            "wind_speed_10m_max": [18.0, 24.0, 10.0, 35.0, 14.0, 9.0, 16.0],
+            "uv_index_max": [1.5, 1.0, 3.5, 0.8, 2.0, 4.0, 1.2],
+        },
+    }
+
+
+class _FakeResp:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = status
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self) -> _FakeResp:
+        return self
+
+    def __exit__(self, *_a: Any) -> None:
+        pass
+
+
+class _Opener:
+    def __init__(self, body: bytes | dict[str, Any] | Exception, *, status: int = 200) -> None:
+        self.body = body
+        self.status = status
+        self.urls: list[str] = []
+
+    def __call__(self, req: Any, timeout: float = 0) -> _FakeResp:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        self.urls.append(url)
+        if isinstance(self.body, Exception):
+            raise self.body
+        raw = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode("utf-8")
+        return _FakeResp(raw, status=self.status)
+
+
+def _ctx(
+    *,
+    ha: Any = None,
+    weather_cfg: dict[str, Any] | None = None,
+    opener: Any = None,
+    child: bool = False,
+    private: bool = False,
+    guest: bool = False,
+    user: str = "Tester",
+) -> ToolContext:
+    extra = {} if weather_cfg is None else {"weather": weather_cfg}
+    assistant = SimpleNamespace(
+        c=SimpleNamespace(ha=ha),
+        timers=SimpleNamespace(tz_name="America/New_York"),
+        _weather=lambda: "ha-fallback",
+        skill_extra=extra,
+    )
+    kw: dict[str, Any] = {} if opener is None else {"opener": opener}
+    return ToolContext(assistant=assistant, memory=MemoryPolicy(None), user=user, session="s1",
+                       child=child, private=private, guest=guest, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache() -> None:
+    DEFAULT_OPEN_METEO_CACHE.clear()
+
+
+def test_build_url_rounds_coordinates_and_omits_place_name_and_words() -> None:
+    url = build_open_meteo_url(PLACE, days=7, temperature_unit="celsius", wind_speed_unit="kmh")
+    assert url.startswith("https://api.open-meteo.com/v1/forecast?")
+    assert "latitude=42.4" in url
+    assert "longitude=-71.1" in url
+    assert "42.3601" not in url and "-71.0589" not in url
+    assert "Boston" not in url and "boston" not in url.lower()
+    assert "forecast_days=7" in url
+    assert "temperature_unit=celsius" in url
+    assert "wind_speed_unit=kmh" in url
+    assert WeatherPlace("Eq", -0.04, 0.04).rounded_latitude == 0.0
+    assert str(WeatherPlace("Eq", -0.04, 0.04).rounded_latitude) == "0.0"
+
+
+def test_parse_open_meteo_json_and_shared_formatter_answers_like_ha() -> None:
+    now = dt.datetime(2026, 12, 30, 12, 0, tzinfo=HOME)
+    payload = _open_meteo_json(start_date=now.date())
+    om = parse_open_meteo_response(payload, place_name="Boston")
+    assert om.source_name == "Open-Meteo"
+    assert om.state["state"] == "cloudy"
+    assert om.state["attributes"]["friendly_name"] == "Boston"
+    assert om.state["attributes"]["temperature"] == 4.2
+    assert om.state["attributes"]["temperature_unit"] == "°C"
+    assert len(om.daily) == 7
+    assert len(om.hourly) == 7 * 24
+
+    def ask_om(**kw: Any) -> str:
+        return format_weather_answer(
+            om.state, now=now, forecast=lambda k: {"daily": om.daily, "hourly": om.hourly}.get(k),
+            source_name=om.source_name, **kw,
+        )
+
+    assert ask_om(day="now") == "It's cloudy and 4.2 degrees Celsius outside."
+    assert ask_om(day="tomorrow", question="rain").startswith("Yes, rain is likely tomorrow")
+    assert ask_om(day="tomorrow", question="umbrella").startswith("Yes, bring an umbrella tomorrow")
+    assert ask_om(day="tonight", question="freeze").startswith("Yes, it may freeze tonight")
+    assert ask_om(day="friday").startswith("On Friday it looks sunny")
+    assert ask_om(day="week").startswith("Over the next few days: Wednesday cloudy")
+    assert ask_om(day="now", place="Seattle").startswith("Open-Meteo only has weather for Boston, not Seattle")
+    assert ask_om(day="now", place="Seattle", can_web_search=True).startswith(
+        "Open-Meteo only has weather for Boston, not Seattle. I can search the web"
+    )
+    # Missing wind in Open-Meteo attributes names Open-Meteo, not Home Assistant.
+    bare = {"state": "cloudy", "attributes": {"friendly_name": "Boston", "temperature_unit": "°C"}}
+    assert "Open-Meteo doesn't say." in format_weather_answer(bare, day="now", question="windy", source_name="Open-Meteo")
+
+
+def test_recorded_ha_and_open_meteo_shapes_share_one_formatter() -> None:
+    now = dt.datetime(2026, 12, 30, 12, 0, tzinfo=HOME)
+    ha_state = {"state": "rainy", "attributes": {"friendly_name": "Boston", "temperature": 6.0, "temperature_unit": "°C", "wind_speed_unit": "km/h"}}
+    ha_daily = [{"datetime": "2026-12-31T17:00:00+00:00", "condition": "rainy", "temperature": 7.5, "templow": 2.0, "precipitation_probability": 85}]
+    om = parse_open_meteo_response(_open_meteo_json(cur_code=61, cur_temp=6.0, start_date=now.date()), place_name="Boston")
+    ha_out = format_weather_answer(ha_state, day="tomorrow", question="umbrella", now=now, forecast=lambda k: ha_daily if k == "daily" else [])
+    om_out = format_weather_answer(om.state, day="tomorrow", question="umbrella", now=now, forecast=lambda k: om.daily if k == "daily" else [], source_name=om.source_name)
+    assert ha_out == om_out
+
+
+def test_wmo_codes_and_fahrenheit_units() -> None:
+    assert wmo_condition(0, is_day=True) == "sunny"
+    assert wmo_condition(0, is_day=False) == "clear-night"
+    assert wmo_condition(65) == "pouring"
+    assert wmo_condition(75) == "snowy"
+    assert wmo_condition(95) == "lightning"
+    assert wmo_condition(999) == "unknown"
+    assert wmo_condition(True) == "unknown"
+    f_data = parse_open_meteo_response(_open_meteo_json(temp_unit="°F", wind_unit="mp/h"), place_name="Boston")
+    assert f_data.state["attributes"]["temperature_unit"] == "°F"
+    assert f_data.state["attributes"]["wind_speed_unit"] == "mph"
+
+
+def test_fixed_host_and_redirect_refusal() -> None:
+    check_open_meteo_url("https://api.open-meteo.com/v1/forecast?latitude=42.4&longitude=-71.1")
+    for bad in (
+        "http://api.open-meteo.com/v1/forecast?latitude=42.4&longitude=-71.1",
+        "https://evil.example/v1/forecast?latitude=42.4&longitude=-71.1",
+        "https://api.open-meteo.com:8443/v1/forecast?latitude=42.4&longitude=-71.1",
+        "https://api.open-meteo.com/v2/other?latitude=42.4&longitude=-71.1",
+        "https://user:pass@api.open-meteo.com/v1/forecast?latitude=42.4&longitude=-71.1",
+        "https://api.open-meteo.com/v1/forecast#frag",
+    ):
+        with pytest.raises(WeatherProviderError):
+            check_open_meteo_url(bad)
+
+    # _NoRedirect returns None so urllib never follows a redirect.
+    assert _NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/") is None
+    # Defense in depth on 3xx status and HTTPError.
+    redir_status = _Opener(_open_meteo_json(), status=302)
+    with pytest.raises(WeatherProviderError, match="redirect"):
+        fetch_open_meteo(PLACE, timeout=1.0, opener=redir_status, cache=OpenMeteoCache())
+    redir_err = _Opener(urllib.error.HTTPError("https://api.open-meteo.com/v1/forecast", 301, "Moved", {}, None))
+    with pytest.raises(WeatherProviderError, match="redirect"):
+        fetch_open_meteo(PLACE, timeout=1.0, opener=redir_err, cache=OpenMeteoCache())
+
+
+def test_size_limit_under_and_past() -> None:
+    base = json.dumps(_open_meteo_json()).encode("utf-8")
+    just_under = base + b" " * (OPEN_METEO_MAX_BYTES - len(base))
+    assert len(just_under) == OPEN_METEO_MAX_BYTES
+    data = fetch_open_meteo(PLACE, timeout=1.0, opener=_Opener(just_under), cache=OpenMeteoCache())
+    assert data.source_name == "Open-Meteo"
+
+    past = base + b" " * (OPEN_METEO_MAX_BYTES - len(base) + 1)
+    assert len(past) == OPEN_METEO_MAX_BYTES + 1
+    with pytest.raises(WeatherProviderError, match="too large"):
+        fetch_open_meteo(PLACE, timeout=1.0, opener=_Opener(past), cache=OpenMeteoCache())
+
+
+def test_cache_hits_under_ttl_and_refetches_past_ttl() -> None:
+    now_t = [100.0]
+    cache = OpenMeteoCache(ttl_s=OPEN_METEO_CACHE_TTL_S, clock=lambda: now_t[0])
+    opener = _Opener(_open_meteo_json())
+    fetch_open_meteo(PLACE, timeout=1.0, opener=opener, cache=cache)
+    # Different raw coordinates that round to the exact same 1-decimal grid reuse the cache.
+    same_grid = WeatherPlace(name="Cambridge", latitude=42.39, longitude=-71.09)
+    now_t[0] = 100.0 + OPEN_METEO_CACHE_TTL_S - 0.1
+    fetch_open_meteo(same_grid, timeout=1.0, opener=opener, cache=cache)
+    assert len(opener.urls) == 1
+
+    now_t[0] = 100.0 + OPEN_METEO_CACHE_TTL_S
+    fetch_open_meteo(PLACE, timeout=1.0, opener=opener, cache=cache)
+    assert len(opener.urls) == 2
+
+    # Errors are not cached.
+    bad_cache = OpenMeteoCache(ttl_s=OPEN_METEO_CACHE_TTL_S, clock=lambda: now_t[0])
+    fail = _Opener(TimeoutError("slow"))
+    with pytest.raises(WeatherProviderError) as exc:
+        fetch_open_meteo(PLACE, timeout=1.0, opener=fail, cache=bad_cache)
+    assert exc.value.timed_out is True
+    assert bad_cache.get((42.4, -71.1, 7, "celsius", "kmh")) is None
+
+
+def test_auto_source_selection_fallback_and_privacy_for_children() -> None:
+    om_opener = _Opener(_open_meteo_json())
+
+    # 1. auto with no HA token and no place -> says what to set, nothing leaves the house.
+    no_ha = HaClient(token=None, url="http://127.0.0.1:9")
+    out = dispatch("weather", {"day": "tomorrow"}, _ctx(ha=no_ha, weather_cfg={"source": "auto", "place": None}, opener=om_opener))
+    assert out == SET_PLACE_MESSAGE and om_opener.urls == []
+
+    # 2. auto with no HA token and place set -> uses Open-Meteo (even for a child turn).
+    child_out = dispatch(
+        "weather", {"day": "tomorrow", "question": "rain"},
+        _ctx(ha=no_ha, weather_cfg={"source": "auto", "place": {"name": "Boston", "latitude": 42.3601, "longitude": -71.0589}},
+             opener=om_opener, child=True, user="Child"),
+    )
+    assert child_out.startswith("Yes, rain is likely tomorrow")
+    assert len(om_opener.urls) == 1
+    assert "Child" not in om_opener.urls[0] and "Boston" not in om_opener.urls[0] and "rain" not in om_opener.urls[0]
+
+    # 3. Foreign place does NOT call Open-Meteo (even on a cold cache) and offers no web search to a child.
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    foreign_opener = _Opener(_open_meteo_json())
+    foreign = dispatch(
+        "weather", {"day": "now", "place": "Seattle"},
+        _ctx(ha=no_ha, weather_cfg={"source": "open_meteo", "place": {"name": "Boston", "latitude": 42.3601, "longitude": -71.0589}},
+             opener=foreign_opener, child=True),
+    )
+    assert "Open-Meteo only has weather for Boston, not Seattle, and web search isn't available" in foreign
+    assert foreign_opener.urls == []
+
+    # 4. auto with working HA -> uses HA and never contacts Open-Meteo.
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    om_unused = _Opener(_open_meteo_json())
+
+    class _WorkingHa:
+        has_token = True
+
+        def state(self, _eid: str) -> dict[str, Any]:
+            return {"state": "sunny", "attributes": {"friendly_name": "Home", "temperature": 21, "temperature_unit": "°C"}}
+
+        def weather_forecast(self, _eid: str, _kind: str) -> list[dict[str, Any]]:
+            return []
+
+    ha_out = dispatch(
+        "weather", {"day": "now"},
+        _ctx(ha=_WorkingHa(), weather_cfg={"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}, opener=om_unused),
+    )
+    assert ha_out == "It's sunny and 21 degrees Celsius outside." and om_unused.urls == []
+
+    # 5. auto with failing HA and place set -> falls back to Open-Meteo.
+    class _FailingHa:
+        has_token = True
+
+        def state(self, _eid: str) -> dict[str, Any]:
+            raise HaError("down", "Home Assistant could not be reached")
+
+        def weather_forecast(self, _eid: str, _kind: str) -> list[dict[str, Any]]:
+            raise HaError("down", "Home Assistant could not be reached")
+
+    fb_opener = _Opener(_open_meteo_json())
+    fb_out = dispatch(
+        "weather", {"day": "tomorrow", "question": "rain"},
+        _ctx(ha=_FailingHa(), weather_cfg={"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}, opener=fb_opener),
+    )
+    assert fb_out.startswith("Yes, rain is likely tomorrow") and len(fb_opener.urls) == 1
+
+    # 5b. auto with timing-out HA and place set -> falls back to Open-Meteo.
+    class _SlowHa:
+        has_token = True
+
+        def state(self, _eid: str) -> dict[str, Any]:
+            raise TimeoutError("slow")
+
+        def weather_forecast(self, _eid: str, _kind: str) -> list[dict[str, Any]]:
+            raise TimeoutError("slow")
+
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    slow_fb_opener = _Opener(_open_meteo_json())
+    slow_fb_out = dispatch(
+        "weather", {"day": "tomorrow", "question": "rain"},
+        _ctx(ha=_SlowHa(), weather_cfg={"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}, opener=slow_fb_opener),
+    )
+    assert slow_fb_out.startswith("Yes, rain is likely tomorrow") and len(slow_fb_opener.urls) == 1
+
+    # 6. auto with both failing -> honest sentence naming both.
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    both_fail = dispatch(
+        "weather", {"day": "tomorrow"},
+        _ctx(ha=_FailingHa(), weather_cfg={"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}},
+             opener=_Opener(OSError("no net"))),
+    )
+    assert both_fail == "Neither Home Assistant nor Open-Meteo could give me the weather right now."
+
+    # 7. home_assistant explicit mode does NOT fall back to Open-Meteo.
+    ha_only_om = _Opener(_open_meteo_json())
+    ha_only_out = dispatch(
+        "weather", {"day": "tomorrow"},
+        _ctx(ha=_FailingHa(), weather_cfg={"source": "home_assistant", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}, opener=ha_only_om),
+    )
+    assert ha_only_out == "I can't look at the weather: Home Assistant could not be reached." and ha_only_om.urls == []
+
+    # 8. off mode calls neither HA nor Open-Meteo.
+    off_om = _Opener(_open_meteo_json())
+    off_out = dispatch(
+        "weather", {"day": "now"},
+        _ctx(ha=_WorkingHa(), weather_cfg={"source": "off", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}, opener=off_om),
+    )
+    assert off_out == WEATHER_OFF_MESSAGE and off_om.urls == []
+
+
+def test_skill_description_unchanged_and_rights_preserved() -> None:
+    assert WEATHER_SKILL.description == (
+        "Check current weather, today, tonight, tomorrow, a named day, or the next few days, "
+        "plus rain, freeze, and clothing questions."
+    )
+    assert WEATHER_SKILL.egress is False
+    assert WEATHER_SKILL.allow_child is True
+    assert WEATHER_SKILL.allow_guest is True
+    assert WEATHER_SKILL.allow_private is True
+    assert "rounded to one decimal" in WEATHER_SKILL.egress_note
+    assert "CC BY 4.0" in OPEN_METEO_ATTRIBUTION
+
+
+def test_config_validation_for_weather_section() -> None:
+    from household.config import _parse_weather
+
+    assert _parse_weather(None).source == "auto"
+    assert _parse_weather(None).place is None
+    assert _parse_weather({"source": "auto", "place": {"name": "South Pole", "latitude": -90, "longitude": 180}}).place is not None
+    assert _parse_weather({"source": "off"}).startup_note(ha_ready=True) is not None
+    assert _parse_weather({"source": "open_meteo"}).startup_note(ha_ready=False) is not None
+    assert _parse_weather({"source": "auto"}).startup_note(ha_ready=False) is not None
+    assert _parse_weather({"source": "auto"}).startup_note(ha_ready=True) is None
+
+    for bad in (
+        "auto",
+        {"source": "bogus"},
+        {"extra": 1},
+        {"place": "Boston"},
+        {"place": {"name": "Boston", "latitude": 42.0, "longitude": -71.0, "extra": 1}},
+        {"place": {"name": "", "latitude": 42.0, "longitude": -71.0}},
+        {"place": {"name": "Boston", "latitude": 90.01, "longitude": -71.0}},
+        {"place": {"name": "Boston", "latitude": -90.01, "longitude": -71.0}},
+        {"place": {"name": "Boston", "latitude": 42.0, "longitude": 180.01}},
+        {"place": {"name": "Boston", "latitude": 42.0, "longitude": -180.01}},
+        {"place": {"name": "Boston", "latitude": True, "longitude": -71.0}},
+        {"place": {"name": "Boston", "latitude": float("nan"), "longitude": -71.0}},
+        {"place": {"name": "Boston", "latitude": 42.0}},
+    ):
+        with pytest.raises(ValueError):
+            _parse_weather(bad)
+
+
+def test_admin_destinations_and_apply_known_keys() -> None:
+    import importlib.util
+
+    from household_admin.destinations import destinations
+    from household_admin.words import _goes_out
+    from household.config import WeatherConfig, WeatherPlace as CfgPlace, parse_config
+
+    assert not [d for d in destinations({}) if d.service == "weather"]
+    assert not [d for d in destinations({"weather": {"source": "off", "place": {"name": "Boston", "latitude": 42.3, "longitude": -71.1}}}) if d.service == "weather"]
+    assert not [d for d in destinations({"weather": {"source": "home_assistant", "place": {"name": "Boston", "latitude": 42.3, "longitude": -71.1}}}) if d.service == "weather"]
+    om_dest = [d for d in destinations({"weather": {"source": "auto", "place": {"name": "Boston", "latitude": 42.3, "longitude": -71.1}}}) if d.service == "weather"]
+    assert len(om_dest) == 1 and om_dest[0].to == "https://api.open-meteo.com:443" and om_dest[0].keys == ()
+
+    base = {
+        "version": 1, "state_dir": "/tmp/s", "devices": [],
+        "llm": {"url": "http://127.0.0.1:8000/v1", "model": "m"},
+        "ha": {"url": "http://127.0.0.1:8123", "dry_run": True},
+        "weather": {"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}},
+    }
+    cfg = parse_config(base, environ={})
+    assert isinstance(cfg.weather, WeatherConfig)
+    assert cfg.weather.place == CfgPlace("Boston", 42.36, -71.06)
+    assert "api.open-meteo.com" in _goes_out(cfg)["weather"]
+
+    spec = importlib.util.spec_from_file_location("apply_mod", ROOT / "deploy/household-admin/onmysayso-admin-apply.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "weather" in mod.KNOWN_KEYS[""]
+    assert mod.KNOWN_KEYS["weather"] == frozenset({"source", "place"})
+    assert mod.KNOWN_KEYS["weather.place"] == frozenset({"name", "latitude", "longitude"})
+    mod._check_keys({"weather": {"source": "open_meteo", "place": {"name": "Boston", "latitude": 42.4, "longitude": -71.1}}})
+    with pytest.raises(mod.ApplyError, match="unknown key"):
+        mod._check_keys({"weather": {"source": "open_meteo", "bogus": 1}})
+    with pytest.raises(mod.ApplyError, match="unknown key"):
+        mod._check_keys({"weather": {"place": {"name": "Boston", "latitude": 42.4, "longitude": -71.1, "zip": "02101"}}})
