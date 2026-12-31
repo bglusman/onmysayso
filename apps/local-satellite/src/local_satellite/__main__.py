@@ -124,8 +124,12 @@ async def check(cfg: Config) -> int:
         bad += not ok
         print(("ok       " if ok else "PROBLEM  ") + what)
 
-    devices = SoundDeviceBackend().devices()
-    for name, output in ((cfg.input, False), (cfg.output, True)):
+    try:
+        devices, wanted = SoundDeviceBackend().devices(), ((cfg.input, False), (cfg.output, True))
+    except DeviceNotFound as e:   # the rest can be checked without sound
+        devices, wanted = [], ()
+        report(False, str(e))
+    for name, output in wanted:
         try:
             d = find_device(devices, name, output=output)
             report(True, f"{'output' if output else 'input'} device {d.name!r} at {d.rate} Hz")

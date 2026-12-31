@@ -59,7 +59,7 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
             f = f - f.mean(axis=0, keepdims=True)
             return np.asarray(sess.run(None, {"feats": f[None].astype(np.float32)})[0])[0]
         return run
-    import torch
+    import torch  # pyright: ignore[reportMissingImports] - not installed on Linux
 
     torch.set_num_threads(num_threads)
     repo = str(v / "redimnet2" / "repo")

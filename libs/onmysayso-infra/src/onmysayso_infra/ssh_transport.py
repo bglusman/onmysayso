@@ -7,6 +7,7 @@ is not already in the doctor-owned known_hosts is `unreachable`, never silently 
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import shlex
 import stat as statmod
@@ -119,6 +120,40 @@ def ssh_argv(config: Path, alias: str, remote: Sequence[str]) -> list[str]:
     if not _ALIAS.fullmatch(alias):
         raise ValueError("invalid ssh alias")
     return ["ssh", "-F", str(config), "--", alias, quote_argv(remote)]
+
+
+_URL_CREDS = re.compile(r"(://)[^/\s@:]+:[^/\s@]+@")
+_USERPASS_AT = re.compile(r"(?<!\S)[A-Za-z0-9._~%-]+:[^\s/@]+@(?=[A-Za-z0-9\[])")
+_BEARER = re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]+")
+_SECRET_ASSIGN = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:key|token|secret|pass(?:word|wd)?|auth|credential)[A-Za-z0-9_]*)(\s*[:=]\s*)(?:bearer\s+)?(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+_LONG_TOKEN = re.compile(r"(?<![A-Za-z0-9/])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9/])")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+def _redact_long_word(match: re.Match[str]) -> str:
+    word = match.group(0)
+    if _HEX40.fullmatch(word):
+        return word
+    if any(ch.isalpha() for ch in word) and any(ch.isdigit() for ch in word):
+        return "<redacted>"
+    return word
+
+
+def redact_secrets(text: str) -> str:
+    """Replace credential-like substrings with `<redacted>`, keeping paths and 40-hex commit ids."""
+    text = _URL_CREDS.sub(r"\1<redacted>@", text)
+    text = _USERPASS_AT.sub("<redacted>@", text)
+    text = _BEARER.sub(r"\1 <redacted>", text)
+    text = _SECRET_ASSIGN.sub(r"\1\2<redacted>", text)
+    return _LONG_TOKEN.sub(_redact_long_word, text)
+
+
+def last_words(output: str, lines: int = 3, chars: int = 400) -> str:
+    """The end of what a program said on stderr, redacted and on one line, for a person who has to find out why it failed."""
+    said = [s for line in output.splitlines() if (s := " ".join(line.split()))]
+    return redact_secrets(" / ".join(said[-lines:]))[-chars:]
 
 
 def subprocess_runner(argv: Sequence[str], timeout: float, input: bytes | None = None) -> RunResult:
@@ -326,13 +361,34 @@ def trust_host_keys(keys: Sequence[HostKey], state: Path, *, replace: bool = Fal
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
+def git_head(repo: Path) -> str:
+    """The commit that is checked out in `repo`, or "" when that cannot be told (no git, not a checkout)."""
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    head = done.stdout.decode(errors="replace").strip()
+    return head if done.returncode == 0 and _SHA.fullmatch(head) else ""
+
+
 def git_archive(repo: Path, commit: str, runner: Runner = subprocess_runner) -> bytes:
     """`git archive` of one full commit sha from a local checkout, as tar bytes. A branch name or short sha is refused:
     the plan must pin exactly one tree."""
     if not _SHA.fullmatch(commit):
         raise ValueError("commit must be a full 40-character sha")
+    # Under sudo the checkout usually belongs to who called it: git runs as that person, so that a filter in its .git/config never runs as
+    # root. One that belongs to root is read by root (a root shell keeps SUDO_UID); anybody else's is refused by git itself.
+    env = {k: os.environ[k] for k in ("PATH", "SUDO_UID") if k in os.environ}
+    as_user: dict[str, object] = {}
+    if os.geteuid() == 0 and "SUDO_UID" in os.environ:
+        if not os.environ["SUDO_UID"].isdigit():
+            raise OSError("invalid SUDO_UID; refusing to run git as root")
+        uid = int(os.environ["SUDO_UID"])
+        if uid != 0 and repo.stat().st_uid == uid:
+            person = pwd.getpwuid(uid)
+            as_user = {"user": uid, "group": person.pw_gid, "extra_groups": os.getgrouplist(person.pw_name, person.pw_gid)}
     done = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit], capture_output=True, timeout=120,
-                          check=False, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+                          check=False, env={"PATH": "/usr/bin:/bin", **env}, **as_user)  # type: ignore[call-overload]
     if done.returncode != 0:
-        raise OSError("git archive failed")
+        raise OSError(f"git archive failed: {last_words(done.stderr.decode(errors='replace')) or 'git said nothing'}")
     return done.stdout

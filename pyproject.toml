@@ -10,10 +10,10 @@ default-groups = ["dev", "speech"]
 # Runtime deps of the demo and the speech evaluations that no lib declares yet.
 speech = [
     "kaldi-native-fbank>=1.23.3",
-    "mlx-whisper>=0.4.3",
+    "mlx-whisper>=0.4.3; sys_platform == 'darwin'",   # Apple silicon only; on Linux it pulls in 3 GB of CUDA libraries
     "numpy>=2.5.5",
     "onnxruntime>=1.32.0",
-    "praat-parselmouth>=0.4.7",
+    "praat-parselmouth>=0.4.7; sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64')",   # no ready-made wheel there
     "sherpa-onnx>=2.0.3",
     "soundfile>=0.14.0",
     "soxr>=1.2.0",

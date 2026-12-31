@@ -5,9 +5,13 @@ Per-install infrastructure: the site file (hosts, where components run, settings
 Stdlib only, no internal dependencies.
 
 ```
-cp libs/onmysayso-infra/examples/onmysayso.site.example.toml onmysayso.site.toml   # uncommitted; edit it
+uv run onmysayso site init            # writes onmysayso.site.toml (uncommitted) from a few questions; a larger one is in examples/
+uv run onmysayso setup plan           # changes nothing; its last line is the command that installs
 uv run onmysayso doctor [--json] [--strict] [--component ID] [--site FILE] [--root DIR] [--timeout S]
 ```
+
+`setup apply` and `rollback` on this computer need root and say so; once something is installed, `plan` does too. A step that fails
+says what the command printed, and a service has to stay up for a few seconds before its step counts as done.
 
 Exit 0 nothing failed (warnings pass unless `--strict`), 1 a check failed, 2 the site file or a manifest is invalid,
 3 the command broke. Output has names and sentences only: no secret, file content, header or query string.

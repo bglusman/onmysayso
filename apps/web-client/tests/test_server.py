@@ -668,6 +668,47 @@ def test_a_spoken_off_the_record_phrase_reaches_the_brain_as_the_mode():
     assert brain.calls[0]["mode"] == "off_the_record"
 
 
+@pytest.mark.parametrize(("category", "words"), [
+    ("auth", "did not accept the key"),
+    ("quota", "out of credit or quota"),
+    ("region", "not available in this region"),
+    ("redirect", "redirected the request"),
+    ("network", "cannot be reached"),
+    ("unknown", "failed to answer"),
+])
+def test_an_answer_that_fails_says_what_kind_of_failure_and_never_the_exception_itself(category, words):
+    class NoModel(RecordingBrain):
+        async def reply(self, **kw):
+            e = RuntimeError("http://secret-host.example/v1 said no")
+            e.category = category
+            raise e
+            yield ""
+
+    async def case():
+        async with Session(_brain_cfg(NoModel())) as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi"})
+            (said,) = [x["message"] for x in await s.until("reply.done") if isinstance(x, dict) and x["type"] == "error"]
+            assert words in said and "secret-host" not in said
+    go(case)
+
+
+def test_a_turn_timeout_does_not_blame_the_chat_model():
+    class SlowTurn(RecordingBrain):
+        async def reply(self, **kw):
+            raise TimeoutError("turn deadline exceeded at secret-host")
+            yield ""
+
+    async def case():
+        async with Session(_brain_cfg(SlowTurn())) as s:
+            await s.hello()
+            await s.send({"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi"})
+            (said,) = [x["message"] for x in await s.until("reply.done") if isinstance(x, dict) and x["type"] == "error"]
+            assert "the turn took too long" in said
+            assert "chat model" not in said and "secret-host" not in said
+    go(case)
+
+
 def test_a_raising_brain_ends_the_turn_with_error_and_still_marks_the_turn_done():
     brain = RecordingBrain(fail=True)
 
