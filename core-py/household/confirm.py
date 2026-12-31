@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 ANSWER_S = 60.0  # for the yes
+ASSUMED_REFUSAL = "I need to be sure it's you before I do that. Please say it again in a full sentence."
+ASSUMED_GAVE_UP = "I still couldn't tell whose voice that was, so I haven't done it."
 
 _LEAD = r"\W*(?:(?:oh|ok|okay|actually|please|well|hey|just|sorry|um|uh|hm+)\b\W*)*"
 _IT = r"(?:it|that|this|them|those|these|(?:the|that|this) (?:whole )?(?:thing|one)|about (?:it|that|this))"
@@ -47,6 +49,7 @@ class ConfirmOffer:
     key: ConfirmKey
     until: float
     asked_with: Any
+    more: bool = False  # already asked for a fuller sentence to be sure whose voice it was
 
 
 def read_answer(said: str) -> Answer | None:

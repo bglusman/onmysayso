@@ -10,6 +10,7 @@ import sys
 import time
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from onmysayso_client.people import People, voice_ceiling
@@ -220,6 +221,17 @@ def _apply_voice_guards(
     return account, recognized, ceiling, is_between
 
 
+def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, account: str) -> bool:
+    """Whether a turn carried on from somebody's session still sounds like ``account``.
+
+    ``nearest`` alone only says it is not clearly somebody else: a child nobody enrolled passes that. ``alike`` asks for more.
+    """
+    if known is None or known.how != "session":
+        return True
+    everyone = {**people.accounts, **people.newcomers}  # somebody introduced by voice counts too
+    return everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+
+
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
@@ -237,10 +249,15 @@ class CeilingPicker:
         self._private = private
         self._unknown_ceiling = unknown_ceiling
         self._roles: dict[str, Role] = {}
+        self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    @property
+    def known_by(self) -> KnownBy | None:
+        return self._known_by if self._known_by is not None else getattr(self._inner, "known_by", None)
 
     def roles(self) -> dict[str, Role]:
         try:
@@ -252,17 +269,15 @@ class CeilingPicker:
         return self._roles
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
-        """Whether this turn may have the rights of who it is taken for. In a shared room a turn that only goes on from
-        somebody's last one must also sound like them, or a child's "yes" right after an adult would run as the adult. In a
-        private room it goes on as theirs. The one place that says so, for a household's policy to decide later."""
-        if known is None or known.how != "session" or self._private:
-            return True
-        # ``nearest`` alone only says it is not clearly somebody else: a child nobody enrolled passes that. ``alike`` asks for more.
-        everyone = {**self._people.accounts, **self._people.newcomers}  # somebody introduced by voice counts too
-        return everyone.get(known.nearest) == account and bool(getattr(self._inner, "alike", False))
+        """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
+        last one must also sound like them (``nearest`` and ``alike``), in both shared and private rooms: in a shared
+        room the whole ceiling drops, and in a private room ordinary rights stay while high-harm actions and open
+        confirmations are held back by the core. The one place that says so."""
+        return _session_sounds_alike(self._people, self._inner, known, account)
 
     async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self.ceiling = Tier.RESTRICTED  # while this turn is not judged
+        self._known_by = None
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
@@ -272,7 +287,12 @@ class CeilingPicker:
         )
         self.drop = False
         if not self._carried_rights(known, account):
-            self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
+            if known is not None and known.how == "session":
+                self._known_by = replace(known, nearest="", alike=False)
+            if not self._private:
+                self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
+        elif known is not None and known.how == "session":
+            self._known_by = replace(known, alike=True)
         if self._playback_mode() != "off":
             # Only a voice judged from this very request counts: not a session's, not several short ones joined, not a name.
             judged = judged_from_turn(self._inner, known)
@@ -316,11 +336,16 @@ class CallAccountPicker:
         self._roles: dict[str, Role] = {}
         self._has_call_voices = True  # fail closed until a profile store load shows none
         self._store_ok = False
+        self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
         self.drop = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    @property
+    def known_by(self) -> KnownBy | None:
+        return self._known_by if self._known_by is not None else getattr(self._inner, "known_by", None)
 
     def _load_store(self) -> tuple[dict[str, Role], bool, bool]:
         try:
@@ -351,10 +376,15 @@ class CallAccountPicker:
             return False
         if known.how == "voice":
             return True
-        if known.how != "session":
-            return False
-        everyone = {**self._people.accounts, **self._people.newcomers}
-        return everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+        return known.how == "session" and _session_sounds_alike(self._people, inner, known, account)
+
+    def _mark_session_known_by(self, inner: Any, known: KnownBy | None, account: str) -> None:
+        if known is None or known.how != "session":
+            return
+        if _session_sounds_alike(self._people, inner, known, account):
+            self._known_by = replace(known, alike=True)
+        else:
+            self._known_by = replace(known, nearest="", alike=False)
 
     async def pick(
         self,
@@ -367,6 +397,7 @@ class CallAccountPicker:
     ) -> str:
         self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
         self.drop = False
+        self._known_by = None
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
@@ -402,22 +433,27 @@ class CallAccountPicker:
         if default_speaker is not None:
             # Never widen rights beyond the authenticated account's ceiling.
             if picked_ceiling > default_speaker.ceiling:
+                self._mark_session_known_by(inner, known, default_speaker.identity)
                 self.ceiling = default_speaker.ceiling
                 return default_speaker.identity
             # Lowering (e.g. child speaking on a parent's phone) always switches once recognized.
             if picked_ceiling < default_speaker.ceiling:
+                self._mark_session_known_by(inner, known, account)
                 self.ceiling = picked_ceiling
                 return account
             # A follow-up without the wake phrase that does not sound like the account gets unknown rights and no private memory.
             if followup and not self._sounds_like_account(inner, known, account):
+                self._mark_session_known_by(inner, known, account)
                 self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling)
                 return self._people.unknown
             # Same tier (another adult on a parent's phone): switch only when judged from this utterance's voice.
             if judged_from_turn(inner, known):
                 self.ceiling = min(default_speaker.ceiling, picked_ceiling)
                 return account
+            self._mark_session_known_by(inner, known, default_speaker.identity)
             self.ceiling = default_speaker.ceiling
             return default_speaker.identity
+        self._mark_session_known_by(inner, known, account)
         self.ceiling = picked_ceiling
         return account
 

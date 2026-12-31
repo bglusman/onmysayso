@@ -13,8 +13,8 @@ apart at this microphone in either a private or a shared room. Only the voice de
 used. Every enrolled voice must already be in `profiles` (`local-satellite learn NAME --role adult|teen|child FILE...`, checked
 with `local-satellite who FILE...` and `local-satellite check`). Unclear or unknown voices use `unknown` and default to
 `unknown_ceiling = "restricted"`; `children` stay restricted and need an account of their own. A voice can be imitated or
-mistaken: it is not a lock. In a private room a short follow-up during an open voice session keeps the recognized person's
-rights; in a shared room it keeps them only when the turn still sounds like that person. `still_learning` is off by default.
+mistaken: it is not a lock. In a private room (and on a call) a short follow-up during an open voice session keeps the recognized person's
+ordinary rights (lights, timers, music, answers), but high-harm actions (locks, purchases, private memory, hosted audio) and saying yes to an open confirmation require a turn that sounds like that person; otherwise it refuses in one short sentence and asks for a full sentence (a household can change this with the `carried_yes` policy rule). In a shared room it keeps rights only when the turn still sounds like that person. Before saving a new adult voice introduced by a known adult, that adult confirms once at the end in their normal certain voice (two failed tries end politely with nothing saved). `still_learning` is off by default.
 When using `[people]`, list `unknown` and every account in `accounts` and `newcomers` under `attested_accounts` in the core's
 config. Without `[people]`, behaviour is unchanged.
 

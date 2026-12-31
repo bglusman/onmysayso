@@ -56,7 +56,7 @@ class Asked:
 def only_assumed(voice: SpeakerVoice | None) -> bool:
     """The turn counts as the person's who was recognized a moment ago, but does not sound clearly most like them. Nothing lasting is done on that:
     it may be somebody else."""
-    return voice is not None and voice.how == "session" and not voice.nearest
+    return voice is not None and voice.how == "session" and (not voice.nearest or voice.alike is False)
 
 
 def _plain(text: str) -> str:

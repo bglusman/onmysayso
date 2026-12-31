@@ -230,6 +230,7 @@ class InMemoryCoreServer:
                     why=v_raw.get("why"),
                     nearest=v_raw.get("nearest"),
                     saved=tuple(str(s) for s in (v_raw.get("saved") or ())),
+                    alike=v_raw.get("alike") if isinstance(v_raw.get("alike"), bool) else None,
                 )
                 if isinstance(v_raw, dict)
                 else None,

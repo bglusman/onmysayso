@@ -596,6 +596,7 @@ class SimBridge:
                 why=known_by.why or None,
                 nearest=known_by.nearest or None,
                 saved=known_by.saved,
+                alike=known_by.alike,
             ) if known_by is not None else None,
         )
         await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)

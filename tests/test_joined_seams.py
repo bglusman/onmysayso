@@ -476,8 +476,11 @@ async def test_p2_4_cut_save_queues_outcome_notice_for_person_or_introducer_only
     intro._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2").astype(np.float32) / 32768 for _ in range(4)]
     intro._meeting.marks = [theo_v]
     intro._meeting.turns = 4
+    intro._meeting.awaiting_introducer = True
+    intro._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
 
-    turn = asyncio.create_task(intro.reply("Skip.", [], _access("k-someone", "unknown")))
+    assert await intro.pick(sound(0, 4.0), "Yes.") == "k-alex"
+    turn = asyncio.create_task(intro.reply("Yes.", [], _access("k-alex")))
     await asyncio.wait_for(in_learn.wait(), timeout=2.0)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -809,7 +812,10 @@ async def test_calls6_2_outcome_notices_ttl_separate_lines_and_call_stranger_fal
         intro._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2").astype(np.float32) / 32768 for _ in range(4)]
         intro._meeting.marks = [theo_v]
         intro._meeting.turns = 4
-        turn = asyncio.create_task(intro.reply("Skip.", [], _access("k-someone", "unknown")))
+        intro._meeting.awaiting_introducer = True
+        intro._meeting.ask = "I'm about to remember this voice as Theo. Kael, was that Theo speaking?"
+        assert await intro.pick(sound(0, 4.0), "Yes.") == "k-kael"
+        turn = asyncio.create_task(intro.reply("Yes.", [], _access("k-kael")))
         await asyncio.wait_for(in_learn.wait(), timeout=2.0)
         turn.cancel()
         with pytest.raises(asyncio.CancelledError):

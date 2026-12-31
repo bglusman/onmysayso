@@ -235,9 +235,13 @@ def _parse_voice(v: Any) -> SpeakerVoice:
     if not isinstance(v, dict):
         raise _bad("speaker.voice", "expected an object")
     how = _enum("speaker.voice.how", VOICE_HOW)(v.get("how"))
+    alike = v.get("alike")
+    if alike is not None and not isinstance(alike, bool):
+        raise _bad("speaker.voice.alike", "expected a boolean")
     return SpeakerVoice(how=how, why=_opt(_enum("speaker.voice.why", VOICE_WHY))(v.get("why")),
                         nearest=None if v.get("nearest") is None else _name("speaker.voice.nearest", v["nearest"]),
-                        saved=() if v.get("saved") is None else _names(v["saved"]))
+                        saved=() if v.get("saved") is None else _names(v["saved"]),
+                        alike=alike)
 
 
 def _speaker(v: Any) -> TurnSpeaker:
@@ -288,6 +292,7 @@ class SpeakerVoice:
     why: str | None = None
     nearest: str | None = None
     saved: tuple[str, ...] = ()
+    alike: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -670,7 +675,7 @@ def _encode_value(v: Any) -> Any:
         return out
     if isinstance(v, SpeakerVoice):
         return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),
-                **({"saved": list(v.saved)} if v.saved else {})}
+                **({"saved": list(v.saved)} if v.saved else {}), **({"alike": v.alike} if v.alike is not None else {})}
     if isinstance(v, InlineSpeakerCheck):
         out = {"mixed": v.mixed}
         if v.score is not None:

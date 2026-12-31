@@ -487,7 +487,7 @@ class HouseholdBridge:
         speaker = m.TurnSpeaker(
             account=acct,
             check=m.InlineSpeakerCheck(score=check.score, mixed=bool(check.mixed)) if check is not None else None,
-            voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None, saved=known_by.saved)
+            voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None, saved=known_by.saved, alike=known_by.alike)
             if known_by is not None
             else None,
         )

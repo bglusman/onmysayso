@@ -229,7 +229,7 @@ class _InMemoryBrainBridge:
         self._seq += 1
         tid = f"t-{self._seq}"
         limit = None if access.profile == "adult" else ("teen" if access.profile == "teen" else "restricted")
-        voice = (m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None, saved=known_by.saved)
+        voice = (m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None, saved=known_by.saved, alike=known_by.alike)
                  if known_by is not None else None)
         playing = bool(self._is_playing())
         chunks: list[str] = []

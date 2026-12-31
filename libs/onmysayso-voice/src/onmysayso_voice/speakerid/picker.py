@@ -57,6 +57,7 @@ class KnownBy:
     nearest: str = ""  # of none: the one it sounds most like, when that is more than chance. Of session: that person, when it sounds clearly most like them
     saved: tuple[str, ...] = ()  # the people of this device who have a saved voice
     between: tuple[str, ...] = ()  # when why == "between_two": the close pair it could be
+    alike: bool | None = None  # when how == "session": whether the utterance itself cleared short_threshold for that person
 
 
 def judged_from_turn(picker: object, known: KnownBy | None) -> bool:
@@ -249,8 +250,10 @@ class VoicePicker:
             self._pending = (next_last, next_unclear)
         else:
             self._last, self._unclear = next_last, next_unclear
+        is_alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
         if voice in self._accounts:
-            self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved)
+            self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved,
+                                    alike=is_alike if how == "session" else None)
         elif between:
             self.known_by = KnownBy("none", "between_two", "", self._saved, between=between)
         else:
@@ -258,7 +261,7 @@ class VoicePicker:
             plausible_between = tuple(sorted(n for n in d.plausible if n in self._accounts)) if why_none == "between_two" else ()
             near = best in self._accounts and d.confidence >= self._short_threshold and d.margin_to_next >= self._policy.margin
             self.known_by = KnownBy("none", why_none, best if near else "", self._saved, between=plausible_between)
-        self.alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
+        self.alike = is_alike
         self.too_short = d.reason == "too_short"
         self.score = d.confidence if (voice is not None and how == "voice") else -1.0
         account = self._accounts.get(voice, self._unknown) if voice is not None else self._unknown

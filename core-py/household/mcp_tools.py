@@ -27,7 +27,7 @@ from typing import Any
 from onmysayso_tools.mcp import MODERN, HttpClient, McpClient, McpError, McpTool, RpcError, StdioClient
 from onmysayso_tools.outcome import Changed, Failed, Looked, Malformed, Unsure
 
-from household.confirm import ANSWER_S, read_answer
+from household.confirm import ANSWER_S, ASSUMED_GAVE_UP, ASSUMED_REFUSAL, read_answer
 from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig
 
 log = logging.getLogger("household.mcp")
@@ -332,6 +332,7 @@ class AskedChange:
     person: str
     until: float
     again: bool = False  # the question was put a second time
+    more: bool = False  # already asked for a fuller sentence to be sure whose voice it was
 
 
 def _data(server: McpServerConfig, text: str, *, failed: bool) -> str:
@@ -466,8 +467,10 @@ class TurnMcp:
             return ""
         return f"{'One thing is not done yet. ' if after_words else ''}This is what I would do. In {self.asked.words}. Shall I do it?"
 
-    def answer(self, said: str, *, person: str | None, may: Callable[[McpServerConfig, McpToolConfig], bool]) -> str | None:
-        """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over."""
+    def answer(self, said: str, *, person: str | None, may: Callable[[McpServerConfig, McpToolConfig], bool],
+               assumed: bool) -> str | None:
+        """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over.
+        ``assumed``: it is taken for the person recognized a moment ago, and does not sound clearly most like them."""
         before, self._before = self._before, None
         found = self._hub.find(before.name) if before is not None else None
         if before is None or found is None or before.person != person:
@@ -484,6 +487,11 @@ class TurnMcp:
                 return "I didn't get a plain yes, so I haven't done it."
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, again=True), True
             return "I haven't done that yet. Shall I do exactly what I read out? Please say just yes or no."
+        if assumed:
+            if before.more:
+                return ASSUMED_GAVE_UP
+            self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
+            return ASSUMED_REFUSAL
         server, tool = found
         if not may(server.cfg, tool) or before.name not in server.definitions:
             return "I can't do that right now, so I haven't."

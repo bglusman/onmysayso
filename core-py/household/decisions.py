@@ -29,7 +29,7 @@ T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
-    "skill_choice",
+    "skill_choice", "carried_yes",
 ]
 
 
@@ -246,6 +246,20 @@ class SkillChoiceFacts:
 class SkillChoiceOutcome:
     """Plain output of ``skill_choice``: one offered skill name, or ``"ask"``."""
     choice: str
+
+
+@dataclass(frozen=True)
+class CarriedYesFacts:
+    """Plain input facts for ``carried_yes``: whether a session-carried turn may act on high-harm or open confirmation."""
+    how: str
+    alike: bool
+    kind: str  # "high_harm" | "confirm"
+
+
+@dataclass(frozen=True)
+class CarriedYesOutcome:
+    """Plain output of ``carried_yes``."""
+    allow: bool
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -613,15 +627,19 @@ def _decide_skill_choice(facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceO
     return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome(winner))
 
 
+def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]:
+    return DecisionResult(DecisionStatus.DECIDED, CarriedYesOutcome(allow=not (facts.how == "session" and not facts.alike)))
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
-                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts)
+                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
                    | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult]
-                   | DecisionResult[SkillChoiceOutcome])
+                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome])
 
 
 @overload
@@ -652,6 +670,8 @@ def decide(name: Literal["open_question"], facts: OpenQuestionFacts) -> Decision
 def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
 @overload
 def decide(name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
+@overload
+def decide(name: Literal["carried_yes"], facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -701,5 +721,9 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, SkillChoiceFacts):
                 raise TypeError(f"skill_choice requires SkillChoiceFacts, got {type(facts).__name__}")
             return _decide_skill_choice(facts)
+        case "carried_yes":
+            if not isinstance(facts, CarriedYesFacts):
+                raise TypeError(f"carried_yes requires CarriedYesFacts, got {type(facts).__name__}")
+            return _decide_carried_yes(facts)
         case _:
             assert_never(name)
