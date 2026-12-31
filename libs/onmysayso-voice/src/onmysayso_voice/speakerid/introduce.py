@@ -143,7 +143,7 @@ class _LearnRejected(Exception):
 
 
 _CANCELLED = "\x00cancelled"
-_MEETING_ADULT_NOTE = "While I'm learning a new voice, I wasn't sure enough who spoke, so I answered as a guest."
+_MEETING_ADULT_NOTE = "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest."
 
 
 @dataclass
@@ -248,6 +248,9 @@ class Introductions:
         self._saved_names: set[str] = set()
         self._outcomes: dict[str, str] = {}
         self._pending_notice: str | None = None
+        self._guest_notice: str | None = None
+        self._reask_notice: str | None = None
+        self._unheard_notice: str | None = None
         self._newly_close: set[str] = set()
         self._asked_pair: tuple[str, ...] | None = None
         self._asked_at: float = 0.0
@@ -484,6 +487,14 @@ class Introductions:
     def _finish_meeting(self, m: _Meeting, outcome: str) -> None:
         self._outcomes[m.name] = outcome
         self._meeting = None
+        self._reask_notice = None
+
+    def _reask(self, m: _Meeting) -> str:
+        if not m.ask:
+            return ""
+        if self._is_child(m.name) and not m.agreed:
+            return m.ask
+        return f"{m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
 
     def _expire_notice(self, m: _Meeting) -> str:
         name = m.name.title()
@@ -495,18 +506,20 @@ class Introductions:
         """True while an introduction is waiting past its spoken reminders so ``VoiceCore`` keeps checking for expiry."""
         return self._meeting is not None and self._clock() - self._touched <= EXPIRES_S
 
-    def _queue_notice(self, text: str) -> None:
-        if text:
-            self._pending_notice = f"{self._pending_notice} {text}" if self._pending_notice else text
-
     def take_notice(self, _identity: str) -> str:
         """One-shot notice spoken as its own short utterance after a real reply (never prepended verbatim)."""
-        notice, self._pending_notice = self._pending_notice, None
-        return notice or ""
+        persistent, self._pending_notice = self._pending_notice, None
+        guest, self._guest_notice = self._guest_notice, None
+        reask, self._reask_notice = self._reask_notice, None
+        self._unheard_notice = persistent
+        return " ".join(p for p in (persistent, guest, reask) if p)
 
     def restore_notice(self, _identity: str, text: str) -> None:
-        """Restore a notice whose playback did not complete so the user still hears it next time."""
-        if text and not self._pending_notice:
+        """Restore only 'I stopped / I saved nothing' notices whose playback did not complete; drop guest notes."""
+        kept, self._unheard_notice = self._unheard_notice, None
+        if kept and kept in text and not self._pending_notice:
+            self._pending_notice = kept
+        elif kept is None and text and not self._pending_notice and "I stopped" in text and "I saved nothing" in text:
             self._pending_notice = text
 
     async def game_timeout(self, identity: str) -> str:
@@ -554,6 +567,7 @@ class Introductions:
         self._meeting = self._forgetting = None
         self._meeting_restricted = self._meeting_lowered_adult = False
         self._meeting_consent_voice = None
+        self._guest_notice = self._reask_notice = None
         self._clear_pair_state()
         if (inner := getattr(self._brain, "window_closed", None)) is not None:
             inner(identity)
@@ -573,6 +587,7 @@ class Introductions:
     async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
         self._own_line = False
         self._saved_during_turn = False
+        self._reask_notice = None
         meeting_restricted = self._meeting_restricted
         lowered_adult = self._meeting_lowered_adult
         consent_voice = self._meeting_consent_voice
@@ -607,11 +622,14 @@ class Introductions:
             elif _is_ambiguous_pair(known):
                 access = self._pair_access(access, known.between)
             inner = await self._brain.reply(text, history, access, **kwargs)
+            reask = self._reask(self._meeting) if self._meeting is not None else ""
             if lowered_adult:
                 if not inner:
                     self._own_line = True
-                    return _MEETING_ADULT_NOTE
-                self._queue_notice(_MEETING_ADULT_NOTE)
+                    return f"{_MEETING_ADULT_NOTE} {reask}" if reask else _MEETING_ADULT_NOTE
+                self._guest_notice = _MEETING_ADULT_NOTE
+            if inner and reask:
+                self._reask_notice = reask
             return inner
         self._touched, self._own_line = self._clock(), True
         return line
@@ -974,13 +992,14 @@ class Introductions:
         closest = max((s for n, s in known.items() if n != m.name), default=-1.0)
         own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
         matches_meeting, near_tie, closest_name = self._meeting_match(m, mark, known)
-        if (lowered_adult or voice not in (None, m.name)) and not matches_meeting:
+        child_first = self._is_child(m.name) and not m.marks
+        if (lowered_adult or voice not in (None, m.name)) and not matches_meeting and not (lowered_adult and child_first):
             if near_tie and m.ask:
                 m.turns += 1
                 if m.turns >= MOST_TURNS:
                     self._outcomes[m.name] = f"No, I couldn't tell {name} apart from {closest_name.title()}, so I saved nothing."
                     return self._next(m, f"I can't tell {name} apart from {closest_name.title()}, so I saved nothing. We can try again later.")
-                return f"That sounded close to {closest_name.title()}. {name}, {m.ask[0].lower()}{m.ask[1:]}"
+                return f"I couldn't tell you and {closest_name.title()} apart just then. {name}, please tell me again: {m.ask[0].lower()}{m.ask[1:]}"
             return None  # somebody else (clear adult below KNOWN_WELL gets guest explanation in reply())
         if not _SKIP.fullmatch(text):
             log.info("introduction: %.1f s, like the answers before %s, like a known voice %.2f", len(x) / MODEL_RATE,

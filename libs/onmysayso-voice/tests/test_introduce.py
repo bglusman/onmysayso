@@ -25,6 +25,11 @@ def sync(test):
     return run
 
 
+def needs_client() -> None:
+    """With the rights a satellite gives to a turn. This library is also tested alone, where that package is missing; the whole gate has it."""
+    pytest.importorskip("onmysayso_client")
+
+
 def sound(voice: float, seconds: float = 8.0) -> bytes:
     return np.full(int(seconds * 16000), int(voice * 3000), "<i2").tobytes()
 
@@ -1266,7 +1271,7 @@ async def test_meeting_near_tie_stays_in_meeting_or_strips_rights_and_account(tm
     # Open question: tie belongs to the meeting and never reaches the core.
     await intro.pick(sound(3, 4.0), "I went to the park.")
     out = await intro.reply("I went to the park.", [], Access("k-kael"))
-    assert "close to Kael" in out and brain.asked == []
+    assert "I couldn't tell you and Kael apart just then. Theo, please tell me again:" in out and brain.asked == []
     # Private phrase below KNOWN_WELL (0.55 < 0.65) gets nobody's account and unknown rights (simple P1 rule).
     from onmysayso_voice.speakerid.access import ALL, PROFILES, DeviceProfile, TurnAccess
     low_tie = np.array([0.55, 0.0, 0.50, 0.668, 0.0, 0.0, 0.0, 0.0])
@@ -2023,6 +2028,7 @@ async def test_p1_meeting_simple_rule_across_all_reviewer_sequences(tmp_path):
     """P1-1 + P2-6: from meeting open until over, only voice-alone >= KNOWN_WELL keeps a known account (open and private,
     before yes, during child intro, after yes, poor turn, even with unknown_ceiling=adult). Clear adults below KNOWN_WELL
     hear a short explanation without naming the adult."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
@@ -2140,6 +2146,7 @@ async def test_p1_meeting_not_certain_session_turn_stays_unknown(tmp_path):
 @sync
 async def test_p1_meeting_blocks_held_rest_and_listening_mode_in_voice_core(tmp_path):
     """P1-1: VoiceCore checks the picker before held rest ('go on') and listening-mode changes."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.access import ALL
@@ -2389,6 +2396,7 @@ async def test_p2_stop_during_relearn_preserves_existing_adult_voice(tmp_path, m
 @sync
 async def test_p2_outside_meeting_between_adults_keeps_unknown_ceiling(tmp_path):
     """P2-3: outside a meeting, two alike adults get the household's unknown_ceiling (adult/teen/restricted), never less."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.access import DeviceProfile, TurnAccess
@@ -2559,6 +2567,7 @@ async def test_child_yes_by_introducer_below_known_well_succeeds_and_hint_still_
     """Review alike5 #1: the adult who opened a child intro may give yes/no with their normal certain voice even when
     scoring below KNOWN_WELL (0.65). Core rights stay restricted, non-certain/session/too_short/ambiguous/stranger yes
     still hears 'I need to hear a little more', and another adult at 0.55 cannot say yes."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile, TurnAccess
@@ -2672,6 +2681,7 @@ async def test_newcomer_resembling_adult_near_tie_stays_in_interview_and_counts(
     """Review alike5 #2: during an interview, a newcomer answer that resembles a known adult (score >= threshold,
     < KNOWN_WELL -> lowered_adult=True, near_tie=True) never goes to the core, counts toward MOST_TURNS, and closes
     cleanly without saving."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.access import DeviceProfile, TurnAccess
@@ -2720,7 +2730,8 @@ async def test_newcomer_resembling_adult_near_tie_stays_in_interview_and_counts(
     for turn_no in range(1, MOST_TURNS):
         out = await turn(2, "I went for a long walk in the park today.")
         assert len(brain.asked) == calls_before, f"answer {turn_no} leaked to core"
-        assert "sounded close to kael" in out.lower()
+        assert "i couldn't tell you and kael apart just then." in out.lower()
+        assert "theo, please tell me again:" in out.lower()
         assert intro._meeting is not None and intro._meeting.turns == turn_no
     final = await turn(2, "I also cooked dinner for everyone.")
     assert len(brain.asked) == calls_before
@@ -2733,6 +2744,7 @@ async def test_newcomer_resembling_adult_near_tie_stays_in_interview_and_counts(
 async def test_meeting_lowered_adult_note_spoken_once_after_reply_early_speech_on_and_off(tmp_path, stream_first):
     """Review alike5 #3: with early speech on AND off, a lowered-adult guest reply is never repeated, and the
     guest explanation is spoken exactly once, strictly AFTER the reply."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.policy import Tier, _unit
@@ -2787,7 +2799,7 @@ async def test_meeting_lowered_adult_note_spoken_once_after_reply_early_speech_o
     joined = " ".join(tts.said)
     assert joined.count("First sentence here.") == 1, f"reply repeated: {tts.said}"
     assert joined.count("Second sentence follows.") == 1, f"reply repeated: {tts.said}"
-    note_idxs = [i for i, s in enumerate(tts.said) if "answered as a guest" in s.lower()]
+    note_idxs = [i for i, s in enumerate(tts.said) if "i wasn't sure who said that, so i answered the way i would for a guest." in s.lower()]
     reply_idxs = [i for i, s in enumerate(tts.said) if "First sentence here." in s or "Second sentence follows." in s]
     assert len(note_idxs) == 1, f"note not spoken once: {tts.said}"
     assert note_idxs[0] > max(reply_idxs), f"note spoken before reply: {tts.said}"
@@ -2796,7 +2808,7 @@ async def test_meeting_lowered_adult_note_spoken_once_after_reply_early_speech_o
     # Empty core reply still speaks the guest explanation once.
     tts.said.clear()
     await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="silent")
-    assert len(tts.said) == 1 and "answered as a guest" in tts.said[0].lower()
+    assert len(tts.said) == 1 and "i wasn't sure who said that, so i answered the way i would for a guest." in tts.said[0].lower()
 
 
 @sync
@@ -2804,6 +2816,7 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
     """Demo scene: a stranger is introduced by an adult in a noisy room — check what is SAID at every single line:
     introduction, newcomer's question before yes, yes, three answers, adult's noisy remark in between, saved voice,
     and newcomer's first real request."""
+    needs_client()
     from onmysayso_client.hearing import CeilingPicker, TurnSource
     from onmysayso_client.people import People
     from onmysayso_voice.speakerid.policy import Tier, _unit
@@ -2864,36 +2877,44 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
         await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(idx, dur), text=text)
         return list(tts.said)
 
+    from onmysayso_voice.speakerid.introduce import QUESTIONS
+
     # 1. Adult introduces stranger.
     said = await say_line(0, "Meet Theo.")
     assert said == ["Hi Theo, nice to meet you! If I may learn your voice, please say: yes, you can learn my voice."]
 
-    # 2. Newcomer asks a question before consenting: answered as guest, interview stays open.
+    # 2. Newcomer asks a question before consenting: answered as guest, open question re-asked to Theo.
     said = await say_line(3, "What time is it?")
-    assert said == ["It is ten o'clock."]
+    assert said == [
+        "It is ten o'clock.",
+        "Theo, if I may learn your voice, please say: yes, you can learn my voice.",
+    ]
     assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
     assert intro._meeting is not None and not intro._meeting.agreed
 
     # 3. Newcomer agrees.
     said = await say_line(2, "Yes, you can learn my voice.")
-    assert len(said) == 1 and said[0].startswith("Thank you! I'll ask a few questions so I can hear you talk.")
+    assert said == [f"Thank you! I'll ask a few questions so I can hear you talk. {QUESTIONS[0]}"]
     assert intro._meeting.agreed is True
 
     # 4. Answer 1 (noisy, 10 s: 4 s yes + 10 s = 14 s < halfway 15 s).
     said = await say_line(3, "I walked by the river and saw two herons this morning.", dur=10.0)
-    assert len(said) == 1 and said[0].startswith("Thank you.")
+    assert said == [f"Thank you. {QUESTIONS[1]}"]
 
-    # 5. Adult remark in between (noisy, score 0.58 < KNOWN_WELL): answered as guest, note spoken once AFTER reply.
+    # 5. Adult remark in between (noisy, score 0.58 < KNOWN_WELL): answered as guest, note then re-ask to Theo.
     said = await say_line(1, "Turn off the oven.")
     assert said == [
         "I cannot do that as a guest.",
-        "While I'm learning a new voice, I wasn't sure enough who spoke, so I answered as a guest.",
+        (
+            "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest. "
+            f"Theo, {QUESTIONS[1][0].lower()}{QUESTIONS[1][1:]}"
+        ),
     ]
     assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
 
     # 6. Answer 2 (noisy, crosses halfway: 24 s >= 15 s).
     said = await say_line(3, "I really love vegetable soup with crusty bread and garlic.", dur=10.0)
-    assert len(said) == 1 and said[0].startswith("Thanks, we're more than halfway.")
+    assert said == [f"Thanks, we're more than halfway. {QUESTIONS[2]}"]
 
     # 7. Answer 3 (noisy, enough speech: 34 s >= 30 s -> voice saved!).
     said = await say_line(3, "Last summer I visited the mountains and hiked every day.", dur=10.0)
@@ -2904,3 +2925,405 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
     said = await say_line(2, "What is on my calendar?")
     assert said == ["You have dinner at seven."]
     assert brain.people[-1] == "k-theo" and brain.access[-1].profile == "adult"
+
+
+@pytest.mark.parametrize("stream_first", [True, False])
+@sync
+async def test_guest_note_dropped_when_cut_and_notice_waits_after_question_reply(tmp_path, stream_first):
+    """Point 2: guest notes are dropped when cut off (only 'I stopped / I saved nothing' notices persist),
+    and a reply ending in a question keeps its question last while the notice waits for the next reply."""
+    needs_client()
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.introduce import _MEETING_ADULT_NOTE
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.core import Speaker, VoiceCore
+    from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    kael_noisy = _unit(np.array([0.58, 0.0, np.sqrt(1.0 - 0.58**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: kael_noisy})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    now = [0.0]
+
+    class QBrain(Brain):
+        accepts_stream = True
+
+        async def reply(self, text, history, access, on_delta=None, **kw):
+            if text == "ask question":
+                ans = "I checked your list. Which day would you like?"
+            elif text == "plain":
+                ans = "Okay, done."
+            else:
+                ans = "It is ten o'clock."
+            if on_delta is not None:
+                on_delta(ans)
+            return ans
+
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo"})
+    intro = Introductions(
+        QBrain(), emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: now[0],
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+    tts = StubSynthesizer()
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("unused"), synthesizer=tts,
+                     brain=intro, guard_s=0, game_timeout_s=0, person_picker=cp,
+                     reply_target_words=40, stream_first_sentence=stream_first)
+    core._speakers = {"k-kael": Speaker("k-kael", Tier.ADULT), "k-someone": Speaker("k-someone", Tier.RESTRICTED)}
+
+    orig_speak = core._speak
+    cut_notice = [False]
+
+    async def maybe_cut(transport, text, **kw):
+        if cut_notice[0] and ("guest" in text.lower() or "ran out of time" in text.lower()):
+            cut_notice[0] = False
+            return False
+        return await orig_speak(transport, text, **kw)
+
+    core._speak = maybe_cut
+
+    # 1. Guest note cut off -> dropped (not restored for next turn).
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(0, 4.0), text="Meet Theo.")
+    cut_notice[0] = True
+    tts.said.clear()
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="What time is it?")
+    assert intro._guest_notice is None and intro._pending_notice is None and intro._reask_notice is None
+    assert intro.take_notice("k-someone") == ""
+
+    # 2. Direct restore_notice with guest note is dropped; persistent notice is kept.
+    intro.restore_notice("k-someone", _MEETING_ADULT_NOTE)
+    assert intro._pending_notice is None
+    stopped_msg = "I stopped trying to learn Theo's voice because we ran out of time, so I saved nothing. Say meet Theo whenever you want to try again."
+    intro.restore_notice("k-someone", stopped_msg)
+    assert intro._pending_notice == stopped_msg
+    assert intro.take_notice("k-someone") == stopped_msg
+
+    # 3. Combined persistent + guest note cut off -> only persistent part is kept.
+    intro._pending_notice = stopped_msg
+    intro._guest_notice = _MEETING_ADULT_NOTE
+    combined = intro.take_notice("k-someone")
+    assert stopped_msg in combined and _MEETING_ADULT_NOTE in combined
+    intro.restore_notice("k-someone", combined)
+    assert intro._pending_notice == stopped_msg
+    assert "guest" not in intro._pending_notice.lower()
+    intro.take_notice("k-someone")
+
+    # 4. Reply ending in a question keeps the question last; persistent notice waits for next reply.
+    now[0] += EXPIRES_S + 1
+    tts.said.clear()
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(0, 4.0), text="ask question")
+    assert " ".join(tts.said) == "I checked your list. Which day would you like?"
+    assert tts.said[-1].endswith("Which day would you like?")
+    assert intro._pending_notice is not None and "ran out of time" in intro._pending_notice
+    tts.said.clear()
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(0, 4.0), text="plain")
+    assert tts.said[0] == "Okay, done."
+    assert len(tts.said) == 2 and "ran out of time" in tts.said[1]
+    assert intro._pending_notice is None
+
+
+@sync
+async def test_child_resembling_adult_first_answers_count_and_stay_out_of_core(tmp_path):
+    """Point 3: after an adult's yes for a child, a child whose voice resembles a known adult has their
+    first answers counted without going to the core or saving the adult's voice."""
+    needs_client()
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.introduce import MOST_TURNS
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.access import access_for
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    child_like_kael = _unit(np.array([0.55, 0.0, np.sqrt(1.0 - 0.55**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: child_like_kael})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"junior": "k-junior"}, children=("junior",))
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        children=people.children, clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+
+    async def turn(idx: int, text: str) -> str:
+        acc = await cp.pick(sound(idx, 4.0), text=text)
+        assert cp.ceiling is not None
+        base = access_for(cp.ceiling, None)
+        return await intro.reply(text, [], TurnAccess(base.profile, base.caps, DeviceProfile.SHARED, "voice_lower", acc))
+
+    await turn(0, "Meet Junior.")
+    # Interruption before child consent re-asks the introducer, not "Junior, Kael, ...".
+    assert await turn(0, "What time is it?") == "from the core"
+    assert intro.take_notice("k-someone") == "Kael, if I may learn Junior's voice, please say: yes, you can learn Junior's voice."
+
+    assert "Thank you!" in await turn(0, "Yes, you can learn Junior's voice.")
+    calls_before = len(brain.asked)
+    for turn_no in range(1, MOST_TURNS):
+        out = await turn(1, "I played with my dog today.")
+        assert len(brain.asked) == calls_before, f"child answer {turn_no} leaked to core"
+        assert intro._meeting is not None and intro._meeting.turns == turn_no
+        assert intro._meeting.clips == []
+        assert out.startswith("I think that was somebody else. Junior, ")
+    final = await turn(1, "I like drawing rockets.")
+    assert len(brain.asked) == calls_before
+    assert "saved nothing" in final.lower()
+    assert intro._meeting is None and "junior" not in ProfileStore.load(path).roles
+
+
+@sync
+async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, monkeypatch):
+    """Point 4a: window_closed during a running save sets cancel, _reconcile_learn takes the cancel branch,
+    and _gather reverts if cancel arrives between _learn's final check and resuming."""
+    import threading
+    from contextlib import contextmanager
+    import onmysayso_voice.speakerid.introduce as intro_mod
+    from onmysayso_voice.speakerid.policy import _unit
+
+    alex_v = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo_v = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: alex_v, 1: theo_v})
+    path = tmp_path / "voices.npz"
+    base = ProfileStore()
+    base.enroll("alex", Role.ADULT, [alex_v, alex_v])
+    base.save(path)
+
+    def make_intro():
+        return Introductions(
+            Brain(), emb, path, {"alex": "k-alex"}, {"theo": "k-theo"}, "k-someone",
+            lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+            clock=lambda: 0.0,
+        )
+
+    loop = asyncio.get_running_loop()
+
+    # A. window_closed while _learn is blocked before changing(): sets cancel and never saves.
+    intro_a = make_intro()
+    in_learn = asyncio.Event()
+    release_a = threading.Event()
+    real_learn_a = intro_a._learn
+    orig_save = ProfileStore.save
+    saves = [0]
+
+    def count_save(self, p):
+        saves[0] += 1
+        return orig_save(self, p)
+
+    monkeypatch.setattr(ProfileStore, "save", count_save)
+
+    def blocked_learn(name, clips, practice=False):
+        loop.call_soon_threadsafe(in_learn.set)
+        release_a.wait(timeout=5.0)
+        return real_learn_a(name, clips, practice=practice)
+
+    monkeypatch.setattr(intro_a, "_learn", blocked_learn)
+    await intro_a.pick(sound(0, 4.0), "Meet Theo.")
+    await intro_a.reply("Meet Theo.", [], Access("k-alex"))
+    intro_a._meeting.agreed = True
+    intro_a._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro_a._meeting.marks = [theo_v]
+    intro_a._meeting.turns = 4
+    turn_a = asyncio.create_task(intro_a.reply("Skip.", [], Access("k-someone")))
+    await asyncio.wait_for(in_learn.wait(), timeout=2.0)
+    entry_a = intro_a._in_flight_learn["theo"]
+    intro_a.window_closed("k-someone")
+    assert entry_a.cancel.is_set() is True
+    assert intro_a._meeting is None
+    turn_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_a
+    release_a.set()
+    for _ in range(200):
+        if "theo" not in intro_a._in_flight_learn and "removing" not in intro_a._outcomes.get("theo", ""):
+            break
+        await asyncio.sleep(0.01)
+    assert saves[0] == 0
+    assert "theo" not in ProfileStore.load(path).roles
+    assert "theo" not in intro_a._in_flight_learn
+    assert "saved nothing" in intro_a._outcomes["theo"].lower()
+    monkeypatch.setattr(ProfileStore, "save", orig_save)
+
+    # B. _gather cancelled and window_closed fired after commit -> _reconcile_learn cancel branch reverts disk save.
+    intro_b = make_intro()
+    orig_changing = intro_mod.changing
+    committed_b = asyncio.Event()
+    release_b = threading.Event()
+
+    @contextmanager
+    def pause_after_commit(p):
+        with orig_changing(p) as st:
+            yield st
+        loop.call_soon_threadsafe(committed_b.set)
+        release_b.wait(timeout=5.0)
+
+    monkeypatch.setattr(intro_mod, "changing", pause_after_commit)
+    await intro_b.pick(sound(0, 4.0), "Meet Theo.")
+    await intro_b.reply("Meet Theo.", [], Access("k-alex"))
+    intro_b._meeting.agreed = True
+    intro_b._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro_b._meeting.marks = [theo_v]
+    intro_b._meeting.turns = 4
+    turn_b = asyncio.create_task(intro_b.reply("Skip.", [], Access("k-someone")))
+    await asyncio.wait_for(committed_b.wait(), timeout=2.0)
+    turn_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_b
+    assert "theo" in ProfileStore.load(path).roles
+    intro_b.window_closed("k-someone")
+    release_b.set()
+    for _ in range(200):
+        if "theo" not in intro_b._in_flight_learn and "saved nothing" in intro_b._outcomes.get("theo", "").lower():
+            break
+        await asyncio.sleep(0.01)
+    assert "theo" not in ProfileStore.load(path).roles
+    assert "theo" not in intro_b._in_flight_learn
+    assert "saved nothing" in intro_b._outcomes["theo"].lower()
+    monkeypatch.setattr(intro_mod, "changing", orig_changing)
+
+    # C. Cancel flag set after _learn returns None (before _gather resumes) -> _gather reverts committed save.
+    intro_c = make_intro()
+    real_learn_c = intro_c._learn
+
+    def commit_then_cancel(name, clips, practice=False):
+        res = real_learn_c(name, clips, practice=practice)
+        assert res is None and intro_c._in_flight_learn[name].committed is True
+        intro_c._in_flight_learn[name].cancel.set()
+        return res
+
+    monkeypatch.setattr(intro_c, "_learn", commit_then_cancel)
+    await intro_c.pick(sound(0, 4.0), "Meet Theo.")
+    await intro_c.reply("Meet Theo.", [], Access("k-alex"))
+    intro_c._meeting.agreed = True
+    intro_c._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
+    intro_c._meeting.marks = [theo_v]
+    intro_c._meeting.turns = 4
+    out_c = await intro_c.reply("Skip.", [], Access("k-someone"))
+    assert out_c == "Okay, I stopped. I saved nothing."
+    assert "theo" not in ProfileStore.load(path).roles
+    assert "saved nothing" in intro_c._outcomes["theo"].lower()
+
+
+@sync
+async def test_adult_and_teen_pair_capped_to_teen(tmp_path):
+    """Point 4b: an ambiguous adult + teen pair is capped to teen (never adult), and stays unknown under restricted ceiling."""
+    needs_client()
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.access import access_for
+
+    kael_v = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    teen_v = _unit(np.array([0.90, 0.436, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    mid = _unit(np.array([0.97, 0.24, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: mid})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael_v, kael_v])
+    store.enroll("teen", Role.TEEN, [teen_v, teen_v])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    for unknown_ceiling, expected_profile in ((Tier.ADULT, "teen"), (Tier.RESTRICTED, "unknown")):
+        brain = Brain()
+        people = People(path, "campplus", {"kael": "k-kael", "teen": "k-teen"}, "k-someone", 0.4, 0.05, 180.0)
+        intro = Introductions(
+            brain, emb, path, people.accounts, {}, people.unknown,
+            lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+            clock=lambda: 0.0,
+        )
+        cp = CeilingPicker(intro, people, private=False, unknown_ceiling=unknown_ceiling, turn_source=lambda: TurnSource.WAKE)
+        acc = await cp.pick(sound(0, 4.0), text="Turn off the oven.")
+        assert acc == "k-someone" and cp.ceiling == (Tier.TEEN if unknown_ceiling is Tier.ADULT else Tier.RESTRICTED)
+        base = access_for(cp.ceiling, None)
+        await intro.reply("Turn off the oven.", [], TurnAccess(base.profile, base.caps, DeviceProfile.SHARED, "voice_lower", acc))
+        assert brain.people[-1] == "k-someone"
+        assert brain.access[-1].profile == expected_profile
+        assert brain.access[-1].caps == PROFILES[expected_profile]
+
+    # Direct _pair_access check: even if caller passed adult access, adult + teen pair lowers to teen.
+    brain2 = Brain()
+    people2 = People(path, "campplus", {"kael": "k-kael", "teen": "k-teen"}, "k-someone", 0.4, 0.05, 180.0)
+    intro2 = Introductions(
+        brain2, emb, path, people2.accounts, {}, people2.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    adult_access = TurnAccess("adult", PROFILES["adult"], DeviceProfile.SHARED, "voice_lower", "k-someone")
+    await intro2.pick(sound(0, 4.0), text="Turn off the oven.")
+    await intro2.reply("Turn off the oven.", [], adult_access)
+    assert brain2.access[-1].profile == "teen" and brain2.access[-1].caps == PROFILES["teen"]
+
+    # Asked-pair flow also executes the kept request at teen rights, never adult.
+    ask = await intro2.reply("What is on my calendar?", [], adult_access)
+    assert ask == "Is this Kael or Teen?"
+    out = await intro2.reply("Kael.", [], adult_access)
+    assert out == "Got it, Kael. from the core"
+    assert brain2.access[-1].profile == "teen" and brain2.access[-1].caps == PROFILES["teen"]
+
+
+@sync
+async def test_discard_pick_restores_meeting_restriction_and_consent_voice(tmp_path):
+    """Point 4c: discard_pick restores _meeting_restricted, _meeting_lowered_adult, and _meeting_consent_voice."""
+    from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.policy import _unit
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    kael_55 = _unit(np.array([0.55, 0.0, np.sqrt(1.0 - 0.55**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: kael_55})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    intro = Introductions(
+        brain, emb, path, {"kael": "k-kael"}, {"junior": "k-junior"}, "k-someone",
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        children=("junior",), clock=lambda: 0.0,
+    )
+    await intro.pick(sound(0, 4.0), "Meet Junior.")
+    await intro.reply("Meet Junior.", [], Access("k-kael"))
+
+    # Non-deferred pick with Kael at 0.55 sets all three meeting flags.
+    assert await intro.pick(sound(1, 4.0), text="Turn off the oven.") == "k-someone"
+    assert intro._meeting_restricted is True
+    assert intro._meeting_lowered_adult is True
+    assert intro._meeting_consent_voice == "kael"
+    assert intro.certain is False and intro.known_by.how == "none"
+
+    # A deferred pick with strong Kael (>= KNOWN_WELL) clears those flags while pending.
+    assert await intro.pick(sound(0, 4.0), text="stop", defer=True) == "k-kael"
+    assert intro._meeting_restricted is False
+    assert intro._meeting_lowered_adult is False
+    assert intro._meeting_consent_voice is None
+
+    # discard_pick must put all three back.
+    intro.discard_pick()
+    assert intro._meeting_restricted is True
+    assert intro._meeting_lowered_adult is True
+    assert intro._meeting_consent_voice == "kael"
+    assert intro.certain is False and intro.known_by.how == "none"
+
+    # Following reply still uses the restored restriction (guest access + guest note).
+    out = await intro.reply("Turn off the oven.", [], TurnAccess("adult", PROFILES["adult"], DeviceProfile.SHARED, "voice_lower", "k-kael"))
+    assert out == "from the core"
+    assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+    assert "i wasn't sure who said that, so i answered the way i would for a guest." in intro.take_notice("k-someone").lower()
+
+    # And after another discard_pick, restored _meeting_consent_voice still accepts child consent.
+    assert await intro.pick(sound(1, 4.0), text="Yes, you can learn Junior's voice.") == "k-someone"
+    assert await intro.pick(sound(0, 4.0), text="stop", defer=True) == "k-kael"
+    intro.discard_pick()
+    consent_out = await intro.reply("Yes, you can learn Junior's voice.", [], Access("k-someone"))
+    assert consent_out.startswith("Thank you!") and intro._meeting is not None and intro._meeting.agreed is True

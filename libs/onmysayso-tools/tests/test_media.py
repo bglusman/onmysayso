@@ -2321,3 +2321,223 @@ def test_p3_stop_during_slow_spotify_play_stops_queue_and_sends_stop_again() -> 
         assert "stopped" in play_out.lower()
     finally:
         t.close_timers()
+
+
+@pytest.mark.parametrize("bad_state", ["unavailable", "unknown"])
+def test_unavailable_speaker_at_stop_or_play_keeps_saved_modes(tmp_path, bad_state: str) -> None:
+    """Point 4d: unavailable/unknown speaker at stop or play sends no mode commands and keeps saved modes."""
+    cat = {
+        "artists": [_ma_item("artist", "The Beatles", "library://artist/42")],
+        "albums": [_ma_item("album", "Kind of Blue", "library://album/9")],
+    }
+    state_file = tmp_path / "quiet.json"
+    modes_file = tmp_path / "quiet.modes.json"
+    ha = FakeHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t = Tool(ha, cfg(), quiet_state_path=state_file)
+    try:
+        t.run({"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"}, said="only the Beatles")
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Unavailable/unknown at stop: keeps entry and file, sends no repeat_set/shuffle_set.
+        ha.states[SOUNDBAR] = {"state": bad_state, "attributes": {}}
+        ha.posts.clear()
+        t.run({"action": "stop"}, said="stop")
+        assert not any(p[0].endswith(("repeat_set", "shuffle_set")) for p in ha.posts)
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Unavailable/unknown at ordinary play: keeps entry and file, sends no repeat_set/shuffle_set.
+        ha.posts.clear()
+        t.run({"action": "play", "kind": "music", "query": "Kind of Blue", "media_type": "album"}, said="play Kind of Blue")
+        assert not any(p[0].endswith(("repeat_set", "shuffle_set")) for p in ha.posts)
+        assert SOUNDBAR in t._own_modes and modes_file.exists()
+
+        # Once speaker returns idle with repeat="all"/shuffle=True, stop restores both and clears file.
+        ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "all", "shuffle": True}}
+        ha.posts.clear()
+        t.run({"action": "stop"}, said="stop")
+        assert any(p[0].endswith("repeat_set") and p[1]["repeat"] == "off" for p in ha.posts)
+        assert any(p[0].endswith("shuffle_set") and p[1]["shuffle"] is False for p in ha.posts)
+        assert SOUNDBAR not in t._own_modes and not modes_file.exists()
+    finally:
+        t.close_timers()
+
+
+def test_audiobook_start_checks_stop_and_second_play_survives_late_first_return() -> None:
+    """Point 5: starting an audiobook checks for an intervening stop, and a second play started after
+    stop is never stopped or cleared by the first play returning late."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from onmysayso_tools.audiobookshelf import AbsBook, AbsPlayback
+
+    def make_shelf(on_start):
+        class SlowShelf:
+            def search(self, query: str) -> list[AbsBook]:
+                if "two" in query.lower():
+                    return [AbsBook("b2", "Book Two", "Author B")]
+                return [AbsBook("b1", "Book One", "Author A")]
+
+            def start(self, item_id: str, title: str) -> AbsPlayback:
+                on_start(item_id)
+                return AbsPlayback(item_id, title, f"http://abs.invalid/track/{item_id}.mp3", 120.0, 0.0, 1200.0, 1200.0)
+
+            def save_progress(self, *args: Any) -> None:
+                pass
+
+        return SlowShelf()
+
+    # A. Stop arrives while abs.start() is running -> no play_media, no media_seek, no _books.
+    in_start = threading.Event()
+    release_start = threading.Event()
+    calls_a: list[str] = []
+
+    class TrackHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls_a.append(service)
+            super().media_call(service, entity_id, data)
+
+    ha_a = TrackHA()
+    ha_a.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_a = Tool(ha_a, cfg(audiobooks=True), abs=make_shelf(lambda _id: (in_start.set(), release_start.wait(timeout=3.0))))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_book = pool.submit(t_a.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                 may_play_audiobooks=True)
+            assert in_start.wait(timeout=2.0)
+            t_a.run({"action": "stop"}, said="stop")
+            release_start.set()
+            out_a = f_book.result(timeout=3.0)
+        assert "media_player/play_media" not in calls_a
+        assert "media_player/media_seek" not in calls_a
+        assert SOUNDBAR not in t_a._books
+        assert "stopped" in out_a.lower()
+    finally:
+        t_a.close_timers()
+
+    # B. Stop arrives while audiobook play_media is running -> sends second stop, skips seek, leaves idle.
+    in_play_b = threading.Event()
+    release_play_b = threading.Event()
+    calls_b: list[str] = []
+
+    class SlowBookHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls_b.append(service)
+            if service == "media_player/play_media":
+                in_play_b.set()
+                release_play_b.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    ha_b = SlowBookHA()
+    ha_b.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_b = Tool(ha_b, cfg(audiobooks=True), abs=make_shelf(lambda _id: None))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_book = pool.submit(t_b.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                 may_play_audiobooks=True)
+            assert in_play_b.wait(timeout=2.0)
+            t_b.run({"action": "stop"}, said="stop")
+            release_play_b.set()
+            out_b = f_book.result(timeout=3.0)
+        assert calls_b.count("media_player/media_stop") == 2
+        assert "media_player/media_seek" not in calls_b
+        assert ha_b.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t_b._books
+        assert "stopped" in out_b.lower()
+    finally:
+        t_b.close_timers()
+
+    # C. Second audiobook play starts after stop; first audiobook returning late must NOT stop or clear it.
+    in_play_c = threading.Event()
+    release_play_c = threading.Event()
+    calls_c: list[tuple[str, str | None]] = []
+
+    class LateFirstBookHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            cid = (data or {}).get("media_content_id")
+            calls_c.append((service, cid))
+            if service == "media_player/play_media" and cid and "b1" in cid:
+                in_play_c.set()
+                release_play_c.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/play_media":
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    ha_c = LateFirstBookHA()
+    ha_c.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_c = Tool(ha_c, cfg(audiobooks=True), abs=make_shelf(lambda _id: None))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_first = pool.submit(t_c.run, {"action": "play", "kind": "audiobook", "query": "Book One"},
+                                  may_play_audiobooks=True)
+            assert in_play_c.wait(timeout=2.0)
+            t_c.run({"action": "stop"}, said="stop")
+            out_second = t_c.run({"action": "play", "kind": "audiobook", "query": "Book Two"},
+                                 may_play_audiobooks=True)
+            assert out_second.startswith("Playing Book Two")
+            release_play_c.set()
+            f_first.result(timeout=3.0)
+        assert sum(1 for svc, _ in calls_c if svc == "media_player/media_stop") == 1
+        assert ha_c.states[SOUNDBAR]["state"] == "playing"
+        assert SOUNDBAR in t_c._books and t_c._books[SOUNDBAR].item_id == "b2"
+    finally:
+        t_c.close_timers()
+
+    # D. Second Spotify play starts after stop; first Spotify play returning late must NOT stop or queue track 2.
+    in_play_d = threading.Event()
+    release_play_d = threading.Event()
+    calls_d: list[tuple[str, str | None]] = []
+
+    class LateFirstSpotifyHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            cid = (data or {}).get("media_content_id")
+            calls_d.append((service, cid))
+            if service == "media_player/play_media" and cid == "spotify:track:first1":
+                in_play_d.set()
+                release_play_d.wait(timeout=3.0)
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/play_media":
+                self.states[entity_id] = {"state": "playing", "attributes": {"media_content_id": cid}}
+                return
+            if service == "media_player/media_stop":
+                self.states[entity_id] = {"state": "idle", "attributes": {}}
+                return
+            super().media_call(service, entity_id, data)
+
+    class TwoQuerySpotify:
+        def find(self, name: str, mtype: str | None) -> Found:
+            if name == "Second":
+                return Found("album", "Second", "Second", ("spotify:track:second1",), True)
+            return Found("album", "First", "First", ("spotify:track:first1", "spotify:track:first2"), True)
+
+    ha_d = LateFirstSpotifyHA()
+    ha_d.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t_d = Tool(ha_d, cfg(music_backend="spotify"), spotify=TwoQuerySpotify())
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_first = pool.submit(t_d.run, {"action": "play", "kind": "music", "query": "First", "media_type": "album"},
+                                  said="play First", may_send_out=True)
+            assert in_play_d.wait(timeout=2.0)
+            t_d.run({"action": "stop"}, said="stop")
+            out_second = t_d.run({"action": "play", "kind": "music", "query": "Second", "media_type": "album"},
+                                 said="play Second", may_send_out=True)
+            assert out_second.startswith("Playing Second")
+            release_play_d.set()
+            f_first.result(timeout=3.0)
+        assert sum(1 for svc, _ in calls_d if svc == "media_player/media_stop") == 1
+        assert all(cid != "spotify:track:first2" for _, cid in calls_d)
+        assert ha_d.states[SOUNDBAR]["state"] == "playing"
+        assert SOUNDBAR in t_d._music and t_d._music[SOUNDBAR].title == "Second"
+    finally:
+        t_d.close_timers()

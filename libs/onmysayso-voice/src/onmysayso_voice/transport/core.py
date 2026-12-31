@@ -1527,10 +1527,13 @@ class VoiceCore:
                 return "no_wake"
             self._arm_game_timer(transport, who.identity)
             return "no_reply"
-        notice_text = str(take_notice(who.identity)) if callable(take_notice := getattr(self._brain, "take_notice", None)) else ""
+        notice_text = ""
         notice_heard = False
         try:
             reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
+            defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
+            if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
+                notice_text = str(take_notice(who.identity))
             turn: _Turn | None = None
             if past is not None:
                 turn = _Turn(access.caps, text)

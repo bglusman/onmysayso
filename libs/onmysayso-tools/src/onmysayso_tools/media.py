@@ -764,6 +764,7 @@ class MediaTool:
     _started: dict[str, float] = field(default_factory=dict)  # speaker entity -> when we last started something on it
     _acted: dict[str, int] = field(default_factory=dict)  # speaker entity -> sequence of our last command on it
     _stopped_seq: dict[str, int] = field(default_factory=dict)  # speaker entity -> count of stop requests
+    _play_seq: dict[str, int] = field(default_factory=dict)  # speaker entity -> count of play requests started
     _act_seq: int = 0
     _own_at: dict[str, datetime] = field(default_factory=dict)  # speaker entity -> our last command
     _reported_vol: dict[str, float] = field(default_factory=dict)  # speaker entity -> the volume it last reported
@@ -1479,24 +1480,34 @@ class MediaTool:
             return self._play_ma_locked(found, room, entity, elsewhere=elsewhere, shuffle=shuffle,
                                         only=only, radio_mode=radio_mode, time_limit=time_limit)
 
-    def _stop_seq(self, entity: str) -> int:
+    def _begin_play(self, entity: str) -> tuple[int, int]:
         with self._lock:
-            return self._stopped_seq.get(entity, 0)
+            play_seq = self._play_seq.get(entity, 0) + 1
+            self._play_seq[entity] = play_seq
+            return self._stopped_seq.get(entity, 0), play_seq
 
     def _stopped_since(self, entity: str, seq: int) -> bool:
         with self._lock:
             return self._stopped_seq.get(entity, 0) > seq
 
-    def _cancel_interrupted_play(self, entity: str, room: str) -> str:
+    def _superseded_by_play(self, entity: str, play_seq: int) -> bool:
+        with self._lock:
+            return self._play_seq.get(entity, 0) > play_seq
+
+    def _cancel_interrupted_play(self, entity: str, room: str, play_seq: int) -> str:
+        with self._lock:
+            if self._play_seq.get(entity, 0) > play_seq:
+                return f"Play on the {room} speaker was replaced by a newer request."
+            self._music.pop(entity, None)
+            self._books.pop(entity, None)
+            self._last_played.pop(entity, None)
         try:
             self._command("media_player/media_stop", entity, state="idle")
         except (HaError, AllowlistError) as e:
             log.warning("could not stop speaker after interrupted play: %s", _log_reason(e))
-        with self._lock:
-            self._music.pop(entity, None)
-            self._last_played.pop(entity, None)
         with self._entity_lock(entity):
-            self._restore_mode_subset_locked(entity)
+            if not self._superseded_by_play(entity, play_seq):
+                self._restore_mode_subset_locked(entity)
         return f"Stopped playback on the {room} speaker because stop was asked while it was starting."
 
     def _play_ma_locked(self, found: Found, room: str, entity: str, *, elsewhere: bool,
@@ -1553,7 +1564,7 @@ class MediaTool:
         caveats: list[str] = []
         sent_shuffle = want_shuffle
         sent_radio = effective_radio is not None
-        stop_before = self._stop_seq(entity)
+        stop_before, play_seq = self._begin_play(entity)
         while True:
             try:
                 self._command("music_assistant/play_media", entity, payload, state="playing")
@@ -1596,7 +1607,7 @@ class MediaTool:
                         self._persist_modes_locked()
                 raise
         if self._stopped_since(entity, stop_before):
-            return self._cancel_interrupted_play(entity, room)
+            return self._cancel_interrupted_play(entity, room, play_seq)
         shuffle_ok = sent_shuffle
         shuffle_ours = sent_shuffle
         repeat_ours = False
@@ -1625,7 +1636,7 @@ class MediaTool:
             except AllowlistError:
                 caveats.append("I could not turn on repeat, so it may stop instead of starting over")
         if self._stopped_since(entity, stop_before):
-            return self._cancel_interrupted_play(entity, room)
+            return self._cancel_interrupted_play(entity, room, play_seq)
         rec_repeat = (
             (prev_repeat if prev_repeat is not None else "off")
             if (repeat_ours and prev_repeat != "all")
@@ -1637,6 +1648,8 @@ class MediaTool:
             else (prior.shuffle_prev if prior is not None else None)
         )
         with self._lock:
+            if self._play_seq.get(entity, 0) > play_seq:
+                return f"Play on the {room} speaker was replaced by a newer request."
             if rec_repeat is not None or rec_shuffle is not None:
                 self._own_modes[entity] = _OwnModes(repeat_prev=rec_repeat, shuffle_prev=rec_shuffle)
             else:
@@ -1676,7 +1689,7 @@ class MediaTool:
             return self._play_ma(found, room, entity, elsewhere=elsewhere, shuffle=shuffle, only=only,
                                  radio_mode=radio_mode, time_limit=time_limit)
         self._clear_own_modes(entity)
-        stop_before = self._stop_seq(entity)
+        stop_before, play_seq = self._begin_play(entity)
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
@@ -1688,7 +1701,9 @@ class MediaTool:
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
                 if self._stopped_since(entity, stop_before):
-                    return self._cancel_interrupted_play(entity, room)
+                    return self._cancel_interrupted_play(entity, room, play_seq)
+            if self._superseded_by_play(entity, play_seq):
+                return f"Play on the {room} speaker was replaced by a newer request."
             self._record_music(entity, found.uris, found.kind, found.name)
             base = f"Playing {found.spoken} on the {room} speaker"
             if time_limit:
@@ -1700,7 +1715,9 @@ class MediaTool:
             "media_content_type": "music",
             "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})}, state="playing")
         if self._stopped_since(entity, stop_before):
-            return self._cancel_interrupted_play(entity, room)
+            return self._cancel_interrupted_play(entity, room, play_seq)
+        if self._superseded_by_play(entity, play_seq):
+            return f"Play on the {room} speaker was replaced by a newer request."
         self._record_music(entity, (), mtype or "plex", query)
         base = f"Asked for {query} on the {room} speaker"
         if time_limit:
@@ -1795,15 +1812,24 @@ class MediaTool:
             # Starting a session records the book as in progress on the real server: a dry run opens none and saves
             # nothing (the search above is a read).
             return self._done(f"Would play the audiobook {title or item_id} on the {room} speaker", heard=not elsewhere)
+        stop_before, play_seq = self._begin_play(entity)
         self._save_book_position(entity, forget=True)
         self._clear_own_modes(entity)
         pb = self.abs.start(item_id, title)
+        if self._stopped_since(entity, stop_before):
+            if self._superseded_by_play(entity, play_seq):
+                return f"Play on the {room} speaker was replaced by a newer request."
+            return f"Stopped playback on the {room} speaker because stop was asked while it was starting."
         self._command("media_player/play_media", entity, {
             "media_content_type": "music", "media_content_id": pb.url}, state="playing")
+        if self._stopped_since(entity, stop_before):
+            return self._cancel_interrupted_play(entity, room, play_seq)
         playing = f"Playing {pb.title or title} on the {room} speaker"
         seek_s = pb.offset_s if pb.offset_s >= 5 else 0.0
         book = _Playing(item_id, pb.track_start_s, pb.duration_s, pb.url, pb.track_duration_s, keep_s=seek_s)
         with self._lock:
+            if self._play_seq.get(entity, 0) > play_seq:
+                return f"Play on the {room} speaker was replaced by a newer request."
             self._books[entity] = book
             self._music.pop(entity, None)
             self._last_played.pop(entity, None)
@@ -1813,11 +1839,15 @@ class MediaTool:
         try:
             self.ha.media_call("media_player/media_seek", entity, {"seek_position": seek_s})
         except HaError as e:  # it plays all the same, only from an earlier place
+            if self._stopped_since(entity, stop_before):
+                return self._cancel_interrupted_play(entity, room, play_seq)
             log.warning("audiobook seek failed: %s", _log_reason(e))
             if e.unsure:
                 return Unsure(f"{playing}, but it is not known whether it skipped ahead to your place.",
                               "it's playing, but I'm not sure I skipped ahead to your place")
             return Failed(f"{playing}, but I could not skip ahead to your place.", "it's playing, but I couldn't skip ahead to your place")
+        if self._stopped_since(entity, stop_before):
+            return self._cancel_interrupted_play(entity, room, play_seq)
         book.keep_s = 0.0
         return self._done(f"{playing}, {RESUMING} {int(seek_s + pb.track_start_s) // 60} minutes", heard=not elsewhere)
 
