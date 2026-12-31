@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+/.claude/
+apps/livekit-agent/client/livekit-client.*
+
+# Per-site doctor config: addresses and hosts of one installation, never committed
+/onmysayso.site.toml
+# Real household files
+/household.json
+/.privacy-names

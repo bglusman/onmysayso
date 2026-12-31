@@ -1,0 +1,5 @@
+# A stock voice with a confident, slightly formal tone and a synthetic dashboard effect.
+backend = "qwen3-tts-1.7b"
+voice = "ryan"
+style = "Speak in a smooth, confident, slightly formal and dryly witty tone, clear and articulate."
+fx = "dashboard"

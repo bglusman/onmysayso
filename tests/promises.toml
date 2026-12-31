@@ -1,0 +1,243 @@
+# What the household core promises, and whether it does it. tests/test_promises_list.py keeps this honest.
+#
+#   kept        `test` passes (through the gateway where it can; some drive the brain directly)
+#   missing     not done or broken; needs `tracked`. A `test`, if given, is xfail(strict=True)
+#   unchecked   nobody has verified it; needs `tracked`
+#   superseded  replaced by a later decision; `note` says which
+#
+# `tracked` is the document that says so by the id of the promise (docs/ROADMAP.md, section 5).
+#
+# Rule: do not retire or replace a path until what it did is listed here and passes on the new one.
+# `decisions` are rows of docs/DECISIONS.md; every row is here or in [not_behaviour].
+
+[[promise]]
+id = "single-skill-no-model"
+says = "A request that calls for exactly one skill is handled without asking a language model."
+decisions = ["D10", "D17"]
+status = "kept"
+test = "core-py/tests/test_promises.py::test_a_request_for_one_skill_does_not_ask_the_model"
+note = "Needs decisions.router turned on (with decisions.routes including 'timers' for timer routes)."
+
+[[promise]]
+id = "timer-with-model-down"
+says = "Timers work while the language model is unreachable."
+decisions = ["D4"]
+status = "kept"
+test = "core-py/tests/test_promises.py::test_a_timer_can_be_set_while_the_model_is_down"
+note = "Needs decisions.router turned on with decisions.routes including 'timers'."
+
+[[promise]]
+id = "light-with-model-down"
+says = "A plain light command works while the language model is unreachable."
+decisions = ["D4"]
+status = "kept"
+test = "core-py/tests/test_promises.py::test_a_light_can_be_switched_while_the_model_is_down"
+
+[[promise]]
+id = "model-fallback"
+says = "With two models configured, a failing hosted model falls back to the local one."
+decisions = ["D4", "D20"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_a_failing_hosted_model_falls_back_to_the_local_one"
+
+[[promise]]
+id = "route-recorded"
+says = "Every turn records whether a model was asked and which tools ran."
+status = "kept"
+test = "core-py/tests/test_promises.py::test_every_turn_records_whether_a_model_was_asked"
+
+[[promise]]
+id = "private-stays-local"
+says = "With a local and a hosted model configured, a private turn stays on the local one."
+decisions = ["D26"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_private_turn_stays_local_offers_no_network_tools_and_is_person_visible"
+
+[[promise]]
+id = "private-without-local-model"
+says = "With only a hosted model, asking for privacy warns that it is not truly private, and private memories are not sent."
+decisions = ["D26"]
+status = "kept"
+test = "core-py/tests/test_promises.py::test_private_turn_without_private_model_warns_and_withholds_private_memories"
+
+[[promise]]
+id = "off-the-record-not-stored"
+says = "An off-the-record turn is not stored."
+decisions = ["D26"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_off_the_record_turn_writes_nothing_and_stays_local"
+
+[[promise]]
+id = "guest-marker"
+says = "A guest is told nothing will be remembered, and nothing is."
+decisions = ["D26"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_guest_device_reply_carries_the_guest_marker_and_stores_nothing"
+
+[[promise]]
+id = "shared-device-guest"
+says = "A shared device resolves to guest, with no hosted calls or memory tools."
+decisions = ["D29"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_shared_device_turn_withholds_memory_tools_with_or_without_a_guest_hint"
+
+[[promise]]
+id = "bare-private-trigger"
+says = "The bare words 'private' and 'privately' trigger private mode and how often they fire is logged."
+decisions = ["D30"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+note = "Phrase matching is tested in libs/onmysayso-memory/tests/test_memory.py, not wired into core-py/household."
+
+[[promise]]
+id = "web-tools-guarded"
+says = "Web search and fetch are never offered on private, off-the-record or child turns, guests may use them, and fetch_url refuses non-global addresses on every redirect hop."
+decisions = ["D31"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+note = "SSRF guard is tested in libs/onmysayso-tools/tests/test_tools.py and private/child withholding in core-py/tests/test_household_turns.py."
+
+[[promise]]
+id = "own-privacy-phrases"
+says = "A household, person or device can set its own words for asking for privacy."
+decisions = ["D26"]
+status = "missing"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "child-stays-local"
+says = "A child's turn stays on the local model, with no device control or memory."
+decisions = ["D13"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_child_turn_is_local_with_timers_but_no_device_control_or_memory"
+note = "Needs a local model. The one-provider trial has none: see private-without-local-model."
+
+[[promise]]
+id = "locks-refused"
+says = "On a shared voice call, nobody opens a lock or garage door unless the household grants it."
+status = "kept"
+test = "core-py/tests/test_home_tool_ws.py::test_attested_adult_default_grant_allows_lights_refuses_locks_and_logs_no_text"
+
+[[promise]]
+id = "outsiders-denied"
+says = "Guests, children and unknown voices cannot control devices beyond their grant."
+status = "kept"
+test = "core-py/tests/test_home_tool_ws.py::test_guest_child_unknown_unlisted_and_demoted_are_denied_end_to_end"
+
+[[promise]]
+id = "device-token"
+says = "A device without its token is refused."
+decisions = ["D18"]
+status = "kept"
+test = "core-py/tests/test_promises.py::test_a_device_with_the_wrong_token_is_refused"
+
+[[promise]]
+id = "agent-for-the-rest"
+says = "A turn no single skill covers goes to a model with the permitted tools."
+decisions = ["D24"]
+status = "kept"
+test = "core-py/tests/test_household_turns.py::test_normal_adult_turn_goes_hosted_with_full_tools_and_is_remembered"
+
+[[promise]]
+id = "say-something-while-slow"
+says = "A voice call hears something while a slow tool runs."
+decisions = ["D24"]
+status = "kept"
+test = "core-py/tests/test_wait_line.py::test_a_slow_tool_gets_a_line_after_a_second_and_a_fast_one_gets_none"
+
+[[promise]]
+id = "forget-asks-first"
+says = "Forgetting asks first, and a yes forgets only what was asked about."
+decisions = ["D25"]
+status = "kept"
+test = "core-py/tests/test_forget.py::test_only_a_yes_forgets_and_only_what_was_asked_about"
+
+[[promise]]
+id = "emphasis-shadow"
+says = "Emphasis is scored in shadow after the reply and never routes."
+decisions = ["D6"]
+status = "missing"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "hosted-finals-only"
+says = "Only final transcripts reach a hosted model, never partial or speculative ones."
+decisions = ["D14"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "ways-in"
+says = "Push-to-talk and hands-free web page, with later chat and Home Assistant ways in."
+decisions = ["D9"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "gemini-live-opt-in"
+says = "Gemini Live is opt-in per device and never on a child's."
+decisions = ["D12"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "wake-word"
+says = "Hands-free devices wake on a configurable phrase."
+decisions = ["D22"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "voice-per-person"
+says = "Each person can have their own reply voice."
+decisions = ["D23"]
+status = "unchecked"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "speaker-id"
+says = "Speaker identification is deferred."
+decisions = ["D27"]
+status = "superseded"
+note = "Built since, ahead of the plan."
+
+[[promise]]
+id = "no-yes-no-forgetting"
+says = "Without a plain yes nothing is forgotten."
+decisions = ["D25"]
+status = "kept"
+test = "core-py/tests/test_forget.py::test_without_a_plain_yes_nothing_is_forgotten"
+
+[[promise]]
+id = "skill-adds-no-core-file"
+says = "A skill declares how it is invoked and handles it; adding one changes no core file, and the core names none."
+status = "missing"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "decider-kind-and-place"
+says = "Whether code, a decision model or an LLM decides is fixed by the decision point. Where each runs is set separately and never changes which kind it is."
+status = "missing"
+tracked = "docs/ROADMAP.md"
+
+[[promise]]
+id = "game-judged-by-decision-model"
+says = "A normal game ruling comes from a decision model; an LLM plays, and reviews a disputed ruling."
+status = "missing"
+tracked = "docs/ROADMAP.md"
+
+# Plan rows that are about how to build, not about what the household gets.
+[not_behaviour]
+D1 = "core language"
+D2 = "other languages"
+D3 = "process layout"
+D5 = "packaging"
+D7 = "repo and contract freeze"
+D8 = "licences"
+D11 = "host placement"
+D15 = "slice 2 decision rule"
+D16 = "data retention question to a provider"
+D19 = "worker transport"
+D21 = "speech-to-text model choice"
+D28 = "working rules for agents"
+D32 = "data layer"

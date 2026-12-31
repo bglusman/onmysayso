@@ -8,7 +8,7 @@ summary = "Wyoming text-to-speech server in the household voice"
 key = "port"
 type = "port"
 default = 10210
-doc = "the port of --uri (default tcp://0.0.0.0:10210)"
+doc = "the port of --uri (default tcp://127.0.0.1:10210). The server has no login: for another machine, name one address on a network you trust"
 
 [[health]]
 name = "port"

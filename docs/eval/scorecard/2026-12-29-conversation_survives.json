@@ -1,0 +1,12 @@
+{
+  "metric": "conversation_survives",
+  "value": null,
+  "unit": "rate",
+  "better": "higher",
+  "n": 0,
+  "method": "roadmap-v1",
+  "limits": "Covered by scenes and regression tests, but not yet measured as a rate; a restricted short answer still got an empty history.",
+  "source": "docs/ROADMAP.md",
+  "commit": "9048c227",
+  "date": "2026-12-29"
+}

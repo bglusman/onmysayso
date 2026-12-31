@@ -1,0 +1,80 @@
+# Manifest (schema 2): builds Atom Echo firmware with our overlay and sends it to one device over the network (OTA).
+# OTA replaces the program only: the device keeps its Wi-Fi settings and pairing.
+schema = 2
+id = "atom-echo-firmware"
+version = "1.0.0"
+summary = "M5Stack Atom Echo firmware, ready for your own wake words"
+
+[[config]]
+key = "commit"
+type = "git-sha"
+required = true
+doc = "repository commit whose overlay (and wake word models, if you added any) is built"
+[[config]]
+key = "device_address"
+type = "string"
+required = true
+doc = "IP address of the Atom Echo (it must already be on your network)"
+[[config]]
+key = "upstream_tag"
+type = "string"
+default = "26.6.1"
+doc = "tag of esphome/wake-word-voice-assistants to build on"
+[[config]]
+key = "esphome_version"
+type = "string"
+default = "2026.5.3"
+doc = "ESPHome version that builds that tag"
+[[config]]
+key = "app_dir"
+type = "path"
+default = "/opt/onmysayso-atom-firmware"
+doc = "build directory (the toolchain makes it several GB)"
+
+[[install]]
+id = "apt"
+kind = "run"
+argv = [["apt-get", "update", "-q"], ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "python3-venv", "python3-pip", "git", "ca-certificates", "libusb-1.0-0"]]
+check = ["dpkg", "-s", "python3-venv", "python3-pip", "git", "ca-certificates"]
+undo = "none"
+leaves_behind = "the apt packages it installed"
+timeout = 600
+[[install]]
+id = "source"
+kind = "tree"
+dest = "${app_dir}/repo"
+commit = "${commit}"
+[[install]]
+id = "esphome"
+kind = "run"
+argv = [["python3", "-m", "venv", "${app_dir}/venv"], ["${app_dir}/venv/bin/pip", "install", "--quiet", "esphome==${esphome_version}"]]
+check = ["sh", "-c", "[ \"$(\"$1\" version 2>/dev/null)\" = \"Version: $2\" ]", "sh", "${app_dir}/venv/bin/esphome", "${esphome_version}"]
+undo = ["rm", "-rf", "--", "${app_dir}/venv"]
+timeout = 1200
+after = ["apt"]
+[[install]]
+id = "upstream"
+kind = "run"
+argv = [["rm", "-rf", "--", "${app_dir}/repo/deploy/atom-echo-firmware/upstream"], ["git", "clone", "-q", "--depth", "1", "--branch", "${upstream_tag}", "https://github.com/esphome/wake-word-voice-assistants", "${app_dir}/repo/deploy/atom-echo-firmware/upstream"]]
+check = ["sh", "-c", "[ \"$(git -C \"$1\" describe --tags 2>/dev/null)\" = \"$2\" ]", "sh", "${app_dir}/repo/deploy/atom-echo-firmware/upstream", "${upstream_tag}"]
+undo = ["rm", "-rf", "--", "${app_dir}/repo/deploy/atom-echo-firmware/upstream"]
+timeout = 600
+after = ["apt", "source"]
+[[install]]
+id = "build"
+kind = "run"
+argv = [["sh", "-c", "cd \"$1\" && PLATFORMIO_CORE_DIR=\"$2/platformio\" \"$2/venv/bin/esphome\" compile firmware.yaml > \"$2/build.log\" 2>&1 && printf '%s %s\\n' \"$3\" \"$4\" > \"$2/built\"", "sh", "${app_dir}/repo/deploy/atom-echo-firmware", "${app_dir}", "${commit}", "${upstream_tag}"]]
+check = ["sh", "-c", "[ \"$(cat \"$1\" 2>/dev/null)\" = \"$2 $3\" ]", "sh", "${app_dir}/built", "${commit}", "${upstream_tag}"]
+undo = "none"
+leaves_behind = "the build directory and toolchain under app_dir"
+timeout = 3600
+after = ["esphome", "upstream"]
+[[install]]
+id = "flash"
+kind = "run"
+argv = [["sh", "-c", "cd \"$1\" && PLATFORMIO_CORE_DIR=\"$2/platformio\" \"$2/venv/bin/esphome\" upload firmware.yaml --device \"$3\" > \"$2/flash.log\" 2>&1 && cp \"$2/built\" \"$2/flashed-$3\"", "sh", "${app_dir}/repo/deploy/atom-echo-firmware", "${app_dir}", "${device_address}"]]
+check = ["sh", "-c", "[ \"$(cat \"$1/flashed-$2\" 2>/dev/null)\" = \"$3 $4\" ]", "sh", "${app_dir}", "${device_address}", "${commit}", "${upstream_tag}"]
+undo = "none"
+leaves_behind = "the firmware on the device; flash a previous build or your own USB backup to go back"
+timeout = 900
+after = ["build"]

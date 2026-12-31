@@ -183,7 +183,7 @@ class ChatterboxHandler(AsyncEventHandler):
 
 def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--uri", default="tcp://0.0.0.0:10210")
+    ap.add_argument("--uri", default="tcp://127.0.0.1:10210", help="where to listen; there is no password, so name one address")
     ap.add_argument("--voices", type=Path, default=DEFAULT_VOICES, help="voices.toml (default: the PTT demo's)")
     ap.add_argument("--keep", type=int, default=2, help="voice models kept loaded")
     ap.add_argument("--no-warmup", action="store_true")

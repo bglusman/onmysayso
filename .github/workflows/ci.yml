@@ -1,0 +1,129 @@
+name: ci
+
+# For a public repository: GitHub's own machines, a token that can only read, and no secrets. A pull request from a fork runs exactly this.
+# Never use the trigger that runs a stranger's pull request with this repository's rights.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  UV_VERSION: "0.14.0"
+  # gitleaks: latest release as of 2026-12-08 (v8.30.1, 2026-03-21); sha256 from its checksums.txt.
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # linux_x64
+  # Dafny (spec/: the reference model's proofs): v4.11.0, still the latest release on 2026-12-23 (published 2025-08-25);
+  # the zip bundles its solver (Z3 4.12.1, listed in spec/dafny/Z3_TESTED). sha256 is the digest GitHub reports for the asset.
+  DAFNY_VERSION: "4.11.0"
+  DAFNY_LINUX_X64_SHA256: "a46a9ff7cdd720f7955854c78e95df13f4cfe6b80691b05f8654fe19e8267179"  # dafny-4.11.0-x64-ubuntu-22.04.zip
+
+jobs:
+  # One gate: CI runs ./scripts/check, the same script people run on their own machine. Tests that need models, microphones, GPUs or the
+  # network skip without them. Only the push-to-main guard is CI-only.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read  # for the push-to-main guard
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gl.tgz" | sha256sum -c -
+          tar xzf gl.tgz gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Install Dafny (pinned, checksum-verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          rm -rf dafny-dl && mkdir dafny-dl
+          curl -fsSLo dafny-dl/dafny.zip "https://github.com/dafny-lang/dafny/releases/download/v${DAFNY_VERSION}/dafny-${DAFNY_VERSION}-x64-ubuntu-22.04.zip"
+          echo "${DAFNY_LINUX_X64_SHA256}  dafny-dl/dafny.zip" | sha256sum -c -
+          unzip -q dafny-dl/dafny.zip -d dafny-dl
+          echo "$RUNNER_TEMP/dafny-dl/dafny" >> "$GITHUB_PATH"
+          echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
+      # The privacy scan runs without a list of household names: there is none to share with a public repository or a fork. Everything else
+      # it looks for is checked. On your own machine, keep a .privacy-names file (CONTRIBUTING.md).
+      - name: ./scripts/check (with the commit messages and commits of the pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/check --range "$BASE..$HEAD"
+      - name: ./scripts/check
+        if: github.event_name != 'pull_request'
+        env:
+          ONMYSAYSO_PRIVACY_NAMES_OPTIONAL: "1"
+        run: ./scripts/check
+      - name: Direct push to main detection
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m checks.main_push_guard "${{ github.sha }}" "${{ github.event.before }}"
+
+  # Each lib's tests, standalone: a sparse clone holding only the lib and its deps (docs/STRUCTURE.md), so a lib
+  # that secretly depends on root-level code fails here. Path filter: `libs` lists only the libs a PR touches,
+  # directly or through a dep, or all of them when the gate changes (checks/lib_graph.py); pushes to main run all.
+  libs:
+    runs-on: ubuntu-latest
+    outputs:
+      libs: ${{ steps.plan.outputs.libs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then libs=$(python3 -m checks.lib_graph matrix "$RANGE")
+          else libs=$(python3 -m checks.lib_graph matrix); fi
+          echo "libs=$libs" | tee -a "$GITHUB_OUTPUT"
+
+  lib:
+    name: lib (${{ matrix.lib }})
+    needs: libs
+    if: needs.libs.outputs.libs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lib: ${{ fromJSON(needs.libs.outputs.libs) }}
+    env:
+      LIB: ${{ matrix.lib }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      - run: ./scripts/check --lib "$LIB"

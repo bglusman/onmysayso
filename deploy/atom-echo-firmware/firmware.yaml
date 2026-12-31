@@ -1,0 +1,13 @@
+# M5Stack Atom Echo firmware, ready for wake words of your own.
+# `upstream/` is esphome/wake-word-voice-assistants at the pinned tag, cloned by the installer.
+packages:
+  stock: !include upstream/m5stack-atom-echo/m5stack-atom-echo.factory.yaml
+
+# Your own wake words: put a microWakeWord model (NAME.json and NAME.tflite) into models/ and add
+#
+# micro_wake_word:
+#   models:
+#     - model: ../voice-pe-firmware/models/NAME.json
+#       id: NAME
+#
+# The stock words stay as they are. How to get or train one: README.md of deploy/voice-pe-firmware.

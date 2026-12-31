@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# The one gate: local, agents and CI all run this. Fails on the first error, prints a summary at the end.
+#
+#   ./scripts/check                 # ruff, pyright, pytest, core-py tests & conformance, household simulation, policy checks, dafny proofs and vector freshness (spec/check, if dafny is installed; CI requires it), privacy scan (household names only when .privacy-names or ONMYSAYSO_PRIVACY_NAMES is set), uv version pin (scripts/uv-pin.env), gitleaks (if installed)
+#   ./scripts/check --range A..B    # also check commit messages over A..B
+#   ./scripts/check --fast          # drop slow optional parts (gitleaks git-history scan); nothing mandatory
+#   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# A user-level UV_ENV_FILE can inject keys into test runs; the gate never reads one.
+unset UV_ENV_FILE
+# A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
+export PYTHONDONTWRITEBYTECODE=1
+
+fast=0 range="" lib=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fast) fast=1 ;;
+    --range) range="${2:?--range needs BASE..HEAD}"; shift ;;
+    --range=*) range="${1#--range=}" ;;
+    --lib) lib="${2:?--lib needs a lib dir name, e.g. onmysayso-bench}"; shift ;;
+    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+passed=()
+tree=""
+summary() { rc=$?; [ -n "$tree" ] && rm -rf "$tree"; echo; echo "== scripts/check summary"; for s in ${passed[@]+"${passed[@]}"}; do echo "ok   $s"; done
+  [ "$rc" -ne 0 ] && echo "FAIL ${current:-?} (exit $rc)"; [ "$rc" -eq 0 ] && echo "all passed"; exit "$rc"; }
+trap summary EXIT
+
+step() { current="$1"; shift; echo "== $current"; "$@"; passed+=("$current"); }
+
+# uv version (scripts/uv-pin.env): the one that wrote uv.lock and that CI installs. A newer uv makes `uv sync --locked` fail on a lock that is fine.
+step "uv version pin" scripts/uv-pin-check
+
+# Standalone lib check: a fresh sparse clone (committed HEAD) with only the lib and its deps checked out, so a lib
+# that secretly needs root-level code (checks/, tests/, another lib) fails. Cone mode keeps the top-level
+# files, which hold the workspace root; the lock is re-resolved there for the members present.
+lib_check() {
+  local dirs
+  dirs=$(python3 -m checks.lib_graph dirs "$lib")
+  tree=$(mktemp -d)
+  git clone --quiet --sparse "file://$PWD" "$tree/repo"
+  # shellcheck disable=SC2086  # dirs is a space-separated list of paths
+  git -C "$tree/repo" sparse-checkout set $dirs
+  echo "checked out: $(cd "$tree/repo" && ls -d libs/* | tr '\n' ' ')"
+  (cd "$tree/repo" && uv run --quiet --package "$lib" pytest -q "libs/$lib/tests")
+}
+if [ -n "$lib" ]; then
+  step "standalone $lib (sparse clone of HEAD)" lib_check
+  current=""
+  exit 0
+fi
+
+# Seconds each, and a third of failed CI runs were one of these: they go before anything slow.
+if [ -n "$range" ]; then
+  step "commit_messages $range" python3 -m checks.commit_messages "$range"
+fi
+step "forbidden_files" python3 -m checks.forbidden_files
+step "infra_literals (report-only)" python3 -m checks.infra_literals
+step "uv sync --locked" uv sync --locked --quiet
+step "privacy_scan" uv run python -m checks.privacy_scan
+step "ruff" uv run ruff check .
+step "pyright" uv run python -m checks.typecheck
+step "pytest" uv run pytest -q
+step "Python core tests" uv run pytest -q core-py/tests
+step "household conformance (core-py)" uv run pytest tests/conformance/household -q --server-cmd "$PWD/.venv/bin/python core-py/endpoint.py --port {port} --config {config}"
+step "household simulation" uv run python -m evals.household.run > /dev/null
+# spec/: the Dafny reference model of the household policy rules (proofs) and the test vectors generated from it.
+# Locally it runs when dafny is installed (brew install dafny; pinned in spec/dafny/VERSION) and is skipped with a message
+# otherwise; CI installs the pinned release and fails without it.
+if command -v dafny >/dev/null 2>&1; then
+  step "dafny reference model: proofs verify, vectors current (spec/check)" spec/check
+elif [ -n "${CI:-}" ]; then
+  echo "== dafny $(cat spec/dafny/VERSION) must be installed in CI (spec/README.md)" >&2; current="dafny toolchain"; exit 1
+else
+  echo "== dafny not installed (brew install dafny): spec/check (proofs, vector freshness) SKIPPED"
+fi
+step "latency budget" python3 -m evals.latency.report --check-budget
+if command -v gitleaks >/dev/null 2>&1; then
+  # Scan tracked + untracked-not-ignored files only (a bare `dir .` would also scan .venv).
+  tree=$(mktemp -d)
+  git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do
+    [ -f "$f" ] && printf '%s\0' "$f"; done | tar --null -T - -cf - | tar -xf - -C "$tree"
+  step "gitleaks (working tree)" gitleaks dir --redact --no-banner "$tree"
+  if [ -n "$range" ] && [ "$fast" -eq 0 ]; then
+    step "gitleaks (commits $range)" gitleaks git --redact --no-banner --log-opts="$range" .
+  fi
+else
+  echo "== gitleaks not installed locally: skipped (CI runs it)"
+fi
+current=""

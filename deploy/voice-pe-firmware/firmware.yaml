@@ -1,0 +1,174 @@
+# Home Assistant Voice PE firmware with a switch for the wake light and one for recording room noise.
+# `upstream/` is esphome/home-assistant-voice-pe at the pinned tag, cloned by the installer.
+packages:
+  stock: !include upstream/home-assistant-voice.factory.yaml
+
+# Your own wake words: put a microWakeWord model (NAME.json and NAME.tflite) into models/ and add
+#
+# micro_wake_word:
+#   models:
+#     - model: models/NAME.json
+#       id: NAME
+#
+# The stock words stay as they are. How to get or train one: README.md of deploy/voice-pe-firmware.
+
+# Optional dark wake: when "Wake light" is OFF, waiting/listening/thinking keep the ring dark
+# until the assistant replies, except while "Room recording" is on. Uses !remove + re-add because ESPHome's !extend appends to `then:` lists.
+switch:
+  - platform: template
+    id: wake_light
+    name: Wake light
+    icon: "mdi:led-on"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  # Background-noise recording: always OFF by default and after every restart.
+  # Stops on-device wake word and starts voice_assistant streaming (no sound; the ring shows it, also when Wake light is off).
+  - platform: template
+    id: room_recording
+    name: Room recording
+    icon: "mdi:record-circle-outline"
+    entity_category: config
+    optimistic: false  # published by hand, so that a refused turn-on never reads ON, not even for a moment
+    restore_mode: ALWAYS_OFF
+    turn_on_action:  # the command, not the state: "on_turn_on" would fire on what is published below
+      - if:
+          condition:
+            switch.is_off: room_recording  # asked again while recording: nothing to do
+          then:
+            - if:
+                condition:
+                  or:
+                    - switch.is_on: master_mute_switch
+                    - binary_sensor.is_on: hardware_mute_switch
+                    - voice_assistant.is_running:
+                then:
+                  - switch.template.publish: {id: room_recording, state: false}  # refused: nothing else is touched
+                else:
+                  - switch.template.publish: {id: room_recording, state: true}
+                  - script.execute: room_recording_start
+    turn_off_action:
+      - if:
+          condition:
+            switch.is_on: room_recording  # turning off what never started must not stop a request in progress
+          then:
+            - switch.template.publish: {id: room_recording, state: false}
+            - script.stop: room_recording_start
+            - script.stop: room_recording_timeout
+            - script.execute: room_recording_stop
+  - id: !extend master_mute_switch
+    on_turn_on:
+      - if:
+          condition:
+            switch.is_on: room_recording
+          then:
+            - switch.turn_off: room_recording
+
+binary_sensor:
+  - id: !extend hardware_mute_switch
+    on_press:
+      - if:
+          condition:
+            switch.is_on: room_recording
+          then:
+            - switch.turn_off: room_recording
+
+voice_assistant:
+  on_client_disconnected:
+    - if:
+        condition:
+          switch.is_on: room_recording
+        then:
+          - switch.turn_off: room_recording
+  on_end:
+    - if:
+        condition:
+          switch.is_on: room_recording
+        then:
+          - switch.turn_off: room_recording
+  on_error:
+    - if:
+        condition:
+          switch.is_on: room_recording
+        then:
+          - switch.turn_off: room_recording
+
+script:
+  # Scripts, not inline steps: a later turn-on or turn-off cancels the switch's own action, and must not cancel these.
+  - id: room_recording_start
+    mode: restart
+    then:
+      - script.stop: room_recording_stop
+      - micro_wake_word.stop:
+      - script.execute: room_recording_timeout
+      - delay: 500ms  # the client must have heard that the switch is on before the voice run asks it for audio
+      - voice_assistant.start:
+  - id: room_recording_stop
+    mode: restart
+    then:
+      - voice_assistant.stop:
+      - wait_until:
+          condition:
+            not:
+              voice_assistant.is_running:
+          timeout: 5s
+      - micro_wake_word.start:
+  - id: room_recording_timeout
+    mode: restart
+    then:
+      - delay: 10min
+      - switch.turn_off: room_recording
+  - id: !remove control_leds_voice_assistant_waiting_for_command_phase
+  - id: control_leds_voice_assistant_waiting_for_command_phase
+    then:
+      - if:
+          condition:
+            or:  # a room that is recorded is never dark
+              - switch.is_on: wake_light
+              - switch.is_on: room_recording
+          then:
+            - light.turn_on:
+                brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
+                id: voice_assistant_leds
+                effect: "Waiting for Command"
+          else:
+            - light.turn_off: voice_assistant_leds
+  - id: !remove control_leds_voice_assistant_listening_for_command_phase
+  - id: control_leds_voice_assistant_listening_for_command_phase
+    then:
+      - if:
+          condition:
+            or:  # a room that is recorded is never dark
+              - switch.is_on: wake_light
+              - switch.is_on: room_recording
+          then:
+            - light.turn_on:
+                brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
+                id: voice_assistant_leds
+                effect: "Listening For Command"
+          else:
+            - light.turn_off: voice_assistant_leds
+  - id: !remove control_leds_voice_assistant_thinking_phase
+  - id: control_leds_voice_assistant_thinking_phase
+    then:
+      - if:
+          condition:
+            or:  # a room that is recorded is never dark
+              - switch.is_on: wake_light
+              - switch.is_on: room_recording
+          then:
+            - light.turn_on:
+                brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
+                id: voice_assistant_leds
+                effect: "Thinking"
+          else:
+            - light.turn_off: voice_assistant_leds
+
+# The pinned upstream release takes voice_kit from upstream's moving `dev` branch, which no longer builds with the
+# pinned ESPHome (mark_failed signature). Use the copy that ships with the pinned release; listed last, it wins.
+external_components:
+  - source:
+      type: local
+      path: upstream/esphome/components
+    components:
+      - voice_kit

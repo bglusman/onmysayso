@@ -1,0 +1,18 @@
+{
+  "metric": "missed_request_rate",
+  "value": null,
+  "unit": "rate",
+  "better": "lower",
+  "n": 0,
+  "method": "roadmap-v1",
+  "limits": "4 of 120 made-up requests ignored at cutoff 0.85 and 8 synthetic noise clips are too few for a combined missed-wake or cut-off rate.",
+  "source": "docs/ROADMAP.md",
+  "commit": "9048c227",
+  "date": "2026-12-29",
+  "parts": {
+    "addressed_ignored_count": 4,
+    "addressed_total": 120,
+    "addressed_cutoff": 0.85,
+    "synthetic_noise_clips": 8
+  }
+}

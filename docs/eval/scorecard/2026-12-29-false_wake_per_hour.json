@@ -1,0 +1,20 @@
+{
+  "metric": "false_wake_per_hour",
+  "value": null,
+  "unit": "per_hour",
+  "better": "lower",
+  "n": 599,
+  "method": "roadmap-v1",
+  "stage": "wake_stage",
+  "limits": "1 room with 599 s of real talk is too short for an hourly rate, and addressed check caught 113 of 120 made-up cases at cutoff 0.85.",
+  "source": "docs/ROADMAP.md",
+  "commit": "9048c227",
+  "date": "2026-12-29",
+  "parts": {
+    "wake_wakes": 1,
+    "wake_s": 599,
+    "addressed_caught": 113,
+    "addressed_total": 120,
+    "addressed_cutoff": 0.85
+  }
+}

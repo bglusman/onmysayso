@@ -1,0 +1,126 @@
+# uv workspace root (virtual: no package of its own; `uv sync` installs every member). Layout and lib graph:
+# docs/STRUCTURE.md. Do not list members here: a sparse checkout of one lib must still resolve.
+[tool.uv.workspace]
+members = ["libs/*", "apps/*"]
+
+[tool.uv]
+default-groups = ["dev", "speech"]
+
+[dependency-groups]
+# Runtime deps of the demo and the speech evaluations that no lib declares yet.
+speech = [
+    "kaldi-native-fbank>=1.23.3",
+    "mlx-whisper>=0.4.3",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32.0",
+    "praat-parselmouth>=0.4.7",
+    "sherpa-onnx>=2.0.3",
+    "soundfile>=0.14.0",
+    "soxr>=1.2.0",
+]
+dev = [
+    "pyright[nodejs]==1.1.414",
+    "pytest>=8",
+    "pyyaml>=6",
+    "ruff>=0.17.6",
+]
+redimnet = [
+    "scipy>=1.18.1",
+    "torch>=2.15.0",
+    "torchaudio>=2.11.1",
+]
+prior = [
+    "transformers>=5.26.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "libs", "apps", "evals/latency", "evals/audio_loop", "evals/scorecard", "evals/wake", "evals/voice_bench"]
+pythonpath = ["."]
+# Lib test dirs have no __init__.py, so same-named test files in two libs must not collide.
+addopts = "--import-mode=importlib"
+markers = [
+    "scorecard(kind, followup, person): classify a scene test for evals/scorecard.",
+]
+
+# The type gate (checks/typecheck.py, run by scripts/check). Every path is relative and written out: pyright matches
+# nothing for a `libs/*/src` glob (and reports success), and it ignores an absolute path.
+[tool.pyright]
+include = [
+    "core-py",
+    "apps/livekit-agent/src",
+    "apps/esphome-satellite/src",
+    "apps/household-admin/src",
+    "apps/local-satellite/src",
+    "apps/mlx-stt-server/src",
+    "libs/onmysayso-bench/src",
+    "libs/onmysayso-books/src",
+    "libs/onmysayso-client/src",
+    "libs/onmysayso-infra/src",
+    "libs/onmysayso-lua/src",
+    "libs/onmysayso-memory/src",
+    "libs/onmysayso-programs/src",
+    "libs/onmysayso-protocol/src",
+    "libs/onmysayso-providers/src",
+    "libs/onmysayso-router/src",
+    "libs/onmysayso-tools/src",
+    "libs/onmysayso-voice/src",
+    "evals/scorecard",
+    "evals/voice_bench",
+]
+exclude = ["core-py/tests", "**/__pycache__"]
+# Workspace packages are read as source; without this an editable install reads as a library with no stubs.
+extraPaths = [
+    "core-py",
+    "apps/livekit-agent/src",
+    "apps/esphome-satellite/src",
+    "apps/household-admin/src",
+    "apps/local-satellite/src",
+    "apps/mlx-stt-server/src",
+    "apps/web-client/src",
+    "libs/onmysayso-bench/src",
+    "libs/onmysayso-books/src",
+    "libs/onmysayso-client/src",
+    "libs/onmysayso-infra/src",
+    "libs/onmysayso-lua/src",
+    "libs/onmysayso-memory/src",
+    "libs/onmysayso-programs/src",
+    "libs/onmysayso-protocol/src",
+    "libs/onmysayso-providers/src",
+    "libs/onmysayso-router/src",
+    "libs/onmysayso-tools/src",
+    "libs/onmysayso-voice/src",
+    "evals/scorecard",
+    "evals/voice_bench",
+]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"
+pythonPlatform = "Linux"  # what CI runs, so every host gets the same answer
+typeCheckingMode = "standard"
+# The files that decide what a turn may do.
+strict = [
+    "core-py/household/authority.py",
+    "core-py/household/gateway.py",
+    "core-py/household/people.py",
+    "core-py/household/decisions.py", "core-py/household/policy.py", "core-py/household/policy_engine.py",
+    "libs/onmysayso-voice/src/onmysayso_voice/speakerid/access.py",
+    "libs/onmysayso-voice/src/onmysayso_voice/speakerid/policy.py",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Ruff's default rule set plus the families that catch what AI-written code gets wrong: bugbear (B), swallowed or
+# blind exceptions (BLE001, S110, S112), dropped tasks and mutable defaults (RUF006, RUF012, RUF013), stale noqa
+# (RUF100), async misuse (ASYNC), real errors (PLE), requests without timeouts (S113), unsafe pickle, yaml and shell
+# (S301, S506, S602, S605). The unused-argument and boolean-trap rules apply only where authority is decided
+# (see per-file-ignores). Not adopted: UP, I, SIM, ANN, ERA, PLR/PLC/PLW, TRY; no ruff format.
+select = ["E4", "E7", "E9", "F", "B", "BLE001", "S110", "S112", "RUF006", "RUF012", "RUF013", "RUF100", "ASYNC", "PLE",
+          "S113", "S301", "S506", "S602", "S605", "ARG001", "ARG002", "FBT001", "FBT002"]
+# Named lambdas are used deliberately for small test stubs and demo callbacks.
+ignore = ["E731"]
+
+[tool.ruff.lint.per-file-ignores]
+# The unused-argument and boolean-trap rules guard the code that decides authority; everywhere else they are noise.
+"!{libs/onmysayso-voice/src/onmysayso_voice/speakerid/**,apps/ha-voice-shim/src/**,core-py/household/**}" = ["ARG001", "ARG002", "FBT001", "FBT002"]

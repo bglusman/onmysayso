@@ -1,0 +1,43 @@
+# Allowlist for checks/privacy_scan.py. Every entry carries a reason; add one only when the data is legitimately needed.
+# Household names are NEVER listed here (the names list is a local gitignored file or a CI secret).
+
+[hosts]
+# hostnames on the household domain that may appear anywhere (none).
+allowed = []
+
+# ---- audio: exact paths, each pinned by sha256 (replacing a clip with another recording fails the scan); synthetic must be true -----------------------------------
+[[audio]]
+path = [
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a1_recipe.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a2_recipe_followup.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a3_remember.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a4_general.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a5_timer.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a6_timer_followup.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a7_recall.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/agent/a8_private.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/office_light_on.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/open_question.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/private_question.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/timer_1min.wav",
+  "apps/ptt-demo/src/ptt_demo/clips/weather.wav"
+]
+source = "Kokoro TTS render of the scripts in clips/clips.txt and clips/agent/clips.txt (apps/ptt-demo/README.md: 'Kokoro-generated'); no human voice"
+synthetic = true
+
+[audio.sha256]
+"apps/ptt-demo/src/ptt_demo/clips/agent/a1_recipe.wav" = "83b6f713c0c00dbaa20e92e6ed3dfb04af8aaa34640ade217e83cf4080c38dd5"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a2_recipe_followup.wav" = "b05afd307e4cd98e73baa5564b991e081cb21c96f33c59883918e45143c6e90a"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a3_remember.wav" = "d13de6b4a30bcbbd81522dfd2043023c9eb367cef716fd504cd78b498f7838e2"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a4_general.wav" = "c097477a88f8fafae21360861ba9e74cbfd5016faedabb3ba5be4360360c1818"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a5_timer.wav" = "9311349910b2a254fe001760dab73a27624b5681eb4a0592a9c19055d2e654a2"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a6_timer_followup.wav" = "9d733f563e670bb3b0f3d4b2f53af5ce6ec97df7379aad192aff73264fbcc794"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a7_recall.wav" = "907195ad0b86d651ea7cf9cfd44c3e94b34f81a6cfa48265c46fe7002cd81a82"
+"apps/ptt-demo/src/ptt_demo/clips/agent/a8_private.wav" = "888a74264fa70bf0427a4bfcbeb450b22382d4360afcbb2280cb564a35dd54aa"
+"apps/ptt-demo/src/ptt_demo/clips/office_light_on.wav" = "12556b1a4a2d06a256842769e65284983f6767e39da85d657e1c1eba2c6a04e9"
+"apps/ptt-demo/src/ptt_demo/clips/open_question.wav" = "f8b03185d32e1e7bccf09365e64788c8e8a37161a5976c7bf03f0f213453b36f"
+"apps/ptt-demo/src/ptt_demo/clips/private_question.wav" = "56cdf7553a90b64756fc9b13ac5166e3258704df386ad37c5e5573b50f47b805"
+"apps/ptt-demo/src/ptt_demo/clips/timer_1min.wav" = "45c57ce2ababd782b39e7fa8903b21553ba3f146004910f12a78374e3b3b95b3"
+"apps/ptt-demo/src/ptt_demo/clips/weather.wav" = "4f73bd57464f3fa5ef55e2bb04b23c4ca264bb62868809923ef1714a5e0904b0"
+
+# ---- binary: tracked files the scan cannot read (none today). One entry per file: exact path, sha256 and a reason. -------

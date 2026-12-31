@@ -1,0 +1,16 @@
+{
+  "metric": "false_refusal_rate",
+  "value": 0.0,
+  "unit": "rate",
+  "better": "lower",
+  "n": 8,
+  "method": "roadmap-v1",
+  "limits": "0 false positives on the 8-case harmless delayed-program homonym corpus only, with no live speech or broader phrasing.",
+  "source": "tests/test_household_contracts.py",
+  "commit": "9048c227",
+  "date": "2026-12-29",
+  "parts": {
+    "false_refusals": 0,
+    "cases": 8
+  }
+}

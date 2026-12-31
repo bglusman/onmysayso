@@ -1,0 +1,24 @@
+{
+  "metric": "conversation_survives",
+  "value": 0.5,
+  "unit": "rate",
+  "better": "higher",
+  "n": 6,
+  "method": "scenes-pytest-v1",
+  "limits": "Follow-up context scenarios only with fakes (5 xfail, 0 skipped counted as not working).",
+  "source": "apps/esphome-satellite/tests/test_scenes.py",
+  "commit": "943a34d5",
+  "date": "2026-12-30",
+  "cases_hash": "3d0403b702d086a4",
+  "parts": {
+    "adult_passed": 3,
+    "adult_total": 6,
+    "child_passed": 1,
+    "child_total": 1,
+    "scenarios": 6,
+    "variants": 18,
+    "variants_xfail": 5,
+    "variants_skipped": 0,
+    "variants_failed": 0
+  }
+}

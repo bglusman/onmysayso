@@ -1,0 +1,23 @@
+{
+  "metric": "routing_accuracy",
+  "value": 0.9145,
+  "unit": "rate",
+  "better": "higher",
+  "n": 117,
+  "method": "router-gate-replay-v1",
+  "limits": "Offline text replay of 400 requests (26 made up by us, 283 of 400 need no skill so doing nothing scores 70.8%); value is asked for a skill and got it (107 of 117), wrong starts 0 of 283, no live speech or chat fallback.",
+  "source": "evals/router_gate/replay.py",
+  "commit": "41c20b2c",
+  "date": "2026-12-30",
+  "cases_hash": "1a2cd58e1b6ae075",
+  "parts": {
+    "cases": 400,
+    "own_cases": 26,
+    "skill_cases": 117,
+    "skill_hits": 107,
+    "none_cases": 283,
+    "wrong_starts": 0,
+    "misses": 10,
+    "stale": 0
+  }
+}

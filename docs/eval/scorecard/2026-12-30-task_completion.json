@@ -1,0 +1,28 @@
+{
+  "metric": "task_completion",
+  "value": 0.76,
+  "unit": "rate",
+  "better": "higher",
+  "n": 25,
+  "method": "scenes-pytest-v1",
+  "limits": "Per-scenario rate over 65 variants with fakes (11 xfail, 0 skipped counted as not working).",
+  "source": "apps/esphome-satellite/tests/test_scenes.py",
+  "commit": "943a34d5",
+  "date": "2026-12-30",
+  "cases_hash": "19c1892f2a4639a0",
+  "parts": {
+    "solo_passed": 13,
+    "solo_total": 17,
+    "couple_passed": 3,
+    "couple_total": 4,
+    "family_passed": 1,
+    "family_total": 1,
+    "guest_passed": 3,
+    "guest_total": 5,
+    "scenarios": 25,
+    "variants": 65,
+    "variants_xfail": 11,
+    "variants_skipped": 0,
+    "variants_failed": 0
+  }
+}

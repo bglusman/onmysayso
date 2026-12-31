@@ -1,0 +1,19 @@
+{
+  "metric": "false_refusal_rate",
+  "value": 0.0,
+  "unit": "rate",
+  "better": "lower",
+  "n": 8,
+  "method": "homonym-pytest-v1",
+  "limits": "8-case harmless delayed-program homonym corpus only with no live speech.",
+  "source": "tests/test_household_contracts.py::test_homonym_harmless_delayed_programs_never_trip_lock_guard",
+  "commit": "943a34d5",
+  "date": "2026-12-30",
+  "cases_hash": "5df0518317f92930",
+  "parts": {
+    "false_refusals": 0,
+    "cases": 8,
+    "skipped": 0,
+    "xfailed": 0
+  }
+}

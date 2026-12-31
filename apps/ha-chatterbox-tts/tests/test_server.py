@@ -215,7 +215,7 @@ def test_unrelated_events_are_ignored() -> None:
 
 def test_parse_defaults() -> None:
     a = parse([])
-    assert a.uri == "tcp://0.0.0.0:10210" and isinstance(a.voices, Path) and a.voices.name == "voices.toml"
+    assert a.uri == "tcp://127.0.0.1:10210" and isinstance(a.voices, Path) and a.voices.name == "voices.toml"
 
 
 def test_make_synth_maps_every_profile_field_to_make_tts(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,17 @@
+{
+  "metric": "first_audio_s",
+  "value": null,
+  "unit": "s",
+  "better": "lower",
+  "n": 200,
+  "method": "roadmap-v1",
+  "limits": "Living room and bedroom median is about 2.5 s and office is about 2.9 s across about 200 turns over 3 days with p95 not measured yet.",
+  "source": "docs/ROADMAP.md",
+  "commit": "9048c227",
+  "date": "2026-12-29",
+  "parts": {
+    "living_bedroom_s": 2.5,
+    "office_s": 2.9,
+    "turns_approx": 200
+  }
+}

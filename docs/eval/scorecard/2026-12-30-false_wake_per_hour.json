@@ -1,0 +1,17 @@
+{
+  "metric": "false_wake_per_hour",
+  "value": 1.7175,
+  "unit": "per_hour",
+  "better": "lower",
+  "n": 371001,
+  "method": "musan-device-rule-v1",
+  "limits": "Three wake phrases together on 103 h of public speech, music and noise without a break, counted on a Mac by the rule of the device; none of 173 checked reached the addressed cutoff of 0.75, and a home is quieter.",
+  "source": "docs/eval/2026-12-30-false-wakes.md",
+  "commit": "943a34d5",
+  "date": "2026-12-30",
+  "stage": "wake_stage",
+  "parts": {
+    "wake_wakes": 177,
+    "wake_s": 371001
+  }
+}
