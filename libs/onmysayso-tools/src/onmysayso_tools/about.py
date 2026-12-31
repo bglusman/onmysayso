@@ -106,7 +106,7 @@ ABOUTS: tuple[About, ...] = (
           "Your search words go to a search engine, and pages it opens see your address.", Proof.TESTED, ("web_search", "fetch_url")),
     About("weather", "Weather", "Tells you what it is like outside, from Home Assistant or Open-Meteo.",
           ("what is the weather like?", "do I need an umbrella?"),
-          "Without Home Assistant, sends only coordinates rounded to one decimal (about 10 km), days and units to Open-Meteo.com (never who asked or the words).",
+          "When using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to Open-Meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.",
           Proof.TESTED, ("weather",),
           note="Set weather.place (name, latitude, longitude) in household.json to use Open-Meteo. Weather data by Open-Meteo.com (CC BY 4.0)."),
     About("clock", "Time and date", "Tells you the time and the day.", ("what time is it?", "what day is it today?"),

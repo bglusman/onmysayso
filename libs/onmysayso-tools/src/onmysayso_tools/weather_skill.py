@@ -18,6 +18,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from onmysayso_tools.logic import weather_say
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, speak_tool_result
@@ -41,6 +42,9 @@ SET_PLACE_MESSAGE = (
     "or configure Home Assistant's weather entity."
 )
 WEATHER_OFF_MESSAGE = 'Weather is turned off in household.json (weather.source is "off").'
+PRIVATE_WEATHER_MESSAGE = (
+    "Getting the weather from Open-Meteo needs the internet, and I don't ask for it on a private turn."
+)
 
 OPEN_METEO_HOST = "api.open-meteo.com"
 OPEN_METEO_PATH = "/v1/forecast"
@@ -52,7 +56,7 @@ OPEN_METEO_CACHE_TTL_S = 600.0
 OPEN_METEO_ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)."
 WEATHER_SOURCES: tuple[str, ...] = ("auto", "home_assistant", "open_meteo", "off")
 _OPEN_METEO_CURRENT = "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,is_day"
-_OPEN_METEO_HOURLY = "temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m"
+_OPEN_METEO_HOURLY = "temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day"
 _OPEN_METEO_DAILY = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max"
 
 _LEAD_POLITE_RE = re.compile(
@@ -553,17 +557,42 @@ def build_open_meteo_url(
     return url
 
 
-def _iso_with_offset(raw: Any, offset_s: int | None, *, default_time: str = "") -> str | None:
+def _norm_place(name: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+
+
+def same_place(requested: str, home: str) -> bool:
+    """True only when two place names match after case, punctuation and whitespace normalization."""
+    req, cur = _norm_place(requested), _norm_place(home)
+    return bool(req and cur and req == cur)
+
+
+def _iso_with_offset(
+    raw: Any,
+    offset_s: int | None,
+    *,
+    tz: ZoneInfo | None = None,
+    fold: int = 0,
+    default_time: str = "",
+) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     stamp = raw.strip()
     if default_time and "T" not in stamp:
         stamp = f"{stamp}T{default_time}"
-    if offset_s is not None and not stamp.endswith("Z") and "+" not in stamp[10:] and "-" not in stamp[10:]:
-        sign = "+" if offset_s >= 0 else "-"
-        hh, rem = divmod(abs(offset_s), 3600)
-        mm = rem // 60
-        stamp = f"{stamp}{sign}{hh:02d}:{mm:02d}"
+    if not stamp.endswith("Z") and "+" not in stamp[10:] and "-" not in stamp[10:]:
+        if tz is not None:
+            try:
+                parsed = dt.datetime.fromisoformat(stamp)
+                if parsed.tzinfo is None:
+                    return parsed.replace(tzinfo=tz, fold=fold).isoformat()
+            except ValueError:
+                pass
+        if offset_s is not None:
+            sign = "+" if offset_s >= 0 else "-"
+            hh, rem = divmod(abs(offset_s), 3600)
+            mm = rem // 60
+            stamp = f"{stamp}{sign}{hh:02d}:{mm:02d}"
     return stamp
 
 
@@ -593,10 +622,17 @@ def parse_open_meteo_response(payload: Any, *, place_name: str) -> WeatherData:
     current = payload.get("current")
     daily_raw = payload.get("daily")
     hourly_raw = payload.get("hourly")
-    if not isinstance(current, Mapping) and not isinstance(daily_raw, Mapping):
+    if not isinstance(current, Mapping) and not isinstance(daily_raw, Mapping) and not isinstance(hourly_raw, Mapping):
         raise WeatherProviderError("Open-Meteo returned an empty forecast")
     raw_offset = payload.get("utc_offset_seconds")
     offset_s = raw_offset if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and abs(raw_offset) <= 18 * 3600 else None
+    place_tz: ZoneInfo | None = None
+    raw_tz = payload.get("timezone")
+    if isinstance(raw_tz, str) and raw_tz.strip():
+        try:
+            place_tz = ZoneInfo(raw_tz.strip())
+        except (ZoneInfoNotFoundError, ValueError):
+            place_tz = None
     raw_cur_units, raw_daily_units, raw_hourly_units = payload.get("current_units"), payload.get("daily_units"), payload.get("hourly_units")
     cur_units: Mapping[str, Any] = raw_cur_units if isinstance(raw_cur_units, Mapping) else {}
     daily_units: Mapping[str, Any] = raw_daily_units if isinstance(raw_daily_units, Mapping) else {}
@@ -625,7 +661,7 @@ def parse_open_meteo_response(payload: Any, *, place_name: str) -> WeatherData:
     daily: list[dict[str, Any]] = []
     if isinstance(daily_raw, Mapping) and isinstance(daily_raw.get("time"), list):
         for i, raw_day in enumerate(daily_raw["time"]):
-            stamp = _iso_with_offset(raw_day, offset_s, default_time="12:00:00")
+            stamp = _iso_with_offset(raw_day, offset_s, tz=place_tz, default_time="12:00:00")
             if stamp is None:
                 continue
             entry: dict[str, Any] = {
@@ -647,13 +683,19 @@ def parse_open_meteo_response(payload: Any, *, place_name: str) -> WeatherData:
 
     hourly: list[dict[str, Any]] = []
     if isinstance(hourly_raw, Mapping) and isinstance(hourly_raw.get("time"), list):
+        seen_local: set[str] = set()
         for i, raw_hour in enumerate(hourly_raw["time"]):
-            stamp = _iso_with_offset(raw_hour, offset_s)
+            key = raw_hour.strip() if isinstance(raw_hour, str) else ""
+            fold = 1 if key and key in seen_local else 0
+            if key:
+                seen_local.add(key)
+            stamp = _iso_with_offset(raw_hour, offset_s, tz=place_tz, fold=fold)
             if stamp is None:
                 continue
+            is_day_val = _at(hourly_raw.get("is_day"), i)
             entry = {
                 "datetime": stamp,
-                "condition": wmo_condition(_at(hourly_raw.get("weather_code"), i), is_day=True),
+                "condition": wmo_condition(_at(hourly_raw.get("weather_code"), i), is_day=(is_day_val != 0)),
             }
             for dst, src in (
                 ("temperature", "temperature_2m"),
@@ -741,7 +783,7 @@ def _timed(entries: Any, tz: dt.tzinfo | None) -> list[_Timed]:
 
 def _num(source: Mapping[str, Any], key: str) -> float | None:
     v = source.get(key)
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
 def _sum_up(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -954,7 +996,11 @@ def format_weather_answer(
 ) -> str:
     """One or two sentences about the weather at home. ``state`` is what the weather source measures now and is only told as
     that; anything to come is from ``forecast("daily" or "hourly")``, whose times are read in the time zone of ``now``."""
-    if not state or str(state.get("state") or "") in ("", "unknown", "unavailable"):
+    if not state:
+        return NO_PLACE_MESSAGE
+    cur_state = str(state.get("state") or "").strip().lower()
+    cur_known = cur_state not in ("", "unknown", "unavailable")
+    if not cur_known and (day == "now" or forecast is None):
         return NO_PLACE_MESSAGE
     attrs = state.get("attributes") or {}
     if not home_place:
@@ -964,7 +1010,7 @@ def format_weather_answer(
         home_place = friendly
     if place and not home_place:
         return NO_PLACE_MESSAGE
-    if place and place.lower() not in home_place.lower() and home_place.lower() not in place.lower():
+    if place and not same_place(place, home_place):
         if can_web_search:
             return f"{source_name} only has weather for {home_place}, not {place}. I can search the web for {place} if you'd like."
         return f"{source_name} only has weather for {home_place}, not {place}, and web search isn't available on this turn."
@@ -981,7 +1027,10 @@ def format_weather_answer(
     clock = now if now is not None else dt.datetime.now().astimezone()
     fc = _Forecast(forecast, clock)
     temp_now = _num(measured, "temperature")
-    only_now = f"right now it's {_cond_label(state.get('state'))}" + (f" and {temp_now} {units.temperature}." if temp_now is not None else ".")
+    only_now = (
+        f"right now it's {_cond_label(state.get('state'))}" + (f" and {temp_now} {units.temperature}." if temp_now is not None else ".")
+        if cur_known else ""
+    )
     if day in ("week", "weekend"):
         today = clock.date()
         to_saturday = 5 - today.weekday()  # -1 on a Sunday, when this weekend is only today
@@ -999,7 +1048,7 @@ def format_weather_answer(
         return f"{_spoken_day(day)} is too far ahead for the forecast." if fc.entries("daily") or fc.entries("hourly") else f"{missing} {_spoken_day(day)}."
     span = _span(day, part, clock)
     if span.end <= clock:
-        return f"{span.label.capitalize()} is over already; {only_now}"
+        return f"{span.label.capitalize()} is over already; {only_now}" if only_now else f"{span.label.capitalize()} is over already, and I don't have current conditions."
     when, lead = span.label, ""
     source: Mapping[str, Any] | None
     if span.whole_day and not (day == "today" and question):
@@ -1016,7 +1065,7 @@ def format_weather_answer(
             lead = "I only have a forecast for the whole day. "
     if source is None:
         nothing = f"{missing} " + when.removeprefix("over ").removeprefix("on ").rstrip(",")
-        return f"{nothing}; {only_now}" if day in ("coming_hours", "today", "tonight") else f"{nothing}."
+        return f"{nothing}; {only_now}" if only_now and day in ("coming_hours", "today", "tonight") else f"{nothing}."
     if question:
         return lead + _yes_or_no(question, source, when=when, units=units, source_name=source_name)
     temps = _temps(source, units)
@@ -1036,7 +1085,7 @@ WEATHER_SKILL = Skill(
     cap=Cap.LOCAL_ANSWER,
     changes=False,
     egress=False,
-    egress_note="Reads Home Assistant state (its integration may contact its provider); without Home Assistant, sends only coordinates rounded to one decimal (about 10 km), days and units to api.open-meteo.com (never who asked or the words).",
+    egress_note="Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.",
     allow_private=True,
     allow_guest=True,
     allow_child=True,

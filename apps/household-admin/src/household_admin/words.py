@@ -276,7 +276,7 @@ def _goes_out(cfg: HouseholdConfig) -> dict[str, str]:
     if cfg.weather.source in ("auto", "open_meteo") and cfg.weather.place is not None:
         out["weather"] = (
             "Coordinates rounded to one decimal (about 10 km), forecast days and units go to "
-            "api.open-meteo.com for weather (never who asked or the words)."
+            "api.open-meteo.com for weather (never who asked or the words, and never on private turns)."
         )
     for s in cfg.mcp.servers if cfg.mcp else ():
         for t in s.tools:

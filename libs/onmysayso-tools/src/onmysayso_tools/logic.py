@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -111,10 +112,13 @@ MAX_TIMER_S = 24 * 3600  # longest timer the tools and the shim will set
 
 def weather_say(s: dict[str, Any]) -> str:
     """Spoken sentence for an HA ``weather.*`` state (the demo and the HA voice shim's weather skill)."""
-    a = s.get("attributes", {})
+    a = s.get("attributes") or {}
     unit = {"°F": "degrees Fahrenheit", "°C": "degrees Celsius"}.get(str(a.get("temperature_unit")), "degrees")
     cond = {"clear-night": "clear", "partlycloudy": "partly cloudy"}.get(str(s.get("state")), str(s.get("state")))
-    return f"It's {cond.replace('-', ' ')} and {a.get('temperature')} {unit} outside."
+    temp = a.get("temperature")
+    if isinstance(temp, (int, float)) and not isinstance(temp, bool) and math.isfinite(temp):
+        return f"It's {cond.replace('-', ' ')} and {temp} {unit} outside."
+    return f"It's {cond.replace('-', ' ')} outside."
 
 
 def describe_duration(seconds: int) -> str:

@@ -143,7 +143,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "recipes.file": more(set_to_something, "A file of this computer is read as recipes.", owner=True),
     "weather": N,
     "weather.source": open_(along("off", "home_assistant", "auto", "open_meteo"),
-                            "Weather forecasts may use Open-Meteo (sending coordinates rounded to one decimal, days and units — never who asked or the words).",
+                            "Weather forecasts may use Open-Meteo (sending coordinates rounded to one decimal, days and units — never who asked or the words, and never on private turns).",
                             default="auto"),
     "weather.place": N,
     "weather.place.name": N,

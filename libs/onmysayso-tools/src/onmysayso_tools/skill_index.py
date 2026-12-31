@@ -90,7 +90,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        "Read current conditions, today, tonight, tomorrow, named days, or the next few days from Home Assistant or Open-Meteo, plus rain, freeze, and clothing questions.",
                        ("what's the weather like tomorrow", "do I need a coat today", "weather this week"),
                        ("weather",), Cap.LOCAL_ANSWER, False,
-                       egress_note="Reads Home Assistant state (its integration may contact its provider); without Home Assistant, sends only coordinates rounded to one decimal (about 10 km), days and units to api.open-meteo.com (never who asked or the words; allowed for children too).",
+                       egress_note="Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.",
                        maturity=_T,
                        note="Uses Home Assistant when available, otherwise Open-Meteo if `weather.place` is set in `household.json` (Weather data by Open-Meteo.com, CC BY 4.0). For another place it says so and offers web search when allowed."),
     AbilityDescription("timers", "Timers", "set timers",
