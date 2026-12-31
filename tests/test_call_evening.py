@@ -414,14 +414,23 @@ async def _evening(folder: Path, wake: str, wake_word: str) -> tuple[list[tuple[
     return points, waits
 
 
-def evening(wake: str = "SaySo", wake_word: str = "required") -> tuple[list[tuple[str, bool, str]], list[float]]:
+def evening(wake: str = "SaySo", wake_word: str = "off") -> tuple[list[tuple[str, bool, str]], list[float]]:
     with tempfile.TemporaryDirectory() as folder:
         return asyncio.run(asyncio.wait_for(_evening(Path(folder), wake, wake_word), 120))
 
 
 def test_the_evening() -> None:
-    points, _ = evening()
+    points, _ = evening(wake_word="off")
     assert [f"{what}: {found}" for what, good, found in points if not good] == []
+
+
+def test_the_evening_respects_required_wake_word() -> None:
+    points, _ = evening(wake="SaySo", wake_word="required")
+    by_name = {what: good for what, good, _ in points}
+    assert by_name["the wake phrase as one word"] is True
+    assert by_name["Meet Theo, by an adult"] is True
+    # After "Stop." closes the window, an unaddressed remark must be dropped when wake_word is required.
+    assert by_name["a remark, alone in the call"] is False
 
 
 if __name__ == "__main__":  # then with the wake phrase in two words, and with none needed, where older code gets further

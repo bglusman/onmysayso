@@ -1256,6 +1256,7 @@
            "memory_keep",
            "announce",
            "remind_others",
+           "books",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"
@@ -1438,6 +1439,7 @@
            "memory_keep",
            "announce",
            "remind_others",
+           "books",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"
@@ -1566,6 +1568,7 @@
            "memory_keep",
            "announce",
            "remind_others",
+           "books",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"
@@ -5375,7 +5378,10 @@
                 "type": "string"
                },
                "bytes": {
-                "type": "number"
+                "type": [
+                 "number",
+                 "null"
+                ]
                },
                "can_delete": {
                 "type": "boolean"

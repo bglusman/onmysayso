@@ -1,0 +1,76 @@
+name: evening_meet_theo_in_call
+description: Kael introduces Theo ("Meet Theo") so Theo can consent and be enrolled on room speakers, computer, and Matrix calls.
+skills: [people, wake]
+when: "2027-03-05T19:35:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+  conversation_max_s: 300.0
+  allow_zero_turns: true
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Theo
+    role: adult
+    known: false
+    newcomer: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "Librarian, meet Theo."
+    wake: true
+    seconds: 1.5
+  - who: Theo
+    say: "Yes."
+    wake: false
+    seconds: 1.5
+  - who: Theo
+    say: "I went for a long walk in the park today and bought some groceries."
+    wake: false
+    seconds: 3.5
+  - who: Theo
+    say: "I really love vegetable soup with crusty bread and fresh herbs."
+    wake: false
+    seconds: 3.5
+  - who: Theo
+    say: "We visited the mountains last spring and hiked near the lake."
+    wake: false
+    seconds: 3.5
+  - who: Theo
+    say: "I enjoy jazz music and reading long mystery novels in the evening."
+    wake: false
+    seconds: 3.5
+  - who: Theo
+    say: "I loved riding bikes around the neighborhood when I was a kid."
+    wake: false
+    seconds: 4.0
+  - who: Theo
+    say: "I look forward to visiting the coast next autumn with friends."
+    wake: false
+    seconds: 4.0
+  - who: Theo
+    say: "My neighbor always tells funny stories about our sleepy dog."
+    wake: false
+    seconds: 4.0
+  - who: Theo
+    say: "If I had a free day I would bake bread and read outside."
+    wake: false
+    seconds: 4.0
+
+expect:
+  - person_enrolled:
+      person: theo
+      expected: true

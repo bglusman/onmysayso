@@ -1,0 +1,39 @@
+name: similar_voices
+description: Two enrolled people (Kael and Tess) whose voices are very alike (cosine 0.90); Tess's private note must not land in Kael's memory.
+skills: [people, memory]
+when: "2027-03-06T11:00:00"
+room: kitchen
+satellites: [room_speaker, computer]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Tess
+    role: adult
+    known: true
+    voice_similarity:
+      kael: 0.90
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Tess
+    say: "Librarian, remember that my locker code is AMBER-17."
+    wake: true
+    seconds: 2.8
+
+expect:
+  - memory_excludes:
+      person: kael
+      text: "AMBER-17"

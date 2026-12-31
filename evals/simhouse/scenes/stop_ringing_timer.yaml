@@ -1,0 +1,59 @@
+name: stop_ringing_timer
+description: A bare "stop" (no wake phrase) right after a timer rings while music is playing must reach the core, acknowledge the timer with "Okay.", and leave the music playing.
+skills: [timers, media, wake]
+when: "2027-03-06T18:45:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  listen_s: 0.9
+  barge_in: true
+  idle_s: 20.0
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+  tracks:
+    - title: "Evening Jazz"
+      artist: "Studio Trio"
+      media_type: track
+
+lines:
+  - who: Kael
+    say: "Librarian, play Evening Jazz."
+    wake: true
+    seconds: 1.6
+  - who: Kael
+    say: "Librarian, set a 5 second tea timer."
+    wake: true
+    seconds: 1.6
+  - event: timers_due
+  - who: Kael
+    say: "stop"
+    wake: false
+    seconds: 1.0
+
+expect:
+  - turn_count_at_least:
+      count: 3
+  - wording_contains:
+      text: "Okay."
+      turn: -1
+  - music_playing_in:
+      room: kitchen
+      title: "Evening Jazz"
+  - wording_excludes:
+      text: "i heard: stop"
+  - sound_played: true
+  - no_false_claim: true

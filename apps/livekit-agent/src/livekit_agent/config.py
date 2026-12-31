@@ -74,7 +74,6 @@ class Config:
     reply_absolute_max_words: int | None = None  # the hard cap on a spoken reply; None = target + 8
     reply_detail_max_words: int = 75   # the target when the user asks for detail, everything, or a story
     turn_detector: TurnDetectorSettings = field(default_factory=TurnDetectorSettings)
-    solo_always_listen: bool = True  # when one person and the assistant are alone in a call, no wake word or addressed drop
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
@@ -217,7 +216,6 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         if absolute_words < target_words:
             errors.append("[agent] reply_absolute_max_words must be at least reply_target_max_words")
     stream_first = flag(agent, "stream_first_sentence", "[agent] stream_first_sentence", False, errors)
-    solo_always_listen = flag(agent, "solo_always_listen", "[agent] solo_always_listen", True, errors)
     wake_rooms_raw = agent.get("wake_word_rooms") or {}
     wake_rooms: dict[str, str] = {}
     if not isinstance(wake_rooms_raw, dict):
@@ -274,7 +272,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
-        turn_detector=turn_detector, solo_always_listen=solo_always_listen,
+        turn_detector=turn_detector,
         people=people, unknown_ceiling=unknown_ceiling)
 
 

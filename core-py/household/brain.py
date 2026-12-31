@@ -1867,14 +1867,19 @@ class HouseholdBrain:
 
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
+        active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        if "books" in dec.routes and cfg.books is None:
+            log.info("books: off (no books server configured)")
+            if "books" in self._skills:
+                self._skills = SkillRegistry([s for s in self._skills.all() if s.name != "books"])
         if self.announce_ha_only:
             if ANNOUNCE_SKILL.name in self._skills:
                 self._skills = SkillRegistry([s for s in self._skills.all() if s.name != ANNOUNCE_SKILL.name])
-        elif ANNOUNCE_SKILL.name in dec.routes and ANNOUNCE_SKILL.name not in self._skills:  # it needs no router
+        elif ANNOUNCE_SKILL.name in active_routes and ANNOUNCE_SKILL.name not in self._skills:  # it needs no router
             base = SkillRegistry(self._skills.all())
             base.register(ANNOUNCE_SKILL)
             self._skills = base
-        routes_str = ", ".join(dec.routes) if dec.routes else "none"
+        routes_str = ", ".join(active_routes) if active_routes else "none"
         if dec.router == "off":
             validate_skills(self._skills)
             self._router_smoke_tag = "router_off"
@@ -1897,9 +1902,9 @@ class HouseholdBrain:
         if dec.router == "local" and local_client is None:
             raise ValueError("decisions.router='local' requires decisions.local (url and model)")
         if hosted_client is None and local_client is None:
-            if dec.routes:
+            if active_routes:
                 merged = SkillRegistry(self._skills.all())
-                for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+                for route in load_builtin_routes(active_routes, target_picker=dec.target_picker):
                     if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
                         continue
                     if route.form is not None and route.name not in merged:
@@ -1909,9 +1914,9 @@ class HouseholdBrain:
             self._router_smoke_tag = "router_none"
             log.warning("decision router: none (%s not routed); set OPENCODE_GO_API_KEY or configure decisions.local", routes_str)
             return
-        if dec.routes:
+        if active_routes:
             merged = SkillRegistry(self._skills.all())
-            for route in load_builtin_routes(dec.routes, target_picker=dec.target_picker):
+            for route in load_builtin_routes(active_routes, target_picker=dec.target_picker):
                 if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
                     continue
                 if route.name not in merged:

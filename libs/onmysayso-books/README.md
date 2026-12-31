@@ -16,6 +16,10 @@ KOReader. Does not import the core; the core does not name it.
   meanwhile is only noticed with `--before`.
 - When KOReader's position does not fit the text, the percentage is used, and reading starts a few sentences earlier. Positions count
   the characters of the file as written. KOReader may collapse white space, so a place can be a few characters off (not tried yet).
+- `ReadingSession` takes a `ResolvedPlace` and always keeps `expected_file_id` (from `resolved.book_file_id` or the explicit argument).
+  It compares the server with the resolved web place, and refuses to write while reading is still behind KOReader's place.
+- For a book with only KOReader's percentage, the web place is not written until reading finishes the sentence covering that percentage
+  (reaching the next sentence, or the end of the final sentence).
 
 ## Safety
 - Standard library only for reading; limits on size and ratio, no paths out of the book, no external entities. Files are private (0600).

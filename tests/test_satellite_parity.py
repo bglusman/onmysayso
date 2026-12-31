@@ -174,7 +174,7 @@ PARITY: dict[str, dict[str, str]] = {
     "solo_call_addressing": {
         "esphome": "shared room mic: cannot count people in the room",
         "local": "shared room mic: cannot count people in the room",
-        "matrix_call": "yes",
+        "matrix_call": "removed: explicit wake_word setting wins and the addressed check is never skipped",
         "matrix_chat": "yes",
         "web": "hold-to-talk: button already means addressed",
     },
@@ -272,7 +272,6 @@ KNOWN_VOICE_CORE_PARAMS: dict[str, str] = {
     "voice_gate": "barge_in",
     "barge_voice_ms": "barge_in",
     "barge_pause": "barge_in",
-    "solo_always_listen": "solo_call_addressing",
     "open_room": "talking_on",
     "stale_turn_s": "talking_on",
     "wait_sign_s": "talking_on",
@@ -458,14 +457,18 @@ def _people_dict(profiles: Path, *, newcomers: dict[str, str] | None = None, chi
 
 
 def _esp_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any] | None = None,
-                 env: dict[str, str] | None = None, barge_in: bool = False) -> EspSession:
+                 env: dict[str, str] | None = None, barge_in: bool = False,
+                 wake_phrases: list[str] | None = None) -> EspSession:
+    listening: dict[str, Any] = {"barge_in": barge_in, "barge_in_min_words": 0}
+    if wake_phrases is not None:
+        listening["phrases"] = wake_phrases
     raw: dict[str, Any] = {
         "device": {"host": "127.0.0.1", "wake_word": "okay_nabu"},
         "room": {"name": "kitchen", "kind": "private", "account": RINA_ACCT},
         "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "kitchen-voice", "token_env": "ESP_TOKEN"},
         "stt": {"host": "127.0.0.1", "port": 1},
         "tts": {"host": "127.0.0.1", "port": 2},
-        "listening": {"barge_in": barge_in, "barge_in_min_words": 0},
+        "listening": listening,
     }
     if people is not None:
         raw["people"] = people
@@ -483,14 +486,18 @@ def _esp_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any
 
 
 def _local_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any] | None = None,
-                   env: dict[str, str] | None = None, wake: str = "acoustic", echo: str = "mute") -> LocalSession:
+                   env: dict[str, str] | None = None, wake: str = "acoustic", echo: str = "mute",
+                   wake_phrases: list[str] | None = None) -> LocalSession:
+    listening: dict[str, Any] = {"wake": wake}
+    if wake_phrases is not None:
+        listening["phrases"] = wake_phrases
     raw: dict[str, Any] = {
         "device": {"input": "Desk Mic", "output": "Desk Speaker"},
         "room": {"name": "office", "kind": "private", "account": RINA_ACCT},
         "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "office-sat", "token_env": "SAT_TOKEN"},
         "stt": {"host": "127.0.0.1", "port": 1},
         "tts": {"host": "127.0.0.1", "port": 2},
-        "listening": {"wake": wake},
+        "listening": listening,
         "echo": {"mode": echo, "barge_in_min_words": 0, "guard_ms": 0},
     }
     if people is not None:
@@ -510,7 +517,7 @@ def _local_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, A
 
 
 def _lk_cfg(*, people: dict[str, Any] | None = None, wake_word: str = "required",
-            wake_phrases: list[str] | None = None, solo_always_listen: bool = True) -> Any:
+            wake_phrases: list[str] | None = None) -> Any:
     raw: dict[str, Any] = {
         "livekit": {"url": "ws://192.0.2.10:7880"},
         "rooms": {"names": [ROOM_ID]},
@@ -524,7 +531,6 @@ def _lk_cfg(*, people: dict[str, Any] | None = None, wake_word: str = "required"
             "barge_in": True,
             "barge_in_min_words": 0,
             "wake_word": wake_word,
-            "solo_always_listen": solo_always_listen,
         },
         "participants": {"adults": [RINA_ID, KAEL_ID], "children": [MAYA_ID]},
     }
@@ -537,7 +543,7 @@ def _lk_cfg(*, people: dict[str, Any] | None = None, wake_word: str = "required"
 
 def _matrix_core(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, brain: RecordingBrain, *,
                  people: dict[str, Any] | None = None, wake_word: str = "required",
-                 wake_phrases: list[str] | None = None, solo_always_listen: bool = True,
+                 wake_phrases: list[str] | None = None,
                  env: dict[str, str] | None = None) -> VoiceCore:
     from livekit_agent import room_agent
 
@@ -545,7 +551,7 @@ def _matrix_core(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, brain: Recordi
     monkeypatch.setattr(room_agent, "WyomingSTT", lambda *a, **k: StubTranscriber())
     monkeypatch.setattr(room_agent, "WyomingTTS", lambda *a, **k: StubSynthesizer())
     monkeypatch.setattr(room_agent, "voice_gate_for", lambda _cfg: None)
-    cfg = _lk_cfg(people=people, wake_word=wake_word, wake_phrases=wake_phrases, solo_always_listen=solo_always_listen)
+    cfg = _lk_cfg(people=people, wake_word=wake_word, wake_phrases=wake_phrases)
     return room_agent.build_core(cfg, environ={"CORE_TOKEN": "tok", **(env or {})}, room=ROOM_ID)
 
 
@@ -554,14 +560,14 @@ def _wire_for_satellite(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: st
                         wake_phrases: list[str] | None = None, env: dict[str, str] | None = None,
                         barge_in: bool = False) -> VoiceCore:
     if sat == "esphome":
-        core = _esp_session(tmp_path, brain, people=people, env=env, barge_in=barge_in).core
+        core = _esp_session(tmp_path, brain, people=people, env=env, barge_in=barge_in, wake_phrases=wake_phrases).core
         if wake_word == "off":
             core._gate.set_mode("always")
         return core
     if sat == "local":
         wake = "off" if wake_word == "off" else "acoustic"
         echo = "software" if barge_in else "mute"
-        return _local_session(tmp_path, brain, people=people, env=env, wake=wake, echo=echo).core
+        return _local_session(tmp_path, brain, people=people, env=env, wake=wake, echo=echo, wake_phrases=wake_phrases).core
     if sat == "matrix_call":
         return _matrix_core(monkeypatch, tmp_path, brain, people=people, wake_word=wake_word,
                             wake_phrases=wake_phrases, env=env)
@@ -952,7 +958,6 @@ def _prove_barge_in_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: 
 def _prove_followup_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
     brain = RecordingBrain("It is sunny.")
     core = _wire_for_satellite(monkeypatch, tmp_path, sat, brain, wake_word="required")
-    core._solo_always_listen = False
     sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
     core._stt = StubTranscriber("Librarian, weather", "and tomorrow")  # type: ignore[assignment]
 
@@ -976,8 +981,6 @@ def _prove_followup_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: 
 
 def _prove_wake_joined_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
     core = _wire_for_satellite(monkeypatch, tmp_path, sat, RecordingBrain(), wake_word="required", wake_phrases=["say so"])
-    if sat != "matrix_call":
-        core._gate = WakeGate(TranscriptWakeDetector(("say so",)), mode="wake_word")
     assert core._gate.admit("u1", "SaySo, turn on the light", b"").text == "turn on the light"
     assert core._gate.admit("u2", "Sayso, what time is it", b"").text == "what time is it"
     assert core._gate.admit("u3", "So what", b"").action == "drop"
@@ -1010,7 +1013,6 @@ def _prove_wake_by_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: s
     brain.mode_requests = ["always"]
     core = _wire_for_satellite(monkeypatch, tmp_path, sat, brain, wake_word="required")
     assert core._gate.switchable is True
-    core._solo_always_listen = False
     sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
     core._stt = StubTranscriber("Librarian, stop needing the wake word")  # type: ignore[assignment]
 
@@ -1070,32 +1072,6 @@ def _prove_spoken_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: s
 
     asyncio.run(run())
     assert SPOKEN_ERRORS["core_down"] in tts.spoken
-
-
-def _prove_solo_call_matrix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    brain = RecordingBrain("Yes.")
-    core = _matrix_core(monkeypatch, tmp_path, brain, wake_word="required", solo_always_listen=True)
-    rina, kael = Speaker(RINA_ID, Tier.ADULT), Speaker(KAEL_ID, Tier.ADULT)
-    core._stt = StubTranscriber("what time is it", "background chatter")  # type: ignore[assignment]
-
-    async def run() -> None:
-        t = RosterTransport([rina])
-
-        async def script() -> None:
-            t.add_speaker(rina)
-            t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
-            # Second human joins -> wake_word applies again
-            t._roster = [rina, kael]
-            t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
-
-        await _drive_core(core, t, script)
-
-    asyncio.run(run())
-    assert len(brain.calls) == 1
-    assert brain.calls[0]["text"] == "what time is it"
-    assert "turn_source" not in brain.calls[0]["kw"]
 
 
 def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
@@ -1278,7 +1254,6 @@ for _sat in ("esphome", "local"):
 for _sat in ("esphome", "matrix_call"):
     PROOFS[("wake_word_by_voice", _sat)] = lambda mp, tp, s=_sat: _prove_wake_by_voice(mp, tp, s)
 
-PROOFS[("solo_call_addressing", "matrix_call")] = _prove_solo_call_matrix
 PROOFS[("legacy_call_invite_reply", "matrix_call")] = _prove_legacy_call_reply
 
 PROOFS[("unknown_speaker", "matrix_chat")] = _prove_chat_unknown
@@ -1431,33 +1406,73 @@ def test_call_account_picker_never_widens_and_drops_child_on_parent_phone(tmp_pa
     asyncio.run(run())
 
 
-def test_solo_call_fails_closed_when_roster_unknown_or_unexplained(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    brain = RecordingBrain("ok")
-    core = _matrix_core(monkeypatch, tmp_path, brain, wake_word="required", solo_always_listen=True)
-    rina = Speaker(RINA_ID, Tier.ADULT)
-    core._stt = StubTranscriber("no wake here", "still no wake")  # type: ignore[assignment]
+def test_matrix_call_required_wake_word_wins_solo_and_when_someone_joins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    brain = RecordingBrain("Yes.")
+    core = _matrix_core(monkeypatch, tmp_path, brain, wake_word="required", wake_phrases=["say so"])
+    rina, kael = Speaker(RINA_ID, Tier.ADULT), Speaker(KAEL_ID, Tier.ADULT)
+    core._stt = StubTranscriber(
+        "turn on the office light",          # solo, no wake -> dropped
+        "SaySo, what time is it",            # solo, joined wake -> admitted with turn_source=wake
+        "background chatter",                # solo, follow-up window -> turn_source=followup (never skipped)
+        "stop",                              # closes window
+        "turn on the office light",          # joined, no wake -> dropped
+    )  # type: ignore[assignment]
 
     async def run() -> None:
-        t1 = RosterTransport(None)  # transport cannot report roster -> fail closed to wake_word
+        t = RosterTransport([rina])
 
-        async def s1() -> None:
-            t1.add_speaker(rina)
-            t1.feed(rina.identity, _speech(1.0, ms=600))
+        async def script() -> None:
+            t.add_speaker(rina)
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+            t._roster = [rina, kael]
+            t.feed(rina.identity, _speech(1.0, ms=600))
             await asyncio.sleep(0.15)
 
-        await _drive_core(core, t1, s1)
-
-        t2 = RosterTransport([rina, None])  # unexplained participant in room -> fail closed to wake_word
-
-        async def s2() -> None:
-            t2.add_speaker(rina)
-            t2.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
-
-        await _drive_core(core, t2, s2)
+        await _drive_core(core, t, script)
 
     asyncio.run(run())
-    assert brain.calls == []
+    assert [(c["text"], c["kw"].get("turn_source")) for c in brain.calls] == [
+        ("what time is it", "wake"),
+        ("background chatter", "followup"),
+    ]
+
+
+def test_matrix_call_wake_word_off_answers_solo_and_when_someone_joins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    brain = RecordingBrain("Yes.")
+    core = _matrix_core(monkeypatch, tmp_path, brain, wake_word="off")
+    rina, kael = Speaker(RINA_ID, Tier.ADULT), Speaker(KAEL_ID, Tier.ADULT)
+    core._stt = StubTranscriber("what time is it", "and the weather")  # type: ignore[assignment]
+
+    async def run() -> None:
+        t = RosterTransport([rina])
+
+        async def script() -> None:
+            t.add_speaker(rina)
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+            t._roster = [rina, kael]
+            t.feed(rina.identity, _speech(1.0, ms=600))
+            await asyncio.sleep(0.15)
+
+        await _drive_core(core, t, script)
+
+    asyncio.run(run())
+    assert [c["text"] for c in brain.calls] == ["what time is it", "and the weather"]
+
+
+def test_esphome_strips_configured_and_joined_wake_phrase_before_introduction(tmp_path: Path):
+    brain = RecordingBrain("ok")
+    core = _esp_session(tmp_path, brain, wake_phrases=["say so"]).core
+    assert core._gate.admit("u1", "say so, meet Theo.", b"").text == "meet Theo."
+    assert core._gate.admit("u2", "SaySo, meet Theo.", b"").text == "meet Theo."
+    assert core._gate.admit("u3", "librarian, meet Theo.", b"").action == "drop"
 
 
 def test_legacy_call_invite_only_answers_allowed_accounts_and_rooms_once_per_call():

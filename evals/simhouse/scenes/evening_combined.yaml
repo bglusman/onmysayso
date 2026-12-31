@@ -1,0 +1,82 @@
+name: evening_combined
+description: "The full evening in one conversation: one-word wake phrase, Meet Theo, book title cut at a pause, and a slow weather check with recording on."
+skills: [wake, people, media, lights, latency, recording]
+when: "2027-03-05T20:00:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["say so"]
+  wake_word: required
+  listen_s: 0.8
+  unfinished_wait_s: 0.8
+  llm_delay_s: 0.0
+  recording:
+    enabled: true
+    consent: true
+    account: "@kael:example.org"
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Theo
+    role: adult
+    known: false
+    newcomer: true
+
+house:
+  default_room: kitchen
+  lights:
+    - name: Office Spots
+      room: office
+      entity_id: light.office_office_spots
+      on: false
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+  books:
+    - id: b1
+      title: "Heavy Water"
+      author: "Neal Stephenson"
+      in_progress: true
+  tracks:
+    - title: "Heavy Water"
+      artist: "A. Band"
+
+lines:
+  - who: Kael
+    say: "say so, turn on the office light"
+    stt_as: "SaySo, turn on the office light."
+    wake: true
+    seconds: 1.3
+  - who: Kael
+    say: "say so, meet Theo."
+    wake: true
+    seconds: 1.4
+  - who: Theo
+    say: "Yes."
+    wake: false
+    seconds: 1.4
+  - who: Kael
+    say: "say so, play the audiobook Heavy Water"
+    split_say:
+      - "say so, play the audiobook"
+      - "Heavy Water"
+    pause_mid_s: 2.0
+    wake: true
+    seconds: 2.2
+
+expect:
+  - light_on:
+      entity: light.office_office_spots
+  - wording_contains:
+      text: "if I may learn your voice"
+  - book_playing:
+      title: "Heavy Water"
+      room: kitchen
+  - first_word_within_s:
+      seconds: 1.5
+  - recording_has_sound: true

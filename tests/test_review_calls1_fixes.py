@@ -726,19 +726,52 @@ def test_survivor_no_joining_with_picker_or_voice_check() -> None:
     assert c_chk._can_join(sp, first, second) is False
 
 
-def test_survivor_solo_call_checks_open_microphones() -> None:
-    core = VoiceCore(transcriber=StubTranscriber(), synthesizer=StubSynthesizer(), brain=StubBrain("ok"), solo_always_listen=True)
+def test_survivor_no_solo_override_respects_required_wake_word_and_turn_source() -> None:
+    gate = WakeGate(TranscriptWakeDetector(("librarian",)), mode="wake_word")
+    brain = StubBrain("ok")
+    brain.accepts_turn_source = True  # type: ignore[attr-defined]
+    seen_sources: list[str | None] = []
+    orig_reply = brain.reply
+
+    async def capture_reply(text: str, history: list[dict[str, str]], access: Any, **kw: Any) -> str:
+        seen_sources.append(kw.get("turn_source"))
+        return await orig_reply(text, history, access)
+
+    brain.reply = capture_reply  # type: ignore[method-assign]
+    core = VoiceCore(
+        transcriber=StubTranscriber("turn on the light", "librarian, what time is it", "and tomorrow"),
+        synthesizer=StubSynthesizer(),
+        brain=brain,
+        wake_gate=gate,
+        guard_s=0,
+    )
+    assert not hasattr(core, "_solo_always_listen")
     alice = Speaker("alice", Tier.ADULT)
     bob = Speaker("bob", Tier.ADULT)
 
-    class _OneRoster(FakeTransport):
-        async def roster(self):
-            return [alice]
+    class _DynamicRoster(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.people: list[Speaker | None] = [alice]
 
-    core._speakers = {"alice": alice, "bob": bob}
-    assert asyncio.run(core._is_solo_call(_OneRoster())) is False
-    core._speakers = {"alice": alice}
-    assert asyncio.run(core._is_solo_call(_OneRoster())) is True
+        async def roster(self):
+            return list(self.people)
+
+    t = _DynamicRoster()
+
+    async def script() -> None:
+        t.add_speaker(alice)
+        say(t, alice)
+        await asyncio.sleep(0.12)
+        say(t, alice)
+        await asyncio.sleep(0.12)
+        t.people = [alice, bob]
+        say(t, alice)
+        await asyncio.sleep(0.12)
+
+    asyncio.run(drive(core, t, script))
+    assert [a[0] for a in brain.asked] == ["what time is it", "and tomorrow"]
+    assert seen_sources == ["wake", "followup"]
 
 
 def test_survivor_call_account_picker_drops_session_child_to_own_account(tmp_path: Path) -> None:

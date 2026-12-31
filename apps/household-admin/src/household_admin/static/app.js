@@ -212,6 +212,11 @@ onTrouble({
 });
 prepare(go);
 useDensity();
+// Safari does not put the focus on what is pressed, and a sheet would not know where to give it back.
+document.addEventListener("click", (event) => {
+  const pressed = event.target.closest("button,a[href],input,summary");
+  if (pressed && !pressed.contains(document.activeElement)) pressed.focus({ preventScroll: true });
+}, true);
 document.addEventListener("click", (event) => {
   const a = event.target.closest("a[href^='/']");
   if (!a || a.target || a.hasAttribute("download") || event.metaKey || event.ctrlKey || event.shiftKey || a.getAttribute("href").startsWith("/api/")) return;

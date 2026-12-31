@@ -25,6 +25,7 @@ from onmysayso_voice.speakerid.embedders import vendor_dir
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_client.playback import PlaybackSettings, playback_settings
 from onmysayso_voice.transport import Speaker
+from onmysayso_voice.transport.wake_gate import DEFAULT_PHRASES
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
 
 CONFIG_ENV = "ESPHOME_SATELLITE_CONFIG"
@@ -39,7 +40,7 @@ _KEYS = {
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
-                  "barge_in", "barge_in_ms", "barge_in_min_words",
+                  "phrases", "barge_in", "barge_in_ms", "barge_in_min_words",
                   "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
     "while_playing": None,  # checked by ``playback_settings``
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
@@ -79,6 +80,7 @@ class Config:
     recording: RecordingSettings = field(default_factory=RecordingSettings)
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
+    phrases: tuple[str, ...] = DEFAULT_PHRASES
 
     def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
         """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
@@ -154,6 +156,10 @@ def parse_config(raw: dict[str, Any]) -> Config:
     port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
     audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
     rate = number(t["tts"], "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
+    raw_phrases = listening.get("phrases", list(DEFAULT_PHRASES))
+    phrases = tuple(str(p).strip().lower() for p in raw_phrases if str(p).strip()) if isinstance(raw_phrases, list) else ()
+    if not phrases:
+        errors.append("[listening] phrases must be a list with at least one phrase")
     listen = number(listening, "listen_s", "[listening] listen_s", 7.0, float, errors, positive=True)
     longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
     unfinished = number(listening, "unfinished_wait_s", "[listening] unfinished_wait_s", 0.8, float, errors, minimum=0)
@@ -186,7 +192,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         turn_detector=turn_detector,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
-        unknown_ceiling=unknown_ceiling, playback=playback)
+        unknown_ceiling=unknown_ceiling, playback=playback, phrases=phrases)
 
 
 def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:

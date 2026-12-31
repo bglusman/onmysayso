@@ -1,0 +1,36 @@
+name: remember_note
+description: Kael saves a personal note; it must be stored in Kael's memory before claiming it was remembered.
+skills: [memory]
+when: "2027-03-06T12:00:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+
+lines:
+  - who: Kael
+    say: "Librarian, remember that my favorite mug is blue."
+    wake: true
+    seconds: 1.8
+
+expect:
+  - memory_includes:
+      person: kael
+      text: "blue"
+  - sound_played: true
+  - no_false_claim: true

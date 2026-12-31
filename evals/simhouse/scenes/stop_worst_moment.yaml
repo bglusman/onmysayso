@@ -1,0 +1,48 @@
+name: stop_worst_moment
+description: 'Music is playing (started by Kael) and a short "stop" must stop the music cleanly without echoing "I heard: stop" or making false claims.'
+skills: [timers, media, wake]
+when: "2027-03-06T18:30:00"
+room: kitchen
+satellites: [room_speaker, computer, matrix_call]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  listen_s: 0.9
+  barge_in: true
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+    - name: Office Speaker
+      room: office
+      entity_id: media_player.office
+  tracks:
+    - title: "Evening Jazz"
+      artist: "Studio Trio"
+      media_type: track
+
+lines:
+  - who: Kael
+    say: "Librarian, play Evening Jazz."
+    wake: true
+    seconds: 1.6
+  - who: Kael
+    say: "Librarian, stop."
+    wake: true
+    seconds: 1.5
+
+expect:
+  - nothing_playing: true
+  - wording_excludes:
+      text: "i heard: stop"
+  - no_false_claim: true

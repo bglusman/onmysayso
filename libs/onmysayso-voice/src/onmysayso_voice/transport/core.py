@@ -34,7 +34,7 @@ from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
-from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, GateDecision, WakeGate, asks_stop_or_pause, is_closer,
+from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
 log = logging.getLogger("onmysayso_voice.transport")
@@ -567,7 +567,7 @@ class VoiceCore:
                  reply_detail_words: int = DEFAULT_DETAIL_WORDS, rest_min_score: float = REST_MIN_SCORE,
                  stream_first_sentence: bool = False, unfinished_wait_s: float = 0.8, barge_words: int = 0, barge_verify_ms: int = BARGE_VERIFY_MS,
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
-                 barge_pause: bool = True, solo_always_listen: bool = False, open_room: bool = False,
+                 barge_pause: bool = True, open_room: bool = False,
                  on_event: Callable[[str, str], None] | None = None,
                  stale_turn_s: float = STALE_TURN_S, wait_sign_s: float = WAIT_SIGN_S,
                  clock: Callable[[], float] = time.perf_counter,
@@ -632,11 +632,9 @@ class VoiceCore:
         self._engaged: tuple[str, float] | None = None  # (speaker, expiry): speech that interrupted their game countdown
         # Listening mode for THIS call only (a new call builds a new core): "always" unless the site asks for a wake word.
         self._gate = wake_gate if wake_gate is not None else WakeGate()
-        self._solo_always_listen = solo_always_listen
         # This microphone hears a whole room (a television, people talking to each other), not one person's telephone: words
         # without the wake phrase end an answer being worked on only when the voice is clearly the asker's.
         self._open_room = open_room
-        self._solo_now = False  # what ``_is_solo_call`` found last
         self._untold: dict[str, list[tuple[str, Cap, float]]] = {}  # person -> [(reply, caps, expiry), ...] talked over while acting
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
@@ -1272,8 +1270,7 @@ class VoiceCore:
             return False
         if self._gate.commands(item.text, item.pcm):
             return True  # "stop" and the wake phrase count from anybody, as over a reply
-        if not self._gate.for_us(who.identity, item.text, item.pcm) and not (
-                self._solo_always_listen and await self._is_solo_call(transport)):
+        if not self._gate.for_us(who.identity, item.text, item.pcm):
             return False  # people talking to each other
         if (c := item.check) is not None and (c.mixed or (c.score is not None and c.score < self._rest_min_score)):
             return False  # another voice than the account's
@@ -1294,7 +1291,7 @@ class VoiceCore:
             return False
         if len(first.pcm) + len(second.pcm) > MAX_JOINED_BYTES or self._is_echo(second.text, second.echo_of):
             return False
-        if not self._solo_now and not self._gate.for_us(who.identity, first.text, first.pcm):
+        if not self._gate.for_us(who.identity, first.text, first.pcm):
             return False  # that was not said to the assistant: it is no part of a request
         if self._open_room and not self._trails_off(who, first):
             return False  # the next voice in a room may be anybody's, or the television's
@@ -1634,23 +1631,6 @@ class VoiceCore:
         self._gate.hand_over(old.identity, new.identity)
         self._tell("person", new.identity)
 
-    async def _is_solo_call(self, transport: Transport) -> bool:
-        """True when exactly one known human participant is in the call with the assistant.
-        Fails closed when the transport cannot report a roster or any participant is unexplained."""
-        self._solo_now = False
-        try:
-            roster = await transport.roster()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001 - fall back to configured wake mode when roster cannot be read
-            log.warning("solo call roster failed: %s", type(e).__name__)
-            return False
-        if roster is None or any(s is None for s in roster):
-            return False
-        people = {s.identity.lower() for s in roster if s is not None} | set(self._speakers)
-        self._solo_now = len(people) == 1
-        return self._solo_now
-
     async def _turn_body(self, transport: Transport, who: Speaker, utt: bytes,
                          bg_tasks: set[asyncio.Task[None]] | None, origin: float,
                          marks: dict[str, float], echo_of: Collection[_Spoken],
@@ -1759,11 +1739,7 @@ class VoiceCore:
             stop_core = False
         if maybe_stop and here and not stop_core and not has_program(picked_who.identity):  # else it would end that program, unsure
             stop_core = True
-        solo = self._solo_always_listen and await self._is_solo_call(transport)
-        if solo:
-            verdict = GateDecision("pass", self._gate.strip_wake(text, utt))
-        else:
-            verdict = self._gate.admit(room_who.identity, text, utt, engaged=engaged or stop_core)
+        verdict = self._gate.admit(room_who.identity, text, utt, engaged=engaged or stop_core)
         if verdict.action == "drop":
             if picked:
                 self._finish_pick(keep=False)
@@ -1850,12 +1826,12 @@ class VoiceCore:
             kwargs["known_by"] = known
         if getattr(self._brain, "accepts_voice_context", False):
             if self._gate.switchable:  # without it the core offers no way to change the mode
-                kwargs["listening_mode"] = "always" if solo else self._gate.mode  # the model is told what the call is doing, not left to guess
+                kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
             if self._reply_target is not None:
                 kwargs["reply_max_words"] = self._reply_detail if detail else self._reply_target
         spoken_q, self._spoken_question = self._spoken_question, None
         if getattr(self._brain, "accepts_turn_source", False):  # a wake word, or follow-up listening with none
-            if not (engaged or solo or held_go_on) and (src := getattr(transport, "turn_source", None) or ("wake" if stop_core and woke else verdict.kind)) in ("wake", "followup"):
+            if not (engaged or held_go_on) and (src := getattr(transport, "turn_source", None) or ("wake" if stop_core and woke else verdict.kind)) in ("wake", "followup"):
                 kwargs["turn_source"] = src
                 if src == "followup" and spoken_q is not None and getattr(self._brain, "accepts_spoken_question", False):
                     kwargs["spoken_question"] = spoken_q

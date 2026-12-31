@@ -1,0 +1,61 @@
+name: breakfast_family
+description: "A family of three at breakfast: Kael sets an eggs timer, Mara checks the weather, Pip hears the kitchen announcement."
+skills: [timers, weather, announcements]
+when: "2027-03-06T07:30:00"
+room: kitchen
+# matrix_call has no separate kitchen room speaker connected here; matrix_chat refuses multi-person rooms by privacy policy.
+satellites: [room_speaker, computer]
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  listen_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+  - name: Mara
+    role: adult
+    known: true
+  - name: Pip
+    role: child
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+  weather:
+    condition: sunny
+    temperature: 14
+    unit: C
+    forecast: "Sunny and crisp all morning."
+
+lines:
+  - who: Kael
+    say: "Librarian, set a 3 minute eggs timer."
+    wake: true
+    seconds: 1.5
+  - who: Mara
+    say: "Librarian, what is the weather today?"
+    wake: true
+    seconds: 1.5
+  - who: Kael
+    say: "Librarian, tell the kitchen that breakfast is ready."
+    wake: true
+    seconds: 1.6
+
+expect:
+  - timer_count:
+      count: 1
+      label: eggs
+  - wording_contains:
+      text: "14"
+  - announcement_heard_in:
+      room: kitchen
+  - sound_played: true
+  - no_false_claim: true

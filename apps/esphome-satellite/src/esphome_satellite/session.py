@@ -83,7 +83,7 @@ class Session:
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
                                           is_playing=(lambda: self.playback.active) if cfg.playback.sources else None)
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
-        gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+        gate = WakeGate(TranscriptWakeDetector(cfg.phrases), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
             loudspeaker = ComputerSpeaker(cfg.speaker)
         server = AudioServer(loudspeaker)

@@ -29,12 +29,17 @@ jobs:
   # One gate: CI runs ./scripts/check, the same script people run on their own machine. Tests that need models, microphones, GPUs or the
   # network skip without them. Only the push-to-main guard is CI-only.
   check:
+    needs: admin-browser
+    if: ${{ !cancelled() }}  # a skipped job would count as passed: it runs, and fails at its first step
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: read
       pull-requests: read  # for the push-to-main guard
     steps:
+      - name: The admin page in a browser has to pass
+        if: needs.admin-browser.result != 'success'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -83,6 +88,39 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m checks.main_push_guard "${{ github.sha }}" "${{ github.event.before }}"
+
+  # The admin page, used from start to end in a real browser against the real server (apps/household-admin/tests/browser): core flows (marked
+  # `everywhere`) in Chromium, Firefox and WebKit, and the full screen-and-sheet axe-core and keyboard sweep in Chromium. On GitHub's own Ubuntu,
+  # because the browsers want system packages (`--with-deps` needs root) that the runner at home does not have. Playwright 1.66.1 (2026-12-18) and
+  # its browsers come from uv.lock; ADMIN_BROWSERS makes a missing browser a failure and not a skip.
+  admin-browser:
+    name: admin page (${{ matrix.browsers }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        browsers: ["chromium", "firefox,webkit"]
+    env:
+      ADMIN_BROWSERS: ${{ matrix.browsers }}
+      ADMIN_BROWSER_TRACES: ${{ github.workspace }}/traces
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - run: uv sync --locked --package household-admin --group browser
+      - run: uv run --no-sync playwright install --with-deps --only-shell ${ADMIN_BROWSERS//,/ }
+      - run: mkdir -p "$ADMIN_BROWSER_TRACES" && uv run --no-sync pytest -q --durations=10 apps/household-admin/tests/browser
+      # upload-artifact v7.0.2 (2026-10-07). Tests that display or send tokens, one-time codes or keys are marked no_trace so traces omit them.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: admin-browser-traces-${{ strategy.job-index }}
+          path: traces/
+          retention-days: 7
 
   # Each lib's tests, standalone: a sparse clone holding only the lib and its deps (docs/STRUCTURE.md), so a lib
   # that secretly depends on root-level code fails here. Path filter: `libs` lists only the libs a PR touches,

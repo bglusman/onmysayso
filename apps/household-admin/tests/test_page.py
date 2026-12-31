@@ -55,7 +55,7 @@ def test_after_a_no_every_choice_and_switch_shows_what_is_so(served: Served) -> 
 @pytest.mark.parametrize("path", ["/people/Theo", "/behaviour/unsure_wake"])
 def test_a_page_that_is_not_drawn_again_would_be_caught(served: Served, tmp_path: Path, path: str) -> None:
     page = broken(tmp_path, "change.js", '''        if (form) form.dataset.took = "no"; // what was typed stays
-        await reload();''', "")
+        void reload(); // nobody waits for the drawing: the button that asked can be pressed again at once''', "")
     assert run(served, "no", page, paths=[path])["wrong"]
 
 
@@ -83,8 +83,10 @@ def test_a_question_warns_gives_more_time_as_often_as_needed_and_loses_nothing(s
     assert got["done"].startswith("Done: Theo counts as teen") and got["teen"]
 
 
-def test_a_question_the_server_no_longer_knows_is_asked_again_and_says_why(served: Served) -> None:
-    got = run(served, "forgotten", name="Theo")
+@pytest.mark.parametrize("early", [False, True], ids=["", "the timer is early"])
+def test_a_question_the_server_no_longer_knows_is_asked_again_and_says_why(served: Served, early: bool) -> None:
+    """And the yes counts as soon as its button looks like it."""
+    got = run(served, "forgotten", name="Theo", early=early)
     assert got["says"].startswith("That question was no longer open, so nothing was changed") and got["done"].startswith("Done: Theo counts as teen")
 
 
@@ -97,12 +99,13 @@ def test_more_time_for_a_question_that_changed_shows_the_new_one_and_does_not_st
 @pytest.mark.parametrize("how", ["finger", "key", "held", "reader"])
 def test_a_second_press_never_agrees_to_words_that_nobody_can_have_read(served: Served, monkeypatch: pytest.MonkeyPatch, how: str, late: bool) -> None:
     """The question read: keep the record for 5 days. Meanwhile the owner switched the record off, so the same yes would switch it on again."""
-    monkeypatch.setattr(engine, "CONFIRM_WITHIN_S", 2 if late else 300)
+    monkeypatch.setattr(engine, "CONFIRM_WITHIN_S", 5 if late else 300)  # long enough for a second to read and a press, on a slow machine too
     home = served[0]
     begun = time.time()
     monkeypatch.setattr(Clock, "__call__", lambda self: self.now + time.time() - begun)
     got = run(served, "twice", how=how, late=late)
-    assert got["usable_at_once"] and got["waits"] and not got["disabled"]  # it says that it waits, and keeps the focus
+    assert got["waits_at_first"] and got["at_once"] == 0  # the first question as well: a double tap on what opens it is no yes
+    assert got["waits"] and not got["disabled"]  # it says that it waits, and keeps the focus
     assert (got["second"]["sent"], got["second"]["asks"], got["second"]["focus"]) == (0, True, True) and got["second"]["says"].startswith("These words are new")
     assert got["begun_early"] == 0 and got["usable"] and got["then"] == 1 and got["done"].startswith("Done")
     assert (got["first"], got["word"]) == ("Do it", "Yes, allow it")
@@ -166,6 +169,17 @@ def test_what_was_done_without_an_answer_is_shown_when_the_line_is_back(served: 
     got = run(served, "lost", silent=silent, dialog=dialog)
     assert got["down"] == {"teen": False, "text": "half a thought", "banner": True} and "nobody knows yet whether it was done" in got["says"]
     assert got["up"] == {"teen": True, "text": "half a thought", "banner": False} and got["focus"] and got["open"] is dialog
+
+
+def test_a_read_that_never_arrives_is_not_asked_for_without_a_pause(served: Served) -> None:
+    got = run(served, "part", ms=7000)
+    assert 2 <= got["asked"] <= 2 * (got["ms"] // 2900 + 1)  # it goes on trying, about every three seconds
+
+
+def test_offline_warning_stays_during_recovery_debounce(served: Served) -> None:
+    got = run(served, "debounce", name="Theo")
+    assert got["during"] == {"banner": True}
+    assert got["after"] == {"banner": False}
 
 
 def test_a_new_drawing_keeps_what_was_typed_and_opened_and_opens_nothing_else(served: Served) -> None:

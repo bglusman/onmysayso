@@ -1,0 +1,49 @@
+name: evening_book_pause_becomes_song
+description: Kael pauses mid-sentence after saying "play the audiobook" before naming "Heavy Water". Because the first half says "audiobook", suggest_audiobooks asks "Which one?" and the second half answers it; the pause cut itself still happens when "audiobook" is absent (see test_book_pause_without_audiobook_word_still_cuts_at_pause).
+skills: [media, wake]
+when: "2027-03-05T19:45:00"
+room: kitchen
+satellites: all
+known_issue: "VoiceCore disables unfinished_wait_s whenever a person_picker is active, so a pause still cuts utterances into two turns. This scene passes because part 1 includes 'audiobook' and triggers suggest_audiobooks."
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  wake_word: required
+  listen_s: 0.8
+  unfinished_wait_s: 0.8
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+  books:
+    - id: b1
+      title: "Heavy Water"
+      author: "Neal Stephenson"
+      in_progress: true
+  tracks:
+    - title: "Heavy Water"
+      artist: "A. Band"
+
+lines:
+  - who: Kael
+    say: "Librarian, play the audiobook Heavy Water"
+    split_say:
+      - "Librarian, play the audiobook"
+      - "Heavy Water"
+    pause_mid_s: 2.0
+    wake: true
+    seconds: 2.4
+
+expect:
+  - book_playing:
+      title: "Heavy Water"
+      room: kitchen

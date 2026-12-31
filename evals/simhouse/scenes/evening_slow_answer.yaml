@@ -1,0 +1,42 @@
+name: evening_slow_answer
+description: A spoken weather question answered within a 1.5s end-of-speech to first-sound budget (0.4s per LLM call, ~0.8s total).
+skills: [latency, weather]
+when: "2027-03-05T19:40:00"
+room: kitchen
+satellites: all
+known_issue: "Real evening answers arrived 34 s late; first_word_within_s catches stalled turns."
+
+settings:
+  room_kind: shared
+  wake_phrases: ["librarian"]
+  listen_s: 0.6
+  llm_delay_s: 0.4
+  turn_deadline_s: 10.0
+
+people:
+  - name: Kael
+    role: adult
+    known: true
+
+house:
+  default_room: kitchen
+  players:
+    - name: Kitchen Speaker
+      room: kitchen
+      entity_id: media_player.kitchen
+  weather:
+    condition: rainy
+    temperature: 7
+    unit: C
+    forecast: "Light rain all evening."
+
+lines:
+  - who: Kael
+    say: "Librarian, what is the weather?"
+    wake: true
+    seconds: 1.4
+
+expect:
+  - first_word_within_s:
+      seconds: 1.5
+  - sound_played: true

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -170,8 +171,71 @@ def _check_header_value(value: str, label: str) -> None:
         raise PlaceConfigError(f"{label} contains characters that cannot be sent in an HTTP header")
 
 
+class _DeadlineRawStream(io.RawIOBase):
+    """Socket stream wrapper that enforces a single overall deadline across every recv call."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)  # holds the connection open after ``http.client`` has let go of the socket
+        self._deadline = deadline
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+    def readable(self) -> bool:
+        return True
+
+    def _set_rem(self) -> None:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(rem)
+
+    def readinto(self, b: Any) -> int:
+        self._set_rem()
+        return self._raw.readinto(b)
+
+
+class _DeadlineSocketProxy:
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, **_kw: Any) -> Any:
+        raw = _DeadlineRawStream(self._sock, self._deadline)
+        return io.BufferedReader(raw, buffer_size=buffering if buffering and buffering > 0 else io.DEFAULT_BUFFER_SIZE)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _body_shorter_than_content_length(method: str, resp: Any, data: bytes) -> bool:
+    if method.upper() == "HEAD" or resp.status in (204, 304) or 100 <= resp.status < 200:
+        return False
+    remaining = getattr(resp, "length", None)
+    if isinstance(remaining, int) and remaining > 0:
+        return True
+    getheader = getattr(resp, "getheader", None)
+    if getheader is None:
+        return False
+    te = getheader("Transfer-Encoding") or ""
+    if "chunked" in te.lower():
+        return False
+    raw_cl = getheader("Content-Length")
+    if raw_cl is not None and raw_cl.strip().isdigit() and len(data) < int(raw_cl.strip()):
+        return True
+    return False
+
+
 def _default_transport(
-    method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout: float,
+    *,
+    max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpResponse:
     u = urllib.parse.urlsplit(url)
     assert u.hostname is not None
@@ -191,6 +255,13 @@ def _default_transport(
         if u.scheme == "https"
         else http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
     )
+    if hasattr(conn, "response_class"):
+        orig_cls = conn.response_class
+
+        def _deadline_resp(sock: Any, *args: Any, **kwargs: Any) -> Any:
+            return orig_cls(_DeadlineSocketProxy(sock, deadline), *args, **kwargs)  # type: ignore[arg-type]
+
+        conn.response_class = _deadline_resp  # type: ignore[assignment]
     try:
         try:
             conn.request(method, target, body=body, headers=headers)
@@ -204,22 +275,24 @@ def _default_transport(
         read1 = getattr(resp, "read1", None)
         if read1 is not None:
             buf = bytearray()
-            while len(buf) <= MAX_RESPONSE_BYTES:
+            while len(buf) <= max_bytes:
                 rem = _remaining()
                 sock = getattr(conn, "sock", None)
                 if sock is not None:
                     sock.settimeout(rem)
-                chunk = read1(min(65536, MAX_RESPONSE_BYTES + 1 - len(buf)))
+                chunk = read1(min(65536, max_bytes + 1 - len(buf)))
                 if not chunk:
                     break
                 buf.extend(chunk)
             data = bytes(buf)
         else:
             _remaining()
-            data = resp.read(MAX_RESPONSE_BYTES + 1)
+            data = resp.read(max_bytes + 1)
             _remaining()
-        if len(data) > MAX_RESPONSE_BYTES:
+        if len(data) > max_bytes:
             raise PlaceResponseError("sync server response was too large; check the server URL")
+        if _body_shorter_than_content_length(method, resp, data):
+            raise PlaceResponseError("sync server response was incomplete (shorter than Content-Length)")
         return HttpResponse(status=resp.status, body=data)
     except PlaceError:
         raise

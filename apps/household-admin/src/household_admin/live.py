@@ -41,6 +41,7 @@ GAPS = {
     "restart": "Restart it on the computer where it runs, then press “I have restarted it”.",
     "time_zone": "The core uses the time zone of its computer. The installer sets it.",
 }
+NOT_VISIBLE = "The assistant keeps this in a folder of its own that this page may not open."
 SENSITIVE_WHY = {
     "lock": "A lock: needs the right to open locks.",
     "cover": "Garage doors and blinds need the right to open locks.",
@@ -212,11 +213,17 @@ class RealLive:
         cfg = self._ws.current().cfg
         return cfg.state_dir.expanduser() / REQUEST_LOG_DIR if cfg is not None else None
 
+    def _records(self) -> list[Path] | None:
+        """The files of the record, newest first. None: this app may not look into the core's folder, as when it runs as a user of its own."""
+        folder = self._folder()
+        try:
+            return sorted(folder.glob("requests-????-??-??.jsonl"), reverse=True) if folder is not None and folder.is_dir() else []
+        except PermissionError:
+            return None
+
     def _turns(self) -> list[dict[str, Any]]:
-        folder, left, out = self._folder(), MOST_READ, list[dict[str, Any]]()
-        if folder is None or not folder.is_dir():
-            return out
-        for path in sorted(folder.glob("requests-????-??-??.jsonl"), reverse=True):
+        left, out = MOST_READ, list[dict[str, Any]]()
+        for path in self._records() or ():
             if left <= 0:
                 break
             try:
@@ -238,17 +245,19 @@ class RealLive:
 
     def activity(self) -> tuple[list[dict[str, Any]], str]:
         cfg = self._ws.config()
+        if self._records() is None:
+            return [], NOT_VISIBLE
         if not cfg.debug.save_requests:
             says = "The record of requests is off, so there is nothing to show. You can switch it on under Privacy."
             return [_shown(t) for t in self._turns()], says
         return [_shown(t) for t in self._turns()], ""
 
     def delete_activity(self) -> int:
-        folder, n = self._folder(), 0
-        for path in folder.glob("requests-????-??-??.jsonl") if folder is not None and folder.is_dir() else ():
+        if (files := self._records()) is None:
+            raise Refused(f"{NOT_VISIBLE} So nothing was deleted.", code="not_visible")
+        for path in files:
             path.unlink(missing_ok=True)
-            n += 1
-        return n
+        return len(files)
 
     # ---------------------------------------------------------------- devices of the home
 
@@ -303,16 +312,20 @@ class RealLive:
                     continue
             return total
 
-        log = state / REQUEST_LOG_DIR
-        return [
+        files = self._records()
+        kept = [
             {"id": "memory", "title": "Memory", "says": "What people asked it to remember, and recent conversations. Kept until somebody says “forget that”.",
              "bytes": size(state / "memory.sqlite", state / "memory.sqlite-wal"), "can_delete": False, "why_not": GAPS["forget_memory"]},
             {"id": "timers", "title": "Timers", "says": "Running timers, so that a restart does not lose them. Gone when they ring.",
              "bytes": size(state / "timers.sqlite"), "can_delete": False, "why_not": "Say “cancel all timers” to the assistant."},
-            {"id": "record", "title": "Record of requests", "bytes": size(*(log.glob("requests-*.jsonl") if log.is_dir() else ())), "can_delete": True, "why_not": "",
+            {"id": "record", "title": "Record of requests", "bytes": size(*(files or ())), "can_delete": True, "why_not": "",
              "says": f"What was said and answered, for finding mistakes. Deleted after {cfg.debug.keep_days} days." if cfg.debug.save_requests
              else "Switched off. Nothing new is written down."},
         ]
+        if files is None:  # an empty folder and one that cannot be opened are not the same
+            for row in kept:
+                row |= {"bytes": None, "says": f"{row['says']} {NOT_VISIBLE}", "can_delete": False, "why_not": row["why_not"] or NOT_VISIBLE}
+        return kept
 
 
 def _service(name: str, title: str, state: str, says: str, next_step: str = "") -> dict[str, Any]:

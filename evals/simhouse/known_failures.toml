@@ -1,0 +1,5 @@
+# Known failures on today's main (2026-12-31).
+# Every entry is pinned to (scene, satellite, check, reason).
+# max_known_failures is a ratchet: it may only go down once this file is on main.
+
+max_known_failures = 0
