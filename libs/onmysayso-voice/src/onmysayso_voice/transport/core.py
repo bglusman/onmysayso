@@ -636,6 +636,7 @@ class VoiceCore:
         self._game_timeout_s = game_timeout_s
         self._game_timer: asyncio.Task[None] | None = None
         self._game_timer_identity: str | None = None
+        self._game_timer_intro = False  # the countdown belongs to an open introduction, not a game (never grants engaged)
         self._game_due: str | None = None  # whose move it is, kept while speech or noise holds the countdown
         self._game_teardowns = 0
         self._game_generation = 0
@@ -683,6 +684,7 @@ class VoiceCore:
         task = self._game_timer
         self._game_timer = None
         self._game_timer_identity = None
+        self._game_timer_intro = False
         if task is not None and task is not asyncio.current_task() and (self._game_sleeping or force):
             task.cancel()
         return task
@@ -692,7 +694,7 @@ class VoiceCore:
         their answer: remember that, because stopping the countdown also forgets who it was waiting on."""
         if self._game_timer_identity not in (None, identity):
             return  # somebody else's talk does not stop (or take over) the player's countdown
-        if self._game_timer_identity == identity:
+        if self._game_timer_identity == identity and not self._game_timer_intro:
             self._engaged = (identity, time.monotonic() + ENGAGED_TTL_S)
         self._cancel_game_timer()
 
@@ -703,7 +705,7 @@ class VoiceCore:
             self._engaged = None
             if held[1] > time.monotonic():
                 return True
-        return self._game_timer_identity == identity
+        return self._game_timer_identity == identity and not self._game_timer_intro
 
     @staticmethod
     def _is_echo(text: str, replies: Collection[_Spoken]) -> bool:
@@ -738,6 +740,7 @@ class VoiceCore:
         self._cancel_game_timer()
         generation = self._game_generation
         self._game_timer_identity = self._game_due = identity
+        self._game_timer_intro = bool(getattr(self._brain, "meeting_open", False))
         teardowns = self._game_teardowns
 
         async def expire() -> None:
@@ -1612,7 +1615,8 @@ class VoiceCore:
             raise
 
     async def _pick_person(self, utt: bytes, text: str, *, defer: bool = False,
-                           default_speaker: Speaker | None = None) -> tuple[Speaker, KnownBy | None, bool]:
+                           default_speaker: Speaker | None = None,
+                           followup: bool = False) -> tuple[Speaker, KnownBy | None, bool]:
         """Ask the picker whose turn this is without handing the conversation over. Returns ``(person, known, dropped)``.
         With ``defer=True``, a picker that supports it holds off recording and learning until ``_finish_pick`` runs."""
         assert self._person_picker is not None
@@ -1624,6 +1628,7 @@ class VoiceCore:
             kw["defer"] = True
         if default_speaker is not None and getattr(picker, "accepts_default_speaker", False):
             kw["default_speaker"] = default_speaker
+            kw["followup"] = followup
         account = await picker.pick(utt, **kw)
         known: KnownBy | None = getattr(picker, "known_by", None)
         ceiling: Tier | None = getattr(picker, "ceiling", None)  # a picker that knows whose turn may do what, turn by turn
@@ -1713,7 +1718,10 @@ class VoiceCore:
         too_short = False
         pick_finished = False
         if maybe_stop and self._person_picker is not None and (any_flagged or here):
-            picked_who, known, dropped = await self._pick_person(utt, text, defer=True, default_speaker=room_who)
+            picked_who, known, dropped = await self._pick_person(
+                utt, text, defer=True, default_speaker=room_who,
+                followup=self._gate.is_followup(room_who.identity, text, utt),
+            )
             picked = True
             too_short = known is not None and (
                 (known.how == "none" and known.why == "too_short")
@@ -1758,6 +1766,28 @@ class VoiceCore:
         if verdict.action == "drop":
             if picked:
                 self._finish_pick(keep=False)
+            meeting_reply = getattr(self._brain, "meeting_reply", None)
+            if callable(meeting_reply) and bool(getattr(self._brain, "meeting_open", False)):
+                if self._person_picker is not None:
+                    who, known, dropped = await self._pick_person(utt, text, default_speaker=room_who, followup=True)
+                    if dropped:
+                        return "no_wake"
+                voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
+                access = replace(access_for(who.ceiling, voice), person=who.identity)
+                reply = str(await cast(Awaitable[str], meeting_reply(text, access))).strip()
+                if not reply:
+                    return "no_wake"
+                talk = _Talk()
+                set_talk(talk)
+                async with self._floor:
+                    if is_superseded():
+                        return "superseded"
+                    mark("tts_start")
+                    heard = await self._speak(transport, reply, talk=talk, first_audio=lambda: mark("tts_first_audio"),
+                                              first_queued=lambda: mark("tts_first_queued"))
+                if heard:
+                    self._arm_game_timer(transport, room_who.identity)
+                return "heard" if heard else "cut"
             return "no_wake"  # people talking to each other: not a turn, not answered, not stored
         if verdict.action in ("ack", "closed"):
             if picked:
@@ -1791,7 +1821,9 @@ class VoiceCore:
             who = forward_who
             self._hand_over(room_who, who)
         elif self._person_picker is not None:
-            who, known, dropped = await self._pick_person(utt, text, default_speaker=room_who)
+            followup = (self._gate.mode == "wake_word" and verdict.kind != "wake"
+                        and getattr(transport, "turn_source", None) != "wake")
+            who, known, dropped = await self._pick_person(utt, text, default_speaker=room_who, followup=followup)
             if dropped:
                 if not (here and asks_stop_or_pause(text)):
                     return "no_wake"  # not answered, not stored: as talk that was not for the assistant

@@ -613,3 +613,27 @@ def test_esphome_config_phrases_validation() -> None:
     assert esp_config.parse_config(custom).phrases == ("say so", "okay say so")
     with pytest.raises(ConfigError, match="phrases"):
         esp_config.parse_config({**base, "listening": {"phrases": ["  "]}})
+
+
+def test_addressed_settings_validation_and_matrix_call_default_wake_word() -> None:
+    base = {
+        "name": "addr_val",
+        "people": [{"name": "Kael"}],
+        "satellites": ["matrix_call"],
+        "house": {"lights": [{"name": "Office Spots", "room": "office", "entity_id": "light.office_office_spots"}]},
+        "lines": [{"who": "Kael", "say": "turn on the office light"}],
+        "expect": [{"light_off": {"entity": "light.office_office_spots"}}],
+    }
+    for bad in (
+        {"mode": "maybe"},
+        {"scores": {"hi": 1.1}},
+        {"scores": {"hi": -0.1}},
+        {"scores": {"hi": True}},
+        {"unknown": 1},
+    ):
+        with pytest.raises(ValueError, match="addressed"):
+            parse_scene({**base, "settings": {"addressed": bad}})
+
+    # When a scene omits wake_word, matrix_call uses config.DEFAULT_WAKE_WORD ("required") and drops unaddressed speech.
+    res = run_scene(parse_scene({**base, "settings": {"allow_zero_turns": True}}), "matrix_call")
+    assert res.ok, res.failed_checks or res.error

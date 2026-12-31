@@ -65,7 +65,7 @@ class Config:
     barge_in_verify_ms: int = 700    # core engine: overlap captured and transcribed before deciding
     barge_in_pause: bool = True     # core engine: a reply falls silent for a voice over it, and goes on if no words come of it
     barge_in_voice_ms: int = 240     # core engine: voiced audio (speech model, not energy) an overlap needs to count at all (0: off)
-    wake_word: str = "off"           # core engine: "off" (every utterance is a turn) or "required" (a wake phrase opens a turn)
+    wake_word: str = "required"      # core engine: "required" (default: a wake phrase opens a turn) or "off" (every utterance is a turn)
     wake_phrases: tuple[str, ...] = ("librarian", "hey librarian")
     wake_idle_s: float = 20.0        # a conversation opened by a wake phrase closes after this long without a turn
     wake_word_rooms: Mapping[str, str] = field(default_factory=dict)  # room -> "off" | "required": overrides wake_word
@@ -96,6 +96,19 @@ LIST_KEYS = {("rooms", "names"), ("e2ee", "plaintext_rooms"), ("e2ee", "plaintex
              ("participants", "adults"), ("participants", "teens"), ("participants", "children"),
              ("participants", "shared"), ("agent", "wake_phrases")}
 WAKE_WORD_MODES = ("off", "required")
+DEFAULT_WAKE_WORD = "required"
+
+
+def wake_word_status_line(cfg: Config, room: str | None = None) -> str:
+    """One-line description of which call wake-word setting is in force and how to change it."""
+    if room is not None:
+        effective = "required" if cfg.wake_mode_for(room) == "wake_word" else "off"
+        return (f"wake word for {room}: {effective} "
+                '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
+    overrides = ", ".join(f"{r}={m}" for r, m in sorted(cfg.wake_word_rooms.items()))
+    suffix = f"; room overrides: {overrides}" if overrides else ""
+    return (f"wake word for calls: {cfg.wake_word}{suffix} "
+            '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
 SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
@@ -194,7 +207,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     barge_verify = number(agent, "barge_in_verify_ms", "[agent] barge_in_verify_ms", 700, int, errors, positive=True)
     barge_pause = flag(agent, "barge_in_pause", "[agent] barge_in_pause", True, errors)
     barge_voice = number(agent, "barge_in_voice_ms", "[agent] barge_in_voice_ms", 240, int, errors, minimum=0)
-    wake = str(agent.get("wake_word") or "off").strip().lower()
+    wake = str(agent.get("wake_word") or DEFAULT_WAKE_WORD).strip().lower()
     if wake not in WAKE_WORD_MODES:
         errors.append(f"[agent] wake_word must be one of {', '.join(WAKE_WORD_MODES)}, got {wake!r}")
     phrases_raw = agent.get("wake_phrases")

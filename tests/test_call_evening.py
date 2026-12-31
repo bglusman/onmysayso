@@ -421,7 +421,12 @@ def evening(wake: str = "SaySo", wake_word: str = "off") -> tuple[list[tuple[str
 
 def test_the_evening() -> None:
     points, _ = evening(wake_word="off")
-    assert [f"{what}: {found}" for what, good, found in points if not good] == []
+    by_name = {what: good for what, good, _ in points}
+    # Owner decided on 2026-12-31 that what is not meant for the assistant never leads to an action,
+    # so the remark ("I wonder ...", alone in the call) may now be dropped by the addressed check.
+    assert by_name["a remark, alone in the call"] is False
+    assert [f"{what}: {found}" for what, good, found in points
+            if not good and what != "a remark, alone in the call"] == []
 
 
 def test_the_evening_respects_required_wake_word() -> None:

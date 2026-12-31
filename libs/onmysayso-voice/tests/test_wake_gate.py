@@ -1830,3 +1830,55 @@ def test_somebody_elses_short_stop_while_playing_does_not_end_the_program(here):
         assert all(voice == "unknown" for _, voice, *_ in brain.seen)
 
     run(drive(core, t, script))
+
+
+@pytest.mark.parametrize("phrases,text,expected_text,expected_kind", [
+    (("librarian", "hey librarian"), "Librarians are nice people", "Librarians are nice people", "followup"),
+    (("librarian", "hey librarian"), "Librarian's book is on the table", "Librarian's book is on the table", "followup"),
+    (("librarian", "hey librarian"), "Librarians' books are heavy", "Librarians' books are heavy", "followup"),
+    (("librarian", "hey librarian"), "Librarien, what time is it", "Librarien, what time is it", "followup"),
+    (("librarian", "hey librarian"), "Hey, librarian, what time is it", "Hey, librarian, what time is it", "followup"),
+    (("librarian", "hey librarian"), "um librarian what time is it", "um librarian what time is it", "followup"),
+    (("say so",), "SaySo, what time is it", "what time is it", "wake"),
+    (("say so",), "SaySo's, what time is it", "SaySo's, what time is it", "followup"),
+    (("say so",), "SaySos, what time is it", "SaySos, what time is it", "followup"),
+    (("say so",), "Say, so, what time is it", "Say, so, what time is it", "followup"),
+    (("hey say so",), "Hey sayso, what time is it", "what time is it", "wake"),
+    (("hey say so",), "Heysay so, what time is it", "what time is it", "wake"),
+    (("hey say so",), "Heysayso, what time is it", "Heysayso, what time is it", "followup"),
+    (("librarian", "hey librarian"), "Librarian, what time is it", "what time is it", "wake"),
+    (("librarian", "hey librarian"), "Hey librarian, what time is it", "what time is it", "wake"),
+    (("librarian", "hey librarian"), "Librarian", "Librarian", "wake"),
+    (("librarian", "hey librarian"), "turn on the office light", "turn on the office light", "followup"),
+])
+def test_always_mode_strips_only_exact_leading_phrase_and_sets_turn_source(phrases, text, expected_text, expected_kind):
+    gate = WakeGate(TranscriptWakeDetector(phrases), mode="always")
+    decision = gate.admit("a", text, b"")
+    assert (decision.action, decision.text, decision.kind) == ("pass", expected_text, expected_kind)
+
+
+def test_always_mode_forwards_turn_source_through_voice_core():
+    seen: list[tuple[str, str | None]] = []
+
+    class SourceBrain(StubBrain):
+        accepts_turn_source = True
+
+        async def reply(self, text, history, access, *, turn_source=None):
+            seen.append((text, turn_source))
+            return "ok"
+
+    t, _, _, core = build("Librarians are nice people", "Librarian, what time is it", "turn on the office light",
+                          brain=SourceBrain("ok"), mode="always")
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await speak(t, ADULT)
+        await speak(t, ADULT)
+
+    run(drive(core, t, script))
+    assert seen == [
+        ("Librarians are nice people", "followup"),
+        ("what time is it", "wake"),
+        ("turn on the office light", "followup"),
+    ]

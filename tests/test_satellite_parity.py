@@ -1529,3 +1529,108 @@ def test_debug_recording_dir_creation_and_check_report_mode(tmp_path: Path, monk
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(open_dir))
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", RINA_ID)
     assert recording_line(cfg=cfg).startswith("FAIL") and "0755" in recording_line(cfg=cfg)
+
+
+def test_matrix_call_wake_unrecognized_counts_as_owner_but_followup_unalike_gets_unknown_rights(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    from onmysayso_client import people as people_mod
+    from onmysayso_voice.speakerid.access import Cap
+
+    monkeypatch.setattr(people_mod, "load_embedder", lambda _model: _embed)
+    profiles = _make_profiles(tmp_path)
+    brain = RecordingBrain("ok")
+    brain.knows_voice_sessions = True  # type: ignore[attr-defined]  # match CoreBrain so c3 exercises the session path
+    core = _matrix_core(monkeypatch, tmp_path, brain, people=_people_dict(profiles), wake_word="required")
+    rina = Speaker(RINA_ID, Tier.ADULT)
+    core._stt = StubTranscriber(
+        "Librarian, what time is it",  # stranger voice, wake phrase -> counts as Rina (owner)
+        "turn on the office light",    # stranger voice, follow-up no wake -> unknown + RESTRICTED
+        "what time is it",             # Rina's own voice, follow-up -> recognized as Rina (adult)
+        "turn on the office light",    # short TV/stranger voice (< judge_s, unalike session) -> unknown + RESTRICTED
+    )  # type: ignore[assignment]
+
+    async def run() -> None:
+        t = RosterTransport([rina])
+
+        async def script() -> None:
+            t.add_speaker(rina)
+            t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
+            await asyncio.sleep(0.2)
+            t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
+            await asyncio.sleep(0.2)
+            t.feed(rina.identity, _speech(VOICES["rina"], ms=1500))
+            await asyncio.sleep(0.2)
+            t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
+            await asyncio.sleep(0.2)
+
+        await _drive_core(core, t, script)
+
+    asyncio.run(run())
+    assert len(brain.calls) == 4
+    c0, c1, c2, c3 = brain.calls
+    assert (c0["access"].person, c0["access"].profile) == (RINA_ID, "adult")
+    assert (c1["access"].person, c1["access"].profile) == (SOMEONE_ACCT, "unknown")
+    assert not c1["access"].allows(Cap.DEVICE_CONTROL)
+    assert not c1["access"].allows(Cap.READ_PRIVATE_MEMORY)
+    assert (c2["access"].person, c2["access"].profile) == (RINA_ACCT, "adult")
+    assert (c3["access"].person, c3["access"].profile) == (SOMEONE_ACCT, "unknown")
+    assert c3["kw"]["known_by"].how == "session"
+    assert c3["kw"]["known_by"].nearest == ""
+    assert not c3["access"].allows(Cap.DEVICE_CONTROL)
+    assert not c3["access"].allows(Cap.READ_PRIVATE_MEMORY)
+
+
+def test_matrix_call_open_introduction_hears_answer_without_wake_only_for_intro(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    from onmysayso_client import people as people_mod
+
+    monkeypatch.setattr(people_mod, "load_embedder", lambda _model: _embed)
+    profiles = _make_profiles(tmp_path)
+    brain = RecordingBrain("core answered")
+    core = _matrix_core(
+        monkeypatch, tmp_path, brain,
+        people=_people_dict(profiles, newcomers={"theo": "acct-theo"}),
+        wake_word="required",
+    )
+    kael = Speaker(KAEL_ID, Tier.ADULT)
+    theo = Speaker(THEO_ID, Tier.RESTRICTED)
+    core._stt = StubTranscriber(
+        "Librarian, meet Theo.",                 # Kael opens the introduction
+        "Yes.",                                  # Theo answers on own stream, no wake
+        "off the record, turn on the light",     # private phrase: introduction returns None, must NOT reach core
+        "Stop.",                                 # closes the introduction without wake
+        "turn on the office light",              # after intro ends, dropped without wake
+    )  # type: ignore[assignment]
+    agreed_after_yes: list[bool] = []
+    open_after_stop: list[bool] = []
+
+    async def run() -> None:
+        t = RosterTransport([kael, theo])
+
+        async def script() -> None:
+            t.add_speaker(kael)
+            t.add_speaker(theo)
+            t.feed(kael.identity, _speech(VOICES["kael"], ms=1500))
+            await asyncio.sleep(0.25)
+            assert core._brain.meeting_open  # type: ignore[attr-defined]
+            t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
+            await asyncio.sleep(0.25)
+            agreed_after_yes.append(bool(core._brain._meeting and core._brain._meeting.agreed))  # type: ignore[attr-defined]
+            assert not core._gate.window_open(theo.identity)
+            t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
+            await asyncio.sleep(0.25)
+            t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
+            await asyncio.sleep(0.25)
+            open_after_stop.append(bool(core._brain.meeting_open))  # type: ignore[attr-defined]
+            t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
+            await asyncio.sleep(0.25)
+
+        await _drive_core(core, t, script)
+
+    asyncio.run(run())
+    assert agreed_after_yes == [True]
+    assert open_after_stop == [False]
+    assert brain.calls == []
+    assert not core._gate.window_open(theo.identity)

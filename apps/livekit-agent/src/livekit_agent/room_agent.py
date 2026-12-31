@@ -23,7 +23,7 @@ from onmysayso_client.people import build_people_wiring
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
-from livekit_agent.config import Config, load_config
+from livekit_agent.config import Config, load_config, wake_word_status_line
 from livekit_agent.encryption import encryption_for
 from livekit_agent.lk_transport import CallStream, LiveKitTransport, directory_resolver
 from livekit_agent.silero_gate import SileroVoice
@@ -173,6 +173,7 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     enc = encryption_for(cfg, room)
     log.info("joining room %s (%s)", room, "e2ee" if enc else "PLAINTEXT")
+    log.info("%s", wake_word_status_line(cfg, room=room))
     await ctx.connect(encryption=enc)
     if cfg.engine == "core":  # hears every participant (the session below hears one); one reply voice
         transport = LiveKitTransport(ctx.room, directory_resolver(cfg.participants), agent_identity=ctx.room.local_participant.identity,

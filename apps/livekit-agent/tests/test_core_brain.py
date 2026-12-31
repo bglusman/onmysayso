@@ -1044,8 +1044,8 @@ async def test_listening_mode_frame_is_applied_only_for_the_completed_turn_it_na
 
 def test_wake_word_config_defaults_overrides_and_validation(raw: dict[str, Any]) -> None:
     base = parse_config(raw, ENV)
-    assert (base.wake_word, base.wake_phrases, base.wake_idle_s) == ("off", ("librarian", "hey librarian"), 20.0)
-    assert base.wake_mode_for("!any:example.org") == "always"
+    assert (base.wake_word, base.wake_phrases, base.wake_idle_s) == ("required", ("librarian", "hey librarian"), 20.0)
+    assert base.wake_mode_for("!any:example.org") == "wake_word"
 
     on = json.loads(json.dumps(raw))
     on["agent"] = {**raw["agent"], "wake_word": "required", "wake_idle_s": 12, "wake_phrases": ["computer"],
@@ -1055,9 +1055,13 @@ def test_wake_word_config_defaults_overrides_and_validation(raw: dict[str, Any])
     assert cfg.wake_mode_for("!party:example.org") == "wake_word" and cfg.wake_mode_for("!quiet:example.org") == "always"
 
     per_room = json.loads(json.dumps(raw))
-    per_room["agent"] = {**raw["agent"], "wake_word_rooms": {"!party:example.org": "required"}}
+    per_room["agent"] = {**raw["agent"], "wake_word_rooms": {"!quiet:example.org": "off"}}
     cfg = parse_config(per_room, ENV)
-    assert cfg.wake_mode_for("!party:example.org") == "wake_word" and cfg.wake_mode_for("!other:example.org") == "always"
+    assert cfg.wake_mode_for("!quiet:example.org") == "always" and cfg.wake_mode_for("!other:example.org") == "wake_word"
+
+    off = json.loads(json.dumps(raw))
+    off["agent"] = {**raw["agent"], "wake_word": "off"}
+    assert parse_config(off, ENV).wake_mode_for("!any:example.org") == "always"
 
     for bad in ({"wake_word": "sometimes"}, {"wake_idle_s": 0}, {"wake_phrases": []},
                 {"wake_word_rooms": {"!r:example.org": "maybe"}}, {"wake_word_rooms": "!r:example.org"}):
@@ -1083,13 +1087,13 @@ def test_stream_first_sentence_is_off_by_default_and_must_be_a_flag(raw: dict[st
 
 def test_build_core_makes_one_gate_per_call_from_the_room_setting(raw: dict[str, Any]) -> None:
     on = json.loads(json.dumps(raw))
-    on["agent"] = {**raw["agent"], "wake_word_rooms": {"!party:example.org": "required"}}
+    on["agent"] = {**raw["agent"], "wake_word_rooms": {"!open:example.org": "off"}}
     cfg = parse_config(on, ENV)
-    party = build_core(cfg, ENV, room="!party:example.org")
+    opened = build_core(cfg, ENV, room="!open:example.org")
     other = build_core(cfg, ENV, room="!other:example.org")
-    assert (party.listening_mode, other.listening_mode) == ("wake_word", "always")
-    party._gate.set_mode("always")  # a voice switch on one call...
-    assert build_core(cfg, ENV, room="!party:example.org").listening_mode == "wake_word"  # ...is gone on the next
+    assert (opened.listening_mode, other.listening_mode) == ("always", "wake_word")
+    other._gate.set_mode("always")  # a voice switch on one call...
+    assert build_core(cfg, ENV, room="!other:example.org").listening_mode == "wake_word"  # ...is gone on the next
 
 
 # ------------------------------------------------------------------ the core announces a due timer into the call

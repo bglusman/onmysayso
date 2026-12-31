@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -675,6 +676,28 @@ class SimBridge:
         await self.brain.shutdown()
 
 
+class ScriptedDecisionClient:
+    """Deterministic decision model for scenes testing the core's ``addressed`` check."""
+
+    binary_noul = False
+
+    def __init__(self, scores: Mapping[str, float]) -> None:
+        self._scores = {k.strip().lower().rstrip(".!?"): float(v) for k, v in scores.items()}
+        self.calls: list[tuple[str, str]] = []
+
+    def systemone(self, _model: str, state: str, _instructions: Mapping[str, str]) -> tuple[dict[str, float], None]:
+        data = json.loads(state)
+        utt = str(data.get("utterance", "")).strip().lower().rstrip(".!?")
+        src = str(data.get("source", ""))
+        self.calls.append((utt, src))
+        return {"addressed": self._scores.get(utt, 0.95)}, None
+
+    def choose(
+        self, _model: str, _state: str, _instructions: str, options: Mapping[str, str]
+    ) -> tuple[dict[str, float], None]:
+        return {k: (1.0 if k == "none" else 0.0) for k in options}, None
+
+
 def build_sim_brain(
     scene: Scene,
     tmp_path: Path,
@@ -739,8 +762,15 @@ def build_sim_brain(
             *extra_devices,
         ],
     }
+    addressed_cfg = scene.settings.get("addressed")
+    if isinstance(addressed_cfg, dict):
+        raw_cfg["decisions"] = {"addressed": str(addressed_cfg.get("mode", "on"))}
     cfg = parse_household_config(raw_cfg, environ={"SIM_ABS_TOKEN": "sim-abs-fake"})
     brain = HouseholdBrain(cfg)
+    if isinstance(addressed_cfg, dict):
+        from household.skill_router import SkillRouter
+
+        brain._skill_router = SkillRouter(local_client=ScriptedDecisionClient(addressed_cfg.get("scores") or {}))
     ha = InProcessHa(scene.house)
     abs_fake = InProcessAbs(scene.house.books) if scene.house.books else None
 

@@ -91,6 +91,17 @@ def _token_matches(heard: str, want: str) -> bool:
     return base == want or _within_one_edit(base, want) or _within_one_edit(heard, want)
 
 
+def _exact_patterns(phrase: tuple[str, ...]) -> list[re.Pattern[str]]:
+    """Exact regexes for ``phrase`` and any single pair of neighbouring words joined (e.g. ``"say so"`` -> ``"sayso"``)."""
+    forms = [phrase]
+    for i in range(len(phrase) - 1):
+        forms.append((*phrase[:i], phrase[i] + phrase[i + 1], *phrase[i + 2:]))
+    return [
+        re.compile(r"^\s*" + r"\s+".join(re.escape(w) for w in form) + r"(?=$|[^a-z0-9'])")
+        for form in dict.fromkeys(forms)
+    ]
+
+
 class TranscriptWakeDetector:
     """Matches the configured phrases at the start of the transcript, after up to three filler words."""
 
@@ -99,6 +110,19 @@ class TranscriptWakeDetector:
         self._phrases = sorted((p for p in cleaned if p), key=len, reverse=True)
         if not self._phrases:
             raise ValueError("a wake detector needs at least one non-blank phrase")
+        self._exact = tuple(pat for phrase in self._phrases for pat in _exact_patterns(phrase))
+
+    def detect_exact(self, text: str, pcm: bytes = b"") -> WakeMatch | None:
+        """Match only an exact configured phrase at the start (including two neighbouring words joined, e.g. ``SaySo``;
+        no fillers, plural, possessive, typo, split words, or punctuation inside the phrase)."""
+        del pcm
+        low = _fold(text)
+        for pat in self._exact:
+            m = pat.match(low)
+            if m is not None:
+                rest = text[m.end():].lstrip(_DELIMS).strip()
+                return WakeMatch(rest if _WORD.search(_fold(rest)) else "")
+        return None
 
     def detect(self, text: str, pcm: bytes) -> WakeMatch | None:
         low = _fold(text)  # same length, so offsets still index ``text``
@@ -269,6 +293,11 @@ class WakeGate:
         """Whether ``admit`` would let this through, without changing anything."""
         return self._mode == ALWAYS or self.window_open(identity) or self._detector.detect(text, pcm) is not None
 
+    def is_followup(self, identity: str, text: str, pcm: bytes) -> bool:
+        """True when ``wake_word`` mode is on and this utterance rides an open window with no wake phrase (read-only)."""
+        return (self._mode == WAKE_WORD and not self.just_woke(identity)
+                and self.window_open(identity) and self._detector.detect(text, pcm) is None)
+
     def starts_anew(self, text: str, pcm: bytes) -> bool:
         """A goodbye, a "never mind" or the wake phrase: never the rest of the sentence before it."""
         return is_closer(text) or plain_words(text) in _DISMISSALS or self._detector.detect(text, pcm) is not None
@@ -277,15 +306,23 @@ class WakeGate:
         """``text`` asks for silence or attention in any mode: a closer ("stop") or something that starts with the wake phrase."""
         return is_closer(text) or self._detector.detect(text, pcm) is not None
 
+    def _match_exact(self, text: str, pcm: bytes) -> WakeMatch | None:
+        if isinstance(self._detector, TranscriptWakeDetector):
+            return self._detector.detect_exact(text, pcm)
+        return self._detector.detect(text, pcm)
+
     def strip_wake(self, text: str, pcm: bytes) -> str:
-        """Remove a leading wake phrase when more words follow, without changing any window state."""
-        match = self._detector.detect(text, pcm)
+        """Remove a leading exact wake phrase when more words follow, without changing any window state."""
+        match = self._match_exact(text, pcm)
         return match.command if match is not None and match.command else text
 
     def admit(self, identity: str, text: str, pcm: bytes, *, engaged: bool = False) -> GateDecision:
         """``engaged``: an activity (a game) is waiting on this speaker, so their answer is for us without a wake phrase."""
         if self._mode == ALWAYS:
-            return GateDecision("pass", self.strip_wake(text, pcm))
+            match = self._match_exact(text, pcm)
+            if match is not None:
+                return GateDecision("pass", match.command if match.command else text, kind="wake")
+            return GateDecision("pass", text, kind="followup")
         if engaged:
             match = self._detector.detect(text, pcm)
             self._open_until[identity] = self._clock() + self._idle_s

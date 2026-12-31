@@ -312,6 +312,10 @@ class Introductions:
         return KnownBy("name", saved=known.saved) if self._only_said else known
 
     # -- the picker ------------------------------------------------------------------------------------------------------
+    @property
+    def meeting_open(self) -> bool:
+        return self._meeting_open()
+
     def _meeting_open(self) -> bool:
         return self._meeting is not None and self._clock() - self._touched <= EXPIRES_S
 
@@ -659,6 +663,17 @@ class Introductions:
         return own or (inner is not None and bool(inner(identity)))
 
     async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
+        return await self._reply_impl(text, history, access, forward=True, kwargs=kwargs)
+
+    async def meeting_reply(self, text: str, access: Any) -> str:
+        """Offer an unaddressed utterance to an open introduction only; never forwards to the core."""
+        if not self._meeting_open():
+            return ""
+        return await self._reply_impl(text, [], access, forward=False, kwargs={})
+
+    async def _reply_impl(
+        self, text: str, history: list[dict[str, str]], access: Any, *, forward: bool, kwargs: dict[str, Any],
+    ) -> str:
         self._own_line = False
         self._saved_during_turn = False
         self._guest_notice = self._reask_notice = None  # about the turn before: said right after it, or never
@@ -676,7 +691,7 @@ class Introductions:
             taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),
                                       history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult,
-                                      consent_voice=consent_voice, consent_certain=consent_certain)
+                                      consent_voice=consent_voice, consent_certain=consent_certain, meeting_only=not forward)
         except Exception as e:  # said aloud and logged, and the conversation goes on
             log.exception("introduction failed: %s", type(e).__name__)
             if self._saved_during_turn:
@@ -692,6 +707,8 @@ class Introductions:
                         "Something went wrong while I was learning that voice. Nothing was saved. Please try again.")
             self._meeting = self._forgetting = None
         if line is None:
+            if not forward:
+                return ""
             known = self.known_by
             if meeting_restricted:
                 access = self._lowest_access(access, reason="meeting_restricted")
@@ -832,27 +849,32 @@ class Introductions:
     async def _answer(self, text: str, voice: str | None, taken: str | None, x: np.ndarray, *,
                       history: list[dict[str, str]], access: Any,
                       kwargs: dict[str, Any], lowered_adult: bool = False,
-                      consent_voice: str | None = None, consent_certain: bool = False) -> str | None:
+                      consent_voice: str | None = None, consent_certain: bool = False,
+                      meeting_only: bool = False) -> str | None:
         """``voice``: whose the picker says it is. ``taken``: also when it is only their session. None: this turn is not about an introduction."""
         if self._meeting is not None and self._clock() - self._touched > EXPIRES_S:
             log.info("introduction dropped: nobody went on with it")
             self._pending_notice = self._expire_notice(self._meeting)
-        if self._forgetting is not None:
-            (name, asker), self._forgetting = self._forgetting, None  # what is no confirmation ends the question, and is answered as usual
-            if taken == asker and self._clock() - self._touched <= CONFIRM_S:
-                if not text.rstrip().endswith("?") and re.fullmatch(_OPEN + rf"(?:{_DELETE.format(name=re.escape(name))})" + _END, text, re.I):
-                    if self._voices.certain:
-                        return self._forget(name)
-                    self._forgetting = name, asker
-                    return f"I need to hear a little more to be sure it's you. Please say: yes, delete {name.title()}'s voice."
-                if _KEEP.fullmatch(text) or answered(text) is False:
-                    return f"Okay, I kept {name.title()}'s voice."
-        if (status := await self._status_answer(text, voice, taken, x)) is not None:
-            return status
-        if self._meeting is None:
-            if (pair_reply := await self._pair_answer(text, history, access, kwargs)) is not None:
-                return pair_reply
-            return await self._begin(text, voice, taken, x)
+        if meeting_only:
+            if self._meeting is None:
+                return None
+        else:
+            if self._forgetting is not None:
+                (name, asker), self._forgetting = self._forgetting, None  # what is no confirmation ends the question, and is answered as usual
+                if taken == asker and self._clock() - self._touched <= CONFIRM_S:
+                    if not text.rstrip().endswith("?") and re.fullmatch(_OPEN + rf"(?:{_DELETE.format(name=re.escape(name))})" + _END, text, re.I):
+                        if self._voices.certain:
+                            return self._forget(name)
+                        self._forgetting = name, asker
+                        return f"I need to hear a little more to be sure it's you. Please say: yes, delete {name.title()}'s voice."
+                    if _KEEP.fullmatch(text) or answered(text) is False:
+                        return f"Okay, I kept {name.title()}'s voice."
+            if (status := await self._status_answer(text, voice, taken, x)) is not None:
+                return status
+            if self._meeting is None:
+                if (pair_reply := await self._pair_answer(text, history, access, kwargs)) is not None:
+                    return pair_reply
+                return await self._begin(text, voice, taken, x)
         m = self._meeting
         m.silences = 0
         if _CANCEL.fullmatch(text) or _WITHDRAWN.search(text):

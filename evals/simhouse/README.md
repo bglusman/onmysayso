@@ -71,7 +71,8 @@ Create a `.yaml` file in `evals/simhouse/scenes/`. Unknown keys, missing expecta
 
 ### `settings` keys
 
-`room_kind` (`shared` | `private`), `wake_phrases`, `wake_word` (`off` | `required`),
+`room_kind` (`shared` | `private`), `wake_phrases`, `wake_word` (`off` | `required`; default `required` on `matrix_call`),
+`addressed` (`mode`: `off` | `log` | `on`, `scores`: mapping of utterance to probability for scripted decision model),
 `listen_s`, `idle_s`, `conversation_max_s`, `unfinished_wait_s`, `barge_in`,
 `barge_in_min_words`, `trust_wake_model`, `while_playing` (`sources`, `behavior`, `linger_s`),
 `recording` (`enabled`, `consent`, `account`), `use_people`, `still_learning`,
