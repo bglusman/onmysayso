@@ -2082,10 +2082,11 @@ async def test_p1_meeting_simple_rule_across_all_reviewer_sequences(tmp_path):
             assert (brain.people[-1], brain.access[-1].profile, brain.access[-1].caps) == (
                 "k-someone", "unknown", PROFILES["unknown"],
             )
-    # 4. Clear adult below KNOWN_WELL (0.60) loses rights and hears one short explanation (without naming Kael).
+    # 4. Clear adult below KNOWN_WELL (0.60) loses rights and queues one short explanation (without naming Kael).
     acc, ceil, out = await turn(4, "Turn off the oven.")
     assert (acc, ceil, brain.people[-1], brain.access[-1].profile) == ("k-someone", Tier.RESTRICTED, "k-someone", "unknown")
-    assert "guest" in out.lower() and "kael" not in out.lower() and "from the core" in out
+    note = intro.take_notice("k-someone")
+    assert out == "from the core" and "guest" in note.lower() and "kael" not in note.lower()
     # 5. Clear adult at KNOWN_WELL (0.65) keeps adult account and rights with no explanation.
     acc, ceil, out = await turn(5, "Turn off the oven.")
     assert (acc, ceil, brain.people[-1]) == ("k-kael", Tier.ADULT, "k-kael")
@@ -2548,3 +2549,358 @@ async def test_surviving_my_voice_status_guard_during_meeting(house):
     await house.say(ALEX, "Meet Sam.")
     res = await house.device._status_answer("How's my voice?", "kid", "kid", np.frombuffer(sound(KID, 4.0), "<i2") / 32768)
     assert res is None
+
+
+# -- Review alike5 fixes & demo scene ---------------------------------------------------------------------------------
+
+
+@sync
+async def test_child_yes_by_introducer_below_known_well_succeeds_and_hint_still_fires(tmp_path):
+    """Review alike5 #1: the adult who opened a child intro may give yes/no with their normal certain voice even when
+    scoring below KNOWN_WELL (0.65). Core rights stay restricted, non-certain/session/too_short/ambiguous/stranger yes
+    still hears 'I need to hear a little more', and another adult at 0.55 cannot say yes."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.access import access_for
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    alex = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    kael_55 = _unit(np.array([0.55, 0.0, np.sqrt(1.0 - 0.55**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    alex_55 = _unit(np.array([0.0, 0.55, 0.0, np.sqrt(1.0 - 0.55**2), 0.0, 0.0, 0.0, 0.0]))
+    stranger = _unit(np.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: alex, 2: kael_55, 3: alex_55, 4: stranger})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    store.enroll("alex", Role.ADULT, [alex, alex])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    people = People(path, "campplus", {"kael": "k-kael", "alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"junior": "k-junior"}, children=("junior",))
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        children=people.children, clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+
+    async def turn(idx: int, text: str, dur: float = 4.0, *, defer: bool = False) -> tuple[str, Tier, str]:
+        acc = await cp.pick(sound(idx, dur), text=text, defer=defer)
+        if defer:
+            cp.commit_pick()
+        assert cp.ceiling is not None
+        base = access_for(cp.ceiling, None)
+        access = TurnAccess(base.profile, base.caps, DeviceProfile.SHARED, "voice_lower", acc)
+        return acc, cp.ceiling, await intro.reply(text, [], access)
+
+    # Kael opens child intro cleanly.
+    acc, ceil, out = await turn(0, "Meet Junior.")
+    assert (acc, ceil) == ("k-kael", Tier.ADULT) and "Hi Junior!" in out
+
+    # Non-certain voice (too short) saying yes -> hint still fires, not agreed.
+    acc, ceil, out = await turn(2, "Yes, you can learn Junior's voice.", dur=0.5)
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert out.startswith("I need to hear a little more") and intro._meeting is not None and not intro._meeting.agreed
+
+    # Unknown stranger saying yes -> hint still fires, not agreed.
+    acc, ceil, out = await turn(4, "Yes, you can learn Junior's voice.")
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert out.startswith("I need to hear a little more") and not intro._meeting.agreed
+
+    # Session (not certain) match for Kael saying yes -> hint still fires.
+    intro._meeting.missed = 0
+    real_voices_pick = intro._voices.pick
+
+    async def session_pick(pcm, *, defer=False, fresh=False):
+        intro._voices.certain = False
+        intro._voices.score = -1.0
+        intro._voices.known_by = KnownBy("session", "", "kael", ("kael",))
+        return "k-kael"
+
+    intro._voices.pick = session_pick
+    acc, ceil, out = await turn(2, "Yes, you can learn Junior's voice.")
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert out.startswith("I need to hear a little more") and not intro._meeting.agreed
+
+    # Ambiguous pair saying yes -> hint still fires.
+    intro._meeting.missed = 0
+    async def ambiguous_pick(pcm, *, defer=False, fresh=False):
+        intro._voices.certain = True
+        intro._voices.score = 0.55
+        intro._voices.known_by = KnownBy("voice", "between_two", "", ("kael", "alex"), between=("kael", "alex"))
+        return "k-kael"
+
+    intro._voices.pick = ambiguous_pick
+    acc, ceil, out = await turn(2, "Yes, you can learn Junior's voice.")
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert out.startswith("I need to hear a little more") and not intro._meeting.agreed
+    intro._voices.pick = real_voices_pick
+
+    # Another adult (Alex) at 0.55 cannot say yes for Junior.
+    intro._meeting.missed = 0
+    acc, ceil, out = await turn(3, "Yes, you can learn Junior's voice.")
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert not intro._meeting.agreed and "Kael," in out
+
+    # Kael at 0.55 asking a core question still goes to the core as unknown/guest with restricted rights.
+    intro._meeting.missed = 0
+    acc, ceil, out = await turn(2, "Turn off the oven.")
+    assert (acc, ceil, brain.people[-1], brain.access[-1].profile, brain.access[-1].caps) == (
+        "k-someone", Tier.RESTRICTED, "k-someone", "unknown", PROFILES["unknown"],
+    )
+    assert out == "from the core" and "guest" in intro.take_notice("k-someone").lower()
+
+    # Kael at 0.55 (normal certain voice, < KNOWN_WELL) saying yes IS accepted (including with defer=True)!
+    intro._meeting.missed = 0
+    acc, ceil, out = await turn(2, "Yes, you can learn Junior's voice.", defer=True)
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert intro._meeting.agreed is True and out.startswith("Thank you!")
+    assert intro.take_notice("k-someone") == ""
+
+    # Another certain adult (Alex) at 0.55 saying no still declines the child intro.
+    await turn(0, "Stop.")
+    await turn(0, "Meet Junior.")
+    acc, ceil, out = await turn(3, "No.")
+    assert (acc, ceil) == ("k-someone", Tier.RESTRICTED)
+    assert intro._meeting is None and "won't learn Junior's voice" in out
+
+
+@sync
+async def test_newcomer_resembling_adult_near_tie_stays_in_interview_and_counts(tmp_path):
+    """Review alike5 #2: during an interview, a newcomer answer that resembles a known adult (score >= threshold,
+    < KNOWN_WELL -> lowered_adult=True, near_tie=True) never goes to the core, counts toward MOST_TURNS, and closes
+    cleanly without saving."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.access import DeviceProfile, TurnAccess
+    from onmysayso_voice.speakerid.introduce import MOST_TURNS
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.access import access_for
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo_yes = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    # Like kael 0.58 (>= threshold 0.4, < KNOWN_WELL 0.65 -> lowered_adult=True) and like theo_yes 0.55 (near_tie: 0.55 >= 0.58 - 0.05).
+    theo_near = _unit(np.array([0.58, 0.55, np.sqrt(1.0 - 0.58**2 - 0.55**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    # Clearly kael below KNOWN_WELL (0.58 vs kael, 0.05 vs theo_yes -> NOT near_tie).
+    kael_remark = _unit(np.array([0.58, 0.05, np.sqrt(1.0 - 0.58**2 - 0.05**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: theo_yes, 2: theo_near, 3: kael_remark})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    brain = Brain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo"})
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+
+    async def turn(idx: int, text: str) -> str:
+        acc = await cp.pick(sound(idx, 4.0), text=text)
+        assert cp.ceiling is not None
+        base = access_for(cp.ceiling, None)
+        return await intro.reply(text, [], TurnAccess(base.profile, base.caps, DeviceProfile.SHARED, "voice_lower", acc))
+
+    await turn(0, "Meet Theo.")
+    assert "Thank you!" in await turn(1, YES)
+    assert len(brain.asked) == 0
+
+    # A clear adult remark below KNOWN_WELL (NOT near_tie) still goes to the core as guest with notice.
+    out = await turn(3, "Turn off the oven.")
+    assert out == "from the core" and brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+    assert "guest" in intro.take_notice("k-someone").lower()
+    calls_before = len(brain.asked)
+
+    # Now Theo's answers resemble Kael (near_tie + lowered_adult): none go to core, every one counts.
+    for turn_no in range(1, MOST_TURNS):
+        out = await turn(2, "I went for a long walk in the park today.")
+        assert len(brain.asked) == calls_before, f"answer {turn_no} leaked to core"
+        assert "sounded close to kael" in out.lower()
+        assert intro._meeting is not None and intro._meeting.turns == turn_no
+    final = await turn(2, "I also cooked dinner for everyone.")
+    assert len(brain.asked) == calls_before
+    assert "can't tell theo apart from kael" in final.lower() and "saved nothing" in final.lower()
+    assert intro._meeting is None and "theo" not in ProfileStore.load(path).roles
+
+
+@pytest.mark.parametrize("stream_first", [True, False])
+@sync
+async def test_meeting_lowered_adult_note_spoken_once_after_reply_early_speech_on_and_off(tmp_path, stream_first):
+    """Review alike5 #3: with early speech on AND off, a lowered-adult guest reply is never repeated, and the
+    guest explanation is spoken exactly once, strictly AFTER the reply."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.core import Speaker, VoiceCore
+    from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    adult_60 = _unit(np.array([0.60, 0.0, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: adult_60})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    class StreamBrain(Brain):
+        accepts_stream = True
+
+        async def reply(self, text, history, access, on_delta=None, **kw):
+            self.asked.append(text)
+            self.access.append(access)
+            self.people.append(access.person)
+            if text == "silent":
+                return ""
+            first, second = "First sentence here.", "Second sentence follows."
+            if on_delta is not None:
+                on_delta(first + " ")
+                on_delta(second)
+            return f"{first} {second}"
+
+    brain = StreamBrain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo"})
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+    tts = StubSynthesizer()
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("meet", "ask", "silent"), synthesizer=tts,
+                     brain=intro, guard_s=0, game_timeout_s=0, person_picker=cp,
+                     reply_target_words=40, stream_first_sentence=stream_first)
+    core._speakers = {"k-kael": Speaker("k-kael", Tier.ADULT), "k-someone": Speaker("k-someone", Tier.RESTRICTED)}
+
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(0, 4.0), text="Meet Theo.")
+    tts.said.clear()
+
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="Turn off the oven.")
+    assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+    assert intro._pending_notice is None
+    joined = " ".join(tts.said)
+    assert joined.count("First sentence here.") == 1, f"reply repeated: {tts.said}"
+    assert joined.count("Second sentence follows.") == 1, f"reply repeated: {tts.said}"
+    note_idxs = [i for i, s in enumerate(tts.said) if "answered as a guest" in s.lower()]
+    reply_idxs = [i for i, s in enumerate(tts.said) if "First sentence here." in s or "Second sentence follows." in s]
+    assert len(note_idxs) == 1, f"note not spoken once: {tts.said}"
+    assert note_idxs[0] > max(reply_idxs), f"note spoken before reply: {tts.said}"
+    assert "kael" not in tts.said[note_idxs[0]].lower()
+
+    # Empty core reply still speaks the guest explanation once.
+    tts.said.clear()
+    await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="silent")
+    assert len(tts.said) == 1 and "answered as a guest" in tts.said[0].lower()
+
+
+@sync
+async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
+    """Demo scene: a stranger is introduced by an adult in a noisy room — check what is SAID at every single line:
+    introduction, newcomer's question before yes, yes, three answers, adult's noisy remark in between, saved voice,
+    and newcomer's first real request."""
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People
+    from onmysayso_voice.speakerid.policy import Tier, _unit
+    from onmysayso_voice.transport.core import Speaker, VoiceCore
+    from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+
+    kael = _unit(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    kael_noisy = _unit(np.array([0.58, 0.0, np.sqrt(1.0 - 0.58**2), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo = _unit(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    theo_noisy = _unit(np.array([0.05, 0.90, 0.0, np.sqrt(1.0 - 0.05**2 - 0.90**2), 0.0, 0.0, 0.0, 0.0]))
+    emb = _vec_embed({0: kael, 1: kael_noisy, 2: theo, 3: theo_noisy})
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [kael, kael])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    class DemoBrain(Brain):
+        accepts_stream = True
+
+        async def reply(self, text, history, access, on_delta=None, **kw):
+            self.asked.append(text)
+            self.access.append(access)
+            self.people.append(access.person)
+            if text == "What time is it?":
+                ans = "It is ten o'clock."
+            elif text == "Turn off the oven.":
+                ans = "I cannot do that as a guest."
+            elif text == "What is on my calendar?":
+                ans = "You have dinner at seven."
+            else:
+                raise AssertionError(f"unexpected core request: {text!r}")
+            if on_delta is not None:
+                on_delta(ans)
+            return ans
+
+    brain = DemoBrain()
+    people = People(path, "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0,
+                    newcomers={"theo": "k-theo"})
+    intro = Introductions(
+        brain, emb, path, people.accounts, people.newcomers, people.unknown,
+        lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        clock=lambda: 0.0,
+    )
+    cp = CeilingPicker(intro, people, private=False, unknown_ceiling=Tier.ADULT, turn_source=lambda: TurnSource.WAKE)
+    tts = StubSynthesizer()
+    t = FakeTransport()
+    core = VoiceCore(transcriber=StubTranscriber("unused"), synthesizer=tts,
+                     brain=intro, guard_s=0, game_timeout_s=0, person_picker=cp,
+                     reply_target_words=40, stream_first_sentence=True)
+    core._speakers = {
+        "k-kael": Speaker("k-kael", Tier.ADULT),
+        "k-theo": Speaker("k-theo", Tier.ADULT),
+        "k-someone": Speaker("k-someone", Tier.RESTRICTED),
+    }
+
+    async def say_line(idx: int, text: str, dur: float = 4.0) -> list[str]:
+        tts.said.clear()
+        await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(idx, dur), text=text)
+        return list(tts.said)
+
+    # 1. Adult introduces stranger.
+    said = await say_line(0, "Meet Theo.")
+    assert said == ["Hi Theo, nice to meet you! If I may learn your voice, please say: yes, you can learn my voice."]
+
+    # 2. Newcomer asks a question before consenting: answered as guest, interview stays open.
+    said = await say_line(3, "What time is it?")
+    assert said == ["It is ten o'clock."]
+    assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+    assert intro._meeting is not None and not intro._meeting.agreed
+
+    # 3. Newcomer agrees.
+    said = await say_line(2, "Yes, you can learn my voice.")
+    assert len(said) == 1 and said[0].startswith("Thank you! I'll ask a few questions so I can hear you talk.")
+    assert intro._meeting.agreed is True
+
+    # 4. Answer 1 (noisy, 10 s: 4 s yes + 10 s = 14 s < halfway 15 s).
+    said = await say_line(3, "I walked by the river and saw two herons this morning.", dur=10.0)
+    assert len(said) == 1 and said[0].startswith("Thank you.")
+
+    # 5. Adult remark in between (noisy, score 0.58 < KNOWN_WELL): answered as guest, note spoken once AFTER reply.
+    said = await say_line(1, "Turn off the oven.")
+    assert said == [
+        "I cannot do that as a guest.",
+        "While I'm learning a new voice, I wasn't sure enough who spoke, so I answered as a guest.",
+    ]
+    assert brain.people[-1] == "k-someone" and brain.access[-1].profile == "unknown"
+
+    # 6. Answer 2 (noisy, crosses halfway: 24 s >= 15 s).
+    said = await say_line(3, "I really love vegetable soup with crusty bread and garlic.", dur=10.0)
+    assert len(said) == 1 and said[0].startswith("Thanks, we're more than halfway.")
+
+    # 7. Answer 3 (noisy, enough speech: 34 s >= 30 s -> voice saved!).
+    said = await say_line(3, "Last summer I visited the mountains and hiked every day.", dur=10.0)
+    assert said == ["Thank you, Theo! I know your voice now. You can ask me anything you like."]
+    assert intro._meeting is None and "theo" in ProfileStore.load(path).roles
+
+    # 8. Newcomer's first real request: recognized as Theo with adult rights, no guest note.
+    said = await say_line(2, "What is on my calendar?")
+    assert said == ["You have dinner at seven."]
+    assert brain.people[-1] == "k-theo" and brain.access[-1].profile == "adult"

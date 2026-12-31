@@ -1544,13 +1544,13 @@ class VoiceCore:
                         notice_heard = await self._speak(transport, notice_text)
             else:
                 async with self._floor:
-                    if notice_text:
-                        notice_heard = await self._speak(transport, notice_text)
                     mark("tts_start")
                     heard = await self._speak(transport, reply, first_audio=lambda: mark("tts_first_audio"),
                                               first_queued=lambda: mark("tts_first_queued"))
                     if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
                         turn.reply = reply
+                    if heard and notice_text:
+                        notice_heard = await self._speak(transport, notice_text)
         finally:
             if notice_text and not notice_heard and callable(restore_notice := getattr(self._brain, "restore_notice", None)):
                 restore_notice(who.identity, notice_text)

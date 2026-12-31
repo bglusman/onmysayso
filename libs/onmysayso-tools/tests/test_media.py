@@ -2223,3 +2223,101 @@ def test_surviving_clear_own_modes_serializes_with_play_ma() -> None:
         f_play.result(timeout=3.0)
         f_clear.result(timeout=3.0)
     assert events.index("call:media_player/repeat_set") > events.index("call:music_assistant/play_media")
+
+
+def test_p3_stop_during_slow_play_sends_stop_again_and_leaves_idle() -> None:
+    """P3: when stop arrives during a slow play_media, play checks afterwards, sends media_stop again,
+    skips shuffle_set/repeat_set, and leaves the speaker idle with no leftover playback state."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = {"artists": [_ma_item("artist", "The Beatles", "library://artist/42")]}
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+    calls: list[str] = []
+
+    class SlowPlayStateHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls.append(service)
+            if service == "music_assistant/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "playing"
+                return
+            if service == "media_player/media_stop":
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "idle"
+                return
+            super().media_call(service, entity_id, data)
+
+    ha = SlowPlayStateHA(ma_catalog=cat)
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {"repeat": "off", "shuffle": False}}
+    t, _ = tool(ha)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "The Beatles", "media_type": "artist"},
+                                 said="only the Beatles")
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5), "stop waited for slow play"
+            release_play.set()
+            play_out = f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+        assert calls.count("media_player/media_stop") == 2, f"expected second stop after slow play: {calls}"
+        assert "media_player/shuffle_set" not in calls and "media_player/repeat_set" not in calls
+        assert ha.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t._music and SOUNDBAR not in t._last_played and SOUNDBAR not in t._own_modes
+        assert "stopped" in play_out.lower()
+    finally:
+        t.close_timers()
+
+
+def test_p3_stop_during_slow_spotify_play_stops_queue_and_sends_stop_again() -> None:
+    """P3: on Spotify multi-track play, a stop during track 1 sends stop again and does not queue track 2."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    in_play = threading.Event()
+    release_play = threading.Event()
+    stop_finished = threading.Event()
+    calls: list[tuple[str, str | None]] = []
+
+    class SlowSpotifyHA(FakeHA):
+        def media_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> None:
+            calls.append((service, (data or {}).get("media_content_id")))
+            if service == "media_player/play_media":
+                in_play.set()
+                release_play.wait(timeout=3.0)
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "playing"
+                return
+            if service == "media_player/media_stop":
+                self.states.setdefault(entity_id, {"state": "idle", "attributes": {}})["state"] = "idle"
+                return
+            super().media_call(service, entity_id, data)
+
+    class TwoTrackSpotify:
+        def find(self, name: str, mtype: str | None) -> Found:
+            return Found("album", "Help", "Help", ("spotify:track:1", "spotify:track:2"), True)
+
+    ha = SlowSpotifyHA()
+    ha.states[SOUNDBAR] = {"state": "idle", "attributes": {}}
+    t = Tool(ha, cfg(music_backend="spotify"), spotify=TwoTrackSpotify())
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            f_play = pool.submit(t.run, {"action": "play", "kind": "music", "query": "Help", "media_type": "album"},
+                                 said="play Help", may_send_out=True)
+            assert in_play.wait(timeout=2.0)
+            f_stop = pool.submit(lambda: (t.run({"action": "stop"}, said="stop"), stop_finished.set()))
+            assert stop_finished.wait(timeout=0.5)
+            release_play.set()
+            play_out = f_play.result(timeout=3.0)
+            f_stop.result(timeout=3.0)
+        play_ids = [cid for svc, cid in calls if svc == "media_player/play_media"]
+        stop_count = sum(1 for svc, _ in calls if svc == "media_player/media_stop")
+        assert play_ids == ["spotify:track:1"]
+        assert stop_count == 2
+        assert ha.states[SOUNDBAR]["state"] == "idle"
+        assert SOUNDBAR not in t._music and SOUNDBAR not in t._last_played
+        assert "stopped" in play_out.lower()
+    finally:
+        t.close_timers()

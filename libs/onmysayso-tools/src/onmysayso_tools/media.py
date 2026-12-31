@@ -763,6 +763,7 @@ class MediaTool:
     _own_modes: dict[str, _OwnModes] = field(default_factory=dict)  # entity -> previous modes to restore when WE changed them
     _started: dict[str, float] = field(default_factory=dict)  # speaker entity -> when we last started something on it
     _acted: dict[str, int] = field(default_factory=dict)  # speaker entity -> sequence of our last command on it
+    _stopped_seq: dict[str, int] = field(default_factory=dict)  # speaker entity -> count of stop requests
     _act_seq: int = 0
     _own_at: dict[str, datetime] = field(default_factory=dict)  # speaker entity -> our last command
     _reported_vol: dict[str, float] = field(default_factory=dict)  # speaker entity -> the volume it last reported
@@ -1478,6 +1479,26 @@ class MediaTool:
             return self._play_ma_locked(found, room, entity, elsewhere=elsewhere, shuffle=shuffle,
                                         only=only, radio_mode=radio_mode, time_limit=time_limit)
 
+    def _stop_seq(self, entity: str) -> int:
+        with self._lock:
+            return self._stopped_seq.get(entity, 0)
+
+    def _stopped_since(self, entity: str, seq: int) -> bool:
+        with self._lock:
+            return self._stopped_seq.get(entity, 0) > seq
+
+    def _cancel_interrupted_play(self, entity: str, room: str) -> str:
+        try:
+            self._command("media_player/media_stop", entity, state="idle")
+        except (HaError, AllowlistError) as e:
+            log.warning("could not stop speaker after interrupted play: %s", _log_reason(e))
+        with self._lock:
+            self._music.pop(entity, None)
+            self._last_played.pop(entity, None)
+        with self._entity_lock(entity):
+            self._restore_mode_subset_locked(entity)
+        return f"Stopped playback on the {room} speaker because stop was asked while it was starting."
+
     def _play_ma_locked(self, found: Found, room: str, entity: str, *, elsewhere: bool,
                         shuffle: bool, only: bool, radio_mode: bool | None, time_limit: str = "") -> str:
         artist_only = (only or shuffle) and found.kind == "artist" and radio_mode is not True
@@ -1532,6 +1553,7 @@ class MediaTool:
         caveats: list[str] = []
         sent_shuffle = want_shuffle
         sent_radio = effective_radio is not None
+        stop_before = self._stop_seq(entity)
         while True:
             try:
                 self._command("music_assistant/play_media", entity, payload, state="playing")
@@ -1573,6 +1595,8 @@ class MediaTool:
                             self._own_modes[entity] = prior
                         self._persist_modes_locked()
                 raise
+        if self._stopped_since(entity, stop_before):
+            return self._cancel_interrupted_play(entity, room)
         shuffle_ok = sent_shuffle
         shuffle_ours = sent_shuffle
         repeat_ours = False
@@ -1600,6 +1624,8 @@ class MediaTool:
                     caveats.append("I could not turn on repeat, so it may stop instead of starting over")
             except AllowlistError:
                 caveats.append("I could not turn on repeat, so it may stop instead of starting over")
+        if self._stopped_since(entity, stop_before):
+            return self._cancel_interrupted_play(entity, room)
         rec_repeat = (
             (prev_repeat if prev_repeat is not None else "off")
             if (repeat_ours and prev_repeat != "all")
@@ -1650,6 +1676,7 @@ class MediaTool:
             return self._play_ma(found, room, entity, elsewhere=elsewhere, shuffle=shuffle, only=only,
                                  radio_mode=radio_mode, time_limit=time_limit)
         self._clear_own_modes(entity)
+        stop_before = self._stop_seq(entity)
         if found is not None:
             for i, uri in enumerate(found.uris):
                 try:
@@ -1660,6 +1687,8 @@ class MediaTool:
                         raise
                     log.warning("only %d of %d tracks were queued: %s", i, len(found.uris), _log_reason(e))
                     break
+                if self._stopped_since(entity, stop_before):
+                    return self._cancel_interrupted_play(entity, room)
             self._record_music(entity, found.uris, found.kind, found.name)
             base = f"Playing {found.spoken} on the {room} speaker"
             if time_limit:
@@ -1670,6 +1699,8 @@ class MediaTool:
         self._command("media_player/play_media", entity, {
             "media_content_type": "music",
             "media_content_id": "plex://" + json.dumps({"library_name": self.config.plex_library, key: query})}, state="playing")
+        if self._stopped_since(entity, stop_before):
+            return self._cancel_interrupted_play(entity, room)
         self._record_music(entity, (), mtype or "plex", query)
         base = f"Asked for {query} on the {room} speaker"
         if time_limit:
@@ -1853,6 +1884,8 @@ class MediaTool:
         return self._simple("media_play", "Resumed", args, room, entity, "playing")
 
     def _stop(self, args: Mapping[str, Any], room: str, entity: str) -> str:
+        with self._lock:
+            self._stopped_seq[entity] = self._stopped_seq.get(entity, 0) + 1
         self._save_book_position(entity, forget=True)
         out = self._simple("media_stop", "Stopped", args, room, entity, "idle")
         with self._lock:

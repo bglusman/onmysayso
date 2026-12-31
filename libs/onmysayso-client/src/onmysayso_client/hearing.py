@@ -186,6 +186,10 @@ class RecordingPicker:
     def too_short(self) -> bool:
         return bool(getattr(self._picker, "too_short", False))
 
+    @property
+    def meeting_restricted(self) -> bool:
+        return bool(getattr(self._picker, "meeting_restricted", False))
+
 
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice

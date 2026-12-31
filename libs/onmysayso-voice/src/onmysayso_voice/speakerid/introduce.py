@@ -234,11 +234,12 @@ class Introductions:
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
-        self._pending_pick: tuple[bytes, bool, bool, bool, bool] | None = None
+        self._pending_pick: tuple[bytes, bool, bool, bool, bool, str | None] | None = None
         self._own_line = False
         self._saved_during_turn = False
         self._meeting_restricted = False
         self._meeting_lowered_adult = False
+        self._meeting_consent_voice: str | None = None
         self._still_learning, self._children = still_learning, frozenset(children)
         self._practice: dict[str, _Practice] = {}
         self._learning: asyncio.Task[None] | None = None
@@ -297,7 +298,7 @@ class Introductions:
         pending, self._pending_pick = self._pending_pick, None
         if pending is None:
             return
-        pcm, had_meeting, _, _, _ = pending
+        pcm, had_meeting, _, _, _, _ = pending
         self._pcm = pcm
         if had_meeting:
             self._voices.end_session()
@@ -310,6 +311,7 @@ class Introductions:
             self._only_said = pending[2]
             self._meeting_restricted = pending[3]
             self._meeting_lowered_adult = pending[4]
+            self._meeting_consent_voice = pending[5]
         self._voices.discard_pick()
 
     async def pick(self, pcm: bytes, text: str = "", *, defer: bool = False) -> str:
@@ -319,7 +321,9 @@ class Introductions:
         prev_only_said = self._only_said
         prev_restricted = self._meeting_restricted
         prev_lowered = self._meeting_lowered_adult
+        prev_consent_voice = self._meeting_consent_voice
         self._only_said = self._meeting_restricted = self._meeting_lowered_adult = False
+        self._meeting_consent_voice = None
         if not defer:
             self._pcm = pcm
             if had_meeting:  # the next to speak is most likely somebody else
@@ -334,12 +338,14 @@ class Introductions:
             if not (account != self._unknown and voice_only and raw_score >= KNOWN_WELL):
                 self._meeting_restricted = True
                 self._meeting_lowered_adult = voice_only and self._adult(raw_voice) and raw_score < KNOWN_WELL
+                if account != self._unknown and voice_only and self._adult(raw_voice):
+                    self._meeting_consent_voice = raw_voice
                 account = self._unknown
             if defer:
-                self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered)
+                self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice)
             return account
         if defer:
-            self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered)
+            self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice)
             return account
         if self._voices.certain and self._voices.known_by.how == "voice":
             self._expire_pair_state()
@@ -489,6 +495,10 @@ class Introductions:
         """True while an introduction is waiting past its spoken reminders so ``VoiceCore`` keeps checking for expiry."""
         return self._meeting is not None and self._clock() - self._touched <= EXPIRES_S
 
+    def _queue_notice(self, text: str) -> None:
+        if text:
+            self._pending_notice = f"{self._pending_notice} {text}" if self._pending_notice else text
+
     def take_notice(self, _identity: str) -> str:
         """One-shot notice spoken as its own short utterance after a real reply (never prepended verbatim)."""
         notice, self._pending_notice = self._pending_notice, None
@@ -543,6 +553,7 @@ class Introductions:
                 self._outcomes[name] = f"No, we stopped before finishing {title}'s voice, so I saved nothing."
         self._meeting = self._forgetting = None
         self._meeting_restricted = self._meeting_lowered_adult = False
+        self._meeting_consent_voice = None
         self._clear_pair_state()
         if (inner := getattr(self._brain, "window_closed", None)) is not None:
             inner(identity)
@@ -564,13 +575,17 @@ class Introductions:
         self._saved_during_turn = False
         meeting_restricted = self._meeting_restricted
         lowered_adult = self._meeting_lowered_adult
+        consent_voice = self._meeting_consent_voice
+        consent_certain = self.certain or consent_voice is not None
         self._meeting_restricted = self._meeting_lowered_adult = False
+        self._meeting_consent_voice = None
         self._expire_pair_state()
         try:
             unsure = meeting_restricted or (self.known_by.how == "session" and not self.known_by.nearest)
             taken = None if (self._only_said or meeting_restricted) else self._voices.voice_of.get(access.person or "")
             line = await self._answer(text, None if unsure else taken, None if meeting_restricted else taken, samples_of(self._pcm),
-                                      history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult)
+                                      history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult,
+                                      consent_voice=consent_voice, consent_certain=consent_certain)
         except Exception as e:  # said aloud and logged, and the conversation goes on
             log.exception("introduction failed: %s", type(e).__name__)
             if self._saved_during_turn:
@@ -593,8 +608,10 @@ class Introductions:
                 access = self._pair_access(access, known.between)
             inner = await self._brain.reply(text, history, access, **kwargs)
             if lowered_adult:
-                self._own_line = True
-                return f"{_MEETING_ADULT_NOTE} {inner}" if inner else _MEETING_ADULT_NOTE
+                if not inner:
+                    self._own_line = True
+                    return _MEETING_ADULT_NOTE
+                self._queue_notice(_MEETING_ADULT_NOTE)
             return inner
         self._touched, self._own_line = self._clock(), True
         return line
@@ -709,7 +726,8 @@ class Introductions:
 
     async def _answer(self, text: str, voice: str | None, taken: str | None, x: np.ndarray, *,
                       history: list[dict[str, str]], access: Any,
-                      kwargs: dict[str, Any], lowered_adult: bool = False) -> str | None:
+                      kwargs: dict[str, Any], lowered_adult: bool = False,
+                      consent_voice: str | None = None, consent_certain: bool = False) -> str | None:
         """``voice``: whose the picker says it is. ``taken``: also when it is only their session. None: this turn is not about an introduction."""
         if self._meeting is not None and self._clock() - self._touched > EXPIRES_S:
             log.info("introduction dropped: nobody went on with it")
@@ -740,7 +758,7 @@ class Introductions:
             return self._again(m, m.ask) if not m.agreed else f"I didn't hear anything there. {m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
         mark = await asyncio.to_thread(self._embed, x)
         known = self._voices.store.scores(mark)
-        return self._consent(m, text, voice, x, mark, known) if not m.agreed else await self._gather(
+        return self._consent(m, text, voice, x, mark, known, consent_voice=consent_voice, consent_certain=consent_certain) if not m.agreed else await self._gather(
             m, text, voice, x, mark, known, lowered_adult=lowered_adult)
 
     async def _stop_meeting(self, m: _Meeting) -> str:
@@ -826,14 +844,16 @@ class Introductions:
             return f"Hi {m.name.title()}! {m.ask}"
         return f"Hi {m.name.title()}{', nice to meet you' if m.name not in self._voices.store.roles else ''}! {m.ask}"
 
-    def _consent(self, m: _Meeting, text: str, voice: str | None, x: np.ndarray, mark: np.ndarray, known: dict[str, float]) -> str | None:
+    def _consent(self, m: _Meeting, text: str, voice: str | None, x: np.ndarray, mark: np.ndarray, known: dict[str, float],
+                 *, consent_voice: str | None = None, consent_certain: bool = False) -> str | None:
         name, child = m.name.title(), self._is_child(m.name)
         answer = answered(text)
         others = max((s for n, s in known.items() if n != m.name), default=-1.0)
         theirs = voice in (None, m.name) and others < OTHER_MAX  # it can be the person who is asked
-        if child and answer and voice in (None, m.introducer) and not self.certain:
+        c_voice = (consent_voice if consent_voice is not None else voice) if child else voice
+        if child and answer and c_voice in (None, m.introducer) and not consent_certain:
             return self._again(m, f"I need to hear a little more to be sure it's you. {m.ask}")
-        if (voice == m.introducer or (answer is False and self._adult(voice)) if child else theirs) and answer is not None:
+        if (c_voice == m.introducer or (answer is False and self._adult(c_voice)) if child else theirs) and answer is not None:
             if not answer:
                 self._outcomes[m.name] = f"No, I didn't learn {name}'s voice because you said no."
                 return self._next(m, f"That's fine. I won't learn {name}'s voice.")
@@ -954,16 +974,14 @@ class Introductions:
         closest = max((s for n, s in known.items() if n != m.name), default=-1.0)
         own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
         matches_meeting, near_tie, closest_name = self._meeting_match(m, mark, known)
-        if lowered_adult and not matches_meeting:
-            return None  # clear adult below KNOWN_WELL: answered as guest with explanation in reply()
-        if voice not in (None, m.name) and not matches_meeting:
+        if (lowered_adult or voice not in (None, m.name)) and not matches_meeting:
             if near_tie and m.ask:
                 m.turns += 1
                 if m.turns >= MOST_TURNS:
                     self._outcomes[m.name] = f"No, I couldn't tell {name} apart from {closest_name.title()}, so I saved nothing."
                     return self._next(m, f"I can't tell {name} apart from {closest_name.title()}, so I saved nothing. We can try again later.")
                 return f"That sounded close to {closest_name.title()}. {name}, {m.ask[0].lower()}{m.ask[1:]}"
-            return None  # somebody else, clearly recognized (>= KNOWN_WELL), with something of their own
+            return None  # somebody else (clear adult below KNOWN_WELL gets guest explanation in reply())
         if not _SKIP.fullmatch(text):
             log.info("introduction: %.1f s, like the answers before %s, like a known voice %.2f", len(x) / MODEL_RATE,
                      "-" if own is None else f"{own:.2f}", closest)

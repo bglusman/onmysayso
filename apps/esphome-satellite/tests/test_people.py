@@ -979,12 +979,37 @@ async def test_in_a_shared_room_a_turn_carried_over_keeps_the_rights_only_if_it_
     assert picker.ceiling == ceiling
 
 
-@pytest.mark.parametrize("name", ["alike", "certain"])
+@pytest.mark.parametrize("name", ["alike", "certain", "meeting_restricted"])
 def test_recording_passes_on_what_the_voice_check_says_about_a_turn(name):
     class Says:
-        known_by, certain, alike = KnownBy("session", nearest="alex"), True, True
+        known_by, certain, alike, meeting_restricted = KnownBy("session", nearest="alex"), True, True, True
 
     assert getattr(RecordingPicker(Says(), None), name) is True
+
+
+async def test_recording_picker_forwards_meeting_restricted_to_ceiling_picker(tmp_path):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
+                 room={"name": "den", "kind": "shared"})
+
+    class Restricted:
+        known_by, certain, alike, meeting_restricted = KnownBy("none", "not_alike"), False, False, True
+
+        async def pick(self, pcm):
+            return ALEX
+
+    class QuietRecorder:
+        def recognized(self, *args, **kwargs):
+            pass
+
+    assert cfg.people is not None
+    rec_picker = RecordingPicker(Restricted(), QuietRecorder())
+    picker = CeilingPicker(rec_picker, cfg.people, private=False, unknown_ceiling=Tier.ADULT,
+                           turn_source=lambda: TurnSource.WAKE)
+    got = await picker.pick(b"")
+    assert got == SOMEONE and picker.ceiling is Tier.RESTRICTED
 
 
 async def test_somebody_introduced_by_voice_keeps_their_rights_on_a_short_follow_up_like_anybody(tmp_path):
