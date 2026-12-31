@@ -587,7 +587,7 @@ class Introductions:
     async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
         self._own_line = False
         self._saved_during_turn = False
-        self._reask_notice = None
+        self._guest_notice = self._reask_notice = None  # about the turn before: said right after it, or never
         meeting_restricted = self._meeting_restricted
         lowered_adult = self._meeting_lowered_adult
         consent_voice = self._meeting_consent_voice

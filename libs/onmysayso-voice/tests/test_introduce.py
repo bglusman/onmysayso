@@ -3327,3 +3327,12 @@ async def test_discard_pick_restores_meeting_restriction_and_consent_voice(tmp_p
     intro.discard_pick()
     consent_out = await intro.reply("Yes, you can learn Junior's voice.", [], Access("k-someone"))
     assert consent_out.startswith("Thank you!") and intro._meeting is not None and intro._meeting.agreed is True
+
+
+@pytest.mark.parametrize("left", ["_guest_notice", "_reask_notice"])
+@sync
+async def test_a_note_about_the_last_turn_is_never_said_after_the_next(house, left):
+    """It was held back because the reply ended in a question; the next turn may be somebody else's, and the introduction over."""
+    setattr(house.device, left, "Something about the turn before.")
+    await house.say(ALEX, "What time is it?")
+    assert "turn before" not in house.device.take_notice("k-someone")
