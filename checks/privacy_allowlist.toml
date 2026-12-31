@@ -41,3 +41,33 @@ synthetic = true
 "apps/ptt-demo/src/ptt_demo/clips/weather.wav" = "4f73bd57464f3fa5ef55e2bb04b23c4ca264bb62868809923ef1714a5e0904b0"
 
 # ---- binary: tracked files the scan cannot read (none today). One entry per file: exact path, sha256 and a reason. -------
+
+[[binary]]
+path = "site/img/admin-activity.webp"
+sha256 = "436227ab8f529cdc0227a048171fbcfb0a8ebe26034b1b54edcf2406129e800d"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"
+
+[[binary]]
+path = "site/img/admin-behaviour.webp"
+sha256 = "95b4e4a97d37e4d1a586ce8723c31ea5b90f440aefa64be46a12e3a7f3b03e09"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"
+
+[[binary]]
+path = "site/img/admin-people-phone.webp"
+sha256 = "3c37bab74a65f8db4c968d120bdd8b68e9867b9e034d7bb811c7f426bd67162d"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"
+
+[[binary]]
+path = "site/img/admin-people.webp"
+sha256 = "3fd0924054a9b055a4b58ff4e3b5e32d4089b8f73a1cd0960085a3e7354bc8be"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"
+
+[[binary]]
+path = "site/img/admin-privacy.webp"
+sha256 = "757f5b9a9314b9207f7ca7135f32c8510832db8b1ed674ed614bbf146f68f1d9"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"
+
+[[binary]]
+path = "site/img/admin-theo.webp"
+sha256 = "9d5fcee12abc6558ce0fad0b991a789a88a98ffaf4d49603fec4b55e7060ea7c"
+reason = "screenshot of the demo household of the admin page: made-up people, devices and addresses"

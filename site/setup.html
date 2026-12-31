@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Hardware, models, satellites and the first evening with the voice assistant On My Say-So.">
+<title>What you need: On My Say-So</title>
+<link rel="canonical" href="https://onmysayso.org/setup.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="On My Say-So">
+<meta property="og:title" content="What you need: On My Say-So">
+<meta property="og:description" content="Hardware, models, satellites and the first evening with the voice assistant On My Say-So.">
+<meta property="og:url" content="https://onmysayso.org/setup.html">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+<header class="head "><div class="wrap">
+    <nav aria-label="Main">
+      <a class="mark big" href="index.html">On My <span>Say-So</span></a>
+      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html" aria-current="page">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html">When it fails you</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
+    </nav>
+    <h1 class="big">What you need.</h1>
+    <p class="lead">A computer that stays on, something to talk to, and some patience. We are working on the last one.</p>
+    <p class="status">Early. A beta, in daily use in one home. <a href="https://github.com/bglusman/onmysayso">The code is on GitHub</a>.</p>
+</div></header>
+<main id="main">
+<section class="part wrap" id="list">
+<h2 class="h big">The shopping list</h2>
+<p class="lead">You may own most of it already.</p>
+<div class="rows">
+<div class="row"><h3 class="big">A computer that stays on</h3><div><p>A Mac mini on a shelf, an old desktop, a home server. So far it has run on Macs with Apple silicon and on Linux, where Debian or Ubuntu is what it expects.</p><p>A laptop will do for a first look.</p><p class="todo"><b>To do:</b> say how much memory you need. We only know what we use, and we use too much.</p></div></div>
+<div class="row"><h3 class="big">Something to talk to</h3><div><p>The microphone and speaker of a Mac are enough for the first evening. For a room we use a Home Assistant Voice Preview Edition.</p></div></div>
+<div class="row"><h3 class="big">Two models</h3><div><p>A small one that makes quick decisions, and a large one that talks. More on that below.</p></div></div>
+<div class="row"><h3 class="big">Something that hears and something that speaks</h3><div><p>Two small programs, one that turns speech into text and one that does the opposite. Both can run on an ordinary processor.</p></div></div>
+<div class="row"><h3 class="big">Home Assistant</h3><div><p>For lights and other devices. Without it you can still talk, set timers and play games. For now the settings want its address even so, and there is a “pretend” switch for that.</p></div></div>
+<div class="row"><h3 class="big">Not needed</h3><div><p>An account with us. There are no accounts with us.</p></div></div>
+</div>
+<p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#what-you-need">what you need, with versions</a>.</p>
+</section>
+<section class="part wrap" id="models">
+<h2 class="h big">Two models: at home or online?</h2>
+<p class="lead">Both work. It's a question of money, patience and what you want to keep to yourself.</p>
+<table class="tbl" role="table"><caption>The large model has to be one that speaks the usual OpenAI-style chat format. Most do.</caption><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">What counts</th><th scope="col" role="columnheader">At home</th><th scope="col" role="columnheader">Online</th></tr></thead><tbody role="rowgroup">
+<tr role="row"><th scope="row" role="rowheader">Needs</th><td role="cell" data-h="At home">A computer with a lot of memory for the large model. The small models that run on anything are fine for trying out and not for much more.</td><td role="cell" data-h="Online">A key from a provider, and a bill or a subscription.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Who hears the words</th><td role="cell" data-h="At home">Nobody outside.</td><td role="cell" data-h="Online">The provider. If it is your only model, the words of children and guests as well.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Answers</th><td role="cell" data-h="At home">In our comparison of 29 December 2026 the best local model came close to the online ones, and was wrong a bit more often.</td><td role="cell" data-h="Online">A little better. <a href="build.html#numbers">Numbers, and what they don't say</a>.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">The quick decisions</th><td role="cell" data-h="At home">The local ones we tried were too slow or too sure of themselves.</td><td role="cell" data-h="Online">Works better. This is where online is ahead today.</td></tr></tbody></table><p class="note">You can also mix: a model at home for everybody, and one online for the ordinary questions of grown-ups.</p>
+<p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/docs/eval/2026-12-29-chat-models.md#what-it-shows">the comparison of chat models</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/eval/2026-12-29-decision-models.md#what-to-pick-today">and of the small ones</a>, <a href="https://github.com/bglusman/onmysayso/tree/main/deploy/llama-server">a small model to begin with</a>.</p>
+</section>
+<section class="part wrap" id="satellites">
+<h2 class="h big" id="ears">Ears for the rooms</h2>
+<p class="lead">A satellite is anything with a microphone that talks to the computer on the shelf.</p>
+<table class="tbl" role="table"><caption>As of 30 December 2026.</caption><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Device</th><th scope="col" role="columnheader">How it is</th></tr></thead><tbody role="rowgroup">
+<tr role="row"><th scope="row" role="rowheader">Home Assistant Voice Preview Edition</th><td role="cell" data-h="How it is"><span class="y">In daily use</span> One device, in a living room. Ours listens for “Okay Say So” and “On My Say So”; yours for its maker's words, such as “Okay Nabu”. <a href="https://github.com/bglusman/onmysayso/blob/main/deploy/voice-pe-firmware/README.md">Why, and how to add your own</a>.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">The microphone and speaker of a Mac</th><td role="cell" data-h="How it is"><span class="y">Works</span> It keeps out of the way when you are on a call. Any wake phrase you type; until you type one, it answers to an old name of the project.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Typed messages over Matrix</th><td role="cell" data-h="How it is"><span class="y">Works</span> In chats without end-to-end encryption, <a href="https://github.com/bglusman/onmysayso/issues/31">for now</a>.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Voice calls over Matrix</th><td role="cell" data-h="How it is"><span class="p">For testing</span> When people talk quickly, the answers fall behind, because every sentence waits for the one before it. It doesn't learn voices or tell them apart there, and it can't play music to you. Also only without end-to-end encryption, which is why we wouldn't leave it on. <a href="https://github.com/bglusman/onmysayso/issues/33">Encryption is planned, and last in the queue</a>.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">M5Stack Atom</th><td role="cell" data-h="How it is"><span class="p">Not tried enough</span> Passes tests against a pretend one.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Satellite1, ReSpeaker XVF3800, a Raspberry Pi with linux-voice-assistant, unlocked Echos</th><td role="cell" data-h="How it is"><span class="p">Untested</span> They say they speak the same language. If you have one, <a href="https://github.com/bglusman/onmysayso/blob/main/CONTRIBUTING.md#what-helps-most-now">tell us</a>.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Windows</th><td role="cell" data-h="How it is"><span class="n">Nobody has tried</span></td></tr></tbody></table>
+<div class="rows"><div class="row"><h3 class="big">If you want to buy one</h3><div><p><a href="https://www.home-assistant.io/voice-pe/">Home Assistant Voice Preview Edition</a>, 69 dollars or 59 euros recommended price. It is the one we live with. Two microphones, a switch that cuts their power, open firmware, and a socket for a better speaker, which it could use.</p><p>For music and voice in one box, <a href="https://futureproofhomes.net/">FutureProofHomes</a> makes the Satellite1.1 at 149.99 dollars. It was sold out when we looked, and we haven't had one here.</p><p>Or buy nothing, and start with the Mac you have.</p><p class="note">Prices from the makers' own pages on 30 December 2026. Nobody pays us for this.</p></div></div></div>
+<p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/apps/esphome-satellite/README.md#which-devices">room devices</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/apps/local-satellite/README.md#first-try">the Mac</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/matrix-voice-operations.md">Matrix</a>.</p>
+</section>
+<section class="part wrap" id="evening">
+<h2 class="h big">The first evening</h2>
+<p class="lead">This is how it goes today. It is an evening for people who like terminals.</p>
+<p class="note">Nobody outside our home has told us of an installation yet. You could be the first. These are the main steps; <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#shortest-path-to-one-spoken-answer">the README has all of them</a>, each with how to tell that it worked.</p><pre tabindex="0" role="region" aria-label="Commands for the first evening"><code># get the code and its parts
+git clone https://github.com/bglusman/onmysayso.git
+cd onmysayso
+uv sync --locked
+
+# your household, in one file
+cp docs/examples/household.example.json household.json
+uv run python core-py/endpoint.py --config household.json --check
+
+# start it
+uv run python core-py/endpoint.py --port 18765 --config household.json
+
+# in a second window: talk to it through this Mac
+uv run local-satellite check
+uv run local-satellite run</code></pre><div class="rows">
+<div class="row"><h3 class="big">Between the lines</h3><div><p>You also start a program that hears and one that speaks, download two small listening models, put the address of your chat model in the file, and make a key for the satellite.</p></div></div>
+<div class="row"><h3 class="big">What you should hear</h3><div><p>An answer to “what time is it?”. If it works the first time, please <a href="https://github.com/bglusman/onmysayso/issues">tell us</a>, because we've only done it at our place.</p></div></div>
+<div class="row"><h3 class="big">An installer</h3><div><p>There is one for Linux machines. It shows its plan first, does exactly that plan and nothing else, and can undo a first install. An update it can't undo: there you put the old version back. It has not been used outside one home.</p><pre tabindex="0" role="region" aria-label="Commands of the installer"><code>uv run onmysayso site init
+uv run onmysayso setup plan
+uv run onmysayso doctor</code></pre><p class="todo"><b>To do:</b> a setup you can finish in one evening without a terminal, and with the browser page. That is the goal and not the state.</p></div></div>
+</div>
+<p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#shortest-path-to-one-spoken-answer">the first evening, step by step</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/libs/onmysayso-infra/README.md">the installer</a>.</p>
+</section>
+<section class="part wrap" id="trouble">
+<h2 class="h big">Known trouble</h2>
+<div class="rows">
+<div class="row"><h3 class="big">Before you buy anything</h3><div><ul><li>English only, in practice.</li><li>When two devices hear you, both may answer.</li><li>Not everything works everywhere. Calls can do the least, and are slow.</li><li>Two people who sound alike can be mixed up.</li><li>Children are understood less well than grown-ups, and so is everybody else who does not sound like the training data. <a href="everyone.html">More about that</a>.</li><li>With somebody else talking in the background, it often notices late that you have finished.</li><li>It waits only 0.6 seconds when you pause. <a href="https://github.com/bglusman/onmysayso/issues/18">More time</a> comes first on the list.</li><li>Audiobooks don't play on Sonos speakers.</li><li>The first word of an answer usually takes two to three seconds.</li></ul></div></div>
+</div>
+<p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#what-does-not-work-yet-or-is-untested">what does not work yet</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#reporting-a-problem-safely">how to report a problem without giving your home away</a>.</p>
+</section>
+<div class="end"></div>
+</main>
+<footer><div class="wrap"><p>The people in the examples are made up.</p><p>This page loads nothing from anybody else and doesn't count you.</p></div></footer>
+</body>
+</html>

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="A voice assistant for a whole household. It runs on a computer you own, and what it does depends on who is asking.">
+<title>On My Say-So</title>
+<link rel="canonical" href="https://onmysayso.org/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="On My Say-So">
+<meta property="og:title" content="On My Say-So">
+<meta property="og:description" content="A voice assistant for a whole household. It runs on a computer you own, and what it does depends on who is asking.">
+<meta property="og:url" content="https://onmysayso.org/">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+
+<section class="stage" id="stage" aria-labelledby="stage-h" tabindex="-1">
+  <div class="wrap">
+    <nav aria-label="Main">
+      <a class="mark big" href="index.html">On My <span>Say-So</span></a>
+      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html">When it fails you</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
+    </nav>
+    <h2 class="sr" id="stage-h">A day at home, in examples</h2>
+    <div class="play" id="play">
+      <div>
+        <p class="when" id="when">7:45, cold feet</p>
+        <p class="said big" id="said">“Turn the heat up to 75.”</p>
+        <p class="ans" id="ans">Heat's going up to 75.</p>
+        <p class="why" id="why">A grown-up it knows.</p>
+      </div>
+      <div class="who"><p class="big t" id="who-t">Says who?</p><div class="ppl" id="ppl" role="group" aria-labelledby="who-t"><p><b>Maya</b>, parent: “Heat's going up to 75.”</p><p><b>Theo</b>, a child: “That one needs a grown-up.”</p><p><b>Someone new</b>: “I don't know you yet, so no.”</p></div></div>
+    </div>
+    <p class="sr" id="tell" role="status"></p>
+    <div class="day" id="day" role="group" aria-label="The clock" hidden>
+      <button class="step" id="prev" type="button" aria-label="Earlier in the day">←</button>
+      <div class="rail" id="rail"><ol class="stops" id="stops"></ol></div>
+      <button class="step" id="next" type="button" aria-label="Later in the day">→</button>
+    </div>
+    <div class="under" id="under" hidden><span id="count">2 of 9 moments in one day</span><button type="button" id="short">Watch the five slides again</button></div>
+  </div>
+</section>
+
+<main id="main">
+<section class="part wrap" id="what">
+  <h1 class="big">Same words. Different answer. It depends who's asking.</h1>
+  <p class="lead">On My Say-So is a voice assistant for a whole household. It runs on a computer you own. It gets to know each voice, and what it does depends on who is talking and what you allow them.</p>
+  <div class="rows">
+    <div class="row"><h2 class="big">You make the rules</h2><div><p>Everybody gets limits of their own, and you change them as people grow. There is no “kid mode” to switch on and forget to switch off.</p><p>The rules can be as simple as a list, or a short script you can read. <a href="rules.html">Who may do what</a>.</p></div></div>
+    <div class="row"><h2 class="big">It can keep a secret</h2><p>Say “keep this private” and it is kept for you alone. Say “off the record” and it isn't kept at all. When Theo's timer goes off, it says that a timer is done and leaves out what it was for.</p></div>
+    <div class="row"><h2 class="big">It stays at your place</h2><div><p>Your voice becomes words on your own machine. You choose what does the thinking: a model at home, or one online that is sent the words and never the recording.</p><p>If you pick one online for everything, it gets everybody's words, the private ones too. <a href="privacy.html">What leaves the house</a>, part by part.</p></div></div>
+    <div class="row"><h2 class="big">It knows when to be quiet</h2><p>Ask for a song and the song starts. No “Now playing”. Say its name while the music is on, and the music steps back so it can hear you, then comes up again.</p></div>
+    <div class="row"><h2 class="big">It talks back</h2><p>A recipe one step at a time. Homework help that asks the next question instead of giving the answer. Twenty questions on a wet afternoon.</p></div>
+  </div>
+<p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/core-py/household/authority.py">who may do what</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/DECISIONS.md">why things are as they are</a>.</p>
+</section>
+
+<section class="split" id="tv" aria-label="Meeting people, and ignoring the television">
+  <div><h2 class="big">“Meet Robin.”</h2><p>Put Robin's name in the settings, then introduce them out loud. It says hello to Robin and asks if it may learn their voice.</p><p>You decide what Robin may do: everything you can, a guest's share, or not much more than ask the time.</p></div>
+  <div><h2 class="big">Not meant for me.</h2><p>One evening a comedian on our television said something about house lights, and ours went off. So now it asks itself two more things before it acts: was that meant for me, and do I know this voice?</p><p>With a film on, a voice it doesn't know can't change the house. This part is in testing. The comedian has not been told.</p></div>
+
+</section>
+
+<section class="part wrap">
+  <h2 class="h big">“My voice is my passport. Verify me.”</h2>
+  <p class="lead">That's from a 1992 film about people who beat a voice lock with a tape recorder. We've seen it. A voice is a good hint and a poor password, and a recording or a cloned voice can fool this one too.</p>
+  <div class="rows">
+    <div class="row"><h3 class="big">What a voice is good for</h3><p>Knowing whose notes to read. Noticing that a child is asking for the heat. Telling a visitor no.</p></div>
+    <div class="row"><h3 class="big">Where to stop</h3><p>Leave the front door out of it. Locks are off until you switch them on, for one person at a time. It can't buy anything at all.</p></div>
+    <div class="row"><h3 class="big">When it isn't sure</h3><p>A single short word is often too little to know a voice by. Then it does what anybody in the room may do, and no more.</p></div>
+  </div>
+  <p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/SECURITY.md#a-voice-is-a-signal-not-a-lock">what a voice is good for, in the security notes</a>.</p>
+</section>
+
+<section class="part wrap" id="today">
+  <h2 class="h big">Lived with, every day.</h2>
+  <p class="lead">It runs in the home of the person who makes it. That is where the bugs are found, usually over dinner.</p>
+  <div class="three">
+    <div class="card"><p class="q">“Set a 10 minute pasta timer.”</p><h3 class="big">Timers</h3><p>For everybody who lives here, and for people it has never met. It seemed rude not to.</p></div>
+    <div class="card some"><p class="q">“Set the lights in here to blue.”</p><h3 class="big">Lights</h3><p>Through Home Assistant. It knows which room it is in. If two lamps fit, it asks which.</p></div>
+    <div class="card hush"><p class="q">“Start learning mode.”</p><h3 class="big">Homework</h3><p>It asks the next question instead of giving the answer. When you're stuck, it explains.</p></div>
+  </div>
+  <p class="more"><a href="skills.html">Everything it can do</a>, with who may, and what it needs</p>
+  <div class="rows">
+    <div class="row"><h3 class="big">From anywhere in it</h3><p>A small speaker in the room, the microphone of your Mac, or a typed message over Matrix. The rules are the same everywhere. What it can do is not, yet: “Meet Robin” works on a speaker and on a computer, for example, and calls over Matrix are <a href="setup.html#satellites">only for testing</a>. Everything everywhere is the goal, and being built. There is also <a href="admin.html">a page in your browser</a> to change the rules.</p></div>
+    <div class="row"><h3 class="big">If assistants often fail you</h3><p>Because you pause, or stutter, or speak through a device, or with an accent. Ours fails some of that too. <a href="everyone.html">What works today, what does not, and what comes first</a>.</p></div>
+    <div class="row"><h3 class="big">Coming next</h3><p>A setup you can finish in an evening, without a terminal. Shopping lists. Saying “stop” without its name all through a song. Your own ebooks, read aloud from the page you were on.</p></div>
+  </div>
+<p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/docs/skills.md">every skill, from the code</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/ROADMAP.md#4-what-comes-and-in-which-order">what comes next</a>.</p>
+</section>
+
+<section class="part wrap" id="need">
+  <h2 class="h big">What you need</h2>
+  <div class="rows">
+    <div class="row"><h3 class="big">A computer that stays on</h3><div><p>A Mac mini on a shelf is a good home for it. Any desktop or home server that is always on will do. So far it has run on Macs and on Linux. Nobody has tried Windows yet.</p><p>A laptop will do for a first look. The assistant is only there while the laptop is awake and at home.</p></div></div>
+    <div class="row"><h3 class="big">Something to talk to</h3><p>Your Mac's own microphone is enough for the first evening. For a room, we use a Home Assistant Voice Preview Edition.</p></div>
+    <div class="row"><h3 class="big">Two models</h3><p>A small one that makes quick decisions, such as whether you meant the assistant at all, and a larger one that talks. Both can run at home or online. You can also have both kinds: a grown-up's everyday questions go online, and everything else stays home.</p></div>
+    <div class="row"><h3 class="big">What do you call it?</h3><p>Our speaker listens for “Okay Say So” and “On My Say So”. Those two are not in the repository, because nobody wrote down where the recordings that taught them came from. A speaker you buy keeps the words of its maker, such as “Okay Nabu”. On a Mac you type a phrase of your own.</p></div>
+  </div>
+  <p class="more"><a href="setup.html">What you need, in full</a></p>
+</section>
+
+<section class="go"><div class="wrap">
+  <h2 class="big">Nobody gets a say you didn't give them.</h2>
+  <p>On My Say-So is free and open source, under the Apache 2.0 licence. It is a beta, in daily use in one home. It can mishear, and it can take one voice for another. Most of the code was written by AI models, directed by one person who lives with it.</p>
+  <a class="btn" href="https://github.com/bglusman/onmysayso">Get the code on GitHub</a>
+</div></section>
+</main>
+
+<footer><div class="wrap"><p>The people in the examples are made up. Which answer they get depends on the rules you set, and these are ordinary ones.</p><p>This page loads nothing from anybody else and doesn't count you. Your browser remembers that you have seen the slides, and nobody else does.</p></div></footer>
+
+<dialog id="slides" aria-label="Why we made it, in five slides" aria-describedby="sn sx ss" tabindex="-1"><p class="sr" id="stell" role="status"></p><div class="slide"><div class="top"><button type="button" id="skip">Skip to the page</button></div><div class="mid"><p class="x" id="sx"></p><p class="s" id="ss"></p></div><div class="bot"><span id="sn"></span><button type="button" id="on">Next</button></div></div></dialog>
+
+<script src="site.js"></script>
+</body>
+</html>

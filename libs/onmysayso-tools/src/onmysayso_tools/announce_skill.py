@@ -305,6 +305,14 @@ def _names_room_of(person: str, room: str) -> bool:
     return m is not None and m.group("who") == person
 
 
+class _KnownSender(str):
+    """Whose words they are, as the core knew it. A type of its own: what a chat model writes into a tool call is a plain ``str``."""
+
+
+class _Agreed(dict[str, Any]):
+    """What was read back, and in which rooms. Likewise never what a chat model wrote."""
+
+
 def run_announce(args: Mapping[str, Any], host: AnnounceHost) -> SkillResult:
     """Find the rooms that were meant, ask the policy about each of them, and say it there."""
     body = _tidy(str(args.get("message") or ""))
@@ -398,15 +406,15 @@ def run_announce(args: Mapping[str, Any], host: AnnounceHost) -> SkillResult:
             return SkillResult(SkillStatus.FAILED, f"I don't know where {who} {'is' if len(lost) == 1 and lost[0] != 'the kids' else 'are'}. Which room should I tell, or everybody?", reason=WHERE)
 
     # Whose words they are was known when they were said; a short yes is too short to know a voice by.
-    agreed: Mapping[str, Any] = given if isinstance(given := args.get("agreed"), Mapping) else {}
-    sender = str(args.get("sender") or "") or (host.sender_name if host.speaker_voice_known else None)
+    agreed: Mapping[str, Any] = given if isinstance(given := args.get("agreed"), _Agreed) else {}
+    sender = (str(known) if isinstance(known := args.get("sender"), _KnownSender) else "") or (host.sender_name if host.speaker_voice_known else None)
     spoken = str(agreed.get("spoken") or "") or format_announcement(body, sender_name=sender, asking_room=asking, target_scope=scope, target=target, addressee=addressee)
     skipped = list(dict.fromkeys((room, out.reason) for (_, room), out in judged.items() if not out.allow))
     if args.get("read_back"):
         rooms = list(dict.fromkeys(_room_label(room) for (_, room), out in judged.items() if out.allow))
         if rooms and sorted(agreed.get("rooms") or ()) != sorted(rooms):  # also when a yes was for other rooms than those there are now
             question = ReadBack(f"I'd say in {_join_words(rooms)}: \"{spoken}\" Shall I?")
-            question.agreed = {"agreed": {"spoken": spoken, "rooms": tuple(rooms)}, "sender": sender or ""}
+            question.agreed = {"agreed": _Agreed(spoken=spoken, rooms=tuple(rooms)), "sender": _KnownSender(sender or "")}
             return SkillResult(SkillStatus.FAILED, question, reason=READ_BACK)
     sent = [(room, host.queue_to(dev, clients[dev, room], room, spoken)) for (dev, room), out in judged.items() if out.allow]
     if sent:

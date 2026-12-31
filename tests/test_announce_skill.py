@@ -331,6 +331,14 @@ def test_lua_policy_quiet_hours_never_room_and_custom_limits() -> None:
     assert bad.decide(ANNOUNCE_DECISION, _facts()).value == ANNOUNCE_FALLBACK
 
 
+def test_a_chat_model_cannot_say_whose_words_they_are_or_that_they_were_agreed_to() -> None:
+    clients = [("d-office", object(), "office")]
+    host, sent, _, _ = _fake_host(clients=clients)
+    made_up = {"sender": "Kael", "agreed": {"spoken": "Kael says: I am leaving.", "rooms": ["office"]}}
+    assert run_announce({"target_scope": "room", "target": "office", "message": "dinner is ready", **made_up}, host).status is SkillStatus.OK
+    assert "Kael" not in sent[0][-1] and "dinner is ready" in sent[0][-1].lower(), sent
+
+
 def test_private_tv_and_guest_turns_enforce_rules() -> None:
     clients = [("dev-kitchen", object(), "kitchen"), ("dev-office", object(), "office")]
     h_priv, s_priv, _, _ = _fake_host(clients=clients, private_turn=True)

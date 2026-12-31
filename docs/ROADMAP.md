@@ -48,22 +48,46 @@ Read the licence before using one, and **never pass on audio that may not be pas
 | Home Assistant `intents` | usual ways to ask for things at home | CC BY 4.0 |
 | Fluent Speech Commands | simple spoken commands | CC BY-NC-ND 4.0; not used so far |
 
-## 4. Next
+## 4. What comes, and in which order
 
-**Now: reliability and measuring**
+"Now" is being worked on. "Next" is agreed and not started, or only begun. "Later" is wanted without a date. None of it is a promise, and
+nothing here works until the README says so. Where no issue is named, there is none yet: open one if you want to help.
 
-- A hosted-only installation that answers everybody, also children, guests and unknown voices, on ordinary turns, without any server at
-  home (speech recognition and speech output need one today).
+**Now**
+
+- **The public release**, and the first people who install it without us: [#3](https://github.com/bglusman/onmysayso/issues/3)
+- **Every feature on every satellite.** A room speaker, a computer, a chat and a call should be able to do the same: [#16](https://github.com/bglusman/onmysayso/issues/16)
+- **No waiting in conversations.** In a call, answers fall behind when people speak quickly: [#17](https://github.com/bglusman/onmysayso/issues/17)
+- **Books read aloud, with the place kept.** The library part exists as a command line program; the assistant does not know it yet: [#36](https://github.com/bglusman/onmysayso/issues/36)
+- **A simulated household as a test**, so that faults are found before a real home finds them: [#41](https://github.com/bglusman/onmysayso/issues/41)
+- **Voices that sound alike** are noticed, and an unclear turn gets the lower rights: [#10](https://github.com/bglusman/onmysayso/issues/10)
+
+**Next**
+
+- No server at home: hosted speech recognition and speech output, so that everybody gets an answer on ordinary turns, also children,
+  guests and unknown voices: [#7](https://github.com/bglusman/onmysayso/issues/7)
 - Named model endpoints, and choosing where each kind of turn runs.
-- Hearing the end of a request while somebody talks in the background: see [who hears best that a request is
-  over](eval/2026-12-30-turn-end-in-noise.md). Requests with pauses in the middle come first, then a new default.
+- A health check that asks the real services: [#4](https://github.com/bglusman/onmysayso/issues/4)
+- One path from the box to the first answer for a voice device: [#5](https://github.com/bglusman/onmysayso/issues/5)
+- Backup, and a restore that is tested: [#6](https://github.com/bglusman/onmysayso/issues/6)
+- The admin page knows what goes on now: [#8](https://github.com/bglusman/onmysayso/issues/8)
+- Recording for debugging that can be trusted: [#14](https://github.com/bglusman/onmysayso/issues/14)
+- Hearing the end of a request while somebody talks in the background ([measurements](eval/2026-12-30-turn-end-in-noise.md)). Requests with
+  pauses in the middle come first, then a new default: [#11](https://github.com/bglusman/onmysayso/issues/11)
+- The right kind of thing for a title, and music by kind or mood: [#13](https://github.com/bglusman/onmysayso/issues/13), [#12](https://github.com/bglusman/onmysayso/issues/12)
+- Timers and chats: [#9](https://github.com/bglusman/onmysayso/issues/9)
+- Skills people ask for that are missing, lists first: [#2](https://github.com/bglusman/onmysayso/issues/2)
+- More time for people who need it, and typing as an equal way in: [#18](https://github.com/bglusman/onmysayso/issues/18), [#20](https://github.com/bglusman/onmysayso/issues/20)
 
-**Then: how it feels**
+**Later**
 
-- Ready-made policy packs, for example for teenagers.
+- Sensors of a person are recognized whatever they are called: [#15](https://github.com/bglusman/onmysayso/issues/15)
+- Encrypted chats and calls over Matrix: [#31](https://github.com/bglusman/onmysayso/issues/31), [#33](https://github.com/bglusman/onmysayso/issues/33)
+- Ready-made policy packs, for example for teenagers; roles a household makes itself; permissions with an end date.
 - Lights, timers, stop, pause and volume in under 300 ms, a short sound as an answer, and friendlier repair questions.
 - Audiobooks through Music Assistant.
-- Tests on real voices that agreed to it, and on public speech.
+- Tests on real voices that agreed to it, and on public speech: [#21](https://github.com/bglusman/onmysayso/issues/21), [#28](https://github.com/bglusman/onmysayso/issues/28)
+- Several homes with the same people, and calls between rooms and between homes.
 
 **Parked**
 

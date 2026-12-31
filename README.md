@@ -4,6 +4,8 @@ A voice and chat assistant for a household that runs on your own machine, knows 
 
 > **Beta status:** parts of this are in daily use in one household; others are unfinished or untested, and nobody outside that household has reported an installation yet. It is English only. See each component's README, [what it does not protect](SECURITY.md) and [how to help](CONTRIBUTING.md).
 
+**Website:** <https://onmysayso.org/>, with every skill, the rules and what leaves the house in plain words. Its pages are in [`site/`](site/).
+
 ## What you can try today
 
 Verified by automated tests and live household use (as of 2026-12-28):
