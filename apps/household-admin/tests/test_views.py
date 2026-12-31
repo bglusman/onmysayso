@@ -557,3 +557,10 @@ def test_remote_satellites_explain_missing_speech_settings(home: Home) -> None:
     mixed_overview = page.op("overview.show")["result"]
     ov_hearing = next(s for s in mixed_overview["services"] if s["id"] == "hearing")
     assert ov_hearing["state"] == "bad" and "Living room" in ov_hearing["next"]
+
+
+def test_a_satellite_whose_file_is_here_is_seen_also_with_spaces_around_its_id() -> None:
+    from household_admin.live import unseen_satellites
+
+    household = {"devices": [{"device_id": " kitchen-speaker ", "gateway": True}, {"device_id": "phone", "gateway": True}, {"device_id": "tablet"}]}
+    assert unseen_satellites(household, {"kitchen-speaker": ""}, {"satellites": {}}) == ["Phone"]

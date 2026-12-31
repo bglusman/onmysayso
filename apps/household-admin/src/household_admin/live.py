@@ -547,11 +547,8 @@ class RealLive:
 
 def unseen_satellites(household: dict[str, Any], satellites: dict[str, str], labels: dict[str, Any]) -> list[str]:
     """Gateway satellites listed in household.json whose settings file is not in this folder."""
-    return [
-        satellite_name(labels, str(d["device_id"]))
-        for d in household.get("devices", [])
-        if isinstance(d, dict) and d.get("device_id") and d.get("gateway") and str(d["device_id"]) not in satellites
-    ]
+    gateways = [str(d.get("device_id") or "").strip() for d in household.get("devices", []) if isinstance(d, dict) and d.get("gateway")]
+    return [satellite_name(labels, d) for d in gateways if d and d not in satellites]  # spaces around an id are cut as the core does
 
 
 def unseen_speech_service(name: str, title: str, unseen: list[str]) -> dict[str, Any]:
