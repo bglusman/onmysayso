@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import re
 import sys
 import urllib.error
 from pathlib import Path
@@ -34,7 +35,7 @@ from onmysayso_tools.weather_skill import (
     wmo_condition,
 )
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 CORE_PY = ROOT / "core-py"
 if str(CORE_PY) not in sys.path:
     sys.path.insert(0, str(CORE_PY))
@@ -510,7 +511,7 @@ def test_admin_destinations_and_apply_known_keys() -> None:
     cfg = parse_config(base, environ={})
     assert isinstance(cfg.weather, WeatherConfig)
     assert cfg.weather.place == CfgPlace("Boston", 42.36, -71.06)
-    assert "api.open-meteo.com" in _goes_out(cfg)["weather"]
+    assert re.search(r"(^|[\s(])api\.open-meteo\.com($|[\s),.;])", _goes_out(cfg)["weather"])
 
     spec = importlib.util.spec_from_file_location("apply_mod", ROOT / "deploy/household-admin/onmysayso-admin-apply.py")
     assert spec and spec.loader
