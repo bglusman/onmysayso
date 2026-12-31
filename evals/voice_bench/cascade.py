@@ -146,7 +146,8 @@ class _FakeServices:
         t = self._timing
         await self._clock.sleep_ms(t.tts_first_s * 1000.0)
         self._on_event(Said(self._clock.now_ms(), text))
-        for _ in range(max(1, int(t.tts_audio_s * 1000 / t.tts_chunk_ms))):
+        audio_s = min(t.tts_audio_s, 0.4 * len(text.split()))  # "One moment, please." does not take as long as an answer
+        for _ in range(max(1, int(audio_s * 1000 / t.tts_chunk_ms))):
             yield self._tts_chunk
             await self._clock.sleep_ms(t.tts_pace_s * 1000.0)
 
