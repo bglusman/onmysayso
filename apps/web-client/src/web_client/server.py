@@ -616,6 +616,11 @@ class Connection:
             ))
             if is_ignored and hasattr(self.cfg.brain, "on_listen_end"):
                 await self.cfg.brain.on_listen_end(self.device, self)
+            if (hasattr(self.cfg.brain, "refuse_connect")
+                    and (refusal := self.cfg.brain.refuse_connect(self.device)) is not None):
+                await self.error("unauthorized", refusal, fatal=True, turn_id=None, count=False)
+                await self._send({"type": "websocket.close", "code": 1008})
+                return
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket

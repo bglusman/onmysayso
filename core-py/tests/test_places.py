@@ -1001,3 +1001,607 @@ def test_admin_accepts_places_config_without_top_level_ha(tmp_path: Path) -> Non
     assert any(s["id"] == "home" for s in models["slots"])
     devs = devices_list(ctx, {})  # type: ignore[arg-type]
     assert devs["practice"] is True
+
+
+# ------------------------------------------------------------------------------------------------ round 2 tests
+
+
+def test_p1_1_flat_skills_run_before_no_home_check_and_whole_commands_refused(tmp_path: Path) -> None:
+    from onmysayso_tools.alarm_skills import REMINDER_SKILL
+    from onmysayso_tools.home import asks_home_control
+
+    for benign in (
+        "remind me to turn off the lights at nine pm",
+        "remind me in ten minutes to lock the door",
+        "set an alarm for seven am called turn on the heater",
+        "tell everybody to turn off the lights",
+        "remember that Theo likes to play loud music",
+        "stop",
+        "please flip the hallway switch because it is dark",
+    ):
+        assert not asks_home_control(benign), f"should not match whole-sentence command: {benign!r}"
+
+    for bare in (
+        "turn off the lights",
+        "lock the front door",
+        "play some music",
+        "open the front door",
+        "make it warmer",
+        "stop the music",
+    ):
+        assert asks_home_control(bare), f"should match whole-sentence command: {bare!r}"
+
+    def script(messages: list[dict[str, Any]], _tools: list[str], _calls: list[dict[str, Any]]) -> Iterator[tuple[str, Any]]:
+        last = messages[-1]
+        if last.get("role") == "tool":
+            yield ("text", str(last["content"]))
+            return
+        utt = str(last.get("content") or "").lower()
+        if "remember that theo" in utt:
+            yield ("tool_calls", [{"id": "mem1", "name": "remember", "args": {"fact": "Theo likes to play loud music"}}])
+        elif "hallway switch" in utt:
+            yield ("tool_calls", [{"id": "h1", "name": HOME_TOOL, "args": {"request": "flip the hallway switch"}}])
+        elif "set an alarm" in utt:
+            yield ("tool_calls", [{"id": "al1", "name": "alarms", "args": {"request": "set an alarm for seven am called turn on the heater"}}])
+        else:
+            yield ("text", "ok")
+
+    skills = SkillRegistry((ALARM_SKILL, REMINDER_SKILL, ANNOUNCE_SKILL))
+    router_client = _RecordingRouterClient(pick="alarms")
+    app, brain, _llm, home_ha, cabin_ha = _make_multi_place_app(
+        tmp_path, llm=_RecordingLLM(script), decision_client=router_client, skills=skills,
+    )
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_apt:
+            assert (await _hello_in_house(ws_apt, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
+            await _identify(ws_apt, P1_APT)
+
+            for tid, phrase in (
+                ("r1", "remind me to turn off the lights at nine pm"),
+                ("r2", "remind me in ten minutes to lock the door"),
+                ("a1", "set an alarm for seven am called turn on the heater"),
+                ("n1", "tell everybody to turn off the lights"),
+                ("m1", "remember that Theo likes to play loud music"),
+            ):
+                if tid == "r1":
+                    router_client.pick = "reminders"
+                elif tid == "r2":
+                    router_client.pick = "reminders"
+                elif tid == "a1":
+                    router_client.pick = "alarms"
+                elif tid == "n1":
+                    router_client.pick = "announce"
+                else:
+                    router_client.pick = "none"
+                msgs = await _send_turn(ws_apt, tid, phrase, account=P1_APT)
+                assert _text_of(msgs).strip() != NO_HOME_REPLY, f"{phrase!r} was swallowed"
+
+            rows = brain.timers._db.execute(
+                "SELECT kind, label FROM timers WHERE device_id = 'apt-gw' ORDER BY id ASC"
+            ).fetchall()
+            kinds = [r[0] for r in rows]
+            assert kinds.count("reminder") == 2
+            assert any("alarms" in opts for opts in router_client.seen_options)
+
+            router_client.pick = "none"
+            for tid, phrase in (
+                ("c1", "open the front door"),
+                ("c2", "make it warmer"),
+                ("c3", "stop the music"),
+            ):
+                msgs = await _send_turn(ws_apt, tid, phrase, account=P1_APT)
+                assert _text_of(msgs).strip() == NO_HOME_REPLY, f"{phrase!r} should refuse"
+
+            # Non-whole-sentence command reaches the model; tool refusal returns NO_HOME_REPLY.
+            msgs = await _send_turn(ws_apt, "c4", "please flip the hallway switch because it is dark", account=P1_APT)
+            assert NO_HOME_REPLY in _text_of(msgs) or "no home control" in _text_of(msgs).lower()
+
+            assert home_ha.conversed == [] and cabin_ha.conversed == []
+            assert home_ha.posts == [] and cabin_ha.posts == []
+
+    asyncio.run(case())
+
+
+def test_p1_2_prompt_memories_and_tools_use_place_timezone(tmp_path: Path) -> None:
+    from onmysayso_tools.alarm_time import now_in_zone
+
+    # Pick a fixed instant where Tokyo and Pago Pago are on different calendar days.
+    fixed_ts = datetime.datetime(2026, 12, 31, 20, 1, tzinfo=datetime.UTC).timestamp()
+    expected_tokyo = now_in_zone("Asia/Tokyo", fixed_ts).strftime("Now: %A %B %-d %Y, %-I:%M %p.")
+    expected_ny = now_in_zone("America/New_York", fixed_ts).strftime("Now: %A %B %-d %Y, %-I:%M %p.")
+    assert expected_tokyo != expected_ny
+
+    expected_mem_tokyo = now_in_zone("Asia/Tokyo", fixed_ts).strftime("%A %B %-d, %-I:%M %p")
+    expected_tool_tokyo = now_in_zone("Asia/Tokyo", fixed_ts).strftime("%Y-%m-%d %H:%M")
+
+    # Verify the single helper directly on both prompt and memory paths.
+    from onmysayso_memory.memory import Event
+    from onmysayso_tools.agent import Agent
+    from onmysayso_tools.tools import _get_time, _memory_search
+
+    class _FakeMem:
+        _session = "current"
+
+        def profile(self, _v: Any) -> str:
+            return ""
+
+        def open_items(self, _v: Any) -> list[str]:
+            return []
+
+        def recent(self, _v: Any) -> list[Any]:
+            return []
+
+        def search(self, *_a: Any, **_kw: Any) -> list[Event]:
+            return [Event(kind="remember", text="buy milk", ts=fixed_ts, session_id="older", visibility="household", said_by="p1")]
+
+    class _FakeAssistant:
+        timezone = "Asia/Tokyo"
+        home = None
+        speaker_voice = None
+        timers = None
+
+    class _FakeTurn:
+        def __init__(self) -> None:
+            self.ms: dict[str, float] = {}
+
+    import onmysayso_tools.alarm_time as alarm_time_mod
+    import onmysayso_tools.agent as agent_mod
+    real_now = alarm_time_mod.now_in_zone
+
+    def fixed_now(tz_name: str | None, ts: float | None = None) -> datetime.datetime:
+        return real_now(tz_name, fixed_ts if ts is None else ts)
+
+    agent_mod.now_in_zone = fixed_now  # type: ignore[assignment]
+    try:
+        from onmysayso_memory.memory import Viewer
+        agent = Agent(None, None, _FakeMem(), _FakeAssistant())  # type: ignore[arg-type]
+        prompt = agent.system_prompt(Viewer("p1", local=False, guest=False), "milk", _FakeTurn(), hosted=False)
+        assert expected_tokyo in prompt
+        assert expected_mem_tokyo in prompt
+        assert expected_ny not in prompt
+    finally:
+        agent_mod.now_in_zone = real_now  # type: ignore[assignment]
+
+    ctx = ToolContext(_FakeAssistant(), _FakeMem(), "p1", "current")  # type: ignore[arg-type]
+    found = json.loads(_memory_search(ctx, {"query": "milk", "scope": "person"}))
+    assert found[0]["when"] == expected_tool_tokyo
+    assert "(JST)" in _get_time(ctx, {})
+
+
+def test_p1_2_live_turn_prompt_and_background_timers_use_place_tz(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import onmysayso_tools.agent as agent_mod
+    from onmysayso_tools.alarm_time import now_in_zone as real_now
+
+    fixed_ts = datetime.datetime(2026, 12, 31, 20, 1, tzinfo=datetime.UTC).timestamp()
+    monkeypatch.setattr(agent_mod, "now_in_zone", lambda tz, ts=None: real_now(tz, fixed_ts if ts is None else ts))
+
+    app, brain, llm, _h, _c = _make_multi_place_app(tmp_path, programs=True)
+    # Give home a distinct timezone from apartment.
+    brain._places["home"] = replace(brain._places["home"], timezone="America/New_York")
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_apt, _WSSession(app) as ws_home:
+            assert (await _hello_in_house(ws_apt, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
+            assert (await _hello_in_house(ws_home, "home-gw", "home-tok", room="kitchen"))["type"] == "hello.ok"
+            await _identify(ws_apt, P1_APT)
+            await _identify(ws_home, P1_HOME)
+
+            await _send_turn(ws_apt, "t1", "what day is it?", account=P1_APT)
+            apt_sys = next(m["content"] for m in llm.calls[-1]["messages"] if m["role"] == "system")
+            assert "Friday January 1 2027, 5:01 AM." in apt_sys
+
+            await _send_turn(ws_home, "t2", "what day is it?", account=P1_HOME)
+            home_sys = next(m["content"] for m in llm.calls[-1]["messages"] if m["role"] == "system")
+            assert "Thursday December 31 2026, 3:01 PM." in home_sys
+
+    asyncio.run(case())
+
+
+def test_p2_3_device_requires_place_and_rejects_unknown_keys() -> None:
+    devices, places = _base_devices()
+    base: dict[str, Any] = {
+        "version": 1,
+        "state_dir": "/tmp/onmysayso-places-unit",
+        "devices": devices,
+        "places": places,
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub"},
+    }
+
+    missing_place = [{k: v for k, v in devices[0].items() if k != "place"}, *devices[1:]]
+    with pytest.raises(ValueError) as exc_missing:
+        parse_config({**base, "devices": missing_place})
+    msg = str(exc_missing.value)
+    assert "home-gw" in msg and "apartment" in msg and "cabin" in msg and "home" in msg
+
+    typo_key = [{**devices[0], "placee": "apartment"}, *devices[1:]]
+    with pytest.raises(ValueError) as exc_typo:
+        parse_config({**base, "devices": typo_key})
+    tmsg = str(exc_typo.value)
+    assert "home-gw" in tmsg and "placee" in tmsg and "place" in tmsg
+
+
+def test_p2_4_until_checked_on_turn_and_closes_connection(tmp_path: Path) -> None:
+    today = datetime.datetime.now(ZoneInfo("Asia/Tokyo")).date()
+    yesterday = today - datetime.timedelta(days=1)
+
+    app, brain, llm, _h, _c = _make_multi_place_app(tmp_path, apt_until=today.isoformat())
+
+    async def case() -> None:
+        async with _WSSession(app) as ws:
+            assert (await _hello_in_house(ws, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
+            await _identify(ws, P1_APT)
+
+            # Expire apartment while the connection stays open.
+            brain._places["apartment"] = replace(brain._places["apartment"], until=yesterday)
+            msgs = await _send_turn(ws, "u1", "hello", account=P1_APT)
+            assert "apartment" in _text_of(msgs) and yesterday.isoformat() in _text_of(msgs)
+            assert not llm.calls, "expired turn must not reach the LLM"
+            err = await ws.recv()
+            assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "unauthorized" and err["fatal"] is True
+            assert "apartment" in err["message"] and yesterday.isoformat() in err["message"]
+            assert await ws.recv() == 1008
+
+    asyncio.run(case())
+
+
+def test_p2_4_satellites_show_refusal_reason_and_retry_hourly() -> None:
+    from esphome_satellite import session as esp_session
+    from local_satellite import session as local_session
+    from onmysayso_client.core_brain import _CoreClient, _CoreRefusedError
+
+    reason = "This device's place (apartment) was only open until 2026-12-30."
+    assert local_session.PLACE_REFUSED_RETRY_S == 3600.0
+    assert esp_session.PLACE_REFUSED_RETRY_S == 3600.0
+
+    # Local satellite displays refusal reason instead of "core unreachable" and sleeps 3600s.
+    sleeps: list[float] = []
+
+    class _FakeBrain:
+        async def ensure_connected(self, _acct: str) -> str:
+            return f"core refused: {reason}"
+
+    async def fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+        raise asyncio.CancelledError
+
+    async def run_local() -> None:
+        sess = object.__new__(local_session.Session)
+        sess._brain = _FakeBrain()
+        sess._ready = asyncio.Event()
+        sess._ready.set()
+        sess.transport = type("T", (), {"speakers": [type("S", (), {"identity": P1_APT})()]})()
+        sess._core_problem = None
+        sess._on_change = lambda: None
+        orig = asyncio.sleep
+        local_session.asyncio.sleep = fake_sleep  # type: ignore[assignment]
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await sess._stay_connected()
+        finally:
+            local_session.asyncio.sleep = orig  # type: ignore[assignment]
+        assert sess._core_problem == f"core refused: {reason}"
+        assert "unreachable" not in (sess._core_problem or "")
+        assert sleeps == [3600.0]
+
+    asyncio.run(run_local())
+
+    sleeps.clear()
+
+    async def run_esp() -> None:
+        sess = object.__new__(esp_session.Session)
+        sess._brain = _FakeBrain()
+        sess.transport = type("T", (), {"speakers": [type("S", (), {"identity": P1_APT})()]})()
+        sess.core_problem = None
+        sess._on_change = lambda: None
+        orig = asyncio.sleep
+        esp_session.asyncio.sleep = fake_sleep  # type: ignore[assignment]
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await sess._stay_connected()
+        finally:
+            esp_session.asyncio.sleep = orig  # type: ignore[assignment]
+        assert sess.core_problem == f"core refused: {reason}"
+        assert "unreachable" not in (sess.core_problem or "")
+        assert sleeps == [3600.0]
+
+    asyncio.run(run_esp())
+    assert issubclass(_CoreRefusedError, Exception) and _CoreClient is not None
+
+
+def test_p2_5_copy_once_keeps_place_timezone(tmp_path: Path) -> None:
+    from household.timers import DeviceTimers, PersistentTimerScheduler
+    from onmysayso_tools.alarm_pick import say_entry
+
+    now = datetime.datetime(2026, 12, 31, 20, 0, tzinfo=datetime.UTC).timestamp()  # Thu 15:00 NY, Fri 05:00 Tokyo
+    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now, tz_name="America/New_York")
+    try:
+        flat = DeviceTimers(sched, "apt-gw", "person one", tz_name="Asia/Tokyo")
+        tomorrow_tokyo_8am = datetime.datetime(2027, 1, 2, 8, 0, tzinfo=ZoneInfo("Asia/Tokyo")).timestamp()
+        orig_id = flat.set_alarm(tomorrow_tokyo_8am, wall_time="08:00", recur="daily", label="train")
+        assert isinstance(orig_id, int)
+        row = next(r for r in flat.entries("alarm") if r["id"] == orig_id)
+        assert row["tz"] == "Asia/Tokyo"
+
+        moved_9am = datetime.datetime(2027, 1, 2, 9, 0, tzinfo=ZoneInfo("Asia/Tokyo")).timestamp()
+        copied_id = flat.copy_once(row, moved_9am, wall_time="09:00")
+        copied = next(r for r in flat.entries("alarm") if r["id"] == copied_id)
+        assert copied["tz"] == "Asia/Tokyo"
+        spoken = say_entry(copied, now=now, tz_name="Asia/Tokyo")
+        assert "snoozed" not in spoken.lower()
+        assert "9:00 AM" in spoken
+    finally:
+        sched._db.close()
+
+
+def test_p2_6_importing_household_admin_preserves_logger_levels() -> None:
+    import subprocess
+
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import logging; "
+                "import household_admin.core; "
+                "print(logging.getLogger('household').level, logging.getLogger('core_py').level)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    h_lvl, c_lvl = (int(x) for x in out.stdout.strip().split())
+    assert h_lvl == logging.NOTSET
+    assert c_lvl == logging.NOTSET
+
+
+def test_mcp_servers_recipes_and_web_tools_place_scoping(tmp_path: Path) -> None:
+    from household.authority import mcp_refusal
+    from household.mcp_config import McpConfig, McpServerConfig, McpToolConfig, Users, Who
+    from household.mcp_tools import Definition, McpHub, TurnMcp
+    from onmysayso_tools.recipes import RecipeTool
+
+    devices, places = _base_devices()
+    base: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "cfg"),
+        "devices": devices,
+        "places": places,
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub"},
+    }
+    srv = {"name": "cal", "command": ["cal-bin"], "tools": {"list_events": {"changes": False}}}
+    cfg_def = parse_config({**base, "mcp": {"servers": [srv]}})
+    assert cfg_def.mcp is not None and cfg_def.mcp.servers[0].places == frozenset({"home"})
+
+    cfg_both = parse_config({**base, "mcp": {"servers": [{**srv, "places": ["home", "apartment"]}]}})
+    assert cfg_both.mcp is not None and cfg_both.mcp.servers[0].places == frozenset({"home", "apartment"})
+
+    with pytest.raises(ValueError, match="unknown place"):
+        parse_config({**base, "mcp": {"servers": [{**srv, "places": ["home", "moon"]}]}})
+
+    # Multiple places without "home": MCP server must list places explicitly.
+    no_home_places = {"cabin": places["cabin"], "apartment": places["apartment"]}
+    no_home_devices = [d for d in devices if d["place"] != "home"]
+    with pytest.raises(ValueError, match="places must be set"):
+        parse_config({**base, "devices": no_home_devices, "places": no_home_places, "mcp": {"servers": [srv]}})
+
+    # Runtime scoping: offered_tools, TurnMcp.offers, mcp_refusal, dispatch_tool.
+    t_home = McpToolConfig("list", "home_srv__list", Users(Who.ADULTS), changes=False)
+    t_both = McpToolConfig("search", "shared_srv__search", Users(Who.ADULTS), changes=False)
+    s_home = McpServerConfig("home_srv", (t_home,), command=("x",), outside=False, places=frozenset({"home"}))
+    s_both = McpServerConfig("shared_srv", (t_both,), command=("x",), outside=False, places=frozenset({"home", "apartment"}))
+    hub = McpHub(McpConfig((s_home, s_both)), tmp_path / "mcp-state")
+    defn = Definition("desc", {"type": "object", "properties": {}})
+    hub._servers["home_srv"].definitions["home_srv__list"] = defn
+    hub._servers["shared_srv"].definitions["shared_srv__search"] = defn
+
+    dec = decide_turn(
+        ceiling="unknown", user=None, mode="normal", guest_hint=False, place="apartment",
+        speaker=SlotView(account=P1_APT, state=SlotState.IDENTIFIED, person="Person One", ceiling="adult"),
+    )
+    assert mcp_refusal(s_home, t_home, decision=dec, place="home") is None
+    assert mcp_refusal(s_home, t_home, decision=dec, place="apartment") is not None
+    assert mcp_refusal(s_both, t_both, decision=dec, place="apartment") is None
+    assert mcp_refusal(s_both, t_both, decision=dec, place="cabin") is not None
+
+    mcp_apt = TurnMcp(hub, before=None, seconds_left=lambda: 5.0, stopped=lambda: False, busy=lambda: False, place="apartment")
+    offered_apt = {o.name for o in mcp_apt.offers()}
+    assert offered_apt == {"shared_srv__search"}
+
+    class _AptAssistant:
+        class c:
+            ha = None
+        mcp = mcp_apt
+
+    ctx_apt = ToolContext(_AptAssistant(), None, "Person One", "s1")  # type: ignore[arg-type]
+    refused_out = dispatch_tool("home_srv__list", {}, ctx_apt, decision=dec)
+    assert "not available at this place" in str(refused_out)
+
+    # Recipes and web tools belong to no home, so they are offered at the flat (no HA)
+    # whenever the turn itself has egress rights (identical to home).
+    rec_tool = RecipeTool()
+    dec_egress = decide_turn(
+        ceiling="adult", user="Person One", mode="normal", guest_hint=False, place="apartment",
+    )
+    apt_tools = {
+        t.name for t in offered_tools(decision=dec_egress, recipes=rec_tool, has_home=False, has_open_forecast=False)
+    }
+    home_tools = {
+        t.name for t in offered_tools(decision=dec_egress, recipes=rec_tool, has_home=True, has_open_forecast=True)
+    }
+    assert {"recipe", "web_search", "fetch_url"} <= apt_tools
+    assert {"recipe", "web_search", "fetch_url"} <= home_tools
+
+
+def test_flat_timer_rings_after_short_disconnect_without_home_ha(tmp_path: Path) -> None:
+    app, brain, _llm, _h, _c = _make_multi_place_app(tmp_path, announce_mode="ws_then_ha")
+    ha_called: list[str] = []
+    brain.timers._announcer = lambda text: (ha_called.append(text), True)[1]
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_apt:
+            assert (await _hello_in_house(ws_apt, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
+            await _identify(ws_apt, P1_APT)
+            tid = brain.timers.set_timer("apt-gw", 1, "tea", owner="person one")
+
+        # Device is disconnected when timer comes due: HA must NOT speak it, and it stays pending for retry.
+        brain.timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time() - 5.0, tid))
+        brain.timers._db.commit()
+        await brain.timers._try_fire(tid)
+        assert ha_called == []
+        row = brain.timers._db.execute("SELECT fired, attempts FROM timers WHERE id = ?", (tid,)).fetchone()
+        assert row is not None and row[0] == 0 and row[1] == 1
+
+        # Reconnect within retry budget: overdue timer rings on the flat's device immediately.
+        async with _WSSession(app) as ws_apt2:
+            assert (await _hello_in_house(ws_apt2, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
+            await _identify(ws_apt2, P1_APT)
+            note = await ws_apt2.until("notify")
+            assert any(isinstance(x, dict) and x.get("type") == "notify" and "tea" in str(x.get("text", "")).lower() for x in note)
+        assert ha_called == []
+
+    asyncio.run(case())
+
+
+def test_mutants_playing_at_home_stop_plays_here_wake_and_any_playing(tmp_path: Path) -> None:
+    app, brain, _llm, home_ha, cabin_ha = _make_multi_place_app(tmp_path)
+    home_ha.media_states["media_player.home_kitchen"] = {
+        "state": "playing",
+        "attributes": {"media_title": "Home Song", "volume_level": 0.6, "is_volume_muted": False},
+    }
+    cabin_ha.media_states["media_player.cabin_kitchen"] = {"state": "idle", "attributes": {}}
+    # Mark home's kitchen speaker as actively playing music started by this core, as MediaTool.play does.
+    home_quieter_init = brain._places["home"].quieter
+    assert home_quieter_init is not None
+    home_quieter_init._plays.add("media_player.home_kitchen")
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_home, _WSSession(app) as ws_cabin, _WSSession(app) as ws_apt:
+            assert (await _hello_in_house(ws_home, "home-gw", "home-tok", room="kitchen"))["type"] == "hello.ok"
+            assert (await _hello_in_house(ws_cabin, "cabin-gw", "cabin-tok", room="kitchen"))["type"] == "hello.ok"
+            assert (await _hello_in_house(ws_apt, "apt-gw", "apt-tok", room="kitchen"))["type"] == "hello.ok"
+            await _identify(ws_home, P1_HOME)
+            await _identify(ws_cabin, P1_CABIN)
+            await _identify(ws_apt, P1_APT)
+
+            # any_playing_for is scoped to each device's place.
+            home_dev = brain._records["home-gw"].to_web_device()
+            cabin_dev = brain._records["cabin-gw"].to_web_device()
+            apt_dev = brain._records["apt-gw"].to_web_device()
+            assert await brain.any_playing_for(home_dev, ["media_player.home_kitchen"]) is True
+            assert await brain.any_playing_for(cabin_dev, ["media_player.home_kitchen"]) is False
+            assert await brain.any_playing_for(apt_dev, ["media_player.home_kitchen"]) is None
+
+            # _plays_here is True only at home's kitchen, never at cabin's or apartment's kitchen.
+            by_dev = {s.device_id: s for s in brain._sessions.values()}
+            assert brain._plays_here(by_dev["home-gw"]) is True
+            assert brain._plays_here(by_dev["cabin-gw"]) is False
+            assert brain._plays_here(by_dev["apt-gw"]) is False
+
+            # Bare stop/pause and wake word at cabin's kitchen (same room name!) send NOTHING to home
+            # and never touch home's quieter.
+            home_quieter = brain._places["home"].quieter
+            assert home_quieter is not None
+            home_q_calls: list[str] = []
+            orig_turn = home_quieter.turn
+            orig_listen = home_quieter.start_listening
+            orig_end = home_quieter.end_listening
+            home_quieter.turn = lambda *a, **kw: (home_q_calls.append("turn"), orig_turn(*a, **kw))[1]  # type: ignore[method-assign]
+            home_quieter.start_listening = lambda *a, **kw: (home_q_calls.append("listen"), orig_listen(*a, **kw))[1]  # type: ignore[method-assign]
+            home_quieter.end_listening = lambda *a, **kw: (home_q_calls.append("end"), orig_end(*a, **kw))[1]  # type: ignore[method-assign]
+            home_ha.posts.clear()
+            await ws_cabin.send({"type": "listen.start", "source": "wake"})
+            await _send_turn(ws_cabin, "cs1", "stop", account=P1_CABIN, turn_source="wake")
+            await _send_turn(ws_cabin, "cs2", "pause", account=P1_CABIN, turn_source="wake")
+            await ws_cabin.send({"type": "listen.end"})
+            await _send_turn(ws_apt, "as1", "stop", account=P1_APT, turn_source="wake")
+            await asyncio.sleep(0.05)
+            assert home_ha.posts == [], f"other place touched home speaker: {home_ha.posts}"
+            assert home_q_calls == [], f"other place touched home quieter: {home_q_calls}"
+
+            # Bare stop at home's kitchen DOES stop home's speaker.
+            await _send_turn(ws_home, "hs1", "stop", account=P1_HOME, turn_source="wake")
+            assert any("media_stop" in p[0] or "media_pause" in p[0] for p in home_ha.posts), f"home stop failed: {home_ha.posts}"
+
+    asyncio.run(case())
+
+
+def test_mutants_policy_place_fact_and_announce_isolation_and_quiet_hours(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, brain, _llm, _h, _c = _make_multi_place_app(tmp_path, skills=SkillRegistry((ANNOUNCE_SKILL,)))
+    brain._places["home"] = replace(brain._places["home"], timezone="Pacific/Pago_Pago")
+    brain._places["cabin"] = replace(brain._places["cabin"], timezone="Pacific/Kiritimati")
+
+    seen_places: list[str] = []
+    seen_announce_hours: list[tuple[str, int]] = []
+    real_decide = brain._policy.decide
+
+    def spy_decide(name: str, facts: Any) -> Any:
+        if name == "turn_access":
+            seen_places.append(facts.place)
+        elif name == "announce":
+            seen_announce_hours.append((current_place[0], facts.hour))
+        return real_decide(name, facts)
+
+    current_place = [""]
+    monkeypatch.setattr(brain._policy, "decide", spy_decide)
+
+    # Verify the announce host isolation directly (heard_in, own_places, known_connected_rooms).
+    from household.brain import _BrainAnnounceHost
+
+    async def case() -> None:
+        async with _WSSession(app) as ws_home, _WSSession(app) as ws_cabin:
+            assert (await _hello_in_house(ws_home, "home-gw", "home-tok", room="sunroom"))["type"] == "hello.ok"
+            assert (await _hello_in_house(ws_cabin, "cabin-gw", "cabin-tok", room="kitchen"))["type"] == "hello.ok"
+            await _identify(ws_home, P1_HOME)
+            await _identify(ws_cabin, P1_CABIN)
+
+            # Real turns pass their own place to turn_access policy.
+            seen_places.clear()
+            await _send_turn(ws_cabin, "pc1", "hello", account=P1_CABIN)
+            assert seen_places and all(p == "cabin" for p in seen_places)
+
+            # _gateway_owner and on_connect also pass place.
+            seen_places.clear()
+            cabin_state = next(s for s in brain._sessions.values() if s.device_id == "cabin-gw")
+            cabin_dev = brain._records["cabin-gw"].to_web_device()
+            brain._gateway_owner(cabin_dev, cabin_state, P1_CABIN)
+            assert seen_places == ["cabin"]
+
+            # Person recognized at home's sunroom is NOT heard_in / own_places / known_connected_rooms from cabin.
+            home_conn = next(s.conn for s in brain._sessions.values() if s.device_id == "home-gw")
+            brain._note_heard("person one", "home-gw", home_conn)
+            accounts_on = {d: frozenset(a.person.strip().lower() for a in r.attested_accounts.values()) for d, r in brain._records.items() if r.gateway}
+            def mk_host(dev_id: str, pn: str) -> _BrainAnnounceHost:
+                return _BrainAnnounceHost(
+                    _scheduler=brain._sched, _policy=brain._policy, _limiter=brain._announce_limiter,
+                    asking_device_id=dev_id, _asker_owner="person one", asking_room="kitchen",
+                    speaker_profile="adult", speaker_guest=False, speaker_lowered=False, speaker_voice_known=True,
+                    sender_name="Person One", rate_key="person one", perhaps_the_tv=False, private_turn=False,
+                    room_aliases={}, child_people=frozenset(), _heard_in=brain._heard_in, _accounts_on=accounts_on,
+                    _same_place=lambda did, p=pn: brain._place_for(did).name == p, _tz_name=brain._places[pn].timezone,
+                )
+            home_host = mk_host("home-gw", "home")
+            cabin_host = mk_host("cabin-gw", "cabin")
+            assert home_host.heard_in("person one") == ("home-gw", "sunroom")
+            assert cabin_host.heard_in("person one") is None
+            home_people = accounts_on["home-gw"]
+            assert ("home-gw", "sunroom") in home_host.own_places(home_people)
+            assert ("home-gw", "sunroom") not in cabin_host.own_places(home_people)
+            assert "sunroom" in home_host.known_connected_rooms()
+            assert "sunroom" not in cabin_host.known_connected_rooms()
+
+            # Quiet hours by place's own timezone through real announcement turns.
+            current_place[0] = "home"
+            await _send_turn(ws_home, "an1", "tell everybody dinner is ready", account=P1_HOME)
+            current_place[0] = "cabin"
+            await _send_turn(ws_cabin, "an2", "tell everybody coffee is ready", account=P1_CABIN)
+
+            home_hours = [h for p, h in seen_announce_hours if p == "home"]
+            cabin_hours = [h for p, h in seen_announce_hours if p == "cabin"]
+            assert home_hours and cabin_hours
+            assert set(home_hours) <= {datetime.datetime.now(ZoneInfo("Pacific/Pago_Pago")).hour, (datetime.datetime.now(ZoneInfo("Pacific/Pago_Pago")).hour - 1) % 24}
+            assert set(cabin_hours) <= {datetime.datetime.now(ZoneInfo("Pacific/Kiritimati")).hour, (datetime.datetime.now(ZoneInfo("Pacific/Kiritimati")).hour - 1) % 24}
+
+    asyncio.run(case())
+

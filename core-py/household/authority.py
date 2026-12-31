@@ -31,7 +31,7 @@ from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
 from household.confirm import assumed_refusal
 
-from household.mcp_config import McpServerConfig, McpToolConfig, Who
+from household.mcp_config import DEFAULT_PLACE, McpServerConfig, McpToolConfig, Who
 from household.skill_spec import FALLBACK_SPOKEN, Skill, SkillRegistry, SkillResult, SkillStatus, safe_speak
 
 log = logging.getLogger(__name__)
@@ -252,11 +252,14 @@ def may_set_listening(decision: TurnDecision) -> bool:
             and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
 
 
-def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision) -> str | None:
+def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision, place: str = DEFAULT_PLACE) -> str | None:
     """Why this turn may not use this tool of an MCP server; None: it may. Asked when offering AND when dispatching.
 
-    The core cannot see what a server keeps, so a private turn uses none. The config says who may use a tool, and the turn's own
-    limits still hold: nothing of a child leaves the house, a teen has no egress, and only who may control devices changes things."""
+    The core cannot see what a server keeps, so a private turn uses none. The config says who may use a tool and at which
+    places, and the turn's own limits still hold: nothing of a child leaves the house, a teen has no egress, and only who
+    may control devices changes things."""
+    if place not in server.places:
+        return "refused: this tool is not available at this place"
     if decision.private_turn:
         return "refused: tools of other programs are not available on a private or off-the-record turn"
     if decision.guest or decision.person is None or decision.lowered:
@@ -369,11 +372,12 @@ def offered_tools(
         out.append(_ListeningOffer())
     if has_home and media is not None and not decision.private_turn and decision.allows(cap_for_tool(MEDIA_TOOL)):
         out.append(_MediaOffer(media))
+    # Tools that belong to no home (cooking, web lookup) are offered at every place.
     if recipes is not None and not decision.holds_private and not decision.child and decision.allows(cap_for_tool(RECIPE_TOOL)):
         out.append(_RecipeOffer(recipes))
     if mcp is not None:
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
-        out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision) is None]
+        out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
         out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
     return out
@@ -584,7 +588,7 @@ def _checked_dispatch(
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
     if mcp is not None and (spec := mcp.spec(name)) is not None:
-        if (refusal := mcp_refusal(*spec, decision=decision)) is not None:
+        if (refusal := mcp_refusal(*spec, decision=decision, place=mcp.place)) is not None:
             return refusal
         if not still_valid():
             return "refused: speaker identity was withdrawn"

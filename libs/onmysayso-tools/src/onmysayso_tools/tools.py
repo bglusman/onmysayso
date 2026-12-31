@@ -35,11 +35,10 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
-from zoneinfo import ZoneInfo
 
+from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.ha import AllowlistError, check_readable, safe_reason
 from onmysayso_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
@@ -279,7 +278,6 @@ def _weather_setting(assistant: Any) -> tuple[bool, str, Any, bool]:
 
 
 def _weather(c: ToolContext, a: dict[str, Any]) -> str:
-    from onmysayso_tools.alarm_time import resolve_tz
     from onmysayso_tools.ha import WEATHER_ENTITY, HaError
     from onmysayso_tools.weather_skill import (
         NO_PLACE_MESSAGE, OPEN_METEO_TIMEOUT_S, PRIVATE_WEATHER_MESSAGE, SET_PLACE_MESSAGE, WEATHER_OFF_MESSAGE,
@@ -304,8 +302,8 @@ def _weather(c: ToolContext, a: dict[str, Any]) -> str:
         if source == "auto" and place_cfg is not None and not c.private
         else until
     )
-    tz_name = getattr(getattr(c.assistant, "timers", None), "tz_name", None)
-    now = datetime.now(resolve_tz(tz_name))
+    tz_name = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
+    now = now_in_zone(tz_name)
     can_web = not c.private and not c.child
 
     def answer_open_meteo(*, ha_failed: bool = False) -> str:
@@ -624,7 +622,8 @@ def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
     hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest), scope=scope, limit=5)
     if not hits:
         return "Nothing relevant found in memory."
-    return json.dumps([{"kind": e.kind, "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.ts)),
+    tz_name = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
+    return json.dumps([{"kind": e.kind, "when": now_in_zone(tz_name, e.ts).strftime("%Y-%m-%d %H:%M"),
                         "text": e.text[:400]} for e in hits])
 
 
@@ -639,10 +638,8 @@ def _forget(c: ToolContext, a: dict[str, Any]) -> str:
 
 
 def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
-    tz = getattr(c.assistant, "timezone", None)
-    if tz:
-        return datetime.now(ZoneInfo(tz)).strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
-    return time.strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
+    tz = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
+    return now_in_zone(tz).strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")
 
 
 TOOLS: list[Tool] = [

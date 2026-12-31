@@ -1204,8 +1204,11 @@ def _parse_mcp_users(raw: Any, *, name: str, known: set[str]) -> Users:
     return Users(Who.NAMED, frozenset(raw))
 
 
-def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpServerConfig:
-    raw = _keys(raw, {"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools"}, name="mcp server")
+_DEVICE_KEYS = frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place"})
+
+
+def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str], places: Mapping[str, PlaceConfig]) -> McpServerConfig:
+    raw = _keys(raw, {"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools", "places"}, name="mcp server")
     server = raw.get("name")
     if not isinstance(server, str) or not re.fullmatch(r"[a-z][a-z0-9]*(_[a-z0-9]+)*", server) or len(server) > 24:
         raise ValueError("an mcp server's name must be lowercase words joined by single underscores, at most 24 characters")
@@ -1261,17 +1264,30 @@ def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str]) 
         tools.append(McpToolConfig(name=tool, offered_as=offered_as, changes=changes, ask_first=_bool(settings, "ask_first", True, name=where),
                                    users=_parse_mcp_users(settings.get("who", raw.get("who", Who.ADULTS.value)), name=where, known=known),
                                    description=description.strip()))
+    raw_places = raw.get("places")
+    place_choices = ", ".join(sorted(places))
+    if raw_places is None:
+        if DEFAULT_PLACE not in places and len(places) > 1:
+            raise ValueError(f"{name}.places must be set when places has multiple entries and none is {DEFAULT_PLACE!r} (choose from: {place_choices})")
+        server_places = frozenset({DEFAULT_PLACE})
+    else:
+        if not isinstance(raw_places, list) or not raw_places or not all(isinstance(p, str) and p.strip() for p in raw_places):
+            raise ValueError(f"{name}.places must be a non-empty list of place names")
+        server_places = frozenset(p.strip() for p in raw_places)
+        if unknown_p := sorted(server_places - set(places)):
+            raise ValueError(f"{name}.places names unknown place(s) {unknown_p}; choose from: {place_choices}")
     return McpServerConfig(name=server, tools=tuple(tools), command=tuple(command or ()), env=env, url=url or "", token=token, outside=outside,
-                           timeout_s=_positive_float(raw.get("timeout_s", DEFAULT_TIMEOUT_S), f"{name}.timeout_s"))
+                           timeout_s=_positive_float(raw.get("timeout_s", DEFAULT_TIMEOUT_S), f"{name}.timeout_s"),
+                           places=server_places)
 
 
-def _parse_mcp(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpConfig | None:
+def _parse_mcp(raw: Any, *, known: set[str], environ: Mapping[str, str], places: Mapping[str, PlaceConfig]) -> McpConfig | None:
     if raw is None:
         return None
     raw = _keys(raw, {"servers", "max_tools"}, name="mcp")
     if not isinstance(raw.get("servers"), list):
         raise ValueError("mcp.servers must be a list")
-    servers = tuple(_parse_mcp_server(s, known=known, environ=environ) for s in raw["servers"])
+    servers = tuple(_parse_mcp_server(s, known=known, environ=environ, places=places) for s in raw["servers"])
     if len({s.name for s in servers}) != len(servers):
         raise ValueError("mcp.servers: two servers have the same name")
     names = [t.offered_as for s in servers for t in s.tools]
@@ -1370,15 +1386,15 @@ def parse_config(
             raise ValueError("use places or top-level ha/speakers/forecast/timezone, not both.")
         places = _parse_places(raw["places"], environ=env)
         hp = places.get(DEFAULT_PLACE)
-        ha, media, weather, timezone = (
+        ha, speakers, forecast, timezone = (
             (hp.ha, hp.media, hp.weather, hp.timezone) if hp is not None else (None, None, WeatherConfig(), None)
         )
     else:
         ha = _parse_ha(raw.get("ha"), environ=env)
-        media = _parse_media(raw.get(_SPEAKERS_KEY), environ=env)
-        weather = _parse_weather(raw.get(_FORECAST_KEY))
+        speakers = _parse_media(raw.get("media"), environ=env)
+        forecast = _parse_weather(raw.get("weather"))
         timezone = _parse_tz(raw.get("timezone"))
-        places = {DEFAULT_PLACE: PlaceConfig(DEFAULT_PLACE, ha, media, weather, timezone)}
+        places = {DEFAULT_PLACE: PlaceConfig(DEFAULT_PLACE, ha, speakers, forecast, timezone)}
     decisions = _parse_decisions(raw.get("decisions"), environ=env)
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
@@ -1404,6 +1420,8 @@ def parse_config(
         if not isinstance(entry, dict):
             raise ValueError("each device entry must be an object")
         dev_id = str(entry.get("device_id") or "").strip()
+        if extra := sorted(set(entry) - _DEVICE_KEYS):
+            raise ValueError(f"device {dev_id!r}: unknown key(s) {extra}; valid keys are {sorted(_DEVICE_KEYS)}")
         if dev_id in seen_ids:
             raise ValueError(f"duplicate device_id: {dev_id!r}")
         seen_ids.add(dev_id)
@@ -1421,12 +1439,15 @@ def parse_config(
             if "attested_accounts" in entry and entry["attested_accounts"] is not None:
                 raise ValueError(f"non-gateway device {dev_id!r} must not set attested_accounts")
             attested = {}
-        place_raw = entry.get("place", DEFAULT_PLACE)
+        place_choices = ", ".join(sorted(places))
+        if has_places and "place" not in entry:
+            raise ValueError(f"device {dev_id!r}: missing place; choose one of: {place_choices}")
+        place_raw = entry.get("place") if has_places else entry.get("place", DEFAULT_PLACE)
         if not isinstance(place_raw, str) or not place_raw.strip():
-            raise ValueError(f"device {dev_id!r}: place must be a non-empty place name")
+            raise ValueError(f"device {dev_id!r}: place must be a non-empty place name (choose one of: {place_choices})")
         place_name = place_raw.strip()
         if place_name not in places:
-            raise ValueError(f"device {dev_id!r} names unknown place {place_name!r}.")
+            raise ValueError(f"device {dev_id!r} names unknown place {place_name!r}; choose one of: {place_choices}")
         devices.append(DeviceRecord(
             device_id=dev_id,
             token_sha256=_parse_sha256_hex(entry.get("token_sha256", "")),
@@ -1445,7 +1466,7 @@ def parse_config(
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
-    mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env)
+    mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
     hosted_raw = raw.get("hosted")
@@ -1485,9 +1506,9 @@ def parse_config(
         announce=announce,
         books=books,
         programs=programs,
-        media=media,
+        media=speakers,
         recipes=recipes,
-        weather=weather,
+        weather=forecast,
         mcp=mcp,
         wait_line_after_s=wait_line_after_s,
         language=language,

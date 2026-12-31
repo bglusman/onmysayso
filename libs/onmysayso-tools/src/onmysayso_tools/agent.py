@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
+from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.tools import ToolContext, dispatch, offered
 
 log = logging.getLogger(__name__)
@@ -296,7 +297,8 @@ class Agent:
 
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
         """``hosted``: this prompt may be sent to a hosted model (the default: leave out what must stay in the house)."""
-        parts = [AGENT_SYSTEM, time.strftime("Now: %A %B %-d %Y, %-I:%M %p.")]
+        tz = getattr(self.assistant, "timezone", None) or getattr(getattr(self.assistant, "timers", None), "tz_name", None)
+        parts = [AGENT_SYSTEM, now_in_zone(tz).strftime("Now: %A %B %-d %Y, %-I:%M %p.")]
         voice = getattr(self.assistant, "speaker_voice", None)
         if not viewer.guest and not hosted:  # the member's name tells the local model who is asking; it never leaves the house
             parts.append(f"Current user identity from the access policy: {viewer.profile}. {speaker_note(voice, names=True)}")
@@ -319,7 +321,7 @@ class Agent:
         if hits:
             # Dated: "I set the light to 10 percent" from this morning was taken for how it is now.
             parts.append("Possibly relevant from earlier conversations, true when said and maybe not now: " + " | ".join(
-                f"({time.strftime('%A %B %-d, %-I:%M %p', time.localtime(h.ts))}) {h.text[:200]}" for h in hits))
+                f"({now_in_zone(tz, h.ts).strftime('%A %B %-d, %-I:%M %p')}) {h.text[:200]}" for h in hits))
         return "\n\n".join(parts)
 
     def run(self, command: str, private: bool, t: Any, no_store: bool = False,

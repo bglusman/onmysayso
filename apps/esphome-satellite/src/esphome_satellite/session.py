@@ -31,7 +31,7 @@ from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
 from onmysayso_client.people import build_people_wiring
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
-HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
+HEARTBEAT_S, RECONNECT_S, PLACE_REFUSED_RETRY_S, PRUNE_S = 20.0, 10.0, 3600.0, 3600.0
 log = logging.getLogger(__name__)
 
 
@@ -229,7 +229,7 @@ class Session:
             if shown != self.core_problem:
                 self.core_problem = shown
                 self._on_change()
-            await asyncio.sleep(RECONNECT_S)
+            await asyncio.sleep(PLACE_REFUSED_RETRY_S if problem and problem.startswith("core refused:") else RECONNECT_S)
 
     def _transition_mode(self, mode: str) -> tuple[str, str] | None:
         if mode == self._last_mode:

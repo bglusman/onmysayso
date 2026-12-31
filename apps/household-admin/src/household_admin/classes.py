@@ -168,7 +168,7 @@ HOUSEHOLD: dict[str, Kind] = {
     **{f"policy.decisions.{name}.{part}": more(always, owner=True, told=True) for name in OWNERS for part in ("engine", "file", "delegates")},
     "policy.decisions.*.engine": more(always, told=True), "policy.decisions.*.file": more(always, told=True), "policy.decisions.*.delegates": more(always, told=True),
     "mcp": N, "mcp.max_tools": N, "mcp.servers": N,
-    **{f"mcp.servers.*.{part}": more(always, owner=True, told=True) for part in ("name", "url", "token_env", "command", "outside", "who", "tools", "tools.*", "tools.*.changes", "tools.*.ask_first", "tools.*.who", "tools.*.description",
+    **{f"mcp.servers.*.{part}": more(always, owner=True, told=True) for part in ("name", "url", "token_env", "command", "outside", "who", "places", "tools", "tools.*", "tools.*.changes", "tools.*.ask_first", "tools.*.who", "tools.*.description",
                                                                               "env", "env.*", "env_from", "env_from.*")},
     "mcp.servers.*.timeout_s": N,
 }

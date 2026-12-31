@@ -1355,8 +1355,9 @@ class DeviceTimers:
 
     def copy_once(self, row: Mapping[str, object], due_epoch: float, *, wall_time: str) -> int:
         """The one day of a repeating entry that was moved."""
+        tz = str(row.get("tz") or "") or self.tz_name or ""
         return self._scheduler.set_entry(self._device_id, kind=str(row["kind"]), due_epoch=due_epoch, label=str(row["label"]), owner=str(row["owner"]), quiet=bool(row["quiet"]),
-                                         wall_time=wall_time, target_owner=str(row["target_owner"]), room=str(row["room"]))
+                                         wall_time=wall_time, target_owner=str(row["target_owner"]), room=str(row["room"]), tz=tz)
 
     def has_ringing(self) -> bool:
         return self._scheduler.is_ringing(self._device_id, owner=self._entries_owner, room=self._room)

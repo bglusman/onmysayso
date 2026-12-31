@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.logic import weather_say
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
@@ -1024,7 +1025,7 @@ def format_weather_answer(
     if day == "now":
         return _yes_or_no(question, measured, when="right now", units=units, now=True, source_name=source_name) if question else weather_say(dict(state))
 
-    clock = now if now is not None else dt.datetime.now().astimezone()
+    clock = now if now is not None else now_in_zone(None)
     fc = _Forecast(forecast, clock)
     temp_now = _num(measured, "temperature")
     only_now = (

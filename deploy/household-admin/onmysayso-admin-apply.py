@@ -55,13 +55,15 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 PathKey = tuple[str | int, ...]
 KNOWN_KEYS: dict[str, frozenset[str]] = {
     "": frozenset({
-        "version", "state_dir", "turn_deadline_s", "time_scale", "devices", "llm", "hosted", "ha",
+        "version", "state_dir", "turn_deadline_s", "time_scale", "devices", "llm", "hosted", "ha", "places",
         "gateway", "memory", "announce", "programs", "language", "people", "questions_judge",
         "questions_stop", "questions_allow_children", "decisions", "policy", "debug", "gathering",
         "media", "books", "recipes", "weather", "mcp", "wait_line_after_s", "timezone",
     }),
-    "devices.*": frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts"}),
+    "devices.*": frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place"}),
     "devices.*.attested_accounts.*": frozenset({"person", "ceiling", "caps"}),
+    "places.*": frozenset({"ha", "media", "weather", "timezone", "until"}),
+    "places.*.ha": frozenset({"url", "token", "token_env", "dry_run", "via_curl", "home_tool", "home_refresh_s"}),
     "gateway": frozenset({"attested_adult_caps", "demote_below", "demote_after_consecutive", "demote_hard_below", "identify_min_score"}),
     "memory": frozenset({"zones_path", "people_path", "allow_honcho"}),
     "announce": frozenset({"mode", "notify", "tts_engine", "media_player", "when_busy", "media_interrupt", "late_after_s", "room_aliases"}),
@@ -90,7 +92,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
     "policy.decisions.*": frozenset({"engine", "file", "delegates"}),
     "people.*": frozenset({"style", "ask_first", "memory"}),
     "mcp": frozenset({"servers", "max_tools"}),
-    "mcp.servers.*": frozenset({"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools"}),
+    "mcp.servers.*": frozenset({"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools", "places"}),
     "mcp.servers.*.tools.*": frozenset({"changes", "ask_first", "who", "description"}),
 }
 LAST_TOP = frozenset({"devices", "books", "llm", "hosted", "ha", "policy", "gateway"})

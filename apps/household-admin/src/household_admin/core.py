@@ -6,7 +6,6 @@ knows nothing of this app.
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 from pathlib import Path
@@ -41,10 +40,6 @@ def at_home(url: str) -> bool:
         return False
     return bool(name) and (name.endswith(".invalid") or on_house_network(url))
 
-
-# A trial start says the same things as a real one; its warnings would only confuse whoever reads this app's own log.
-logging.getLogger("household").setLevel(logging.ERROR)
-logging.getLogger("core_py").setLevel(logging.ERROR)
 
 __all__ = [
     "CORE_PY", "REQUEST_LOG_DIR", "HouseholdBrain", "HouseholdConfig", "ListeningRequest", "PolicyDispatcher", "PolicySpec",

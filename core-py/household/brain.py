@@ -31,7 +31,6 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
 from onmysayso_memory.people import PersonId, Roster, load_people_config
@@ -42,10 +41,9 @@ from onmysayso_programs.schema import PROGRAM_TOOL
 from onmysayso_programs.types import ClockFn, ProgramLimits, WaitFn
 from onmysayso_protocol import messages as m
 from onmysayso_tools.agent import FILLERS, Agent
-from onmysayso_tools.alarm_time import resolve_tz
 from onmysayso_tools.announce import Announcer
 from onmysayso_tools.alarm_skills import ALARM_STOP_DECISION, AlarmStopFacts, handle_ringing
-from onmysayso_tools.alarm_time import local_zone_name
+from onmysayso_tools.alarm_time import local_zone_name, now_in_zone
 from onmysayso_tools.announce_skill import (
     ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts, AnnounceOutcome, AnnounceRateLimiter, normalize_room,
 )
@@ -175,9 +173,7 @@ class Place:
     def expired(self, today: _dt.date | None = None) -> bool:
         if self.until is None:
             return False
-        now_date = today if today is not None else (
-            _dt.datetime.now(ZoneInfo(self.timezone)).date() if self.timezone else _dt.date.today()
-        )
+        now_date = today if today is not None else now_in_zone(self.timezone).date()
         return now_date > self.until
 
 
@@ -243,7 +239,7 @@ class _BrainAnnounceHost:
         return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner)
 
     def now(self) -> datetime:
-        return datetime.now(resolve_tz(self._tz_name or self._scheduler.tz_name))  # quiet hours are those of the place, not of the host
+        return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
 
 
 class _AssistantAdapter:
@@ -943,7 +939,7 @@ class HouseholdAgent(Agent):
                 try:
                     reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
                                        no_voice_for=no_voice_for,
-                                       may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
+                                       may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in, place=mcp.place) is None)
                 finally:
                     on_tool(False)
                 if reply is not None:
@@ -1023,12 +1019,6 @@ class HouseholdAgent(Agent):
                     yield open_reply
                     return
 
-            if not has_home and not busy and asks_home_control(command):
-                if _offer_store is not None and _offer_key is not None:
-                    _offer_store.clear(_offer_key)
-                turn_log.route["tools"] = []
-                yield NO_HOME_REPLY
-                return
             switch_out: list[tuple[dict[str, Any], str]] = []
             if switch is not None:
                 def switch_call(a: dict[str, Any]) -> str:
@@ -1207,6 +1197,14 @@ class HouseholdAgent(Agent):
                 pending_route.abort()
             if not decision.perhaps_the_tv and _pending_before is not None and _offer_store is not None and _offer_key is not None and _offer_store.peek(_offer_key) is _pending_before:
                 _offer_store.clear(_offer_key)
+        # Whole-sentence bare home-control commands run after skills and the router, so other skills
+        # mentioning devices are handled first.
+        if not has_home and not busy and asks_home_control(command):
+            if _offer_store is not None and _offer_key is not None:
+                _offer_store.clear(_offer_key)
+            turn_log.route["tools"] = []
+            yield NO_HOME_REPLY
+            return
         if (game is not None and "questions_game" in names and still_valid() and not socratic_starting
                 and (socratic is None or not socratic.active or explicit_game)):
             invited = is_invitation(command) and game.may_invite()  # starts a new game: the old one's notice is moot
@@ -2719,6 +2717,9 @@ class HouseholdBrain:
         mem_person: PersonId | None = None
 
         place = self._place_for(device.device_id)
+        if (refusal := self.refuse_connect(device)) is not None:
+            yield refusal
+            return
         if rec is not None and rec.gateway:
             assert state.gateway is not None
             if not state.gateway.has_turn(turn_id):
@@ -2941,7 +2942,7 @@ class HouseholdBrain:
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
-                           busy=lambda: forgetting.has_line) if self._mcp is not None else None
+                           busy=lambda: forgetting.has_line, place=place.name) if self._mcp is not None else None
         # Only a voice room that says how it listens has a mode to change, and only an identified adult may ask.
         listening_request = (ListeningRequest(current=listening_mode)
                              if rec is not None and rec.gateway and listening_mode is not None and may_set_listening(decision) else None)
@@ -3086,7 +3087,7 @@ class HouseholdBrain:
             def assistant_later() -> _AssistantAdapter:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
-                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet)
+                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, tz_name=place.timezone)
                 out.programs = out.questions = out.listening = out.forgetting = out.mcp = out.pending_before = out.pending_offer = None
                 out.room_blocked, out.seconds_left = set(), None
                 return out
