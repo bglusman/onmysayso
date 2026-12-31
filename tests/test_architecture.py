@@ -749,6 +749,45 @@ def test_the_recipe_tool_talks_to_exactly_one_reviewed_host_and_opens_no_connect
     assert egress_violations({**files, "recipes.py": files["recipes.py"] + "\nimport urllib.request\nurllib.request.urlopen('http://x')\n"})
 
 
+def open_meteo_violations(tools_src: str) -> list[str]:
+    bad: list[str] = []
+    fetch_fn = _func(tools_src, "_open_meteo_fetch")
+    fetch_called = _called(fetch_fn)
+    if "check_open_meteo_url" not in fetch_called:
+        bad.append("_open_meteo_fetch does not call check_open_meteo_url")
+    if "urlopen" in fetch_called:
+        bad.append("_open_meteo_fetch calls urlopen directly")
+    if "no_redirect_open" not in {getattr(n, "id", "") for n in ast.walk(fetch_fn)}:
+        bad.append("_open_meteo_fetch does not default to no_redirect_open")
+    weather_fn = _func(tools_src, "_weather")
+    answer_fn = next((n for n in ast.walk(weather_fn) if isinstance(n, ast.FunctionDef) and n.name == "answer_open_meteo"), None)
+    if answer_fn is None:
+        bad.append("_weather missing answer_open_meteo")
+    else:
+        body_attrs = {n.attr for n in ast.walk(answer_fn) if isinstance(n, ast.Attribute)}
+        if "private" not in body_attrs:
+            bad.append("answer_open_meteo does not check private before Open-Meteo egress")
+        if not any(isinstance(st, ast.If) and "private" in ast.unparse(st.test) for st in answer_fn.body):
+            bad.append("answer_open_meteo private guard is not a top-level statement")
+    return bad
+
+
+def test_open_meteo_talks_to_exactly_one_reviewed_host_and_enforces_checks():
+    sys.path.insert(0, str(ROOT / "libs" / "onmysayso-tools" / "src"))
+    from onmysayso_tools.weather_skill import OPEN_METEO_HOST, OPEN_METEO_PATH, OPEN_METEO_URL
+
+    assert OPEN_METEO_HOST == "api.open-meteo.com"
+    assert OPEN_METEO_PATH == "/v1/forecast"
+    assert OPEN_METEO_URL == "https://api.open-meteo.com/v1/forecast"
+    files = sources()
+    assert egress_violations(files) == []
+    assert egress_violations({**files, "weather_skill.py": files["weather_skill.py"] + "\nimport urllib.request\n"})
+    assert open_meteo_violations(files["tools.py"]) == []
+    assert open_meteo_violations(files["tools.py"].replace("check_open_meteo_url(url)", "pass", 1))
+    assert open_meteo_violations(files["tools.py"].replace("no_redirect_open if", "urllib.request.urlopen if", 1))
+    assert open_meteo_violations(files["tools.py"].replace("if c.private:", "if False:", 1))
+
+
 def test_a_media_write_needs_check_media_on_the_exact_path_before_it():
     base = sources()["ha.py"]
     assert ha_write_violations({**sources(), "ha.py": base}) == []  # media_call: check_media(path) then _req(path)

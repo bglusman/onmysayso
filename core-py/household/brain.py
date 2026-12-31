@@ -206,7 +206,7 @@ class _BrainAnnounceHost:
 
 
 class _AssistantAdapter:
-    """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools`` (``.timers``, ``.c.ha``, ``._weather``, ``.home``, ``.programs``)."""
+    """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools``."""
 
     def __init__(
         self,
@@ -303,7 +303,7 @@ class _AssistantAdapter:
             return f"error: could not read weather: {type(e).__name__}: {str(e)[:120]}"
 
 
-# What the model is told when programs can go on after a turn.
+# What the model is told when background work can continue after a turn.
 NO_EMPTY_PROMISES = ("Never say that you will do something later, or go on doing it, unless a tool call of this turn has set that up: "
                      "a timer only announces, run_program acts.")
 
@@ -1824,6 +1824,8 @@ class HouseholdBrain:
         self._router_smoke_tag = "router_none"
         self._init_skill_router(cfg, decision_client=decision_client, local_decision_client=local_decision_client)
         self._log_addressed_status(cfg)
+        if note := cfg.weather.startup_note(ha_ready=self._ha.has_token):
+            log.warning("%s", note) if cfg.weather.source == "open_meteo" else log.info("%s", note)
         self._gathering: GatheringService | None = None
         if cfg.gathering.enabled:
             self._gathering = GatheringService(
@@ -2863,7 +2865,8 @@ class HouseholdBrain:
             room=asking_room,
             announce_host=announce_host,
             skill_extra={"announce": {"room_aliases": self._room_aliases, "known_rooms": known_rooms, "known_people": known_people,
-                                      "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")}},
+                                      "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
+                         "weather": self._cfg.weather.as_dict()},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),

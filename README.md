@@ -45,6 +45,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
   - Optional `BRAVE_API_KEY` for web search (falls back to DuckDuckGo HTML if unset).
 - **Language & speech models (hosted or local)**:
   - **Core LLM (`llm` in `household.json`)**: Any OpenAI-compatible `/v1/chat/completions` endpoint. Local/private-network URLs (or endpoints with `"private_capable": true`) handle private turns and private memories. `deploy/llama-server` can install a small local CPU model (`Qwen3.5-0.8B`) for first tries.
+  - **Weather without Home Assistant**: set `"weather": {"place": {"name": "...", "latitude": ..., "longitude": ...}}` in `household.json`; only coordinates rounded to one decimal (~10 km), days and units go to Open-Meteo (never who asked or the words, and never on private turns; ordinary turns of children, guests and unknown voices may still get the weather). Weather data by [Open-Meteo.com](https://open-meteo.com/), CC BY 4.0.
   - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint (e.g., OpenCode Go) used only on non-private, non-guest, non-child turns.
   - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
 

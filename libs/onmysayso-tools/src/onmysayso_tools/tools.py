@@ -29,16 +29,17 @@ import re
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
 
-from onmysayso_tools.ha import AllowlistError, check_readable
+from onmysayso_tools.ha import AllowlistError, check_readable, safe_reason
 from onmysayso_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
@@ -166,33 +167,200 @@ def _ha_state(c: ToolContext, a: dict[str, Any]) -> str:
 WEATHER_WAIT_S = 2.5  # for all that Home Assistant is asked about the weather, when the turn does not say how long it has
 
 
+def _open_meteo_fetch(
+    url: str,
+    timeout: float,
+    opener: Callable[..., Any] | None = None,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    """GET the fixed Open-Meteo URL with no redirects, a byte cap and one overall deadline."""
+    from onmysayso_tools.ha import no_redirect_open
+    from onmysayso_tools.weather_skill import OPEN_METEO_MAX_BYTES, WeatherProviderError, check_open_meteo_url
+
+    check_open_meteo_url(url)
+    end = time.monotonic() + timeout if deadline is None else deadline
+    left = end - time.monotonic()
+    if left <= 0:
+        raise WeatherProviderError("Open-Meteo took too long to answer", timed_out=True)
+    call = no_redirect_open if opener is None or opener is urllib.request.urlopen else opener
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "onmysayso-weather/1"})
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        with call(req, timeout=left) as r:
+            status = getattr(r, "status", 200)
+            if isinstance(status, int) and status in (301, 302, 303, 307, 308):
+                raise WeatherProviderError("Open-Meteo tried to redirect the request")
+            fp = getattr(r, "fp", None)
+            raw_sock = getattr(getattr(fp, "raw", None), "_sock", None)
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise WeatherProviderError("Open-Meteo took too long to answer", timed_out=True)
+                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                    raw_sock.settimeout(max(0.05, left))
+                want = min(16_384, OPEN_METEO_MAX_BYTES + 1 - total)
+                if want <= 0:
+                    break
+                part = r.read(want)
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+                if total > OPEN_METEO_MAX_BYTES:
+                    raise WeatherProviderError("Open-Meteo returned a response that was too large")
+    except WeatherProviderError:
+        raise
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            raise WeatherProviderError("Open-Meteo tried to redirect the request") from e
+        raise WeatherProviderError("Open-Meteo refused the forecast request") from e
+    except TimeoutError as e:
+        raise WeatherProviderError("Open-Meteo took too long to answer", timed_out=True) from e
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            raise WeatherProviderError("Open-Meteo took too long to answer", timed_out=True) from e
+        raise WeatherProviderError("Open-Meteo could not be reached") from e
+    if time.monotonic() > end:
+        raise WeatherProviderError("Open-Meteo took too long to answer", timed_out=True)
+    return b"".join(chunks)
+
+
+def fetch_open_meteo(
+    place: Any,
+    *,
+    timeout: float,
+    opener: Callable[..., Any] | None = None,
+    cache: Any = None,
+    days: int = 7,
+    temperature_unit: str = "celsius",
+    wind_speed_unit: str = "kmh",
+    deadline: float | None = None,
+) -> Any:
+    """Fetch (or return cached) normalized Open-Meteo weather for ``place`` (rounded to 1 decimal)."""
+    from onmysayso_tools.weather_skill import (
+        DEFAULT_OPEN_METEO_CACHE, WeatherProviderError, build_open_meteo_url, parse_open_meteo_response,
+    )
+
+    store = DEFAULT_OPEN_METEO_CACHE if cache is None else cache
+    key = (place.rounded_latitude, place.rounded_longitude, days, temperature_unit, wind_speed_unit)
+    if (cached := store.get(key)) is not None:
+        return cached
+    url = build_open_meteo_url(place, days=days, temperature_unit=temperature_unit, wind_speed_unit=wind_speed_unit)
+    raw = _open_meteo_fetch(url, timeout, opener=opener, deadline=deadline)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise WeatherProviderError("Open-Meteo returned invalid JSON") from e
+    data = parse_open_meteo_response(payload, place_name=place.name)
+    store.put(key, data)
+    return data
+
+
+def _weather_setting(assistant: Any) -> tuple[bool, str, Any, bool]:
+    """Return ``(configured, source, WeatherPlace | None, imperial)`` from ``assistant.skill_extra['weather']``."""
+    from onmysayso_tools.weather_skill import WeatherPlace
+
+    extra = getattr(assistant, "skill_extra", None)
+    raw = extra.get("weather") if isinstance(extra, dict) else None
+    if not isinstance(raw, dict):
+        return False, "auto", None, False
+    source = str(raw.get("source") or "auto")
+    place_raw = raw.get("place")
+    if isinstance(place_raw, WeatherPlace):
+        place: WeatherPlace | None = place_raw
+    elif isinstance(place_raw, dict) and {"name", "latitude", "longitude"} <= set(place_raw):
+        place = WeatherPlace(str(place_raw["name"]), float(place_raw["latitude"]), float(place_raw["longitude"]))
+    else:
+        place = None
+    return True, source, place, raw.get("units") == "imperial"
+
+
 def _weather(c: ToolContext, a: dict[str, Any]) -> str:
-    ha = getattr(getattr(c.assistant, "c", None), "ha", None)
-    if ha is None or not any(a.get(k) for k in ("day", "place", "question")):
-        return c.assistant._weather()
     from onmysayso_tools.alarm_time import resolve_tz
     from onmysayso_tools.ha import WEATHER_ENTITY, HaError
-    from onmysayso_tools.weather_skill import NO_PLACE_MESSAGE, forecasts_needed, format_weather_answer
+    from onmysayso_tools.weather_skill import (
+        NO_PLACE_MESSAGE, OPEN_METEO_TIMEOUT_S, PRIVATE_WEATHER_MESSAGE, SET_PLACE_MESSAGE, WEATHER_OFF_MESSAGE,
+        WeatherProviderError, forecasts_needed, format_weather_answer, same_place,
+    )
+
+    configured, source, place_cfg, imperial = _weather_setting(c.assistant)
+    if source == "off":
+        return WEATHER_OFF_MESSAGE
+    ha = getattr(getattr(c.assistant, "c", None), "ha", None)
+    ha_ready = ha is not None and bool(getattr(ha, "has_token", True))
+    has_args = any(a.get(k) for k in ("day", "place", "question"))
+    if not configured and (ha is None or not has_args):
+        return c.assistant._weather()
 
     day, part, place, question = str(a.get("day") or "now").strip().lower(), str(a.get("part") or ""), str(a.get("place") or ""), str(a.get("question") or "")
     left: Callable[[], float] | None = getattr(c.assistant, "seconds_left", None)
-    until = time.monotonic() + (max(0.3, left() - 0.7) if left is not None else WEATHER_WAIT_S)  # the answer still has to be given
+    now_m = time.monotonic()
+    until = now_m + (max(0.3, left() - 0.7) if left is not None else WEATHER_WAIT_S)  # the answer still has to be given
+    ha_until = (
+        now_m + (until - now_m) * 0.6
+        if source == "auto" and place_cfg is not None and not c.private
+        else until
+    )
+    tz_name = getattr(getattr(c.assistant, "timers", None), "tz_name", None)
+    now = datetime.now(resolve_tz(tz_name))
+    can_web = not c.private and not c.child
+
+    def answer_open_meteo(*, ha_failed: bool = False) -> str:
+        if c.private:
+            return PRIVATE_WEATHER_MESSAGE
+        if place_cfg is None:
+            return SET_PLACE_MESSAGE
+        home = place_cfg.name
+        if place and not same_place(place, home):
+            return format_weather_answer({"state": "cloudy", "attributes": {"friendly_name": home}}, day=day, part=part, place=place,
+                                         question=question, home_place=home, now=now, can_web_search=can_web, source_name="Open-Meteo")
+        om_deadline = min(until, time.monotonic() + OPEN_METEO_TIMEOUT_S)
+        timeout = max(0.0, om_deadline - time.monotonic())
+        try:
+            data = fetch_open_meteo(place_cfg, timeout=timeout, opener=c.opener, deadline=om_deadline,
+                                    temperature_unit="fahrenheit" if imperial else "celsius", wind_speed_unit="mph" if imperial else "kmh")
+        except WeatherProviderError as e:
+            reason = safe_reason(e.reason) or "unknown error"
+            if ha_failed:
+                log.warning("Open-Meteo fallback failed after Home Assistant failure: %s", reason)
+                return "Neither Home Assistant nor Open-Meteo could give me the weather right now."
+            log.warning("Open-Meteo weather request failed: %s", reason)
+            return f"I can't get the weather: {reason}."
+        by_kind = {"daily": data.daily, "hourly": data.hourly}
+        return format_weather_answer(data.state, day=day, part=part, place=place, question=question, home_place=home, now=now,
+                                     forecast=lambda kind: by_kind.get(kind), can_web_search=can_web, source_name=data.source_name)
+
+    if source == "open_meteo":
+        return answer_open_meteo()
+    if source == "home_assistant" and not ha_ready:
+        return "Home Assistant isn't set up for the weather."
+    if source == "auto" and not ha_ready:
+        return answer_open_meteo()
+    if not has_args and (source == "home_assistant" or place_cfg is None):
+        return c.assistant._weather()
+    assert ha is not None
+
     pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="weather")
     asked: dict[str, Future[Any]] = {}
     late = False
+    forecast_failed = False
 
     def answer_to(what: str, call: Callable[..., Any], *args: str) -> Any:
         if what not in asked:
             asked[what] = pool.submit(call, *args)
-        return asked[what].result(timeout=max(0.0, until - time.monotonic()))
+        return asked[what].result(timeout=max(0.0, ha_until - time.monotonic()))
 
     def forecast(kind: str) -> list[dict[str, Any]] | None:
-        nonlocal late
+        nonlocal late, forecast_failed
         try:
             return answer_to(kind, ha.weather_forecast, WEATHER_ENTITY, kind)
         except TimeoutError:
             late = True
+            forecast_failed = True
         except HaError as e:  # an integration may offer only one of the two
+            forecast_failed = True
             log.info("no %s weather forecast: %s", kind, e.reason)
         return None
 
@@ -202,16 +370,25 @@ def _weather(c: ToolContext, a: dict[str, Any]) -> str:
         try:
             state = answer_to("state", ha.state, WEATHER_ENTITY)
         except TimeoutError:
-            return "Home Assistant took too long to tell me the weather."
+            return answer_open_meteo(ha_failed=True) if source == "auto" and place_cfg is not None else "Home Assistant took too long to tell me the weather."
         except HaError as e:
+            if source == "auto" and place_cfg is not None:
+                return answer_open_meteo(ha_failed=True)
             return NO_PLACE_MESSAGE if e.status == 404 else f"I can't look at the weather: {e.reason}."
-        now = datetime.now(resolve_tz(getattr(getattr(c.assistant, "timers", None), "tz_name", None)))
+
+        if (
+            not isinstance(state, Mapping)
+            or str(state.get("state") or "").strip().lower() in ("", "unknown", "unavailable")
+        ) and source == "auto" and place_cfg is not None:
+            return answer_open_meteo(ha_failed=True)
 
         def answer(**more: str) -> str:
             return format_weather_answer(state, day=day, part=part, place=place, question=question, now=now, forecast=forecast,
-                                         can_web_search=not c.private and not c.child, **more)
+                                         can_web_search=can_web, **more)
 
         said = answer()
+        if (late or forecast_failed) and source == "auto" and place_cfg is not None:
+            return answer_open_meteo(ha_failed=True)
         return answer(missing="Home Assistant took too long to give me the forecast for") if late else said
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -476,7 +653,9 @@ TOOLS: list[Tool] = [
          {"label": {"type": "string"}}, _cancel_timer, changes=True),
     Tool("office_light", "Turn the office light on or off. Other lights need home_assistant, if you have it.",
          {"on": {"type": "boolean"}}, _office_light, ("on",), changes=True),
-    Tool("weather", "Weather and forecast at home (supports day, place, umbrella or freeze questions).",
+    Tool("weather", "Weather and forecast at home (supports day, place, umbrella or freeze questions). "
+         "Uses Home Assistant when available; otherwise sends only rounded coordinates (~10 km), days and units "
+         "to api.open-meteo.com (never who asked or the words, and never on private turns).",
          {"day": {"type": "string"}, "place": {"type": "string"}, "question": {"type": "string"}}, _weather),
     Tool("ha_state", "Read-only state of one Home Assistant entity, e.g. sensor.office_temperature.",
          {"entity_id": {"type": "string"}}, _ha_state, ("entity_id",)),

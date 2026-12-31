@@ -91,6 +91,10 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
     add("shelf", "the ebook server", shelf.get("url"), "Which book is read, and how far", _keys(shelf))
     if _dict(media.get("music")).get("backend") == "spotify":
         add("music", "Spotify", "https://api.spotify.com", "What music people ask for", _keys(_dict(media.get("music"))))
+    weather = _dict(household.get("weather"))
+    if weather.get("source", "auto") in ("auto", "open_meteo") and isinstance(weather.get("place"), dict):
+        add("weather", "Open-Meteo (weather)", "https://api.open-meteo.com",
+            "Coordinates rounded to one decimal (about 10 km), forecast days and units (never who asked or the words)")
     servers = _dict(household.get("mcp")).get("servers")
     for s in servers if isinstance(servers, list) else ():
         s = _dict(s)

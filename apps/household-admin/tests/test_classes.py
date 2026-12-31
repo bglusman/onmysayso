@@ -29,11 +29,11 @@ ENDPOINTS = ("llm", "hosted", "decisions.local")
 # Each function of the core's parser that reads a part of the file, and where that part is.
 PARSERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("parse_config", "raw"): ("",), ("parse_config", "ha_raw"): ("ha",), ("parse_config", "entry"): ("devices.*",), ("_parse_decisions", "raw"): ("decisions",), ("_parse_debug", "raw"): ("debug",),
-    ("_parse_media", "raw"): ("media",), ("_parse_media", "music"): ("media.music",), ("_parse_media", "abs_raw"): ("media.audiobookshelf",), ("_parse_recipes", "raw"): ("recipes",), ("_load_config_json", "data"): ("",),
+    ("_parse_media", "raw"): ("media",), ("_parse_media", "music"): ("media.music",), ("_parse_media", "abs_raw"): ("media.audiobookshelf",), ("_parse_recipes", "raw"): ("recipes",), ("_parse_weather", "raw"): ("weather",), ("_parse_weather", "place_raw"): ("weather.place",), ("_load_config_json", "data"): ("",),
     ("_parse_policy", "raw"): ("policy",), ("_parse_policy", "entry"): ("policy.decisions.*",), ("_parse_endpoint", "raw"): ENDPOINTS, ("_parse_announce", "raw"): ("announce",), ("_parse_books", "raw"): ("books",), ("_parse_programs", "raw"): ("programs",), ("_parse_gathering", "raw"): ("gathering",),
     ("_parse_memory", "raw"): ("memory",), ("_parse_gateway", "raw"): ("gateway",), ("_parse_attested_accounts", "spec"): ("devices.*.attested_accounts.*",), ("_parse_mcp_server", "raw"): ("mcp.servers.*",),
     ("_parse_mcp_server", "settings"): ("mcp.servers.*.tools.*",), ("_parse_mcp", "raw"): ("mcp",), ("_parse_people", "spec"): ("people.*",)}
-SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media", "_BOOKS_KEYS": "books"}
+SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media", "_BOOKS_KEYS": "books", "_WEATHER_KEYS": "weather"}
 
 
 def read_keys(source: str) -> Iterator[tuple[str, str, str]]:
@@ -101,7 +101,7 @@ def test_the_list_names_no_setting_that_is_gone() -> None:
 
 def test_what_a_missing_setting_counts_as_is_what_the_parsers_take() -> None:
     """A wrong default would make a change look like less than it is."""
-    fields = {f"{section}.{f.name}": f.default for section, cls in (("decisions", core_config.DecisionsConfig), ("gateway", core_config.GatewayConfig), ("debug", core_config.DebugConfig), ("announce", core_config.CoreAnnounceConfig))
+    fields = {f"{section}.{f.name}": f.default for section, cls in (("decisions", core_config.DecisionsConfig), ("gateway", core_config.GatewayConfig), ("debug", core_config.DebugConfig), ("announce", core_config.CoreAnnounceConfig), ("weather", core_config.WeatherConfig))
               for f in dataclasses.fields(cls)}
     fields |= {"devices.*.default_mode": next(f.default for f in dataclasses.fields(core_config.DeviceRecord) if f.name == "default_mode")}
     checked = 0
@@ -119,7 +119,7 @@ def test_what_a_missing_setting_counts_as_is_what_the_parsers_take() -> None:
 
 ORDINARY: dict[str, tuple[Any, Any]] = {  # for settings whose direction is no number, yes or no: from, to
     "devices.*.default_mode": ("off_the_record", "normal"), "decisions.router": ("off", "gemini-decision-2"), "decisions.target_picker": ("exact", "model"), "decisions.addressed": ("on", "off"),
-    "announce.mode": ("ws_only", "ha_only"), "room.kind": ("shared", "private"), "people.sensitivity": ("strict", "relaxed"), "while_playing.behavior": ("careful", "off"),
+    "announce.mode": ("ws_only", "ha_only"), "weather.source": ("off", "open_meteo"), "room.kind": ("shared", "private"), "people.sensitivity": ("strict", "relaxed"), "while_playing.behavior": ("careful", "off"),
     "people.children": (["theo"], []), "people.private_phrases": (["between us"], []), "while_playing.sources": (["media_player.tv"], [])}
 
 

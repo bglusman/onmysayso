@@ -66,6 +66,9 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             outside=cfg.media.config.music_backend != "plex", why="To find the music.")
     if cfg.recipes is not None:
         way("Names of dishes", "themealdb.com, online", outside=True, why="To find the recipe.")
+    if cfg.weather.source in ("auto", "open_meteo") and cfg.weather.place is not None:
+        way("Coordinates rounded to one decimal (about 10 km), days and units", "api.open-meteo.com, online", outside=True,
+            why="Weather forecast without Home Assistant (or when it does not answer). Never sends who asked or the words, and is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather. Weather data by Open-Meteo.com (CC BY 4.0).")
     for server in cfg.mcp.servers if cfg.mcp else ():
         way(f"Questions for {server.name.replace('_', ' ')}", host_of(server.url) if server.url else "a program on the core's computer", outside=server.outside or bool(server.url and not at_home(server.url)), why="An add-on you allowed.")
 
