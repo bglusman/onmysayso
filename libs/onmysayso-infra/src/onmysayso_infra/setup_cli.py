@@ -163,7 +163,11 @@ def _context(a: argparse.Namespace, runner: ssh.Runner, *, need_plan: bool = Tru
     if a.setup_command != "plan" and a.needs_root and os.geteuid() != 0:
         raise SetupError("this changes the system, so it needs root. Run it again as:\n  " + _again(a, a.setup_command, site_path))
     state = ssh.state_dir(dict(os.environ), Path.home())
-    set_source_provider(lambda commit: ssh.git_archive(Path(a.repo) if getattr(a, "repo", None) else root, commit))
+    source_repo = Path(a.repo) if getattr(a, "repo", None) else root
+    set_source_provider(
+        lambda commit: ssh.git_archive(source_repo, commit),
+        date_fn=lambda commit: ssh.git_commit_date(source_repo, commit),
+    )
     target: LocalTarget | SshTarget
     if site.hosts[host].transport == "ssh":
         if a.destdir:

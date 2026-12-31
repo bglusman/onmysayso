@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from onmysayso_protocol import messages as m
+from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date, read_version
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.speakerid.picker import KnownBy
@@ -140,8 +141,11 @@ class _CoreClient:
         stream_player: StreamPlayer | None = None,
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
+        version: BuildVersion | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
+        self._version = version if version is not None else read_version()
+        self.core_version: BuildVersion | None = None
         self._stream_player = stream_player
         self._stream_url_play = stream_url_play
         self._stream_url_control = stream_url_control
@@ -255,7 +259,8 @@ class _CoreClient:
             caps = {"audio_out": audio_out} if audio_out else {}
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
-                            smoke=True if self._smoke else None, in_house=True if self._in_house else None)
+                            smoke=True if self._smoke else None, in_house=True if self._in_house else None,
+                            version=self._version)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -278,6 +283,15 @@ class _CoreClient:
             if data.get("type") != "hello.ok":
                 raise _CoreConnectionError("expected hello.ok")
 
+            raw_ver = data.get("version")
+            if isinstance(raw_ver, dict) and is_valid_commit(raw_ver.get("commit")):
+                ver_date = raw_ver.get("date")
+                self.core_version = BuildVersion(
+                    commit=raw_ver["commit"],
+                    date=ver_date if is_valid_date(ver_date) else None,
+                )
+            else:
+                self.core_version = None
             features = data.get("features")
             if not isinstance(features, list) or "speaker_attestation" not in features:
                 raise CoreProtocolError("core does not support speaker attestation (upgrade core-py)")
@@ -903,12 +917,15 @@ class CoreBrain:
         stream_sink: SampleSink | None = None,
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
+        version: BuildVersion | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
         ``in_house``: this device speaks in ``room``, a room of the house, so what is announced there may be said here.
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
+        self._version = version if version is not None else read_version()
+        self.core_version: BuildVersion | None = None
         self._records_all = records_all
         self._smoke, self._in_house = smoke, in_house
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
@@ -1024,6 +1041,7 @@ class CoreBrain:
                 stream_player=self._stream_player,
                 stream_url_play=self._stream_url_play,
                 stream_url_control=self._stream_url_control,
+                version=self._version,
             )
             self._clients[account_key] = client
 
@@ -1032,6 +1050,7 @@ class CoreBrain:
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.router_features = client.router_features
+                self.core_version = client.core_version
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink

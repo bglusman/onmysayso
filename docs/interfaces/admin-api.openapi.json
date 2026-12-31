@@ -6027,6 +6027,12 @@
                  "boolean",
                  "null"
                 ]
+               },
+               "version_state": {
+                "type": "string"
+               },
+               "version_says": {
+                "type": "string"
                }
               },
               "required": [
@@ -6049,7 +6055,9 @@
                "says",
                "playing",
                "last_seen",
-               "muted"
+               "muted",
+               "version_state",
+               "version_says"
               ],
               "additionalProperties": false
              },

@@ -20,6 +20,7 @@ from typing import Any
 
 from onmysayso_memory.memory import Privacy, most_restrictive
 from onmysayso_protocol import messages as m
+from onmysayso_protocol.version import BuildVersion, read_version
 from web_client import mock_brain
 from web_client.devices import Device, authenticate, mock_devices
 
@@ -70,6 +71,7 @@ class Config:
     clock: Callable[[], float] = time.monotonic
     transcriber: Callable[[int], str] = mock_brain.canned_transcript  # audio bytes -> final transcript
     brain: Any | None = None  # optional real brain hook; None keeps the canned mock behaviour
+    version: BuildVersion | None = field(default_factory=read_version)  # optional running commit/date sent in hello.ok
 
 
 class Bucket:
@@ -187,6 +189,7 @@ class Connection:
         self.smoke = False
         self.in_house = False  # a loudspeaker in ``room``, which is a room of the house
         self.watch: list[str] = []
+        self.version: BuildVersion | None = None
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -256,6 +259,7 @@ class Connection:
         self.smoke = bool(hello.smoke)
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
+        self.version = hello.version
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
@@ -268,7 +272,8 @@ class Connection:
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
-            if dev.gateway else None))
+            if dev.gateway else None,
+            version=self.cfg.version))
         if self.cfg.brain is not None:
             self._brain_connected = True
             if hasattr(self.cfg.brain, "on_connect"):

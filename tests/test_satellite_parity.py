@@ -241,6 +241,13 @@ PARITY: dict[str, dict[str, str]] = {
         "matrix_chat": "same Matrix room watcher as matrix_call",
         "web": "not a Matrix client",
     },
+    "version_handshake": {
+        "esphome": "yes",
+        "local": "yes",
+        "matrix_call": "yes",
+        "matrix_chat": "yes",
+        "web": "mock server: browser page does not use onmysayso-client and has no separate install version",
+    },
 }
 
 # Every VoiceCore.__init__ parameter and CoreBrain hook accounted for in PARITY (ratchet for new shared features).
@@ -1228,6 +1235,64 @@ def _prove_web_privacy(_mp: pytest.MonkeyPatch, _tp: Path) -> None:
 
 ProofFn = Callable[[pytest.MonkeyPatch, Path], None]
 
+def _prove_version_handshake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
+    """Every satellite using CoreBrain automatically carries a BuildVersion into hello."""
+    import onmysayso_client.core_brain as cb_mod
+    from onmysayso_protocol.version import BuildVersion
+
+    want = BuildVersion("abcdef1234", "2026-12-31")
+    monkeypatch.setattr(cb_mod, "read_version", lambda: want)
+    if sat == "esphome":
+        raw: dict[str, Any] = {
+            "device": {"host": "127.0.0.1", "wake_word": "okay_nabu"},
+            "room": {"name": "kitchen", "kind": "private", "account": RINA_ACCT},
+            "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "kitchen-voice", "token_env": "ESP_TOKEN"},
+            "stt": {"host": "127.0.0.1", "port": 1},
+            "tts": {"host": "127.0.0.1", "port": 2},
+        }
+        sess = EspSession(parse_esphome(raw), environ={"ESP_TOKEN": "tok"}, stt=StubTranscriber(), tts=RecordingTts(), vad_factory=_DummyVad, stand_in=object())
+        assert isinstance(sess._brain, CoreBrain) and sess._brain._version == want
+    elif sat == "local":
+        raw = {
+            "device": {"input": "Desk Mic", "output": "Desk Speaker"},
+            "room": {"name": "office", "kind": "private", "account": RINA_ACCT},
+            "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "office-sat", "token_env": "SAT_TOKEN"},
+            "stt": {"host": "127.0.0.1", "port": 1},
+            "tts": {"host": "127.0.0.1", "port": 2},
+        }
+        sess_l = LocalSession(parse_local(raw), _DummyRoom(), environ={"SAT_TOKEN": "tok"}, spotter=object(), stt=StubTranscriber(), tts=RecordingTts(), vad_factory=_DummyVad)  # type: ignore[arg-type]
+        assert isinstance(sess_l._brain, CoreBrain) and sess_l._brain._version == want
+    elif sat == "matrix_call":
+        from livekit_agent import room_agent
+
+        monkeypatch.setattr(room_agent, "WyomingSTT", lambda *a, **k: StubTranscriber())
+        monkeypatch.setattr(room_agent, "WyomingTTS", lambda *a, **k: StubSynthesizer())
+        monkeypatch.setattr(room_agent, "voice_gate_for", lambda _cfg: None)
+        core = room_agent.build_core(_lk_cfg(), environ={"CORE_TOKEN": "tok"}, room=ROOM_ID)
+        assert isinstance(core._brain, CoreBrain) and core._brain._version == want
+    elif sat == "matrix_chat":
+        from livekit_agent import matrix_main
+
+        monkeypatch.setenv("CORE_TOKEN", "tok")
+        mcfg = parse_matrix(
+            {
+                "matrix": {
+                    "homeserver_url": "http://127.0.0.1:1",
+                    "user_id": BOT_ID,
+                    "device_id": BOT_DEV,
+                    "rooms": [ROOM_ID],
+                }
+            },
+            {},
+        )
+        chats = matrix_main.text_chats(_lk_cfg(), mcfg, _FakeMatrixClient())  # type: ignore[arg-type]
+        assert chats is not None
+        brain = chats._brain_for(ROOM_ID)
+        assert isinstance(brain, CoreBrain) and brain._version == want
+    else:
+        raise AssertionError(sat)
+
+
 PROOFS: dict[tuple[str, str], ProofFn] = {}
 for _sat in ("esphome", "local", "matrix_call"):
     PROOFS[("introductions", _sat)] = lambda mp, tp, s=_sat: _prove_voice_intro(mp, tp, s)
@@ -1255,6 +1320,8 @@ for _sat in ("esphome", "matrix_call"):
     PROOFS[("wake_word_by_voice", _sat)] = lambda mp, tp, s=_sat: _prove_wake_by_voice(mp, tp, s)
 
 PROOFS[("legacy_call_invite_reply", "matrix_call")] = _prove_legacy_call_reply
+for _sat in ("esphome", "local", "matrix_call", "matrix_chat"):
+    PROOFS[("version_handshake", _sat)] = lambda mp, tp, s=_sat: _prove_version_handshake(mp, tp, s)
 
 PROOFS[("unknown_speaker", "matrix_chat")] = _prove_chat_unknown
 PROOFS[("who_am_i", "matrix_chat")] = lambda mp, tp: _prove_chat_basic(mp, tp, "who am I")
