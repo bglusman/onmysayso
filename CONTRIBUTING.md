@@ -1,0 +1,57 @@
+# Contributing
+
+Thank you for looking. This is a small project in beta, used by its author's household and few others, so expect rough edges.
+
+## What helps most now
+
+- **Trying it on something we do not have.** The [tables of untested devices](apps/esphome-satellite/README.md#which-devices), another
+  Linux, another chat model. "It works" and "it does not, here is the log" are both useful.
+- **A first installation** from the README on a clean machine, and where it stopped you.
+- **Bugs with a test** that shows them.
+- **Small fixes** to texts that are wrong or unclear.
+
+Before you build something large, please open an issue and ask: [`docs/ROADMAP.md`](docs/ROADMAP.md) says what comes next, and
+[`docs/DECISIONS.md`](docs/DECISIONS.md) why things are as they are. Not wanted now: a second way to do what the code already does, support for
+old configuration formats, features that work only with a local model.
+
+**Review can take time**, sometimes weeks. That says nothing about your work.
+
+## The gate
+
+Python 3.12 and the `uv` version in `scripts/uv-pin.env`. The whole gate takes about half an hour.
+
+```sh
+unset UV_ENV_FILE
+uv sync --locked
+./scripts/check          # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check --lib onmysayso-voice    # one library alone
+```
+
+- **A test must fail without your change.** Try it: take the change out and run the test. A test that passes either way proves nothing.
+- Do not weaken or skip a test to get through. If one is wrong, say so and why.
+- Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org), at most 72 characters: `fix(voice): keep a quiet first word`.
+- Code that decides who may do what follows the "Authority patterns" in [`AGENTS.md`](AGENTS.md); [`REVIEW.md`](REVIEW.md) says what a
+  review looks for.
+- By contributing you agree that your work is under the licence of this repository ([Apache-2.0](LICENSE)). Say where borrowed code, data,
+  sounds or models come from, and under which licence, in [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+## No real households
+
+Never commit names, addresses, recordings, transcripts, tokens or device lists of real people, not even in a test. Make them up. The
+privacy scan looks for names listed in a file `.privacy-names` that you keep to yourself, and for your own domain and
+network in `ONMYSAYSO_PRIVACY_DOMAIN` and `ONMYSAYSO_PRIVACY_SUBNET`. In CI the check of names is skipped, because a fork has no access to such a list.
+
+## Written with AI, and how it is checked
+
+Most of the code, tests and texts here were written by AI models, directed by one person who decides what is built, tries it at home and
+answers for it. So the project leans on checks that do not depend on trust: strict types where permissions are decided, tests about the
+source itself, proofs of the permission rules, tests that must fail without the change, reviews by models that did not see each other's
+opinion, and one that has to run the code. It still has mistakes. AI-written contributions are welcome under the same terms: you have read
+it, you understand it, you ran it, and you say that it was used.
+
+## About the history
+
+The history was rewritten once before publishing: documents and private material were taken out, so old commits may lack files their tests
+need and are not expected to pass them.
+
+Please also read the short [code of conduct](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md) before reporting a security problem.

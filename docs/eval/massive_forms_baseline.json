@@ -1,0 +1,19 @@
+{
+  "metric": "form_field_exact_match",
+  "value": 0.424,
+  "unit": "fraction",
+  "better": "higher",
+  "n": 1198,
+  "limits": "Rung-0 code-alone field exact-match given gold intent on typed MASSIVE en-US test (5 skills); no router/decision/chat model yet.",
+  "source": "evals/massive_forms (MASSIVE v1.1 CC BY 4.0, test)",
+  "commit": "1923df54",
+  "date": "2026-12-29",
+  "parts": {
+    "lights": 0.138,
+    "media": 0.488,
+    "alarm": 0.75,
+    "weather": 0.494,
+    "calendar": 0.346
+  },
+  "method": "massive-code-alone-gold-intent-v1"
+}

@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "state_dir": "/var/lib/onmysayso",
+  "turn_deadline_s": 20,
+  "time_scale": 1,
+  "language": "English",
+  "wait_line_after_s": 1.0,
+  "devices": [
+    {
+      "device_id": "kitchen-satellite",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "user": null,
+      "ceiling": "unknown",
+      "default_mode": "normal",
+      "gateway": true,
+      "attested_accounts": {
+        "kitchen-adult-one": {
+          "person": "Adult One",
+          "ceiling": "adult"
+        },
+        "kitchen-adult-two": {
+          "person": "Adult Two",
+          "ceiling": "adult"
+        },
+        "kitchen-child-one": {
+          "person": "Child One",
+          "ceiling": "child"
+        },
+        "kitchen-unknown": {
+          "person": "Unknown",
+          "ceiling": "unknown"
+        }
+      }
+    }
+  ],
+  "gateway": {
+    "attested_adult_caps": "all_but_high_harm",
+    "demote_below": 0.15,
+    "demote_after_consecutive": 2,
+    "identify_min_score": 0.0
+  },
+  "people": {
+    "Adult One": {
+      "style": "Keep answers brief."
+    },
+    "Adult Two": {
+      "style": "Give plain, practical answers."
+    },
+    "Child One": {
+      "style": "Use simple words suitable for a child.",
+      "ask_first": false,
+      "memory": false
+    }
+  },
+  "llm": {
+    "url": "https://api.example.invalid/v1",
+    "model": "example-chat-model",
+    "api_key_env": "LLM_API_KEY",
+    "private_capable": false
+  },
+  "ha": {
+    "url": "http://192.0.2.10:8123",
+    "token_env": "HA_TOKEN",
+    "dry_run": true,
+    "via_curl": false,
+    "home_tool": false,
+    "home_refresh_s": 600
+  },
+  "announce": {
+    "mode": "ws_only",
+    "late_after_s": 30
+  },
+  "media": {
+    "speakers": {
+      "kitchen": "media_player.kitchen"
+    },
+    "default_room": "kitchen",
+    "music": {
+      "backend": "none"
+    },
+    "max_volume": 70,
+    "volume_step": 10
+  },
+  "decisions": {
+    "router": "gemini-decision-2",
+    "routes": [
+      "announce",
+      "timers",
+      "lights",
+      "weather",
+      "alarms",
+      "reminders"
+    ],
+    "target_picker": "exact",
+    "addressed": "log",
+    "addressed_wake_threshold": 0.05,
+    "addressed_followup_threshold": 0.3,
+    "addressed_run": "parallel"
+  },
+  "questions_judge": "local",
+  "questions_stop": "pause",
+  "questions_allow_children": false,
+  "debug": {
+    "save_requests": false,
+    "keep_days": 7,
+    "save_everyone": false
+  }
+}

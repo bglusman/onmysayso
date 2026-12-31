@@ -1,0 +1,174 @@
+# On My Say-So
+
+A voice and chat assistant for a household that runs on your own machine, knows who may do what, and works with hosted models or with models at home. A Python core (`core-py`) decides what each turn may do and handles memory, timers and Home Assistant; small client programs connect voice devices, computers and chat rooms to it.
+
+> **Beta status:** parts of this are in daily use in one household; others are unfinished or untested, and nobody outside that household has reported an installation yet. It is English only. See each component's README, [what it does not protect](SECURITY.md) and [how to help](CONTRIBUTING.md).
+
+## What you can try today
+
+Verified by automated tests and live household use (as of 2026-12-28):
+
+- **ESPHome voice satellite (`apps/esphome-satellite`)**: Works with a Home Assistant Voice Preview Edition, with the wake words of its own firmware. The "Say So" wake words named in the measurements are **not in this repository**, because the origin of their training data was not written down; [`deploy/voice-pe-firmware`](deploy/voice-pe-firmware/README.md) says how to add your own. `deploy/voice-pe-firmware/firmware.yaml` adds a **Room recording** switch (off by default and after restart, 10-minute auto-stop) for capturing raw background noise via `esphome-satellite record-room`.
+- **Mac computer satellite (`apps/local-satellite`)**: Runs on a Mac's microphone and speaker with local acoustic wake-word detection (`sherpa-onnx` + Silero VAD), optional per-person voice recognition (`[people]`), and macOS call yielding.
+- **Home Assistant lights & read-only state**: Switching allowlisted lights and reading allowlisted device states through Home Assistant (`core-py/household/`).
+- **Music through Music Assistant (`media.music.backend = "music_assistant"`)**: Search and playback on Music Assistant players via Home Assistant (`music_assistant.search` + `music_assistant.play_media`), covered by automated tests (refused on turns without `WEB_EGRESS` or with private context).
+- **Scriptable policy engine (`policy` in `household.json`)**: All 16 named decisions (`turn_access`, `hosted_allowed`, `model_route`, `memory_reads`, `memory_visibility`, `memory_start`, `memory_keep`, `ask_first`, `open_question`, `unsure_wake`, `skill_choice`, `alarm_stop`, `announce`, `listening_media`, `media_room`, `remind_others`) can be scripted in sandboxed Lua 5.4 (`core-py/household/policy_lua.py`, safe template in `docs/examples/hosted_allowed.lua`); omitting `policy` uses the built-in Python rules.
+- **Persistent timers**: Setting, querying, listing, and cancelling timers (`timers.sqlite`), announced over WebSocket and/or Home Assistant.
+- **Spoken chat & speaker recognition**: Multi-turn spoken conversation, privacy modes (`normal`, `private`, `off_the_record`), and per-person voice recognition (`[people]` on `esphome-satellite` and `local-satellite`).
+- **Typed chat over Matrix (`livekit-agent-matrix`)**: Unencrypted 1:1 direct chats with allowlisted accounts (`apps/livekit-agent`).
+- **Mock web client (`apps/web-client`)**: Local protocol mock.
+
+## What does not work yet (or is untested)
+
+- **Hosted-only install limits**:
+  - Speech-to-text and speech generation still require **Wyoming** servers (there is no hosted STT/TTS client path yet). CPU options exist in `deploy/wyoming-faster-whisper` and `deploy/wyoming-piper`; Apple silicon options are in `apps/mlx-stt-server` and `apps/ha-chatterbox-tts`.
+  - Children, guests, and unknown voices (and private or off-the-record turns) are still answered by the main `llm` chat model whatever its host. The optional `hosted` setting is only a *second* model beside a local `llm` for recognized adults' normal turns.
+  - A Home Assistant URL is currently required in `household.json` (use `"dry_run": true` if you are not controlling devices).
+- **Audiobooks on Sonos**: Playing audiobooks on a Sonos speaker (`Audiobookshelf` + `media` tool) does not work yet in live use.
+- **Plex music playback**: Plex music playback is not set up.
+- **Matrix end-to-end encrypted calls & chats**: Not implemented yet. Typed chat works in direct chats without encryption, and whoever runs the Matrix server can read it. Calls are joined only in unencrypted rooms with `allow_unencrypted_rooms = true`, a setting for a first test.
+- **In-place update rollbacks**: `onmysayso setup rollback` refuses to roll back a run that replaced code on an existing installation and prints how to set the desired `commit` in your site file and re-apply.
+- **The old name is still in it**: the default wake word of the computer satellite is "Librarian", from an earlier name of the project, and some settings and voices are called that too. You can set other phrases; the default will change.
+- **Untested ESPHome hardware**: FutureProofHomes Satellite1, `linux-voice-assistant`, ReSpeaker XVF3800, and EchoMuse/echo-dot-assist are untested.
+
+## What you need
+
+- **Hardware**:
+  - A Debian/Ubuntu host or container for `core-py` (and optional local CPU `llama-server` or Wyoming services).
+  - A Mac (Apple silicon) or Linux machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - Optionally, an ESPHome-class voice device (such as Home Assistant Voice Preview Edition) on your LAN.
+- **Accounts & services**:
+  - Home Assistant URL and long-lived access token (optional: set `"dry_run": true` in `ha` to test without controlling devices).
+  - Matrix homeserver + dedicated bot account + LiveKit SFU (only needed for Matrix/LiveKit calls or Matrix typed chat).
+  - Optional `BRAVE_API_KEY` for web search (falls back to DuckDuckGo HTML if unset).
+- **Language & speech models (hosted or local)**:
+  - **Core LLM (`llm` in `household.json`)**: Any OpenAI-compatible `/v1/chat/completions` endpoint. Local/private-network URLs (or endpoints with `"private_capable": true`) handle private turns and private memories. `deploy/llama-server` can install a small local CPU model (`Qwen3.5-0.8B`) for first tries.
+  - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint (e.g., OpenCode Go) used only on non-private, non-guest, non-child turns.
+  - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
+
+## Shortest path to one spoken answer
+
+This is the shortest path for a first try, separate from the contributor check gate in the next section. Example files live in [`docs/examples/household.example.json`](docs/examples/household.example.json) (explained field by field in [`core-py/README.md`](core-py/README.md)) and [`docs/examples/hosted_allowed.lua`](docs/examples/hosted_allowed.lua).
+
+1. **Install Python dependencies** (Python 3.12 and `uv` 0.14.0):
+   ```sh
+   unset UV_ENV_FILE
+   uv sync --locked
+   ```
+   *How to tell it worked:* exits 0 and creates `.venv`. (Tested locally with `--offline`.)
+2. **Prepare a household config and device token** (do not commit your copy):
+   ```sh
+   cp docs/examples/household.example.json household.json
+   python3 -c 'import hashlib, secrets; t = secrets.token_urlsafe(32); print("token:", t); print("sha256:", hashlib.sha256(t.encode()).hexdigest())'
+   ```
+   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory, and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
+   ```sh
+   export LLM_API_KEY="<your-llm-key>"
+   export OPENCODE_GO_API_KEY="<your-key>"     # the decision model; for one at home see `decisions` in core-py/README.md
+   export HA_TOKEN="<your-ha-token>"           # optional if ha.token_env is removed while dry_run is true
+   uv run python core-py/endpoint.py --config household.json --check
+   ```
+   *How to tell it worked:* prints `configuration valid` and exits 0. It sends one short test request to your chat model: a wrong key or model is a `PROBLEM`, but if the server cannot be reached it only says `could not be checked`. It does not contact Home Assistant while `dry_run` is `true` and `media.music.backend` is `"none"`, and it does not test the key of the decision model.
+3. **Start the core** (in terminal 1):
+   ```sh
+   uv run python core-py/endpoint.py --port 18765 --config household.json --log-level info
+   ```
+   *How to tell it worked:* stays running and logs the active `decision router:` and `addressed check:` lines without `PROBLEM`. With the example it also logs an `ERROR` that music is not set up; that is expected. (Subprocess startup is tested with fakes; running against a real hosted LLM from a fresh install is **not tested by us**.)
+4. **Start a Wyoming speech-to-text and a text-to-speech server** (required for voice), each in its own terminal. Both run on the CPU and download a small English model on the first start:
+   ```sh
+   mkdir -p ~/.cache/onmysayso/whisper ~/.cache/onmysayso/piper
+   uvx --python 3.12 --from wyoming-faster-whisper==3.13.0 python -m wyoming_faster_whisper --model tiny.en --device cpu --compute-type int8 \
+     --uri tcp://127.0.0.1:10300 --data-dir ~/.cache/onmysayso/whisper --download-dir ~/.cache/onmysayso/whisper
+   uvx --python 3.12 --from wyoming-piper==2.5.7 --with piper-tts==1.9.2 python -m wyoming_piper --voice en_US-lessac-low \
+     --uri tcp://127.0.0.1:10200 --data-dir ~/.cache/onmysayso/piper --download-dir ~/.cache/onmysayso/piper
+   ```
+   *How to tell it worked:* each prints `Ready`. (Tried on 2026-12-29 on one Apple silicon Mac: a sentence spoken by the second was understood by the first.) For a Linux host that should keep them running, `deploy/wyoming-faster-whisper` and `deploy/wyoming-piper` are components that the installer (`onmysayso setup`) turns into services; that is **not tested by us** on a machine outside the household this was built in.
+5. **Run a satellite** (in terminal 2, Mac microphone and speaker — or see [`apps/esphome-satellite/README.md`](apps/esphome-satellite/README.md) for an ESPHome device):
+   - Download the wake-word and VAD models (~18 MB) as shown in [`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) step 1.
+   - Copy `apps/local-satellite/config.example.toml` to `~/.config/onmysayso/satellite.toml`. Set `[device]` from `uv run local-satellite devices`, `[core] device_id = "kitchen-satellite"`, and `[core] url = "ws://127.0.0.1:18765/ws"` (use an SSH tunnel or TLS if core runs on another host).
+   - **Room identity warning:** `config.example.toml` defaults to `kind = "private"`, which treats **every** speaker at that microphone as `[room] account` (with that person's permissions and memory). For a **shared room**, set `kind = "shared"` and `account = "kitchen-unknown"` (it may do less than a `guest` account, the other choice for a shared room) — or add `[people]` with enrolled voices. Only set `kind = "private"` and `account = "kitchen-adult-one"` in a room only Adult One uses.
+   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate` to match what that voice sends (`local-satellite check` prints the server's rate on a mismatch; e.g., `22050` for `medium` Piper voices). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
+   - Export the device token from step 2 in terminal 2, then check and run:
+   ```sh
+   export ONMYSAYSO_SATELLITE_TOKEN="<token>"  # the token printed in step 2
+   uv run local-satellite check
+   uv run local-satellite run
+   ```
+   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Librarian, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
+6. **Optional extras** (skip for a first spoken answer):
+   - Home Assistant control: set `ha.url`, `ha.token_env`, and `ha.dry_run: false`.
+   - Music via Music Assistant: set `media.music.backend` to `"music_assistant"` and your `media.speakers` entity.
+   - Custom Lua policy: copy `docs/examples/hosted_allowed.lua` into a directory and configure `policy` in `household.json`.
+   - Voice recognition (`[people]`): enroll voices with `local-satellite learn` (see [`apps/local-satellite/README.md`](apps/local-satellite/README.md)).
+
+## Contributor install and check
+
+The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`scripts/uv-pin.env`).
+
+1. **Install dependencies**:
+   ```sh
+   unset UV_ENV_FILE
+   uv sync --locked
+   ```
+2. **Run the repository gate**:
+   ```sh
+   ./scripts/check
+   ```
+   Use `./scripts/check --fast` to skip the `gitleaks` commit-history scan locally. (`spec/check` Dafny proofs run when `dafny` is installed.)
+3. **Check your site and components** (after creating your uncommitted config files):
+   - Infrastructure health & config check: `uv run onmysayso doctor --site <site.toml>`
+   - Household core service check: `uv run python core-py/endpoint.py --config <household.json> --check`
+   - Local Mac satellite check: `uv run local-satellite check`
+   - ESPHome satellite check: `uv run esphome-satellite check`
+   - Matrix voice/chat bridge check: `uv run livekit-agent-matrix check`
+   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>`
+
+## Privacy facts before you speak to it
+
+- **What is recorded and logged**:
+  - **Raw audio recording** (`ONMYSAYSO_RAW_AUDIO_DIR` + `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, or `[recording]` in satellite config) is **off by default**. When enabled, it saves WAV files and `events.jsonl` locally for 7 days. Setting the account to `*` records **everyone in the room or call, including children and guests**. **Saying "private" or "off the record" does not stop raw audio recording**—leave the call or turn recording off first.
+  - **Core debug request log** (`"debug": {"save_requests": true}` in `household.json`) is **off by default**. When on, it writes exact model prompts and raw replies to `<state_dir>/request-log/requests-YYYY-MM-DD.jsonl` (mode `0600`) for `keep_days` (default 7). Guest and off-the-record turns are excluded (unless `"save_everyone": true`, which still never saves off-the-record turns). Asking the assistant to `"forget that"` hides items from memory queries, **not** from `request-log` files.
+  - **Persistent memory & timers**: Non-guest, non-off-the-record turns are saved locally in `<state_dir>/memory.sqlite` (a child's only when `people.<name>.memory` is `true`; it is off by default) and timers in `<state_dir>/timers.sqlite`. Service logs record turn metadata (lengths, timings, access tier), never spoken words.
+  - **Pre-wake audio**: On `esphome-satellite`, wake words are detected on the device. On `local-satellite`, `wake = "acoustic"` (default) keeps under 2 seconds of audio in memory until the wake phrase; `wake = "transcript"` (requires `allow_pre_wake_transcription = true`) or `wake = "off"` streams everything heard to your STT server.
+  - **Device link encryption**: On `esphome-satellite`, audio from the ESPHome device crosses the LAN unencrypted unless `[device] key_env` is configured.
+- **Older programs are not covered here.** `apps/ptt-demo` and `apps/ha-voice-shim` have their own settings and send normal turns to hosted models by default. Do not speak real household matters to them without reading their own documentation.
+- **What goes to a hosted model. Read this one first:**
+  - **The main `llm` setting is where most turns go.** If it points at a hosted service, what everyone says goes there, including children, guests, voices it does not recognize, and private or off-the-record turns. Off the record means it is not saved here; it does not keep it in the house. To keep speech in the house, point `llm` at a model on your own network.
+  - The optional `hosted` model (used when `hosted.prefer = true`) receives only a recognized adult's normal turns.
+  - **The decision router is on by default** (`decisions.router = "auto"`). With an OpenCode key set, a recognized adult's normal requests also go to a hosted decision model (Gemini Decision), with the names of the lights it may pick from, and, when the core checks whether they were speaking to it (`decisions.addressed`, `"log"` by default), with the start of the assistant's previous reply (up to 300 characters). Private, guest and children's requests go only to `decisions.local`, if you set one. Set `decisions.router` to `"local"` to keep everything off the hosted one.
+  - `questions_judge` set to `gemini-decision-2` (default `local`) also sends game text to the hosted decision model.
+  - `core-py` treats `[llm]` as private-capable **only** when `llm.url` is on the house network (loopback, private IP, `.local`, single-label name) or `"private_capable": true` is set. Otherwise private memories are withheld and private turns speak a warning.
+  - Configured `people.<name>.style` instructions, non-private `web_search`/`fetch_url` queries, and MCP tool outputs on hosted turns are sent to the active model; keep private facts out of `style`.
+  - Voice audio goes only to your configured `[stt]` endpoint (local by default).
+- **How to turn recording, logging, and hosted calls off**:
+  - **Turn off raw audio recording**: Unset `ONMYSAYSO_RAW_AUDIO_DIR`, `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, and `ONMYSAYSO_DEBUG_AUDIO`, and remove `[recording]` (or set `enabled = false`).
+  - **Turn off core request logging**: Omit `"debug"` or set `"save_requests": false` in `household.json`.
+  - **Keep speech off hosted models**: point `llm` at a model on your own network, leave `hosted` out, set `decisions.router` to `"local"` or `"off"`, and keep `questions_judge` `"local"`. Saying `"private"` or `"off the record"` does not change which `llm` answers.
+
+## Reporting a problem safely
+
+A security problem does not belong in a public issue: see [`SECURITY.md`](SECURITY.md).
+
+Never paste household names, home addresses, real Matrix user/room IDs, LAN IPs or `.local`/`.ts.net` hostnames, API keys/tokens, `household.json` / `site.toml` / `.env` files, `request-log` entries, or voice clips/transcripts.
+
+Instead, share:
+- The commit hash (`git rev-parse HEAD`), OS/hardware, and which component you were running.
+- Output of `onmysayso doctor`, `onmysayso verify`, or the app's `check` subcommand, **after reading it through**: it is not redacted and can show room names and IDs, host names, network addresses, account names and announced text.
+- Error types/tracebacks and non-text counts from logs.
+
+Before committing anything, run `./scripts/check`, and know what it does not catch: without your own `.privacy-names` file it skips the household-name check, and private addresses and host names are only reported. Add that file, run `python3 -m checks.infra_literals --strict FILE ...` on the files you added (without file names it always fails: the tests hold made-up addresses), and read your diff.
+
+## Detailed documentation
+
+- [Which chat model answers spoken requests best](docs/eval/2026-12-29-chat-models.md) (2026-12-29)
+- [Repository structure](docs/STRUCTURE.md)
+- [Household core (`core-py`)](core-py/README.md)
+- [ESPHome voice satellite](apps/esphome-satellite/README.md)
+- [Local computer satellite (Mac)](apps/local-satellite/README.md)
+- [Matrix & Element Call voice agent](docs/matrix-voice-operations.md)
+- [LiveKit Docker deployment](deploy/livekit/README.md)
+- [Infrastructure CLI (`onmysayso`)](libs/onmysayso-infra/README.md)
+- [Why things are as they are, and the permission model](docs/DECISIONS.md)
+- [What comes next, and how it is measured](docs/ROADMAP.md)
+- [QA strategy](docs/QA_STRATEGY.md) and [Shortcuts register](docs/SHORTCUTS.md)
+- [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), [Other people's work and licences](THIRD_PARTY.md)
