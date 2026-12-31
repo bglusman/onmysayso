@@ -904,7 +904,7 @@ class PersistentTimerScheduler:
         if owner is not None and owner in self._smoke_owners:
             if self.mode == AnnounceMode.HA_ONLY or not self._idle_targets(device_id, owner):
                 return
-        if self.mode == AnnounceMode.WS_ONLY and not self._idle_targets(device_id, owner):
+        if self._waits_for_device(device_id) and not self._idle_targets(device_id, owner):
             return
         now = self._clock()
         with self._db_lock:
@@ -921,6 +921,11 @@ class PersistentTimerScheduler:
         ignore_backoff = self.mode == AnnounceMode.WS_THEN_HA and bool(self._idle_targets(device_id, owner))
         for tid in due_ids:
             await self._try_fire(tid, ignore_backoff=ignore_backoff)
+
+    def _waits_for_device(self, device_id: str) -> bool:
+        """Nothing but a connection can tell it: also at a place that the announcements of the house do not reach. It waits, however long."""
+        return self.mode == AnnounceMode.WS_ONLY or (
+            self.mode == AnnounceMode.WS_THEN_HA and self._allow_ha_for is not None and not self._allow_ha_for(device_id))
 
     async def _try_fire(self, tid: int, *, ignore_backoff: bool = False) -> None:
         if self._closed or tid in self._in_flight:
@@ -945,7 +950,7 @@ class PersistentTimerScheduler:
             smoke_owned = owner in self._smoke_owners
             if smoke_owned and self.mode == AnnounceMode.HA_ONLY:
                 return
-            if (self.mode == AnnounceMode.WS_ONLY or smoke_owned) and not self._idle_targets(device_id, owner) and not self._account_targets(device_id, owner):
+            if (self._waits_for_device(device_id) or smoke_owned) and not self._idle_targets(device_id, owner) and not self._account_targets(device_id, owner):
                 return  # keep unfired until the device next connects or finishes its active turn
             claimed = self._claim(tid)
             if claimed is None:

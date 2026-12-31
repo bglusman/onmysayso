@@ -1434,7 +1434,7 @@ def test_mcp_servers_recipes_and_web_tools_place_scoping(tmp_path: Path) -> None
     assert {"recipe", "web_search", "fetch_url"} <= home_tools
 
 
-def test_flat_timer_rings_after_short_disconnect_without_home_ha(tmp_path: Path) -> None:
+def test_a_timer_of_the_flat_waits_for_its_device_however_long(tmp_path: Path) -> None:
     app, brain, _llm, _h, _c = _make_multi_place_app(tmp_path, announce_mode="ws_then_ha")
     ha_called: list[str] = []
     brain.timers._announcer = lambda text: (ha_called.append(text), True)[1]
@@ -1448,12 +1448,14 @@ def test_flat_timer_rings_after_short_disconnect_without_home_ha(tmp_path: Path)
         # Device is disconnected when timer comes due: HA must NOT speak it, and it stays pending for retry.
         brain.timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time() - 5.0, tid))
         brain.timers._db.commit()
-        await brain.timers._try_fire(tid)
+        for _ in range(brain.timers.max_attempts + 3):  # however long the connection is away
+            await brain.timers._try_fire(tid, ignore_backoff=True)
+            await brain.timers.deliver_due("apt-gw")
         assert ha_called == []
         row = brain.timers._db.execute("SELECT fired, attempts FROM timers WHERE id = ?", (tid,)).fetchone()
-        assert row is not None and row[0] == 0 and row[1] == 1
+        assert row is not None and row[0] == 0 and row[1] == 0
 
-        # Reconnect within retry budget: overdue timer rings on the flat's device immediately.
+        # It rings as soon as the flat's device is back.
         async with _WSSession(app) as ws_apt2:
             assert (await _hello_in_house(ws_apt2, "apt-gw", "apt-tok", room="living"))["type"] == "hello.ok"
             await _identify(ws_apt2, P1_APT)
