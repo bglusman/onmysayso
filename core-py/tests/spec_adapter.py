@@ -109,8 +109,13 @@ def gateway_decision(i: dict[str, Any]) -> TurnDecision:
 def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Every field the model's ``DecisionJson`` has, with every optional tool configured."""
     home, programs, game, listening, media, recipes, forgetting = (_Body() for _ in range(7))
+    from household.skill_spec import SkillRegistry
+    from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
+    from onmysayso_tools.announce_skill import ANNOUNCE_SKILL
+
+    skills = SkillRegistry((ANNOUNCE_SKILL, ALARM_SKILL, REMINDER_SKILL))
     offers = offered_tools(decision=d, home=home, programs=ProgramLimits(), questions=game,  # type: ignore[arg-type]
-                           listening=listening, media=media, recipes=recipes)  # type: ignore[arg-type]
+                           listening=listening, media=media, recipes=recipes, skills=skills)  # type: ignore[arg-type]
     for t in offers:
         if t.name == "home_assistant":
             t.schema()  # tells the stub what the model may be shown
@@ -126,10 +131,21 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
     assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes, forgetting=forgetting)
     ctx = ToolContext(assistant, None, "Alice", "s1", private=d.holds_private, no_store=d.no_store,  # type: ignore[arg-type]
                       guest=d.guest, child=d.child)
-    names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe", "no_such_tool"]
-    assert set(names) - {"no_such_tool"} == set(TOOL_CAP), "a tool was added: give it a row in spec/dafny/Policy.dfy"
+    from household.authority import skill_refusal
+
+    tool_names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe"]
+    assert set(tool_names) == set(TOOL_CAP), "a tool was added: give it a row in spec/dafny/Policy.dfy"
+    skill_map = {s.name: s for s in skills.all()}
+    skill_names = ("announce", "alarms", "reminders")
+    names = [*tool_names, *skill_names, "no_such_tool"]
 
     def call(name: str, *, valid: bool) -> str:
+        if name in skill_map:
+            skill = skill_map[name]
+            if not valid and skill.cap != Cap.LOCAL_ANSWER:
+                return f"refused: {name} is not permitted for this turn"
+            refusal = skill_refusal(skill, decision=d)
+            return "OK" if refusal is None else refusal
         args = {k: "x" for k in BY_NAME[name].required} if name in BY_NAME else {"code": "x"}
         if name == "set_timer":
             args["label"] = "pasta"

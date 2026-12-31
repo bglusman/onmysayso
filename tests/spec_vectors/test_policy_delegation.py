@@ -248,8 +248,9 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
         delegates = ("builtin",)
         expected_boom_calls = ["hosted_allowed"]
 
-        def boom(name: str, *_a: Any, **_kw: Any) -> Any:
+        def boom(name: str, facts: Any, *_a: Any, **_kw: Any) -> Any:
             boom_calls.append(name)
+            assert facts.guest is True, facts
             raise RuntimeError("builtin boom")
 
         monkeypatch.setattr("household.policy_engine.decide", boom)
@@ -274,9 +275,10 @@ def test_policy_delegation_vector(vec: dict[str, Any], monkeypatch: pytest.Monke
         delegates = ("builtin",)
         expected_boom_calls = ["hosted_allowed"]
 
-        def boom(name: str, _facts: Any) -> Any:
+        def boom(name: str, facts: Any) -> Any:
             boom_calls.append(name)
             if name == "hosted_allowed":
+                assert facts.guest is False, facts
                 raise ValueError("nested value boom")
             raise AssertionError(f"unexpected decision {name}")
 
