@@ -44,6 +44,10 @@ def _route(**facts: Any) -> dict[str, Any]:
             "local_is_private": True, "unsure_whose": False, "zone_can_store": True, **facts}
 
 
+def _books(**facts: Any) -> dict[str, Any]:
+    return {"speaker_profile": "adult", "speaker_guest": False, "speaker_child": False, "speaker_voice_known": True, "perhaps_the_tv": False, "private_turn": False, **facts}
+
+
 def _start(**facts: Any) -> dict[str, Any]:
     return {"smoke": False, "no_store": False, "guest": False, "may_write_memory": True, "save_requests": True, "save_everyone": False, "history_all_storable": True,
             "history_traceable_all": True, **facts}
@@ -141,6 +145,10 @@ RULES: tuple[Rule, ...] = (
          (("An adult on a normal turn", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": False, "perhaps_the_tv": False}),
           ("A child tries to remind someone else", {"profile": "child", "lowered": False, "guest": False, "child": True, "private_turn": False, "perhaps_the_tv": False}),
           ("A private turn tries to remind someone else", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": True, "perhaps_the_tv": False}))),
+    Rule("books", "Who may open the ebook shelf", "Somebody asks for a book to be read, or how much of it is left. The shelf and the place in the book belong to one person.",
+         "Only a grown-up whose voice is known, on an ordinary turn. Nobody else, and nothing that may be the television.",
+         (("Maya asks for the book", _books()), ("Theo, a child", _books(speaker_profile="child", speaker_child=True)), ("A guest", _books(speaker_profile="guest", speaker_guest=True)),
+          ("A voice nobody knows", _books(speaker_profile="unknown", speaker_voice_known=False)), ("Perhaps the television", _books(perhaps_the_tv=True)))),
     Rule("alarm_stop", "Who may stop an alarm", "An alarm rings, and somebody in the room says stop or snooze.",
          "Anybody in the room may, as with an alarm clock. A voice that may be the television, without a wake word, only puts it off: it rings again after five minutes, at most twice.",
          (("Its owner says stop", {"profile": "adult", "own": True, "perhaps_the_tv": False, "woke": False, "snooze": False, "quieted": 0}),

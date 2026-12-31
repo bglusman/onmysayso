@@ -29,10 +29,10 @@ ENDPOINTS = ("llm", "hosted", "decisions.local")
 PARSERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("parse_config", "raw"): ("",), ("parse_config", "ha_raw"): ("ha",), ("parse_config", "entry"): ("devices.*",), ("_parse_decisions", "raw"): ("decisions",), ("_parse_debug", "raw"): ("debug",),
     ("_parse_media", "raw"): ("media",), ("_parse_media", "music"): ("media.music",), ("_parse_media", "abs_raw"): ("media.audiobookshelf",), ("_parse_recipes", "raw"): ("recipes",), ("_load_config_json", "data"): ("",),
-    ("_parse_policy", "raw"): ("policy",), ("_parse_policy", "entry"): ("policy.decisions.*",), ("_parse_endpoint", "raw"): ENDPOINTS, ("_parse_announce", "raw"): ("announce",), ("_parse_programs", "raw"): ("programs",), ("_parse_gathering", "raw"): ("gathering",),
+    ("_parse_policy", "raw"): ("policy",), ("_parse_policy", "entry"): ("policy.decisions.*",), ("_parse_endpoint", "raw"): ENDPOINTS, ("_parse_announce", "raw"): ("announce",), ("_parse_books", "raw"): ("books",), ("_parse_programs", "raw"): ("programs",), ("_parse_gathering", "raw"): ("gathering",),
     ("_parse_memory", "raw"): ("memory",), ("_parse_gateway", "raw"): ("gateway",), ("_parse_attested_accounts", "spec"): ("devices.*.attested_accounts.*",), ("_parse_mcp_server", "raw"): ("mcp.servers.*",),
     ("_parse_mcp_server", "settings"): ("mcp.servers.*.tools.*",), ("_parse_mcp", "raw"): ("mcp",), ("_parse_people", "spec"): ("people.*",)}
-SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media"}
+SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media", "_BOOKS_KEYS": "books"}
 
 
 def read_keys(source: str) -> Iterator[tuple[str, str, str]]:
@@ -209,3 +209,10 @@ def test_a_saved_voice_that_becomes_somebody_elses_is_asked(home: Home, page: Pa
     asked = page.op("settings.write_text", {"text": text, "satellite": "kitchen-speaker"})
     assert any("counts as kitchen-speaker-maya" in w for w in asked["question"]["widens"]) and any("no longer counts as a child" in w for w in asked["question"]["widens"])
     assert json.dumps(asked)
+
+
+def test_the_ebook_server_is_an_address_that_the_settings_name() -> None:
+    from household_admin.destinations import destinations
+
+    there = destinations({"books": {"url": "https://books.example.org/api", "user": "maya", "password_env": "BOOKS_PASSWORD"}})
+    assert [(d.service, d.to, d.keys) for d in there] == [("shelf", "https://books.example.org:443", ("BOOKS_PASSWORD",))]

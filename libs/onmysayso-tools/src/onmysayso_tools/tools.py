@@ -519,6 +519,9 @@ def tool_decisions() -> tuple[ToolDecision, ...]:
     from onmysayso_tools.announce_skill import (
         ANNOUNCE_DECISION, ANNOUNCE_FALLBACK, AnnounceFacts, AnnounceOutcome, decide_announce,
     )
+    from onmysayso_tools.books_skill import (
+        BOOKS_DECISION, BOOKS_FALLBACK, BooksFacts, BooksOutcome, decide_books,
+    )
     from onmysayso_tools.media import (
         LISTENING_DECISION, LISTENING_MEDIA_FALLBACK, MEDIA_ROOM_DECISION, MEDIA_ROOM_FALLBACK,
         ListeningMediaFacts, ListeningMediaOutcome, MediaRoomFacts, MediaRoomOutcome,
@@ -529,6 +532,8 @@ def tool_decisions() -> tuple[ToolDecision, ...]:
                      lambda _f: ALARM_STOP_FALLBACK),
         ToolDecision(ANNOUNCE_DECISION, AnnounceFacts, AnnounceOutcome, decide_announce,
                      lambda _f: ANNOUNCE_FALLBACK),
+        ToolDecision(BOOKS_DECISION, BooksFacts, BooksOutcome, decide_books,
+                     lambda _f: BOOKS_FALLBACK),
         ToolDecision(LISTENING_DECISION, ListeningMediaFacts, ListeningMediaOutcome, decide_listening_media,
                      lambda _f: LISTENING_MEDIA_FALLBACK),
         ToolDecision(MEDIA_ROOM_DECISION, MediaRoomFacts, MediaRoomOutcome, decide_media_room,

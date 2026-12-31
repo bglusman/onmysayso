@@ -4,11 +4,11 @@ Catches regressions in `core-py/household/skill_router.py` (through `run_routed_
 
 ## What the Numbers Actually Mean
 
-- **Corpus split:** 500 requests total — 458 unseen utterances from MASSIVE en-US v1.1 and **42 requests made up by us** (`own_cases.jsonl`, covering timers, announcements, alarms, reminders and edge cases).
-- **Doing nothing would score 53.4%:** **267 of 500** requests need no skill (`"none"`), so overall accuracy is misleading.
+- **Corpus split:** 510 requests total — 458 unseen utterances from MASSIVE en-US v1.1 and **52 requests made up by us** (`own_cases.jsonl`, covering timers, announcements, alarms, reminders, books and edge cases).
+- **Doing nothing would score 53.3%:** **272 of 510** requests need no skill (`"none"`), so overall accuracy is misleading.
 - **The two numbers that matter (and what the gate watches):**
-  - **Asked for a skill and got it:** **210 of 233 (90.1%)** — this is also the `routing_accuracy` scorecard value, with `n = 233`. Of the requests we did not write ourselves: 178 of 201 (88.6%).
-  - **A skill started that should not:** **0 of 267 (0.0%)**.
+  - **Asked for a skill and got it:** **214 of 238 (89.9%)** — this is also the `routing_accuracy` scorecard value, with `n = 238`. Of the requests we did not write ourselves: 177 of 201 (88.1%).
+  - **A skill started that should not:** **0 of 272 (0.0%)**.
 
 ## Re-record (requires decision-model access)
 

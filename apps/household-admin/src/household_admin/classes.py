@@ -132,6 +132,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "announce.notify": open_(set_to_something, "Announcements also go to {after}."), "announce.tts_engine": open_(set_to_something, "Announcements are spoken by {after}."),
     "announce.media_player": open_(set_to_something, "Announcements are heard at {after}."), "announce.when_busy": N, "announce.media_interrupt": N, "announce.late_after_s": N,
     "announce.room_aliases": N, "announce.room_aliases.*": N,
+    "books": GOES, "books.url": GOES, "books.user": more(always, "The books and reading places of another account are opened.", owner=True), "books.password_env": GOES,
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
     "gathering": N, "gathering.enabled": more(on, "People in several rooms or homes may be joined in one session.", default=False, owner=True),
