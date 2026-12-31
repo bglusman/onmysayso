@@ -457,6 +457,7 @@ def test_core_modules_import_without_azure_or_crypto_extras(monkeypatch: pytest.
 
 
 def test_encrypted_storage_forget_by_id_and_words_only_deletes_selected_note() -> None:
+    pytest.importorskip("cryptography", reason="encryption is an extra: onmysayso-memory[crypto]; the whole workspace has it")
     key = b"\x01" * 32
     enc = EncryptedStorage(MemoryStorage(), AesGcmCipher(key))
     id1 = enc.append(ev("dentist appointment Tuesday", person="alex", session="s1", ts=100.0))
