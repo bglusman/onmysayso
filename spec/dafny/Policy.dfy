@@ -162,9 +162,10 @@ module Policy {
   // The rule a tool has besides its cap and the network rule.
   datatype Rule =
     | Ordinary
-    | NotPrivateTurn  // withheld on a turn the speaker made private; an earlier private turn does not withhold it
-    | Game            // a verified player on a normal turn
-    | Listening       // an identified adult only
+    | NotPrivateTurn   // withheld on a turn the speaker made private; an earlier private turn does not withhold it
+    | NotPrivateSkill  // skill-routed entry: withheld on a private turn, and always refused on mid-turn withdrawal
+    | Game             // a verified player on a normal turn
+    | Listening        // an identified adult only
 
   datatype Tool = Tool(name: string, cap: Cap, network: bool, rule: Rule)
 
@@ -177,10 +178,13 @@ module Policy {
     Tool("get_time", LocalAnswer, false, Ordinary)]
 
   // The tools a site configures (authority.py offered_tools, in offer order). A recipe's dish name leaves the house.
+  // Built-in skill-routed entries (announce, alarms, reminders) are always registered on a running household.
   const OptionalTools: seq<Tool> := [
     Tool("home_assistant", DeviceControl, false, Ordinary), Tool("run_program", DeviceControl, false, NotPrivateTurn),
     Tool("questions_game", LocalAnswer, false, Game), Tool("set_listening_mode", DeviceControl, false, Listening),
-    Tool("media", DeviceControl, false, NotPrivateTurn), Tool("recipe", WebEgress, true, Ordinary)]
+    Tool("media", DeviceControl, false, NotPrivateTurn), Tool("recipe", WebEgress, true, Ordinary),
+    Tool("announce", LocalAnswer, false, NotPrivateSkill), Tool("alarms", Timers, false, NotPrivateSkill),
+    Tool("reminders", Timers, false, NotPrivateSkill)]
 
   const AllTools: seq<Tool> := Tools + OptionalTools
 
@@ -203,7 +207,7 @@ module Policy {
   predicate Permits(d: Decision, t: Tool) {
     && Allows(d.access, t.cap)
     && (t.network ==> !HoldsPrivate(d) && !ChildTurn(d))
-    && (t.rule == NotPrivateTurn ==> !PrivateTurn(d))
+    && ((t.rule == NotPrivateTurn || t.rule == NotPrivateSkill) ==> !PrivateTurn(d))
     && (t.rule == Game ==> !PrivateTurn(d) && !GuestTurn(d))
     && (t.rule == Listening ==> MaySetListening(d))
   }
@@ -240,11 +244,11 @@ module Policy {
     else if t.v.rule == Listening && !MaySetListening(d) then RefusedListening
     else if !Allows(d.access, t.v.cap) then RefusedCaps
     else if t.v.rule == Game && (PrivateTurn(d) || GuestTurn(d)) then RefusedGame
-    else if t.v.rule == NotPrivateTurn && PrivateTurn(d) then RefusedPrivate
+    else if (t.v.rule == NotPrivateTurn || t.v.rule == NotPrivateSkill) && PrivateTurn(d) then RefusedPrivate
     else if t.v.network && HoldsPrivate(d) then RefusedPrivate
     else if t.v.network && ChildTurn(d) then RefusedChild
-    // the identity was withdrawn in the middle of the turn: only local answers go on, and the game is not one of them
-    else if !valid && (t.v.cap != LocalAnswer || t.v.rule == Game) then RefusedWithdrawn
+    // the identity was withdrawn in the middle of the turn: only local answers go on, and games/skills are not among them
+    else if !valid && (t.v.cap != LocalAnswer || t.v.rule == Game || t.v.rule == NotPrivateSkill) then RefusedWithdrawn
     else Allowed
   }
 
@@ -512,12 +516,12 @@ module Policy {
 
   lemma Witness_OfferDispatch()
     // an adult normal turn is offered everything
-    ensures |Offered(DecideTurn("adult", Some("Alice"), Normal, false))| == 19
+    ensures |Offered(DecideTurn("adult", Some("Alice"), Normal, false))| == 22
     // a private turn is offered no network tool and refuses one at dispatch
     ensures "web_search" !in Offered(DecideTurn("adult", Some("Alice"), Private, false))
     ensures DispatchTool(DecideTurn("adult", Some("Alice"), Private, false), "web_search", true) == RefusedPrivate
-    // a child gets only timers, local answers and the game
-    ensures Offered(DecideTurn("child", Some("Sam"), Normal, false)) == ["set_timer", "query_timer", "list_timers", "cancel_timer", "weather", "get_time", "questions_game"]
+    // a child gets only timers, local answers, the game, and the child-allowed skills
+    ensures Offered(DecideTurn("child", Some("Sam"), Normal, false)) == ["set_timer", "query_timer", "list_timers", "cancel_timer", "weather", "get_time", "questions_game", "announce", "alarms", "reminders"]
     ensures DispatchTool(DecideTurn("adult", Some("Alice"), Normal, false), "no_such_tool", true) == UnknownTool
   {
     AdultOffer();
@@ -536,7 +540,7 @@ module Policy {
   }
 
   lemma AdultOffer()
-    ensures |Offered(DecideTurn("adult", Some("Alice"), Normal, false))| == 19
+    ensures |Offered(DecideTurn("adult", Some("Alice"), Normal, false))| == 22
   {
     ParseLiteral("adult");
     assert ParseProfile("adult") == Adult;
@@ -613,31 +617,37 @@ module Policy {
   }
 
   lemma ChildOfferOptional()
-    ensures OfferedFrom(DecideTurn("child", Some("Sam"), Normal, false), OptionalTools) == ["questions_game"]
+    ensures OfferedFrom(DecideTurn("child", Some("Sam"), Normal, false), OptionalTools) == ["questions_game", "announce", "alarms", "reminders"]
   {
     ParseLiteral("child");
     assert ParseProfile("child") == Child;
     var d := DecideTurn("child", Some("Sam"), Normal, false);
     assert d.access.caps == ChildCaps;
     assert ChildTurn(d) && !PrivateTurn(d) && !GuestTurn(d) && !MaySetListening(d);
-    assert OptionalTools[6..] == [] && OfferedFrom(d, OptionalTools[6..]) == [];
+    assert OptionalTools[9..] == [] && OfferedFrom(d, OptionalTools[9..]) == [];
+    assert Permits(d, OptionalTools[8]);
+    assert OptionalTools[8..] == [OptionalTools[8]] + OptionalTools[9..] && OfferedFrom(d, OptionalTools[8..]) == ["reminders"];
+    assert Permits(d, OptionalTools[7]);
+    assert OptionalTools[7..] == [OptionalTools[7]] + OptionalTools[8..] && OfferedFrom(d, OptionalTools[7..]) == ["alarms", "reminders"];
+    assert Permits(d, OptionalTools[6]);
+    assert OptionalTools[6..] == [OptionalTools[6]] + OptionalTools[7..] && OfferedFrom(d, OptionalTools[6..]) == ["announce", "alarms", "reminders"];
     assert !Permits(d, OptionalTools[5]);
-    assert OptionalTools[5..] == [OptionalTools[5]] + OptionalTools[6..] && OfferedFrom(d, OptionalTools[5..]) == [];
+    assert OptionalTools[5..] == [OptionalTools[5]] + OptionalTools[6..] && OfferedFrom(d, OptionalTools[5..]) == ["announce", "alarms", "reminders"];
     assert !Permits(d, OptionalTools[4]);
-    assert OptionalTools[4..] == [OptionalTools[4]] + OptionalTools[5..] && OfferedFrom(d, OptionalTools[4..]) == [];
+    assert OptionalTools[4..] == [OptionalTools[4]] + OptionalTools[5..] && OfferedFrom(d, OptionalTools[4..]) == ["announce", "alarms", "reminders"];
     assert !Permits(d, OptionalTools[3]);
-    assert OptionalTools[3..] == [OptionalTools[3]] + OptionalTools[4..] && OfferedFrom(d, OptionalTools[3..]) == [];
+    assert OptionalTools[3..] == [OptionalTools[3]] + OptionalTools[4..] && OfferedFrom(d, OptionalTools[3..]) == ["announce", "alarms", "reminders"];
     assert Permits(d, OptionalTools[2]);
-    assert OptionalTools[2..] == [OptionalTools[2]] + OptionalTools[3..] && OfferedFrom(d, OptionalTools[2..]) == ["questions_game"];
+    assert OptionalTools[2..] == [OptionalTools[2]] + OptionalTools[3..] && OfferedFrom(d, OptionalTools[2..]) == ["questions_game", "announce", "alarms", "reminders"];
     assert !Permits(d, OptionalTools[1]);
-    assert OptionalTools[1..] == [OptionalTools[1]] + OptionalTools[2..] && OfferedFrom(d, OptionalTools[1..]) == ["questions_game"];
+    assert OptionalTools[1..] == [OptionalTools[1]] + OptionalTools[2..] && OfferedFrom(d, OptionalTools[1..]) == ["questions_game", "announce", "alarms", "reminders"];
     assert !Permits(d, OptionalTools[0]);
-    assert OptionalTools[0..] == [OptionalTools[0]] + OptionalTools[1..] && OfferedFrom(d, OptionalTools[0..]) == ["questions_game"];
+    assert OptionalTools[0..] == [OptionalTools[0]] + OptionalTools[1..] && OfferedFrom(d, OptionalTools[0..]) == ["questions_game", "announce", "alarms", "reminders"];
     assert OptionalTools[0..] == OptionalTools;
   }
 
   lemma ChildOffer()
-    ensures Offered(DecideTurn("child", Some("Sam"), Normal, false)) == ["set_timer", "query_timer", "list_timers", "cancel_timer", "weather", "get_time", "questions_game"]
+    ensures Offered(DecideTurn("child", Some("Sam"), Normal, false)) == ["set_timer", "query_timer", "list_timers", "cancel_timer", "weather", "get_time", "questions_game", "announce", "alarms", "reminders"]
   {
     ChildOfferBuiltIn();
     ChildOfferOptional();

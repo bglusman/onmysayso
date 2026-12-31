@@ -269,3 +269,26 @@ def test_a_half_written_ebooks_section_is_refused(tmp_path: Path, ebooks: dict[s
             core.start()
     finally:
         core.stop()
+
+
+async def test_a_reply_ends_while_a_book_goes_on_under_it() -> None:
+    """The book must not fill the queue again and again while the end of the reply waits for it to be empty."""
+
+    class Slow(Line):
+        async def wait_for_playout(self) -> None:  # as on a busy machine: notices an empty queue only if it stays empty for a moment
+            while asyncio.get_running_loop().time() < self._until + 0.05:  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+
+    room = SimpleNamespace(remote_participants={}, on=lambda *_a: None, off=lambda *_a: None,
+                           local_participant=SimpleNamespace(publish_track=lambda *_a: asyncio.sleep(0)))
+    transport = LiveKitTransport(room, lambda _i: asyncio.sleep(0), agent_identity="agent", playback_rate=RATE,
+                                 audio_source=Slow, make_track=lambda _n, _s: None)
+    await transport.join()
+    try:
+        transport.queue_stream(tone(SECOND, 20.0).tobytes())
+        await transport.play(tone(SPOKEN, 0.3).tobytes(), RATE)
+        await asyncio.wait_for(transport.drain(), 5)
+        before = len(transport._source.sent)
+        await wait_until(lambda: len(transport._source.sent) > before + RATE, 5)  # and the book goes on
+    finally:
+        await transport.leave()

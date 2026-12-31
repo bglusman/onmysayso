@@ -60,8 +60,6 @@ COMPARED = ("offered_tools", "may_use_hosted", "guest")
 FIELDS = (*COMPARED, "dispatch")
 # Tools a site has to configure; this suite's config has none of them.
 NOT_CONFIGURED = {"home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe"}
-# New skill-routed tools not yet added to spec/dafny/Policy.dfy (follow-up after repo move).
-UNMODELED_SKILLS = {"announce", "alarms", "reminders"}
 
 DRIVEN = sv.load("turn_decision")
 
@@ -158,7 +156,7 @@ def test_turn_decision_through_the_protocol(
     offered = served[0]["tools"]
     assert len(offered) == len(set(offered)), f"{vec['id']}: a tool is offered twice: {offered}"
     got = {
-        "offered_tools": set(offered) - UNMODELED_SKILLS,
+        "offered_tools": set(offered),
         "may_use_hosted": bool(hh.hosted_llm.requests),
         "guest": text_of(msgs).startswith(GUEST_MARKER),
     }
