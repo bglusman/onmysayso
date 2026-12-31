@@ -238,7 +238,10 @@ worse was not measured here.
 - For a change the core reads the whole call out and asks; only a plain yes of the same person in the next turn, within a minute, does
   exactly that. "Forget it", "delete it" and "never mind" are a no, and whatever is not clear does nothing. A change too long to read out is
   refused. When a turn is cut short after a change was sent, the next one knows that it
-  was made, or may have been. With `"ask_first": false` a tool changes things without a question, unless a server's answer came before it.
+  was made, or may have been. With `"ask_first": false` a tool changes things without a question, unless a server's answer came before it:
+  an assumed voice (one not recognized from this turn's voice, such as a short follow-up, a spoken name under `still_learning`, or an
+  unrecognized voice on a call wake) may still use that tool. Leaving `"ask_first": true` (the default) closes that, because the yes
+  requires a voice recognized from this turn (or a session turn that still sounds alike).
 - What a server answers is cut at 4000 characters and marked as data. After it, the rest of that reply can use only that server, `get_time` and
   `weather`, and any change asks first; once two servers have answered, neither can be used again. So "what is next on my calendar, and set
   a timer for it" takes two requests, and the second has to say the time.

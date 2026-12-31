@@ -551,8 +551,13 @@ async def test_demo_noisy_room_stranger_introduction_line_by_line(tmp_path):
     said = await say_line(3, "I really love vegetable soup with crusty bread and garlic.", dur=10.0)
     assert said == [f"Thanks, we're more than halfway. {QUESTIONS[2]}"]
 
-    # 7. Answer 3 (noisy, enough speech: 34 s >= 30 s -> voice saved!).
+    # 7. Answer 3 (noisy, enough speech: 34 s >= 30 s -> asks Kael to confirm before saving).
     said = await say_line(3, "Last summer I visited the mountains and hiked every day.", dur=10.0)
+    assert said == ["I'm about to remember this voice as Theo. Kael, was that Theo speaking?"]
+    assert intro._meeting is not None and "theo" not in ProfileStore.load(path).roles
+
+    # 7b. Kael confirms in his certain voice -> voice saved!
+    said = await say_line(0, "Yes.")
     assert said == ["Thank you, Theo! I know your voice now. You can ask me anything you like."]
     assert intro._meeting is None and "theo" in ProfileStore.load(path).roles
 

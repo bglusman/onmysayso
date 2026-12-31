@@ -485,9 +485,14 @@ async def talk(tmp_path, monkeypatch, said, *, environ=None, **more):
 
 
 async def test_somebody_new_is_introduced_aloud_and_then_has_their_own_turns(tmp_path, monkeypatch):
-    tts, brain, _ = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (6, "Yes."), *[(6, "A story.")] * 4, (6, "What time is it?")])
+    tts, brain, _ = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (6, "Yes."), *[(6, "A story.")] * 4, (2, "Yes."), (6, "What time is it?")])
     assert tts.said[0].startswith("Hi Robin") and brain.asked == ["What time is it?"]
     assert brain.access[-1].person == "kitchen-robin"
+
+
+async def test_a_new_voice_is_not_saved_before_the_one_who_introduced_it_says_yes(tmp_path, monkeypatch):
+    tts, _, store = await talk(tmp_path, monkeypatch, [(2, "Meet Robin."), (6, "Yes."), *[(6, "A story.")] * 4, (6, "Yes.")])
+    assert any("was that Robin" in line for line in tts.said) and "robin" not in store.roles
 
 
 async def test_a_child_is_introduced_with_the_yes_of_an_adult_and_stays_a_child(tmp_path, monkeypatch):
@@ -660,6 +665,9 @@ async def test_a_running_device_gives_a_child_by_learnt_role_a_childs_turn(tmp_p
     ("none", False, Tier.RESTRICTED, False),
 ])
 async def test_while_something_plays_only_this_very_turns_voice_counts(tmp_path, how, plays, ceiling, drop):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
     cfg = config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")},
                  while_playing={"sources": ["media_player.den"]})
 

@@ -13,8 +13,8 @@ apart at this microphone in either a private or a shared room. Only the voice de
 used. Every enrolled voice must already be in `profiles` (`local-satellite learn NAME --role adult|teen|child FILE...`, checked
 with `local-satellite who FILE...` and `local-satellite check`). Unclear or unknown voices use `unknown` and default to
 `unknown_ceiling = "restricted"`; `children` stay restricted and need an account of their own. A voice can be imitated or
-mistaken: it is not a lock. In a private room a short follow-up during an open voice session keeps the recognized person's
-rights; in a shared room it keeps them only when the turn still sounds like that person. `still_learning` is off by default.
+mistaken: it is not a lock. In a private room (and on a call) a short follow-up during an open voice session keeps the recognized person's
+ordinary rights (lights, timers, music, answers), but high-harm actions (locks, purchases, private memory, hosted audio) and saying yes to an open confirmation require a voice recognized from this turn (or a session turn that still sounds like that person; typed text and channels with no saved voice stay unchanged); otherwise it refuses in one short sentence and asks you to say: "yes, please do that." (a household can change this with the `carried_yes` policy rule). In a shared room it keeps rights only when the turn still sounds like that person. Before saving a new adult voice introduced by a known adult, that adult confirms once at the end with their normal certain voice (or a short yes right after their own clear turn in the introduction that does not sound more like somebody else); two yes or no tries from a wrong voice end politely with nothing saved, while other talk is answered as usual until time runs out. `still_learning` is off by default. Locks and covers go by words here: until the voice is recognized, "close everything in the kitchen" or "dim the garage light" is refused as well.
 When using `[people]`, list `unknown` and every account in `accounts` and `newcomers` under `attested_accounts` in the core's
 config. Without `[people]`, behaviour is unchanged.
 

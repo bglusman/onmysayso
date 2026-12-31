@@ -105,7 +105,8 @@ async def test_a_new_person_agrees_talks_and_is_known_on_every_device(house):
     assert "Thank you" in await house.say(SAM, YES, 2)
     for _ in range(3):
         assert "?" in (r := await house.say(SAM, "I went for a walk.")) or "Tell me" in r
-    assert "I know your voice now" in await house.say(SAM, "And then home.")
+    assert "was that Sam speaking?" in await house.say(SAM, "And then home.")
+    assert "I know your voice now" in await house.say(ALEX, "Yes.")
     assert house.brain.asked == []  # none of it went to the core
     assert await house.device.pick(sound(SAM)) == "k-sam" == await other.pick(sound(SAM))
     assert await house.device.pick(sound(ALEX)) == "k-alex"
@@ -135,7 +136,10 @@ async def meet(house, text: str, voice: float) -> str:
     await house.say(voice, YES)
     for _ in range(2):
         await house.say(voice, "A long story.")
-    return await house.say(voice, "The end of it.")
+    r = await house.say(voice, "The end of it.")
+    if "was that" in r:
+        return await house.say(ALEX, "Yes.")
+    return r
 
 
 @sync
@@ -210,7 +214,8 @@ async def test_two_people_one_after_the_other(house):
     await house.say(PAT, YES)
     for _ in range(3):
         last = await house.say(PAT, "A story.")
-    assert "I know your voice now" in last
+    assert "was that Pat speaking?" in last
+    assert "I know your voice now" in await house.say(ALEX, "Yes.")
 
 
 @sync
@@ -237,7 +242,7 @@ async def test_a_voice_too_much_like_a_known_one_is_not_saved(house):
 @sync
 async def test_the_refusal_of_a_voice_too_much_like_a_known_one_is_said(house, monkeypatch):
     before = saved(house)
-    monkeypatch.setattr(house.device, "_learn", lambda name, clips: "kid")
+    monkeypatch.setattr(house.device, "_learn", lambda name, clips, **kw: "kid")
     await house.say(ALEX, "Meet Sam.")
     assert "Thank you" in await house.say(SAM, YES)
     replies = [await house.say(SAM, "A story.") for _ in range(9)]
@@ -1120,10 +1125,12 @@ async def test_expiry_during_quiet_and_status_questions(house):
 async def test_close_voices_offer_to_listen_longer_then_report_honestly(house, monkeypatch):
     calls = []
 
-    def learn_stub(name, clips):
+    def learn_stub(name, clips, **kw):
         calls.append(len(clips))
         if len(calls) < 3:
             return "kid"
+        if kw.get("require_introducer_confirm"):
+            return "\x00introducer_confirm"
         with changing(house.path) as store:
             store.enroll(name, Role.ADULT, [np.eye(8)[SAM]])
         house.device._voices.refresh()
@@ -1141,6 +1148,8 @@ async def test_close_voices_offer_to_listen_longer_then_report_honestly(house, m
     r2 = await house.say(SAM, "Fourth answer.", 8.0)
     assert "Still a bit too close to Kid" in r2
     r3 = await house.say(SAM, "Fifth answer.", 8.0)
+    assert "was that Sam speaking?" in r3
+    r3 = await house.say(ALEX, "Yes.")
     assert "I know your voice now" in r3
     assert "finished learning Sam's voice" in await house.say(ALEX, "Are you done with Sam's voice?")
 
@@ -1190,6 +1199,8 @@ async def test_close_pair_warns_at_learn_time_and_asks_once_per_conversation(tmp
     intro._meeting.marks = [t_b]
     intro._meeting.turns = 4
     _, learned = await say(2, "Skip.", 2.0)
+    assert "was that Theo speaking?" in learned
+    _, learned = await say(1, "Yes.", 4.0)
     assert "I know your voice now" in learned
     assert "sound a lot alike" in learned and "Kael" in learned and "I'll ask who it is" in learned
     # First unclear turn between Theo and Kael asks once and does NOT hit the core.
@@ -1369,7 +1380,9 @@ async def test_status_checks_saved_voices_first_and_error_after_save_is_honest(h
     house.device._meeting.marks = [np.eye(8)[SAM]]
     house.device._meeting.turns = 4
     monkeypatch.setattr(house.device._voices, "refresh", boom_once)
-    reply = await house.say(SAM, "Skip.", 2.0)
+    ask = await house.say(SAM, "Skip.", 2.0)
+    assert "was that Sam speaking?" in ask
+    reply = await house.say(ALEX, "Yes.", 4.0)
     low = reply.lower()
     assert "voice was saved" in low and "nothing was saved" not in low and "saved nothing" not in low
 
@@ -1473,7 +1486,7 @@ async def test_learn_checks_both_directions_and_warning_names_all_device_lookali
     from onmysayso_voice.speakerid.introduce import _Meeting
     intro._meeting = _Meeting("theo", "alex", [], agreed=True, clips=[np.frombuffer(sound(0, 8.0), "<i2") / 32768] * 4,
                               marks=[theo_b], turns=4)
-    intro._learn = lambda name, clips, practice=False: None
+    intro._learn = lambda name, clips, practice=False, **kw: None
     res = await intro._gather(intro._meeting, "Skip.", "theo", np.frombuffer(sound(0, 2.0), "<i2") / 32768, theo_b,
                               intro._voices.store.scores(theo_b))
     assert "Alex" in res and "Kael" in res and "Stranger" not in res
@@ -1948,10 +1961,10 @@ async def test_cancelled_learn_reconciles_meeting_after_worker_finishes(house, m
     release = threading.Event()
     real_learn = house.device._learn
 
-    def slow_learn(name, clips, practice=False):
+    def slow_learn(name, clips, practice=False, **kw):
         loop.call_soon_threadsafe(started.set)
         release.wait(timeout=5.0)
-        return real_learn(name, clips, practice=practice)
+        return real_learn(name, clips, practice=practice, **kw)
 
     monkeypatch.setattr(house.device, "_learn", slow_learn)
     await house.say(ALEX, "Meet Sam.")
@@ -1959,7 +1972,9 @@ async def test_cancelled_learn_reconciles_meeting_after_worker_finishes(house, m
     house.device._meeting.clips = [np.frombuffer(sound(SAM, 8.0), "<i2") / 32768 for _ in range(4)]
     house.device._meeting.marks = [np.eye(8)[SAM]]
     house.device._meeting.turns = 4
-    turn = asyncio.create_task(house.say(SAM, "Skip.", 2.0))
+    house.device._meeting.awaiting_introducer = True
+    house.device._meeting.ask = "I'm about to remember this voice as Sam. Alex, was that Sam speaking?"
+    turn = asyncio.create_task(house.say(ALEX, "Yes.", 4.0))
     await asyncio.wait_for(started.wait(), timeout=2.0)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -2091,10 +2106,10 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
 
     monkeypatch.setattr(ProfileStore, "save", count_save)
 
-    def blocked_learn(name, clips, practice=False):
+    def blocked_learn(name, clips, practice=False, **kw):
         loop.call_soon_threadsafe(in_learn.set)
         release.wait(timeout=5.0)
-        return real_learn(name, clips, practice=practice)
+        return real_learn(name, clips, practice=practice, **kw)
 
     monkeypatch.setattr(intro, "_learn", blocked_learn)
     await intro.pick(sound(0, 4.0), "Meet Theo.")
@@ -2103,7 +2118,10 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     intro._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro._meeting.marks = [theo_v]
     intro._meeting.turns = 4
-    turn = asyncio.create_task(intro.reply("Skip.", [], Access("k-someone")))
+    intro._meeting.awaiting_introducer = True
+    intro._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro.pick(sound(0, 4.0), "Yes.")
+    turn = asyncio.create_task(intro.reply("Yes.", [], Access("k-alex")))
     await asyncio.wait_for(in_learn.wait(), timeout=2.0)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -2141,7 +2159,10 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     intro1b._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro1b._meeting.marks = [theo_v]
     intro1b._meeting.turns = 4
-    await intro1b.reply("Skip.", [], Access("k-someone"))
+    intro1b._meeting.awaiting_introducer = True
+    intro1b._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro1b.pick(sound(0, 4.0), "Yes.")
+    await intro1b.reply("Yes.", [], Access("k-alex"))
     assert save_count[0] == 0 and "theo" not in ProfileStore.load(path).roles
     monkeypatch.setattr(ProfileStore, "save", orig_save)
     monkeypatch.setattr(intro_mod, "changing", orig_changing)
@@ -2168,7 +2189,10 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     intro2._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro2._meeting.marks = [theo_v]
     intro2._meeting.turns = 4
-    t2 = asyncio.create_task(intro2.reply("Skip.", [], Access("k-someone")))
+    intro2._meeting.awaiting_introducer = True
+    intro2._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro2.pick(sound(0, 4.0), "Yes.")
+    t2 = asyncio.create_task(intro2.reply("Yes.", [], Access("k-alex")))
     await asyncio.wait_for(committed_evt.wait(), timeout=2.0)
     t2.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -2415,10 +2439,10 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
 
     monkeypatch.setattr(ProfileStore, "save", count_save)
 
-    def blocked_learn(name, clips, practice=False):
+    def blocked_learn(name, clips, practice=False, **kw):
         loop.call_soon_threadsafe(in_learn.set)
         release_a.wait(timeout=5.0)
-        return real_learn_a(name, clips, practice=practice)
+        return real_learn_a(name, clips, practice=practice, **kw)
 
     monkeypatch.setattr(intro_a, "_learn", blocked_learn)
     await intro_a.pick(sound(0, 4.0), "Meet Theo.")
@@ -2427,7 +2451,10 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     intro_a._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro_a._meeting.marks = [theo_v]
     intro_a._meeting.turns = 4
-    turn_a = asyncio.create_task(intro_a.reply("Skip.", [], Access("k-someone")))
+    intro_a._meeting.awaiting_introducer = True
+    intro_a._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro_a.pick(sound(0, 4.0), "Yes.")
+    turn_a = asyncio.create_task(intro_a.reply("Yes.", [], Access("k-alex")))
     await asyncio.wait_for(in_learn.wait(), timeout=2.0)
     entry_a = intro_a._in_flight_learn["theo"]
     intro_a.window_closed("k-someone")
@@ -2467,7 +2494,10 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     intro_b._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro_b._meeting.marks = [theo_v]
     intro_b._meeting.turns = 4
-    turn_b = asyncio.create_task(intro_b.reply("Skip.", [], Access("k-someone")))
+    intro_b._meeting.awaiting_introducer = True
+    intro_b._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro_b.pick(sound(0, 4.0), "Yes.")
+    turn_b = asyncio.create_task(intro_b.reply("Yes.", [], Access("k-alex")))
     await asyncio.wait_for(committed_b.wait(), timeout=2.0)
     turn_b.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -2488,8 +2518,8 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     intro_c = make_intro()
     real_learn_c = intro_c._learn
 
-    def commit_then_cancel(name, clips, practice=False):
-        res = real_learn_c(name, clips, practice=practice)
+    def commit_then_cancel(name, clips, practice=False, **kw):
+        res = real_learn_c(name, clips, practice=practice, **kw)
         assert res is None and intro_c._in_flight_learn[name].committed is True
         intro_c._in_flight_learn[name].cancel.set()
         return res
@@ -2501,7 +2531,10 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     intro_c._meeting.clips = [np.frombuffer(sound(1, 8.0), "<i2") / 32768 for _ in range(4)]
     intro_c._meeting.marks = [theo_v]
     intro_c._meeting.turns = 4
-    out_c = await intro_c.reply("Skip.", [], Access("k-someone"))
+    intro_c._meeting.awaiting_introducer = True
+    intro_c._meeting.ask = "I'm about to remember this voice as Theo. Alex, was that Theo speaking?"
+    await intro_c.pick(sound(0, 4.0), "Yes.")
+    out_c = await intro_c.reply("Yes.", [], Access("k-alex"))
     assert out_c == "Okay, I stopped. I saved nothing."
     assert "theo" not in ProfileStore.load(path).roles
     assert "saved nothing" in intro_c._outcomes["theo"].lower()

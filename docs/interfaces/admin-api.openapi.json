@@ -1257,6 +1257,7 @@
            "announce",
            "remind_others",
            "books",
+           "carried_yes",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"
@@ -1440,6 +1441,7 @@
            "announce",
            "remind_others",
            "books",
+           "carried_yes",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"
@@ -1569,6 +1571,7 @@
            "announce",
            "remind_others",
            "books",
+           "carried_yes",
            "alarm_stop"
           ],
           "description": "a decision, as behaviour.list names it"

@@ -699,7 +699,7 @@ class _CoreClient:
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
-                                     saved=known_by.saved) if known_by is not None else None)
+                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None)
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,

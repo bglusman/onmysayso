@@ -69,6 +69,10 @@ lines:
     say: "If I had a free day I would bake bread and read outside."
     wake: false
     seconds: 4.0
+  - who: Kael
+    say: "Yes."
+    wake: false
+    seconds: 1.5
 
 expect:
   - person_enrolled:

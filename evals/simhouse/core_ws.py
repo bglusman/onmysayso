@@ -225,14 +225,7 @@ class InMemoryCoreServer:
                 check=m.InlineSpeakerCheck(score=chk_raw.get("score"), mixed=bool(chk_raw.get("mixed")))
                 if isinstance(chk_raw, dict)
                 else None,
-                voice=m.SpeakerVoice(
-                    how=str(v_raw.get("how", "")),
-                    why=v_raw.get("why"),
-                    nearest=v_raw.get("nearest"),
-                    saved=tuple(str(s) for s in (v_raw.get("saved") or ())),
-                )
-                if isinstance(v_raw, dict)
-                else None,
+                voice=m.parse_voice_wire(v_raw),
             )
             started = self._clock()
             await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)

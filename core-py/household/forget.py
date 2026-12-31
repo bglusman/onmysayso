@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from onmysayso_memory.memory import Event, Viewer, fts_query, words
-from onmysayso_protocol.messages import SpeakerVoice
 from onmysayso_tools.outcome import Failed, Looked, Malformed, Untried
 from onmysayso_tools.tools import ToolContext
 
@@ -51,12 +50,6 @@ class Asked:
     @property
     def it(self) -> str:
         return "it" if len(self.read_out) == 1 else "them"
-
-
-def only_assumed(voice: SpeakerVoice | None) -> bool:
-    """The turn counts as the person's who was recognized a moment ago, but does not sound clearly most like them. Nothing lasting is done on that:
-    it may be somebody else."""
-    return voice is not None and voice.how == "session" and not voice.nearest
 
 
 def _plain(text: str) -> str:
@@ -158,7 +151,7 @@ class ForgetRequest:
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
 
-    def answer(self, said: str, ctx: ToolContext, *, assumed: bool) -> str | None:
+    def answer(self, said: str, ctx: ToolContext, *, assumed: bool, no_voice_for: str | None = None) -> str | None:
         """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over.
         ``assumed``: it is taken for the person recognized a moment ago, and does not sound clearly most like them. That is not enough to forget anything."""
         before, self._before = self._before, None
@@ -182,6 +175,8 @@ class ForgetRequest:
             if before.more:
                 return f"I still couldn't tell whose voice that was, so I kept {before.it}."
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
+            if no_voice_for:
+                return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
             return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
         core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)

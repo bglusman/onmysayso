@@ -10,11 +10,13 @@ import sys
 import time
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from onmysayso_client.people import People, voice_ceiling
 from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
+from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
@@ -220,6 +222,19 @@ def _apply_voice_guards(
     return account, recognized, ceiling, is_between
 
 
+def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, account: str) -> bool:
+    """Whether a turn carried on from somebody's session still sounds like ``account``.
+
+    ``nearest`` alone only says it is not clearly somebody else: a child nobody enrolled passes that. ``alike`` asks for more.
+    """
+    if known is None or known.how != "session":
+        return True
+    everyone = {**people.accounts, **people.newcomers}  # somebody introduced by voice counts too
+    is_alike = everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+    return not voice_is_assumed(SpeakerVoice(how=known.how, why=known.why or None, nearest=known.nearest or None,
+                                             saved=known.saved, alike=is_alike))
+
+
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
@@ -237,42 +252,67 @@ class CeilingPicker:
         self._private = private
         self._unknown_ceiling = unknown_ceiling
         self._roles: dict[str, Role] = {}
+        self._had_store, self._read_store = people.profiles.exists(), False  # it was there; it was read at least once
+        self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def roles(self) -> dict[str, Role]:
+    @property
+    def known_by(self) -> KnownBy | None:
+        return self._known_by if self._known_by is not None else getattr(self._inner, "known_by", None)
+
+    def _load_store(self) -> tuple[dict[str, Role], bool]:
+        """The roles, and whether they can be relied on. No file yet is a household that has introduced nobody; a file that was there
+        and is gone, or one that could never be read, is not."""
         try:
             self._roles = ProfileStore.load(self._people.profiles).roles
+            self._had_store = self._read_store = True
+            return self._roles, True
         except FileNotFoundError:
             self._roles = {}
+            return self._roles, not self._had_store
         except (OSError, ValueError, KeyError) as e:
             log.error("the voice profiles cannot be read, the roles read last stay: %s", type(e).__name__)
-        return self._roles
+            self._had_store = True
+            return self._roles, self._read_store
+
+    def roles(self) -> dict[str, Role]:
+        roles, _ = self._load_store()
+        return roles
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
-        """Whether this turn may have the rights of who it is taken for. In a shared room a turn that only goes on from
-        somebody's last one must also sound like them, or a child's "yes" right after an adult would run as the adult. In a
-        private room it goes on as theirs. The one place that says so, for a household's policy to decide later."""
-        if known is None or known.how != "session" or self._private:
-            return True
-        # ``nearest`` alone only says it is not clearly somebody else: a child nobody enrolled passes that. ``alike`` asks for more.
-        everyone = {**self._people.accounts, **self._people.newcomers}  # somebody introduced by voice counts too
-        return everyone.get(known.nearest) == account and bool(getattr(self._inner, "alike", False))
+        """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
+        last one must also sound like them (``nearest`` and ``alike``), in both shared and private rooms: in a shared
+        room the whole ceiling drops, and in a private room ordinary rights stay while high-harm actions and open
+        confirmations are held back by the core. The one place that says so."""
+        return _session_sounds_alike(self._people, self._inner, known, account)
 
     async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self.ceiling = Tier.RESTRICTED  # while this turn is not judged
+        self._known_by = None
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
-        roles = await asyncio.to_thread(self.roles)
+        roles, store_ok = await asyncio.to_thread(self._load_store)
         account, recognized, self.ceiling, _ = _apply_voice_guards(
             self._inner, self._people, self._unknown_ceiling, account, known, roles,
         )
         self.drop = False
-        if not self._carried_rights(known, account):
-            self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
+        if not store_ok:
+            # Gone or never readable: fails closed like in a call (never counts as "nobody_saved").
+            self._known_by = KnownBy("none", "failed", saved=known.saved if known is not None else ())
+            self.ceiling = min(self.ceiling, self._unknown_ceiling)
+            account = self._people.unknown
+            recognized = False
+        elif not self._carried_rights(known, account):
+            if known is not None and known.how == "session":
+                self._known_by = replace(known, nearest="", alike=False)
+            if not self._private:
+                self.ceiling = min(self.ceiling, voice_ceiling(self._people, self._unknown_ceiling, account, roles, recognized=False))  # never more than before
+        elif known is not None and known.how == "session":
+            self._known_by = replace(known, alike=True)
         if self._playback_mode() != "off":
             # Only a voice judged from this very request counts: not a session's, not several short ones joined, not a name.
             judged = judged_from_turn(self._inner, known)
@@ -316,11 +356,16 @@ class CallAccountPicker:
         self._roles: dict[str, Role] = {}
         self._has_call_voices = True  # fail closed until a profile store load shows none
         self._store_ok = False
+        self._known_by: KnownBy | None = None
         self.ceiling: Tier | None = None
         self.drop = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    @property
+    def known_by(self) -> KnownBy | None:
+        return self._known_by if self._known_by is not None else getattr(self._inner, "known_by", None)
 
     def _load_store(self) -> tuple[dict[str, Role], bool, bool]:
         try:
@@ -349,12 +394,17 @@ class CallAccountPicker:
         """Whether this utterance sounds like ``account`` (this turn's voice, or a session still sounding alike)."""
         if known is None:
             return False
-        if known.how == "voice":
-            return True
-        if known.how != "session":
-            return False
-        everyone = {**self._people.accounts, **self._people.newcomers}
-        return everyone.get(known.nearest) == account and bool(getattr(inner, "alike", False))
+        is_alike = _session_sounds_alike(self._people, inner, known, account) if known.how == "session" else known.alike
+        return not voice_is_assumed(SpeakerVoice(how=known.how, why=known.why or None, nearest=known.nearest or None,
+                                                 saved=known.saved, alike=is_alike))
+
+    def _mark_session_known_by(self, inner: Any, known: KnownBy | None, account: str) -> None:
+        if known is None or known.how != "session":
+            return
+        if _session_sounds_alike(self._people, inner, known, account):
+            self._known_by = replace(known, alike=True)
+        else:
+            self._known_by = replace(known, nearest="", alike=False)
 
     async def pick(
         self,
@@ -367,6 +417,7 @@ class CallAccountPicker:
     ) -> str:
         self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
         self.drop = False
+        self._known_by = None
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
@@ -390,10 +441,14 @@ class CallAccountPicker:
             self.ceiling = min(picked_ceiling, default_speaker.ceiling) if default_speaker is not None else picked_ceiling
             return account
         if not store_ok:
+            self._known_by = KnownBy("none", "failed", saved=known.saved if known is not None else ())
             self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling) if default_speaker is not None else picked_ceiling
             return self._people.unknown
         if not recognized or account == self._people.unknown:
             no_voices_for_calls = (known is not None and known.why == "nobody_saved") or not has_call_voices
+            if no_voices_for_calls:
+                self._known_by = (replace(known, how="none", why="nobody_saved", nearest="")
+                                  if known is not None else KnownBy("none", "nobody_saved"))
             if default_speaker is not None and (no_voices_for_calls or not followup):
                 self.ceiling = default_speaker.ceiling
                 return default_speaker.identity
@@ -402,22 +457,27 @@ class CallAccountPicker:
         if default_speaker is not None:
             # Never widen rights beyond the authenticated account's ceiling.
             if picked_ceiling > default_speaker.ceiling:
+                self._mark_session_known_by(inner, known, default_speaker.identity)
                 self.ceiling = default_speaker.ceiling
                 return default_speaker.identity
             # Lowering (e.g. child speaking on a parent's phone) always switches once recognized.
             if picked_ceiling < default_speaker.ceiling:
+                self._mark_session_known_by(inner, known, account)
                 self.ceiling = picked_ceiling
                 return account
             # A follow-up without the wake phrase that does not sound like the account gets unknown rights and no private memory.
             if followup and not self._sounds_like_account(inner, known, account):
+                self._mark_session_known_by(inner, known, account)
                 self.ceiling = min(default_speaker.ceiling, self._unknown_ceiling)
                 return self._people.unknown
             # Same tier (another adult on a parent's phone): switch only when judged from this utterance's voice.
             if judged_from_turn(inner, known):
                 self.ceiling = min(default_speaker.ceiling, picked_ceiling)
                 return account
+            self._mark_session_known_by(inner, known, default_speaker.identity)
             self.ceiling = default_speaker.ceiling
             return default_speaker.identity
+        self._mark_session_known_by(inner, known, account)
         self.ceiling = picked_ceiling
         return account
 

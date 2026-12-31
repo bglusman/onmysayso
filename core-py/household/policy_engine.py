@@ -15,7 +15,7 @@ from onmysayso_voice.speakerid.access import Cap, DeviceProfile
 
 from household.authority import ProfileName
 from household.decisions import (
-    AskFirstFacts, AskFirstResult, DecisionName, DecisionResult, DecisionStatus,
+    AskFirstFacts, AskFirstResult, CarriedYesFacts, CarriedYesOutcome, DecisionName, DecisionResult, DecisionStatus,
     HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, ModelRouteFacts,
     ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind,
@@ -253,6 +253,7 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
     "open_question": _schema(OpenQuestionFacts, OpenQuestionOutcome, lambda _: OpenQuestionOutcome(allow=False)),
     "unsure_wake": _schema(UnsureWakeFacts, None, lambda _: "silent", {"mode": _UNSURE_WAKE_MODES}),
     "skill_choice": _schema(SkillChoiceFacts, SkillChoiceOutcome, lambda _: SkillChoiceOutcome(choice="ask")),
+    "carried_yes": _schema(CarriedYesFacts, CarriedYesOutcome, lambda _: CarriedYesOutcome(allow=False)),
 }
 
 
@@ -523,6 +524,8 @@ class PolicyDispatcher:
     def decide(self, name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
     @overload
     def decide(self, name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
+    @overload
+    def decide(self, name: Literal["carried_yes"], facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]: ...
     @overload
     def decide(self, name: str, facts: Any) -> DecisionResult[Any]: ...
 

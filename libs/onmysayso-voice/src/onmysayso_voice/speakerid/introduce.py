@@ -5,7 +5,7 @@ people share. ``still_learning``: for the time the voices are not learned well y
 their voice is more like Alex's than like anybody else's, and what is clearly said by one person goes on improving how they are known
 here. It makes it easier to pass for somebody else, so it is a choice. What the new person answers is dealt with here and never reaches the core; what somebody else asks meanwhile, and what is said to be private, does. Rules it keeps: only the voice of
 an enrolled adult can introduce somebody; the yes must not come in the voice of the introducer or of anybody else known; nothing is saved before there is
-enough speech that is clearly told apart from everybody known; a voice is deleted only after the adult who asked for it says yes. Introducing somebody who is known already ("Meet Alex"), or their own
+enough speech that is clearly told apart from everybody known; before saving a new adult voice introduced by a known adult, that adult confirms once; a voice is deleted only after the adult who asked for it says yes. Introducing somebody who is known already ("Meet Alex"), or their own
 "Learn my voice", adds how they sound at this microphone. For a child the introducing adult says yes. Who can be introduced, and what they may do, is configuration.
 """
 
@@ -150,6 +150,8 @@ class _LearnRejected(Exception):
 
 _CANCELLED = "\x00cancelled"
 _CROSS_CHANNEL_MISMATCH = "\x00cross_channel"
+_NEEDS_INTRODUCER_CONFIRM = "\x00introducer_confirm"
+CONFIRM_FAILS = 2  # two failed tries confirming a new adult voice end politely with nothing saved
 _MEETING_ADULT_NOTE = "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest."
 
 
@@ -207,6 +209,10 @@ class _Meeting:
     marks: list[np.ndarray] = field(default_factory=list[np.ndarray])  # one embedding per clip
     close_to: str = ""  # another known voice it sounds close to while still listening for more speech
     awaiting_same_person: bool = False  # waiting for the introducing adult to confirm a cross-channel mismatch
+    awaiting_introducer: bool = False  # waiting for the introducing adult to confirm who spoke before saving
+    confirm_fails: int = 0
+    last_clear_voice: str = ""  # last voice clearly recognized on its own during this introduction
+    short_asked: bool = False  # already asked once for a longer yes on awaiting_introducer
     other_channel: VoiceChannel | None = None
 
     @property
@@ -248,7 +254,7 @@ class Introductions:
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
-        self._pending_pick: tuple[bytes, bool, bool, bool, bool, str | None, bool] | None = None
+        self._pending_pick: tuple[bytes, bool, bool, bool, bool, str | None, bool, str | None] | None = None
         self._own_line = False
         self._saved_during_turn = False
         self._meeting_restricted = False
@@ -323,9 +329,11 @@ class Introductions:
         pending, self._pending_pick = self._pending_pick, None
         if pending is None:
             return
-        pcm, had_meeting, _, _, _, _, _ = pending
+        pcm, had_meeting, _, _, _, _, _, clear_voice = pending
         self._pcm = pcm
         if had_meeting:
+            if clear_voice is not None and self._meeting is not None:
+                self._meeting.last_clear_voice = clear_voice
             self._voices.end_session()
         else:
             self._voices.commit_pick()
@@ -365,6 +373,9 @@ class Introductions:
             raw_score = float(getattr(self._voices, "score", -1.0))
             raw_voice = self._voices.voice_of.get(account)
             voice_only = raw_certain and raw_known.how == "voice" and not _is_ambiguous_pair(raw_known)
+            clear_voice = raw_voice if (account != self._unknown and voice_only and raw_voice is not None) else None
+            if not defer and clear_voice is not None and self._meeting is not None:
+                self._meeting.last_clear_voice = clear_voice
             if not (account != self._unknown and voice_only and raw_score >= KNOWN_WELL):
                 self._meeting_restricted = True
                 self._meeting_lowered_adult = voice_only and self._adult(raw_voice) and raw_score < KNOWN_WELL
@@ -373,11 +384,11 @@ class Introductions:
                 account = self._unknown
             self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
             if defer:
-                self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice, prev_outcome_blocked)
+                self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice, prev_outcome_blocked, clear_voice)
             return account
         if defer:
             self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
-            self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice, prev_outcome_blocked)
+            self._pending_pick = (pcm, had_meeting, prev_only_said, prev_restricted, prev_lowered, prev_consent_voice, prev_outcome_blocked, None)
             return account
         if self._voices.certain and self._voices.known_by.how == "voice":
             self._expire_pair_state()
@@ -550,10 +561,32 @@ class Introductions:
         self._meeting = None
         self._reask_notice = None
 
+    @staticmethod
+    def _awaiting_confirm(m: _Meeting) -> bool:
+        return m.awaiting_same_person or m.awaiting_introducer
+
+    def _needs_introducer_confirm(self, m: _Meeting) -> bool:
+        """True when a known adult introduced a new adult (children already have introducer consent; first person has none)."""
+        return (
+            not self._is_child(m.name)
+            and bool(m.introducer)
+            and m.introducer != m.name
+            and self._adult(m.introducer)
+        )
+
+    def _ask_introducer_confirm(self, m: _Meeting) -> str:
+        name = m.name.title()
+        m.awaiting_introducer = True
+        m.awaiting_same_person = False
+        m.missed = 0
+        m.confirm_fails = 0
+        m.ask = f"I'm about to remember this voice as {name}. {m.introducer.title()}, was that {name} speaking?"
+        return m.ask
+
     def _reask(self, m: _Meeting) -> str:
         if not m.ask:
             return ""
-        if (self._is_child(m.name) and not m.agreed) or m.awaiting_same_person:
+        if (self._is_child(m.name) and not m.agreed) or self._awaiting_confirm(m):
             return m.ask
         return f"{m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
 
@@ -617,7 +650,7 @@ class Introductions:
         m.silences += 1
         if m.silences > MOST_SILENCES:
             return ""
-        who = m.introducer.title() if m.awaiting_same_person else m.name.title()
+        who = m.introducer.title() if self._awaiting_confirm(m) else m.name.title()
         if m.silences == MOST_SILENCES:
             return f"I'll wait. When you're ready, {who}, wake me and we'll go on."
         return f"Are you still there? {m.ask}" if self._is_child(m.name) and not m.agreed else f"{who}, are you there? {m.ask}"
@@ -681,6 +714,7 @@ class Introductions:
         lowered_adult = self._meeting_lowered_adult
         consent_voice = self._meeting_consent_voice
         consent_certain = self.certain or consent_voice is not None
+        raw_too_short = bool(getattr(self._voices, "too_short", False))
         self._meeting_restricted = self._meeting_lowered_adult = False
         self._meeting_consent_voice = None
         self._expire_pair_state()
@@ -691,7 +725,8 @@ class Introductions:
             taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),
                                       history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult,
-                                      consent_voice=consent_voice, consent_certain=consent_certain, meeting_only=not forward)
+                                      consent_voice=consent_voice, consent_certain=consent_certain, too_short=raw_too_short,
+                                      meeting_only=not forward)
         except Exception as e:  # said aloud and logged, and the conversation goes on
             log.exception("introduction failed: %s", type(e).__name__)
             if self._saved_during_turn:
@@ -765,6 +800,8 @@ class Introductions:
                 where = _channel_place(m.other_channel or VoiceChannel.CALL)
                 return (f"Not yet — {title} sounds different from the {title} I know from {where}, "
                         f"so I'm waiting for {m.introducer.title()} to confirm it's the same person.")
+            if m.awaiting_introducer:
+                return f"Not yet — I'm waiting for {m.introducer.title()} to confirm that was {title} speaking before I save the voice."
             need = max(0.0, ENOUGH_S - m.seconds)
             left = max(0, MOST_TURNS - m.turns)
             if m.close_to:
@@ -850,7 +887,7 @@ class Introductions:
                       history: list[dict[str, str]], access: Any,
                       kwargs: dict[str, Any], lowered_adult: bool = False,
                       consent_voice: str | None = None, consent_certain: bool = False,
-                      meeting_only: bool = False) -> str | None:
+                      too_short: bool = False, meeting_only: bool = False) -> str | None:
         """``voice``: whose the picker says it is. ``taken``: also when it is only their session. None: this turn is not about an introduction."""
         if self._meeting is not None and self._clock() - self._touched > EXPIRES_S:
             log.info("introduction dropped: nobody went on with it")
@@ -882,9 +919,13 @@ class Introductions:
         if self._private.search(text):
             return None  # for the core, and not kept; access was already lowered in reply()
         if not len(x):
+            if m.awaiting_introducer:
+                return None
             return self._again(m, m.ask) if not m.agreed or m.awaiting_same_person else f"I didn't hear anything there. {m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
-        if m.awaiting_same_person:
-            return await self._confirm_same_person(m, text, voice, consent_voice=consent_voice, lowered_adult=lowered_adult)
+        if self._awaiting_confirm(m):
+            return await self._confirm_same_person(m, text, voice, x=x, consent_voice=consent_voice,
+                                                   consent_certain=consent_certain, lowered_adult=lowered_adult,
+                                                   too_short=too_short)
         mark = await asyncio.to_thread(self._embed, x)
         known = self._voices.store.scores(mark, channel=self._channel)
         return self._consent(m, text, voice, x, mark, known, consent_voice=consent_voice, consent_certain=consent_certain) if not m.agreed else await self._gather(
@@ -966,7 +1007,7 @@ class Introductions:
         return voice is not None and voice not in self._children and self._voices.store.roles.get(voice) is Role.ADULT
 
     def _meet(self, names: list[str], introducer: str) -> str:
-        self._meeting = m = _Meeting(names[0], introducer, names[1:])
+        self._meeting = m = _Meeting(names[0], introducer, names[1:], last_clear_voice=introducer)
         m.ask = "If I may learn your voice, please say: yes, you can learn my voice."
         if self._is_child(m.name):
             m.ask = f"{introducer.title()}, if I may learn {m.name.title()}'s voice, please say: yes, you can learn {m.name.title()}'s voice."
@@ -1102,9 +1143,13 @@ class Introductions:
                 other_ch = VoiceChannel.CALL if self._channel is VoiceChannel.HOUSE else VoiceChannel.HOUSE
                 where = _channel_place(other_ch)
                 m.awaiting_same_person = True
+                m.awaiting_introducer = False
                 m.other_channel = other_ch
                 m.missed = 0
+                m.confirm_fails = 0
                 m.ask = f"{name} sounds different from the {name} I know from {where}. Is it the same person?"
+        elif other == _NEEDS_INTRODUCER_CONFIRM:
+            self._ask_introducer_confirm(m)
         elif other == m.name:
             self._finish_meeting(m, f"No, that didn't sound enough like the {name} I already know, so I saved nothing.")
             self._queue_meeting_outcome(m, f"That didn't sound enough like the {name} I know, so I saved nothing.")
@@ -1137,20 +1182,92 @@ class Introductions:
                 f"I could not learn {name}'s voice because it sounded too much like {other.title()}'s, so I saved nothing.",
             )
 
+    def _confirm_retry(self, m: _Meeting, line: str) -> str | None:
+        if m.awaiting_introducer:
+            m.confirm_fails += 1
+            if m.confirm_fails >= CONFIRM_FAILS:
+                name = m.name.title()
+                self._outcomes[m.name] = f"No, {m.introducer.title()} didn't confirm {name}'s voice, so I saved nothing."
+                return self._next(m, f"I didn't get confirmation from {m.introducer.title()}, so I saved nothing. You can try again whenever you're ready.")
+            return line
+        return self._again(m, line)
+
+    def _introducer_clear(self, m: _Meeting, mark: np.ndarray, scores: Mapping[str, float], intro_score: float) -> bool:
+        """True when ``intro_score`` clears any close pair and leads every other saved voice and the newcomer by ``AHEAD_MIN``."""
+        if unclear_pair(m.introducer, scores, self._voices.close_pairs, self._voice_policy().margin):
+            return False
+        other_saved = max((s for n, s in scores.items() if n != m.introducer), default=-1.0)
+        if intro_score - other_saved <= AHEAD_MIN:
+            return False
+        return not (m.marks and intro_score - cosine(np.mean(m.marks, axis=0), mark) <= AHEAD_MIN)
+
+    async def _introducer_leads(self, m: _Meeting, x: np.ndarray) -> bool:
+        """True when ``x`` leads every other saved voice and the newcomer's sample for ``m.introducer``."""
+        if not len(x):
+            return False
+        mark = await asyncio.to_thread(self._embed, x)
+        scores = self._voices.store.scores(mark, channel=self._channel)
+        return self._introducer_clear(m, mark, scores, scores.get(m.introducer, -1.0))
+
+    async def _short_yes_ok(self, m: _Meeting, x: np.ndarray) -> bool:
+        """Accept a too-short yes when the last clear turn in this introduction was the introducer's
+        and this utterance is alike enough to them and clearly ahead of everybody else and the newcomer."""
+        if m.last_clear_voice != m.introducer or not len(x):
+            return False
+        if float(np.sqrt(np.mean(np.square(x)))) < MIN_RMS:
+            return False
+        mark = await asyncio.to_thread(self._embed, x)
+        scores = self._voices.store.scores(mark, channel=self._channel)
+        intro_score = scores.get(m.introducer, -1.0)
+        short_threshold = float(getattr(self._voices._picker, "_short_threshold", 0.3))
+        if intro_score < short_threshold:
+            return False
+        return self._introducer_clear(m, mark, scores, intro_score)
+
     async def _confirm_same_person(self, m: _Meeting, text: str, voice: str | None, *,
-                                   consent_voice: str | None = None, lowered_adult: bool = False) -> str | None:
+                                   x: np.ndarray | None = None,
+                                   consent_voice: str | None = None, consent_certain: bool = False,
+                                   lowered_adult: bool = False, too_short: bool = False) -> str | None:
         name = m.name.title()
         where = _channel_place(m.other_channel or VoiceChannel.CALL)
         answer = answered(text)
         if answer is None and not text.rstrip().endswith("?") and re.fullmatch(
-            _OPEN + rf"(?:yes|yeah|yep|yup)\W+(?:it(?:'s|’s| is)|that(?:'s|’s| is)|he(?:'s|’s| is)|she(?:'s|’s| is)|they(?:'re|’re| are))\s+(?:the same(?: person| one)?|{re.escape(m.name)})" + _END,
+            _OPEN + rf"(?:yes|yeah|yep|yup)\W+(?:it(?:'s|’s| is| was)|that(?:'s|’s| is| was)|he(?:'s|’s| is| was)|she(?:'s|’s| is| was)|they(?:'re|’re| are| were))\s+(?:the same(?: person| one)?|{re.escape(m.name)}(?:\s+speaking)?)" + _END,
             text, re.I,
         ):
             answer = True
         if answer is True:
+            if m.awaiting_introducer:
+                c_voice = consent_voice if consent_voice is not None else voice
+                if c_voice == m.introducer and c_voice != m.name and self._adult(c_voice) and consent_certain:
+                    if x is None or not await self._introducer_leads(m, x):
+                        return self._confirm_retry(m, f"I need {m.introducer.title()} to confirm that was {name}. {m.ask}")
+                    m.awaiting_same_person = False
+                    m.awaiting_introducer = False
+                    m.confirm_fails = 0
+                    m.short_asked = False
+                    return await self._save_meeting(m, confirmed_same_person=False, confirmed_introducer=True)
+                if too_short:
+                    if x is not None and await self._short_yes_ok(m, x):
+                        m.awaiting_same_person = False
+                        m.awaiting_introducer = False
+                        m.confirm_fails = 0
+                        m.short_asked = False
+                        return await self._save_meeting(m, confirmed_same_person=False, confirmed_introducer=True)
+                    if not m.short_asked:
+                        m.short_asked = True
+                        return f"{m.introducer.title()}, please say: yes, that was {name}."
+                    self._outcomes[m.name] = f"No, I wasn't sure enough that it was {m.introducer.title()}, so I didn't save {name}'s voice."
+                    return self._next(
+                        m,
+                        f"I still couldn't tell that it was you, {m.introducer.title()}, so I didn't save {name}'s voice. You can try again later.",
+                    )
+                return self._confirm_retry(m, f"I need {m.introducer.title()} to confirm that was {name}. {m.ask}")
             if voice == m.introducer and voice != m.name and self._adult(voice) and self.certain:
                 m.awaiting_same_person = False
-                return await self._save_meeting(m, confirmed_same_person=True)
+                m.awaiting_introducer = False
+                m.confirm_fails = 0
+                return await self._save_meeting(m, confirmed_same_person=True, confirmed_introducer=True)
             if voice is None and lowered_adult and consent_voice == m.introducer:
                 self._outcomes[m.name] = f"No, I wasn't sure enough that it was {m.introducer.title()}, so I left {name}'s voice as it was."
                 return self._next(
@@ -1158,27 +1275,36 @@ class Introductions:
                     f"I'm not sure enough that it's you, {m.introducer.title()}, so I left {name}'s voice as it was. You can try again later.",
                 )
             if voice is None and consent_voice == m.introducer:
-                return self._again(m, f"I need to hear a little more to be sure it's you, {m.introducer.title()}. {m.ask}")
-            return self._again(m, f"I need {m.introducer.title()} to confirm whether that's the same {name}. {m.ask}")
+                return self._confirm_retry(m, f"I need to hear a little more to be sure it's you, {m.introducer.title()}. {m.ask}")
+            return self._confirm_retry(m, f"I need {m.introducer.title()} to confirm whether that's the same {name}. {m.ask}")
         if answer is False:
             c_voice = consent_voice if consent_voice is not None else voice
             if c_voice == m.introducer or self._adult(c_voice):
+                if m.awaiting_introducer:
+                    self._outcomes[m.name] = f"No, {m.introducer.title()} didn't confirm {name}'s voice, so I saved nothing."
+                    return self._next(m, f"Okay, I didn't save {name}'s voice. I saved nothing.")
                 self._outcomes[m.name] = f"No, I didn't save {name}'s voice because it sounded different from the {name} I know from {where}, so I saved nothing."
                 return self._next(m, f"Okay, I won't save that as {name}'s voice. I saved nothing.")
-            return self._again(m, f"I need {m.introducer.title()} to tell me whether that's the same {name}. {m.ask}")
+            what = f"that was {name}" if m.awaiting_introducer else f"whether that's the same {name}"
+            return self._confirm_retry(m, f"I need {m.introducer.title()} to tell me {what}. {m.ask}")
+        if m.awaiting_introducer:
+            return None
         return self._again(m, None)
 
-    async def _save_meeting(self, m: _Meeting, *, confirmed_same_person: bool = False) -> str:
+    async def _save_meeting(self, m: _Meeting, *, confirmed_same_person: bool = False,
+                            confirmed_introducer: bool = False) -> str:
         name = m.name.title()
         if (pending := self._in_flight_learn.get(m.name)) is not None and pending.task is not None and not pending.task.done():
             return f"I'm still finishing saving {name}'s voice. Ask me in a moment if I know your voice."
         cancel = threading.Event()
         entry = _InFlightLearn(task=None, cancel=cancel)
         self._in_flight_learn[m.name] = entry
+        learn_kw: dict[str, bool] = {}
         if confirmed_same_person:
-            task = asyncio.create_task(asyncio.to_thread(self._learn, m.name, m.clips, confirmed_same_person=True))
-        else:
-            task = asyncio.create_task(asyncio.to_thread(self._learn, m.name, m.clips))
+            learn_kw["confirmed_same_person"] = True
+        if not confirmed_introducer and self._needs_introducer_confirm(m):
+            learn_kw["require_introducer_confirm"] = True
+        task = asyncio.create_task(asyncio.to_thread(self._learn, m.name, m.clips, **learn_kw))
         entry.task = task
         try:
             other = await asyncio.shield(task)
@@ -1200,10 +1326,14 @@ class Introductions:
             other_ch = VoiceChannel.CALL if self._channel is VoiceChannel.HOUSE else VoiceChannel.HOUSE
             where = _channel_place(other_ch)
             m.awaiting_same_person = True
+            m.awaiting_introducer = False
             m.other_channel = other_ch
             m.missed = 0
+            m.confirm_fails = 0
             m.ask = f"{name} sounds different from the {name} I know from {where}. Is it the same person?"
             return m.ask
+        if other == _NEEDS_INTRODUCER_CONFIRM:
+            return self._ask_introducer_confirm(m)
         if other == m.name:
             self._outcomes[m.name] = f"No, that didn't sound enough like the {name} I already know, so I saved nothing."
             return self._next(m, f"That didn't sound enough like the {name} I know, so I saved nothing.")
@@ -1335,10 +1465,12 @@ class Introductions:
                 return other
         return None
 
-    def _learn(self, name: str, clips: list[np.ndarray], *, practice: bool = False, confirmed_same_person: bool = False) -> str | None:
+    def _learn(self, name: str, clips: list[np.ndarray], *, practice: bool = False, confirmed_same_person: bool = False,
+               require_introducer_confirm: bool = False) -> str | None:
         """Saves the voice. Or nothing, and returns why: the known voice it is too much like, ``name`` when it is too unlike
         that known voice on this channel, ``_CROSS_CHANNEL_MISMATCH`` when it is unlike their print on the other channel and
-        needs the introducing adult's yes, or ``_CANCELLED`` if cancelled before keeping the save."""
+        needs the introducing adult's yes, ``_NEEDS_INTRODUCER_CONFIRM`` when a known adult must confirm before saving,
+        or ``_CANCELLED`` if cancelled before keeping the save."""
         state = None if practice else self._in_flight_learn.get(name)
         cancel = state.cancel if state is not None else None
         size = int(PIECE_S * MODEL_RATE)
@@ -1355,6 +1487,8 @@ class Introductions:
         if (blocker := self._collision_blocker(self._voices.store, name, marks, normed, own, practice=practice,
                                                confirmed_same_person=confirmed_same_person)) is not None:
             return blocker
+        if require_introducer_confirm:
+            return _NEEDS_INTRODUCER_CONFIRM
         local = state or _InFlightLearn(task=None, cancel=cancel or threading.Event())
         try:
             with changing(self._profiles) as store:

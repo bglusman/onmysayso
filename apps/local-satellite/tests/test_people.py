@@ -230,8 +230,8 @@ async def test_introductions_in_local_satellite(tmp_path, monkeypatch):
     def voice(k: int, seconds: float = 6.0) -> np.ndarray:
         return noise(seconds, k / 20 * 3 ** 0.5)
 
-    said = ["Librarian, meet Robin.", "Yes.", *["A story."] * 4, "What time is it?"]
-    speakers = [2, 6, 6, 6, 6, 6, 6]
+    said = ["Librarian, meet Robin.", "Yes.", *["A story."] * 4, "Yes.", "What time is it?"]
+    speakers = [2, 6, 6, 6, 6, 6, 2, 6]
     room, brain, stt, tts = FakeRoom(), Brain(), Stt(*said), Tts(0.2)
     s = Session(cfg, room, stt=stt, tts=tts, brain=brain, **parts())
     task = asyncio.create_task(s.run())

@@ -60,7 +60,7 @@ from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
 from onmysayso_tools.tools import TIMER_WORDS, ToolContext
-from onmysayso_voice.speakerid.access import Cap
+from onmysayso_voice.speakerid.access import HIGH_HARM, Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
 from web_client.server import Config, InterimText
@@ -72,10 +72,10 @@ from household.authority import (
 )
 from household.config import DEFAULT_FOREGROUND_S, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig, endpoint_is_private_capable
 from household.decisions import (
-    LOWERED_TO_RESTRICTED, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts, MemoryVisibilityFacts,
-    OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
-from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer
-from household.forget import Asked, ForgetRequest, only_assumed
+    LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
+    MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
+from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
+from household.forget import Asked, ForgetRequest
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, ErrorCategory, TurnCancelled
@@ -238,6 +238,7 @@ class _AssistantAdapter:
         last_devices: Callable[[Viewer], tuple[tuple[str, ...], bool]] = lambda viewer: ((), False),
         forgetting: ForgetRequest | None = None,
         speaker_voice: m.SpeakerVoice | None = None,
+        no_voice_for: str | None = None,
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
@@ -263,6 +264,7 @@ class _AssistantAdapter:
         self.skill_order, self.skill_words, self.offer_timeout_s = skill_order, skill_words or {}, offer_timeout_s
         self.turn_source, self.addressed_cfg, self.ringing = turn_source, addressed_cfg, ringing
         self.speaker_voice = speaker_voice  # how a shared microphone knows whose turn this is (None: it did not say)
+        self.no_voice_for = no_voice_for  # person name when others have saved voices and this person does not
         self.forgetting = forgetting
         self.last_devices = last_devices  # what "it" is: see ``ConnectionHistory.last_devices``
         self.books_offered = books_offered  # the turn just before listed audiobooks: "pick one" means one of them
@@ -446,6 +448,15 @@ def _voice_recognized(slot: SlotView, voice: m.SpeakerVoice | None, *, guest_hin
     if guest_hint or slot.state is not SlotState.IDENTIFIED or voice is None or slot.ceiling == "unknown":
         return False
     return voice.how == "voice"
+
+
+def _carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None) -> bool:
+    """True when a turn's voice must not answer yes to an open confirmation under ``carried_yes`` policy."""
+    if not m.voice_is_assumed(voice) or voice is None:
+        return False
+    facts = CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="confirm")
+    res = decision.dispatcher.decide("carried_yes", facts) if decision.dispatcher is not None else decide("carried_yes", facts)
+    return not unwrap_decision(res).allow
 
 
 def _policy_profile(decision: TurnDecision) -> str:
@@ -868,7 +879,8 @@ class HouseholdAgent(Agent):
                 and forgetting._before is not None
                 and (forgetting._before.private or forgetting._before.local)
             )
-            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=only_assumed(voice))) is not None:
+            no_voice_for: str | None = getattr(self.assistant, "no_voice_for", None)
+            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=_carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
                 if was_private_before:
                     turn_log.private_context = True
                     turn_log.core_private_reply = True
@@ -880,7 +892,8 @@ class HouseholdAgent(Agent):
                 asked_in = replace(decision, context_private=False)
                 on_tool(True)
                 try:
-                    reply = mcp.answer(command, person=decision.person,
+                    reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
+                                       no_voice_for=no_voice_for,
                                        may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in) is None)
                 finally:
                     on_tool(False)
@@ -2567,6 +2580,17 @@ class HouseholdBrain:
                 limit=limit, playing=is_playing, turn_source=turn_source, voice_recognized=voice_ok,
                 dispatcher=self._policy,
             )
+            if m.voice_is_assumed(voice) and (decision.access.caps & HIGH_HARM):
+                assert voice is not None
+                cy = unwrap_decision(self._policy.decide(
+                    "carried_yes", CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="high_harm"),
+                ))
+                if not cy.allow:
+                    decision = replace(
+                        decision,
+                        access=replace(decision.access, caps=decision.access.caps & ~HIGH_HARM),
+                        assumed_high_harm=True,
+                    )
             log.info(
                 "gateway turn=%s acct=%s basis=%s profile=%s",
                 turn_id,
@@ -2682,7 +2706,8 @@ class HouseholdBrain:
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
-            unsure_whose=only_assumed(voice),
+            unsure_whose=m.voice_is_assumed(voice),
+            session_unsure=voice is not None and voice.how == "session" and voice.alike is not True,
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
             open_items_fn=lambda: self.timers.open_items(
                 device.device_id, owner=timer_owner, quiet=timer_quiet
@@ -2849,6 +2874,7 @@ class HouseholdBrain:
             forgetting=forgetting,
             mcp=turn_mcp,
             speaker_voice=voice,
+            no_voice_for=unknown_voice_name(voice, decision.person, {p for d in self._cfg.devices for p in (d.user, *(a.person for a in d.attested_accounts.values())) if p}) if m.voice_is_assumed(voice) else None,
             skills=self._skills,
             skill_router=self._skill_router,
             form_store=self._form_store,

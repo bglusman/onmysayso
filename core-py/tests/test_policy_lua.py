@@ -33,6 +33,7 @@ from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
 from household.decisions import (  # noqa: E402
     AskFirstFacts,
+    CarriedYesFacts,
     DecisionStatus,
     HostedAllowedFacts,
     HostedAllowedOutcome,
@@ -503,6 +504,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     )),
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("skill_choice", SkillChoiceFacts(reasons={"alpha": "own", "beta": "catalogue"}, order=("beta", "alpha"))),
+    ("carried_yes", CarriedYesFacts(how="session", alike=False, kind="confirm")),
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
     ("announce", _announce_facts()),

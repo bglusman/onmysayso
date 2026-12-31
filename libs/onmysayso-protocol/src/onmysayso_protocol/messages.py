@@ -223,21 +223,50 @@ def _name(field_name: str, v: Any) -> str:
     return v
 
 
-def _voice(v: Any) -> SpeakerVoice | None:
-    """It is only for the assistant to say. One that is not understood, such as a newer device's, is left out: it must not cost the turn."""
+def _voice(v: Any) -> SpeakerVoice:
+    """Parse ``speaker.voice``; any malformed value fails closed to ``none`` / ``failed`` so it never looks unchecked."""
     try:
         return _parse_voice(v)
     except ProtocolError:
-        return None
+        return SpeakerVoice(how="none", why="failed")
+
+
+def parse_voice_wire(v: Any) -> SpeakerVoice | None:
+    """Parse an optional wire ``speaker.voice`` value; absent (``None``) stays ``None``, malformed fails closed."""
+    return None if v is None else _voice(v)
+
+
+def voice_is_assumed(voice: SpeakerVoice | None) -> bool:
+    """True when a turn's voice does not prove who is speaking for high-harm actions or open confirmations.
+
+    Only ``how == "voice"`` or ``how == "session"`` with ``alike is True`` proves it.
+    ``None`` (no voice check: typed text, or a satellite with no voice recognition) and
+    ``how == "none"`` with ``why == "nobody_saved"`` (nobody has a saved voice for that channel)
+    stay as today. Every other value (``none``, ``name``, ``short_reply``, ``session`` without
+    ``alike is True``, anything unknown or malformed) counts as assumed.
+    """
+    if voice is None:
+        return False
+    if voice.how == "voice":
+        return False
+    if voice.how == "session" and voice.alike is True:
+        return False
+    if voice.how == "none" and voice.why == "nobody_saved":
+        return False
+    return True
 
 
 def _parse_voice(v: Any) -> SpeakerVoice:
     if not isinstance(v, dict):
         raise _bad("speaker.voice", "expected an object")
     how = _enum("speaker.voice.how", VOICE_HOW)(v.get("how"))
+    alike = v.get("alike")
+    if alike is not None and not isinstance(alike, bool):
+        raise _bad("speaker.voice.alike", "expected a boolean")
     return SpeakerVoice(how=how, why=_opt(_enum("speaker.voice.why", VOICE_WHY))(v.get("why")),
                         nearest=None if v.get("nearest") is None else _name("speaker.voice.nearest", v["nearest"]),
-                        saved=() if v.get("saved") is None else _names(v["saved"]))
+                        saved=() if v.get("saved") is None else _names(v["saved"]),
+                        alike=alike)
 
 
 def _speaker(v: Any) -> TurnSpeaker:
@@ -247,7 +276,7 @@ def _speaker(v: Any) -> TurnSpeaker:
         raise _bad("speaker.account", "required")
     account = _account(v["account"])
     check = None if v.get("check") is None else _inline_check(v["check"])
-    voice = None if v.get("voice") is None else _voice(v["voice"])
+    voice = parse_voice_wire(v.get("voice"))
     return TurnSpeaker(account=account, check=check, voice=voice)
 
 
@@ -288,6 +317,7 @@ class SpeakerVoice:
     why: str | None = None
     nearest: str | None = None
     saved: tuple[str, ...] = ()
+    alike: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -670,7 +700,7 @@ def _encode_value(v: Any) -> Any:
         return out
     if isinstance(v, SpeakerVoice):
         return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),
-                **({"saved": list(v.saved)} if v.saved else {})}
+                **({"saved": list(v.saved)} if v.saved else {}), **({"alike": v.alike} if v.alike is not None else {})}
     if isinstance(v, InlineSpeakerCheck):
         out = {"mixed": v.mixed}
         if v.score is not None:

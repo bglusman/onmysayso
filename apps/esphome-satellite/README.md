@@ -77,7 +77,7 @@ sentence, with its pauses and the half second or so before the first word.
 
 **Once recognized, you stay recognized.** After one match the next turns are yours, also a short "yes" that could be anybody's. That ends when
 a turn reaches the normal limit (`threshold`) for another saved voice and sounds at least as much like that one as like you; when a turn is clearly not your voice; or when no turn sounded clearly most like you for a while (`keep_s`: 5 minutes at `relaxed`, 3 at `balanced`, 1 at
-`strict`). **The cost, in a private room: a short remark that somebody else makes right after you counts as yours**, with what your account may do. At `relaxed` and `balanced`
+`strict`). **The cost, in a private room: a short remark that somebody else makes right after you counts as yours for ordinary things** (lights, timers, music, answers); high-harm actions (locks, purchases, private memory, hosted audio) and saying yes to an open confirmation still need a turn that sounds like you. At `relaxed` and `balanced`
 only a turn with about two seconds of speech or more can be found to be clearly not your voice; at `strict` every turn can.
 
 **When it could be you or somebody else in the house.** Sometimes a turn fits you best and another saved voice, say your child's, almost as well (within `margin`), whether both are high or both are low. At `relaxed` and
@@ -87,7 +87,7 @@ and deletes nothing lasting, and it cannot cancel all timers at once. It does no
 
 In a **shared room**, a remark that only goes on from your last one has your rights only if it also sounds like you. A very
 short "yes" or "stop" may not: then it runs with `unknown_ceiling`, and you are asked for a full sentence when it matters.
-In a private room it stays yours.
+In a **private room** (and on a call), it keeps ordinary rights (lights, timers, music, answers), but high-harm actions (locks, purchases, private memory, hosted audio) and saying yes to an open confirmation require a voice recognized from this turn (or a session turn that still sounds like you; typed text and channels with no saved voice stay unchanged); otherwise it refuses in one short sentence and asks you to say: "yes, please do that." A household can change this with the `carried_yes` policy rule. Locks and covers go by words here: until the voice is recognized, "close everything in the kitchen" or "dim the garage light" is refused as well.
 
 So right after a match a stranger, and sometimes another member of the household, is easily taken for you at `relaxed` and `balanced`; at
 `strict` much less often. Set `keep_s = 0` where nobody may ever be taken for the one before: then every turn is judged by itself, and unclear
@@ -97,7 +97,7 @@ At every level a voice is a signal and not security: a recording or a similar vo
 account may do, which is set in the core. To confirm that something is forgotten, or to be remembered as something you said, a turn must also sound clearly more like you than like any other saved voice; if not, you
 are asked for a few more words when it matters. Whatever saves or deletes a voice needs a turn that is recognized by itself. The limits (`threshold` and the others in `config.example.toml`) can be set one by one; those count before the level.
 
-**Somebody new.** With `newcomers`, an adult whose voice is known says "Meet Robin". Robin is asked, answers a few questions, and is
+**Somebody new.** With `newcomers`, an adult whose voice is known says "Meet Robin". Robin is asked, answers a few questions, and before anything is saved the adult who introduced them confirms once ("I'm about to remember this voice as Robin. Kael, was that Robin speaking?") with their normal certain voice (or a short yes right after their own clear turn in the introduction that does not sound more like somebody else); two yes or no tries from a wrong voice end politely with nothing saved, while other talk is answered as usual until time runs out (if no known adult introduced them, it saves without that extra step). Robin is
 known from then on, on every device that uses the same voice file and names Robin in its own `newcomers`. "Forget Robin" removes the voice of a newcomer, once the adult who said it confirms;
 somebody in `accounts` is removed by learning the file anew. Names must be heard as they are written. For a child the adult says yes.
 "Meet Alex", for somebody known who is not recognized here, or Alex's own "Learn my voice", adds how they sound at this microphone. With `still_learning`, "Hi, it's Alex"
