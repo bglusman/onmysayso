@@ -56,7 +56,7 @@ export function view(data, { go }) {
 }
 
 function look() {
-  const choice = pick("On this browser", "density", [["roomy", "Roomy", "Large headings and much air. Good on a phone."], ["compact", "Compact", "Slim headings and close rows. A household on one screen."]], density(), useDensity);
+  const choice = pick("On this browser", "density", [["roomy", "Roomy", "Large headings and much air."], ["compact", "Compact", "Slim headings and close rows. A household on one screen."]], density(), useDensity);
   for (const b of choice.querySelectorAll("input")) b.dataset.densityChoice = b.value;
   return part("How it looks", {}, choice);
 }

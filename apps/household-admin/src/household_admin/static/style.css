@@ -102,10 +102,11 @@ main > .rows { border-top: 0; }
 .chip[data-tone="hush"] { background: var(--hush); }
 .sign { font-weight: 800; }
 
-/* ---- things to press: at least 44 pixels, and nothing that only shows on hover */
+/* ---- things to press: 44 px for main actions on touch, at least 24 px with spacing for quiet list actions, and nothing that only shows on hover */
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: var(--control); padding: 4px var(--control-side); font-weight: 700; line-height: 1.2; text-decoration: none; background: var(--ink); color: var(--paper); border: 2px solid var(--ink); border-radius: var(--corner) var(--corner) var(--corner) 0; }
 .btn.quiet, .btn.danger { background: transparent; color: var(--ink); }
-.btn.quiet:hover { background: var(--sunk); }
+.btn.quiet { min-height: 28px; min-width: 28px; padding: 3px 10px; font-weight: 600; border-width: 1px; border-color: var(--soft); border-radius: min(var(--corner), 10px) min(var(--corner), 10px) min(var(--corner), 10px) 0; }
+.btn.quiet:hover { background: var(--sunk); border-color: var(--ink); }
 .btn.danger { border-color: var(--no); }
 .btn.danger:hover { background: var(--no); color: var(--on-colour); }
 .btn.on-colour { background: var(--on-colour); border-color: var(--on-colour); color: #fff; }
@@ -113,7 +114,7 @@ main > .rows { border-top: 0; }
 .btn:disabled { opacity: .45; cursor: default; }
 .btn[aria-disabled] { opacity: .45; cursor: default; }
 .btn[aria-busy] { opacity: .6; cursor: progress; }
-.btn[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.btn[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 .actions { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; }
 
 .toggle { display: grid; gap: 4px; max-width: 640px; }
@@ -288,7 +289,7 @@ thead th { font-size: 15px; color: var(--soft); border-bottom-color: var(--rule)
 .entrance h1 { font-size: clamp(50px, 13vw, 96px); line-height: .94; }
 .entrance .lead { font-size: 20px; }
 .entrance .mark span, .entrance .btn { background: var(--on-colour); border-color: var(--on-colour); color: #fff; }
-.entrance .btn.quiet { background: transparent; color: var(--on-colour); }
+.entrance .btn.quiet { background: transparent; color: var(--on-colour); border-color: currentColor; }
 .entrance small, .entrance .small, .entrance .note { color: inherit; }
 .entrance input { background: #fff; color: #17130f; border-color: var(--on-colour); }
 .entrance ::placeholder { color: #5d554d; }
@@ -393,7 +394,8 @@ body:has(.toast) main { padding-bottom: calc(190px + env(safe-area-inset-bottom)
 
 /* ---- compact: sizes come from the tokens. Here is only what stands somewhere else. */
 [data-density="compact"] body { line-height: 1.4; }
-[data-density="compact"] .stage { --band: var(--rule); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; background: none; color: var(--ink); border-bottom: 2px solid var(--rule); box-shadow: inset 10px 0 0 var(--band); padding-left: 28px; }
+[data-density="compact"] .stage { --band: var(--rule); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; background: none; color: var(--ink); border-bottom: 2px solid var(--rule); box-shadow: inset 10px 0 0 var(--band); padding-block: var(--pad-band); padding-left: 26px; }
+[data-density="compact"][data-shell="app"] .stage { padding-top: calc(var(--pad-band) + env(safe-area-inset-top)); }
 [data-density="compact"] .stage[data-tone="yes"] { --band: var(--yes); }
 [data-density="compact"] .stage[data-tone="some"] { --band: var(--some); }
 [data-density="compact"] .stage[data-tone="no"] { --band: var(--no); }
@@ -464,6 +466,10 @@ body:has(.toast) main { padding-bottom: calc(190px + env(safe-area-inset-bottom)
 [data-density="compact"] main > .note.boxed { margin-top: 12px; padding-block: 8px; }
 [data-density="compact"] .wizard { gap: 14px; margin-top: 14px; }
 
+@media (max-width: 959px) {
+  [data-density="compact"] .top { padding-block: calc(6px + env(safe-area-inset-top)) 6px; }
+  [data-density="compact"] .top .mark { font-size: 20px; padding-block: 3px; }
+}
 @media (min-width: 620px) {
   [data-density="compact"] .rooms { grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); }
   [data-density="compact"] .answers { grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); }

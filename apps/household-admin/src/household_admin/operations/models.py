@@ -10,6 +10,7 @@ from household_admin.core import at_home
 from household_admin.destinations import SERVICES, Destination, key_words
 from household_admin.engine import Context
 from household_admin.files import hide_text, read_env, read_json, set_env, write_atomic
+from household_admin.live import unseen_satellites, unseen_speech_service
 from household_admin.operations import registry
 from household_admin.operations.common import ADDRESS, KEY_NAME, SATELLITE, STR, plain_address, say_satellite, section
 from household_admin.registry import Restart, Right
@@ -60,9 +61,20 @@ def models_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             continue
         speech.append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "hearing": f"{sat.stt.host}:{sat.stt.port}", "speaking": f"{sat.tts.host}:{sat.tts.port}"})
+    unseen = unseen_satellites(raw, draft.satellites, draft.labels)
     for name, title, what, key in (("hearing", "Speech to text", "Turns what it hears into words.", "hearing"), ("speaking", "Voice", "Says the answers aloud.", "speaking")):
         places = sorted({s[key] for s in speech})
-        slots.append(slot(name, title, what, on=bool(places), address=", ".join(places), model="", key_name="", outside=any(not at_home(f"tcp://{p}") for p in places)))
+        if places:
+            entry = slot(name, title, what, on=True, address=", ".join(places), model="", key_name="", outside=any(not at_home(f"tcp://{p}") for p in places))
+            if unseen:
+                entry["next"] = f"{entry['next']} Settings of {', '.join(unseen)} are on those satellites and not seen here.".strip()
+        elif unseen:
+            info = unseen_speech_service(name, title, unseen)
+            entry = {"id": name, "title": title, "what": what, "on": False, "address": "", "model": "", "key_name": "", "key": "none", "outside": False,
+                     "state": info["state"], "says": info["says"], "next": info["next"]}
+        else:
+            entry = slot(name, title, what, on=False, address="", model="", key_name="", outside=False)
+        slots.append(entry)
     used: dict[str, list[str]] = {}
     for s in slots:
         if s["key_name"]:

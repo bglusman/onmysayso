@@ -1,0 +1,51 @@
+name: pytest-part
+
+# Reusable job for one file-level shard of the root pytest suite, called by ci.yml.
+# Kept in a local workflow so each shard returns its exact counts via job outputs with no unpinned action.
+on:
+  workflow_call:
+    inputs:
+      part:
+        required: true
+        type: string
+    outputs:
+      counts:
+        description: JSON item counts collected and run in this shard
+        value: ${{ jobs.run.outputs.counts }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"  # as in ci.yml: a called workflow does not see the caller's env (tests/checks compares them)
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      counts: ${{ steps.run.outputs.counts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          . scripts/uv-pin.env
+          printf 'uv=%s\n' "$UV_PIN" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ steps.pin.outputs.uv }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - id: run
+        env:
+          PART: ${{ inputs.part }}
+        run: |
+          ./scripts/check --part "pytest:$PART" --counts-out "$RUNNER_TEMP/counts.json"
+          printf 'counts=%s\n' "$(cat "$RUNNER_TEMP/counts.json")" >> "$GITHUB_OUTPUT"

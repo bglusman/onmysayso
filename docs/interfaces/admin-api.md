@@ -116,7 +116,7 @@ Before the page loads, the app may set `window.SaySoShell`; the page works the s
 | `went(address)` | is told about every screen |
 
 The page has two densities, *Roomy* and *Compact*: other values of the size tokens in `static/tokens.css`, never other screens. The browser
-keeps the choice (`localStorage`, one word); without one, a wide screen with a mouse is compact and everything else roomy.
+keeps the choice (`localStorage`, one word); without one, compact is the default.
 
 The app opens a screen with `window.SaySoPage.go("/people/Maya")`. The page can also be installed from the browser: its worker keeps
 the shell for offline and never an answer of this API.

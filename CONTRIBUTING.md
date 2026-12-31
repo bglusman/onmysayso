@@ -18,12 +18,14 @@ old configuration formats, features that work only with a local model.
 
 ## The gate
 
-Python 3.12 and the `uv` version in `scripts/uv-pin.env`. The whole gate takes about half an hour.
+Python 3.12 and the `uv` version in `scripts/uv-pin.env`. Locally the whole gate runs sequentially and takes about half an hour; in CI the same `./scripts/check` runs in parallel parts (`--part checks`, `--part pytest:1/8`..`8/8`, `--part pytest-count`, `--part core`, `--part rest`) so it finishes in about 10 minutes.
 
 ```sh
 unset UV_ENV_FILE
 uv sync --locked
-./scripts/check          # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check                      # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check --part checks        # cheap checks only (lint, typing, privacy scan, gitleaks)
+./scripts/check --part pytest:3/8    # one balanced shard of the root pytest suite
 ./scripts/check --lib onmysayso-voice    # one library alone
 ```
 
