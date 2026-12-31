@@ -54,6 +54,7 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "people.*.style": "How it talks to {0}",
     "people.*.ask_first": "Asks {0} what they think first",
     "people.*.memory": "Remembers what {0} says, for them alone",
+    "people.*.words": "Private speech words of {0}",
     "llm.url": "Address of the chat model", "llm.model": "Chat model", "llm.api_key_env": "Name of the chat model's key",
     "llm.private_capable": "Chat model may hear private things",
     "hosted": "Second chat model, for known adults", "hosted.url": "Address of the second chat model", "hosted.model": "Second chat model",

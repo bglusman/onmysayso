@@ -118,7 +118,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "people.*": N,
     "people.*.style": more(set_to_something, "What you write about {where} is given to the chat model as an instruction."),
     "people.*.ask_first": N, "people.*.memory": open_(on, "", default=False, told=True),
-    "people.*.words": open_(set_to_something, "These private words are sent as hints to speech recognition on {where}’s own device or room where your policy allows it."),
+    "people.*.words": open_(set_to_something, "These private words are sent as hints to speech recognition on {where}’s own device or a room microphone with only {where}’s account (even if the room is shared) where your policy allows it."),
     "llm.url": GOES, "llm.api_key": GOES, "llm.api_key_env": GOES, "llm.headers": GOES, "llm.headers.*": GOES, "llm.model": more(always, owner=True, told=True), "llm.prefer": N,
     "llm.body": more(always, "Something is added to every request to the chat model.", owner=True), "llm.body.*": more(always, "Something is added to every request to the chat model.", owner=True),
     "llm.private_capable": open_(on, "", default=False, owner=True, told=True),

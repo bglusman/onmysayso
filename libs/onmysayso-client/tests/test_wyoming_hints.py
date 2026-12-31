@@ -60,11 +60,13 @@ async def test_wyoming_transcriber_sends_names_terms_and_initial_prompt() -> Non
     assert req.transcript_names == ["Conservatory"]
     assert req.transcript_terms == ["Pumpernickel", "quokka"]
     assert req.context == {"initial_prompt": "Conservatory, Pumpernickel, quokka."}
+    assert stt.hints == ("Conservatory", "Pumpernickel", "quokka")
 
     # Replacing with empty clears hints for the next utterance.
     client2 = _FakeWyomingClient()
     stt._client_factory = lambda _h, _p: client2
     stt.set_hints((), ())
+    assert stt.hints == ()
     await stt.transcribe(b"\x00\x00" * 10)
     req2 = Transcribe.from_event(client2.events[0])
     assert req2.transcript_names is None and req2.transcript_terms is None and req2.context is None
@@ -138,6 +140,103 @@ async def test_core_client_sends_stt_host_and_applies_returned_hints() -> None:
         assert received == [(("conservatory",), ("Pumpernickel",))]
         assert client.stt_names == ("conservatory",)
         assert client.stt_terms == ("Pumpernickel",)
+    finally:
+        await client.close()
+
+
+async def test_core_client_reconnect_without_hints_clears_old_hints_and_wyoming_request() -> None:
+    replies = [
+        {
+            "type": "hello.ok",
+            "protocol": 1,
+            "session": "s-1",
+            "mode": "normal",
+            "guest": False,
+            "child": False,
+            "features": ["speaker_attestation"],
+            "stt_names": ["conservatory"],
+            "stt_terms": ["PrivateWord"],
+        },
+        {
+            "type": "hello.ok",
+            "protocol": 1,
+            "session": "s-2",
+            "mode": "normal",
+            "guest": False,
+            "child": False,
+            "features": ["speaker_attestation"],
+        },
+        {
+            "type": "hello.ok",
+            "protocol": 1,
+            "session": "s-3",
+            "mode": "normal",
+            "guest": False,
+            "child": False,
+            "features": ["speaker_attestation"],
+            "stt_names": None,
+            "stt_terms": None,
+        },
+    ]
+    w_clients: list[_FakeWyomingClient] = []
+
+    def make_w(_h: str, _p: int) -> _FakeWyomingClient:
+        c = _FakeWyomingClient()
+        w_clients.append(c)
+        return c
+
+    stt = WyomingTranscriber("speech.local", 10300, language="en", client_factory=make_w)
+    cfg = CoreConfig(url="wss://core.example.invalid/ws", device_id="gw", token_env="TOK")
+    idx = 0
+
+    def next_session() -> _FakeSession:
+        nonlocal idx
+        ws = _FakeWS(replies[idx])
+        idx += 1
+        return _FakeSession(ws)
+
+    received: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+
+    def on_hints(n: tuple[str, ...], t: tuple[str, ...]) -> None:
+        received.append((n, t))
+        stt.set_hints(n, t)
+
+    client = _CoreClient(cfg, "tok", "conservatory", "acct", next_session, stt_host="speech.local", on_stt_hints=on_hints)
+
+    async def _ok_identify(**_kwargs: Any) -> bool:
+        return True
+
+    client._identify = _ok_identify  # type: ignore[method-assign]
+
+    # First connection installs hints.
+    await client._connect_and_identify()
+    try:
+        assert client.stt_names == ("conservatory",)
+        assert client.stt_terms == ("PrivateWord",)
+        assert stt.hints == ("conservatory", "PrivateWord")
+        await stt.transcribe(b"\x00\x00" * 10)
+        assert Transcribe.from_event(w_clients[-1].events[0]).transcript_terms == ["PrivateWord"]
+    finally:
+        await client.close()
+
+    # Second connection omits hints entirely: old private words MUST be cleared.
+    await client._connect_and_identify()
+    try:
+        assert client.stt_names == ()
+        assert client.stt_terms == ()
+        assert stt.hints == ()
+        await stt.transcribe(b"\x00\x00" * 10)
+        req = Transcribe.from_event(w_clients[-1].events[0])
+        assert req.transcript_names is None and req.transcript_terms is None and req.context is None
+    finally:
+        await client.close()
+
+    # Third connection sends explicit nulls after temporarily re-populating hints.
+    stt.set_hints(("conservatory",), ("PrivateWord",))
+    await client._connect_and_identify()
+    try:
+        assert client.stt_names == () and client.stt_terms == () and stt.hints == ()
+        assert received == [(("conservatory",), ("PrivateWord",)), ((), ()), ((), ())]
     finally:
         await client.close()
 

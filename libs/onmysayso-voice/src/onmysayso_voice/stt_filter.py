@@ -63,6 +63,75 @@ class Utterance:
     avg_logprob: float | None = None
     vad_speech_s: float | None = None  # seconds of speech from a real VAD, if the caller ran one
     expecting_yes_no: bool = False
+    hint_words: tuple[str, ...] = ()
+
+
+def _match_hints(tokens: list[str], hint_tokens: tuple[tuple[str, ...], ...]) -> tuple[list[tuple[str, ...]], bool]:
+    """Partition ``tokens`` into hint phrases (fewest chunks first). Returns ``(matched, all_listed)``."""
+    if not tokens or not hint_tokens:
+        return [], False
+    by_first: dict[str, list[tuple[str, ...]]] = {}
+    for ht in hint_tokens:
+        by_first.setdefault(ht[0], []).append(ht)
+    n = len(tokens)
+    best: list[tuple[int, int, tuple[str, ...]] | None] = [None] * (n + 1)
+    best[n] = (0, n, ())
+    for i in range(n - 1, -1, -1):
+        choice: tuple[int, int, tuple[str, ...]] | None = None
+        for ht in by_first.get(tokens[i], ()):
+            end = i + len(ht)
+            if end <= n and tuple(tokens[i:end]) == ht and (tail := best[end]) is not None:
+                cand = (1 + tail[0], end, ht)
+                if choice is None or cand[0] < choice[0]:
+                    choice = cand
+        best[i] = choice
+    if best[0] is None:
+        return [], False
+    matched: list[tuple[str, ...]] = []
+    pos = 0
+    while pos < n:
+        step = best[pos]
+        assert step is not None
+        matched.append(step[2])
+        pos = step[1]
+    return matched, True
+
+
+def _hint_span_runs(tokens: list[str], hint_tokens: tuple[tuple[str, ...], ...]) -> list[list[tuple[str, ...]]]:
+    """Contiguous runs of matched hint phrases (greedy longest-match), used to spot repeated lists inside longer text."""
+    by_first: dict[str, list[tuple[str, ...]]] = {}
+    for ht in hint_tokens:
+        by_first.setdefault(ht[0], []).append(ht)
+    for bucket in by_first.values():
+        bucket.sort(key=len, reverse=True)
+    runs: list[list[tuple[str, ...]]] = []
+    cur: list[tuple[str, ...]] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        hit = next((ht for ht in by_first.get(tokens[i], ()) if tuple(tokens[i : i + len(ht)]) == ht), None)
+        if hit is not None:
+            cur.append(hit)
+            i += len(hit)
+        else:
+            if cur:
+                runs.append(cur)
+                cur = []
+            i += 1
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _is_repeated_hint_run(matched: list[tuple[str, ...]]) -> bool:
+    """True when a contiguous run of listed hints repeats itself (e.g. ``a, b, a, b`` or ``a, a, a``)."""
+    distinct = len(set(matched))
+    return (distinct >= 2 and len(matched) > distinct) or (len(matched) >= 3 and distinct == 1)
+
+
+def _is_whole_hint_list(matched: list[tuple[str, ...]], total_hints: int) -> bool:
+    """True when a transcript dumps the hint list with no other words."""
+    distinct = len(set(matched))
+    return distinct >= 3 or (total_hints >= 2 and distinct == total_hints)
 
 
 @dataclass(frozen=True)
@@ -138,7 +207,46 @@ class SttFilter:
             return Decision(False, "backend_no_speech_prob", ev)
         if u.avg_logprob is not None and u.avg_logprob < c.logprob_drop:
             return Decision(False, "backend_low_confidence", ev)
-        if text in self._phrases(u.backend):
+        known = self._phrases(u.backend)
+        hint_tokens = tuple(dict.fromkeys(t for w in u.hint_words if (t := tuple(_norm(w).split()))))
+        if hint_tokens:
+            tokens = text.split()
+            matched, all_listed = _match_hints(tokens, hint_tokens)
+            # Also ignore a trailing/leading known hallucination phrase when checking for a dumped hint list.
+            core_matched: list[tuple[str, ...]] = []
+            if not all_listed:
+                for p in known:
+                    pt = p.split()
+                    if pt and len(tokens) > len(pt) and tokens[-len(pt) :] == pt:
+                        cm, ok = _match_hints(tokens[: -len(pt)], hint_tokens)
+                        if ok:
+                            core_matched = cm
+                            break
+                    if pt and len(tokens) > len(pt) and tokens[: len(pt)] == pt:
+                        cm, ok = _match_hints(tokens[len(pt) :], hint_tokens)
+                        if ok:
+                            core_matched = cm
+                            break
+            echo_check = matched if all_listed else core_matched
+            if echo_check and _is_repeated_hint_run(echo_check):
+                return Decision(False, "hint_list_repeat", ev)
+            if echo_check and _is_whole_hint_list(echo_check, len(hint_tokens)):
+                return Decision(False, "hint_list_echo", ev)
+            if not all_listed and any(_is_repeated_hint_run(run) for run in _hint_span_runs(tokens, hint_tokens)):
+                return Decision(False, "hint_list_repeat", ev)
+            if all_listed:
+                weak_hint = ev == "weak" or (
+                    ev == "unknown"
+                    and (
+                        (u.no_speech_prob is not None and u.no_speech_prob >= c.no_speech_prob_weak)
+                        or (u.avg_logprob is not None and u.avg_logprob < c.logprob_weak)
+                    )
+                )
+                if weak_hint:
+                    if u.expecting_yes_no and text in {_norm(p) for p in c.yes_no_phrases}:
+                        return Decision(True, "yes_no_context_exempt", ev)
+                    return Decision(False, "hint_only_weak_speech", ev)
+        if text in known:
             weak = (ev in ("weak", "unknown") or c.backend_weak_overrides_strong) and (
                 ev == "weak"
                 or (u.no_speech_prob is not None and u.no_speech_prob >= c.no_speech_prob_weak)

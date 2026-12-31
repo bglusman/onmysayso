@@ -257,7 +257,7 @@ _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
     "stt_hints": _schema(
         SttHintsFacts,
         SttHintsOutcome,
-        lambda _: SttHintsOutcome(send_household=False, send_names=False, send_private=False),
+        lambda _: SttHintsOutcome(send_household=False, send_names=False, send_private=False, send_unknown_names=False),
     ),
 }
 

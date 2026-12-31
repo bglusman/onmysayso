@@ -429,8 +429,14 @@ def test_weather_context_private_blocks_open_meteo_in_core_dispatch(monkeypatch)
     (True, True, False),
     (True, True, True),
 ])
-def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_private):
-    """Built-in stt_hints never sends any hint list to a hosted STT host and never sends private words on a shared room."""
+@pytest.mark.parametrize("guest_device,account_unknown", [
+    (False, False),
+    (True, False),
+    (False, True),
+    (True, True),
+])
+def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_private, guest_device, account_unknown):
+    """Built-in stt_hints never sends hints to hosted STT, never sends names to a guest device, and never sends private words on a shared room or unknown/guest account."""
     from pathlib import Path
 
     core = Path(__file__).resolve().parents[3] / "core-py"
@@ -445,9 +451,12 @@ def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_priva
         private_room=private_room,
         has_private_words=has_private,
         stt_host=host,
+        guest_device=guest_device,
+        account_is_unknown=account_unknown,
     )))
     assert out == SttHintsOutcome(
         send_household=on_house,
-        send_names=on_house,
-        send_private=on_house and private_room and has_private,
+        send_names=on_house and not guest_device,
+        send_private=on_house and private_room and has_private and not account_unknown and not guest_device,
+        send_unknown_names=False,
     )

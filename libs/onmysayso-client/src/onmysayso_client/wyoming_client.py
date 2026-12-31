@@ -45,6 +45,11 @@ class WyomingTranscriber:
         self._names = clean_words(names)
         self._terms = clean_words(terms)
 
+    @property
+    def hints(self) -> tuple[str, ...]:
+        """Current recognition bias hints (names then terms). Never logged."""
+        return clean_words((*self._names, *self._terms))
+
     async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         """16 kHz mono 16-bit PCM -> text, bounded by the timeout."""
         try:

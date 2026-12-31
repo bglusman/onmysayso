@@ -199,6 +199,42 @@ def test_a_phrase_invented_from_noise_is_not_answered_and_one_really_said_is(tex
     assert len(stt.heard) == 1 and [a[0] for a in brain.asked] == ([text] if answered else [])
 
 
+@pytest.mark.parametrize("text, sound, answered", [
+    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, False),
+    ("Nori, Bramble, Nori, Bramble.", LOUD, False),
+    ("Pumpernickel.", FAINT, False),
+    ("Pumpernickel.", LOUD, True),
+])
+def test_hallucinated_hint_list_never_reaches_brain_log_or_child_training(text, sound, answered, caplog):
+    class HintStub(StubTranscriber):
+        hints = ("Nori", "Bramble", "Kitchen", "Bramblewood", "Quokka Club", "Pumpernickel")
+
+    seen_training: list[str] = []
+    t, brain, stt, _, core = make(stt=HintStub(text))
+    core._child_training = type(  # type: ignore[assignment]
+        "FakeTraining",
+        (),
+        {
+            "handle": lambda _self, _who, _ceil, heard, _utt: (seen_training.append(heard), None)[1],
+            "reset_if_owner": lambda _self, _who: None,
+        },
+    )()
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + sound(600) + QUIET(900))
+        await asyncio.sleep(0.05)
+
+    with caplog.at_level("INFO"):
+        run(drive(core, t, script))
+    expected = [text] if answered else []
+    assert len(stt.heard) == 1
+    assert [a[0] for a in brain.asked] == expected
+    assert seen_training == ([text] if answered else [""])
+    for word in HintStub.hints:
+        assert word not in caplog.text
+
+
 def test_one_turn_goes_through_every_stage_and_is_played():
     t, brain, stt, tts, core = make(chunks=2)
 

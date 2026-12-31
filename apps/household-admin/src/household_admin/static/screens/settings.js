@@ -58,7 +58,7 @@ export function view(data, { go }) {
 
 function ownWords(show) {
   const words = area({ rows: "4", value: (show.words || []).join("\n"), placeholder: "Pumpernickel\nSunroom\nNocturnes" });
-  return part("Own words and names", { note: "Pet names, rooms, playlists and unusual words, one per line. Sent as hints to your speech-to-text server on your home network, never online unless you choose that service for hearing under Behaviour. Never read aloud, and never changes who somebody is taken for." },
+  return part("Own words and names", { note: "Pet names, rooms, playlists and unusual words, one per line. Sent as hints to your speech-to-text server on your home network, never online unless you choose that service for hearing under Behaviour. Never read aloud, and never changes who somebody is taken for. Note: the default speech servers (wyoming-faster-whisper 3.13.0 and mlx-stt-server with Cohere 2) ignore per-request word hints today, so this list has no effect with them; mlx-stt-server with Qwen3-ASR or Whisper accepts them as hotwords, and direct mlx-whisper accepts them as initial_prompt." },
     form([field("Words for the whole house", words)], () => change("settings.set_words", { words: words.value.split("\n").map((w) => w.trim()).filter(Boolean) })));
 }
 

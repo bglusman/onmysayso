@@ -48,6 +48,11 @@ class WyomingSTT(stt.STT):
         self._client.set_hints(names, terms)
 
     @property
+    def hints(self) -> tuple[str, ...]:
+        """Current recognition bias hints (names then terms). Never logged."""
+        return self._client.hints
+
+    @property
     def model(self) -> str:
         return "wyoming-asr"
 

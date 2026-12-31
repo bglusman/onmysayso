@@ -151,6 +151,8 @@ class SttHintsFacts:
     private_room: bool
     has_private_words: bool
     stt_host: str
+    guest_device: bool
+    account_is_unknown: bool
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,7 @@ class SttHintsOutcome:
     send_household: bool
     send_names: bool
     send_private: bool
+    send_unknown_names: bool
 
 
 @dataclass(frozen=True)
@@ -656,19 +659,26 @@ def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutc
 
 
 def _decide_stt_hints(facts: SttHintsFacts) -> DecisionResult[SttHintsOutcome]:
-    """Built-in rule: local STT gets shared words, settings names, and private words only in a private room;
-    hosted STT gets nothing until household policy explicitly chooses that host for hearing."""
+    """Built-in rule: local STT gets shared words, settings names (not on a guest device), and private words
+    only in a private room for a known non-guest account; hosted STT gets nothing until household policy
+    explicitly chooses that host for hearing."""
     if not facts.on_house_network:
         return DecisionResult(
             DecisionStatus.DECIDED,
-            SttHintsOutcome(send_household=False, send_names=False, send_private=False),
+            SttHintsOutcome(send_household=False, send_names=False, send_private=False, send_unknown_names=False),
         )
     return DecisionResult(
         DecisionStatus.DECIDED,
         SttHintsOutcome(
             send_household=True,
-            send_names=True,
-            send_private=facts.private_room and facts.has_private_words,
+            send_names=not facts.guest_device,
+            send_private=(
+                facts.private_room
+                and facts.has_private_words
+                and not facts.account_is_unknown
+                and not facts.guest_device
+            ),
+            send_unknown_names=False,
         ),
     )
 

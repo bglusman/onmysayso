@@ -2074,13 +2074,22 @@ class HouseholdBrain:
         rec = self._records.get(device_id)
         person: str | None = None
         private_room = False
+        guest_device = True
+        account_is_unknown = True
         if rec is not None:
-            if not rec.gateway and rec.user is not None:
-                private_room, person = True, rec.user
-            elif rec.gateway and len(rec.attested_accounts) == 1:
+            if not rec.gateway:
+                guest_device = rec.ceiling == "guest"
+                account_is_unknown = rec.ceiling == "unknown"
+                if rec.user is not None:
+                    private_room, person = True, rec.user
+            elif len(rec.attested_accounts) == 1:
                 only = next(iter(rec.attested_accounts.values()))
-                if only.ceiling != "unknown":
-                    private_room, person = True, only.person
+                guest_device = only.ceiling == "guest"
+                account_is_unknown = only.ceiling == "unknown"
+                private_room, person = True, only.person
+            else:
+                guest_device = all(spec.ceiling == "guest" for spec in rec.attested_accounts.values())
+                account_is_unknown = False
         person_words = self._people[person].words if private_room and person and person in self._people else ()
         host = stt_host.strip() if isinstance(stt_host, str) else ""
         local = bool(host) and on_house_network(f"http://{host}")
@@ -2091,6 +2100,8 @@ class HouseholdBrain:
                 private_room=private_room,
                 has_private_words=bool(person_words),
                 stt_host=host,
+                guest_device=guest_device,
+                account_is_unknown=account_is_unknown,
             ),
         ))
         names: list[str] = []
@@ -2098,10 +2109,10 @@ class HouseholdBrain:
         if outcome.send_names:
             seen_people: list[str] = []
             for d in self._cfg.devices:
-                if d.user:
+                if d.user and (outcome.send_unknown_names or d.ceiling != "unknown"):
                     seen_people.append(d.user)
                 for spec in d.attested_accounts.values():
-                    if spec.ceiling != "unknown":
+                    if outcome.send_unknown_names or spec.ceiling != "unknown":
                         seen_people.append(spec.person)
             names.extend(seen_people)
             if room and not room.startswith(("!", "#")):

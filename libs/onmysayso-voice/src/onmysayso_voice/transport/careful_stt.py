@@ -29,8 +29,10 @@ class CarefulTranscriber:
 
     async def transcribe(self, pcm: bytes) -> str:
         text = await self._inner.transcribe(pcm)
+        raw_hints = getattr(self._inner, "hints", ())
+        hints = tuple(h for h in raw_hints if isinstance(h, str)) if isinstance(raw_hints, (tuple, list)) else ()
         audio = np.frombuffer(pcm[: len(pcm) // 2 * 2], "<i2")
-        d = self._filter.decide(Utterance(text, "whisper", audio=audio, expecting_yes_no=True))
+        d = self._filter.decide(Utterance(text, "whisper", audio=audio, expecting_yes_no=True, hint_words=hints))
         rms = 20 * np.log10(max(1e-5, float(np.sqrt(np.mean((audio / 32768.0) ** 2))))) if len(audio) else -100.0
         log.info("utterance %.2f s at %.0f dBFS, evidence %s: %s", len(audio) / SAMPLE_RATE, rms, d.evidence, d.reason)  # never the words
         return text if d.keep else ""

@@ -58,6 +58,46 @@ def _base_config(tmp_path: Path, **extra: Any) -> dict[str, Any]:
                     "@one:example.org": {"person": "PersonOne", "ceiling": "adult"},
                 },
             },
+            {
+                "device_id": "guest-device",
+                "token_sha256": _sha("tok-4"),
+                "user": None,
+                "ceiling": "guest",
+                "default_mode": "normal",
+            },
+            {
+                "device_id": "unknown-solo",
+                "token_sha256": _sha("tok-5"),
+                "user": None,
+                "ceiling": "unknown",
+                "default_mode": "normal",
+                "gateway": True,
+                "attested_accounts": {
+                    "@mystery:example.org": {"person": "PersonOne", "ceiling": "unknown"},
+                },
+            },
+            {
+                "device_id": "unknown-named",
+                "token_sha256": _sha("tok-6"),
+                "user": None,
+                "ceiling": "unknown",
+                "default_mode": "normal",
+                "gateway": True,
+                "attested_accounts": {
+                    "@ghost:example.org": {"person": "MysterySlot", "ceiling": "unknown"},
+                },
+            },
+            {
+                "device_id": "guest-gateway",
+                "token_sha256": _sha("tok-7"),
+                "user": None,
+                "ceiling": "unknown",
+                "default_mode": "normal",
+                "gateway": True,
+                "attested_accounts": {
+                    "@visitor:example.org": {"person": "VisitorSlot", "ceiling": "guest"},
+                },
+            },
         ],
         "words": ["Pumpernickel", "pumpernickel", "Nocturnes in Fjord\n", "  "],
         "people": {
@@ -85,18 +125,24 @@ def test_parse_config_cleans_words_and_rejects_bad_types(tmp_path: Path) -> None
         parse_config(bad_person)
 
 
-def test_builtin_stt_hints_policy_local_vs_hosted_and_private_rooms() -> None:
-    local_shared = unwrap_decision(decide("stt_hints", SttHintsFacts(True, False, True, "speech.local")))
-    assert local_shared == SttHintsOutcome(send_household=True, send_names=True, send_private=False)
+def test_builtin_stt_hints_policy_local_vs_hosted_guest_unknown_and_private_rooms() -> None:
+    local_shared = unwrap_decision(decide("stt_hints", SttHintsFacts(True, False, True, "speech.local", False, False)))
+    assert local_shared == SttHintsOutcome(send_household=True, send_names=True, send_private=False, send_unknown_names=False)
 
-    local_private = unwrap_decision(decide("stt_hints", SttHintsFacts(True, True, True, "speech.local")))
-    assert local_private == SttHintsOutcome(send_household=True, send_names=True, send_private=True)
+    local_private = unwrap_decision(decide("stt_hints", SttHintsFacts(True, True, True, "speech.local", False, False)))
+    assert local_private == SttHintsOutcome(send_household=True, send_names=True, send_private=True, send_unknown_names=False)
 
-    hosted = unwrap_decision(decide("stt_hints", SttHintsFacts(False, True, True, "stt.example.com")))
-    assert hosted == SttHintsOutcome(send_household=False, send_names=False, send_private=False)
+    local_unknown = unwrap_decision(decide("stt_hints", SttHintsFacts(True, True, True, "speech.local", False, True)))
+    assert local_unknown == SttHintsOutcome(send_household=True, send_names=True, send_private=False, send_unknown_names=False)
+
+    local_guest = unwrap_decision(decide("stt_hints", SttHintsFacts(True, False, True, "speech.local", True, False)))
+    assert local_guest == SttHintsOutcome(send_household=True, send_names=False, send_private=False, send_unknown_names=False)
+
+    hosted = unwrap_decision(decide("stt_hints", SttHintsFacts(False, True, True, "stt.example.com", False, False)))
+    assert hosted == SttHintsOutcome(send_household=False, send_names=False, send_private=False, send_unknown_names=False)
 
 
-def test_brain_stt_hints_gates_private_words_and_absent_host_and_logs_no_words(
+def test_brain_stt_hints_gates_private_words_guests_unknown_and_logs_no_words(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.DEBUG):
@@ -110,8 +156,31 @@ def test_brain_stt_hints_gates_private_words_and_absent_host_and_logs_no_words(
 
         # Local STT on shared room: household words + settings names + room; NEVER private words.
         names, terms = brain.stt_hints_for("shared-room", room="conservatory", stt_host="speech.local")
-        assert set(names) == {"PersonOne", "PersonTwo", "conservatory"}
+        assert set(names) == {"PersonOne", "PersonTwo", "VisitorSlot", "conservatory"}
         assert terms == ["Pumpernickel", "Nocturnes in Fjord"]
+
+        # Guest device: gets household words, NEVER the list of everybody's names or private words.
+        guest_names, guest_terms = brain.stt_hints_for("guest-device", room="conservatory", stt_host="speech.local")
+        assert guest_names == []
+        assert guest_terms == ["Pumpernickel", "Nocturnes in Fjord"]
+
+        # Gateway whose sole account is a guest: same restriction under built-in policy.
+        gw_guest_names, gw_guest_terms = brain.stt_hints_for("guest-gateway", room="conservatory", stt_host="speech.local")
+        assert gw_guest_names == []
+        assert gw_guest_terms == ["Pumpernickel", "Nocturnes in Fjord"]
+
+        # Unknown slot name is omitted under built-in policy (send_unknown_names=False).
+        assert "MysterySlot" not in names
+
+        # Single-account gateway with ceiling "unknown": gets NO private words under built-in policy.
+        _, unknown_terms = brain.stt_hints_for("unknown-solo", room="mezzanine", stt_host="speech.local")
+        assert unknown_terms == ["Pumpernickel", "Nocturnes in Fjord"]
+        assert "AxolotlDiary" not in unknown_terms and "KookaburraNote" not in unknown_terms
+
+        # Unpaired/unknown device id fails closed to guest/unknown restrictions.
+        no_dev_names, no_dev_terms = brain.stt_hints_for("no-such-device", room="study", stt_host="speech.local")
+        assert no_dev_names == []
+        assert no_dev_terms == ["Pumpernickel", "Nocturnes in Fjord"]
 
         # Local STT on personal device: includes only that person's private words.
         names_p, terms_p = brain.stt_hints_for("personal-one", room="study", stt_host="speech.local")
@@ -131,17 +200,25 @@ def test_brain_stt_hints_gates_private_words_and_absent_host_and_logs_no_words(
         assert secret_word not in caplog.text
 
 
-def test_lua_policy_can_choose_hosted_stt_and_broken_script_fails_closed(tmp_path: Path) -> None:
-    allow_one_host = """
+def test_lua_policy_can_choose_hosted_stt_guest_names_and_broken_script_fails_closed(tmp_path: Path) -> None:
+    allow_script = """
     function decide(facts)
         if facts.stt_host == "chosen.example.com" then
-            return { send_household = true, send_names = false, send_private = facts.private_room and facts.has_private_words }
+            return {
+                send_household = true,
+                send_names = false,
+                send_private = facts.private_room and facts.has_private_words and not facts.account_is_unknown,
+                send_unknown_names = false,
+            }
+        end
+        if facts.guest_device and facts.stt_host == "guest-names.local" then
+            return { send_household = true, send_names = true, send_private = false, send_unknown_names = true }
         end
         return delegate("builtin", facts)
     end
     """
     script_path = tmp_path / "stt.lua"
-    script_path.write_text(allow_one_host, encoding="utf-8")
+    script_path.write_text(allow_script, encoding="utf-8")
     raw = _base_config(
         tmp_path,
         policy={
@@ -155,13 +232,21 @@ def test_lua_policy_can_choose_hosted_stt_and_broken_script_fails_closed(tmp_pat
     assert "Pumpernickel" in terms and "AxolotlDiary" in terms
     assert brain.stt_hints_for("personal-one", room="study", stt_host="other.example.com") == ([], [])
 
+    # Policy may explicitly grant names on a guest device and include unknown slot names.
+    g_names, _ = brain.stt_hints_for("guest-device", room="hall", stt_host="guest-names.local")
+    assert "PersonOne" in g_names and "PersonTwo" in g_names and "MysterySlot" in g_names
+
+    # Unknown single account still gets account_is_unknown=true in Lua facts.
+    _, u_terms = brain.stt_hints_for("unknown-solo", room="study", stt_host="chosen.example.com")
+    assert "AxolotlDiary" not in u_terms
+
     # Broken Lua script fails closed to sending nothing even on house network.
     broken = PolicyDispatcher(
         engines=default_policy_engines(),
         policies={"stt_hints": PolicySpec("lua", "function decide(facts) return 42 end", ("builtin",))},
     )
-    res = unwrap_decision(broken.decide("stt_hints", SttHintsFacts(True, True, True, "speech.local")))
-    assert res == SttHintsOutcome(send_household=False, send_names=False, send_private=False)
+    res = unwrap_decision(broken.decide("stt_hints", SttHintsFacts(True, True, True, "speech.local", False, False)))
+    assert res == SttHintsOutcome(send_household=False, send_names=False, send_private=False, send_unknown_names=False)
 
 
 def test_private_words_never_enter_system_prompt_or_change_authority(tmp_path: Path) -> None:

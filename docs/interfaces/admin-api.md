@@ -143,7 +143,7 @@ the others need their group. "Asks" means that the first call only gives a quest
 | `people.list` | Shows how the owner wrote that each person should be talked to, and whose voice is saved. A person's private speech words are shown only with "what people said". |
 | `people.compare` | Nothing: the rules, as `people.list` has them. |
 | `people.add` | With a role, a new name gets the rights of that role at each room, once a voice is tied to it there. Asks when that is more. |
-| `people.change` | The style is an instruction to the chat model in every turn of that person. Asks. A role brings all its rights. Asks. Private speech words are recognition hints only, never read aloud and never sent online without choosing that host for hearing. |
+| `people.change` | The style is an instruction to the chat model in every turn of that person. Asks. A role brings all its rights. Asks. Private speech words are recognition hints only, sent only on a device or room microphone with one non-guest known account (even if the room is shared), never read aloud, never sent online without choosing that host for hearing, and hidden in previews, answers and history. |
 | `people.set_right` | Can open locks and doors by voice for somebody. Asks. Can take every right from everybody, without asking. |
 | `people.remove` | They count as unknown from then on, and lose their preferences. Asks. |
 | `people.forget_voice` | Cannot be undone; they have to be introduced again. Asks. |
@@ -167,13 +167,13 @@ the others need their group. "Asks" means that the first call only gives a quest
 | `devices.list` | Tells which locks, doors, alarms and cameras there are. |
 | `devices.show` | Offering a device lets everybody with the right switch it. Asks. Hiding does not. |
 | `settings.show` | Tells the folder on the computer, the household's speech recognition words, and what is waiting. |
-| `settings.set_words` | Changes the household's shared words for speech recognition. Asks when adding words. Recognition hints only; never sent online without choosing that host for hearing. |
+| `settings.set_words` | Changes the household's shared words for speech recognition. Asks when adding words. Recognition hints only; never sent online without choosing that host for hearing. The default servers (`wyoming-faster-whisper` 3.13.0 and `mlx-stt-server` with Cohere 2) ignore per-request hints today. |
 | `settings.checks` | As `overview.show`; and whether other users of the computer can read the files. |
 | `settings.set_basics` | A wait of one second makes most answers fail. Children in the question game: asks. |
 | `settings.restarted` | Clears "waiting for a restart", although nothing was restarted. |
 | `settings.backups` | Nothing: names and times. |
 | `settings.make_backup` | Fills the disk up to 200 copies, and then the owner has to delete some. |
-| `history.list` | Shows old and new values, with the styles written about people; and who changed what when. |
+| `history.list` | Shows old and new values, with the styles written about people; and who changed what when. Private speech words (`people.*.words`) are hidden. |
 | `history.undo` | Can bring back what was more. It needs the group of what it undoes, also through an undoing of an undoing, and asks when it lets more happen. |
 
 The others are only on the page: `satellites.add`, `models.set_chat`, `models.set_second`, `models.set_decision`, `models.set_home_assistant`,
