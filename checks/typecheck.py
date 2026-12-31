@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # What must be checked, apart from the config that says what is checked. Tests are not typed.
-SCOPE = ("core-py", "apps/livekit-agent/src", "apps/local-satellite/src", "apps/esphome-satellite/src", "apps/household-admin/src", "apps/mlx-stt-server/src", "libs/*/src", "evals/scorecard", "evals/voice_bench")
+SCOPE = ("core-py", "apps/livekit-agent/src", "apps/local-satellite/src", "apps/esphome-satellite/src", "apps/household-admin/src", "apps/mlx-stt-server/src", "libs/*/src", "evals/scorecard", "evals/voice_bench", "evals/simhouse")
 NOT_CHECKED = ("core-py/tests",)
 # Fewer files than this means the scope itself went missing (157 when the gate was added).
 FLOOR = 150
