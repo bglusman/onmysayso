@@ -465,6 +465,20 @@ def test_nightly_replay_isolation_packages_and_sync_helper(tmp_path: Path) -> No
     (dst / "local-scenes").mkdir()
     (dst / "local-scenes" / f"{MID_3}.yaml").write_text("name: stale\n", encoding="utf-8")
 
-    assert sync_mod.sync_scenes(src, dst) == 1
+    # As systemd lays it out with DynamicUser=: both state folders are links into a private folder.
+    core_link, replay_link = tmp_path / "core_link", tmp_path / "replay_link"
+    core_link.symlink_to(src, target_is_directory=True)
+    replay_link.symlink_to(dst, target_is_directory=True)
+    assert sync_mod.sync_scenes(core_link, replay_link) == 1
     assert sorted(p.name for p in dst.iterdir()) == ["local-scenes"]
     assert sorted(p.name for p in (dst / "local-scenes").iterdir()) == [f"{MID_1}.yaml"]
+
+
+def test_the_nightly_replay_needs_no_test_runner() -> None:
+    """Its environment on a household's machine holds no development packages."""
+    import subprocess
+    import sys
+
+    code = "import sys; sys.modules['pytest'] = None; import evals.simhouse.moments, evals.simhouse.satellites"
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-800:]

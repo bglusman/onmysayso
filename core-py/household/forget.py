@@ -45,6 +45,7 @@ class Asked:
     read_out: tuple[str, ...] = ()  # as they were said, long ones shortened
     again: bool = False  # the question was put a second time, for a plain yes or no
     more: bool = False  # and for more words, to know the voice
+    copies: tuple[str, ...] = ()  # what repeats a read-out text in the copies kept for a mark: goes with it, never to memory
     private: bool = True  # whether what was found, read out or deleted includes anything a household viewer could not see
 
     @property
@@ -144,8 +145,8 @@ class ForgetRequest:
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
         extra = self._find_extra(ctx.user, what) if self._find_extra is not None else []
-        # Copies of what was just said, kept for a mark, go with what is found and are not counted. Alone (a mark's note) they are the find.
-        merged, silent = (texts, extra) if texts else (list(dict.fromkeys(extra)), [])
+        # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.
+        merged = texts or list(dict.fromkeys(extra))
         if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")
@@ -158,8 +159,9 @@ class ForgetRequest:
         before = self.asked.texts if self.asked is not None else ()
         is_private = found_private or (bool(extra) and not texts) or (self.asked is not None and self.asked.private)
         ask_local = (self.asked.local if self.asked is not None else False) or (local and is_private)
-        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk, *silent])), ask_local, self._clock() + ANSWER_S,
-                           tuple(map(_short, named)), private=is_private)
+        self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk])), ask_local, self._clock() + ANSWER_S,
+                           tuple(map(_short, named)), private=is_private,
+                           copies=tuple(t for t in extra if any(repeats(t, n) for n in named)))
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
 
@@ -198,7 +200,7 @@ class ForgetRequest:
         except Exception as e:  # noqa: BLE001 - said aloud and logged: a remote store may be down, with the local part done
             log.error("forgetting failed: %s", type(e).__name__)
             return "I couldn't forget all of that just now. Please ask me again later."
-        extra_gone = self._delete_extra(ctx.user, self.gone) if self._delete_extra is not None else 0
+        extra_gone = self._delete_extra(ctx.user, (*self.gone, *before.copies)) if self._delete_extra is not None else 0
         if not gone and not extra_gone:
             return "I couldn't forget that just now, so it is still there."
         return "Okay, I've forgotten that." if len(before.read_out) == 1 else f"Okay, I've forgotten those {len(before.read_out)} things."

@@ -65,8 +65,8 @@ def _write_atomic_owned(path: Path, data: bytes, uid: int, gid: int) -> None:
 
 
 def sync_scenes(source_dir: Path, dest_dir: Path) -> int:
-    if source_dir.is_symlink() or dest_dir.is_symlink():
-        raise ValueError("refusing symlink state directory")
+    # With DynamicUser= systemd makes /var/lib/<name> a link into /var/lib/private: these two are followed, nothing below them is.
+    source_dir, dest_dir = source_dir.resolve(), dest_dir.resolve()
     if not dest_dir.is_dir():
         raise ValueError(f"destination state directory does not exist: {dest_dir}")
     dest_info = dest_dir.lstat()

@@ -46,7 +46,7 @@ import onmysayso_client.people as sat_people  # noqa: E402
 from esphome_satellite.transport import Phase  # noqa: E402
 from livekit_agent.matrix_text import TextChats  # noqa: E402
 from local_satellite.audio_io import BLOCK_MS, DeviceInfo  # noqa: E402
-from test_scenes import InMemoryAudioServer, SceneDevice  # type: ignore[import-not-found]  # noqa: E402
+from espscenes import InMemoryAudioServer, SceneDevice  # type: ignore[import-not-found]  # noqa: E402
 
 _PATCH_LOCK = threading.RLock()
 
