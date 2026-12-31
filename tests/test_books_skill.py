@@ -33,7 +33,7 @@ from onmysayso_tools.form import (
 )
 from onmysayso_tools.skill_spec import SkillResult, SkillStatus
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 CORE_PY = ROOT / "core-py"
 if str(CORE_PY) not in sys.path:
     sys.path.insert(0, str(CORE_PY))
