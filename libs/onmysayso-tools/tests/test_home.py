@@ -246,6 +246,28 @@ def test_schema_hides_cover_and_lock_names_when_allow_locks_is_false() -> None:
     assert "Hallway Thermostat" in full_desc
 
 
+def test_restricted_lock_entity_in_ha_data_success_is_caught_when_locks_disallowed() -> None:
+    ha = FakeHA()
+    ha.converse = lambda *_a, **_kw: {  # type: ignore[method-assign]
+        "ok": True,
+        "speech": "Unlocked",
+        "code": None,
+        "data": {"success": [{"type": "entity", "id": "lock.front_door"}]},
+    }
+    tool = HomeTool(ha)
+    tool.refresh()
+    out = tool.run({"request": "check the hallway"}, allow_locks=False)
+    assert out.startswith("failed:") and "restricted lock" in out
+    # A non-entity record mentioning a lock id must NOT be miscounted as a restricted entity target.
+    ha.converse = lambda *_a, **_kw: {  # type: ignore[method-assign]
+        "ok": True,
+        "speech": "Done",
+        "code": None,
+        "data": {"success": [{"type": "area", "id": "lock.front_door"}]},
+    }
+    assert tool.run({"request": "check the hallway"}, allow_locks=False) == "done: Done"
+
+
 # -------------------------------------------------------------------- Layer 2: pre-screen (fail closed)
 
 

@@ -1225,3 +1225,68 @@ def test_config_and_startup_line_for_gathering_default_off_and_on(tmp_path: Path
     for bad in (True, {"enabled": "yes"}, {"extra": 1}):
         with pytest.raises(ValueError):
             parse_config({**base, "gathering": bad})
+
+
+def test_a_contact_who_lost_call_right_cannot_act_in_an_open_call() -> None:
+    clk, wall = FakeClock(), FakeWall(datetime(2026, 12, 30, 20, 50))
+    link = LossyLink(seed=1, clock=clk)
+    hh_a, hh_b = HouseholdId("alder"), HouseholdId("birch")
+    pa, pb = PeerId("alder"), PeerId("birch")
+    states_b: list[RemoteState] = []
+    sounds_a: list[RemoteSound] = []
+    sounds_b: list[RemoteSound] = []
+    joined_b: list[Any] = []
+    c_hours = Contact(pa, hh_a, frozenset({ContactRight.CALL}), hours=(8, 21))
+    a = GatheringService(
+        household_id=hh_a, peer_id=pa, room="hall", link=link.endpoint(pa),
+        contacts=ContactList([Contact(pb, hh_b, frozenset({ContactRight.CALL}))]), clock=clk, wall_clock=wall,
+        on_sound=lambda _r, s: sounds_a.append(s),
+    )
+    b = GatheringService(
+        household_id=hh_b, peer_id=pb, room="den", link=link.endpoint(pb),
+        contacts=ContactList([c_hours]), clock=clk, wall_clock=wall,
+        on_state=lambda _r, s: states_b.append(s),
+        on_sound=lambda _r, s: sounds_b.append(s),
+        on_member_joined=lambda _r, m: joined_b.append(m),
+    )
+    link.endpoint(pa).bind(a.on_message)
+    link.endpoint(pb).bind(b.on_message)
+
+    ref = a.invite(peers=[pb], kind=GatheringKind.CALL, label="Caller One")
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    assert b.answer(ref, label="Host Two") is True
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+
+    # Normal in-hours traffic notifies member joined and sound callbacks on both host and guest.
+    assert a.set_sound(ref, "bus://call-1") is True
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    assert [s.descriptor for s in sounds_a] == ["bus://call-1"]
+    assert [s.descriptor for s in sounds_b] == ["bus://call-1"]
+    assert joined_b != []
+
+    # Removing CALL via set_contacts() while still in hours immediately closes the call and denies actions.
+    no_call = ContactList([Contact(pa, hh_a, frozenset({ContactRight.PLAY}), hours=(8, 21))])
+    b.set_contacts(no_call)
+    view = b.get(ref)
+    assert view is not None and view.state is GatheringState.CLOSED and view.end_reason is EndReason.ENDED
+    assert b.send_turn(ref, "after revoke") is False
+    assert a.publish_state(ref, {"score": 1}) is True
+    clk.advance(0.1)
+    link.pump(clk())
+    assert states_b == []
+
+    # Open a second call still inside hours; dropping CALL without set_contacts() or tick() must refuse
+    # the next incoming event immediately BEFORE tick() runs.
+    b.set_contacts(ContactList([c_hours]))
+    ref2 = a.invite(peers=[pb], kind=GatheringKind.CALL, label="Caller One")
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    assert b.answer(ref2, label="Host Two") is True
+    _drain(clk, link, [a, b], steps=2, step_s=0.1)
+    b._contacts = no_call
+    assert a.publish_state(ref2, {"score": 2}) is True
+    clk.advance(0.1)
+    link.pump(clk())
+    assert states_b == []
+    view2 = b.get(ref2)
+    assert view2 is not None and view2.state is GatheringState.CLOSED and view2.end_reason is EndReason.ENDED
+

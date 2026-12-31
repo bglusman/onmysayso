@@ -480,3 +480,8 @@ def test_a_bom_or_zero_width_only_name_line_is_skipped_not_an_empty_name():
 def test_a_file_that_is_exactly_a_bare_signature_does_not_crash_the_sniffer():
     for sig in (b"OggS", b"fLaC", b"caff", b"MThd", b"RIFF", b"ID3", b".snd", b"#!AMR", b"\xff"):
         assert ps.sniff_audio(sig) in (True, False)
+
+
+def test_embedded_audio_flags_data_uri_with_unknown_audio_subtype():
+    uri = "data:" + "audio/x-custom-format;base64,AAAA"
+    assert ps.embedded_audio(f"src = '{uri}'") is True

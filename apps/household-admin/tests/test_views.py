@@ -106,9 +106,13 @@ def test_a_script_of_the_household_counts_in_what_is_shown(home: Home, page: Pag
 def test_privacy_says_which_model_hears_whom(page: Page) -> None:
     def models() -> dict[str, bool]:
         return {w["who"]: w["outside"] for w in page.op("privacy.show")["result"]["who"]}
+    def second_ways() -> list[dict[str, Any]]:
+        return [w for w in page.op("privacy.show")["result"]["ways"] if "second chat model" in w["why"].lower()]
     assert models() == {"Maya": True, "Jonas": True, "Ida": False, "Theo": False, UNKNOWN: False, "Maya, when it is private": False}
+    assert len(second_ways()) == 1 and second_ways()[0]["outside"] is True and "large-online-model" in second_ways()[0]["why"]
     page.do("models.set_second", {"on": False})
     assert not any(models().values())
+    assert second_ways() == []
     page.do("models.set_chat", {"address": "https://chat.example.net/v1"})
     assert all(models().values())
 
@@ -442,3 +446,31 @@ def test_every_row_about_an_address_is_worked_out_from_it(home: Home, page: Page
     for host in ("home", "chat", "decide", "mcp"):
         assert [(w["outside"], "at home" in w["to"]) for w in ways if f"{host}.example.com" in w["to"]] == [(True, False)], host
     assert {s["id"] for s in page.op("models.list")["result"]["slots"] if s["outside"]} >= {"home", "chat", "decision"}
+
+
+def test_satellite_speaking_for_unlisted_account_is_reported(home: Home) -> None:
+    from household_admin.store import Workspace
+
+    draft = home.ws.current().draft
+    sat_text = draft.satellites["kitchen-speaker"]
+    draft.satellites["kitchen-speaker"] = sat_text.replace(
+        'unknown = "kitchen-speaker-unknown"',
+        'unknown = "@ghost:example.org"',
+        1,
+    )
+    problem = Workspace.satellite_problem(draft, "kitchen-speaker")
+    assert "@ghost:example.org" in problem and "does not list" in problem
+
+
+def test_music_assistant_warning_is_shown_when_configured(home: Home, page: Page) -> None:
+    doc = dict(home.household)
+    doc["media"] = {
+        "speakers": {"kitchen": "media_player.kitchen"},
+        "default_room": "kitchen",
+        "music": {"backend": "none"},
+    }
+    page.do("settings.write_text", {"text": json.dumps(doc)})
+    doc["media"]["music"]["backend"] = "music_assistant"
+    asked = page.op("settings.write_text", {"text": json.dumps(doc)})
+    assert asked["status"] == "ask", asked
+    assert any("services set up in Music Assistant" in w for w in asked["question"]["widens"]), asked["question"]["widens"]
