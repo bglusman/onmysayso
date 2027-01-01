@@ -22,6 +22,35 @@ class Role(enum.Enum):
     ADULT = "adult"
 
 
+VOICE_KINDS: tuple[Role, ...] = (Role.ADULT, Role.TEEN, Role.CHILD)
+_VOICE_ACCOUNT_PREFIX = "voice-"
+
+
+def voice_account(name: str) -> str:
+    """Deterministic account name for a person introduced by voice without a pre-configured account."""
+    return f"{_VOICE_ACCOUNT_PREFIX}{name.lower()}"
+
+
+@dataclass(frozen=True)
+class _IntroducedVoice:
+    """Metadata stored alongside a voice that was added aloud without a pre-configured account."""
+
+    account: str
+    day: str  # ISO date YYYY-MM-DD when added
+    by: str  # lowercase voice name of the introducing adult
+    at: float  # unix timestamp when saved
+
+
+@dataclass(frozen=True)
+class _RoleProtections:
+    """What an introduction must do for a person of a given role (derived from ``ROLE_TIER``, no name branches)."""
+
+    consent_by_introducer: bool  # introducer must consent instead of the newcomer
+    confirm_by_introducer: bool  # introducer must confirm once before saving
+    can_introduce: bool  # may introduce, change, or forget voices
+    simple_questions: bool  # uses the shorter/simpler question set
+
+
 class VoiceChannel(enum.StrEnum):
     """Where a voice print was learned and compared: house microphones stay separate from phone/call audio."""
 
@@ -38,6 +67,43 @@ class Tier(enum.IntEnum):
 
 
 ROLE_TIER = {Role.CHILD: Tier.RESTRICTED, Role.TEEN: Tier.TEEN, Role.ADULT: Tier.ADULT}
+_ROLE_PROTECTIONS: dict[Role, _RoleProtections] = {
+    role: _RoleProtections(
+        consent_by_introducer=ROLE_TIER[role] is Tier.RESTRICTED,
+        confirm_by_introducer=ROLE_TIER[role] is Tier.ADULT,
+        can_introduce=ROLE_TIER[role] is Tier.ADULT,
+        simple_questions=ROLE_TIER[role] is Tier.RESTRICTED,
+    )
+    for role in VOICE_KINDS
+}
+
+
+def protections_for(role: Role) -> _RoleProtections:
+    """Return the introduction protections for ``role`` (defaults to most restrictive if unexpected)."""
+    return _ROLE_PROTECTIONS.get(
+        role,
+        _RoleProtections(consent_by_introducer=True, confirm_by_introducer=False, can_introduce=False, simple_questions=True),
+    )
+
+
+def parse_role_word(word: str) -> Role | None:
+    """Exact lookup of a spoken role name (no fuzzy matching)."""
+    low = word.strip().lower()
+    return next((r for r in VOICE_KINDS if r.value == low), None)
+
+
+def with_article(word: str) -> str:
+    return f"an {word}" if word[:1].lower() in "aeiou" else f"a {word}"
+
+
+def format_kind_choices(roles: Collection[Role] = VOICE_KINDS, *, joiner: str = "or") -> str:
+    """Human-readable list of roles with articles, e.g. 'an adult, a teen or a child'."""
+    items = [with_article(r.value) for r in roles]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return f"{', '.join(items[:-1])} {joiner} {items[-1]}"
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -198,6 +264,8 @@ class ProfileStore:
     _prints: dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]])  # (mean, from practice, channel), newest last
     _clips: dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]])  # (vec, practice, group_id, channel)
     _next_group: int = 0
+    introduced: dict[str, _IntroducedVoice] = field(default_factory=dict[str, _IntroducedVoice])
+    added_days: list[str] = field(default_factory=list[str])  # ISO dates of voice-introduced additions (kept after forget)
 
     def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
                channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
@@ -223,13 +291,33 @@ class ProfileStore:
         kept_clips = [*[c for c in same_clips if not c[1]][-MAX_CLIPS:], *[c for c in same_clips if c[1]][-MAX_PRACTICE_CLIPS:]]
         self._clips[name] = [*other_clips, *kept_clips]
 
+    def mark_introduced(self, name: str, *, by: str, day: str, at: float, account: str | None = None) -> None:
+        """Record that ``name`` was added by voice without a pre-configured account, and count it toward ``day``."""
+        acct = voice_account(name) if account is None else account
+        self.introduced[name] = _IntroducedVoice(account=acct, day=day, by=by, at=float(at))
+        self.added_days.append(day)
+        # Keep only the most recent 64 entries from the latest 7 distinct days to stay bounded.
+        recent_days = set(sorted(set(self.added_days))[-7:])
+        self.added_days = [d for d in self.added_days if d in recent_days][-64:]
+
+    def added_on(self, day: str) -> int:
+        """How many brand-new names were added by voice on ``day`` (survives restarts and forgetting)."""
+        by_log = sum(1 for d in self.added_days if d == day)
+        by_meta = sum(1 for v in self.introduced.values() if v.day == day)
+        return max(by_log, by_meta)
+
     def forget(self, name: str) -> None:
         del self.roles[name], self._prints[name]
         self._clips.pop(name, None)
+        self.introduced.pop(name, None)
 
     def replace(self, name: str, other: ProfileStore) -> None:
         """What ``other`` knows of this voice, in place of what is known here."""
         self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
+        if name in other.introduced:
+            self.introduced[name] = other.introduced[name]
+        else:
+            self.introduced.pop(name, None)
         if name in other._clips:
             remap: dict[int, int] = {}
             new_clips: list[tuple[np.ndarray, bool, int, VoiceChannel]] = []
@@ -363,6 +451,7 @@ class ProfileStore:
         p.parent.mkdir(parents=True, exist_ok=True)
         rows = [(n, c, practice, ch) for n in sorted(self._prints) for c, practice, ch in self._prints[n]]
         clip_rows = [(n, c, practice, gid, ch) for n in sorted(self._clips) for c, practice, gid, ch in self._clips[n]]
+        intro_rows = [(n, self.introduced[n]) for n in sorted(self.introduced) if n in self.roles]
         fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
         try:
             with os.fdopen(fd, "wb") as f:
@@ -374,7 +463,13 @@ class ProfileStore:
                          clip_vecs=np.stack([c for _, c, _, _, _ in clip_rows]) if clip_rows else np.zeros((0, 1)),
                          clip_practice=np.array([x for _, _, x, _, _ in clip_rows], dtype=bool),
                          clip_groups=np.array([g for _, _, _, g, _ in clip_rows], dtype=np.int64),
-                         clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]))
+                         clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]),
+                         intro_names=np.array([n for n, _ in intro_rows], dtype=str),
+                         intro_accounts=np.array([v.account for _, v in intro_rows], dtype=str),
+                         intro_days=np.array([v.day for _, v in intro_rows], dtype=str),
+                         intro_by=np.array([v.by for _, v in intro_rows], dtype=str),
+                         intro_at=np.array([v.at for _, v in intro_rows], dtype=np.float64),
+                         added_days=np.array(self.added_days, dtype=str))
             os.replace(name, p)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -399,6 +494,15 @@ class ProfileStore:
                             gid = int(g)
                             s._clips.setdefault(str(n), []).append((v, bool(x), gid, VoiceChannel(str(ch))))
                             s._next_group = max(s._next_group, gid + 1)
+                if "intro_names" in z.files:
+                    for n, acct, day, by, at in zip(
+                        z["intro_names"], z["intro_accounts"], z["intro_days"], z["intro_by"], z["intro_at"], strict=True
+                    ):
+                        ns = str(n)
+                        if ns in s.roles:
+                            s.introduced[ns] = _IntroducedVoice(account=str(acct), day=str(day), by=str(by), at=float(at))
+                if "added_days" in z.files:
+                    s.added_days = [str(d) for d in z["added_days"]]
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
         return s

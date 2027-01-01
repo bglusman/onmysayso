@@ -2256,7 +2256,25 @@ class HouseholdBrain:
 
     def _new_conn_state(self, device: Device) -> _ConnState:
         rec = self._records.get(device.device_id)
-        gw = GatewayRegistry(rec.attested_accounts, self._cfg.gateway) if (rec is not None and rec.gateway) else None
+        gw: GatewayRegistry | None = None
+        if rec is not None and rec.gateway:
+            reserved_people: set[str] = set()
+            reserved_devices: set[str] = set()
+            for r in self._records.values():
+                reserved_devices.add(r.device_id)
+                if r.user:
+                    reserved_people.add(r.user)
+                for spec in r.attested_accounts.values():
+                    reserved_people.add(spec.person)
+            if self._roster is not None:
+                for p in self._roster.people:
+                    reserved_people.add(str(p.id))
+            gw = GatewayRegistry(
+                rec.attested_accounts,
+                self._cfg.gateway,
+                reserved_people=reserved_people,
+                reserved_devices=reserved_devices,
+            )
         return _ConnState(
             session_id="s-" + uuid.uuid4().hex[:8],
             device_id=device.device_id,
@@ -2293,7 +2311,7 @@ class HouseholdBrain:
         rec = self._records.get(state.device_id)
         if rec is None or not rec.gateway:
             return state.session_id
-        if account is not None and account in rec.attested_accounts:
+        if account is not None and (account in rec.attested_accounts or (state.gateway is not None and state.gateway.has_slot(account))):
             return f"{state.session_id}:{account_tag(account)}"
         return f"{state.session_id}:unattested"
 

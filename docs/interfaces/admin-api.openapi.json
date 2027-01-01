@@ -4689,6 +4689,9 @@
                  "type": "string"
                 },
                 "maxItems": 1000
+               },
+               "voice_introduced": {
+                "type": "boolean"
                }
               },
               "required": [
@@ -4704,7 +4707,8 @@
                "voice",
                "voices",
                "to_meet",
-               "close_to"
+               "close_to",
+               "voice_introduced"
               ],
               "additionalProperties": false
              },

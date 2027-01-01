@@ -24,6 +24,7 @@ PEOPLE_KEYS = frozenset({
     "profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold",
     "joined_threshold", "joined_margin", "stay_threshold", "judge_s", "close_call_ends", "accounts", "newcomers",
     "children", "still_learning", "private_phrases", "unknown_ceiling",
+    "default_kind", "change_kind_s", "ask_kind", "max_new_per_day",
 })
 
 
@@ -49,6 +50,10 @@ class People:
     still_learning: bool = False  # believe a name when the voice is nearest to it, and go on learning from what people say
     private_phrases: tuple[str, ...] = ()  # what the core is set to take for private besides its own words: not learned from
     close_call_ends: bool = False  # a turn about as much like a voice with fewer rights (a child's) is not theirs either
+    default_kind: str = "adult"  # default role assigned to a brand-new name introduced aloud
+    change_kind_s: float = 30.0  # seconds after saving during which the introducer may change that role by voice
+    ask_kind: bool = False  # ask the introducer which role a brand-new name should have instead of assuming
+    max_new_per_day: int = 3  # maximum number of brand-new names that may be added by voice per day
 
     @property
     def own_limits(self) -> str:
@@ -103,6 +108,11 @@ def people_section(section: dict[str, Any], errors: list[str]) -> People:
         errors.append(f"{where} sensitivity must be one of {', '.join(SENSITIVITY)}")
         sensitivity = "balanced"
     level = SENSITIVITY[sensitivity]
+    default_kind = str(section.get("default_kind", "adult")).strip().lower()
+    valid_kinds = {r.value for r in Role}
+    if default_kind not in valid_kinds:
+        errors.append(f"{where} default_kind must be one of {', '.join(sorted(valid_kinds))}")
+        default_kind = "adult"
     return People(file, model, accounts, unknown,
                   number(section, "threshold", f"{where} threshold", level.threshold, float, errors, positive=True),
                   number(section, "margin", f"{where} margin", level.margin, float, errors, minimum=0),
@@ -114,7 +124,11 @@ def people_section(section: dict[str, Any], errors: list[str]) -> People:
                   number(section, "joined_margin", f"{where} joined_margin", level.joined_margin, float, errors, minimum=0),
                   newcomers=newcomers, children=tuple(children),
                   still_learning=flag(section, "still_learning", f"{where} still_learning", False, errors), private_phrases=tuple(phrases),
-                  close_call_ends=flag(section, "close_call_ends", f"{where} close_call_ends", level.close_call_ends, errors), sensitivity=sensitivity)
+                  close_call_ends=flag(section, "close_call_ends", f"{where} close_call_ends", level.close_call_ends, errors), sensitivity=sensitivity,
+                  default_kind=default_kind,
+                  change_kind_s=number(section, "change_kind_s", f"{where} change_kind_s", 30.0, float, errors, minimum=0),
+                  ask_kind=flag(section, "ask_kind", f"{where} ask_kind", False, errors),
+                  max_new_per_day=int(number(section, "max_new_per_day", f"{where} max_new_per_day", 3, int, errors, minimum=0)))
 
 
 def unknown_ceiling_setting(section: dict[str, Any], errors: list[str]) -> Tier:
@@ -127,7 +141,8 @@ def unknown_ceiling_setting(section: dict[str, Any], errors: list[str]) -> Tier:
 
 
 def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Mapping[str, Role] | None, *,
-                  recognized: bool, between: Iterable[str] = ()) -> Tier:
+                  recognized: bool, between: Iterable[str] = (),
+                  introduced: Mapping[str, str] | None = None) -> Tier:
     """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
     somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's. When ``between`` names
     voices the turn sits between, the ceiling never exceeds the lowest of them."""
@@ -139,7 +154,8 @@ def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Ma
         # an enrolled voice the profiles do not say otherwise about is an adult's; a newcomer not yet learnt is nobody's
         return Tier.ADULT if name in people.accounts else Tier.RESTRICTED
 
-    names = [n for n, a in (*people.accounts.items(), *people.newcomers.items()) if a == account]
+    intro_items = tuple(introduced.items()) if introduced else ()
+    names = [n for n, a in (*people.accounts.items(), *people.newcomers.items(), *intro_items) if a == account]
     ceiling = unknown_ceiling if (not recognized or not names) else min(of(n) for n in names)
     if between:
         ceiling = min(ceiling, *(of(n) for n in between))
@@ -206,7 +222,8 @@ def load_picker(people: People, brain: Brain | None = None, *, clock: Callable[[
 
 
 def introductions(people: People, brain: Brain | None, *, clock: Callable[[], float] = time.monotonic,
-                  channel: VoiceChannel = VoiceChannel.HOUSE) -> Introductions:
+                  channel: VoiceChannel = VoiceChannel.HOUSE,
+                  reserved_names: Iterable[str] = ()) -> Introductions:
     """The picker and the brain of a device where somebody new can be introduced."""
     _all_enrolled(people)
     embed = _embedder(people.model)
@@ -214,7 +231,12 @@ def introductions(people: People, brain: Brain | None, *, clock: Callable[[], fl
         return Introductions(brain, embed, people.profiles, people.accounts, people.newcomers, people.unknown,
                              _maker(people, embed, brain, clock, channel=channel), clock=clock,
                              children=people.children, still_learning=people.still_learning,
-                             private_phrases=people.private_phrases, channel=channel)
+                             private_phrases=people.private_phrases, channel=channel,
+                             default_kind=Role(people.default_kind),
+                             change_kind_s=people.change_kind_s,
+                             ask_kind=people.ask_kind,
+                             max_new_per_day=people.max_new_per_day,
+                             reserved_names=tuple(reserved_names))
     except (OSError, ValueError, KeyError) as e:
         raise ConfigError(f"[people] {e}") from e
 
@@ -237,6 +259,7 @@ def build_people_wiring(
     turn_source: Callable[[], Any] | None = None,
     channel: VoiceChannel = VoiceChannel.HOUSE,
     default_account_fallback: bool = False,
+    reserved_names: Iterable[str] = (),
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Any, Any]:
     """Shared ``[people]`` wiring for every voice satellite (house mics and calls).
@@ -247,7 +270,7 @@ def build_people_wiring(
 
     if picker is None:
         if can_introduce(people):
-            picker = brain = introductions(people, brain, clock=clock, channel=channel)
+            picker = brain = introductions(people, brain, clock=clock, channel=channel, reserved_names=reserved_names)
         else:
             picker = load_picker(people, brain, clock=clock, channel=channel)
     if recorder is not None:

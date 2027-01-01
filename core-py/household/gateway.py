@@ -12,8 +12,9 @@ import enum
 import hashlib
 import logging
 import math
+import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
 log = logging.getLogger("core_py.gateway")
 
 MAX_TURN_WINDOW = 32
+MAX_DYNAMIC_SLOTS = 64  # bounded per-connection memory for voice-introduced accounts
+_VOICE_NEWCOMER_ACCOUNT = re.compile(r"voice-([a-z]{2,40})")
+
+
+def is_voice_newcomer_account(account: str) -> str | None:
+    """Return the lowercase person name for a ``voice-<name>`` account, or ``None`` if it does not match."""
+    match = _VOICE_NEWCOMER_ACCOUNT.fullmatch(account)
+    return match.group(1) if match is not None else None
 # Conservative product floor for recovery after a demotion. Initial account
 # attestation and real-world score calibration are separate concerns.
 MIN_REAUTH_SCORE = 0.6
@@ -295,11 +304,18 @@ class GatewayRegistry:
         gateway_cfg: GatewayConfig,
         *,
         window_size: int = MAX_TURN_WINDOW,
+        reserved_people: Collection[str] = (),
+        reserved_devices: Collection[str] = (),
     ) -> None:
         self._window_size = window_size
+        self._gateway_cfg = gateway_cfg
         self._lock = threading.Lock()
         self._recent_turns: dict[str, str | None] = {}
         self._slots: dict[str, SpeakerSlot] = {}
+        self._dynamic_slots: set[str] = set()
+        self._reserved_names = frozenset(
+            n.strip().lower() for n in (*reserved_people, *reserved_devices) if n and n.strip()
+        )
         for acct_key, spec in accounts.items():
             grant = spec.caps if spec.caps is not None else gateway_cfg.attested_adult_caps
             self._slots[acct_key] = SpeakerSlot(
@@ -314,8 +330,48 @@ class GatewayRegistry:
                 window_size=window_size,
             )
 
+    def _try_register_voice_newcomer(self, account: str) -> SpeakerSlot | None:
+        if not self._gateway_cfg.allow_voice_newcomers:
+            return None
+        name = is_voice_newcomer_account(account)
+        if name is None:
+            return None
+        with self._lock:
+            if account in self._slots:
+                return self._slots[account]
+            if len(self._dynamic_slots) >= MAX_DYNAMIC_SLOTS:
+                return None
+            if name in self._reserved_names:
+                return None
+            if any(
+                k.lower() == name or s.person.strip().lower() == name
+                for k, s in self._slots.items()
+            ):
+                return None
+            ceiling = self._gateway_cfg.voice_newcomer_default_kind
+            # Voice introductions never grant high-harm rights, even if attested_adult_caps is "all".
+            caps = caps_for("all_but_high_harm", ceiling) & ~HIGH_HARM
+            slot = SpeakerSlot(
+                account,
+                person=name,
+                ceiling=ceiling,
+                caps=caps,
+                demote_below=self._gateway_cfg.demote_below,
+                demote_after_consecutive=self._gateway_cfg.demote_after_consecutive,
+                demote_hard_below=self._gateway_cfg.demote_hard_below,
+                identify_min_score=self._gateway_cfg.identify_min_score,
+                window_size=self._window_size,
+            )
+            self._slots[account] = slot
+            self._dynamic_slots.add(account)
+            return slot
+
+    def has_slot(self, account: str) -> bool:
+        with self._lock:
+            return account in self._slots
+
     def identify(self, account: str, *, score: float | None, method: str) -> m.SpeakerState | None:
-        slot = self._slots.get(account)
+        slot = self._slots.get(account) or self._try_register_voice_newcomer(account)
         if slot is None:
             log.info(
                 "speaker.identify acct=%s method=%s score=%s outcome=refused_unlisted",

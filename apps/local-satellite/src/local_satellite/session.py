@@ -165,7 +165,9 @@ class Session:
         if cfg.people is not None:
             picker, self._brain = build_people_wiring(
                 cfg.people, self._brain, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
-                recorder=self._recorder, picker=picker, turn_source=lambda: TurnSource.FOLLOWUP, clock=clock,
+                recorder=self._recorder, picker=picker, turn_source=lambda: TurnSource.FOLLOWUP,
+                reserved_names=(cfg.core.device_id, cfg.room),
+                clock=clock,
             )
         if vad_factory is None:
             silero = silero_model(cfg)

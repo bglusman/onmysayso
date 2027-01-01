@@ -47,6 +47,8 @@ _GATEWAY_KEYS = frozenset({
     "demote_after_consecutive",
     "demote_hard_below",
     "identify_min_score",
+    "allow_voice_newcomers",
+    "voice_newcomer_default_kind",
 })
 _MEMORY_KEYS = frozenset({
     "zones_path",
@@ -179,11 +181,17 @@ class GatewayConfig:
     demote_after_consecutive: int = 2
     demote_hard_below: float | None = None
     identify_min_score: float = 0.0
+    allow_voice_newcomers: bool = True
+    voice_newcomer_default_kind: str = "adult"
 
     def __post_init__(self) -> None:
         validate_caps_grant(self.attested_adult_caps)
         demote = _unit_float(self.demote_below, "gateway.demote_below")
         _unit_float(self.identify_min_score, "gateway.identify_min_score")
+        if not isinstance(self.allow_voice_newcomers, bool):
+            raise ValueError("gateway.allow_voice_newcomers must be boolean")
+        if self.voice_newcomer_default_kind not in ("adult", "teen", "child"):
+            raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
         if isinstance(self.demote_after_consecutive, bool) or not isinstance(self.demote_after_consecutive, int):
             raise ValueError("gateway.demote_after_consecutive must be an integer >= 1")
         if self.demote_after_consecutive < 1:
@@ -1146,12 +1154,20 @@ def _parse_gateway(raw: Any) -> GatewayConfig:
     hard_raw = raw.get("demote_hard_below")
     hard = None if hard_raw is None else _unit_float(hard_raw, "gateway.demote_hard_below")
     identify_min = _unit_float(raw.get("identify_min_score", 0.0), "gateway.identify_min_score")
+    allow_voice_newcomers = raw.get("allow_voice_newcomers", True)
+    if not isinstance(allow_voice_newcomers, bool):
+        raise ValueError("gateway.allow_voice_newcomers must be boolean")
+    voice_kind = str(raw.get("voice_newcomer_default_kind", "adult")).strip().lower()
+    if voice_kind not in ("adult", "teen", "child"):
+        raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
     return GatewayConfig(
         attested_adult_caps=grant,
         demote_below=demote_below,
         demote_after_consecutive=consecutive,
         demote_hard_below=hard,
         identify_min_score=identify_min,
+        allow_voice_newcomers=allow_voice_newcomers,
+        voice_newcomer_default_kind=voice_kind,
     )
 
 

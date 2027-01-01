@@ -284,6 +284,9 @@ class DemoLive:
         there = self._ws.current().draft.satellites
         return {d: list(v) for d, v in self._voices.items() if d in there}
 
+    def introduced_voices(self) -> dict[str, dict[str, dict[str, Any]]]:
+        return {}
+
     def close_voices(self) -> dict[str, dict[str, list[str]]]:
         return {}
 

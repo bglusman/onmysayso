@@ -20,7 +20,8 @@ from household_admin.words import CAPS, SENSITIVE, satellite_name
 _RIGHT = thing({"right": STR, "words": STR, "note": STR, "allowed": flag(), "answer": choice("yes", "no", "depends", what="what the core answers; depends: your script decides by the moment"), "setting": flag("what is set here; a script may say otherwise"), "sensitive": flag(), "possible": flag(), "where": listing(STR)})
 _PERSON = thing({
     "name": STR, "role": STR, "roles": listing(STR), "where": listing(thing({"satellite": STR, "name": STR, "role": STR})), "rights": listing(_RIGHT),
-    "style": STR, "ask_first": flag(), "remember": flag(), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR)})
+    "style": STR, "ask_first": flag(), "remember": flag(), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
+    "voice_introduced": flag()})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
 
 # One sentence for each kind of thing people ask for: what it needs, and what happens when the answer is no.
@@ -105,7 +106,35 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                        for c, (w, note) in CAPS.items()],
             "own_devices": [satellite_name(draft.labels, p.device) for p in own], "style": prefs.style if prefs else "", "ask_first": bool(prefs and prefs.ask_first),
             "remember": bool(prefs and prefs.memory) if role == "child" else answer("MEMORY_WRITE") != "no",
-            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, [])})
+            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, []),
+            "voice_introduced": False})
+    intro_by_sat = ctx.live.introduced_voices()
+    intro_people: dict[str, dict[str, Any]] = {}
+    for device_id, entries in intro_by_sat.items():
+        for voice, meta in entries.items():
+            display = voice.title()
+            if display in by_name:
+                continue
+            row = intro_people.setdefault(display, {"role": meta["role"], "roles": [], "where": [], "voices": []})
+            if meta["role"] not in row["roles"]:
+                row["roles"].append(meta["role"])
+            row["where"].append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "role": meta["role"]})
+            row["voices"].append({"satellite": device_id, "voice": voice})
+    for display, info in sorted(intro_people.items()):
+        role = max(info["roles"], key=lambda r: ("unknown", "child", "guest", "teen", "household", "adult").index(r))
+        caps = caps_for("all_but_high_harm", role)
+        rows.append({
+            "name": display, "role": role, "roles": info["roles"], "where": info["where"],
+            "rights": [{
+                "right": c, "words": w, "note": note, "allowed": Cap[c] in caps,
+                "answer": "yes" if Cap[c] in caps else "no", "setting": Cap[c] in caps,
+                "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
+                "where": [w_row["name"] for w_row in info["where"]] if Cap[c] in caps else [],
+            } for c, (w, note) in CAPS.items()],
+            "own_devices": [], "style": "", "ask_first": False,
+            "remember": Cap.MEMORY_WRITE in caps, "voice": "saved", "voices": info["voices"],
+            "to_meet": False, "close_to": close_to.get(display, []), "voice_introduced": True,
+        })
     unknown = []
     for s in everybody:
         if s.who == UNKNOWN:

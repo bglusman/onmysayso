@@ -84,6 +84,7 @@ class Live(Protocol):
     def apply_status(self) -> dict[str, Any]: ...
     def beat(self) -> str: ...
     def voices(self) -> dict[str, list[str]]: ...
+    def introduced_voices(self) -> dict[str, dict[str, dict[str, Any]]]: ...
     def close_voices(self) -> dict[str, dict[str, list[str]]]: ...
     def forget_voice(self, device_id: str, voice: str) -> None: ...
     def more_skills(self) -> tuple[Skill, ...]: ...
@@ -155,6 +156,29 @@ class RealLive:
             if (file := self._voice_file(device_id)) is not None:
                 try:
                     out[device_id] = sorted(ProfileStore.load(file).roles)
+                except (OSError, ValueError, KeyError):
+                    continue
+        return out
+
+    def introduced_voices(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """For each satellite with a local voice file, voice-introduced name -> metadata dict."""
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for device_id in self._ws.current().draft.satellites:
+            if (file := self._voice_file(device_id)) is not None:
+                try:
+                    store = ProfileStore.load(file)
+                    if store.introduced:
+                        out[device_id] = {
+                            name: {
+                                "account": meta.account,
+                                "role": store.roles[name].value,
+                                "by": meta.by,
+                                "day": meta.day,
+                                "at": meta.at,
+                            }
+                            for name, meta in sorted(store.introduced.items())
+                            if name in store.roles
+                        }
                 except (OSError, ValueError, KeyError):
                     continue
         return out

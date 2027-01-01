@@ -101,7 +101,9 @@ class Session:
             picker, self._brain = build_people_wiring(
                 cfg.people, self._brain, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
                 recorder=recorder, picker=picker, playback_mode=lambda: self.playback.mode,
-                turn_source=self._turn_source_for_picker, clock=clock,
+                turn_source=self._turn_source_for_picker,
+                reserved_names=(cfg.core.device_id, cfg.room),
+                clock=clock,
             )
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport

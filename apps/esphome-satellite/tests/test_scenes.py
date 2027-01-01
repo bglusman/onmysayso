@@ -629,12 +629,17 @@ class SceneRig:
         picker: Any = None
         brain_for_core: Any = self.bridge
         if cfg.people is not None:
-            if cfg.people.newcomers or cfg.people.still_learning:
+            if sat_people.can_introduce(cfg.people):
                 maker = sat_people._maker(cfg.people, embed, self.bridge, clock)
                 picker = brain_for_core = Introductions(
                     self.bridge, embed, cfg.people.profiles, cfg.people.accounts, cfg.people.newcomers,
                     cfg.people.unknown, maker, clock=clock, children=cfg.people.children,
                     still_learning=cfg.people.still_learning, private_phrases=cfg.people.private_phrases,
+                    default_kind=Role(cfg.people.default_kind),
+                    change_kind_s=cfg.people.change_kind_s,
+                    ask_kind=cfg.people.ask_kind,
+                    max_new_per_day=cfg.people.max_new_per_day,
+                    reserved_names=(cfg.core.device_id, cfg.room),
                 )
             else:
                 maker = sat_people._maker(cfg.people, embed, self.bridge, clock)
@@ -2379,5 +2384,76 @@ async def test_scene_h_lowered_answer_keeps_lowered_rights_and_two_questions_in_
         await until(lambda: len(rig.tts.said) == 5, 4.0)
         assert rig.tts.said[4] == "Starting chapter one."
         assert "Dashiell Hammett" not in rig.llm.calls[-1][0]["content"]
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.scorecard(kind="adult", followup=True, person="maya")
+async def test_scene_i_meet_brand_new_person_change_kind_and_forget(tmp_path: Path) -> None:
+    """Maya introduces a brand-new name ('robin') with NO newcomers entry, confirms, hears the
+    default-kind announcement once, changes Robin to a child within 30s, then forgets Robin."""
+    speech = "I went for a long walk in the park today and cooked a nice dinner with fresh herbs and bread."
+    rig = make_rig(
+        tmp_path,
+        stt_texts=[
+            "meet robin",
+            "yes, you can learn my voice",
+            speech,
+            speech,
+            speech,
+            "yes, that was robin",
+            "change that to a child",
+            "forget robin",
+            "yes, delete robin's voice",
+        ],
+        newcomers=None,
+        room_kind="shared",
+        listen_s=0.9,
+    )
+    await rig.start()
+    try:
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "meet robin", wake=True, seconds=1.5))
+        await until(lambda: len(rig.tts.said) == 1, 4.0)
+        assert "Hi Robin" in rig.tts.said[0]
+        await wait_listening(rig, after_runs=runs_before)
+
+        runs_before = rig.dev.runs
+        await rig.speak(Step("robin", "yes, you can learn my voice", wake=False, seconds=2.0))
+        await until(lambda: len(rig.tts.said) == 2, 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        for turn_i in range(3):
+            runs_before = rig.dev.runs
+            await rig.speak(Step("robin", speech, wake=False, seconds=11.0))
+            await until(lambda n=3 + turn_i: len(rig.tts.said) >= n, 6.0)
+            if "about to remember" in rig.tts.said[-1]:
+                break
+            await wait_listening(rig, after_runs=runs_before)
+        assert "about to remember" in rig.tts.said[-1]
+        await wait_listening(rig, after_runs=runs_before)
+
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "yes, that was robin", wake=False, seconds=2.0))
+        await until(lambda: any("treating Robin as an adult" in s for s in rig.tts.said), 4.0)
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.ADULT
+        await wait_listening(rig, after_runs=runs_before)
+
+        # Within the 30s window, Maya changes Robin to a child.
+        await rig.speak(Step("maya", "change that to a child", wake=False, seconds=2.0))
+        await until(lambda: any("treating Robin as a child now" in s for s in rig.tts.said), 4.0)
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.CHILD
+        await wait_idle(rig, 3.0)
+
+        # Forget Robin removes all of Robin from the voice file.
+        runs_before = rig.dev.runs
+        await rig.speak(Step("maya", "forget robin", wake=True, seconds=1.5))
+        await until(lambda: any("deletes what I learned" in s for s in rig.tts.said), 4.0)
+        await wait_listening(rig, after_runs=runs_before)
+
+        await rig.speak(Step("maya", "yes, delete robin's voice", wake=False, seconds=2.0))
+        await until(lambda: any("no longer know Robin" in s for s in rig.tts.said), 4.0)
+        store = ProfileStore.load(rig.profiles)
+        assert "robin" not in store.roles and "robin" not in store.introduced
     finally:
         await rig.stop()
