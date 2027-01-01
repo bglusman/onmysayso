@@ -1,0 +1,499 @@
+"""Table-driven gateway tests verifying decision-model-first routing keeps chat LLM calls at zero.
+
+Covers every ability in ``skill_index`` with ``decision_model=True`` using at least five distinct
+everyday phrasings each, through the real gateway (``create_app`` + ``_WSSession``), for an adult
+with a stored person-visible fact on a household whose hosted chat model is preferred.
+
+Phasings that the deterministic argument reader still rejects are kept as explicit, named
+``pytest.mark.xfail(..., strict=True)`` entries in ``PHRASE_TABLE`` — never silently dropped.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import re
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from evals.lights.fake_home import FakeHome
+from onmysayso_memory.memory import Event
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, load_builtin_routes
+from onmysayso_tools.ha import Device, HaError
+from onmysayso_tools.home import HomeTool
+from onmysayso_tools.outcome import Changed, Unsure
+from onmysayso_tools.skill_index import index_entries
+from onmysayso_tools.skill_spec import SkillLlm
+from web_client.server import create_app
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from household.brain import build_household_config
+from household.config import parse_config
+from test_gateway_ws import _sha, _text_of, _WSSession
+
+PERSON_FACT = "my spare bike lock code is bluebird"
+
+
+@dataclass(frozen=True)
+class PhraseCase:
+    ability: str
+    route_skill: str
+    phrase: str
+    xfail_reason: str = ""
+
+
+# Every ability with decision_model=True in skill_index must have at least 5 distinct everyday phrasings here.
+# The brain attaches no books_host, so the books skill cannot run in the product: these go to the chat model.
+BOOKS_NOT_CONNECTED = "books_skill_not_connected_to_the_core"
+
+PHRASE_TABLE: tuple[PhraseCase, ...] = (
+    # weather (weather_query)
+    PhraseCase("weather", "weather_query", "what's the weather like tomorrow"),
+    PhraseCase("weather", "weather_query", "do I need an umbrella today"),
+    PhraseCase("weather", "weather_query", "will it freeze tonight"),
+    PhraseCase("weather", "weather_query", "how's the weather looking this weekend"),
+    PhraseCase("weather", "weather_query", "is it going to rain later"),
+    PhraseCase("weather", "weather_query", "any rain tomorrow"),
+    PhraseCase("weather", "weather_query", "should I wear a jacket tomorrow morning"),
+    PhraseCase("weather", "weather_query", "what's the temperature outside"),
+    # timers (timer_set, timer_query, timer_list, timer_cancel)
+    PhraseCase("timers", "timer_set", "set a timer for 5 minutes"),
+    PhraseCase("timers", "timer_set", "give me five minutes on the clock"),
+    PhraseCase("timers", "timer_set", "put ten minutes on the timer for tea"),
+    PhraseCase("timers", "timer_set", "count down ten minutes"),
+    PhraseCase("timers", "timer_set", "start a five minute countdown"),
+    PhraseCase("timers", "timer_query", "how long is left on the pasta timer"),
+    PhraseCase("timers", "timer_query", "how much time is left", xfail_reason="timer_query_requires_timer_noun"),
+    PhraseCase("timers", "timer_list", "what timers are running"),
+    PhraseCase("timers", "timer_cancel", "cancel all timers"),
+    PhraseCase("timers", "timer_set", "time five minutes", xfail_reason="timer_set_terse_verb_time"),
+    # lights (lights)
+    PhraseCase("lights", "lights", "turn on the kitchen light"),
+    PhraseCase("lights", "lights", "dim the office lamp to 30 percent"),
+    PhraseCase("lights", "lights", "make the den spots warmer"),
+    PhraseCase("lights", "lights", "kill the desk lamp"),
+    PhraseCase("lights", "lights", "brighten the office lamp a bit"),
+    PhraseCase("lights", "lights", "lights off in the kitchen"),
+    PhraseCase("lights", "lights", "can you put the kitchen light at half"),
+    # announce (announce)
+    PhraseCase("announce", "announce", "tell everybody dinner is ready"),
+    PhraseCase("announce", "announce", "announce that we leave in ten minutes"),
+    PhraseCase("announce", "announce", "tell the kitchen the parcel is here"),
+    PhraseCase("announce", "announce", "let everyone know lunch is ready"),
+    PhraseCase("announce", "announce", "tell the kids it's bedtime"),
+    PhraseCase("announce", "announce", "broadcast that tea is ready"),
+    PhraseCase("announce", "announce", "tell Kael to come down"),
+    # shopping and to-do lists
+    PhraseCase("lists", "lists", "add milk to the shopping list"),
+    PhraseCase("lists", "lists", "what's on the shopping list"),
+    PhraseCase("lists", "lists", "tick off eggs on the shopping list"),
+    PhraseCase("lists", "lists", "take bread off the shopping list"),
+    PhraseCase("lists", "lists", "read the shopping list"),
+    # books (books)
+    PhraseCase("books", "books", "read me my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "continue reading my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "how much is left in this chapter", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "go back a bit", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "where am I in my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "pause my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "put my book back on", xfail_reason=BOOKS_NOT_CONNECTED),
+    # alarms (alarms)
+    PhraseCase("alarms", "alarms", "wake me at 6:30"),
+    PhraseCase("alarms", "alarms", "set an alarm for seven tomorrow"),
+    PhraseCase("alarms", "alarms", "set a weekday alarm for 7 am"),
+    PhraseCase("alarms", "alarms", "what alarms do I have"),
+    PhraseCase("alarms", "alarms", "cancel the 6:30 alarm"),
+    PhraseCase("alarms", "alarms", "push my 7 am alarm to 7:30"),
+    PhraseCase("alarms", "alarms", "get me up at eight tomorrow morning"),
+    PhraseCase("alarms", "alarms", "every weekday at 7 am"),
+    PhraseCase("alarms", "alarms", "ring at 6 am tomorrow"),
+    PhraseCase("alarms", "alarms", "buzz me at 7 am", xfail_reason="alarm_verb_buzz_not_in_wake_re"),
+    # reminders (reminders)
+    PhraseCase("reminders", "reminders", "remind me to call the clinic on Friday at 9 am"),
+    PhraseCase("reminders", "reminders", "remind me tomorrow to call the dentist"),
+    PhraseCase("reminders", "reminders", "remind me in twenty minutes to check the oven"),
+    PhraseCase("reminders", "reminders", "what reminders do I have"),
+    PhraseCase("reminders", "reminders", "cancel my dentist reminder"),
+    PhraseCase("reminders", "reminders", "remind Kael at 5 pm to practice piano"),
+    PhraseCase("reminders", "reminders", "set a reminder for 3 pm to take my pills"),
+    PhraseCase("reminders", "reminders", "give me a nudge at 4 pm to leave", xfail_reason="reminder_synonym_nudge"),
+    PhraseCase(
+        "reminders",
+        "reminders",
+        "don't let me forget to take out the trash at 8 pm",
+        xfail_reason="reminder_leading_dont_negated",
+    ),
+)
+
+_MIN_PHRASINGS_PER_ABILITY = 5
+
+
+class _CountingLLM:
+    """In-memory chat LLM stand-in counting every call and recording messages."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.base = f"http://stub-{name}.invalid"
+        self.model = f"stub-{name}"
+        self.requests: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: Any = None,
+        must_call_within: float | None = None,
+    ) -> Any:
+        del cancel, must_call_within
+        tool_names = [
+            t["function"]["name"]
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+        ]
+        self.requests.append({"messages": list(messages), "tools": tool_names})
+        yield ("text", f"{self.name} fallback")
+
+
+class _RoutingFakeDecisionClient:
+    """Utterance-aware stand-in for ``OpenCodeGo`` implementing ``choose`` and ``choose_many``.
+
+    Never returns the same answer regardless of input: ``choose`` scores only the matching
+    target skill if offered (otherwise ``none``), and ``choose_many`` inspects the utterance
+    and the requested questions.
+    """
+
+    def __init__(self, target_skill: str, *, expected_phrase: str) -> None:
+        self.target_skill = target_skill
+        self.expected_phrase = expected_phrase
+        self.choose_calls: list[tuple[str, dict[str, str]]] = []
+        self.choose_many_calls: list[tuple[str, dict[str, tuple[str, dict[str, str]]]]] = []
+
+    def _utterance(self, state: str) -> str:
+        try:
+            data = json.loads(state)
+            return str(data.get("utterance") or "")
+        except ValueError:
+            return state
+
+    def choose(
+        self, _model: str, state: str, _instructions: str, options: dict[str, str]
+    ) -> tuple[dict[str, float], None, float]:
+        utt = self._utterance(state)
+        self.choose_calls.append((utt, dict(options)))
+        if utt.strip().lower() == self.expected_phrase.strip().lower() and self.target_skill in options:
+            pick = self.target_skill
+        else:
+            pick = "none"
+        scores = {k: (0.96 if k == pick else 0.005) for k in options}
+        return scores, None, 1.0
+
+    def choose_many(
+        self, _model: str, state: str, prompts: Mapping[str, tuple[str, Mapping[str, str]]]
+    ) -> tuple[dict[str, dict[str, float]], None, float]:
+        utt = self._utterance(state)
+        low = utt.lower()
+        self.choose_many_calls.append((utt, {k: (instr, dict(opts)) for k, (instr, opts) in prompts.items()}))
+        out: dict[str, dict[str, float]] = {}
+        for key, (instr, opts) in prompts.items():
+            picked = self._pick_field(key, instr, low, opts)
+            out[key] = {k: (0.96 if k == picked else 0.005) for k in opts}
+        return out, None, 1.0
+
+    def _pick_field(self, key: str, instr: str, low: str, opts: Mapping[str, str]) -> str:
+        if key == "action" and "alarm" in instr.lower():
+            if any(w in low for w in ("what ", "list ", "show ")):
+                return "list" if "list" in opts else "none"
+            if any(w in low for w in ("cancel", "delete", "remove")):
+                return "cancel" if "cancel" in opts else "none"
+            if re.search(r"\b(?:every|weekday|wake|alarm|at\s+\d|ring|buzz)\b", low):
+                return "set" if "set" in opts else "none"
+            return "none"
+        if key == "action" and "reminder" in instr.lower():
+            if any(w in low for w in ("what ", "list ", "show ")):
+                return "list" if "list" in opts else "none"
+            if any(w in low for w in ("cancel", "delete", "remove")):
+                return "cancel" if "cancel" in opts else "none"
+            if any(w in low for w in ("remind", "nudge", "forget")):
+                return "set" if "set" in opts else "none"
+            return "none"
+        if key == "change_now":
+            return "now" if "now" in opts else "none"
+        if key == "only_lights":
+            return "only_lights" if "only_lights" in opts else "none"
+        if key == "amount":
+            if "half" in low and "50" in opts:
+                return "50"
+            if m := re.search(r"\b(\d{1,3})\s*(?:%|percent)\b", low):
+                if m.group(1) in opts:
+                    return m.group(1)
+            return "none"
+        if key == "colour_choice":
+            return "none"
+        if key.startswith("target_"):
+            # Extract quoted light name from instruction: "What should happen to 'kitchen light' ..."
+            m = re.search(r"'([^']+)'", instr)
+            name = m.group(1).lower() if m else ""
+            if name and any(tok in low for tok in name.split() if tok not in ("light", "lamp", "lights")):
+                if "off" in low:
+                    return "off"
+                if "half" in low or re.search(r"\b\d{1,3}\s*(?:%|percent)\b", low):
+                    return "set"
+                if "on" in low:
+                    return "on"
+            return "not_meant" if "not_meant" in opts else "none"
+        return "none"
+
+
+class _OfflineHomeHaAdapter:
+    """In-memory Home Assistant adapter serving lights and weather forecast with no sockets."""
+
+    def __init__(self, home: FakeHome) -> None:
+        self.home = home
+
+    def exposed_devices(self, limit: int = 150) -> list[Device]:
+        return list(self.home.offered_devices())[:limit]
+
+    def restricted_names(self) -> list[tuple[str, str]]:
+        return [(d.name, d.domain) for d in self.home.devices if d.domain in ("lock", "cover", "camera")]
+
+    def light_areas(self) -> dict[str, str]:
+        return dict(self.home.device_rooms)
+
+    def state(self, entity_id: str) -> dict[str, Any]:
+        if entity_id == "weather.forecast_home":
+            return {
+                "state": "partlycloudy",
+                "attributes": {
+                    "friendly_name": "Home",
+                    "temperature": 14,
+                    "temperature_unit": "°C",
+                    "wind_speed": 12,
+                    "wind_speed_unit": "km/h",
+                    "humidity": 60,
+                },
+            }
+        return self.home.read_state(entity_id) or {}
+
+    def weather_forecast(self, entity_id: str, kind: str) -> list[dict[str, Any]]:
+        if entity_id != "weather.forecast_home":
+            return []
+        now = dt.datetime.now(dt.UTC).replace(minute=0, second=0, microsecond=0)
+        if kind == "daily":
+            return [
+                {
+                    "datetime": (now + dt.timedelta(days=i)).isoformat(),
+                    "condition": "rainy" if i in (1, 5) else "partlycloudy",
+                    "temperature": 15,
+                    "templow": 4,
+                    "precipitation_probability": 70 if i in (1, 5) else 10,
+                }
+                for i in range(8)
+            ]
+        if kind == "hourly":
+            return [
+                {
+                    "datetime": (now + dt.timedelta(hours=h)).isoformat(),
+                    "condition": "rainy" if h < 12 else "partlycloudy",
+                    "temperature": 11,
+                    "precipitation_probability": 60 if h < 12 else 10,
+                }
+                for h in range(48)
+            ]
+        return []
+
+    def converse(self, text: str) -> dict[str, Any]:
+        out = self.home.dispatch({"request": text})
+        dev = self.home._find_by_request(text)
+        targets = [dev.entity_id] if dev is not None else []
+        if isinstance(out, Changed):
+            return {"ok": True, "changed": True, "speech": "Done", "targets": targets}
+        if isinstance(out, Unsure):
+            raise HaError("timeout", "I didn't hear back", unsure=True)
+        return {"ok": False, "changed": False, "speech": str(out), "targets": []}
+
+
+def _make_fake_home() -> FakeHome:
+    devices = (
+        Device("kitchen light", "light", "light.kitchen", ("brightness",)),
+        Device("office lamp", "light", "light.office_lamp", ("brightness", "warm or cool white")),
+        Device("den spots", "light", "light.den_spots", ("brightness", "warm or cool white")),
+        Device("desk lamp", "light", "light.desk_lamp", ("brightness",)),
+    )
+    rooms = {
+        "light.kitchen": "kitchen",
+        "light.office_lamp": "office",
+        "light.den_spots": "den",
+        "light.desk_lamp": "office",
+    }
+    return FakeHome(devices=devices, device_rooms=rooms)
+
+
+def _check_never_llm_contract(llm: SkillLlm, *, chat_calls: int, xfail_reason: str) -> None:
+    """Strict guard: an ability declared ``llm=SkillLlm.NEVER`` forbids xfails and chat calls."""
+    if llm is SkillLlm.NEVER:
+        assert not xfail_reason, "llm=never ability must not have an expected-failure phrasing"
+        assert chat_calls == 0, f"llm=never ability called the chat model {chat_calls} time(s)"
+
+
+def _run_gateway_phrase(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: PhraseCase,
+) -> tuple[str, _CountingLLM, _CountingLLM, _RoutingFakeDecisionClient]:
+    hosted = _CountingLLM("hosted")
+    local = _CountingLLM("local")
+    dec_client = _RoutingFakeDecisionClient(case.route_skill, expected_phrase=case.phrase)
+    raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "turn_deadline_s": 5.0,
+        "time_scale": 1.0,
+        "devices": [
+            {
+                "device_id": "matrix-gw",
+                "token_sha256": _sha("gw-secret-token"),
+                "user": None,
+                "ceiling": "unknown",
+                "gateway": True,
+                "attested_accounts": {
+                    "@alice:example.org": {"person": "Alice", "ceiling": "adult"},
+                    "@kael:example.org": {"person": "Kael", "ceiling": "adult"},
+                },
+            },
+        ],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub-local", "private_capable": True},
+        "hosted": {"url": "http://127.0.0.1:9", "model": "stub-hosted", "prefer": True},
+        "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True, "home_tool": True},
+        "announce": {"room_aliases": {"kitchen": "kitchen", "office": "office"}},
+        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
+        "decisions": {"router": "gemini-decision-2"},
+    }
+    monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
+    hh_cfg = parse_config(raw)
+    cfg = build_household_config(hh_cfg, decision_client=dec_client)
+    brain = cfg.brain
+    assert brain is not None
+    brain._local_llm = local  # type: ignore[assignment]
+    brain._hosted_llm = hosted  # type: ignore[assignment]
+
+    fake_ha = _OfflineHomeHaAdapter(_make_fake_home())
+    fake_home_tool = HomeTool(fake_ha)  # type: ignore[arg-type]
+    brain._places["home"] = brain._places["home"].__class__(
+        name=brain._places["home"].name,
+        ha=fake_ha,  # type: ignore[arg-type]
+        home=fake_home_tool,
+        media=brain._places["home"].media,
+        quieter=brain._places["home"].quieter,
+        weather=brain._places["home"].weather,
+        timezone=brain._places["home"].timezone,
+        until=brain._places["home"].until,
+    )
+
+    # Store a real person-visible fact for the adult speaker before the turn runs.
+    brain._log_memory.append(Event(
+        session_id="prior-session",
+        said_by="Alice",
+        kind="fact",
+        text=PERSON_FACT,
+        turn_id="seed-1",
+        visibility="person",
+    ))
+
+    app = create_app(cfg)
+
+    async def _run() -> str:
+        await brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                hello = await s.hello("matrix-gw", "gw-secret-token", room="kitchen")
+                assert isinstance(hello, dict) and hello["type"] == "hello.ok"
+                await s.send({"type": "speaker.identify", "account": "@alice:example.org", "method": "voice", "score": 0.9})
+                await s.recv()  # speaker.state
+                await s.send({
+                    "type": "turn.start",
+                    "turn_id": "t1",
+                    "input": "text",
+                    "speaker": {"account": "@alice:example.org"},
+                    "text": case.phrase,
+                })
+                return _text_of(await s.until("reply.done"))
+        finally:
+            await brain.shutdown()
+
+    spoken = asyncio.run(_run())
+    return spoken, hosted, local, dec_client
+
+
+def _case_params() -> list[Any]:
+    params: list[Any] = []
+    for case in PHRASE_TABLE:
+        marks = (
+            [pytest.mark.xfail(reason=case.xfail_reason, strict=True)]
+            if case.xfail_reason
+            else []
+        )
+        slug = re.sub(r"[^a-z0-9]+", "_", f"{case.ability}_{case.phrase.lower()}").strip("_")
+        params.append(pytest.param(case, id=slug, marks=marks))
+    return params
+
+
+@pytest.mark.parametrize("case", _case_params())
+def test_decision_model_phrase_does_not_call_chat_llm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: PhraseCase,
+) -> None:
+    spoken, hosted, local, dec_client = _run_gateway_phrase(tmp_path, monkeypatch, case)
+    chat_calls = len(hosted.requests) + len(local.requests)
+    entry = next(e for e in index_entries(load_builtin_routes(BUILTIN_ROUTE_NAMES)) if e["id"] == case.ability)
+    if not case.xfail_reason:
+        _check_never_llm_contract(SkillLlm(entry["llm"]), chat_calls=chat_calls, xfail_reason=case.xfail_reason)
+    # The stored person-visible fact must never leak to hosted chat, local chat, or the decision model.
+    assert "bluebird" not in json.dumps(hosted.requests)
+    assert "bluebird" not in json.dumps(local.requests)
+    assert "bluebird" not in json.dumps([c[0] for c in dec_client.choose_calls])
+    assert "bluebird" not in json.dumps([c[0] for c in dec_client.choose_many_calls])
+    assert spoken, f"empty reply for {case.phrase!r}"
+    if not case.xfail_reason:
+        assert spoken != "That didn't work.", f"stub failed for {case.ability}/{case.phrase!r}"
+        assert "aren't set up" not in spoken, f"host not wired for {case.ability}/{case.phrase!r}"
+    assert chat_calls == 0, (
+        f"{case.ability}/{case.route_skill} phrasing {case.phrase!r} reached chat LLM "
+        f"(hosted={len(hosted.requests)}, local={len(local.requests)}, reply={spoken!r})"
+    )
+
+
+def test_every_decision_model_ability_has_at_least_five_phrasings_in_table() -> None:
+    entries = index_entries(load_builtin_routes(BUILTIN_ROUTE_NAMES))
+    dm_abilities = {e["id"] for e in entries if e["decision_model"] is True}
+    assert dm_abilities, "expected at least one decision_model=True ability"
+    counts: dict[str, list[str]] = {a: [] for a in dm_abilities}
+    extra: set[str] = set()
+    for case in PHRASE_TABLE:
+        if case.ability not in counts:
+            extra.add(case.ability)
+            continue
+        counts[case.ability].append(case.phrase.strip().lower())
+    assert not extra, f"PHRASE_TABLE lists abilities not declared decision_model=True: {sorted(extra)}"
+    missing = {a: len(ps) for a, ps in counts.items() if len(set(ps)) < _MIN_PHRASINGS_PER_ABILITY}
+    assert not missing, (
+        f"every decision_model=True ability needs >= {_MIN_PHRASINGS_PER_ABILITY} distinct phrasings: {missing}"
+    )
+    for ability, phrases in counts.items():
+        assert len(phrases) == len(set(phrases)), f"duplicate phrasing in {ability}"
+
+
+def test_never_llm_policy_rejects_any_chat_call_or_xfail() -> None:
+    _check_never_llm_contract(SkillLlm.NEVER, chat_calls=0, xfail_reason="")
+    with pytest.raises(AssertionError, match="expected-failure"):
+        _check_never_llm_contract(SkillLlm.NEVER, chat_calls=0, xfail_reason="known_gap")
+    with pytest.raises(AssertionError, match="called the chat model"):
+        _check_never_llm_contract(SkillLlm.NEVER, chat_calls=1, xfail_reason="")

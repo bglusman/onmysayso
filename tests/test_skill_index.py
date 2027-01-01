@@ -16,6 +16,8 @@ from onmysayso_tools.home import HOME_TOOL
 from onmysayso_tools.skill_index import (
     ABILITY_BY_ID,
     ABILITY_TABLE,
+    AbilityDescription,
+    CHAT_LLM_NOTE,
     DESCRIBED_TOOLS,
     HOSTED_MODEL_EGRESS_NOTE,
     HOUSEHOLD_PROFILE_NOTE,
@@ -27,7 +29,7 @@ from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, REMINDER_SKILL,
 from onmysayso_tools.announce_skill import ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts
 from onmysayso_tools.books_skill import BOOKS_DECISION, BooksFacts
 from onmysayso_tools.list_skill import LIST_ACCESS_DECISION, LISTS_SKILL, ListAccessFacts
-from onmysayso_tools.skill_spec import Skill, SkillMaturity, SkillResult, SkillStatus, who_may_default
+from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillMaturity, SkillResult, SkillStatus, who_may_default
 from onmysayso_tools.tools import BY_NAME, tool_decisions
 from onmysayso_voice.speakerid.access import Cap
 
@@ -94,6 +96,8 @@ def test_every_tool_and_registered_skill_has_a_description() -> None:
         assert 1 <= len(desc["examples"]) <= 3
         assert desc["who_may"] and desc["leaves_house"]
         assert desc["maturity"] in {m.value for m in SkillMaturity}
+        assert desc["llm"] in {m.value for m in SkillLlm}
+        assert isinstance(desc["decision_model"], bool)
 
 
 def test_docs_skills_md_matches_generated_output_and_has_each_ability_once() -> None:
@@ -110,10 +114,17 @@ def test_docs_skills_md_matches_generated_output_and_has_each_ability_once() -> 
     assert "How I Listen" in titles
     assert HOSTED_MODEL_EGRESS_NOTE in actual
     assert HOUSEHOLD_PROFILE_NOTE in actual
+    assert CHAT_LLM_NOTE in actual
+    assert "| Decision model | Chat LLM |" in actual
     assert f"in daily use (as of {LIVE_USE_DATE})" in actual
     assert "## Details" in actual
     for title in titles:
         assert f"### {title}" in actual
+    for item in entries:
+        dm_label = "yes" if item["decision_model"] else "no"
+        section = actual.split(f"### {item['title']}\n", 1)[1].split("\n### ", 1)[0]
+        assert f"- **Decision model:** {dm_label}" in section
+        assert f"- **Chat LLM:** {item['llm']}" in section
     assert "Nothing leaves the house." not in actual
 
 
@@ -303,3 +314,64 @@ def test_ability_table_has_unique_ids_and_all_requested_abilities() -> None:
     assert len(ids) == len(set(ids))
     required = {"media", "recipe", "weather", "web_search", "time", "memory", "socratic", "questions_game", "other_devices", "forget", "lights"}
     assert required <= set(ids)
+
+
+def test_ability_and_skill_require_llm_and_decision_model() -> None:
+    with pytest.raises(TypeError, match="llm"):
+        AbilityDescription(  # type: ignore[call-arg]
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            decision_model=False,
+        )
+    with pytest.raises(TypeError, match="decision_model"):
+        AbilityDescription(  # type: ignore[call-arg]
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            llm=SkillLlm.NEVER,
+        )
+    with pytest.raises(ValueError, match="llm"):
+        AbilityDescription(
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            llm="maybe", decision_model=False,  # type: ignore[arg-type]
+        )
+
+    def _noop(_t: str) -> None:
+        return None
+
+    def _speak(_r: SkillResult) -> str:
+        return "ok"
+
+    missing_llm = Skill(
+        "demo", "d", ("ex",), _noop, lambda _a, _c: SkillResult(SkillStatus.OK), _speak,
+        Cap.LOCAL_ANSWER, egress=False, allow_private=True, allow_guest=True, allow_child=True,
+        decision_model=True,
+    )
+    with pytest.raises(ValueError, match="llm"):
+        missing_llm.describe()
+    with pytest.raises(ValueError, match="llm"):
+        index_entries((missing_llm,))
+
+    missing_dm = Skill(
+        "demo", "d", ("ex",), _noop, lambda _a, _c: SkillResult(SkillStatus.OK), _speak,
+        Cap.LOCAL_ANSWER, egress=False, allow_private=True, allow_guest=True, allow_child=True,
+        llm=SkillLlm.SOMETIMES,
+    )
+    with pytest.raises(ValueError, match="decision_model"):
+        missing_dm.describe()
+    with pytest.raises(ValueError, match="decision_model"):
+        index_entries((missing_dm,))
+
+
+def test_ability_table_agrees_with_builtin_routes_on_llm_and_decision_model() -> None:
+    routes = load_builtin_routes(BUILTIN_ROUTE_NAMES)
+    matched_ids: set[str] = set()
+    for skill in routes:
+        assert skill.llm is not None and skill.decision_model is True, skill.name
+        tool_name = skill.tool if skill.tool is not None else skill.name
+        exact = [entry for entry in ABILITY_TABLE if entry.id == skill.name]
+        targets = exact or [entry for entry in ABILITY_TABLE if tool_name in entry.tools]
+        for entry in targets:
+            matched_ids.add(entry.id)
+            assert entry.decision_model is True, f"{entry.id} has route {skill.name} but decision_model=False"
+            assert entry.llm == skill.llm, f"{entry.id} llm={entry.llm} != route {skill.name} llm={skill.llm}"
+    for entry in ABILITY_TABLE:
+        if entry.decision_model:
+            assert entry.id in matched_ids, f"{entry.id} declares decision_model=True but has no built-in route"
