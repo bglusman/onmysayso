@@ -47,9 +47,10 @@
 --
 -- "None" values (for decisions with optional fields). It is written two ways:
 --   * In the facts passed to decide(facts), a missing value is nil: test it
---     with `facts.person == nil`.
+--     with, for "turn_access", `facts.turn_source == nil`. (hosted_allowed has
+--     no such fact, and reading one that it does not have is an error.)
 --   * In a result, from delegate(...) or from your script, it is the value
---     `null`: test a delegate result with `r.person == null`. `null` is truthy,
+--     `null`: test a "turn_access" result with `r.person == null`. `null` is truthy,
 --     so `if r.person then` is not a presence test.
 --   A script's result must state every outcome field (use `null` for none); a
 --   field left out, or set to nil, triggers the fail-closed fallback.
