@@ -244,10 +244,10 @@ jobs:
           if [ "$EVENT" = "pull_request" ]; then
             uv sync --locked --quiet
             git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
-            if [ -f "$RUNNER_TEMP/base/checks/flaky.py" ]; then
+            if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
               (cd "$RUNNER_TEMP/base" && PYTHONPATH="$RUNNER_TEMP/base" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --exceptions "$RUNNER_TEMP/base/checks/flaky_exceptions.toml" --out "$plan_file" --github-output "$GITHUB_OUTPUT")
             else
-              echo "::warning::base commit lacks checks/flaky.py (first introduction of the gate); running planner from PR checkout"
+              echo "::warning::base commit has no gate of this kind (first introduction); running planner from PR checkout"
               "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --bootstrap --out "$plan_file" --github-output "$GITHUB_OUTPUT"
             fi
           else
@@ -336,12 +336,12 @@ jobs:
           sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
           '
       - name: Download flaky plan artifact
-        uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER: verify full SHA for actions/download-artifact before merge (cannot verify offline)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: flaky-plan
           path: ${{ runner.temp }}/flaky-plan
       - name: Download flaky shard reports
-        uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER: verify full SHA for actions/download-artifact before merge (cannot verify offline)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: flaky-report-*
           path: ${{ runner.temp }}/flaky-reports
@@ -359,10 +359,10 @@ jobs:
           trap cleanup EXIT
           if [ "$EVENT" = "pull_request" ]; then
             git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
-            if [ -f "$RUNNER_TEMP/base/checks/flaky.py" ]; then
+            if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
               code_dir="$RUNNER_TEMP/base"
             else
-              echo "::warning::base commit lacks checks/flaky.py (first introduction of the gate); running verify from PR checkout"
+              echo "::warning::base commit has no gate of this kind (first introduction); running verify from PR checkout"
             fi
           fi
           report_files=()
