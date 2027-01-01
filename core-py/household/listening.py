@@ -61,7 +61,7 @@ class ListeningRequest:
                        "the listening mode did change")
 
 
-_LEAD = r"^(?:(?:please|librarian|hey|ok|okay|can you|could you|would you|will you|go ahead and)[ ,]*)*"
+_LEAD = r"^(?:(?:please|say ?so|hey|ok|okay|can you|could you|would you|will you|go ahead and)[ ,]*)*"
 _WAKE = r"(?:the )?w(?:ake|eak|ait)[ -]?(?:word|phrase)"
 # The whole utterance must be the command: only a polite or scoping tail may follow it. Anything longer ("always listen to
 # your mother", "disable the wake word on my phone", "... and turn off the lights") is left to the model.
@@ -75,7 +75,7 @@ _TO_ALWAYS = (
 _TO_WAKE = (
     re.compile(_LEAD + r"(?:enable|turn on|switch on|start (?:using|requiring)|use|require|bring back)\s+" + _WAKE + _TAIL),
     re.compile(_LEAD + r"(?:turn|switch)\s+" + _WAKE + r"\s+on\b" + _TAIL),
-    re.compile(_LEAD + r"(?:only )?(?:answer|listen|respond)[a-z ]* (?:only )?when i (?:say|call|start with) (?:librarian|your name|" + _WAKE + r")" + _TAIL),
+    re.compile(_LEAD + r"(?:only )?(?:answer|listen|respond)[a-z ]* (?:only )?when i (?:say|call|start with) (?:say ?so|your name|" + _WAKE + r")" + _TAIL),
     re.compile(_LEAD + r"(?:set|switch|change)\s+(?:the |your )?(?:listening )?mode to " + _WAKE + _TAIL),
 )
 

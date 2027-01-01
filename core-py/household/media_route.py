@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from onmysayso_tools.outcome import Unsure
 
-_LEAD = (r"^(?:(?:please|librarian|hey|hi|ok|okay|so|well|yes|yeah|can you|could you|would you|will you|just|i want you to|i(?: would| d) like"
+_LEAD = (r"^(?:(?:please|say ?so|hey|hi|ok|okay|so|well|yes|yeah|can you|could you|would you|will you|just|i want you to|i(?: would| d) like"
          r"(?: you)? to|let s|try to) )*")
 _NOT_ROOM = r"(?!(?:please|now|then|for|to|thanks|thank|speakers?|sound ?bar)\b)"
 _ROOM = rf"(?: (?:on|in|through) (?:the |my )?(?P<room>{_NOT_ROOM}\w+(?: {_NOT_ROOM}\w+)?)(?: speakers?| sound ?bar)?)?"
