@@ -1092,6 +1092,7 @@ class CoreBrain:
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
         # by what the core said when a connection was last made; until one was, nobody introduced by voice counts as more than a child
         self.voice_newcomer_most: str | None = "child"
+        self._limit_heard = False
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
@@ -1263,6 +1264,7 @@ class CoreBrain:
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
                 self.voice_newcomer_most = client.voice_newcomer_most
+                self._limit_heard = True
                 self.router_features = client.router_features
                 self.core_version = client.core_version
                 self.stt_names = client.stt_names
@@ -1402,6 +1404,12 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def learn_newcomer_limit(self, identity: str) -> None:
+        """Connect as ``identity`` unless the core has said already what newcomers count as, for a transport that does not
+        connect at startup. When it cannot be reached they stay children, and the next turn asks again."""
+        if not self._limit_heard:
+            await self.ensure_connected(identity)
 
     async def check_voice_name(self, name: str) -> str | None:
         """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""

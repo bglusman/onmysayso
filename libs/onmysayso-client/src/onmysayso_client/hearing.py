@@ -9,7 +9,7 @@ import math
 import sys
 import time
 from array import array
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -392,8 +392,9 @@ class CallAccountPicker:
     accepts_default_speaker = True
 
     def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier,
-                 newcomer_most: Callable[[], Role | None] = lambda: None) -> None:
-        self._newcomer_most = newcomer_most
+                 newcomer_most: Callable[[], Role | None] = lambda: None,
+                 learn_limit: Callable[[str], Awaitable[None]] | None = None) -> None:
+        self._newcomer_most, self._learn_limit = newcomer_most, learn_limit
         self._inner: Any = picker
         self._people = people
         self._unknown_ceiling = unknown_ceiling
@@ -467,6 +468,8 @@ class CallAccountPicker:
         followup: bool = False,
         **words: str,
     ) -> str:
+        if self._learn_limit is not None and default_speaker is not None:
+            await self._learn_limit(default_speaker.identity)  # before any voice is judged by it
         self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
         self.drop = False
         self._known_by = None

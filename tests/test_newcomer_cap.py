@@ -18,11 +18,12 @@ from onmysayso_protocol import messages as m
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, Tier, changing
+from onmysayso_voice.transport import Speaker
 from web_client.devices import Device, digest
 from web_client.server import Connection, RefusedLogins
 
 from tests.test_meet_new_person import ALEX, ROBIN, SAM, WORDS, YES, _Brain, _embed, _pcm, _Rig
-from tests.test_newcomer_attestation import _build_satellite_brain, _make_core
+from tests.test_newcomer_attestation import ALEX_ACCT, TOKEN, _build_satellite_brain, _InProcessSession, _make_core
 
 
 class _HelloSocket:
@@ -267,6 +268,44 @@ def test_before_the_core_has_answered_a_newcomer_counts_as_a_child(
         assert picker.ceiling is Tier.RESTRICTED
         assert await picker.pick(_pcm(ALEX)) == "k-alex"
         assert picker.ceiling is Tier.ADULT
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("most, reachable, may", [("adult", True, Tier.ADULT), ("teen", True, Tier.TEEN), ("adult", False, Tier.RESTRICTED)])
+def test_a_call_learns_the_limit_before_it_judges_the_first_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, most: str, reachable: bool, may: Tier,
+) -> None:
+    rig = _Rig(tmp_path)
+    asyncio.run(rig.enroll_new("Robin", ROBIN))
+    robin = ProfileStore.load(rig.profiles).introduced["robin"].account
+    people = People(rig.profiles, "campplus", {"alex": ALEX_ACCT}, "k-someone", 0.4, 0.05, 180.0)
+    monkeypatch.setattr(people_module, "_embedder", lambda _model: _embed)
+    core, devices, _ = _make_core(tmp_path, gateway_overrides={"allow_voice_newcomers": True, "voice_newcomer_default_kind": most})
+    session = _InProcessSession(core, devices)
+    connects: list[str] = []
+    connect = session.ws_connect
+
+    async def ws_connect(url: str, **kwargs: object) -> object:
+        connects.append(url)
+        if not reachable:
+            raise OSError("no route to the core")
+        return await connect(url, **kwargs)
+
+    session.ws_connect = ws_connect  # type: ignore[method-assign]
+    brain = CoreBrain(CoreConfig("ws://127.0.0.1:8765/ws", "kitchen", "SAT_TOKEN"), TOKEN, room="kitchen", session=session)  # type: ignore[arg-type]
+    picker, _ = build_people_wiring(people, brain, private=False, unknown_ceiling=Tier.RESTRICTED, default_account_fallback=True)
+    caller = Speaker(ALEX_ACCT, Tier.ADULT)
+
+    async def run() -> None:
+        try:
+            for _ in range(2):
+                assert await picker.pick(_pcm(ROBIN), default_speaker=caller) == robin
+                assert picker.ceiling is may
+            assert len(connects) == (1 if reachable else 2)  # asked once; again only while nobody has answered
+        finally:
+            await brain.close()
+            await core.shutdown()
 
     asyncio.run(run())
 

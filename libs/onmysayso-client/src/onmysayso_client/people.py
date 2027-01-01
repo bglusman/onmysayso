@@ -334,7 +334,8 @@ def build_people_wiring(
     if recorder is not None:
         picker = RecordingPicker(picker, recorder)
     if default_account_fallback:
-        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling, newcomer_most=lambda: newcomer_cap(core_brain))
+        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling, newcomer_most=lambda: newcomer_cap(core_brain),
+                                   learn_limit=getattr(core_brain, "learn_newcomer_limit", None))
     else:
         picker = CeilingPicker(
             picker, people, private=private, unknown_ceiling=unknown_ceiling,
