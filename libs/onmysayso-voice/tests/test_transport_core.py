@@ -1797,7 +1797,8 @@ def test_a_configured_wake_phrase_with_a_command_cuts_whatever_the_minimum_is():
 @pytest.mark.parametrize("reply,heard", [("Say stop when it is enough.", "stop"), ("Then that's all for today.", "That's all."),
                                          ("I am your librarian, hello.", "librarian")])
 def test_the_echo_of_a_reply_that_says_stop_or_the_wake_phrase_does_not_cut_it(reply, heard, words):
-    t, brain, core = gated_make(StubTranscriber("first", heard), brain=StubBrain(reply))
+    # The reply is still playing at the end however long the machine freezes: it only stops if something cuts it.
+    t, brain, core = gated_make(StubTranscriber("first", heard), brain=StubBrain(reply), play_seconds=60)
     core._barge_words = words
     cut = []
 
