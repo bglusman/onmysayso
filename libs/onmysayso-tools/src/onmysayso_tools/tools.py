@@ -507,8 +507,8 @@ class FetchRefused(PermissionError):
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")  # an IPv4 address behind a translator: judged as that address
-# Forms that Python may call global: the local-use translator prefix and the old IPv4-compatible addresses.
-_NOT_PUBLIC_V6 = (ipaddress.ip_network("64:ff9b:1::/48"), ipaddress.ip_network("::/96"))
+# Forms that Python may call global: the local-use translator prefix, the old IPv4-compatible addresses and the IPv4-translated ones.
+_NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b:1::/48", "::/96", "::ffff:0:0:0/96"))
 
 
 def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] = _resolve) -> str:

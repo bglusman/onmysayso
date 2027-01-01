@@ -487,7 +487,7 @@ NO_LOCKS = [pytest.param(True, id="adult-or-unproven-voice"), pytest.param(False
 @pytest.mark.parametrize("request_", [
     "disarm the alarm", "turn off the alarm", "switch the alarms off", "disarm", "is it armed", "arm the house",
     "turn off night watch", "switch off the water main", "turn off the valve", "set an alarm for away",
-    "turn off the alarm in 5 minutes", "turn off the alarm clock and the alarm",
+    "turn off the alarm in 5 minutes", "turn off the alarm clock and the alarm", "rearm it", "unarm it",
 ])
 def test_the_alarm_and_valves_need_the_right_to_locks(request_: str, allow_people: bool) -> None:
     ha = FakeHA(states=GUARDED_STATES)
@@ -509,6 +509,21 @@ def test_alarm_clocks_timers_and_lights_need_no_right_to_locks(request_: str) ->
     tool = HomeTool(FakeHA(states=[*GUARDED_STATES, {"entity_id": "alarm_control_panel.a", "attributes": {"friendly_name": "Alarm"}}]))
     tool.refresh()
     assert not tool.about_locks(request_)
+
+
+@pytest.mark.parametrize(("panel", "request_", "refused"), [
+    ("Home", "turn on the home theater", False), ("Home", "I'm home", False), ("House", "turn off the house lights", False),
+    ("Home", "turn off home", True), ("House", "switch off the house", True), ("House", "turn off the main lights", False),
+    ("House", "turn off the main", True), ("House", "turn off the water main now", True),
+])
+def test_a_word_said_of_anything_means_the_panel_or_valve_only_on_its_own(panel: str, request_: str, refused: bool) -> None:
+    tool = HomeTool(FakeHA(states=[
+        {"entity_id": "alarm_control_panel.a", "attributes": {"friendly_name": panel}},
+        {"entity_id": "valve.main", "attributes": {"friendly_name": "Water Main"}},
+        {"entity_id": "light.office", "attributes": {"friendly_name": "Office Light"}},
+    ]))
+    tool.refresh()
+    assert tool.about_locks(request_) is refused
 
 
 def test_who_may_open_locks_but_not_ask_about_people_is_still_not_told_about_the_alarm() -> None:

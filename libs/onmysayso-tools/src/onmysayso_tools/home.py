@@ -72,15 +72,17 @@ LOCK_WORDS: frozenset[str] = frozenset({
     "cover", "covers", "shutter", "shutters", "blind", "blinds", "curtain", "curtains",
     "awning", "open", "close", "shut", "valve", "valves",
 })
-_ALARM_WORDS = frozenset({"alarm", "alarms", "arm", "armed", "arming", "disarm", "disarmed", "disarming"})
+_ALARM_WORDS = frozenset({"alarm", "alarms", "arm", "armed", "arming", "disarm", "disarmed", "disarming",
+                          "rearm", "rearmed", "rearming", "unarm", "unarmed"})
 # An alarm that plainly wakes somebody is not the house alarm. Only these forms; any other "alarm" is taken for the house's.
 _ALARM_CLOCK = re.compile(
     r"\b(?:alarm clocks?|clock alarms?|(?:morning|wake[ -]?up) alarms?|\d{1,2}(?:[:.]\d\d)? ?(?:a\.?m\.?|p\.?m\.?|o'?clock) alarms?"
     r"|(?:set|create|add|make) (?:me )?(?:an?|another) alarm (?:for|at|in)(?= (?:\d|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|half|quarter)\b)))",
     re.I,
 )
-# Words of an alarm panel's name that are said about all sorts of things ("the house lights"): alone they do not mean the panel.
-_ANY_HOUSE = frozenset({"home", "house"})
+# Words of a name that are said about all sorts of things ("the house lights", "the main lights"). They mean that device only when
+# the request says no more than its name ("turn off home").
+_SAID_OF_ANYTHING: dict[str, frozenset[str]] = {"alarm_control_panel": frozenset({"home", "house"}), "valve": frozenset({"main"})}
 REFUSED_LOCKS = Failed("refused: locks and covers need a higher permission for this turn", "I may not control locks and covers on this turn")
 # Questions a guest or child may not put to the home agent (people, cameras, the alarm); allowed to over-refuse.
 PEOPLE_WORDS: frozenset[str] = frozenset({"alarm", "camera", "cameras", "who", "whos", "anyone", "anybody", "someone", "somebody",
@@ -486,18 +488,21 @@ class HomeTool:
         req_words = raw_tokens - _STOP
         if not req_words:
             return False
+        said = req_words - {"switch"}  # like "turn", a verb that _STOP does not have
         with self._lock:
             names = list(self.names) + [(n, d) for n, d in self.screen_names or () if d in LOCK_DOMAINS]
         for name, domain in names:
             if domain not in LOCK_DOMAINS:
                 continue
             name_words = set(_tokens(name)) - _STOP
-            if name_words and name_words <= req_words:
+            if name_words and name_words <= req_words and (said <= name_words or not name_words <= _SAID_OF_ANYTHING.get(domain, frozenset())):
                 return True
-        scored = [
-            (len(req_words & (set(_tokens(name)) - _STOP - (_ANY_HOUSE if domain == "alarm_control_panel" else frozenset()))), domain)
-            for name, domain in names
-        ]
+        scored = []
+        for name, domain in names:
+            name_words = set(_tokens(name)) - _STOP
+            if not said <= name_words:
+                name_words -= _SAID_OF_ANYTHING.get(domain, frozenset())
+            scored.append((len(req_words & name_words), domain))
         if scored:
             best = max(s for s, _ in scored)
             if best > 0:
