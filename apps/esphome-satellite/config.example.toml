@@ -66,11 +66,11 @@ port = 10300
 [tts]
 host = "127.0.0.1"
 port = 10210
-voice = "librarian"
+voice = "sayso"
 sample_rate = 24000
 
 [listening]
-# phrases = ["librarian", "hey librarian"]  # wake phrases stripped from transcripts (also joined, e.g. "SaySo")
+# phrases = ["say so", "hey say so"]  # wake phrases stripped from transcripts (also joined, e.g. "SaySo")
 # turn_silence_s = 0.6                 # silence that ends a turn, in seconds (0.3 to 3.0; default 0.6). With [people], each recording is still cut at 0.6 s and extra time only waits for the rest of an unfinished sentence from the same clearly recognized voice
 # turn_detector = "voxturn"            # who decides that you have finished: "silence" (default) or this model (CC BY-NC 4.0, non-commercial)
 # voxturn_model_dir = "~/models/voxturn"  # its weights and code, your own download
