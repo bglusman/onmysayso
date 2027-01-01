@@ -156,6 +156,19 @@ def hardware_info() -> dict[str, Any]:
     }
 
 
+def git_commit(cwd: Path | None = None) -> tuple[str | None, bool | None]:
+    """Return ``(commit_sha, dirty)`` from git in ``cwd`` (or ``(None, None)`` if unavailable)."""
+    args = ["git", *(["-C", str(cwd)] if cwd is not None else [])]
+    try:
+        sha = subprocess.run([*args, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+        if not sha:
+            return None, None
+        status = subprocess.run([*args, "status", "--porcelain"], capture_output=True, text=True, timeout=5, check=True).stdout
+        return sha, bool(status.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
 def read_peak_memory_gb() -> float | None:
     """Best-effort peak resident set size of this process in GiB."""
     try:

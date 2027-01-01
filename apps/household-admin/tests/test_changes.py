@@ -376,12 +376,24 @@ def test_two_programs_on_one_folder_wait_for_each_other(home: Home, page: Page) 
     assert home.household["language"] == "French"
 
 
-def test_removing_somebody_takes_them_out_of_who_sounds_alike(home: Home, page: Page) -> None:
+@pytest.mark.parametrize("several_lines", [False, True])
+def test_removing_somebody_takes_them_out_of_who_sounds_alike(home: Home, page: Page, several_lines: bool) -> None:
     """Otherwise the satellite would not start: it knows the name no more."""
     groups = {"kitchen-speaker": [["maya", "theo"]], "living-room-speaker": [["maya", "jonas", "theo"], ["ida", "theo"]], "kids-room-speaker": [["maya", "ida"]]}
     files = {name: home.folder / "satellites" / f"{name}.toml" for name in groups}
     for name, file in files.items():
-        file.write_text(file.read_text().replace("[people]\n", f"[people]\nsounds_alike = {json.dumps(groups[name])}\n", 1))
+        written = json.dumps(groups[name], indent=2 if several_lines else None)
+        file.write_text(file.read_text().replace("[people]\n", f"[people]\nsounds_alike = {written}\n", 1))
     page.do("people.remove", {"name": "Theo"})
     left = {name: tomllib.loads(file.read_text())["people"].get("sounds_alike") for name, file in files.items()}
     assert left == {"kitchen-speaker": None, "living-room-speaker": [["maya", "jonas"]], "kids-room-speaker": [["maya", "ida"]]}
+
+
+def test_a_list_over_several_lines_can_be_changed_and_so_can_what_is_beside_it() -> None:
+    text = '[people]\nsounds_alike = [\n  ["maya", "theo"],  # sisters\n  ["ida", "jonas"],\n]\nunknown_ceiling = "teen"\n\n[room]\nname = "Den"\n'
+    was = tomllib.loads(text)
+    for key, value in (("unknown_ceiling", "restricted"), ("children", ["theo"]), ("sounds_alike", [["ida", "jonas"]]), ("sounds_alike", None)):
+        people = {k: v for k, v in (was["people"] | {key: value}).items() if v is not None}
+        out = set_toml(text, {("people", key): value})
+        assert tomllib.loads(out) == was | {"people": people}
+        assert ("# sisters" in out) == (key != "sounds_alike")

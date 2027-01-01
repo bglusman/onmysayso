@@ -316,6 +316,8 @@ def build_people_wiring(
         )
     if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
         set_source(picker.introduced_role_for)
+    if isinstance(brain, Introductions):
+        brain.before_cap = lambda: picker.before_cap
     return picker, brain
 
 

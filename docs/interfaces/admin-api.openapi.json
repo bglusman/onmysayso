@@ -4717,6 +4717,14 @@
                },
                "voice_introduced": {
                 "type": "boolean"
+               },
+               "most": {
+                "type": "string"
+               },
+               "limited_from": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "the saved kind, when the household setting counts them as less; else empty"
                }
               },
               "required": [
@@ -4734,7 +4742,9 @@
                "voices",
                "to_meet",
                "close_to",
-               "voice_introduced"
+               "voice_introduced",
+               "most",
+               "limited_from"
               ],
               "additionalProperties": false
              },
@@ -9691,6 +9701,13 @@
              },
              "maxItems": 1000
             },
+            "word_skills": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             },
+             "maxItems": 1000
+            },
             "music": {
              "type": "object",
              "properties": {
@@ -9723,6 +9740,7 @@
             "skills",
             "overlaps",
             "words",
+            "word_skills",
             "music"
            ],
            "additionalProperties": false

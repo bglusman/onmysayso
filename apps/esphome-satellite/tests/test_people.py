@@ -212,9 +212,9 @@ def test_people_who_sound_alike_are_named_in_the_settings_and_reach_the_picker(t
     def at(**more):
         return config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz"), **more})
 
-    assert at().people.sounds_alike == () and people.load_picker(at().people).close_pairs == {}
+    assert at().people.sounds_alike == () and people.load_picker(at().people)._picker._sounds_alike == ()
     named = at(sounds_alike=[["alex", "kid"]])
-    assert people.load_picker(named.people).close_pairs == {"alex": ("kid",), "kid": ("alex",)}
+    assert people.load_picker(named.people)._picker._sounds_alike == ({"alex", "kid"},)
     assert "Known to sound alike: alex and kid." in named.who_line() and "sound alike" not in at().who_line()
 
 

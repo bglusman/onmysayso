@@ -355,6 +355,7 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
         self.core_private_reply = False
+        self.thinking_first = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
@@ -1150,7 +1151,7 @@ class HouseholdAgent(Agent):
                     yield "Okay, I won't do that."
                     return
                 else:
-                    same_request = (decision.lowered and not decision.private_turn
+                    same_request = (not offer_before.asked_between_two and decision.lowered and not decision.private_turn
                                     and getattr(self.assistant, "turn_source", None) == "followup"
                                     and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
                     on_tool(True)
@@ -1319,6 +1320,11 @@ class HouseholdAgent(Agent):
                     turn_log.route["tools"] = []
                     yield reply
                     return
+            # Decided before any skill may answer: on a turn where they are asked to think first, none gives it away.
+            ask_first_line, asked_first = ask_first_prompt(
+                socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
+                dispatcher=decision.dispatcher)
+            self.assistant.thinking_first = bool(ask_first_line)
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1579,9 +1585,7 @@ class HouseholdAgent(Agent):
             now = home.read(about)
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
-        ask_first_line, turn_log.asked_first = ask_first_prompt(
-            socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
-            dispatcher=decision.dispatcher)
+        turn_log.asked_first = asked_first
         # Only replay same-endpoint person-visible turns after the addressed router (which may be a different endpoint).
         if isinstance(self.memory, TurnMemoryView):
             self.memory.prompt_endpoint = endpoint
@@ -1709,6 +1713,8 @@ class HouseholdAgent(Agent):
                     x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
+            if self.assistant.thinking_first and skills_reg is not None:
+                tools = [t for t in tools if (s := skills_reg.get(t["function"]["name"])) is None or not s.gives_away]
             if last and step:
                 messages.append({
                     "role": "system",
@@ -3996,7 +4002,8 @@ class HouseholdBrain:
             state.asked_to_change = history_key, turn_mcp.asked
         if assistant.pending_offer is not None:
             reason, tool, call, question = assistant.pending_offer
-            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
+            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
+                                               asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         completed = HistoryTurn(

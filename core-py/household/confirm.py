@@ -88,6 +88,7 @@ class ConfirmOffer:
     key: ConfirmKey
     until: float
     asked_with: Any
+    asked_between_two: bool = False  # it was asked by one of two who sound alike: a later turn on that account need not be theirs
 
 
 def _direction_pairs(tokens: list[str]) -> list[tuple[str, str]]:

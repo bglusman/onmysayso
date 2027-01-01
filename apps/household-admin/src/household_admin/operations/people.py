@@ -9,7 +9,7 @@ from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from onmysayso_voice.stt_hints import clean_words
 
 from household_admin.access import GUEST, UNKNOWN, Speaker, allowed, dispatcher, has_own_rule, possible, speakers, tools_for, turn, with_memory
-from household_admin.core import caps_for
+from household_admin.core import caps_for, newcomer_kind
 from household_admin.engine import Context
 from household_admin.operations import registry
 from household_admin.operations.common import NAME, PERSON, ROLE, SATELLITE, STR, accounts_of, gateway, is_on, say_satellite, section, slug
@@ -22,7 +22,7 @@ _RIGHT = thing({"right": STR, "words": STR, "note": STR, "allowed": flag(), "ans
 _PERSON = thing({
     "name": STR, "role": STR, "roles": listing(STR), "where": listing(thing({"satellite": STR, "name": STR, "role": STR})), "rights": listing(_RIGHT),
     "style": STR, "ask_first": flag(), "remember": flag(), "words": listing(STR), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
-    "voice_introduced": flag()})
+    "voice_introduced": flag(), "most": STR, "limited_from": text("the saved kind, when the household setting counts them as less; else empty")})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
 _PENDING_CLEAR = thing({"satellite": STR, "account": STR, "reason": STR, "says": STR})
 
@@ -118,7 +118,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             "remember": bool(prefs and prefs.memory) if role == "child" else answer("MEMORY_WRITE") != "no",
             "words": list(prefs.words) if prefs and (ctx.caller.owner or ctx.caller.words) else [],
             "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, []),
-            "voice_introduced": False})
+            "voice_introduced": False, "most": "adult", "limited_from": ""})
     intro_by_sat = ctx.live.introduced_voices()
     intro_people: dict[str, dict[str, Any]] = {}
     for device_id, entries in intro_by_sat.items():
@@ -134,7 +134,9 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     for display, info in sorted(intro_people.items()):
         role = max(info["roles"], key=lambda r: ("unknown", "child", "guest", "teen", "household", "adult").index(r))
         grant = cfg.gateway.attested_adult_caps
-        setting_caps = caps_for(grant, role) & ~HIGH_HARM
+        most = cfg.gateway.voice_newcomer_default_kind
+        counts_as = newcomer_kind(role, most)  # as the core does
+        setting_caps = caps_for(grant, counts_as) & ~HIGH_HARM
         # Evaluate effective rights through the core's policy path (including household scripts).
         # The satellite attests the voice-introduced person's saved role; high-harm rights are never granted.
         said: dict[str, dict[str, str]] = {}
@@ -146,8 +148,9 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             if dev is not None and dev.gateway and not cfg.gateway.allow_voice_newcomers:
                 said[dev_id] = allowed(cfg, rules, None)
             elif dev is not None and dev.gateway:
-                eff_caps = caps_for(grant, stored_role) & ~HIGH_HARM
-                sp = Speaker(display, dev_id, stored_role, eff_caps, display.lower(), limit=None, known=True)
+                kind = newcomer_kind(stored_role, cfg.gateway.voice_newcomer_default_kind)
+                eff_caps = caps_for(grant, kind) & ~HIGH_HARM
+                sp = Speaker(display, dev_id, kind, eff_caps, display.lower(), limit=None, known=True)
                 said[dev_id] = allowed(cfg, rules, sp)
             else:
                 said[dev_id] = allowed(cfg, rules, None)
@@ -157,11 +160,13 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             return "yes" if "yes" in found else "depends" if "depends" in found else "no"
 
         rows.append({
-            "name": display, "role": role, "roles": info["roles"], "where": info["where"],
+            "name": display, "role": counts_as, "roles": list(dict.fromkeys(newcomer_kind(r, most) for r in info["roles"])),
+            "where": [{**w, "role": newcomer_kind(w["role"], most)} for w in info["where"]],
+            "most": most, "limited_from": role if role != counts_as else "",
             "rights": [{
                 "right": c, "words": w, "note": note, "allowed": intro_answer(c) == "yes",
                 "answer": intro_answer(c), "setting": Cap[c] in setting_caps,
-                "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
+                "sensitive": c in SENSITIVE, "possible": possible(counts_as, Cap[c]) and c not in SENSITIVE,
                 "where": [w_row["name"] for w_row in info["where"] if said.get(w_row["satellite"], {}).get(c, "no") != "no"],
             } for c, (w, note) in CAPS.items()],
             "own_devices": [], "words": [], "style": "", "ask_first": False,
@@ -352,6 +357,10 @@ def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
               asks="Give this person these rights?", confirm="They may then do by voice what that role allows.", asks_if=lambda args: args["role"] != "child")
 def set_voice_kind(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     name = say_satellite(ctx.ws.current().draft, args["satellite"])
+    most = ctx.ws.config().gateway.voice_newcomer_default_kind
+    if newcomer_kind(args["role"], most) != args["role"]:
+        raise Refused(f"The household setting lets a person introduced by voice count as {most} at most.", code="bad_input", status=400,
+                      hint="Change “Most a voice-introduced person counts as”, or add them under Add somebody.")
     ctx.live.set_voice_kind(args["satellite"], args["voice"], args["role"])
     ctx.ws.note_change("people.set_voice_kind", f"Change the role of a voice-introduced person at {name}", by=ctx.caller.name, restart={"core": False, "satellites": [args["satellite"]]})
     return {"voice": args["voice"], "role": args["role"]}
