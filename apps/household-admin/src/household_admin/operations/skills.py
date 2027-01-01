@@ -28,6 +28,13 @@ def _about(name: str) -> About:
     return found
 
 
+def _word_skills(ctx: Context) -> list[str]:
+    """The skills a word of one's own can be tied to: those the core loads here, by the names it knows them by."""
+    cfg = ctx.ws.config()
+    routes = [r for r in cfg.decisions.routes if r != "books" or cfg.books is not None]
+    return list(dict.fromkeys(s.name for s in (*load_builtin_routes(routes), *ctx.live.more_skills())))
+
+
 def _on(a: About, household: dict[str, Any], routes: tuple[str, ...], router: str) -> bool:
     if a.proof is Proof.PLANNED:
         return False
@@ -58,7 +65,7 @@ def _overlaps(ctx: Context) -> list[dict[str, Any]]:
 
 
 @registry.read("skills.list", "Lists what the assistant can do, with example sentences, who may use it, what leaves the house and how well it is tried.",
-               gives=thing({"skills": listing(_SKILL), "overlaps": listing(_FITS), "words": listing(thing({"word": STR, "skill": STR})),
+               gives=thing({"skills": listing(_SKILL), "overlaps": listing(_FITS), "words": listing(thing({"word": STR, "skill": STR})), "word_skills": listing(STR),
                             "music": thing({"service": STR, "usual_room": STR, "loudest": number(), "speakers": table(STR)})}))
 def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     cfg, household = ctx.ws.config(), ctx.ws.current().draft.household
@@ -81,7 +88,7 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                      "note": "Set up in the settings file, under mcp.", "on": bool(server.tools), "can_switch": False, "why_not": "Add-ons are changed in the settings file for now.",
                      "needs": "", "who": [], "origin": "add-on"})
     media = cfg.media.config if cfg.media else None
-    return {"skills": rows, "overlaps": _overlaps(ctx), "words": [{"word": w, "skill": s} for w, s in cfg.decisions.skill_words.items()],
+    return {"skills": rows, "overlaps": _overlaps(ctx), "words": [{"word": w, "skill": s} for w, s in cfg.decisions.skill_words.items()], "word_skills": _word_skills(ctx),
             "music": {"service": media.music_backend if media else "none", "usual_room": media.default_room if media else "", "loudest": media.max_volume if media else 70,
                       "speakers": dict(media.speakers) if media else {}}}
 
@@ -119,7 +126,7 @@ def set_word(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
         if words.pop(word, None) is None:
             raise not_found("such word")
         return f"Forget your word “{word}”"
-    names = {s.name for s in (*load_builtin_routes(("timers", "lights")), *ctx.live.more_skills())}
+    names = _word_skills(ctx)
     if args["skill"] not in names:
         raise Refused(f"Words can be tied to {', '.join(sorted(names)).replace('_', ' ')}.", code="bad_input", status=400)
     words[word] = args["skill"]

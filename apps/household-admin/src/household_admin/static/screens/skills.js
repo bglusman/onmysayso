@@ -64,7 +64,7 @@ function order(o) {
 
 function word(data) {
   const said = input({ maxlength: "60", placeholder: "bedtime book" });
-  const names = [...new Set([...data.overlaps.flatMap((o) => o.skills.map((s) => s.name)), "timer_set", "lights"])];
+  const names = data.word_skills;
   const what = select(names.map((n) => [n, n.replaceAll("_", " ")]), names[0]);
   return form([h("div.fields", {}, field("When you say", said), field("it means", what))], async () => { await change("skills.set_word", { word: said.value, skill: what.value }); }, "Teach it");
 }

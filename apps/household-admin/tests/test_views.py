@@ -96,6 +96,18 @@ def test_lists_alarms_and_reminders_are_there_unless_the_routes_leave_them_out(h
     assert row()["on"] is False and "decisions.routes" in row()["why_not"]
 
 
+def test_a_word_of_your_own_can_be_for_any_skill_a_real_home_loads(home: Home, page: Page) -> None:
+    household = home.household
+    household["decisions"].pop("routes")
+    (home.folder / "household.json").write_text(json.dumps(household))
+    home.engine.live = RealLive(home.ws, core=("127.0.0.1", 9))  # type: ignore[arg-type]
+    offered = page.op("skills.list")["result"]["word_skills"]
+    assert {"timer_set", "lights", "lists", "alarms", "reminders", "weather_query", "announce"} <= set(offered)
+    for name in offered:  # what the page offers is what is taken
+        page.do("skills.set_word", {"word": f"my {name}", "skill": name})
+    assert page.op("skills.list")["result"]["words"]
+
+
 # ------------------------------------------------------------------ rights
 
 def test_every_right_of_the_core_has_words() -> None:

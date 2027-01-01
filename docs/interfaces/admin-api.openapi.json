@@ -9691,6 +9691,13 @@
              },
              "maxItems": 1000
             },
+            "word_skills": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             },
+             "maxItems": 1000
+            },
             "music": {
              "type": "object",
              "properties": {
@@ -9723,6 +9730,7 @@
             "skills",
             "overlaps",
             "words",
+            "word_skills",
             "music"
            ],
            "additionalProperties": false
