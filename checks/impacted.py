@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from checks import lib_graph
+from checks import lib_graph, pytest_parts
 
 ROOT = lib_graph.ROOT
 SECONDS_FILE = "checks/pytest_timings.json"
@@ -602,16 +602,30 @@ def _format_summary(p: Plan, ran: bool) -> str:
     return "\n".join(lines)
 
 
+def _resolve_jobs(jobs: int | None) -> int | None:
+    if jobs is not None:
+        return jobs
+    raw = os.environ.get("ONMYSAYSO_PYTEST_JOBS")
+    if not raw or raw == "auto":
+        return None
+    parsed = pytest_parts.parse_jobs(raw)
+    return None if parsed == "auto" else parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run only tests impacted by a change (not the full gate).")
     parser.add_argument("--base", default=None, help="Git ref to diff against (default: merge-base with origin/main).")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help=f"Time budget in seconds (default: {DEFAULT_BUDGET:g}).")
-    parser.add_argument("--jobs", type=int, default=None, help="Number of parallel pytest processes.")
+    parser.add_argument("--jobs", type=int, default=None, help="Number of parallel pytest processes (or ONMYSAYSO_PYTEST_JOBS).")
     parser.add_argument("--dry-run", action="store_true", help="Print selected and deferred test files without running pytest.")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root.")
     args = parser.parse_args(argv)
     if args.budget < 0:
         parser.error("--budget must be >= 0")
+    try:
+        jobs = _resolve_jobs(args.jobs)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     root = args.root.resolve()
     base, base_note = resolve_base(args.base, root)
@@ -627,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_summary(p, ran=False))
         return 0
 
-    rc = run_pytest(p.selected, root=root, seconds_map=seconds_map, jobs=args.jobs)
+    rc = run_pytest(p.selected, root=root, seconds_map=seconds_map, jobs=jobs)
     print(_format_summary(p, ran=True))
     if rc != 0:
         print("impacted: FAIL")

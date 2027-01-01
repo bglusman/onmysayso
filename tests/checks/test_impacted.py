@@ -243,3 +243,14 @@ def test_the_tests_of_the_core_get_a_process_of_their_own() -> None:
         assert sorted(f for c in chunks for f in c) == sorted(files) and len(chunks) <= max(jobs, 2)
         assert all(len({f.startswith("core-py/") for f in c}) == 1 for c in chunks)
     assert len(impacted._partition(files[5:], {}, 4)) == 4
+
+
+def test_env_var_controls_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _init_repo(tmp_path)
+    _write(tmp_path, "tests/test_a.py", "def test_a(): assert True\n")
+    monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "1")
+    assert impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60"]) == 0
+    monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "0")
+    with pytest.raises(SystemExit) as exc:
+        impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60"])
+    assert exc.value.code == 2

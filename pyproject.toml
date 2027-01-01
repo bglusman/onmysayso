@@ -41,6 +41,7 @@ pythonpath = ["."]
 addopts = "--import-mode=importlib"
 markers = [
     "scorecard(kind, followup, person): classify a scene test for evals/scorecard.",
+    "serial(reason): test cannot share a machine with other pytest workers; runs alone with a required reason.",
 ]
 
 # The type gate (checks/typecheck.py, run by scripts/check). Every path is relative and written out: pyright matches

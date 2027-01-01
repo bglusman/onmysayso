@@ -1,10 +1,12 @@
-"""Stable, balanced file-level sharding for the root pytest suite, plus count and job-result verification.
+"""Stable, balanced file-level sharding for the root pytest suite, plus count, parallel, timing, and job-result checks.
 
 Only uses the Python standard library so the closing CI job can verify counts and job results without syncing uv.
 
     python3 -m checks.pytest_parts plan --parts N
     python3 -m checks.pytest_parts collect --out FULL_JSON [-- PYTEST_ARGS...]
     python3 -m checks.pytest_parts run K/N --counts-out PART_JSON [-- PYTEST_ARGS...]
+    python3 -m checks.pytest_parts run-suite --jobs auto|N [-- PYTEST_ARGS...]
+    python3 -m checks.pytest_parts refresh-timings [--timings PATH] [--replace] [-- PYTEST_ARGS...]
     python3 -m checks.pytest_parts verify --full FULL_JSON --parts N PART_JSON...
     python3 -m checks.pytest_parts check-needs --expected a,b,c --results JSON
 """
@@ -18,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -34,20 +37,23 @@ from collections import Counter
 from pathlib import Path
 
 _STATE = {
+    "is_worker": False,
+    "rootpath": Path.cwd().resolve(),
     "collected": 0,
     "by_file": {},
+    "by_file_serial": {},
+    "serial_files": [],
+    "first_worker_ids": None,
+    "collection_mismatch": "",
     "seen": set(),
-    "passed": 0,
-    "skipped": 0,
-    "failed": 0,
-    "xfailed": 0,
-    "xpassed": 0,
+    "call_counts": Counter(),
     "outcomes": {},
+    "durations": {},
 }
 
 
 def _norm_file(item) -> str:
-    root = Path(item.config.rootpath).resolve()
+    root = _STATE["rootpath"]
     path = Path(str(item.path)).resolve()
     try:
         return path.relative_to(root).as_posix()
@@ -55,15 +61,57 @@ def _norm_file(item) -> str:
         return path.as_posix()
 
 
+def _file_from_nodeid(nodeid: str) -> str:
+    raw = nodeid.split("::", 1)[0]
+    p = Path(raw)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(_STATE["rootpath"]).as_posix()
+        except ValueError:
+            return p.resolve().as_posix()
+    return p.as_posix()
+
+
+def pytest_configure(config) -> None:
+    _STATE["is_worker"] = hasattr(config, "workerinput")
+    _STATE["rootpath"] = Path(config.rootpath).resolve()
+
+
 def pytest_collection_finish(session) -> None:
+    if _STATE["is_worker"]:
+        return
     counts = Counter(_norm_file(item) for item in session.items)
+    serial_counts = Counter(_norm_file(item) for item in session.items if item.get_closest_marker("serial") is not None)
     _STATE["collected"] = len(session.items)
     _STATE["by_file"] = dict(sorted(counts.items()))
+    _STATE["by_file_serial"] = dict(sorted(serial_counts.items()))
+    _STATE["serial_files"] = sorted(serial_counts)
+
+
+def pytest_xdist_node_collection_finished(node, ids) -> None:
+    sorted_ids = sorted(ids)
+    wid = getattr(getattr(node, "gateway", None), "id", "worker")
+    first = _STATE["first_worker_ids"]
+    if first is None:
+        _STATE["first_worker_ids"] = sorted_ids
+        counts = Counter(_file_from_nodeid(nid) for nid in sorted_ids)
+        _STATE["collected"] = len(sorted_ids)
+        _STATE["by_file"] = dict(sorted(counts.items()))
+    elif sorted_ids != first and not _STATE["collection_mismatch"]:
+        _STATE["collection_mismatch"] = f"worker {wid} collected {len(sorted_ids)} items vs {len(first)}"
 
 
 def pytest_runtest_logreport(report) -> None:
+    if _STATE["is_worker"]:
+        return
     nid = report.nodeid
+    if os.environ.get("PYTEST_PARTS_MODE") == "timings":
+        fp = _file_from_nodeid(nid)
+        _STATE["durations"][fp] = _STATE["durations"].get(fp, 0.0) + float(getattr(report, "duration", 0.0) or 0.0)
+        return
     _STATE["seen"].add(nid)
+    if report.when == "call" or (report.when == "setup" and report.outcome != "passed"):
+        _STATE["call_counts"][nid] += 1
     prev = _STATE["outcomes"].get(nid)
     if report.outcome == "failed":
         _STATE["outcomes"][nid] = "failed"
@@ -84,28 +132,43 @@ def pytest_runtest_logreport(report) -> None:
 
 
 def pytest_sessionfinish(session, exitstatus: int) -> None:
+    if _STATE["is_worker"]:
+        return
     out_path = os.environ.get("PYTEST_PARTS_OUT")
     if not out_path:
         return
     mode = os.environ.get("PYTEST_PARTS_MODE", "run")
-    payload = {
-        "by_file": _STATE["by_file"],
-        "files": sorted(_STATE["by_file"]),
-        "collected": _STATE["collected"],
-        "exitstatus": int(exitstatus),
-    }
-    if mode == "run":
-        part = os.environ.get("PYTEST_PARTS_NAME", "")
-        counts = Counter(_STATE["outcomes"].values())
-        payload.update({
-            "part": part,
-            "run": len(_STATE["seen"]),
-            "passed": counts["passed"],
-            "skipped": counts["skipped"],
-            "failed": counts["failed"],
-            "xfailed": counts["xfailed"],
-            "xpassed": counts["xpassed"],
-        })
+    if mode == "timings":
+        payload = {
+            "durations": {k: round(v, 2) for k, v in sorted(_STATE["durations"].items())},
+            "exitstatus": int(exitstatus),
+        }
+    else:
+        payload = {
+            "by_file": _STATE["by_file"],
+            "files": sorted(_STATE["by_file"]),
+            "collected": _STATE["collected"],
+            "exitstatus": int(exitstatus),
+        }
+        if mode == "collect":
+            payload["by_file_serial"] = _STATE["by_file_serial"]
+            payload["serial_files"] = _STATE["serial_files"]
+        elif mode == "run":
+            part = os.environ.get("PYTEST_PARTS_NAME", "")
+            counts = Counter(_STATE["outcomes"].values())
+            dups = sorted(nid for nid, c in _STATE["call_counts"].items() if c != 1)
+            payload.update({
+                "part": part,
+                "run": sum(_STATE["call_counts"].values()),
+                "unique_run": len(_STATE["call_counts"]),
+                "duplicate_nodeids": dups,
+                "collection_mismatch": _STATE["collection_mismatch"],
+                "passed": counts["passed"],
+                "skipped": counts["skipped"],
+                "failed": counts["failed"],
+                "xfailed": counts["xfailed"],
+                "xpassed": counts["xpassed"],
+            })
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -125,6 +188,96 @@ def parse_part(spec: str) -> tuple[int, int]:
     if not (1 <= index <= total):
         raise ValueError(f"invalid part {spec!r}: part index must be in 1..{total}")
     return index, total
+
+
+def parse_jobs(value: str) -> str | int:
+    """Parse ``ONMYSAYSO_PYTEST_JOBS`` / ``--jobs``: ``'auto'`` or a positive integer."""
+    if value == "auto":
+        return "auto"
+    if value.isdigit() and int(value) >= 1:
+        return int(value)
+    raise ValueError(f"invalid jobs value {value!r}: expected 'auto' or a positive integer")
+
+
+def xdist_args(jobs: str | int) -> list[str]:
+    """Return pytest-xdist CLI args for ``jobs`` (empty list for serial ``1``)."""
+    parsed = parse_jobs(str(jobs))
+    if parsed == 1:
+        return []
+    return ["-n", str(parsed), "--dist", "loadgroup"]
+
+
+def _uses_xdist(pytest_args: Sequence[str]) -> bool:
+    """True if ``pytest_args`` enables more than one xdist worker."""
+    i = 0
+    while i < len(pytest_args):
+        arg = pytest_args[i]
+        val: str | None = None
+        if arg in ("-n", "--numprocesses") and i + 1 < len(pytest_args):
+            val = pytest_args[i + 1]
+            i += 1
+        elif arg.startswith("--numprocesses="):
+            val = arg.split("=", 1)[1]
+        elif arg.startswith("-n") and len(arg) > 2:
+            val = arg[2:].lstrip("=")
+        if val is not None:
+            return val not in ("0", "1")
+        i += 1
+    return False
+
+
+def _strip_xdist_args(pytest_args: Sequence[str]) -> list[str]:
+    """Drop xdist worker/dist flags so serial-marked tests run in one process."""
+    out: list[str] = []
+    i = 0
+    while i < len(pytest_args):
+        arg = pytest_args[i]
+        if arg in ("-n", "--numprocesses", "--dist"):
+            i += 2
+            continue
+        if arg.startswith(("--numprocesses=", "--dist=")) or (arg.startswith("-n") and len(arg) > 2):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+def _find_serial_marker_files(targets: Sequence[str], root: Path) -> list[str]:
+    """Fast scan for test files under ``targets`` (or pyproject ``testpaths``) mentioning ``mark.serial``."""
+    roots: list[Path] = []
+    if targets:
+        for t in targets:
+            if not t.startswith("-"):
+                p = root / t
+                if p.exists():
+                    roots.append(p)
+    if not roots:
+        pp = root / "pyproject.toml"
+        if pp.is_file():
+            data = tomllib.loads(pp.read_text(encoding="utf-8"))
+            for tp in data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths", ()):
+                p = root / tp
+                if p.exists():
+                    roots.append(p)
+    found: list[str] = []
+    seen: set[Path] = set()
+    for base in roots:
+        candidates = [base] if base.is_file() else sorted(base.rglob("test_*.py"))
+        for path in candidates:
+            if path in seen or ".venv" in path.parts:
+                continue
+            seen.add(path)
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "mark.serial" in text:
+                try:
+                    found.append(path.resolve().relative_to(root.resolve()).as_posix())
+                except ValueError:
+                    found.append(path.as_posix())
+    return sorted(found)
 
 
 def load_timings(path: Path = TIMINGS_PATH) -> dict[str, float]:
@@ -168,6 +321,14 @@ def split_files(
     return parts
 
 
+def _child_env() -> dict[str, str]:
+    """Environment for a child pytest invocation, free of an outer pytest-xdist worker's marker vars."""
+    env = dict(os.environ)
+    for key in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_CURRENT_TEST"):
+        env.pop(key, None)
+    return env
+
+
 def _run_with_plugin(
     mode: str,
     out_path: Path,
@@ -179,7 +340,7 @@ def _run_with_plugin(
     with tempfile.TemporaryDirectory(prefix="pytest-parts-") as tmp:
         plugin_dir = Path(tmp)
         (plugin_dir / "_pytest_parts_plugin.py").write_text(_PLUGIN_SOURCE, encoding="utf-8")
-        env = dict(os.environ)
+        env = _child_env()
         env["PYTEST_PARTS_MODE"] = mode
         env["PYTEST_PARTS_OUT"] = str(out_path.resolve())
         env["PYTEST_PARTS_NAME"] = part_name
@@ -204,6 +365,49 @@ def collect_counts(
     if data.get("exitstatus") != 0:
         return int(data.get("exitstatus") or 1), data
     return 0, data
+
+
+def merge_part_reports(name: str, reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Merge parallel and serial pass reports for one shard into a single count report."""
+    by_file: dict[str, int] = {}
+    dups: list[str] = []
+    mismatches: list[str] = []
+    exitstatus = 0
+    collected = run = unique_run = passed = skipped = failed = xfailed = xpassed = 0
+    for rep in reports:
+        rc = int(rep.get("exitstatus", 0))
+        if rc != 0 and exitstatus == 0:
+            exitstatus = rc
+        for fp, count in rep.get("by_file", {}).items():
+            by_file[fp] = by_file.get(fp, 0) + int(count)
+        collected += int(rep.get("collected", 0))
+        run += int(rep.get("run", 0))
+        unique_run += int(rep.get("unique_run", rep.get("run", 0)))
+        passed += int(rep.get("passed", 0))
+        skipped += int(rep.get("skipped", 0))
+        failed += int(rep.get("failed", 0))
+        xfailed += int(rep.get("xfailed", 0))
+        xpassed += int(rep.get("xpassed", 0))
+        dups.extend(rep.get("duplicate_nodeids", ()))
+        mm = rep.get("collection_mismatch", "")
+        if mm:
+            mismatches.append(str(mm))
+    return {
+        "part": name,
+        "by_file": dict(sorted(by_file.items())),
+        "files": sorted(by_file),
+        "collected": collected,
+        "run": run,
+        "unique_run": unique_run,
+        "duplicate_nodeids": sorted(set(dups)),
+        "collection_mismatch": "; ".join(mismatches),
+        "passed": passed,
+        "skipped": skipped,
+        "failed": failed,
+        "xfailed": xfailed,
+        "xpassed": xpassed,
+        "exitstatus": exitstatus,
+    }
 
 
 def run_part(
@@ -233,6 +437,9 @@ def run_part(
             "files": [],
             "collected": 0,
             "run": 0,
+            "unique_run": 0,
+            "duplicate_nodeids": [],
+            "collection_mismatch": "",
             "passed": 0,
             "skipped": 0,
             "failed": 0,
@@ -244,10 +451,117 @@ def run_part(
             counts_out.parent.mkdir(parents=True, exist_ok=True)
             counts_out.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
         return 0
+
+    serial_in_part = sorted(set(part_files) & set(full.get("serial_files", ())))
+    if serial_in_part and _uses_xdist(pytest_args):
+        by_file_serial = full.get("by_file_serial", {})
+        non_serial_count = sum(full["by_file"][f] - by_file_serial.get(f, 0) for f in part_files)
+        reports: list[dict[str, Any]] = []
+        rc_final = 0
+        with tempfile.TemporaryDirectory(prefix="pytest-parts-split-") as tmp:
+            if non_serial_count > 0:
+                par_out = Path(tmp) / "par.json"
+                rc_par = _run_with_plugin("run", par_out, [*pytest_args, "-m", "not serial", *part_files], root=root, part_name=name)
+                if rc_par != 0:
+                    rc_final = rc_par
+                if par_out.is_file():
+                    reports.append(json.loads(par_out.read_text(encoding="utf-8")))
+            ser_out = Path(tmp) / "ser.json"
+            print(f"== pytest part {name} (serial): {len(serial_in_part)} files", flush=True)
+            rc_ser = _run_with_plugin(
+                "run", ser_out, [*_strip_xdist_args(pytest_args), "-m", "serial", *serial_in_part], root=root, part_name=name
+            )
+            if rc_ser != 0 and rc_final == 0:
+                rc_final = rc_ser
+            if ser_out.is_file():
+                reports.append(json.loads(ser_out.read_text(encoding="utf-8")))
+        merged = merge_part_reports(name, reports)
+        if counts_out is not None:
+            counts_out.parent.mkdir(parents=True, exist_ok=True)
+            counts_out.write_text(json.dumps(merged, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        return rc_final
+
     if counts_out is not None:
         return _run_with_plugin("run", counts_out, [*pytest_args, *part_files], root=root, part_name=name)
     with tempfile.TemporaryDirectory(prefix="pytest-parts-run-") as tmp:
         return _run_with_plugin("run", Path(tmp) / "counts.json", [*pytest_args, *part_files], root=root, part_name=name)
+
+
+def run_suite(
+    jobs: str | int,
+    pytest_args: Sequence[str],
+    *,
+    root: Path = ROOT,
+) -> int:
+    """Run a pytest command in parallel (with ``jobs`` workers), isolating any ``@pytest.mark.serial`` tests."""
+    parsed = parse_jobs(str(jobs))
+    env = _child_env()
+    if parsed == 1:
+        return int(subprocess.run([sys.executable, "-m", "pytest", *pytest_args], cwd=root, env=env, check=False).returncode)
+    args = xdist_args(parsed)
+    serial_candidates = _find_serial_marker_files(pytest_args, root)
+    if not serial_candidates:
+        return int(subprocess.run([sys.executable, "-m", "pytest", *args, *pytest_args], cwd=root, env=env, check=False).returncode)
+
+    with tempfile.TemporaryDirectory(prefix="pytest-suite-collect-") as tmp:
+        full_path = Path(tmp) / "full.json"
+        rc, full = collect_counts(full_path, pytest_args, root=root)
+        if rc != 0:
+            return rc
+    serial_files = full.get("serial_files", ())
+    if not serial_files:
+        return int(subprocess.run([sys.executable, "-m", "pytest", *args, *pytest_args], cwd=root, env=env, check=False).returncode)
+    by_file_serial = full.get("by_file_serial", {})
+    non_serial_count = sum(v - by_file_serial.get(k, 0) for k, v in full.get("by_file", {}).items())
+    rc_final = 0
+    if non_serial_count > 0:
+        rc_par = int(
+            subprocess.run(
+                [sys.executable, "-m", "pytest", *args, "-m", "not serial", *pytest_args], cwd=root, env=env, check=False
+            ).returncode
+        )
+        if rc_par != 0:
+            rc_final = rc_par
+    print(f"== serial pass: {len(serial_files)} file(s)", flush=True)
+    rc_ser = int(
+        subprocess.run([sys.executable, "-m", "pytest", "-m", "serial", *pytest_args], cwd=root, env=env, check=False).returncode
+    )
+    if rc_ser != 0 and rc_final == 0:
+        rc_final = rc_ser
+    return rc_final
+
+
+def refresh_timings(
+    timings_path: Path,
+    pytest_args: Sequence[str] = (),
+    *,
+    replace: bool = False,
+    root: Path = ROOT,
+) -> int:
+    """Measure per-file durations and update ``timings_path`` (only when pytest exits 0)."""
+    with tempfile.TemporaryDirectory(prefix="pytest-timings-") as tmp:
+        out_path = Path(tmp) / "timings.json"
+        rc = _run_with_plugin("timings", out_path, pytest_args, root=root)
+        if rc != 0:
+            return rc
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+    if data.get("exitstatus") != 0:
+        return int(data.get("exitstatus") or 1)
+    measured = data.get("durations", {})
+    if not isinstance(measured, dict):
+        print("FAIL: timings plugin wrote invalid durations payload", file=sys.stderr)
+        return 1
+    merged: dict[str, float] = {}
+    if not replace and timings_path.is_file():
+        for k, v in load_timings(timings_path).items():
+            if (root / k).is_file():
+                merged[k] = v
+    for k, v in measured.items():
+        merged[str(k)] = round(float(v), 2)
+    timings_path.parent.mkdir(parents=True, exist_ok=True)
+    timings_path.write_text(json.dumps(dict(sorted(merged.items())), indent=2) + "\n", encoding="utf-8")
+    print(f"updated {len(measured)} file(s) ({len(merged)} total) -> {timings_path}")
+    return 0
 
 
 def verify_counts(full: Mapping[str, Any], parts: Sequence[Mapping[str, Any]], expected_total: int) -> list[str]:
@@ -283,6 +597,11 @@ def verify_counts(full: Mapping[str, Any], parts: Sequence[Mapping[str, Any]], e
         seen_parts.add(pname)
         if entry.get("exitstatus") != 0:
             errors.append(f"part {pname} exited with {entry.get('exitstatus')!r}")
+        if entry.get("collection_mismatch"):
+            errors.append(f"part {pname} workers disagreed on collection: {entry.get('collection_mismatch')}")
+        dups = entry.get("duplicate_nodeids")
+        if dups:
+            errors.append(f"part {pname} did not run every test exactly once: {', '.join(dups[:5])}")
         p_by_file = entry.get("by_file")
         if not isinstance(p_by_file, dict) or not all(isinstance(k, str) and isinstance(v, int) for k, v in p_by_file.items()):
             errors.append(f"part {pname} missing valid by_file counts")
@@ -299,6 +618,10 @@ def verify_counts(full: Mapping[str, Any], parts: Sequence[Mapping[str, Any]], e
             sum_run += p_run
             if p_run != p_collected:
                 errors.append(f"part {pname} ran {p_run} tests but collected {p_collected}")
+        if "unique_run" in entry:
+            p_unique = entry.get("unique_run")
+            if not isinstance(p_unique, int) or p_unique != p_collected:
+                errors.append(f"part {pname} ran {p_unique!r} unique tests but collected {p_collected}")
         for fp, count in p_by_file.items():
             if fp in seen_files:
                 errors.append(f"file {fp} ran in both part {seen_files[fp]} and part {pname}")
@@ -363,6 +686,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--counts-out", type=Path, default=None)
     p_run.add_argument("--timings", type=Path, default=TIMINGS_PATH)
 
+    p_suite = sub.add_parser("run-suite")
+    p_suite.add_argument("--jobs", default="auto")
+
+    p_refresh = sub.add_parser("refresh-timings")
+    p_refresh.add_argument("--timings", type=Path, default=TIMINGS_PATH)
+    p_refresh.add_argument("--replace", action="store_true")
+
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("--full", type=Path, required=True)
     p_verify.add_argument("--parts", type=int, required=True)
@@ -396,6 +726,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.cmd == "run":
         return run_part(args.part, args.counts_out, pytest_extra, timings_path=args.timings)
+
+    if args.cmd == "run-suite":
+        try:
+            jobs = parse_jobs(args.jobs)
+        except ValueError as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 2
+        return run_suite(jobs, pytest_extra)
+
+    if args.cmd == "refresh-timings":
+        return refresh_timings(args.timings, pytest_extra, replace=args.replace)
 
     if args.cmd == "verify":
         full = json.loads(args.full.read_text(encoding="utf-8"))
