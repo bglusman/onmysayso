@@ -133,7 +133,7 @@ Use the same model and quantization on both machines when comparing hardware spe
 | `wespeaker_resnet34` | `sherpa-models/wespeaker_en_voxceleb_resnet34.onnx` |
 | `ecapa` | `wespeaker-ecapa/voxceleb_ECAPA512.onnx` |
 
-*Not verified here:* download URLs and SHA-256 checksums for these speaker ONNX files are **not** pinned in this repository (unlike `deploy/llama-server/component.toml`). Obtain them from the upstream `sherpa-onnx` (`speaker-recognition-models` release for `campplus`/`wespeaker_resnet34`) or WeSpeaker model distributions and place them at the paths above. Exact download URLs, checksums, and end-to-end execution against downloaded weights were not verified offline.
+*Not verified here:* download URLs and SHA-256 checksums for these speaker ONNX files are **not** pinned in this repository (unlike `deploy/llama-server/component.toml`). Obtain them from the upstream `sherpa-onnx` (`speaker-recongition-models` release, spelled so upstream, for `campplus`/`wespeaker_resnet34`) or WeSpeaker model distributions and place them at the paths above. Exact download URLs, checksums, and end-to-end execution against downloaded weights were not verified offline.
 
 ## Starting servers
 
