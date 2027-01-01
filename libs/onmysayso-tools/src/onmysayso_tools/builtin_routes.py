@@ -37,6 +37,11 @@ _SETTINGS_PARSERS: dict[str, Any] = {
 }
 
 
+def left_out_routes(names: Sequence[str], skill_settings: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Skills that are set up under ``skills`` and yet off, because ``decisions.routes`` does not name them."""
+    return tuple(n for n in ("calendar",) if n not in names and not unconfigured_routes((n,), skill_settings))
+
+
 def unconfigured_routes(names: Sequence[str], skill_settings: Mapping[str, Any] | None = None) -> frozenset[str]:
     """Those of ``names`` that stay off because nothing has been set up for them: a calendar skill with no calendar."""
     raw = skill_settings.get("calendar") if isinstance(skill_settings, Mapping) else None

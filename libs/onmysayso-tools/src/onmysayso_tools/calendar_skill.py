@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from onmysayso_tools.alarm_time import now_in_zone
@@ -36,7 +36,7 @@ _WHEN = r"(?:(?:(?:on|for) )?(?P<day>today|tomorrow)|(?:(?:for|during) )?(?:the 
 _SHARED = r"(?:family|household|shared|house)"
 _NOUN = r"(?:calendar|calendars|schedule|agenda|diary)"
 _CAL = rf"(?:(?:the|my|our) )?(?:(?P<shared>{_SHARED}) )?{_NOUN}"
-_THINGS = r"(?:events|appointments|plans)"
+_THINGS = r"(?:events|appointments|plans|meetings)"
 _ON = r"(?:on|going on|happening|planned|scheduled|coming up)"
 _SHAPES: tuple[str, ...] = (
     rf"what is {_ON}(?: (?:on|in) {_CAL})? {_WHEN}",
@@ -45,10 +45,18 @@ _SHAPES: tuple[str, ...] = (
     rf"what does {_CAL} (?:look like|say) {_WHEN}",
     rf"what does {_WHEN} look like",
     r"what does (?:my|our) (?P<week>week) look like",
+    rf"what does (?:my|our|the) day look like {_WHEN}",
+    rf"what is (?:my|our|the) day looking like {_WHEN}",
+    rf"what is (?:my|our) day like {_WHEN}",
+    r"what is (?P<day>today|tomorrow) s? ?looking like",
+    r"what is (?P<day>today|tomorrow)(?: s)? look like",
+    rf"what is (?:my|our) day look like {_WHEN}",
+    rf"anything (?:on|in) {_CAL} {_WHEN}",
+    r"what is on this (?P<week>week) s (?:schedule|agenda|calendar)",
     rf"how does {_CAL} look {_WHEN}",
     rf"how is {_CAL} looking {_WHEN}",
     rf"what (?:do (?:i|we) have|have (?:i|we) got|have we)(?: {_ON})?(?: (?:on|in) {_CAL})? {_WHEN}",
-    rf"what are (?:we|i) (?:doing|up to) {_WHEN}",
+    rf"what (?:are we|am i) (?:doing|up to) {_WHEN}",
     rf"(?:do (?:i|we) have|have (?:i|we) got) (?:anything|something)(?: {_ON})?(?: (?:on|in) {_CAL})? {_WHEN}",
     rf"(?:do (?:i|we) have|have (?:i|we) got) (?:any )?{_THINGS}(?: (?:on|in) {_CAL})? {_WHEN}",
     rf"(?:is there|there is) (?:anything|something)(?: {_ON})?(?: (?:on|in) {_CAL})? {_WHEN}",
@@ -66,6 +74,17 @@ _SHAPES: tuple[str, ...] = (
 _PATTERNS = tuple(re.compile(shape) for shape in _SHAPES)
 _LEAD = re.compile(r"^(?:(?:hey|hi|ok|okay|so|and|please|can you|could you|would you|will you|tell me|let me know) )+")
 _TAIL = re.compile(r"(?: (?:please|thanks|thank you))+$")
+
+
+_NEWS_TOO = re.compile(r"\b(?:going on|happening)\b")
+_NOUN_SAID = re.compile(rf"\b(?:{_NOUN}|{_THINGS})\b")
+
+
+def may_mean_something_else(text: str) -> bool:
+    """"What's going on today" asks about the news as often as about the calendar. Without the word for a calendar or
+    an event in it, only the decision model may say which it is."""
+    said = _plain(text)
+    return bool(_NEWS_TOO.search(said)) and not _NOUN_SAID.search(said)
 
 
 def _plain(text: str) -> str:
@@ -264,7 +283,12 @@ def read_calendars(args: Mapping[str, Any], ctx: Any) -> SkillResult:
     listener: Listener = getattr(assistant, "listener", UNKNOWN_LISTENER)
     policy = getattr(assistant, "policy", None)
 
+    family = "family calendar" if scope == "household" else "calendar"
+    if scope == "household" and all(source.person for source in settings.calendars):
+        return SkillResult(SkillStatus.FAILED, reason="No family calendar is set up here.")
+
     allowed: list[CalendarSource] = []
+    kept_private: list[CalendarSource] = []  # the asker's own, not read out only because the room is shared
     withheld = ""
     for source in settings.calendars:
         if scope == "household" and source.person:
@@ -278,10 +302,11 @@ def read_calendars(args: Mapping[str, Any], ctx: Any) -> SkillResult:
             allowed.append(source)
         elif own and not listener.voice_sure:
             withheld = "I'm not sure enough of your voice to read your own calendar."
-        elif own and source.private and listener.shared_room:
-            withheld = "I don't read your private calendar in a shared room."
-    if not allowed:
-        return SkillResult(SkillStatus.REFUSED, reason=withheld or "I can't read a calendar to you on this turn.")
+        elif own and source.private and listener.shared_room and _may_hear(policy, replace(facts, shared_room=False)):
+            kept_private.append(source)
+    refusal = SkillResult(SkillStatus.REFUSED, reason=withheld or f"I can't read a {family} to you on this turn.")
+    if not allowed and not kept_private:
+        return refusal
 
     now = now_in_zone(getattr(assistant, "timezone", None))
     first_day, after_day = _span(when, now.date())
@@ -290,21 +315,32 @@ def read_calendars(args: Mapping[str, Any], ctx: Any) -> SkillResult:
     seconds_left = getattr(assistant, "seconds_left", None)
     events: set[_Event] = set()
     read, failed, why = 0, 0, ""
-    for source in allowed:
+    def events_of(source: CalendarSource) -> tuple[list[_Event] | None, str]:
         if seconds_left is not None and seconds_left() < MIN_READ_SECONDS:
-            failed, why = failed + 1, why or "Home Assistant took too long to answer"
-            continue
+            return None, "Home Assistant took too long to answer"
         try:
-            events.update(_events(ha.calendar_events(source.entity_id, first.isoformat(), after.isoformat()), first, after))
-            read += 1
+            return _events(ha.calendar_events(source.entity_id, first.isoformat(), after.isoformat()), first, after), ""
         except HaError as exc:
-            failed, why = failed + 1, why or exc.reason
+            return None, exc.reason
         except (KeyError, TypeError, ValueError):
-            failed, why = failed + 1, why or "Home Assistant gave an answer I couldn't use"
-    if not read:
-        return SkillResult(SkillStatus.FAILED, reason=f"I couldn't read the calendar: {why}.")
+            return None, "Home Assistant gave an answer I couldn't use"
 
-    text = _said(sorted(events), now.date()) if events else f"I see nothing on the calendar {_PERIOD[when]}."
+    for source in allowed:
+        found, reason = events_of(source)
+        if found is None:
+            failed, why = failed + 1, why or reason
+        else:
+            events.update(found)
+            read += 1
+    # Looked at and never said: it is only mentioned when there may be something on it.
+    if any(events_of(source)[0] != [] for source in kept_private):
+        withheld = "I don't read your private calendar in a shared room."
+    if allowed and not read:
+        return SkillResult(SkillStatus.FAILED, reason=f"I couldn't read the calendar: {why}.")
+    if not allowed and withheld:
+        return SkillResult(SkillStatus.REFUSED, reason=withheld)
+
+    text = _said(sorted(events), now.date()) if events else f"I see nothing on the {family} {_PERIOD[when]}."
     if failed:
         text += " I couldn't read every calendar, so there may be more."
     if withheld:
@@ -317,9 +353,11 @@ def speak_calendar_result(result: SkillResult) -> str:
 
 
 def _run_turn(call: FormTurnCall) -> FormTurnOutcome | None:
-    """The decision model picks the skill. Where it may not be asked (no model for this kind of turn, or it is resting),
-    a sentence the reader accounts for to the last word is answered all the same."""
+    """The decision model picks the skill. Where it may not be asked, picks nothing or does not answer, a sentence the
+    reader accounts for to the last word is answered all the same, unless it may well mean something else."""
     if call.open_only or call.ctx.extra.get("model_follows"):
+        return None
+    if not call.ctx.extra.get("picked") and may_mean_something_else(call.text):
         return None
     args = parse_calendar_command(call.text)
     return None if args is None else Ready(args)
@@ -327,7 +365,7 @@ def _run_turn(call: FormTurnCall) -> FormTurnOutcome | None:
 
 # It never asks anything; a form needs a field, and is what lets a sentence be read without the decision model.
 CALENDAR_FORM = Form("calendar", (Field("when", FieldType.CHOICE, "Today, tomorrow or this week?", required=False),), False,
-                     run_turn=_run_turn)
+                     run_turn=_run_turn, reads_unpicked=True)
 
 
 CALENDAR_SKILL = Skill(
@@ -363,5 +401,5 @@ CALENDAR_SKILL = Skill(
 __all__ = [
     "CALENDAR_ACCESS_DECISION", "CALENDAR_ACCESS_FALLBACK", "CALENDAR_SKILL", "CalendarAccessFacts", "CalendarAccessOutcome",
     "CalendarSettings", "CalendarSource", "decide_calendar_access", "parse_calendar_command", "parse_calendar_settings",
-    "read_calendars",
+    "may_mean_something_else", "read_calendars",
 ]

@@ -52,7 +52,7 @@ from onmysayso_tools.skill_spec import UNKNOWN_LISTENER, Asker, Listener
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.builtin_routes import load_builtin_routes, unconfigured_routes
+from onmysayso_tools.builtin_routes import left_out_routes, load_builtin_routes, unconfigured_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -2229,6 +2229,8 @@ class HouseholdBrain:
 
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
+        for name in left_out_routes(dec.routes, cfg.skills):
+            log.warning("%s: set up under skills.%s but off, because decisions.routes does not name it; add %r there", name, name, name)
         not_set_up = unconfigured_routes(dec.routes, cfg.skills)
         active_routes = tuple(r for r in dec.routes if (r != "books" or cfg.books is not None) and r not in not_set_up)
         if "books" in dec.routes and cfg.books is None:

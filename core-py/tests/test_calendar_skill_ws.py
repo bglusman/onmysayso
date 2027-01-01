@@ -89,12 +89,15 @@ class FakeCalendarHa(HaClient):
 class PicksCalendar:
     """Decision model stand-in: picks ``calendar`` whenever it is offered, so the skill's own reader has to hold back."""
 
-    def __init__(self) -> None:
+    def __init__(self, answers: str = "calendar") -> None:
         self.offered: list[set[str]] = []
+        self.answers = answers  # "calendar", "none", or "fails"
 
     def choose(self, _model: str, _state: str, _instructions: str, options: dict[str, str]):
         self.offered.append(set(options))
-        target = "calendar" if "calendar" in options else "none"
+        if self.answers == "fails":
+            raise TimeoutError("the decision model did not answer")
+        target = self.answers if self.answers in options else "none"
         others = max(1, len(options) - 1)
         return {k: (0.97 if k == target else 0.03 / others) for k in options}, None, 5.0
 
@@ -130,9 +133,9 @@ def _raw(tmp_path: Path, calendars: list[dict[str, Any]] | None) -> dict[str, An
 def _converse(
     tmp_path: Path, turns: list[dict[str, Any]], *, calendars: list[dict[str, Any]] | None = CALENDARS,
     ha: FakeCalendarHa | None = None, device: str = "room-gw", in_house: bool = False, llm: FakeLLM | None = None,
-    policy_lua: str | None = None,
+    policy_lua: str | None = None, answers: str = "calendar",
 ) -> tuple[list[str], FakeLLM, FakeCalendarHa, PicksCalendar, Any]:
-    llm, ha, picker = llm or FakeLLM(), ha or FakeCalendarHa(), PicksCalendar()
+    llm, ha, picker = llm or FakeLLM(), ha or FakeCalendarHa(), PicksCalendar(answers)
     raw = _raw(tmp_path, calendars)
     if policy_lua is not None:
         (tmp_path / "calendar.lua").write_text(policy_lua)
@@ -180,18 +183,16 @@ TODAY = ("what's on today", "What is on today?", "whats on today", "hey, what's 
          "what do I have on today", "do we have anything on today", "is there anything happening today", "anything on today",
          "any appointments today", "what's on the calendar today", "what's on my calendar today", "check the calendar for today",
          "read me my schedule for today", "today's schedule", "what's today's agenda", "what's my day look like today",
-         "what's the plan for today", "today what's on", "what have we got on today", "can you tell me what's on today")
+         "what's the plan for today", "today what's on", "what have we got on today", "can you tell me what's on today",
+         "what am I doing today", "anything on the calendar today", "what's my day look like today", "what does my day look like today",
+         "what's today looking like", "do I have any meetings today", "what meetings do I have today")
 TOMORROW = ("what's on tomorrow", "and what's on tomorrow", "what is on the calendar tomorrow", "what do we have on tomorrow",
             "do I have anything tomorrow", "anything planned for tomorrow", "are there any events tomorrow", "tomorrow's events",
-            "what's happening tomorrow", "could you read the calendar for tomorrow")
+            "what's happening tomorrow", "could you read the calendar for tomorrow", "what's tomorrow look like",
+            "what am I doing tomorrow")
 WEEK = ("what's on this week", "what is on this week?", "what's coming up this week", "what do we have on this week",
         "do we have any plans this week", "what does the calendar look like this week", "what does my week look like",
-        "what's on for the rest of this week", "what's on the calendar for the week", "show me the calendar for this week")
-
-# "what's my day look like today" is not a shape: it must go on to the chat model like any other unread sentence.
-NOT_SHAPES = ("what's my day look like today",)
-TODAY = tuple(t for t in TODAY if t not in NOT_SHAPES)
-
+        "what's on for the rest of this week", "what's on the calendar for the week", "show me the calendar for this week", "what's on this week's calendar")
 
 @pytest.mark.parametrize("phrases, when", [(TODAY, "today"), (TOMORROW, "tomorrow"), (WEEK, "week")])
 def test_reader_takes_each_phrasing(phrases: tuple[str, ...], when: str) -> None:
@@ -204,7 +205,7 @@ NOT_OURS = (
     "add dentist to my calendar tomorrow", "delete the dentist from my calendar today", "what's on today and turn on the lamp",
     "what's on Theo's calendar today", "what's on today after five", "what's on next week", "what's on Friday",
     "what's on later today", "what's on today for Sam", "do I have anything with the dentist this week",
-    "is the calendar right today", "don't read my calendar today", *NOT_SHAPES,
+    "is the calendar right today", "don't read my calendar today",
 )
 
 
@@ -267,7 +268,7 @@ def test_a_speaker_in_a_room_with_no_voice_check_does_not_get_a_persons_calendar
 
 def test_private_calendar_is_not_read_in_a_shared_room_and_is_on_the_own_device(tmp_path: Path) -> None:
     shared, _l, ha, _p, _c = _converse(tmp_path / "room", [_by("maya", "what's on today")])
-    assert "calendar.maya_secret" not in ha.read()
+    assert "calendar.maya_secret" in ha.read()  # looked at, to know whether to mention it at all
     assert "Surprise" not in shared[0] and "private calendar in a shared room" in shared[0]
     own, _l2, ha2, _p2, _c2 = _converse(tmp_path / "phone", [{"text": "what's on today"}], device="maya-phone")
     assert "Surprise party at 8 PM" in own[0] and "Dentist" in own[0] and "calendar.theo" not in ha2.read()
@@ -438,3 +439,75 @@ def test_what_was_read_does_not_reach_a_later_hosted_prompt(tmp_path: Path) -> N
     assert "Dentist" in replies[0]
     assert hosted.requests or local.requests  # the second sentence did go to a chat model
     assert "Dentist" not in str(hosted.requests) and "Swimming" not in str(hosted.requests)
+
+
+@pytest.mark.parametrize("answers", ["none", "fails"])
+def test_an_exact_sentence_is_read_when_the_decision_model_passes_it_by(tmp_path: Path, answers: str) -> None:
+    replies, llm, _ha, picker, _c = _converse(tmp_path, [_by("maya", "what's on today")], answers=answers)
+    assert picker.offered and llm.requests == [] and "Dentist" in replies[0]
+
+
+@pytest.mark.parametrize("answers", ["none", "fails"])
+def test_a_sentence_the_reader_does_not_take_still_goes_to_the_chat_model(tmp_path: Path, answers: str) -> None:
+    _r, llm, ha, _p, _c = _converse(tmp_path, [_by("maya", "what's on today for Sam")], answers=answers)
+    assert ha.requests == [] and llm.requests
+
+
+NEWS_TOO = ("what's going on today", "what is happening today", "is there anything happening tomorrow")
+
+
+@pytest.mark.parametrize("text", NEWS_TOO)
+def test_what_may_mean_the_news_is_read_only_when_the_decision_model_says_so(tmp_path: Path, text: str) -> None:
+    _r, llm, ha, _p, _c = _converse(tmp_path / "picked", [_by("maya", text)])
+    assert ha.requests and llm.requests == []
+    for name, account, answers in (("none", "maya", "none"), ("fails", "maya", "fails"), ("child", "theo", "calendar")):
+        _r, llm, ha, _p, _c = _converse(tmp_path / name, [_by(account, text)], answers=answers)
+        assert ha.requests == [] and llm.requests, name
+
+
+def test_naming_the_calendar_makes_happening_plain_enough_for_code(tmp_path: Path) -> None:
+    replies, llm, _ha, _p, _c = _converse(tmp_path, [_by("theo", "what's happening on the calendar today")])
+    assert llm.requests == [] and "Chess club" in replies[0]
+
+
+def _without_secret_events() -> FakeCalendarHa:
+    return FakeCalendarHa({**EVENTS, "calendar.maya_secret": []})
+
+
+def test_a_private_calendar_with_nothing_on_it_is_not_mentioned(tmp_path: Path) -> None:
+    replies, _l, ha, _p, _c = _converse(tmp_path / "all", [_by("maya", "what's on today")], ha=_without_secret_events())
+    assert "private" not in replies[0] and "Dentist" in replies[0] and "calendar.maya_secret" in ha.read()
+    only, _l2, _h2, _p2, _c2 = _converse(tmp_path / "only", [_by("maya", "what's on today")], calendars=CALENDARS[3:],
+                                         ha=_without_secret_events())
+    assert only == ["I see nothing on the calendar today."]
+    full, _l3, _h3, _p3, _c3 = _converse(tmp_path / "full", [_by("maya", "what's on today")], calendars=CALENDARS[3:])
+    assert full == ["I don't read your private calendar in a shared room."]
+
+
+@pytest.mark.parametrize("account, how", [("theo", "voice"), ("maya", "name")])
+def test_a_private_calendar_is_not_even_looked_at_for_another_or_an_unsure_voice(tmp_path: Path, account: str, how: str) -> None:
+    replies, _l, ha, _p, _c = _converse(tmp_path, [_by(account, "what's on today", how)])
+    assert "calendar.maya_secret" not in ha.read() and "private" not in replies[0]
+
+
+def test_a_policy_that_refuses_a_private_calendar_anyway_has_it_left_alone(tmp_path: Path) -> None:
+    script = 'function decide(facts)\n    if facts.private then return { allowed = false } end\n    return { allowed = true }\nend\n'
+    replies, _l, ha, _p, _c = _converse(tmp_path, [_by("maya", "what's on today")], policy_lua=script)
+    assert "calendar.maya_secret" not in ha.read() and "private" not in replies[0]
+
+
+def test_the_family_calendar_is_called_that(tmp_path: Path) -> None:
+    empty, _l, _h, _p, _c = _converse(tmp_path / "empty", [_by("maya", "what's on the family calendar today")], ha=FakeCalendarHa({}))
+    assert empty == ["I see nothing on the family calendar today."]
+    none, _l2, ha, _p2, _c2 = _converse(tmp_path / "none", [_by("maya", "what's on the family calendar today")], calendars=CALENDARS[1:])
+    assert none == ["No family calendar is set up here."] and ha.requests == []
+
+
+def test_startup_warns_when_the_routes_leave_a_listed_calendar_out(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    for name, calendars, routes, warned in (("out", CALENDARS, ["timers"], True), ("in", CALENDARS, ["calendar"], False),
+                                            ("none", None, ["timers"], False)):
+        caplog.clear()
+        raw = _raw(tmp_path / name, calendars)
+        raw["decisions"]["routes"] = routes
+        build_household_config(parse_config(raw), decision_client=PicksCalendar())
+        assert ("decisions.routes does not name it" in caplog.text) is warned, name
