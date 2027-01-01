@@ -18,7 +18,7 @@ from onmysayso_client.recording import check_recording_env
 from onmysayso_client.settings import ConfigError
 from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel, counted_roles
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -262,9 +262,10 @@ class CeilingPicker:
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
                  playback_mode: Callable[[], str] = lambda: "off",
-                 turn_source: Callable[[], TurnSource]) -> None:
+                 turn_source: Callable[[], TurnSource],
+                 newcomer_most: Callable[[], Role | None] = lambda: None) -> None:
         self._playback_mode = playback_mode
-        self._turn_source = turn_source
+        self._turn_source, self._newcomer_most = turn_source, newcomer_most
         self.drop = False  # this turn gets no answer
         self._inner: Any = picker
         self._people = people
@@ -331,6 +332,7 @@ class CeilingPicker:
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
         roles, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         account, recognized, self.ceiling, _ = _apply_voice_guards(
             self._inner, self._people, self._unknown_ceiling, account, known, roles, self._introduced,
         )
@@ -384,7 +386,9 @@ class CallAccountPicker:
     accepts_defer = True
     accepts_default_speaker = True
 
-    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier) -> None:
+    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier,
+                 newcomer_most: Callable[[], Role | None] = lambda: None) -> None:
+        self._newcomer_most = newcomer_most
         self._inner: Any = picker
         self._people = people
         self._unknown_ceiling = unknown_ceiling
@@ -465,6 +469,7 @@ class CallAccountPicker:
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
         roles, has_call_voices, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         is_between_nonempty = (
             not getattr(inner, "meeting_restricted", False)
             and known is not None

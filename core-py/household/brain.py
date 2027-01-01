@@ -2310,6 +2310,11 @@ class HouseholdBrain:
         return self._cfg.gateway.voice_newcomers_can_manage
 
     @property
+    def voice_newcomer_default_kind(self) -> str:
+        """The most a voice-introduced person counts as."""
+        return self._cfg.gateway.voice_newcomer_default_kind
+
+    @property
     def router_features(self) -> tuple[str, ...]:
         """Gateway ``hello.ok.features`` flags describing active decision-router capabilities."""
         if self._skill_router is None:

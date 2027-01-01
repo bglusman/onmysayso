@@ -299,7 +299,11 @@ connection both are false.
 - `features`: optional list of enabled server features; `["speaker_attestation", "voice_session", "smoke_check"]` is sent only to gateway devices (`voice_session`: it knows
   what `how: "session"` of a turn's `voice` means; `smoke_check`: it honours `hello.smoke: true` so a smoke check never consumes household timers or notices), with
   `"debug_log"` added while the server saves what is said for debugging, so that a device that does not save the sound can say so,
-  and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
+  and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it),
+  and one of `"voice_newcomers_child"`, `"voice_newcomers_teen"` or `"voice_newcomers_adult"`: `gateway.voice_newcomer_default_kind`,
+  the most a voice-introduced person counts as. It ends in `_manage` (`"voice_newcomers_teen_manage"`) when
+  `gateway.voice_newcomers_can_manage` is on. A satellite counts a newcomer as no more than that when it decides and speaks. From a
+  server that sends neither it limits nothing itself, and lets nobody introduced by voice introduce, change or forget others.
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
 - `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending

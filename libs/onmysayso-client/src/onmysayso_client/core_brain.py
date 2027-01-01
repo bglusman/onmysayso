@@ -258,6 +258,7 @@ class _CoreClient:
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
+        self.voice_newcomer_most: str | None = None  # household setting: the most they count as; None: the core does not say
         self.router_features: tuple[str, ...] = ()
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
@@ -375,7 +376,13 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
-            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
+            # One feature says both. A core that does not name the kind lets nobody introduced by voice manage others.
+            self.voice_newcomer_most, self.voice_newcomers_can_manage = None, False
+            for kind in ("child", "teen", "adult"):  # most protective first
+                manages = f"voice_newcomers_{kind}_manage" in features
+                if manages or f"voice_newcomers_{kind}" in features:
+                    self.voice_newcomer_most, self.voice_newcomers_can_manage = kind, manages
+                    break
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
@@ -1083,6 +1090,7 @@ class CoreBrain:
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
+        self.voice_newcomer_most: str | None = None  # by what the core said when a connection was last made
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
@@ -1253,6 +1261,7 @@ class CoreBrain:
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
+                self.voice_newcomer_most = client.voice_newcomer_most
                 self.router_features = client.router_features
                 self.core_version = client.core_version
                 self.stt_names = client.stt_names
