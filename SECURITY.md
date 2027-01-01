@@ -34,8 +34,12 @@ else did it. By default a recognized voice does not get those rights.
   other read.
 - **Later turns are ordinary ones,** with all their tools, because they do not hold that text: the conversation and the memory keep what you
   asked and a note that it was answered from the web, not the answer. To ask more about it, the assistant has to look it up again.
-- **Scripts:** policy scripts and small programs run in a Lua sandbox with limits on steps and memory.
-- **Logs** hold times, lengths and tiers, not words. One exception: a web address that was refused is logged with its host name. Recording and request logs are off until you turn them on.
+- **Scripts:** policy scripts and small programs run in a Lua sandbox with limits on steps and memory. A policy script that fails gets the
+  most cautious answer. One that runs but is wrong is obeyed, also when it allows more than the built-in rule.
+- **Logs** are meant to hold times, lengths and tiers, not words. Two exceptions: a web address that was refused is logged with its host name,
+  and the error text of a tool that failed can hold a piece of what was said. Recording and request logs are off until you turn them on. The
+  request log, when on, also holds "private" turns, marked as private. "That was wrong" saves the last few turns with their words for 30 days,
+  also when the request log is off; private and off-the-record turns are left out.
 
 ## What is not protected
 
