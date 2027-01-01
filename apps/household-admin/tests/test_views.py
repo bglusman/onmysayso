@@ -569,3 +569,8 @@ def test_a_satellite_whose_file_is_here_is_seen_also_with_spaces_around_its_id()
 
     household = {"devices": [{"device_id": " kitchen-speaker ", "gateway": True}, {"device_id": "phone", "gateway": True}, {"device_id": "tablet"}]}
     assert unseen_satellites(household, {"kitchen-speaker": ""}, {"satellites": {}}) == ["Phone"]
+
+
+def test_the_skills_page_lists_conversions_and_sums(page: Page) -> None:
+    listed = {s["name"]: s for s in page.op("skills.list")["result"]["skills"]}
+    assert listed["calculator"]["title"] == "Conversions and sums" and listed["calculator"]["examples"]

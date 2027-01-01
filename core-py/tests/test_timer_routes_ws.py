@@ -64,6 +64,7 @@ def _make_routed_app(
     decisions_cfg: dict[str, Any] | None = None,
     skills: SkillRegistry | None = None,
     turn_deadline_s: float = 5.0,
+    people: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     raw: dict[str, Any] = {
         "version": 1,
@@ -101,6 +102,8 @@ def _make_routed_app(
     }
     if decisions_cfg is not None:
         raw["decisions"] = decisions_cfg
+    if people is not None:
+        raw["people"] = people
     hh_cfg = parse_config(raw)
     cfg = build_household_config(hh_cfg, skills=skills, decision_client=decision_client)
     cfg.brain._local_llm = local  # type: ignore[union-attr]

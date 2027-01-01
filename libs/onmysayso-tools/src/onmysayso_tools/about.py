@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.light_skill import LIGHTS_SKILL
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
@@ -109,6 +110,9 @@ ABOUTS: tuple[About, ...] = (
           "When using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to Open-Meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.",
           Proof.TESTED, ("weather",),
           note="Set weather.place (name, latitude, longitude) in household.json to use Open-Meteo. Weather data by Open-Meteo.com (CC BY 4.0)."),
+    About("calculator", "Conversions and sums", "Converts between units of measure and works out simple sums and percentages.",
+          CALCULATOR_SKILL.examples, "", Proof.TESTED,
+          note="Plain forms only, not money or dates. Volumes are US measures."),
     About("clock", "Time and date", "Tells you the time and the day.", ("what time is it?", "what day is it today?"),
           "", Proof.HOME, ("get_time",)),
     About("memory", "Memory", "Remembers what you ask it to, for you alone or for everyone at home, and forgets it again.",

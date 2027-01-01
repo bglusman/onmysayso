@@ -1310,6 +1310,8 @@ def run_routed_skill(
     if not registry or cancel.is_set() or not still_valid():
         return None
     permitted = permitted_skills(registry, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))
+    if getattr(ctx.assistant, "thinking_first", False):  # the chat model asks them; a picked skill must not answer
+        permitted = tuple(s for s in permitted if not s.gives_away)
     if not permitted:
         return None
     has_forms = any(skill.form is not None for skill in permitted)

@@ -150,6 +150,8 @@ def _number(text: str) -> Fraction | None:
     if text in _PARTS:
         return _PARTS[text]
     if m := re.fullmatch(r"(.+?) and (a half|a quarter|a third|three quarters)", text):
+        if m[1].split()[-1] in ("hundred", *_SCALES):  # "a million and a half" is a million and a half million
+            return None
         whole = _number(m[1])
         return None if whole is None or whole.denominator != 1 or whole < 0 else whole + _PARTS[m[2]]
     if m := re.fullmatch(r"(?:(\d{1,9}) )?(\d{1,4})/(\d{1,4})", text):
@@ -204,7 +206,7 @@ def _say_number(value: Fraction) -> tuple[str, bool]:
 
 def _say_amount(value: Fraction, unit: _Unit) -> tuple[str, bool]:
     text, rounded = _say_number(value)
-    return f"{text} {unit.one if abs(value) == 1 and not rounded else unit.many}", rounded
+    return f"{text} {unit.one if text in ('1', '-1') else unit.many}", rounded
 
 
 def _too_large(*values: Fraction) -> bool:
@@ -378,4 +380,5 @@ CALCULATOR_SKILL = Skill(
     allow_child=True,
     llm=SkillLlm.NEVER,
     decision_model=True,
+    gives_away=True,
 )

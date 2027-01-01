@@ -27,6 +27,8 @@ from onmysayso_tools.skill_spec import SkillResult, SkillStatus
     ("what is 1,200 minus 250.5", "1,200 minus 250.5 is 949.5."),
     ("what is three point five times two", "3.5 times 2 is 7."),
     ("three quarters of 64", "Three quarters of 64 is 48."),
+    ("how many miles is 1610 meters", "1,610 meters are about 1 mile."),
+    ("how many feet is 0.3049 meters", "0.3049 meters is about 1 foot."),
 ])
 def test_answers(words: str, said: str) -> None:
     answer = solve(words)
@@ -55,6 +57,10 @@ def test_refuses_in_words_instead_of_guessing(words: str, why: str) -> None:
 
 
 @pytest.mark.parametrize("words", [
+    "what is a million and a half plus 1",
+    "what is two hundred and a half plus 1",
+    "what is 3 thousand and a quarter times 2",
+    "how many meters is a hundred and a half feet",
     "how many tablespoons in a cup of flour",
     "how many dollars in a pound",
     "how many days in a month",
