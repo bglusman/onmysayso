@@ -28,7 +28,51 @@ env:
 
 jobs:
   # All CI checks run ./scripts/check (with --part). Tests that need models, microphones, GPUs or the
-  # network skip without them. Only the push-to-main guard and the count/result gate are CI-only.
+  # network skip without them. Only the website-only test, the push-to-main guard and the count/result gate are CI-only.
+
+  # A pull request that changes only site/ runs `checks` and `site`; the other jobs are skipped and `check` expects exactly that.
+  # Decided by the base commit's checks/site_scope.py, so a pull request cannot answer for itself. Anything else, a push to main,
+  # or a base without the script runs everything. CodeQL (codeql.yml) runs as always.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      site_only: ${{ steps.scope.outputs.site_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          site_only=false
+          if [ "$EVENT" = pull_request ] && git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE" \
+              && [ -f "$RUNNER_TEMP/base/checks/site_scope.py" ]; then
+            answer=$(python3 -I "$RUNNER_TEMP/base/checks/site_scope.py" --root "$GITHUB_WORKSPACE" "$BASE" "$HEAD") || answer=false
+            if [ "$answer" = true ]; then site_only=true; fi
+          fi
+          echo "site_only=$site_only" | tee -a "$GITHUB_OUTPUT"
+
+  site:
+    name: website
+    needs: [scope]
+    if: needs.scope.outputs.site_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      - run: ./scripts/check --part site
 
   # Cheap checks first, in their own job, so formatting, lint, typing, privacy or commit mistakes fail in ~1-2 minutes.
   checks:
@@ -69,6 +113,8 @@ jobs:
   # Full pytest collection count so the closing `check` job proves the shards ran every single collected test.
   pytest-count:
     name: pytest count
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -89,46 +135,64 @@ jobs:
 
   pytest-1:
     name: pytest (1/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "1/8" }
 
   pytest-2:
     name: pytest (2/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "2/8" }
 
   pytest-3:
     name: pytest (3/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "3/8" }
 
   pytest-4:
     name: pytest (4/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "4/8" }
 
   pytest-5:
     name: pytest (5/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "5/8" }
 
   pytest-6:
     name: pytest (6/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "6/8" }
 
   pytest-7:
     name: pytest (7/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "7/8" }
 
   pytest-8:
     name: pytest (8/8)
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     uses: ./.github/workflows/pytest-part.yml
     with: { part: "8/8" }
 
   core:
     name: core-py tests
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -149,6 +213,8 @@ jobs:
 
   rest:
     name: conformance, sim, dafny, latency
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -182,6 +248,8 @@ jobs:
   # its browsers come from uv.lock; ADMIN_BROWSERS makes a missing browser a failure and not a skip.
   admin-browser:
     name: admin page (${{ matrix.browsers }})
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -219,6 +287,8 @@ jobs:
   # First introduction of the gate (when base lacks checks/flaky.py) falls back with a loud warning and bootstrap=true.
   flaky-plan:
     name: flaky plan
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -278,7 +348,7 @@ jobs:
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky, livekit-image, libs, lib]
+    needs: [scope, site, checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky, livekit-image, libs, lib]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -292,6 +362,9 @@ jobs:
           persist-credentials: false
       - name: Every required job succeeded
         env:
+          SITE_ONLY: ${{ needs.scope.outputs.site_only }}
+          R_scope: ${{ needs.scope.result }}
+          R_site: ${{ needs.site.result }}
           R_checks: ${{ needs.checks.result }}
           R_pytest_count: ${{ needs.pytest-count.result }}
           R_pytest_1: ${{ needs.pytest-1.result }}
@@ -316,9 +389,10 @@ jobs:
           import json, os, subprocess, sys
           results = {k[2:].replace("_", "-"): v for k, v in os.environ.items() if k.startswith("R_")}
           expected = ",".join(sorted(results))
-          sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "check-needs", "--expected", expected, "--results", json.dumps(results)]))
+          sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "check-needs", "--expected", expected, "--results", json.dumps(results), "--site-only", os.environ.get("SITE_ONLY", "")]))
           '
       - name: Every collected pytest test ran
+        if: needs.scope.outputs.site_only != 'true'
         env:
           PYTEST_PARTS: ${{ env.PYTEST_PARTS }}
           COUNT_FULL: ${{ needs.pytest-count.outputs.counts }}
@@ -345,17 +419,20 @@ jobs:
           sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
           '
       - name: Download flaky plan artifact
+        if: needs.scope.outputs.site_only != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: flaky-plan
           path: ${{ runner.temp }}/flaky-plan
       - name: Download flaky shard reports
+        if: needs.scope.outputs.site_only != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: flaky-report-*
           path: ${{ runner.temp }}/flaky-reports
           merge-multiple: true
       - name: Every selected flaky test completed required rounds
+        if: needs.scope.outputs.site_only != 'true'
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -387,6 +464,8 @@ jobs:
   # that secretly depends on root-level code fails here. Path filter: `libs` lists only the libs a PR touches,
   # directly or through a dep, or all of them when the gate changes (checks/lib_graph.py); pushes to main run all.
   libs:
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     outputs:
       libs: ${{ steps.plan.outputs.libs }}
@@ -430,6 +509,8 @@ jobs:
   # Build deploy/livekit/Dockerfile when it or any file it copies changes (or on push to main).
   livekit-image:
     name: livekit image
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

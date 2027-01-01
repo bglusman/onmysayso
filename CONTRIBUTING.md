@@ -18,7 +18,7 @@ old configuration formats, features that work only with a local model.
 
 ## The gate
 
-Python 3.12 and the `uv` version in `scripts/uv-pin.env`. Locally the whole gate runs sequentially and takes about half an hour; in CI the same `./scripts/check` runs in parallel parts (`--part checks`, `--part pytest:1/8`..`8/8`, `--part pytest-count`, `--part core`, `--part rest`) so it finishes in about 10 minutes.
+Python 3.12 and the `uv` version in `scripts/uv-pin.env`. Locally the whole gate runs sequentially and takes about half an hour; in CI the same `./scripts/check` runs in parallel parts (`--part checks`, `--part pytest:1/8`..`8/8`, `--part pytest-count`, `--part core`, `--part rest`) so it finishes in about 10 minutes. A pull request that changes only `site/` runs just `--part checks` and `--part site`.
 
 ```sh
 unset UV_ENV_FILE
