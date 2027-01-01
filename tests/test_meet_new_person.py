@@ -6,6 +6,7 @@ shared voice file survival across satellites and restarts, core gateway enforcem
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import tomllib
@@ -545,7 +546,6 @@ def test_admin_lists_and_forgets_voice_introduced_person(tmp_path: Path) -> None
             "gateway": True,
             "attested_accounts": {
                 "k-alex": {"person": "Alex", "ceiling": "adult"},
-                "k-someone": {"person": "Unknown", "ceiling": "unknown"},
             },
         }],
     }
@@ -567,17 +567,48 @@ def test_admin_lists_and_forgets_voice_introduced_person(tmp_path: Path) -> None
     assert robin_row["role"] == "adult"
     assert robin_row["voices"] == [{"satellite": "kitchen-sat", "voice": "robin"}]
     assert all(not r["allowed"] for r in robin_row["rights"] if r["sensitive"])
+    assert listing["pending_clear"] == []
 
+    # Admin deletes a voice-introduced print immediately and keeps only the account name in still-to-clear.
+    live.forget_voice("kitchen-sat", "robin")
+    store = ProfileStore.load(rig.profiles)
+    assert "robin" not in store.roles and "robin" not in store.introduced
+    from onmysayso_voice.speakerid.policy import load_pending_clear, pending_clear_path
+
+    sidecar = pending_clear_path(rig.profiles)
+    raw_sidecar = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert raw_sidecar == {robin_acct: "pending"}
+    assert "robin" not in json.dumps(list(raw_sidecar.values()))
+    listing_after = people_list(ctx, {})  # type: ignore[arg-type]
+    assert not any(p["name"] == "Robin" for p in listing_after["people"])
+    assert listing_after["pending_clear"] == [
+        {
+            "satellite": "Kitchen",
+            "account": robin_acct,
+            "reason": "pending",
+            "says": listing_after["pending_clear"][0]["says"],
+        }
+    ]
+    assert "Waiting to clear" in listing_after["pending_clear"][0]["says"]
+
+    # When a store cannot clear, the admin page says so plainly.
+    from onmysayso_voice.speakerid.policy import record_pending_clear
+
+    record_pending_clear(rig.profiles, robin_acct, "unsupported_store")
+    assert load_pending_clear(rig.profiles) == {robin_acct: "unsupported_store"}
+    listing_unsup = people_list(ctx, {})  # type: ignore[arg-type]
+    assert listing_unsup["pending_clear"][0]["reason"] == "unsupported_store"
+    assert "cannot clear" in listing_unsup["pending_clear"][0]["says"].lower()
+
+    # Remote satellite without a local voice file never advises a nonexistent `forget` command.
     from household_admin.store import Refused
 
     with pytest.raises(Refused) as exc_info:
-        live.forget_voice("kitchen-sat", "robin")
-    assert exc_info.value.code == "core_confirm_needed"
-    assert robin_acct in str(exc_info.value)
-    store = ProfileStore.load(rig.profiles)
-    assert "robin" in store.roles and store.introduced["robin"].account == robin_acct
-    listing_after = people_list(ctx, {})  # type: ignore[arg-type]
-    assert any(p["name"] == "Robin" for p in listing_after["people"])
+        live.forget_voice("missing-sat", "robin")
+    assert exc_info.value.code == "not_here"
+    assert "`forget`" not in (exc_info.value.hint or "")
+    assert "command" not in (exc_info.value.hint or "").lower()
+    assert "forget robin" in (exc_info.value.hint or "").lower()
 
 
 # ================================================================================================
@@ -630,6 +661,8 @@ def test_p1_1_introduced_voice_never_gets_configured_account_in_second_room(tmp_
 
 
 def test_p1_2_unique_account_per_introduction_and_forget_removes_memory(tmp_path: Path) -> None:
+    from onmysayso_voice.speakerid.policy import load_pending_clear, pending_clear_path
+
     brain = _Brain(forget_result=(True, "removed"))
     rig = _Rig(tmp_path, brain=brain)
 
@@ -638,12 +671,15 @@ def test_p1_2_unique_account_per_introduction_and_forget_removes_memory(tmp_path
         acct1 = ProfileStore.load(rig.profiles).introduced["robin"].account
         assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", acct1)
 
-        # Forget Robin asks the core to forget acct1 and says memories were removed.
+        # Forget Robin deletes the print immediately, asks the core to forget acct1, and tells the truth about hidden memories.
         assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
         forget_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
         assert "no longer know Robin" in forget_reply
-        assert "removed what I remembered" in forget_reply
+        assert "hidden from use" in forget_reply
+        assert "not erased from the memory file" in forget_reply
+        assert "I also removed" not in forget_reply
         assert brain.forgotten_accounts == [(acct1, "k-alex")]
+        assert not pending_clear_path(rig.profiles).exists()
 
         # Re-introducing Robin gets a brand-new account.
         await rig.enroll_new("Robin", ROBIN)
@@ -651,29 +687,76 @@ def test_p1_2_unique_account_per_introduction_and_forget_removes_memory(tmp_path
         assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", acct2)
         assert acct2 != acct1
 
-        # When the core store cannot safely clear memories (or is unreachable / refuses), voice AND account stay recorded.
-        for fail_result, expected in (
-            ((False, "unsupported_store"), "kept Robin's voice and account"),
-            ((False, "core_down"), "couldn't reach the core"),
-            ((False, "refused"), "didn't allow this removal"),
+        # When the core store cannot clear memories (or is unreachable / refuses), the print IS STILL deleted right away,
+        # the reply says plainly what stays and why, and only the account name is kept in the still-to-clear sidecar.
+        expected_pending: dict[str, str] = {}
+        day_n = 1
+        for fail_result, expected_reason, expected_phrase in (
+            ((False, "unsupported_store"), "unsupported_store", "memory store cannot clear"),
+            ((False, "core_down"), "core_down", "couldn't reach the core"),
+            ((False, "refused"), "refused", "didn't allow clearing"),
         ):
             brain.forget_result = fail_result
             assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
             stays_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
-            assert expected in stays_reply
-            store_kept = ProfileStore.load(rig.profiles)
-            assert "robin" in store_kept.roles and store_kept.introduced["robin"].account == acct2
+            assert "no longer know Robin" in stays_reply
+            assert expected_phrase in stays_reply
+            assert "memories, marked moments, alarms, reminders, and open-connection histories stay on the core" in stays_reply
+            assert "only the account name" in stays_reply.lower()
+            store_after = ProfileStore.load(rig.profiles)
+            assert "robin" not in store_after.roles and "robin" not in store_after.introduced
+            expected_pending[acct2] = expected_reason
+            assert load_pending_clear(rig.profiles) == expected_pending
+            raw_sidecar = json.loads(pending_clear_path(rig.profiles).read_text(encoding="utf-8"))
+            assert set(raw_sidecar) == set(expected_pending)
+            assert "alex" not in json.dumps(raw_sidecar).lower()
+            day_n += 1
+            rig.day = f"2026-12-{day_n:02d}"
+            await rig.enroll_new("Robin", ROBIN)
+            acct2 = ProfileStore.load(rig.profiles).introduced["robin"].account
 
-        # When the forget call raises, voice AND account also stay recorded.
+        # When the forget call raises, the print IS deleted right away and only the account name stays to retry.
+        orig_forget = brain.forget_voice_account
+
         async def boom(account: str, *, by: str | None = None) -> tuple[bool, str]:
             raise RuntimeError("boom")
 
         brain.forget_voice_account = boom  # type: ignore[method-assign]
         assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
         err_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
-        assert "kept Robin's voice and account" in err_reply
-        store_kept = ProfileStore.load(rig.profiles)
-        assert "robin" in store_kept.roles and store_kept.introduced["robin"].account == acct2
+        assert "no longer know Robin" in err_reply
+        assert "couldn't reach the core" in err_reply
+        assert "robin" not in ProfileStore.load(rig.profiles).roles
+        expected_pending[acct2] = "core_down"
+        assert load_pending_clear(rig.profiles) == expected_pending
+
+        # When the core is reachable again, an authorized adult turn retries and clears every pending account.
+        brain.forget_voice_account = orig_forget  # type: ignore[method-assign]
+        brain.forget_result = (True, "removed")
+        brain.forgotten_accounts.clear()
+        rig.device._retry_clear_at = None
+        await rig.say(ALEX, "What time is it?")
+        assert rig.device._retry_clear_task is not None
+        await rig.device._retry_clear_task
+        assert not pending_clear_path(rig.profiles).exists()
+        assert set(expected_pending).issubset({a for a, _ in brain.forgotten_accounts})
+
+        # When the brain has no forget_voice_account method at all, the print is STILL deleted right away.
+        class _NoForgetBrain:
+            voice_newcomers_can_manage = False
+
+            async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
+                return "ok"
+
+        no_forget_rig = _Rig(tmp_path / "no-forget", brain=_NoForgetBrain())
+        await no_forget_rig.enroll_new("Robin", ROBIN)
+        nf_acct = ProfileStore.load(no_forget_rig.profiles).introduced["robin"].account
+        assert "deletes what I learned" in await no_forget_rig.say(ALEX, "Forget Robin.")
+        nf_reply = await no_forget_rig.say(ALEX, "Yes, delete Robin's voice.")
+        assert "no longer know Robin" in nf_reply
+        assert "cannot ask the core to clear them" in nf_reply
+        assert "robin" not in ProfileStore.load(no_forget_rig.profiles).roles
+        assert load_pending_clear(no_forget_rig.profiles) == {nf_acct: "no_forget_method"}
 
     asyncio.run(run())
 
@@ -1366,4 +1449,365 @@ def test_round3_memory_policy_close_joins_worker_thread(tmp_path: Path) -> None:
     assert policy._worker.is_alive()
     policy.close()
     assert not policy._worker.is_alive()
+
+
+# ================================================================================================
+# Round 4 regression tests (pending clear with zones, P1/P2 mutant gaps)
+# ================================================================================================
+
+
+def test_round4_zones_store_returns_unsupported_and_deletes_print(tmp_path: Path) -> None:
+    """Real core with [memory] zones returns unsupported_store; print is deleted at once and admin shows the account."""
+    from onmysayso_voice.speakerid.policy import load_pending_clear
+
+    people_p = tmp_path / "people.toml"
+    people_p.write_text(
+        '[people.alex]\nprofile = "adult"\nmatrix = ["k-alex"]\ndevices = []\n'
+        '[privacy]\nstore_guests = false\nstore_children = true\n',
+        encoding="utf-8",
+    )
+    zones_p = tmp_path / "zones.toml"
+    zones_p.write_text(
+        'default_zone = "home"\n\n'
+        '[zones.home]\nengine = "log"\nreaders = ["alex"]\ncross_zone_read = []\nallow_person_private = true\n'
+        f'[zones.home.location]\nkind = "local"\npath = "{tmp_path / "home.sqlite"}"\n',
+        encoding="utf-8",
+    )
+    household = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "memory": {"zones_path": str(zones_p), "people_path": str(people_p)},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {
+                "k-alex": {"person": "Alex", "ceiling": "adult"},
+            },
+        }],
+    }
+    cfg = parse_config(household)
+    core = HouseholdBrain(cfg)
+    dev = Device(device_id="kitchen-sat", gateway=True)
+    sent: list[Any] = []
+
+    class _Conn:
+        room = "kitchen"
+
+        async def send_msg(self, msg: Any) -> None:
+            sent.append(msg)
+
+        async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+            sent.append(("error", code, message, turn_id))
+
+    class _CoreAdapterBrain:
+        voice_newcomers_can_manage = False
+
+        async def reply(self, text: str, history: list[dict[str, str]], access: Any, **kwargs: Any) -> str:
+            return "ok"
+
+        async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+            conn = _Conn()
+            await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=by or "", method="voice", score=0.9))
+            await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=account))
+            res = sent[-1]
+            assert isinstance(res, m.SpeakerRemoved)
+            return res.removed, res.reason
+
+    rig = _Rig(tmp_path / "sat", brain=_CoreAdapterBrain())
+
+    async def run() -> None:
+        try:
+            await rig.enroll_new("Robin", ROBIN)
+            acct = ProfileStore.load(rig.profiles).introduced["robin"].account
+            assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
+            reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+            assert "no longer know Robin" in reply
+            assert "memory store cannot clear" in reply
+            assert "Remove it on the core first" not in reply
+            assert "robin" not in ProfileStore.load(rig.profiles).roles
+            assert load_pending_clear(rig.profiles) == {acct: "unsupported_store"}
+
+            # Admin page surfaces the account with the unsupported_store explanation.
+            sat_toml = (
+                f'[device]\nhost = "127.0.0.1"\n'
+                f'[room]\nname = "kitchen"\nkind = "shared"\naccount = "k-someone"\n'
+                f'[core]\nurl = "ws://127.0.0.1:8765"\ndevice_id = "kitchen-sat"\ntoken_env = "T"\n'
+                f'[stt]\nhost = "127.0.0.1"\nport = 10300\n'
+                f'[tts]\nhost = "127.0.0.1"\nport = 10200\n'
+                f'[people]\nprofiles = "{rig.profiles}"\nunknown = "k-someone"\naccounts = {{ alex = "k-alex" }}\n'
+            )
+            draft = Draft(household=household, satellites={"kitchen-sat": sat_toml}, labels={"satellites": {"kitchen-sat": {"name": "Kitchen"}}})
+
+            class _Ws:
+                def current(self) -> Any:
+                    return type("Snap", (), {"draft": draft, "cfg": cfg})()
+
+                def config(self) -> Any:
+                    return cfg
+
+            ws = _Ws()
+            live = RealLive(ws, core=("127.0.0.1", 8765))  # type: ignore[arg-type]
+            listing = people_list(type("Ctx", (), {"ws": ws, "live": live})(), {})  # type: ignore[arg-type]
+            assert len(listing["pending_clear"]) == 1
+            assert listing["pending_clear"][0]["account"] == acct
+            assert listing["pending_clear"][0]["reason"] == "unsupported_store"
+            assert "cannot clear" in listing["pending_clear"][0]["says"].lower()
+        finally:
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+def test_round4_memory_stored_under_account_not_name(tmp_path: Path) -> None:
+    """Real turn for a voice-introduced account stores memories under the unique account id, never the plain name."""
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {"k-alex": {"person": "Alex", "ceiling": "adult"}},
+        }],
+    }
+    cfg = parse_config(raw)
+
+    class _RememberLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: Any, *, cancel: Any = None, **_: Any) -> Any:
+            if any(msg.get("role") == "tool" for msg in messages):
+                yield ("text", "I will remember that.")
+                return
+            yield ("calls", [{"id": "c1", "name": "remember", "args": {"fact": "prefers green tea"}}])
+
+    core = HouseholdBrain(cfg)
+    core._local_llm = _RememberLLM()  # type: ignore[assignment]
+    core._hosted_llm = None
+    dev = Device(device_id="kitchen-sat", gateway=True)
+    acct = "voice-robin-11111111"
+
+    class _Conn:
+        room = "kitchen"
+        in_house = True
+        satellite_kind = "room_speaker"
+        smoke = False
+        busy = False
+
+        def __init__(self) -> None:
+            self.caps: dict[str, Any] = {}
+
+        async def send_msg(self, msg: Any) -> None:
+            pass
+
+        async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+            pass
+
+    conn = _Conn()
+
+    async def run() -> None:
+        try:
+            await core.on_connect(dev, conn)
+            await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct, method="voice", score=0.9))
+            sp = m.TurnSpeaker(account=acct, voice=m.SpeakerVoice(how="voice", alike=True))
+            await core.on_turn_start(dev, conn, "t1", sp)
+            out = [chunk async for chunk in core.reply(
+                conn=conn,
+                device=dev,
+                turn_id="t1",
+                text="Please remember I prefer green tea.",
+                mode="normal",
+                guest=False,
+                child=False,
+                speaker=sp,
+                turn_source="wake",
+                playing=False,
+            )]
+            assert "remember" in "".join(out).lower()
+            assert core._memory_policy is not None and core._log_memory is not None
+            core._memory_policy.flush()
+            assert "green tea" in core._log_memory.profile(Viewer(acct, local=True))
+            assert "green tea" not in core._log_memory.profile(Viewer("robin", local=True))
+            assert "green tea" not in core._log_memory.profile(Viewer("Robin", local=True))
+        finally:
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+def test_round4_ceiling_picker_ignores_introduced_claiming_configured_account(tmp_path: Path) -> None:
+    """CeilingPicker ignores an introduced voice whose stored account matches a configured or unknown account."""
+    profiles = tmp_path / "voices.npz"
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [ALEX])
+    store.enroll("robin", Role.CHILD, [ROBIN])
+    store.mark_introduced("robin", by="alex", day="2026-12-31", at=1.0, account="k-alex")
+    store.save(profiles)
+
+    people = People(profiles, "campplus", {"alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0)
+    saved = SavedVoices(
+        profiles, {"alex": "k-alex"}, "k-someone",
+        lambda s, a: VoicePicker(_embed, s, a, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+    )
+    cp = CeilingPicker(
+        saved, people, private=False, unknown_ceiling=Tier.RESTRICTED,
+        turn_source=lambda: TurnSource.WAKE,
+    )
+
+    async def run() -> None:
+        # Robin's forged introduced entry claiming configured adult account k-alex must be ignored by CeilingPicker.
+        assert await cp.pick(_pcm(ALEX)) == "k-alex"
+        assert "robin" not in cp._introduced
+        assert cp.ceiling is Tier.ADULT
+        # And when Robin speaks, SavedVoices also refuses to map Robin to k-alex.
+        picked = await cp.pick(_pcm(ROBIN))
+        assert picked == "k-someone"
+        assert cp.ceiling is Tier.RESTRICTED
+
+    asyncio.run(run())
+
+
+def test_round4_marked_moment_saved_under_account_not_name(tmp_path: Path) -> None:
+    """Real turn and mark turn save both RecentTurn and marked moment file under the unique account id, not plain name."""
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {"k-alex": {"person": "Alex", "ceiling": "adult"}},
+        }],
+    }
+    cfg = parse_config(raw)
+
+    class _PlainLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: Any, *, cancel: Any = None, **_: Any) -> Any:
+            yield ("text", "Here is an answer.")
+
+    core = HouseholdBrain(cfg)
+    core._local_llm = _PlainLLM()  # type: ignore[assignment]
+    core._hosted_llm = None
+    dev = Device(device_id="kitchen-sat", gateway=True)
+    acct = "voice-robin-11111111"
+    sent: list[Any] = []
+
+    class _Conn:
+        room = "kitchen"
+        in_house = True
+        satellite_kind = "room_speaker"
+        smoke = False
+        busy = False
+
+        def __init__(self) -> None:
+            self.caps: dict[str, Any] = {}
+
+        async def send_msg(self, msg: Any) -> None:
+            sent.append(msg)
+
+        async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+            sent.append(("error", code, message, turn_id))
+
+    conn = _Conn()
+    sp = m.TurnSpeaker(account=acct, voice=m.SpeakerVoice(how="voice", alike=True))
+
+    async def run() -> None:
+        try:
+            await core.on_connect(dev, conn)
+            await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct, method="voice", score=0.9))
+            await core.on_turn_start(dev, conn, "t1", sp)
+            async for _ in core.reply(conn=conn, device=dev, turn_id="t1", text="What is the weather?", mode="normal", guest=False, child=False, speaker=sp, turn_source="wake", playing=False):
+                pass
+            await core.on_turn_start(dev, conn, "t2", sp)
+            async for _ in core.reply(conn=conn, device=dev, turn_id="t2", text="that was wrong", mode="normal", guest=False, child=False, speaker=sp, turn_source="wake", playing=False):
+                pass
+
+            moments_dir = tmp_path / "state" / "marked-moments"
+            files = sorted(moments_dir.glob("*.json"))
+            assert len(files) == 1
+            saved_moment = json.loads(files[0].read_text(encoding="utf-8"))
+            assert saved_moment["person"] == acct
+            assert saved_moment["person"].lower() != "robin"
+            assert core._marked_moments.count_today(acct) == 1
+            assert core._marked_moments.count_today("robin") == 0
+            assert core._marked_moments.count_today("Robin") == 0
+
+            # SpeakerRemove from an identified adult clears the marked moment stored under acct.
+            alex_conn = _Conn()
+            await core.on_speaker_message(dev, alex_conn, m.SpeakerIdentify(account="k-alex", method="voice", score=0.9))
+            await core.on_speaker_message(dev, alex_conn, m.SpeakerRemove(account=acct))
+            assert sent[-1] == m.SpeakerRemoved(account=acct, removed=True, reason="removed")
+            assert list(moments_dir.glob("*.json")) == []
+        finally:
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+def test_round4_smoke_connection_refused_even_when_state_populated(tmp_path: Path) -> None:
+    """The state.smoke check itself refuses speaker.remove even if delivery_account and sure_who were somehow populated."""
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {"k-alex": {"person": "Alex", "ceiling": "adult"}},
+        }],
+    }
+    cfg = parse_config(raw)
+    core = HouseholdBrain(cfg)
+    dev = Device(device_id="kitchen-sat", gateway=True)
+    acct = "voice-robin-11111111"
+    sent: list[Any] = []
+
+    class _Conn:
+        room = "kitchen"
+
+        async def send_msg(self, msg: Any) -> None:
+            sent.append(msg)
+
+        async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+            sent.append(("error", code, message, turn_id))
+
+    async def run() -> None:
+        try:
+            assert core._memory_policy is not None and core._log_memory is not None
+            core._memory_policy.append(Event(session_id="s1", said_by=acct, kind="remember", text="keep this note"))
+            core._memory_policy.flush()
+
+            smoke_conn = _Conn()
+            await core.on_speaker_message(dev, smoke_conn, m.SpeakerIdentify(account="k-alex", method="voice", score=0.9))
+            smoke_state = core._conn_state(dev, smoke_conn)
+            smoke_state.smoke = True
+            # Populate delivery_account and sure_who so only the state.smoke guard stops removal.
+            assert smoke_state.delivery_account == "k-alex" and smoke_state.sure_who is True
+
+            await core.on_speaker_message(dev, smoke_conn, m.SpeakerRemove(account=acct))
+            assert sent[-1] == m.SpeakerRemoved(account=acct, removed=False, reason="refused")
+            assert "keep this note" in core._log_memory.profile(Viewer(acct, local=True))
+        finally:
+            await core.shutdown()
+
+    asyncio.run(run())
 

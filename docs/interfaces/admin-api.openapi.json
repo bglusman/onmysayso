@@ -4777,6 +4777,34 @@
              },
              "maxItems": 1000
             },
+            "pending_clear": {
+             "type": "array",
+             "items": {
+              "type": "object",
+              "properties": {
+               "satellite": {
+                "type": "string"
+               },
+               "account": {
+                "type": "string"
+               },
+               "reason": {
+                "type": "string"
+               },
+               "says": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "satellite",
+               "account",
+               "reason",
+               "says"
+              ],
+              "additionalProperties": false
+             },
+             "maxItems": 1000
+            },
             "voices_known": {
              "type": "boolean"
             },
@@ -4788,6 +4816,7 @@
            "required": [
             "people",
             "unknown",
+            "pending_clear",
             "voices_known",
             "own_rule"
            ],

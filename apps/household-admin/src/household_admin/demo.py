@@ -287,6 +287,9 @@ class DemoLive:
     def introduced_voices(self) -> dict[str, dict[str, dict[str, Any]]]:
         return {}
 
+    def pending_clear(self) -> list[dict[str, str]]:
+        return []
+
     def close_voices(self) -> dict[str, dict[str, list[str]]]:
         return {}
 

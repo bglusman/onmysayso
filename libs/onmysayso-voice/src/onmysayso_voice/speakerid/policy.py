@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import fcntl
+import json
 import os
 import secrets
 import tempfile
@@ -12,7 +13,7 @@ from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 import numpy as np
 
@@ -664,6 +665,84 @@ def changing(path: Path) -> Generator[ProfileStore]:
         store = ProfileStore.load(p) if p.exists() else ProfileStore()
         yield store
         store.save(p)
+
+
+PENDING_CLEAR_REASONS = frozenset({"pending", "unsupported_store", "core_down", "refused", "no_forget_method"})
+
+
+def pending_clear_path(path: Path) -> Path:
+    """Sidecar file beside ``path`` listing only voice-introduced account names still to clear on the core."""
+    p = assert_outside_git(path)
+    if p.suffix != ".npz":
+        p = p.with_name(p.name + ".npz")
+    return p.with_name(p.name + ".to-clear.json")
+
+
+def _write_pending_clear_locked(sidecar: Path, entries: dict[str, str]) -> None:
+    if not entries:
+        sidecar.unlink(missing_ok=True)
+        return
+    cleaned = {k.strip().lower(): (v if v in PENDING_CLEAR_REASONS else "pending") for k, v in sorted(entries.items()) if k.strip()}
+    if not cleaned:
+        sidecar.unlink(missing_ok=True)
+        return
+    fd, tmp = tempfile.mkstemp(dir=sidecar.parent, prefix=f".{sidecar.stem}-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cleaned, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, sidecar)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _read_pending_clear(sidecar: Path) -> dict[str, str]:
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k.strip().lower(): (v if isinstance(v, str) and v in PENDING_CLEAR_REASONS else "pending")
+        for k, v in cast("dict[object, object]", raw).items()
+        if isinstance(k, str) and k.strip()
+    }
+
+
+def load_pending_clear(path: Path) -> dict[str, str]:
+    """Return ``{account: reason}`` entries waiting to be cleared on the core (empty when none or missing)."""
+    return _read_pending_clear(pending_clear_path(path))
+
+
+def record_pending_clear(path: Path, account: str, reason: str = "pending") -> None:
+    """Add or update ``account`` in the still-to-clear sidecar beside ``path`` (account name and status only)."""
+    acct = account.strip().lower()
+    if not acct:
+        return
+    sidecar = pending_clear_path(path)
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    status = reason if reason in PENDING_CLEAR_REASONS else "pending"
+    with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = _read_pending_clear(sidecar)
+        entries[acct] = status
+        _write_pending_clear_locked(sidecar, entries)
+
+
+def remove_pending_clear(path: Path, account: str) -> None:
+    """Remove ``account`` from the still-to-clear sidecar beside ``path`` (unlinks the file when empty)."""
+    acct = account.strip().lower()
+    sidecar = pending_clear_path(path)
+    if not acct or not sidecar.exists():
+        return
+    with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = _read_pending_clear(sidecar)
+        if entries.pop(acct, None) is not None:
+            _write_pending_clear_locked(sidecar, entries)
 
 
 def decide(scores: dict[str, float], roles: dict[str, Role], seconds: float, policy: Policy) -> Decision:

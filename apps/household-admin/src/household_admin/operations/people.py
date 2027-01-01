@@ -24,6 +24,7 @@ _PERSON = thing({
     "style": STR, "ask_first": flag(), "remember": flag(), "words": listing(STR), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
     "voice_introduced": flag()})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
+_PENDING_CLEAR = thing({"satellite": STR, "account": STR, "reason": STR, "says": STR})
 
 # One sentence for each kind of thing people ask for: what it needs, and what happens when the answer is no.
 ASKS: tuple[tuple[str, str, str, str], ...] = (  # sentence, skill it belongs to ("" = plain talk), right, the answer when it may
@@ -77,7 +78,7 @@ def _close_to(ctx: Context) -> dict[str, list[str]]:
 
 
 @registry.read("people.list", "Lists the people of the household: what each counts as, may do and prefers, and whose voice is saved.",
-               gives=thing({"people": listing(_PERSON), "unknown": listing(thing({"satellite": STR, "name": STR, "may": STR, "rights": listing(STR), "depends": listing(STR)})), "voices_known": flag(), "own_rule": flag("a script of the household decides who may do what")}))
+               gives=thing({"people": listing(_PERSON), "unknown": listing(thing({"satellite": STR, "name": STR, "may": STR, "rights": listing(STR), "depends": listing(STR)})), "pending_clear": listing(_PENDING_CLEAR), "voices_known": flag(), "own_rule": flag("a script of the household decides who may do what")}))
 def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     cfg, draft = ctx.ws.config(), ctx.ws.current().draft
     by_name: dict[str, list[Speaker]] = {}
@@ -151,7 +152,11 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             says = allowed(cfg, rules, s)
             unknown.append({"satellite": s.device, "name": satellite_name(draft.labels, s.device), "may": s.limit or "adult" if s.ceiling != "unknown" else "restricted",
                             "rights": [CAPS[c][0] for c in CAPS if says[c] == "yes"], "depends": [CAPS[c][0] for c in CAPS if says[c] == "depends"]})
-    return {"people": rows, "unknown": unknown, "voices_known": bool(known), "own_rule": has_own_rule(cfg)}
+    pending_clear = [
+        {**item, "satellite": satellite_name(draft.labels, item["satellite"])}
+        for item in ctx.live.pending_clear()
+    ]
+    return {"people": rows, "unknown": unknown, "pending_clear": pending_clear, "voices_known": bool(known), "own_rule": has_own_rule(cfg)}
 
 
 @registry.read("people.compare", "Shows what the same sentence gets from everybody: the answer depends on who asks.",
@@ -307,7 +312,7 @@ def remove(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
 @registry.act("people.forget_voice", "Deletes the saved voice of somebody at one satellite.", takes={"satellite": SATELLITE, "voice": text(longest=60)}, needs=("satellite", "voice"),
               gives=thing({"forgotten": STR}), destructive=True, restart=Restart.SATELLITE,
               asks="Delete this voice?",
-              confirm="For a configured person, only the saved voice at this satellite is deleted; memories, marked moments, alarms, and reminders on the core are not removed. For a voice-introduced person, their voice and account stay recorded until the core confirms removing their memories (say \u201cforget <name>\u201d to the assistant).")
+              confirm="Deletes the saved voice at this satellite right away. Memories, marked moments, alarms, reminders, and open-connection histories on the core stay until the core clears them. For a voice-introduced person, only the account name is kept in the still-to-clear list beside the voice file so the assistant can retry clearing it on the core (forgotten memories are hidden from use, not erased from the memory file).")
 def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     name = say_satellite(ctx.ws.current().draft, args["satellite"])
     ctx.live.forget_voice(args["satellite"], args["voice"])

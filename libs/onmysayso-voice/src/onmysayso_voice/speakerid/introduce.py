@@ -42,8 +42,12 @@ from onmysayso_voice.speakerid.policy import (
     compare_for_check,
     cosine,
     format_kind_choices,
+    load_pending_clear,
     parse_role_word,
+    pending_clear_path,
     protections_for,
+    record_pending_clear,
+    remove_pending_clear,
     unclear_pair,
     with_article,
 )
@@ -56,6 +60,7 @@ EXPIRES_S = 150.0  # an introduction nobody goes on with is dropped
 CONFIRM_S = 30.0  # and the question whether a voice is to be deleted or changed
 CHANGE_KIND_S = 30.0  # default window for the introducer to change a newly introduced person's kind by voice
 DEFAULT_MAX_NEW_PER_DAY = 3  # default daily limit on brand-new names added by voice
+RETRY_CLEAR_S = 60.0  # minimum gap between background retries of pending core clears
 OTHER_MAX = 0.35  # a yes that sounds this much like the introducer, or anybody else known, is not the new person's
 SAME_VOICE_MIN = 0.25  # an answer less like the earlier ones than this is somebody else's
 APART_MIN = 0.1  # how much more a new voice must be like itself than like anybody known
@@ -401,6 +406,8 @@ class Introductions:
         self._channel = channel
         self._practice: dict[str, _Practice] = {}
         self._learning: asyncio.Task[None] | None = None
+        self._retry_clear_task: asyncio.Task[None] | None = None
+        self._retry_clear_at: float | None = None
         self._in_flight_learn: dict[str, _InFlightLearn] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._saved_names: set[str] = set()
@@ -890,6 +897,8 @@ class Introductions:
             self._outcome_blocked = meeting_restricted or unrecognized or self._only_said
             unsure = meeting_restricted or unrecognized or (self.known_by.how == "session" and not self.known_by.nearest)
             taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
+            if forward:
+                self._maybe_retry_pending_clear(None if unsure else taken)
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),
                                       history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult,
                                       consent_voice=consent_voice, consent_certain=consent_certain, too_short=raw_too_short,
@@ -1982,42 +1991,105 @@ class Introductions:
         self._voices.refresh()
         return None
 
+    def _maybe_retry_pending_clear(self, voice: str | None) -> None:
+        if voice is None or not self._voices.certain or not self._adult(voice) or self._introduced_adult_blocked(voice):
+            return
+        if self._retry_clear_task is not None and not self._retry_clear_task.done():
+            return
+        now = self._clock()
+        if self._retry_clear_at is not None and now < self._retry_clear_at:
+            return
+        if not callable(getattr(self._brain, "forget_voice_account", None)):
+            return
+        if not pending_clear_path(self._profiles).exists():
+            return
+        asker_account = self._account_for_name(voice)
+        if not asker_account:
+            return
+        self._retry_clear_at = now + RETRY_CLEAR_S
+        self._retry_clear_task = asyncio.create_task(self._retry_pending_clear(asker_account=asker_account))
+
+    async def _retry_pending_clear(self, *, asker_account: str) -> None:
+        forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
+        if not callable(forgetter):
+            return
+        try:
+            pending = load_pending_clear(self._profiles)
+        except ValueError:
+            return
+        for acct in pending:
+            try:
+                res: Any = forgetter(acct, by=asker_account)
+                removed, reason = await res if inspect.isawaitable(res) else res
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not retry clearing pending account: %s", type(e).__name__)
+                record_pending_clear(self._profiles, acct, "core_down")
+                return
+            if removed:
+                remove_pending_clear(self._profiles, acct)
+            elif reason == "unsupported_store":
+                record_pending_clear(self._profiles, acct, "unsupported_store")
+            elif reason == "refused":
+                record_pending_clear(self._profiles, acct, "refused")
+            else:
+                record_pending_clear(self._profiles, acct, "core_down")
+                return
+
     async def _forget_with_memory(self, name: str, *, asker_account: str | None = None) -> str:
         meta = self._voices.store.introduced.get(name)
         if meta is None:
             return self._forget(name)
+        acct = meta.account
         title = name.title()
+        record_pending_clear(self._profiles, acct, "pending")
+        base = self._forget(name)
         forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
         if not callable(forgetter):
+            record_pending_clear(self._profiles, acct, "no_forget_method")
             return (
-                f"I kept {title}'s voice and account because I can't ask the core to remove "
-                f"what I remembered from {title} yet."
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because this connection cannot ask the core to clear them. Only the account name is kept to retry later and "
+                f"shown on the admin page until cleared."
             )
         try:
-            res: Any = forgetter(meta.account, by=asker_account)
+            res: Any = forgetter(acct, by=asker_account)
             removed, reason = await res if inspect.isawaitable(res) else res
         except Exception as e:  # noqa: BLE001
             log.warning("could not ask core to forget memories for %s: %s", name, type(e).__name__)
+            record_pending_clear(self._profiles, acct, "core_down")
             return (
-                f"I kept {title}'s voice and account because I couldn't reach the core to remove "
-                f"what I remembered from {title}. Try again when the core is reachable."
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because I couldn't reach the core right now. Only the account name is kept to retry when the core is reachable "
+                f"again, and it is shown on the admin page until cleared."
             )
         if not removed:
             if reason == "unsupported_store":
+                record_pending_clear(self._profiles, acct, "unsupported_store")
                 return (
-                    f"I kept {title}'s voice and account because this memory store cannot safely clear "
-                    f"what I remembered from {title}. Remove it on the core first."
+                    f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                    f"because this memory store cannot clear them. Only the account name is kept in the still-to-clear list shown "
+                    f"on the admin page."
                 )
             if reason == "refused":
-                return f"I kept {title}'s voice and account because the core didn't allow this removal."
+                record_pending_clear(self._profiles, acct, "refused")
+                return (
+                    f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                    f"because the core didn't allow clearing them right now. Only the account name is kept to retry later, and it "
+                    f"is shown on the admin page until cleared."
+                )
+            record_pending_clear(self._profiles, acct, "core_down")
             return (
-                f"I kept {title}'s voice and account because I couldn't reach the core to remove "
-                f"what I remembered from {title}. Try again when the core is reachable."
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because I couldn't reach the core right now. Only the account name is kept to retry when the core is reachable "
+                f"again, and it is shown on the admin page until cleared."
             )
-        base = self._forget(name)
+        remove_pending_clear(self._profiles, acct)
         if reason == "no_memories":
-            return f"{base} I had no saved memories, marked moments, alarms, or reminders for {title}."
-        return f"{base} I also removed what I remembered from {title}, including any marked moments, alarms, and reminders."
+            return f"{base} The core had no saved memories, marked moments, alarms, or reminders for {title}."
+        return (
+            f"{base} On the core, I had {title}'s memories hidden from use (they are not erased from the memory file), "
+            f"and any marked moments, alarms, reminders, and open-connection histories deleted."
+        )
 
     def _forget(self, name: str) -> str:
         with changing(self._profiles) as store:

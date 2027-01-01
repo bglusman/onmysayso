@@ -27,7 +27,7 @@ from onmysayso_tools.about import abouts
 from onmysayso_tools.ha import HaClient, HaError
 from onmysayso_tools.home import LOCK_DOMAINS
 from onmysayso_tools.skill_spec import Skill
-from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map, load_pending_clear, record_pending_clear
 
 from household_admin.core import LOCAL_SCENES_DIR, MARKED_MOMENTS_DIR, REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.files import read_json
@@ -87,6 +87,7 @@ class Live(Protocol):
     def beat(self) -> str: ...
     def voices(self) -> dict[str, list[str]]: ...
     def introduced_voices(self) -> dict[str, dict[str, dict[str, Any]]]: ...
+    def pending_clear(self) -> list[dict[str, str]]: ...
     def close_voices(self) -> dict[str, dict[str, list[str]]]: ...
     def forget_voice(self, device_id: str, voice: str) -> None: ...
     def more_skills(self) -> tuple[Skill, ...]: ...
@@ -203,22 +204,42 @@ class RealLive:
                 continue
         return out
 
+    def pending_clear(self) -> list[dict[str, str]]:
+        """Voice-introduced accounts whose voice print was deleted but whose core records still need clearing."""
+        says = {
+            "unsupported_store": "This memory store cannot clear this account's records. Only the account name is kept here until a store that can clear it is used.",
+            "core_down": "The core could not be reached. Only the account name is kept here and will be retried when the core is reachable again.",
+            "refused": "The core did not allow clearing this account. Only the account name is kept here and will be retried when an authorized adult speaks.",
+            "no_forget_method": "This satellite connection cannot ask the core to clear this account. Only the account name is kept here until it can.",
+            "pending": "Waiting to clear this account's records on the core. Only the account name is kept here and will be retried when the core is reachable.",
+        }
+        seen: set[tuple[Path, str]] = set()
+        out: list[dict[str, str]] = []
+        for device_id in self._ws.current().draft.satellites:
+            if (file := self._voice_file(device_id)) is None:
+                continue
+            try:
+                resolved = file.resolve()
+                entries = load_pending_clear(file)
+            except (OSError, ValueError):
+                continue
+            for acct, reason in sorted(entries.items()):
+                if (resolved, acct) in seen:
+                    continue
+                seen.add((resolved, acct))
+                out.append({"satellite": device_id, "account": acct, "reason": reason, "says": says.get(reason, says["pending"])})
+        return out
+
     def forget_voice(self, device_id: str, voice: str) -> None:
         file = self._voice_file(device_id)
         if file is None:
             raise Refused("The voices of this satellite are kept on its own computer.", code="not_here",
-                          hint=f"Say \u201cforget {voice}\u201d to it, or use the command `forget` there.")
+                          hint=f"Ask a known adult to say \u201cforget {voice}\u201d to it.")
         with changing(file) as store:
             if voice not in store.roles:
                 raise not_found("saved voice of that name")
             if voice in store.introduced:
-                acct = store.introduced[voice].account
-                raise Refused(
-                    f"{voice.title()} was introduced by voice, and this page cannot ask the core to remove their memories yet, "
-                    f"so their voice and account ({acct}) stay recorded here.",
-                    code="core_confirm_needed",
-                    hint=f"Ask a known adult to say \u201cforget {voice}\u201d to the assistant so the core confirms removing their memories, marked moments, alarms, reminders, and open-connection histories.",
-                )
+                record_pending_clear(file, store.introduced[voice].account, "pending")
             store.forget(voice)
 
     def more_skills(self) -> tuple[Skill, ...]:
