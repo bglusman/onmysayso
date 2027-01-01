@@ -9,7 +9,7 @@ from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from onmysayso_voice.stt_hints import clean_words
 
 from household_admin.access import GUEST, UNKNOWN, Speaker, allowed, dispatcher, has_own_rule, possible, speakers, tools_for, turn, with_memory
-from household_admin.core import caps_for
+from household_admin.core import caps_for, newcomer_kind
 from household_admin.engine import Context
 from household_admin.operations import registry
 from household_admin.operations.common import NAME, PERSON, ROLE, SATELLITE, STR, accounts_of, gateway, is_on, say_satellite, section, slug
@@ -134,7 +134,8 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     for display, info in sorted(intro_people.items()):
         role = max(info["roles"], key=lambda r: ("unknown", "child", "guest", "teen", "household", "adult").index(r))
         grant = cfg.gateway.attested_adult_caps
-        setting_caps = caps_for(grant, role) & ~HIGH_HARM
+        counts_as = newcomer_kind(role, cfg.gateway.voice_newcomer_default_kind)  # as the core does
+        setting_caps = caps_for(grant, counts_as) & ~HIGH_HARM
         # Evaluate effective rights through the core's policy path (including household scripts).
         # The satellite attests the voice-introduced person's saved role; high-harm rights are never granted.
         said: dict[str, dict[str, str]] = {}
@@ -146,8 +147,9 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             if dev is not None and dev.gateway and not cfg.gateway.allow_voice_newcomers:
                 said[dev_id] = allowed(cfg, rules, None)
             elif dev is not None and dev.gateway:
-                eff_caps = caps_for(grant, stored_role) & ~HIGH_HARM
-                sp = Speaker(display, dev_id, stored_role, eff_caps, display.lower(), limit=None, known=True)
+                kind = newcomer_kind(stored_role, cfg.gateway.voice_newcomer_default_kind)
+                eff_caps = caps_for(grant, kind) & ~HIGH_HARM
+                sp = Speaker(display, dev_id, kind, eff_caps, display.lower(), limit=None, known=True)
                 said[dev_id] = allowed(cfg, rules, sp)
             else:
                 said[dev_id] = allowed(cfg, rules, None)
@@ -161,7 +163,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             "rights": [{
                 "right": c, "words": w, "note": note, "allowed": intro_answer(c) == "yes",
                 "answer": intro_answer(c), "setting": Cap[c] in setting_caps,
-                "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
+                "sensitive": c in SENSITIVE, "possible": possible(counts_as, Cap[c]) and c not in SENSITIVE,
                 "where": [w_row["name"] for w_row in info["where"] if said.get(w_row["satellite"], {}).get(c, "no") != "no"],
             } for c, (w, note) in CAPS.items()],
             "own_devices": [], "words": [], "style": "", "ask_first": False,
