@@ -24,8 +24,8 @@ _SAME = {"fifties": "50s", "sixties": "60s", "seventies": "70s", "eighties": "80
 _AROUND = frozenset("some any a an the of and for to me my few bit little something kind sort good nice best great play "
                     "music song songs track tracks tunes hits stuff mix playlist radio station".split())
 _CUE = re.compile(r"\b(?:some|something|music|songs|tracks|tunes|hits|playlist|radio|station)\b", re.I)
-# "My House", "Rock Me", "The Rock": with one of these in it, it may as well be the name of something.
-_MAY_BE_NAMED = frozenset("my me the a an".split())
+# "My House", "Rock Me", "The Rock", "Pop Song": with one of these in it, it may as well be the name of something.
+_MAY_BE_NAMED = frozenset("my me the a an song track".split())
 # "the song Jazz", "a song called Jazz", "the band Blues": a name was asked for, whatever it is also a word for.
 _TITLE_SAID = re.compile(r"\b(?:the|that) (?:song|track|album|single|artist|band|group)\b|"
                          r"\b(?:song|track|album|single|artist|band|group) (?:called|named|titled)\b", re.I)

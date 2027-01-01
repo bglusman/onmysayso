@@ -245,6 +245,11 @@ def _of_kind(style: str, name: str) -> bool:
     return set(kind_words(style)) <= set(kind_words(name))
 
 
+def _titled_so(name: str, query: str) -> bool:
+    """``name`` is these words, "the" and "my" included, beside a guest or an edition: "My House (Remastered)"."""
+    return words(re.sub(r"[(\[].*?[)\]]| [-\u2013\u2014] .*", " ", name)) == words(query)
+
+
 def _named_as_book(said: str, query: str) -> tuple[bool, bool]:
     """Whether the title itself was called an audiobook, or an ebook ("the audiobook Dune", "Dune as an e-book"). The word
     elsewhere in the sentence ("stop the audiobook and play jazz") says nothing about this title."""
@@ -489,9 +494,12 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
     def is_hinted(hit: _Hit) -> bool:
         return bool(hint_run) and hit.kind == "track" and hit.found.exact and not hit.other_version and _by_artist(hit, hint_run)
 
-    def backing(hit: _Hit) -> int:
+    def theirs_count(hit: _Hit) -> int:
         others = (o for o in hits if o is not hit and o.kind in ("track", "album"))
-        return min(_WELL_BACKED, sum(bool(o.by & hit.by) for o in others))
+        return sum(bool(o.by & hit.by) for o in others)
+
+    def backing(hit: _Hit) -> int:
+        return min(_WELL_BACKED, theirs_count(hit))
 
     def order(hit: _Hit) -> tuple[bool, bool, int, bool, int]:
         return hit.other_version and not asked_other, not is_hinted(hit), -backing(hit), hit.kind != "track", hit.rank
@@ -515,8 +523,8 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
 
             people = [h for h in hits if h.kind == "artist" and (source <= h.title or nearness(h) >= _ALIKE)]
             # Somebody called that comes before one whose name only contains it, unless that one is far better known.
-            most = max(map(backing, people), default=0)
-            people.sort(key=lambda h: (nearness(h) < _ALIKE or 2 * backing(h) < most, -backing(h), -nearness(h), h.rank))
+            most = max(map(theirs_count, people), default=0)
+            people.sort(key=lambda h: (nearness(h) < _ALIKE or 2 * theirs_count(h) < most, -backing(h), -nearness(h), h.rank))
             known = [h for h in people if backing(h)]  # an unknown artist called "Frozen" does not sing the songs of the film
             if known and not wanted & _ALBUM_WORDS:
                 return known[0].found
@@ -1595,7 +1603,8 @@ class MediaTool:
             try:
                 if doubtful and (titled_as := music_name(query)) is not None:
                     found = self.spotify.find(titled_as, mtype)
-                    if found is not None and found.exact and words(found.name) == words(query):
+                    if found is not None and (found.exact and words(found.name) == words(query)
+                                              or found.kind in ("track", "album") and _titled_so(found.name, query)):
                         style = ""
                     else:
                         found = None
@@ -1631,8 +1640,11 @@ class MediaTool:
                 if entry_id is None:
                     problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
                                       f"the {room} speaker is not a Music Assistant player")
-                elif doubtful and (found := self._ma_titled(entry_id, query, mtype)) is not None:
+                elif style and doubtful and (found := self._ma_titled(entry_id, query, mtype)) is not None:
                     style = ""
+                elif style and doubtful and self._ma_has_version(entry_id, query, mtype):  # offered, as any near title is
+                    style = ""
+                    found, nearest = self._ma_find(entry_id, _ma_name(query) or name, mtype, "")
                 elif style:
                     found, titled = self._ma_find_kind(entry_id, style, mtype)
                     if found is None and not (hits or ebook_hits):
@@ -1758,6 +1770,13 @@ class MediaTool:
         results = self.ha.music_assistant_search(entry_id, name, media_type=mtype, limit=10)
         same = {k: [i for i in v if words(str(i.get("name") or "")) == words(query)] for k, v in results.items()}
         return _ma_pick(same, query, mtype)
+
+    def _ma_has_version(self, entry_id: str, query: str, mtype: str | None) -> bool:
+        """A song or album of this title with a guest or an edition beside it."""
+        if (name := _ma_name(query)) is None:
+            return False
+        results = self.ha.music_assistant_search(entry_id, name, media_type=mtype, limit=10)
+        return any(h.kind in ("track", "album") and _titled_so(h.found.name, query) for h in _ma_hits(results, query, mtype))
 
     def _ma_find_kind(self, entry_id: str, style: str, mtype: str | None) -> tuple[Found | None, Found | None]:
         """A playlist or station of that kind; or, when there is none, a song or album of that very name, to ask about."""

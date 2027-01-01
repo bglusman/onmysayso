@@ -2757,3 +2757,50 @@ def test_plex_requests_are_not_taken_over_by_part_of_a_books_title() -> None:
     out = listen(plex, "salt road", "listen to salt road", may_send_out=True, room_hint="living room")
     assert not isinstance(out, ConfirmAsk) and shelf.started == []
     assert any(p.endswith("play_media") and "salt road" in d["media_content_id"] for p, d in ha.posts)
+
+
+# ------------------------------------------------------------------------------------------- titles that look like a kind
+
+
+@pytest.mark.parametrize("playlist", [True, False])
+@pytest.mark.parametrize("suffix", [" (feat. Vee)", " - Remastered 2011", " (Remastered)"])
+@pytest.mark.parametrize("title", ["My House", "The Rock", "Rock Me"])
+def test_a_version_of_the_title_is_offered_not_taken_for_a_kind(title: str, suffix: str, playlist: bool) -> None:
+    word = "house" if "House" in title else "rock"
+    results = {"tracks": [ma_hit(title + suffix, ("Quill Harbor",), uri="x://song")],
+               "playlists": [ma_hit(f"{word} evenings", uri="x://list")] if playlist else []}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    out = ask(t, title, f"play {title}")
+    assert isinstance(out, ConfirmAsk) and f"Did you mean {title + suffix}" in out
+    assert played(ha) == []
+    t.run(out.confirm[1], may_send_out=True)
+    assert played(ha) == ["x://song"]
+
+
+@pytest.mark.parametrize("suffix", [" (feat. Vee)", " - Remastered 2011", " (Remastered)"])
+def test_spotify_offers_a_version_of_the_title(suffix: str) -> None:
+    class OneSong:
+        def find(self, query: str, media_type: str | None = None) -> Found:
+            if media_type == "playlist":
+                return Found("playlist", "house evenings", "", ("spotify:playlist:1",), False)
+            return Found("track", "My House" + suffix, "Quill Harbor", ("spotify:track:1",), False)
+
+    sp = MediaTool(FakeHA(), cfg(music_backend="spotify"), spotify=OneSong())  # type: ignore[arg-type]
+    out = sp.run({"action": "play", "kind": "music", "query": "My House"}, said="play My House", may_send_out=True)
+    assert isinstance(out, ConfirmAsk) and "My House" + suffix in out
+
+
+@pytest.mark.parametrize("namesakes", [1, 2])
+def test_songs_by_a_name_go_to_the_artist_with_far_more_songs(namesakes: int) -> None:
+    artists = [{**ma_hit(n, uri=f"x://{n.split()[0]}"), "media_type": "artist", "artists": []} for n in ("Wren", "Tobias Wren")]
+    songs = [ma_hit(f"Song {i}", ("Tobias Wren",)) for i in range(6)] + [ma_hit(f"Demo {i}", ("Wren",)) for i in range(namesakes)]
+    t, ha = tool(AnswersHA(ma_catalog={"artists": artists, "tracks": songs}))
+    t.run({"action": "play", "query": "songs", "from": "Wren"})
+    assert played(ha) == ["x://Tobias"]
+
+
+def test_a_song_called_pop_song_plays_beside_a_pop_playlist() -> None:
+    results = {"tracks": [ma_hit("Pop Song", ("Quill Harbor",), uri="x://song")], "playlists": [ma_hit("pop now", uri="x://list")]}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    ask(t, "Pop Song", "play Pop Song")
+    assert played(ha) == ["x://song"]
