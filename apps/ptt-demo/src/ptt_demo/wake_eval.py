@@ -45,7 +45,10 @@ def _load(p: Path) -> np.ndarray:
 def gen() -> None:
     import soundfile as sf
     import soxr
-    from kokoro_onnx import Kokoro  # pyright: ignore[reportMissingImports] - optional eval-only dependency
+    try:
+        from kokoro_onnx import Kokoro  # pyright: ignore[reportMissingImports] - optional eval-only dependency
+    except ImportError as exc:
+        raise ImportError("kokoro-onnx is required for wake_eval.gen; install it separately") from exc
     v = HA / "vendor" / "kokoro-onnx"
     k = Kokoro(str(v / "kokoro-v1.0.onnx"), str(v / "voices-v1.0.bin"))
     for kind, texts in (("pos", WAKE_TEXT), ("near", NEAR_TEXT)):
