@@ -183,7 +183,7 @@ if [ "$impacted" -eq 1 ]; then
   impacted_args=()
   [ -n "$base" ] && impacted_args+=(--base "$base")
   [ -n "$budget" ] && impacted_args+=(--budget "$budget")
-  [ "$pytest_jobs" != "auto" ] && impacted_args+=(--jobs "$pytest_jobs")
+  impacted_args+=(--jobs "$pytest_jobs")
   step "impacted tests" uv run python -m checks.impacted ${impacted_args[@]+"${impacted_args[@]}"}
 fi
 current=""

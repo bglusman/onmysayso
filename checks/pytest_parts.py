@@ -14,13 +14,15 @@ Only uses the Python standard library so the closing CI job can verify counts an
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
 import math
 import os
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -125,7 +127,7 @@ def pytest_runtest_logreport(report) -> None:
         if hasattr(report, "wasxfail"):
             if prev != "failed":
                 _STATE["outcomes"][nid] = "xpassed"
-        elif prev is None:
+        elif prev in (None, "setup_only"):
             _STATE["outcomes"][nid] = "passed"
     elif report.when == "setup" and report.outcome == "passed" and prev is None:
         _STATE["outcomes"][nid] = "setup_only"
@@ -212,6 +214,8 @@ def _uses_xdist(pytest_args: Sequence[str]) -> bool:
     i = 0
     while i < len(pytest_args):
         arg = pytest_args[i]
+        if arg == "--":
+            break
         val: str | None = None
         if arg in ("-n", "--numprocesses") and i + 1 < len(pytest_args):
             val = pytest_args[i + 1]
@@ -232,6 +236,9 @@ def _strip_xdist_args(pytest_args: Sequence[str]) -> list[str]:
     i = 0
     while i < len(pytest_args):
         arg = pytest_args[i]
+        if arg == "--":
+            out.extend(pytest_args[i:])
+            break
         if arg in ("-n", "--numprocesses", "--dist"):
             i += 2
             continue
@@ -243,41 +250,39 @@ def _strip_xdist_args(pytest_args: Sequence[str]) -> list[str]:
     return out
 
 
-def _find_serial_marker_files(targets: Sequence[str], root: Path) -> list[str]:
-    """Fast scan for test files under ``targets`` (or pyproject ``testpaths``) mentioning ``mark.serial``."""
-    roots: list[Path] = []
-    if targets:
-        for t in targets:
-            if not t.startswith("-"):
-                p = root / t
-                if p.exists():
-                    roots.append(p)
-    if not roots:
-        pp = root / "pyproject.toml"
-        if pp.is_file():
-            data = tomllib.loads(pp.read_text(encoding="utf-8"))
-            for tp in data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths", ()):
-                p = root / tp
-                if p.exists():
-                    roots.append(p)
-    found: list[str] = []
-    seen: set[Path] = set()
-    for base in roots:
-        candidates = [base] if base.is_file() else sorted(base.rglob("test_*.py"))
-        for path in candidates:
-            if path in seen or ".venv" in path.parts:
-                continue
-            seen.add(path)
-            try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if "mark.serial" in text:
-                try:
-                    found.append(path.resolve().relative_to(root.resolve()).as_posix())
-                except ValueError:
-                    found.append(path.as_posix())
-    return sorted(found)
+def _serial_args(pytest_args: Sequence[str]) -> list[str]:
+    """Force a single-process pytest run even when PYTEST_ADDOPTS enables xdist."""
+    return ["-n", "0", *_strip_xdist_args(pytest_args)]
+
+
+def _extract_marker_expr(pytest_args: Sequence[str]) -> tuple[list[str], str | None]:
+    """Remove ``-m`` options (pytest keeps the last one) and return ``(rest, expr)``."""
+    rest: list[str] = []
+    expr: str | None = None
+    i = 0
+    while i < len(pytest_args):
+        arg = pytest_args[i]
+        if arg == "--":
+            rest.extend(pytest_args[i:])
+            break
+        if arg == "-m" and i + 1 < len(pytest_args):
+            expr = pytest_args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("-m") and len(arg) > 2:
+            expr = arg[2:].lstrip("=")
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    return rest, expr
+
+
+def _with_marker_filter(pytest_args: Sequence[str], marker: str) -> list[str]:
+    """Combine any caller ``-m`` expression with ``marker`` instead of passing competing ``-m`` flags."""
+    rest, user_expr = _extract_marker_expr(pytest_args)
+    combined = f"({user_expr}) and ({marker})" if user_expr else marker
+    return ["-m", combined, *rest]
 
 
 def load_timings(path: Path = TIMINGS_PATH) -> dict[str, float]:
@@ -357,7 +362,7 @@ def collect_counts(
     root: Path = ROOT,
 ) -> tuple[int, dict[str, Any]]:
     """Run full pytest collection and write exact item counts by file to ``out_path``."""
-    args = ["--collect-only", "-q", "--no-header", "--color=no", *pytest_args]
+    args = ["--collect-only", "-q", "--no-header", "--color=no", *_serial_args(pytest_args)]
     rc = _run_with_plugin("collect", out_path, args, root=root)
     if rc != 0:
         return rc, {}
@@ -454,6 +459,7 @@ def run_part(
 
     serial_in_part = sorted(set(part_files) & set(full.get("serial_files", ())))
     if serial_in_part and _uses_xdist(pytest_args):
+        _, user_expr = _extract_marker_expr(pytest_args)
         by_file_serial = full.get("by_file_serial", {})
         non_serial_count = sum(full["by_file"][f] - by_file_serial.get(f, 0) for f in part_files)
         reports: list[dict[str, Any]] = []
@@ -461,21 +467,25 @@ def run_part(
         with tempfile.TemporaryDirectory(prefix="pytest-parts-split-") as tmp:
             if non_serial_count > 0:
                 par_out = Path(tmp) / "par.json"
-                rc_par = _run_with_plugin("run", par_out, [*pytest_args, "-m", "not serial", *part_files], root=root, part_name=name)
-                if rc_par != 0:
+                par_args = _with_marker_filter(pytest_args, "not serial")
+                rc_par = _run_with_plugin("run", par_out, [*par_args, *part_files], root=root, part_name=name)
+                if rc_par != 0 and not (user_expr and rc_par == 5):
                     rc_final = rc_par
                 if par_out.is_file():
                     reports.append(json.loads(par_out.read_text(encoding="utf-8")))
             ser_out = Path(tmp) / "ser.json"
             print(f"== pytest part {name} (serial): {len(serial_in_part)} files", flush=True)
-            rc_ser = _run_with_plugin(
-                "run", ser_out, [*_strip_xdist_args(pytest_args), "-m", "serial", *serial_in_part], root=root, part_name=name
-            )
-            if rc_ser != 0 and rc_final == 0:
+            ser_args = _with_marker_filter(_serial_args(pytest_args), "serial")
+            rc_ser = _run_with_plugin("run", ser_out, [*ser_args, *serial_in_part], root=root, part_name=name)
+            if rc_ser != 0 and not (user_expr and rc_ser == 5) and rc_final == 0:
                 rc_final = rc_ser
             if ser_out.is_file():
                 reports.append(json.loads(ser_out.read_text(encoding="utf-8")))
+        if user_expr and rc_final == 0 and sum(int(r.get("collected", 0)) for r in reports) == 0:
+            rc_final = 5
         merged = merge_part_reports(name, reports)
+        if user_expr:
+            merged["exitstatus"] = rc_final
         if counts_out is not None:
             counts_out.parent.mkdir(parents=True, exist_ok=True)
             counts_out.write_text(json.dumps(merged, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -497,12 +507,8 @@ def run_suite(
     parsed = parse_jobs(str(jobs))
     env = _child_env()
     if parsed == 1:
-        return int(subprocess.run([sys.executable, "-m", "pytest", *pytest_args], cwd=root, env=env, check=False).returncode)
+        return int(subprocess.run([sys.executable, "-m", "pytest", *_serial_args(pytest_args)], cwd=root, env=env, check=False).returncode)
     args = xdist_args(parsed)
-    serial_candidates = _find_serial_marker_files(pytest_args, root)
-    if not serial_candidates:
-        return int(subprocess.run([sys.executable, "-m", "pytest", *args, *pytest_args], cwd=root, env=env, check=False).returncode)
-
     with tempfile.TemporaryDirectory(prefix="pytest-suite-collect-") as tmp:
         full_path = Path(tmp) / "full.json"
         rc, full = collect_counts(full_path, pytest_args, root=root)
@@ -515,20 +521,68 @@ def run_suite(
     non_serial_count = sum(v - by_file_serial.get(k, 0) for k, v in full.get("by_file", {}).items())
     rc_final = 0
     if non_serial_count > 0:
+        par_args = _with_marker_filter(pytest_args, "not serial")
         rc_par = int(
-            subprocess.run(
-                [sys.executable, "-m", "pytest", *args, "-m", "not serial", *pytest_args], cwd=root, env=env, check=False
-            ).returncode
+            subprocess.run([sys.executable, "-m", "pytest", *args, *par_args], cwd=root, env=env, check=False).returncode
         )
         if rc_par != 0:
             rc_final = rc_par
     print(f"== serial pass: {len(serial_files)} file(s)", flush=True)
-    rc_ser = int(
-        subprocess.run([sys.executable, "-m", "pytest", "-m", "serial", *pytest_args], cwd=root, env=env, check=False).returncode
-    )
+    ser_args = _with_marker_filter(_serial_args(pytest_args), "serial")
+    rc_ser = int(subprocess.run([sys.executable, "-m", "pytest", *ser_args], cwd=root, env=env, check=False).returncode)
     if rc_ser != 0 and rc_final == 0:
         rc_final = rc_ser
     return rc_final
+
+
+def _timings_lock_path(timings_path: Path) -> Path:
+    digest = hashlib.sha256(str(timings_path.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"onmysayso-pytest-timings-{digest}.lock"
+
+
+def _write_merged_timings(
+    timings_path: Path,
+    measured: Mapping[str, float],
+    *,
+    replace: bool,
+    root: Path,
+) -> int:
+    """Serialize read-merge-write with an exclusive file lock and replace ``timings_path`` atomically."""
+    timings_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _timings_lock_path(timings_path)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        merged: dict[str, float] = {}
+        if not replace and timings_path.is_file():
+            for k, v in load_timings(timings_path).items():
+                if (root / k).is_file():
+                    merged[k] = v
+        for k, v in measured.items():
+            merged[str(k)] = round(float(v), 2)
+        payload = json.dumps(dict(sorted(merged.items())), indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{timings_path.name}.", suffix=".tmp", dir=timings_path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_fh:
+                tmp_fh.write(payload)
+                tmp_fh.flush()
+                os.fsync(tmp_fh.fileno())
+            os.replace(tmp_name, timings_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+        return len(merged)
+
+
+def _read_timings_payload(out_path: Path) -> tuple[int, dict[str, float] | None]:
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    if data.get("exitstatus") != 0:
+        return int(data.get("exitstatus") or 1), None
+    measured = data.get("durations", {})
+    if not isinstance(measured, dict):
+        print("FAIL: timings plugin wrote invalid durations payload", file=sys.stderr)
+        return 1, None
+    return 0, {str(k): float(v) for k, v in measured.items()}
 
 
 def refresh_timings(
@@ -538,29 +592,60 @@ def refresh_timings(
     replace: bool = False,
     root: Path = ROOT,
 ) -> int:
-    """Measure per-file durations and update ``timings_path`` (only when pytest exits 0)."""
+    """Measure per-file durations and update ``timings_path`` (only when every pass exits 0)."""
+    measured: dict[str, float] = {}
     with tempfile.TemporaryDirectory(prefix="pytest-timings-") as tmp:
-        out_path = Path(tmp) / "timings.json"
-        rc = _run_with_plugin("timings", out_path, pytest_args, root=root)
-        if rc != 0:
-            return rc
-        data = json.loads(out_path.read_text(encoding="utf-8"))
-    if data.get("exitstatus") != 0:
-        return int(data.get("exitstatus") or 1)
-    measured = data.get("durations", {})
-    if not isinstance(measured, dict):
-        print("FAIL: timings plugin wrote invalid durations payload", file=sys.stderr)
-        return 1
-    merged: dict[str, float] = {}
-    if not replace and timings_path.is_file():
-        for k, v in load_timings(timings_path).items():
-            if (root / k).is_file():
-                merged[k] = v
-    for k, v in measured.items():
-        merged[str(k)] = round(float(v), 2)
-    timings_path.parent.mkdir(parents=True, exist_ok=True)
-    timings_path.write_text(json.dumps(dict(sorted(merged.items())), indent=2) + "\n", encoding="utf-8")
-    print(f"updated {len(measured)} file(s) ({len(merged)} total) -> {timings_path}")
+        tmp_path = Path(tmp)
+        if _uses_xdist(pytest_args):
+            rc, full = collect_counts(tmp_path / "full.json", pytest_args, root=root)
+            if rc != 0:
+                return rc
+            serial_files = full.get("serial_files", ())
+            if serial_files:
+                by_file_serial = full.get("by_file_serial", {})
+                non_serial_count = sum(v - by_file_serial.get(k, 0) for k, v in full.get("by_file", {}).items())
+                if non_serial_count > 0:
+                    par_out = tmp_path / "par.json"
+                    rc_par = _run_with_plugin("timings", par_out, _with_marker_filter(pytest_args, "not serial"), root=root)
+                    if rc_par != 0:
+                        return rc_par
+                    rc_p, par_dur = _read_timings_payload(par_out)
+                    if rc_p != 0 or par_dur is None:
+                        return rc_p
+                    for k, v in par_dur.items():
+                        measured[k] = round(measured.get(k, 0.0) + v, 2)
+                print(f"== serial timings pass: {len(serial_files)} file(s)", flush=True)
+                ser_out = tmp_path / "ser.json"
+                rc_ser = _run_with_plugin(
+                    "timings", ser_out, _with_marker_filter(_serial_args(pytest_args), "serial"), root=root
+                )
+                if rc_ser != 0:
+                    return rc_ser
+                rc_s, ser_dur = _read_timings_payload(ser_out)
+                if rc_s != 0 or ser_dur is None:
+                    return rc_s
+                for k, v in ser_dur.items():
+                    measured[k] = round(measured.get(k, 0.0) + v, 2)
+            else:
+                out_path = tmp_path / "timings.json"
+                rc = _run_with_plugin("timings", out_path, pytest_args, root=root)
+                if rc != 0:
+                    return rc
+                rc_d, single = _read_timings_payload(out_path)
+                if rc_d != 0 or single is None:
+                    return rc_d
+                measured = single
+        else:
+            out_path = tmp_path / "timings.json"
+            rc = _run_with_plugin("timings", out_path, _serial_args(pytest_args), root=root)
+            if rc != 0:
+                return rc
+            rc_d, single = _read_timings_payload(out_path)
+            if rc_d != 0 or single is None:
+                return rc_d
+            measured = single
+    total = _write_merged_timings(timings_path, measured, replace=replace, root=root)
+    print(f"updated {len(measured)} file(s) ({total} total) -> {timings_path}")
     return 0
 
 

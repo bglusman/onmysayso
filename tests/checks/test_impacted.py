@@ -247,10 +247,131 @@ def test_the_tests_of_the_core_get_a_process_of_their_own() -> None:
 
 def test_env_var_controls_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     base = _init_repo(tmp_path)
-    _write(tmp_path, "tests/test_a.py", "def test_a(): assert True\n")
+    pids_file = tmp_path / "pids.jsonl"
+    for name in ("a", "b"):
+        _write(
+            tmp_path,
+            f"tests/test_{name}.py",
+            "import json, os\n"
+            f"OUT = {str(pids_file)!r}\n"
+            f"def test_{name}():\n"
+            f"    with open(OUT, 'a') as f: f.write(json.dumps({{'t': '{name}', 'pid': os.getpid()}}) + '\\n')\n",
+        )
+
+    monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "2")
+    assert impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60"]) == 0
+    rows_par = [json.loads(line) for line in pids_file.read_text(encoding="utf-8").splitlines()]
+    assert len({r["pid"] for r in rows_par}) == 2
+
+    pids_file.unlink()
     monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "1")
     assert impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60"]) == 0
+    rows_ser = [json.loads(line) for line in pids_file.read_text(encoding="utf-8").splitlines()]
+    assert len({r["pid"] for r in rows_ser}) == 1
+
+    monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "1")
+    assert impacted._resolve_jobs("auto") is None
+    monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "invalid")
+    assert impacted._resolve_jobs("auto") is None
+
     monkeypatch.setenv("ONMYSAYSO_PYTEST_JOBS", "0")
     with pytest.raises(SystemExit) as exc:
         impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60"])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "-5"])
+def test_cli_rejects_non_positive_jobs(tmp_path: Path, bad: str) -> None:
+    base = _init_repo(tmp_path)
+    _write(tmp_path, "tests/test_a.py", "def test_a(): assert True\n")
+    with pytest.raises(ValueError):
+        impacted._resolve_jobs(int(bad))
+    with pytest.raises(SystemExit) as exc:
+        impacted.main(["--root", str(tmp_path), "--base", base, "--budget", "60", "--jobs", bad])
+    assert exc.value.code == 2
+
+
+def test_run_pytest_isolates_serial_tests(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\nmarkers = ["serial(reason): run alone"]\n',
+    )
+    log_file = tmp_path / "timeline.jsonl"
+    for name in ("p1", "p2"):
+        _write(
+            tmp_path,
+            f"tests/test_{name}.py",
+            "import json, os, time\n"
+            f"OUT = {str(log_file)!r}\n"
+            f"def test_{name}():\n"
+            "    s = time.monotonic()\n"
+            "    time.sleep(0.15)\n"
+            "    e = time.monotonic()\n"
+            f"    with open(OUT, 'a') as f: f.write(json.dumps({{'t': '{name}', 'pid': os.getpid(), 's': s, 'e': e}}) + '\\n')\n",
+        )
+    _write(
+        tmp_path,
+        "tests/test_ser.py",
+        "import json, os, time, pytest\n"
+        f"OUT = {str(log_file)!r}\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_ser():\n"
+        "    s = time.monotonic()\n"
+        "    time.sleep(0.15)\n"
+        "    e = time.monotonic()\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'ser', 'pid': os.getpid(), 's': s, 'e': e}) + '\\n')\n",
+    )
+    rc = impacted.run_pytest(("tests/test_p1.py", "tests/test_p2.py", "tests/test_ser.py"), root=tmp_path, jobs=2)
+    assert rc == 0
+    by_name = {r["t"]: r for r in (json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(by_name) == ["p1", "p2", "ser"]
+    assert by_name["p1"]["pid"] != by_name["p2"]["pid"]
+    ser = by_name["ser"]
+    for name in ("p1", "p2"):
+        par = by_name[name]
+        assert ser["e"] <= par["s"] or par["e"] <= ser["s"], f"serial overlapped {name}: {ser} vs {par}"
+
+
+def test_scripts_check_impacted_jobs_auto_overrides_env(tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    bash = shutil.which("bash")
+    assert bash is not None
+    pin_text = (ROOT / "scripts" / "uv-pin.env").read_text(encoding="utf-8")
+    uv_pin = next(line.split("=", 1)[1].strip() for line in pin_text.splitlines() if line.startswith("UV_PIN="))
+    args_file = tmp_path / "impacted_args.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "$1" = "--version" ]; then echo "uv {uv_pin}"; exit 0; fi\n'
+        'if [ "$1" = "run" ] && [ "$2" = "python" ] && [ "$3" = "-m" ] && [ "$4" = "checks.impacted" ]; then\n'
+        f'  printf "%s\\n" "$@" > {str(args_file)!r}\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    for bad_or_serial in ("1", "invalid"):
+        if args_file.exists():
+            args_file.unlink()
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "ONMYSAYSO_PYTEST_JOBS": bad_or_serial,
+        }
+        res = subprocess.run(
+            [bash, str(ROOT / "scripts" / "check"), "--impacted", "--jobs", "auto"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"env={bad_or_serial}: {res.stdout}\n{res.stderr}"
+        recorded = args_file.read_text(encoding="utf-8").splitlines()
+        assert "--jobs" in recorded
+        assert recorded[recorded.index("--jobs") + 1] == "auto"
