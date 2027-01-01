@@ -121,6 +121,8 @@ _TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60}
 
 
 def _num(tok: str) -> float | None:
+    if len(tok) > 9:  # no spoken number; int() and float arithmetic raise on very long ones
+        return None
     if tok.isdigit():
         return int(tok)
     if re.fullmatch(r"\d+\.\d+", tok):
