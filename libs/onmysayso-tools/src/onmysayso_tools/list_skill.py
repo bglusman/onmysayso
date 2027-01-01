@@ -22,7 +22,7 @@ from onmysayso_tools.list_parser import (
     parse_list_choice_answer, parse_list_turn, parse_split_correction, parse_yes_no_answer,
 )
 from onmysayso_tools.outcome import Looked
-from onmysayso_tools.skill_spec import PolicyLimit, Skill, SkillResult, SkillStatus, speak_tool_result
+from onmysayso_tools.skill_spec import SkillLlm, PolicyLimit, Skill, SkillResult, SkillStatus, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
 
 LIST_ACCESS_DECISION = "list_access"
@@ -934,7 +934,7 @@ def make_lists_skill(handler: ListSkill | None = None, *, form: Form | None = No
         examples=("add {item} to the shopping list", "what is on the shopping list", "is {item} on the shopping list", "take {item} off the shopping list", "tick off {item} on the shopping list", "clear the shopping list", "what lists do we have"),
         read_args=lambda _t: None, run=lambda args, ctx: _dispatch_todo_op(args, ctx, handler=active), speak=speak_lists_skill_result, cap=Cap.LOCAL_ANSWER,
         parameters=_LIST_PARAMETERS, changes=True, egress=False, allow_private=True, allow_guest=False, allow_child=True,
-        form=form or make_list_form(active, settings=ds), retry_on_miss=False, kinds=("shopping list", "to-do list", "list"), may_be_private=True, direct_reply=True,
+        form=form or make_list_form(active, settings=ds), retry_on_miss=False, kinds=("shopping list", "to-do list", "list"), may_be_private=True, direct_reply=True, llm=SkillLlm.SOMETIMES, decision_model=True,
         limits=(
             PolicyLimit(lambda who: decide_list_access(ListAccessFacts(who.profile, False, who.guest, False, "read")).allowed),
             PolicyLimit(lambda who: decide_list_access(ListAccessFacts(who.profile, False, who.guest, False, "remove")).allowed, "only to read, add, and undo"),
