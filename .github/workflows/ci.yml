@@ -257,6 +257,7 @@ jobs:
         with:
           name: flaky-plan
           path: ${{ runner.temp }}/flaky-plan/plan.json
+          overwrite: true
           retention-days: 7
 
   flaky:

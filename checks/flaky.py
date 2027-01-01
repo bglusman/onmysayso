@@ -1,7 +1,7 @@
 """Prove new and changed tests are steady before merge by running them across varied conditions.
 
     python3 -m checks.flaky [--base REF] [--budget SECONDS] [--runs N] [--min-rounds N] [--seed SEED] [FILES...]
-    python3 -m checks.flaky plan --base REF --out PLAN_JSON [--target-seconds S] [--min-rounds N] [--seed SEED]
+    python3 -m checks.flaky plan --base REF --out PLAN_JSON [--target-seconds S] [--min-rounds N] [--sample-cap N] [--max-shards N] [--seed SEED]
     python3 -m checks.flaky part K/N --plan PLAN_JSON --out PART_JSON [--budget SECONDS] [--busy-procs N]
     python3 -m checks.flaky verify --plan PLAN_JSON [--parts N] PART_JSON...
     python3 -m checks.flaky --once --kind KIND --seed SEED [options] -- TARGETS...
@@ -37,6 +37,8 @@ DEFAULT_BUDGET = 300.0
 SHARD_TARGET_SECONDS = 180.0
 INVOCATION_OVERHEAD_S = 2.0
 DEFAULT_TEST_SECONDS = 2.0
+DEFAULT_SAMPLE_CAP = 40
+DEFAULT_MAX_SHARDS = 60
 RUN_CYCLE: tuple[str, ...] = (
     "plain",
     "slow-loop",
@@ -86,6 +88,13 @@ _DYNAMIC_CALLS = frozenset({"eval", "exec", "globals", "locals", "vars", "getatt
 _XUNIT_MODULE_HOOKS = frozenset({"setup_module", "teardown_module", "setup_function", "teardown_function"})
 _XUNIT_CLASS_HOOKS = frozenset({"setup_class", "teardown_class", "setup_method", "teardown_method"})
 _GLOB_CHARS = frozenset("*?[]")
+# Substrings matching skip reasons from tests that genuinely cannot run in this job (no Playwright/browser, no --server-cmd).
+_JOB_UNAVAILABLE_SKIP_REASONS: tuple[str, ...] = (
+    "playwright is not installed",
+    "uv run playwright install",
+    "--server-cmd",
+    "conformance_server_cmd",
+)
 
 _PLUGIN_SOURCE = r'''
 import json
@@ -107,6 +116,8 @@ except ImportError:
 _FAILED = set()
 _OUTCOMES = {}
 _MARKER_SKIPPED = {}
+_SKIP_REASONS = {}
+_DURATIONS = {}
 _COLLECTED = 0
 _COLLECTED_IDS = []
 
@@ -250,6 +261,10 @@ def pytest_runtest_makereport(item, call):
     if report.outcome != "skipped":
         return
     nid = item.nodeid
+    if isinstance(report.longrepr, tuple) and len(report.longrepr) == 3:
+        _SKIP_REASONS.setdefault(nid, str(report.longrepr[2]).removeprefix("Skipped: ").strip())
+    elif hasattr(report, "wasxfail") and report.wasxfail:
+        _SKIP_REASONS.setdefault(nid, str(report.wasxfail).strip())
     if call.when == "setup" and not hasattr(report, "wasxfail") and evaluate_skip_marks is not None:
         skip_res = evaluate_skip_marks(item)
         if skip_res is not None:
@@ -262,6 +277,7 @@ def pytest_runtest_makereport(item, call):
 
 def pytest_runtest_logreport(report) -> None:
     nid = report.nodeid
+    _DURATIONS[nid] = _DURATIONS.get(nid, 0.0) + float(getattr(report, "duration", 0.0))
     prev = _OUTCOMES.get(nid)
     if report.outcome == "failed":
         _FAILED.add(nid)
@@ -291,10 +307,51 @@ def pytest_sessionfinish(session, exitstatus: int) -> None:
         "failed": sorted(_FAILED),
         "outcomes": _OUTCOMES,
         "marker_skipped": _MARKER_SKIPPED,
+        "skip_reasons": _SKIP_REASONS,
+        "durations": _DURATIONS,
     }
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+'''
+
+_NORMAL_PROBE_PLUGIN_SOURCE = r'''
+import json
+from pathlib import Path
+
+_OUTCOMES = {}
+
+
+def pytest_addoption(parser) -> None:
+    parser.addoption("--flaky-normal-out", default="")
+
+
+def pytest_runtest_logreport(report) -> None:
+    nid = report.nodeid
+    prev = _OUTCOMES.get(nid)
+    if report.outcome == "failed":
+        _OUTCOMES[nid] = "failed"
+    elif report.outcome == "skipped":
+        if hasattr(report, "wasxfail"):
+            if prev != "failed":
+                _OUTCOMES[nid] = "xfailed"
+        elif prev != "failed":
+            _OUTCOMES[nid] = "skipped"
+    elif report.when == "call" and report.outcome == "passed":
+        if hasattr(report, "wasxfail"):
+            if prev != "failed":
+                _OUTCOMES[nid] = "xpassed"
+        elif prev is None:
+            _OUTCOMES[nid] = "passed"
+
+
+def pytest_sessionfinish(session, exitstatus: int) -> None:
+    out_path = session.config.getoption("--flaky-normal-out")
+    if not out_path:
+        return
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"outcomes": _OUTCOMES}, sort_keys=True) + "\n", encoding="utf-8")
 '''
 
 
@@ -302,6 +359,16 @@ def pytest_sessionfinish(session, exitstatus: int) -> None:
 class ExceptionEntry:
     pattern: str
     reason: str
+
+
+@dataclass(frozen=True)
+class Selection:
+    direct: tuple[str, ...]
+    indirect: tuple[tuple[str, int], ...]
+    note: str
+    errors: tuple[str, ...] = ()
+    head_nodeids: tuple[str, ...] | None = None
+    added_nodeids: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -322,41 +389,32 @@ class RunResult:
     busy_procs: int = 0
     collected_nodeids: tuple[str, ...] = ()
     marker_skipped: dict[str, str] = field(default_factory=dict)
+    skip_reasons: dict[str, str] = field(default_factory=dict)
+    durations: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class _ParsedModule:
     tests: dict[str, str]
     test_refs: dict[str, frozenset[str]]
-    fixtures: dict[str, str]
-    fixture_refs: dict[str, frozenset[str]]
-    autouse_fixtures: frozenset[str]
-    helpers: dict[str, str]
-    helper_refs: dict[str, frozenset[str]]
+    non_tests: dict[str, str]
+    non_test_refs: dict[str, frozenset[str]]
+    autouse: frozenset[str]
     hooks: dict[str, str]
     hook_refs: dict[str, frozenset[str]]
-    imports: dict[str, str]
-    import_star: bool
     other_stmts: tuple[str, ...]
     other_refs: frozenset[str]
+    import_stars: tuple[str, ...]
     has_dynamic: bool
     class_tests: dict[str, tuple[str, ...]]
     class_headers: dict[str, str]
     class_header_refs: dict[str, frozenset[str]]
-    class_bases: dict[str, frozenset[str]]
-    class_other: dict[str, tuple[str, ...]]
-    class_helpers: dict[str, dict[str, str]]
-    class_helper_refs: dict[str, dict[str, frozenset[str]]]
-    class_fixtures: dict[str, dict[str, str]]
-    class_fixture_refs: dict[str, dict[str, frozenset[str]]]
+    class_non_tests: dict[str, dict[str, str]]
+    class_non_test_refs: dict[str, dict[str, frozenset[str]]]
     class_autouse: dict[str, frozenset[str]]
-    nested_test_classes: frozenset[str]
+    class_other: dict[str, tuple[str, ...]]
+    class_bases: dict[str, frozenset[str]]
     risky_classes: frozenset[str]
-    test_assigns: dict[str, str]
-    module_import_stars: tuple[str, ...]
-    imported_from_bindings: dict[str, tuple[tuple[str, str], ...]]
-    imported_modules: dict[str, tuple[str, ...]]
-    local_imports: dict[tuple[str, str, str], tuple[tuple[str, str, str, bool], ...]]
 
 
 def default_busy_count() -> int:
@@ -397,6 +455,13 @@ def nodeid_base(nodeid: str) -> str:
 
 def selector_matches_nodeid(selector: str, nodeid: str) -> bool:
     return selector == nodeid or selector == nodeid_base(nodeid) or selector == nodeid_file(nodeid)
+
+
+def _display_path(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 
 def _validate_exception_pattern(pattern: str, path: Path, index: int) -> str:
@@ -455,7 +520,12 @@ def match_exception(target: str, exceptions: Sequence[ExceptionEntry]) -> Except
     return None
 
 
-# ------------------------------------------------------------------ AST change selection
+def _is_job_unavailable_skip(reason: str) -> bool:
+    low = reason.lower()
+    return any(tok in low for tok in _JOB_UNAVAILABLE_SKIP_REASONS)
+
+
+# ------------------------------------------------------------------ AST parsing & simple selection
 
 
 def _fixture_info(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool, str, bool]:
@@ -516,10 +586,9 @@ def _has_dynamic_lookup(tree: ast.AST) -> bool:
                 return True
             if isinstance(fn, ast.Attribute) and fn.attr == "import_module":
                 return True
-            if isinstance(fn, ast.Attribute) and fn.attr == "getfixturevalue":
-                if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
-                    return True
-            if isinstance(fn, ast.Name) and fn.id == "getfixturevalue":
+            if (isinstance(fn, ast.Attribute) and fn.attr == "getfixturevalue") or (
+                isinstance(fn, ast.Name) and fn.id == "getfixturevalue"
+            ):
                 if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
                     return True
     return False
@@ -550,321 +619,29 @@ def _assign_names(stmt: ast.Assign | ast.AnnAssign) -> list[str] | None:
     return names
 
 
-def _is_test_name(name: str) -> bool:
-    return name.startswith("test")
+def _strip_leading_docstring(body: Sequence[ast.stmt]) -> list[ast.stmt]:
+    items = list(body)
+    if items and isinstance(items[0], ast.Expr) and isinstance(items[0].value, ast.Constant) and isinstance(items[0].value.value, str):
+        return items[1:]
+    return items
 
 
-def _class_has_test_or_nested(stmt: ast.ClassDef) -> bool:
+def _class_has_tests(stmt: ast.ClassDef) -> bool:
     for m in stmt.body:
-        if isinstance(m, ast.ClassDef):
+        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
             return True
-        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_test_name(m.name):
+        if isinstance(m, ast.ClassDef) and (m.name.startswith("Test") or _class_has_tests(m)):
             return True
-        if isinstance(m, (ast.Assign, ast.AnnAssign)):
-            names = _assign_names(m)
-            if names and any(n.startswith("test") or n.startswith("Test") for n in names):
-                return True
     return False
 
 
-def _collect_local_imports(node: ast.AST) -> tuple[tuple[str, str, str, bool], ...]:
-    found: list[tuple[str, str, str, bool]] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Import):
-            for alias in sub.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                found.append((alias.name, "*", bound, True))
-        elif isinstance(sub, ast.ImportFrom):
-            mod = "." * sub.level + (sub.module or "")
-            for alias in sub.names:
-                if alias.name == "*":
-                    found.append((mod, "*", "*", False))
-                else:
-                    bound = alias.asname or alias.name
-                    found.append((mod, alias.name, bound, False))
-    return tuple(found)
-
-
-def _all_module_refs(mod: _ParsedModule) -> set[str]:
-    all_refs = set(mod.other_refs)
-    for rs in (
-        mod.test_refs.values(),
-        mod.helper_refs.values(),
-        mod.fixture_refs.values(),
-        mod.hook_refs.values(),
-        mod.class_header_refs.values(),
-    ):
-        for r in rs:
-            all_refs.update(r)
-    for ch_refs in mod.class_helper_refs.values():
-        for r in ch_refs.values():
-            all_refs.update(r)
-    for cf_refs in mod.class_fixture_refs.values():
-        for r in cf_refs.values():
-            all_refs.update(r)
-    return all_refs
-
-
-def _parse_module(source: str) -> _ParsedModule | None:
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return None
-
-    tests: dict[str, str] = {}
-    test_refs: dict[str, frozenset[str]] = {}
-    fixtures: dict[str, str] = {}
-    fixture_refs: dict[str, frozenset[str]] = {}
-    autouse_fixtures: set[str] = set()
-    helpers: dict[str, str] = {}
-    helper_refs: dict[str, frozenset[str]] = {}
-    hooks: dict[str, str] = {}
-    hook_refs: dict[str, frozenset[str]] = {}
-    imports: dict[str, str] = {}
-    import_star = False
-    other_stmts: list[str] = []
-    other_refs: set[str] = set()
-    has_dynamic = _has_dynamic_lookup(tree)
-    class_tests: dict[str, tuple[str, ...]] = {}
-    class_headers: dict[str, str] = {}
-    class_header_refs: dict[str, frozenset[str]] = {}
-    class_bases: dict[str, frozenset[str]] = {}
-    class_other: dict[str, tuple[str, ...]] = {}
-    class_helpers: dict[str, dict[str, str]] = {}
-    class_helper_refs: dict[str, dict[str, frozenset[str]]] = {}
-    class_fixtures: dict[str, dict[str, str]] = {}
-    class_fixture_refs: dict[str, dict[str, frozenset[str]]] = {}
-    class_autouse: dict[str, frozenset[str]] = {}
-    nested_test_classes: set[str] = set()
-    risky_classes: set[str] = set()
-    test_assigns: dict[str, str] = {}
-    module_import_stars: list[str] = []
-    imported_from_bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    imported_modules: dict[str, list[str]] = defaultdict(list)
-    local_imports: dict[tuple[str, str, str], list[tuple[str, str, str, bool]]] = defaultdict(list)
-
-    body = list(tree.body)
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
-        body = body[1:]
-
-    for stmt in body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            dumped = _dump(stmt)
-            li = _collect_local_imports(stmt)
-            is_fix, is_auto, fix_name, dyn_name = _fixture_info(stmt)
-            if is_fix:
-                if dyn_name:
-                    has_dynamic = True
-                fixtures[fix_name] = dumped
-                fixture_refs[fix_name] = _collect_refs(stmt, include_params=True)
-                if li:
-                    local_imports[("fixture", "", fix_name)].extend(li)
-                if is_auto:
-                    autouse_fixtures.add(fix_name)
-            elif stmt.name.startswith("pytest_") or stmt.name in _XUNIT_MODULE_HOOKS:
-                hooks[stmt.name] = dumped
-                hook_refs[stmt.name] = _collect_refs(stmt)
-                if li:
-                    local_imports[("hook", "", stmt.name)].extend(li)
-            elif _is_test_name(stmt.name):
-                tests[stmt.name] = dumped
-                test_refs[stmt.name] = _collect_refs(stmt, include_params=True)
-                if li:
-                    local_imports[("test", "", stmt.name)].extend(li)
-            else:
-                helpers[stmt.name] = dumped
-                helper_refs[stmt.name] = _collect_refs(stmt)
-                if li:
-                    local_imports[("helper", "", stmt.name)].extend(li)
-        elif isinstance(stmt, ast.ClassDef):
-            cbases = _base_names(stmt.bases)
-            class_bases[stmt.name] = cbases
-            if stmt.name.startswith("Test"):
-                cname = stmt.name
-                header_node = ast.ClassDef(
-                    name=stmt.name,
-                    bases=stmt.bases,
-                    keywords=stmt.keywords,
-                    body=[],
-                    decorator_list=stmt.decorator_list,
-                    type_params=getattr(stmt, "type_params", []),
-                )
-                class_headers[cname] = ast.dump(header_node, include_attributes=False)
-                hdr_refs = set(_collect_refs(header_node))
-                c_tests: list[str] = []
-                c_other: list[str] = []
-                c_helpers: dict[str, str] = {}
-                c_helper_refs: dict[str, frozenset[str]] = {}
-                c_fixtures: dict[str, str] = {}
-                c_fixture_refs: dict[str, frozenset[str]] = {}
-                c_autouse: set[str] = set()
-                c_body = list(stmt.body)
-                if (
-                    c_body
-                    and isinstance(c_body[0], ast.Expr)
-                    and isinstance(c_body[0].value, ast.Constant)
-                    and isinstance(c_body[0].value.value, str)
-                ):
-                    c_body = c_body[1:]
-                for m in c_body:
-                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        mdump = _dump(m)
-                        mli = _collect_local_imports(m)
-                        is_fix, is_auto, fix_name, dyn_name = _fixture_info(m)
-                        if is_fix:
-                            if dyn_name:
-                                has_dynamic = True
-                            c_fixtures[fix_name] = mdump
-                            c_fixture_refs[fix_name] = _collect_refs(m, include_params=True, include_self_attrs=True)
-                            if mli:
-                                local_imports[("class_fixture", cname, fix_name)].extend(mli)
-                            if is_auto:
-                                c_autouse.add(fix_name)
-                        elif m.name in _XUNIT_CLASS_HOOKS or m.name.startswith("pytest_"):
-                            c_other.append(mdump)
-                            hdr_refs.update(_collect_refs(m, include_params=True, include_self_attrs=True))
-                            if mli:
-                                local_imports[("class_other", cname, "")].extend(mli)
-                        elif _is_test_name(m.name):
-                            qid = f"{cname}::{m.name}"
-                            tests[qid] = mdump
-                            test_refs[qid] = _collect_refs(m, include_params=True, include_self_attrs=True)
-                            if mli:
-                                local_imports[("test", cname, qid)].extend(mli)
-                            c_tests.append(qid)
-                        else:
-                            c_helpers[m.name] = mdump
-                            c_helper_refs[m.name] = _collect_refs(m, include_params=True, include_self_attrs=True)
-                            if mli:
-                                local_imports[("class_helper", cname, m.name)].extend(mli)
-                    elif isinstance(m, ast.ClassDef):
-                        nested_test_classes.add(cname)
-                        c_other.append(_dump(m))
-                        hdr_refs.update(_collect_refs(m))
-                        mli = _collect_local_imports(m)
-                        if mli:
-                            local_imports[("class_other", cname, "")].extend(mli)
-                    elif isinstance(m, (ast.Assign, ast.AnnAssign)):
-                        names = _assign_names(m)
-                        if names and "pytestmark" not in names and not any(n.startswith("test") or n.startswith("Test") for n in names):
-                            mdump = _dump(m)
-                            mrefs = _collect_refs(m, include_self_attrs=True)
-                            for nm in names:
-                                c_helpers[nm] = mdump
-                                c_helper_refs[nm] = mrefs
-                        else:
-                            c_other.append(_dump(m))
-                            hdr_refs.update(_collect_refs(m))
-                    else:
-                        c_other.append(_dump(m))
-                        hdr_refs.update(_collect_refs(m))
-                        mli = _collect_local_imports(m)
-                        if mli:
-                            local_imports[("class_other", cname, "")].extend(mli)
-                class_tests[cname] = tuple(c_tests)
-                class_header_refs[cname] = frozenset(hdr_refs)
-                class_other[cname] = tuple(c_other)
-                class_helpers[cname] = c_helpers
-                class_helper_refs[cname] = c_helper_refs
-                class_fixtures[cname] = c_fixtures
-                class_fixture_refs[cname] = c_fixture_refs
-                class_autouse[cname] = frozenset(c_autouse)
-            else:
-                if _class_has_test_or_nested(stmt) or any("TestCase" in b for b in cbases):
-                    risky_classes.add(stmt.name)
-                helpers[stmt.name] = _dump(stmt)
-                helper_refs[stmt.name] = _collect_refs(stmt)
-                li = _collect_local_imports(stmt)
-                if li:
-                    local_imports[("helper", "", stmt.name)].extend(li)
-        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            names = _assign_names(stmt)
-            if names and "pytestmark" not in names and "pytest_plugins" not in names:
-                dumped = _dump(stmt)
-                refs = _collect_refs(stmt)
-                for nm in names:
-                    if nm.startswith("test") or nm.startswith("Test"):
-                        test_assigns[nm] = dumped
-                    helpers[nm] = dumped
-                    helper_refs[nm] = refs
-            else:
-                other_stmts.append(_dump(stmt))
-                other_refs.update(_collect_refs(stmt))
-        elif isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                imports[bound] = f"import {alias.name} as {bound}"
-                imported_modules[alias.name].append(bound)
-        elif isinstance(stmt, ast.ImportFrom):
-            mod = "." * stmt.level + (stmt.module or "")
-            for alias in stmt.names:
-                if alias.name == "*":
-                    import_star = True
-                    module_import_stars.append(mod)
-                else:
-                    bound = alias.asname or alias.name
-                    imports[bound] = f"from {mod} import {alias.name} as {bound}"
-                    imported_from_bindings[mod].append((alias.name, bound))
-        else:
-            other_stmts.append(_dump(stmt))
-            other_refs.update(_collect_refs(stmt))
-            li = _collect_local_imports(stmt)
-            if li:
-                local_imports[("other", "", "")].extend(li)
-
-    if risky_classes:
-        risky_classes = _reverse_closure(risky_classes, class_bases)
-
-    return _ParsedModule(
-        tests=tests,
-        test_refs=test_refs,
-        fixtures=fixtures,
-        fixture_refs=fixture_refs,
-        autouse_fixtures=frozenset(autouse_fixtures),
-        helpers=helpers,
-        helper_refs=helper_refs,
-        hooks=hooks,
-        hook_refs=hook_refs,
-        imports=imports,
-        import_star=import_star,
-        other_stmts=tuple(other_stmts),
-        other_refs=frozenset(other_refs),
-        has_dynamic=has_dynamic,
-        class_tests=class_tests,
-        class_headers=class_headers,
-        class_header_refs=class_header_refs,
-        class_bases=class_bases,
-        class_other=class_other,
-        class_helpers=class_helpers,
-        class_helper_refs=class_helper_refs,
-        class_fixtures=class_fixtures,
-        class_fixture_refs=class_fixture_refs,
-        class_autouse=class_autouse,
-        nested_test_classes=frozenset(nested_test_classes),
-        risky_classes=frozenset(risky_classes),
-        test_assigns=test_assigns,
-        module_import_stars=tuple(module_import_stars),
-        imported_from_bindings={k: tuple(v) for k, v in imported_from_bindings.items()},
-        imported_modules={k: tuple(v) for k, v in imported_modules.items()},
-        local_imports={k: tuple(v) for k, v in local_imports.items()},
-    )
-
-
-def _changed_dict_keys(old: Mapping[str, str], new: Mapping[str, str]) -> set[str]:
-    return {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
-
-
-def _reverse_closure(
-    changed_names: set[str],
-    deps_by_name: Mapping[str, frozenset[str]],
-) -> set[str]:
-    """Transitively expand ``changed_names`` to every name that references them."""
+def _reverse_closure(changed: set[str], deps: Mapping[str, frozenset[str]]) -> set[str]:
     rev: dict[str, set[str]] = defaultdict(set)
-    for owner, refs in deps_by_name.items():
+    for owner, refs in deps.items():
         for ref in refs:
             rev[ref].add(owner)
-    affected = set(changed_names)
-    q = deque(changed_names)
+    affected = set(changed)
+    q = deque(changed)
     while q:
         cur = q.popleft()
         for nxt in rev.get(cur, ()):
@@ -874,18 +651,199 @@ def _reverse_closure(
     return affected
 
 
+def _parse_module_simple(source: str) -> _ParsedModule | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    tests: dict[str, str] = {}
+    test_refs: dict[str, frozenset[str]] = {}
+    non_tests: dict[str, str] = {}
+    non_test_refs: dict[str, frozenset[str]] = {}
+    autouse: set[str] = set()
+    hooks: dict[str, str] = {}
+    hook_refs: dict[str, frozenset[str]] = {}
+    other_stmts: list[str] = []
+    other_refs: set[str] = set()
+    import_stars: list[str] = []
+    has_dynamic = _has_dynamic_lookup(tree)
+    class_tests: dict[str, tuple[str, ...]] = {}
+    class_headers: dict[str, str] = {}
+    class_header_refs: dict[str, frozenset[str]] = {}
+    class_non_tests: dict[str, dict[str, str]] = {}
+    class_non_test_refs: dict[str, dict[str, frozenset[str]]] = {}
+    class_autouse: dict[str, frozenset[str]] = {}
+    class_other: dict[str, tuple[str, ...]] = {}
+    class_bases: dict[str, frozenset[str]] = {}
+    risky_classes: set[str] = set()
+
+    def walk_class(stmt: ast.ClassDef, prefix: str) -> list[str]:
+        nonlocal has_dynamic
+        cname = f"{prefix}::{stmt.name}" if prefix else stmt.name
+        cbases = _base_names(stmt.bases)
+        class_bases[cname] = cbases
+        header_node = ast.ClassDef(
+            name=stmt.name,
+            bases=stmt.bases,
+            keywords=stmt.keywords,
+            body=[],
+            decorator_list=stmt.decorator_list,
+            type_params=getattr(stmt, "type_params", []),
+        )
+        class_headers[cname] = _dump(header_node)
+        hdr_refs = set(_collect_refs(header_node))
+        c_tests: list[str] = []
+        c_other: list[str] = []
+        c_nt: dict[str, str] = {}
+        c_nt_refs: dict[str, frozenset[str]] = {}
+        c_auto: set[str] = set()
+        for m in _strip_leading_docstring(stmt.body):
+            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                mdump = _dump(m)
+                is_fix, is_auto, fix_name, dyn_name = _fixture_info(m)
+                if is_fix:
+                    if dyn_name:
+                        has_dynamic = True
+                    c_nt[fix_name] = mdump
+                    c_nt_refs[fix_name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                    if is_auto:
+                        c_auto.add(fix_name)
+                elif m.name in _XUNIT_CLASS_HOOKS or m.name.startswith("pytest_"):
+                    c_other.append(mdump)
+                    hdr_refs.update(_collect_refs(m, include_params=True, include_self_attrs=True))
+                elif m.name.startswith("test"):
+                    qid = f"{cname}::{m.name}"
+                    tests[qid] = mdump
+                    test_refs[qid] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                    c_tests.append(qid)
+                else:
+                    c_nt[m.name] = mdump
+                    c_nt_refs[m.name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+            elif isinstance(m, ast.ClassDef):
+                c_tests.extend(walk_class(m, cname))
+                c_other.append(_dump(m))
+                hdr_refs.update(_collect_refs(m))
+            elif isinstance(m, (ast.Assign, ast.AnnAssign)):
+                names = _assign_names(m)
+                if names and "pytestmark" not in names and not any(n.startswith(("test", "Test")) for n in names):
+                    mdump = _dump(m)
+                    mrefs = _collect_refs(m, include_self_attrs=True)
+                    for nm in names:
+                        c_nt[nm] = mdump
+                        c_nt_refs[nm] = mrefs
+                else:
+                    c_other.append(_dump(m))
+                    hdr_refs.update(_collect_refs(m))
+            else:
+                c_other.append(_dump(m))
+                hdr_refs.update(_collect_refs(m))
+        class_tests[cname] = tuple(c_tests)
+        class_header_refs[cname] = frozenset(hdr_refs)
+        class_non_tests[cname] = c_nt
+        class_non_test_refs[cname] = c_nt_refs
+        class_autouse[cname] = frozenset(c_auto)
+        class_other[cname] = tuple(c_other)
+        return c_tests
+
+    for stmt in _strip_leading_docstring(tree.body):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            dumped = _dump(stmt)
+            is_fix, is_auto, fix_name, dyn_name = _fixture_info(stmt)
+            if is_fix:
+                if dyn_name:
+                    has_dynamic = True
+                non_tests[fix_name] = dumped
+                non_test_refs[fix_name] = _collect_refs(stmt, include_params=True)
+                if is_auto:
+                    autouse.add(fix_name)
+            elif stmt.name.startswith("pytest_") or stmt.name in _XUNIT_MODULE_HOOKS:
+                hooks[stmt.name] = dumped
+                hook_refs[stmt.name] = _collect_refs(stmt)
+            elif stmt.name.startswith("test"):
+                tests[stmt.name] = dumped
+                test_refs[stmt.name] = _collect_refs(stmt, include_params=True)
+            else:
+                non_tests[stmt.name] = dumped
+                non_test_refs[stmt.name] = _collect_refs(stmt)
+        elif isinstance(stmt, ast.ClassDef):
+            cbases = _base_names(stmt.bases)
+            class_bases[stmt.name] = cbases
+            is_tc = any("TestCase" in b for b in cbases)
+            if stmt.name.startswith("Test") or is_tc or _class_has_tests(stmt):
+                if not stmt.name.startswith("Test") or is_tc:
+                    risky_classes.add(stmt.name)
+                walk_class(stmt, "")
+            else:
+                non_tests[stmt.name] = _dump(stmt)
+                non_test_refs[stmt.name] = _collect_refs(stmt)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            names = _assign_names(stmt)
+            if names and "pytestmark" not in names and "pytest_plugins" not in names:
+                dumped = _dump(stmt)
+                refs = _collect_refs(stmt)
+                for nm in names:
+                    non_tests[nm] = dumped
+                    non_test_refs[nm] = refs
+            else:
+                other_stmts.append(_dump(stmt))
+                other_refs.update(_collect_refs(stmt))
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                non_tests[bound] = f"import {alias.name} as {bound}"
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = "." * stmt.level + (stmt.module or "")
+            for alias in stmt.names:
+                if alias.name == "*":
+                    import_stars.append(mod)
+                else:
+                    bound = alias.asname or alias.name
+                    non_tests[bound] = f"from {mod} import {alias.name} as {bound}"
+        else:
+            other_stmts.append(_dump(stmt))
+            other_refs.update(_collect_refs(stmt))
+
+    if risky_classes:
+        risky_classes = _reverse_closure(risky_classes, class_bases)
+
+    return _ParsedModule(
+        tests=tests,
+        test_refs=test_refs,
+        non_tests=non_tests,
+        non_test_refs=non_test_refs,
+        autouse=frozenset(autouse),
+        hooks=hooks,
+        hook_refs=hook_refs,
+        other_stmts=tuple(other_stmts),
+        other_refs=frozenset(other_refs),
+        import_stars=tuple(import_stars),
+        has_dynamic=has_dynamic,
+        class_tests=class_tests,
+        class_headers=class_headers,
+        class_header_refs=class_header_refs,
+        class_non_tests=class_non_tests,
+        class_non_test_refs=class_non_test_refs,
+        class_autouse=class_autouse,
+        class_other=class_other,
+        class_bases=class_bases,
+        risky_classes=frozenset(risky_classes),
+    )
+
+
+def _changed_keys(old: Mapping[str, str], new: Mapping[str, str]) -> set[str]:
+    return {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
+
+
 def _tests_using_names(mod: _ParsedModule, target_names: set[str]) -> set[str]:
-    """Return all tests in ``mod`` that transitively use any name in ``target_names``."""
     if not target_names:
         return set()
-    mod_deps: dict[str, frozenset[str]] = {**mod.helper_refs, **mod.fixture_refs}
-    expanded = _reverse_closure(target_names, mod_deps)
-    if (expanded & mod.autouse_fixtures) or (expanded & mod.other_refs):
+    expanded = _reverse_closure(target_names, mod.non_test_refs)
+    if (expanded & mod.autouse) or (expanded & mod.other_refs):
         return set(mod.tests)
     selected: set[str] = set()
     for cname, c_tests in mod.class_tests.items():
-        c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
-        c_expanded = _reverse_closure(expanded, c_deps)
+        c_expanded = _reverse_closure(expanded, mod.class_non_test_refs.get(cname, {}))
         if (
             (expanded & mod.class_header_refs.get(cname, frozenset()))
             or (c_expanded & mod.class_header_refs.get(cname, frozenset()))
@@ -902,131 +860,115 @@ def _tests_using_names(mod: _ParsedModule, target_names: set[str]) -> set[str]:
     return selected
 
 
-def _class_changed(old_mod: _ParsedModule, new_mod: _ParsedModule, cname: str) -> bool:
-    if cname not in old_mod.class_tests or cname not in new_mod.class_tests:
-        return True
-    if new_mod.class_headers.get(cname) != old_mod.class_headers.get(cname):
-        return True
-    if new_mod.class_other.get(cname) != old_mod.class_other.get(cname):
-        return True
-    if _changed_dict_keys(old_mod.class_helpers.get(cname, {}), new_mod.class_helpers.get(cname, {})):
-        return True
-    if _changed_dict_keys(old_mod.class_fixtures.get(cname, {}), new_mod.class_fixtures.get(cname, {})):
-        return True
-    old_t = {q: old_mod.tests[q] for q in old_mod.class_tests[cname] if q in old_mod.tests}
-    new_t = {q: new_mod.tests[q] for q in new_mod.class_tests[cname] if q in new_mod.tests}
-    return bool(_changed_dict_keys(old_t, new_t))
+def _all_module_refs(mod: _ParsedModule) -> set[str]:
+    refs = set(mod.other_refs)
+    for rs in (mod.test_refs.values(), mod.non_test_refs.values(), mod.hook_refs.values(), mod.class_header_refs.values()):
+        for r in rs:
+            refs.update(r)
+    for c_refs in mod.class_non_test_refs.values():
+        for r in c_refs.values():
+            refs.update(r)
+    return refs
 
 
-def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set[str]]:
-    """Compare base and current source of a Python module.
+def _diff_test_file(old_src: str, new_src: str) -> tuple[set[str], set[str], bool, bool]:
+    """Compare base and current test file source.
 
-    Returns ``(whole_file, selected_test_qids, changed_public_names)``.
+    Returns ``(direct_qids, indirect_qids, indirect_whole, non_test_changed)``.
     """
-    new_mod = _parse_module(new_src)
-    if new_mod is None:
-        return True, set(), set()
-    if old_src is None:
-        return True, set(new_mod.tests), set(new_mod.helpers) | set(new_mod.fixtures)
-    old_mod = _parse_module(old_src)
-    if old_mod is None:
-        return True, set(new_mod.tests), set(new_mod.helpers) | set(new_mod.fixtures)
+    new_mod = _parse_module_simple(new_src)
+    old_mod = _parse_module_simple(old_src)
+    if new_mod is None or old_mod is None:
+        return set(), set(), True, True
 
+    # Direct: tests whose own body or decorators changed, or whose enclosing class header changed.
+    direct: set[str] = {qid for qid, dump in new_mod.tests.items() if old_mod.tests.get(qid) != dump}
+    for cname, c_tests in new_mod.class_tests.items():
+        if cname in old_mod.class_headers and old_mod.class_headers[cname] != new_mod.class_headers[cname]:
+            direct.update(c_tests)
+
+    # Indirect: non-test code (helpers, fixtures, hooks, imports, module-level statements, class helpers/fixtures).
+    ch_non_test = _changed_keys(old_mod.non_tests, new_mod.non_tests)
+    ch_hooks = _changed_keys(old_mod.hooks, new_mod.hooks)
+    other_diff = new_mod.other_stmts != old_mod.other_stmts or new_mod.import_stars != old_mod.import_stars
+    indirect_whole = bool(other_diff or ch_hooks)
+    non_test_changed = bool(ch_non_test or ch_hooks or other_diff)
+    if new_mod.risky_classes and any(qid in direct for c in new_mod.risky_classes for qid in new_mod.class_tests.get(c, ())):
+        non_test_changed = True
+
+    expanded = _reverse_closure(ch_non_test, {**old_mod.non_test_refs, **new_mod.non_test_refs}) if ch_non_test else set()
+    all_bases = set().union(*old_mod.class_bases.values(), *new_mod.class_bases.values()) if (old_mod.class_bases or new_mod.class_bases) else set()
     if (
-        new_mod.other_stmts != old_mod.other_stmts
-        or new_mod.import_star != old_mod.import_star
-        or new_mod.module_import_stars != old_mod.module_import_stars
+        (expanded & (old_mod.autouse | new_mod.autouse | old_mod.other_refs | new_mod.other_refs | all_bases | set(new_mod.hook_refs)))
+        or any(new_mod.hook_refs[h] & expanded for h in new_mod.hook_refs)
+        or (expanded and (old_mod.has_dynamic or new_mod.has_dynamic))
+        or (ch_non_test & (old_mod.risky_classes | new_mod.risky_classes))
     ):
-        return True, set(new_mod.tests), set()
-    if _changed_dict_keys(old_mod.test_assigns, new_mod.test_assigns):
-        return True, set(new_mod.tests), set()
-
-    changed_helpers = _changed_dict_keys(old_mod.helpers, new_mod.helpers)
-    changed_fixtures = _changed_dict_keys(old_mod.fixtures, new_mod.fixtures)
-    changed_imports = _changed_dict_keys(old_mod.imports, new_mod.imports)
-    changed_hooks = _changed_dict_keys(old_mod.hooks, new_mod.hooks)
-    changed_module_names = changed_helpers | changed_fixtures | changed_imports
-
-    # Imported tests/Test classes, hooks, or risky non-Test classes (TestCase subclasses, mixins, nested test classes).
-    if any(n.startswith("test") or n.startswith("Test") for n in changed_imports):
-        return True, set(new_mod.tests), changed_module_names
-    if changed_hooks:
-        return True, set(new_mod.tests), changed_module_names
-    if changed_helpers & (old_mod.risky_classes | new_mod.risky_classes):
-        return True, set(new_mod.tests), changed_module_names
-
-    expanded_names = _reverse_closure(
-        changed_module_names,
-        {**new_mod.helper_refs, **new_mod.fixture_refs, **old_mod.helper_refs, **old_mod.fixture_refs},
-    )
-    all_autouse = old_mod.autouse_fixtures | new_mod.autouse_fixtures
-    if expanded_names & all_autouse:
-        return True, set(new_mod.tests), expanded_names
-    if expanded_names & set(new_mod.hook_refs):
-        return True, set(new_mod.tests), expanded_names
-    if any(new_mod.hook_refs[h] & expanded_names for h in new_mod.hook_refs):
-        return True, set(new_mod.tests), expanded_names
-    if expanded_names & (new_mod.other_refs | old_mod.other_refs):
-        return True, set(new_mod.tests), expanded_names
-    if expanded_names and (new_mod.has_dynamic or old_mod.has_dynamic):
-        return True, set(new_mod.tests), expanded_names
-
-    all_base_names = set().union(*old_mod.class_bases.values(), *new_mod.class_bases.values()) if (old_mod.class_bases or new_mod.class_bases) else set()
-    if expanded_names & all_base_names:
-        return True, set(new_mod.tests), expanded_names
-
-    # Any changed or removed import referenced nowhere in tests/helpers/fixtures may have side effects.
-    if changed_imports:
+        indirect_whole = True
+    # Any changed or removed import referenced nowhere may have side effects.
+    if ch_non_test and not indirect_whole:
         new_all_refs = _all_module_refs(new_mod)
         old_all_refs = _all_module_refs(old_mod)
-        for imp_name in changed_imports:
-            if imp_name in new_mod.imports and imp_name not in new_all_refs:
-                return True, set(new_mod.tests), expanded_names
-            if imp_name in old_mod.imports and imp_name not in old_all_refs:
-                return True, set(new_mod.tests), expanded_names
+        for nm in ch_non_test:
+            new_v = new_mod.non_tests.get(nm, "")
+            old_v = old_mod.non_tests.get(nm, "")
+            if (new_v.startswith(("import ", "from ")) and nm not in new_all_refs) or (
+                old_v.startswith(("import ", "from ")) and nm not in old_all_refs
+            ):
+                indirect_whole = True
+                break
 
-    # Directly added or modified tests, and tests referencing changed module-level names.
-    selected: set[str] = {qid for qid, dump in new_mod.tests.items() if old_mod.tests.get(qid) != dump}
-    selected.update(_tests_using_names(new_mod, expanded_names))
-
-    # Class-level diffs for Test* classes.
-    all_nested = old_mod.nested_test_classes | new_mod.nested_test_classes
+    indirect: set[str] = _tests_using_names(new_mod, expanded) if (expanded and not indirect_whole) else set()
     for cname, c_tests in new_mod.class_tests.items():
-        if _class_changed(old_mod, new_mod, cname):
-            if cname in all_nested or cname in all_base_names:
-                return True, set(new_mod.tests), expanded_names
         if cname not in old_mod.class_tests:
-            selected.update(c_tests)
-            continue
-        if new_mod.class_headers.get(cname) != old_mod.class_headers.get(cname):
-            selected.update(c_tests)
             continue
         if new_mod.class_other.get(cname) != old_mod.class_other.get(cname):
-            selected.update(c_tests)
+            indirect.update(c_tests)
+            non_test_changed = True
             continue
-        if expanded_names & new_mod.class_header_refs.get(cname, frozenset()):
-            selected.update(c_tests)
+        if expanded & new_mod.class_header_refs.get(cname, frozenset()):
+            indirect.update(c_tests)
+        c_ch = _changed_keys(old_mod.class_non_tests.get(cname, {}), new_mod.class_non_tests.get(cname, {}))
+        if not c_ch:
             continue
-        c_ch_helpers = _changed_dict_keys(old_mod.class_helpers.get(cname, {}), new_mod.class_helpers.get(cname, {}))
-        c_ch_fixtures = _changed_dict_keys(old_mod.class_fixtures.get(cname, {}), new_mod.class_fixtures.get(cname, {}))
-        c_changed = c_ch_helpers | c_ch_fixtures
-        if c_changed:
-            c_deps = {
-                **new_mod.class_helper_refs.get(cname, {}),
-                **new_mod.class_fixture_refs.get(cname, {}),
-                **old_mod.class_helper_refs.get(cname, {}),
-                **old_mod.class_fixture_refs.get(cname, {}),
-            }
-            c_expanded = _reverse_closure(c_changed, c_deps)
-            c_autouse = old_mod.class_autouse.get(cname, frozenset()) | new_mod.class_autouse.get(cname, frozenset())
-            if (c_expanded & c_autouse) or (c_expanded & new_mod.class_header_refs.get(cname, frozenset())):
-                selected.update(c_tests)
-                continue
-            for qid in c_tests:
-                if new_mod.test_refs.get(qid, frozenset()) & c_expanded:
-                    selected.add(qid)
+        non_test_changed = True
+        c_deps = {**old_mod.class_non_test_refs.get(cname, {}), **new_mod.class_non_test_refs.get(cname, {})}
+        c_exp = _reverse_closure(c_ch, c_deps)
+        c_auto = old_mod.class_autouse.get(cname, frozenset()) | new_mod.class_autouse.get(cname, frozenset())
+        if (c_exp & c_auto) or (c_exp & new_mod.class_header_refs.get(cname, frozenset())):
+            indirect.update(c_tests)
+        else:
+            indirect.update(qid for qid in c_tests if new_mod.test_refs.get(qid, frozenset()) & c_exp)
 
-    return False, selected, expanded_names
+    return direct, indirect, indirect_whole, non_test_changed
+
+
+def _diff_conftest(old_src: str | None, new_src: str) -> tuple[bool, set[str]]:
+    """Return ``(whole_scope, changed_names)`` for a changed conftest.py."""
+    new_mod = _parse_module_simple(new_src)
+    if new_mod is None or old_src is None:
+        return True, set()
+    old_mod = _parse_module_simple(old_src)
+    if old_mod is None:
+        return True, set()
+    if new_mod.other_stmts != old_mod.other_stmts or new_mod.import_stars != old_mod.import_stars:
+        return True, set()
+    if _changed_keys(old_mod.hooks, new_mod.hooks):
+        return True, set()
+    changed = _changed_keys(old_mod.non_tests, new_mod.non_tests)
+    if not changed:
+        return False, set()
+    expanded = _reverse_closure(changed, {**old_mod.non_test_refs, **new_mod.non_test_refs})
+    if (
+        (expanded & (old_mod.autouse | new_mod.autouse))
+        or (expanded & (old_mod.other_refs | new_mod.other_refs))
+        or (expanded & set(new_mod.hook_refs))
+        or any(new_mod.hook_refs[h] & expanded for h in new_mod.hook_refs)
+        or old_mod.has_dynamic
+        or new_mod.has_dynamic
+    ):
+        return True, expanded
+    return False, expanded
 
 
 def _git_verify_base(base: str, root: Path) -> None:
@@ -1066,9 +1008,7 @@ def _git_show_optional(base: str, rel: str, root: Path) -> str | None:
         text=True,
         check=False,
     )
-    if run.returncode == 0:
-        return run.stdout
-    return None
+    return run.stdout if run.returncode == 0 else None
 
 
 @contextmanager
@@ -1117,216 +1057,133 @@ def _is_test_helper_py(rel: str, root: Path) -> bool:
     if "tests" in p.parts:
         return True
     if p.parts and p.parts[0] == "evals" and len(p.parts) >= 2:
-        roots = set(impacted.collected_roots(root))
-        return f"evals/{p.parts[1]}" in roots
+        return f"evals/{p.parts[1]}" in set(impacted.collected_roots(root))
     return False
+
+
+def _is_indirect_data_file(rel: str) -> bool:
+    if rel.endswith(".py"):
+        return False
+    p = PurePosixPath(rel)
+    if p.name == "pyproject.toml" or p.name.lower().startswith("readme"):
+        return False
+    return True
 
 
 def _file_in_conftest_scope(test_rel: str, conftest_rel: str) -> bool:
     folder = PurePosixPath(conftest_rel).parent
+    return folder == PurePosixPath(".") or PurePosixPath(test_rel).is_relative_to(folder)
+
+
+def _dir_depth(test_rel: str, conftest_rel: str) -> int:
+    folder = PurePosixPath(conftest_rel).parent
+    test_dir = PurePosixPath(test_rel).parent
     if folder == PurePosixPath("."):
-        return True
-    return PurePosixPath(test_rel).is_relative_to(folder)
+        return 0 if test_dir == PurePosixPath(".") else len(test_dir.parts)
+    try:
+        rel_dir = test_dir.relative_to(folder)
+        return 0 if rel_dir == PurePosixPath(".") else len(rel_dir.parts)
+    except ValueError:
+        return len(test_dir.parts) + 1
 
 
-def _descendant_conftests(conftest_rel: str, scoped: Sequence[str], root: Path) -> list[str]:
+def _conftest_fixture_users(
+    conftest_rel: str,
+    changed_names: set[str],
+    scoped: Sequence[str],
+    root: Path,
+    parsed_cache: dict[str, _ParsedModule | None],
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Find tests in ``scoped`` that reference ``changed_names`` (including via descendant conftest chains)."""
+    def get_mod(rel: str) -> _ParsedModule | None:
+        if rel not in parsed_cache:
+            path = root / rel
+            parsed_cache[rel] = _parse_module_simple(path.read_text(encoding="utf-8", errors="ignore")) if path.is_file() else None
+        return parsed_cache[rel]
+
     base_dir = PurePosixPath(conftest_rel).parent
-    candidate_dirs: set[PurePosixPath] = set()
+    desc_dirs: set[PurePosixPath] = set()
     for t in scoped:
         cur = PurePosixPath(t).parent
         while cur != base_dir and cur != PurePosixPath("."):
-            candidate_dirs.add(cur)
+            desc_dirs.add(cur)
             cur = cur.parent
-    found: list[str] = []
-    for d in sorted(candidate_dirs, key=lambda x: (len(x.parts), x.as_posix())):
-        cf = (d / "conftest.py").as_posix()
-        if cf != conftest_rel and (root / cf).is_file():
-            found.append(cf)
-    return found
+    desc_conftests = [
+        (d / "conftest.py").as_posix()
+        for d in sorted(desc_dirs, key=lambda x: (len(x.parts), x.as_posix()))
+        if (d / "conftest.py").as_posix() != conftest_rel and (root / d / "conftest.py").is_file()
+    ]
 
-
-def _build_importer_index(
-    all_tests: Sequence[str],
-    parsed_cache: Mapping[str, _ParsedModule | None],
-) -> dict[str, list[str]]:
-    by_stem: dict[str, set[str]] = defaultdict(set)
-    for tref in all_tests:
-        mod = parsed_cache.get(tref)
-        if mod is None:
+    extra_by_cf: dict[str, set[str]] = {}
+    blocked_cfs: set[str] = set()
+    for cf in desc_conftests:
+        cf_parent = PurePosixPath(cf).parent
+        active = set(changed_names)
+        for prev_cf, prev_names in extra_by_cf.items():
+            if cf_parent.is_relative_to(PurePosixPath(prev_cf).parent):
+                active.update(prev_names)
+        cf_mod = get_mod(cf)
+        if cf_mod is None or cf_mod.has_dynamic:
+            blocked_cfs.add(cf)
             continue
-        for src_mod in mod.module_import_stars:
-            stem = src_mod.split(".")[-1]
-            if stem:
-                by_stem[stem].add(tref)
-        for src_mod in mod.imported_modules:
-            stem = src_mod.split(".")[-1]
-            if stem:
-                by_stem[stem].add(tref)
-        for src_mod, pairs in mod.imported_from_bindings.items():
-            stem = src_mod.split(".")[-1]
-            if stem:
-                by_stem[stem].add(tref)
-            for orig, _bound in pairs:
-                if orig and orig != "*":
-                    by_stem[orig].add(tref)
-        for entries in mod.local_imports.values():
-            for src_mod, orig, _bound, _is_mod in entries:
-                stem = src_mod.split(".")[-1]
-                if stem:
-                    by_stem[stem].add(tref)
-                if orig and orig != "*":
-                    by_stem[orig].add(tref)
-    return {k: sorted(v) for k, v in by_stem.items()}
+        cf_exp = _reverse_closure(active, cf_mod.non_test_refs)
+        if (
+            (cf_exp & cf_mod.autouse)
+            or (cf_exp & cf_mod.other_refs)
+            or (cf_exp & set(cf_mod.hook_refs))
+            or any(cf_mod.hook_refs[h] & cf_exp for h in cf_mod.hook_refs)
+        ):
+            blocked_cfs.add(cf)
+            continue
+        extra_by_cf[cf] = cf_exp
 
-
-def _select_cross_file_importers(
-    changed_rel: str,
-    changed_names: set[str],
-    all_tests: Sequence[str],
-    parsed_cache: dict[str, _ParsedModule | None],
-    *,
-    risky_names: set[str] | None = None,
-) -> tuple[set[str], dict[str, set[str]]]:
-    """Find other test files that (directly or via re-exports) import changed names from ``changed_rel``."""
     whole: set[str] = set()
     by_file: dict[str, set[str]] = defaultdict(set)
-    if not changed_names:
-        return whole, by_file
-
-    by_stem = _build_importer_index(all_tests, parsed_cache)
-    init_risky = set(risky_names) if risky_names is not None else set()
-    src_parsed = parsed_cache.get(changed_rel)
-    if src_parsed is not None:
-        init_risky.update(src_parsed.risky_classes & changed_names)
-
-    seen_names: dict[str, set[str]] = {changed_rel: set(changed_names)}
-    seen_risky: dict[str, set[str]] = {changed_rel: set(init_risky)}
-    queue: deque[tuple[str, set[str], set[str]]] = deque([(changed_rel, set(changed_names), set(init_risky))])
-
-    while queue:
-        cur_rel, cur_names, cur_risky = queue.popleft()
-        stem = PurePosixPath(cur_rel).stem
-        for tref in by_stem.get(stem, ()):
-            if tref == cur_rel:
-                continue
-            mod = parsed_cache.get(tref)
-            if mod is None:
-                continue
-
-            reexport_star = any(s.split(".")[-1] == stem for s in mod.module_import_stars)
-            local_hits: set[str] = set()
-            prop_risky: set[str] = set()
-            mod_whole = reexport_star
-
-            for src_mod, bounds in mod.imported_modules.items():
-                if src_mod.split(".")[-1] == stem:
-                    local_hits.update(bounds)
-            for src_mod, pairs in mod.imported_from_bindings.items():
-                if src_mod.split(".")[-1] == stem:
-                    for orig, bound in pairs:
-                        if orig in cur_names:
-                            local_hits.add(bound)
-                            if orig.startswith("test") or orig.startswith("Test") or orig in cur_risky:
-                                mod_whole = True
-                            if orig in cur_risky:
-                                prop_risky.add(bound)
-                else:
-                    for orig, bound in pairs:
-                        if orig == stem:
-                            local_hits.add(bound)
-                            if orig.startswith("test") or orig.startswith("Test"):
-                                mod_whole = True
-
-            class_local_hits: dict[str, set[str]] = defaultdict(set)
-            direct_tests: set[str] = set()
-            hit_classes_whole: set[str] = set()
-            for (scope, cname, owner), entries in mod.local_imports.items():
-                matched = False
-                for src_mod, orig, _bound, is_mod in entries:
-                    if is_mod:
-                        if src_mod.split(".")[-1] == stem:
-                            matched = True
-                    elif src_mod.split(".")[-1] == stem:
-                        if orig == "*" or orig in cur_names:
-                            matched = True
-                    elif orig == stem:
-                        matched = True
-                if not matched:
-                    continue
-                if scope == "test":
-                    direct_tests.add(owner)
-                elif scope in ("helper", "fixture"):
-                    local_hits.add(owner)
-                elif scope in ("hook", "other"):
-                    mod_whole = True
-                elif scope in ("class_helper", "class_fixture"):
-                    class_local_hits[cname].add(owner)
-                elif scope == "class_other":
-                    hit_classes_whole.add(cname)
-
-            if not (mod_whole or local_hits or class_local_hits or direct_tests or hit_classes_whole):
-                continue
-
-            mod_deps: dict[str, frozenset[str]] = {**mod.helper_refs, **mod.fixture_refs}
-            expanded = _reverse_closure(local_hits, mod_deps) if local_hits else set()
-            if (local_hits or class_local_hits) and mod.has_dynamic:
-                mod_whole = True
-            if local_hits and (
-                (expanded & mod.autouse_fixtures)
-                or (expanded & mod.other_refs)
-                or (expanded & mod.risky_classes)
-                or (expanded & set(mod.hook_refs))
-                or any(mod.hook_refs[h] & expanded for h in mod.hook_refs)
-            ):
-                mod_whole = True
-
-            if mod_whole:
-                whole.add(tref)
-            else:
-                if expanded:
-                    by_file[tref].update(_tests_using_names(mod, expanded))
-                for cname in hit_classes_whole:
-                    by_file[tref].update(mod.class_tests.get(cname, ()))
-                for cname, c_hits in class_local_hits.items():
-                    c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
-                    c_expanded = _reverse_closure(c_hits, c_deps)
-                    c_tests = mod.class_tests.get(cname, ())
-                    if (c_expanded & mod.class_autouse.get(cname, frozenset())) or (
-                        c_expanded & mod.class_header_refs.get(cname, frozenset())
-                    ):
-                        by_file[tref].update(c_tests)
-                    else:
-                        for qid in c_tests:
-                            if mod.test_refs.get(qid, frozenset()) & c_expanded:
-                                by_file[tref].add(qid)
-                by_file[tref].update(direct_tests)
-
-            propagated = (set(cur_names) | _reverse_closure(set(cur_names), mod_deps)) if reexport_star else set(expanded)
-            if reexport_star:
-                prop_risky.update(cur_risky)
-            new_prop = propagated - seen_names.get(tref, set())
-            new_risky = prop_risky - seen_risky.get(tref, set())
-            if new_prop or new_risky:
-                seen_names.setdefault(tref, set()).update(new_prop)
-                seen_risky.setdefault(tref, set()).update(new_risky)
-                queue.append((tref, new_prop, new_risky))
+    for t in scoped:
+        if any(_file_in_conftest_scope(t, cf) for cf in blocked_cfs):
+            whole.add(t)
+            continue
+        t_names = set(changed_names)
+        for cf, cf_names in extra_by_cf.items():
+            if _file_in_conftest_scope(t, cf):
+                t_names.update(cf_names)
+        mod = get_mod(t)
+        if mod is None or mod.has_dynamic or any(s.endswith("conftest") for s in mod.import_stars):
+            whole.add(t)
+            continue
+        t_exp = _reverse_closure(t_names, mod.non_test_refs)
+        if (t_exp & set(mod.hook_refs)) or any(mod.hook_refs[h] & t_exp for h in mod.hook_refs):
+            whole.add(t)
+        else:
+            hits = _tests_using_names(mod, t_names)
+            if hits:
+                by_file[t].update(hits)
     return whole, by_file
 
 
-def _collect_ids_by_file(files: Sequence[str], root: Path) -> tuple[bool, dict[str, set[str]]]:
-    """Collect pytest nodeids grouped by file. Returns ``(all_ok, file -> set[nodeid])``."""
-    ids_by_file: dict[str, set[str]] = {f: set() for f in files}
-    all_ok = True
-    for suite_name, suite_files in split_suites(files):
+def _collect_all_ids(root: Path) -> tuple[list[str], set[str]]:
+    """Collect pytest nodeids for ALL discovered test files under ``root``."""
+    all_tests = impacted.discover_tests(root)
+    if not all_tests:
+        return [], set()
+    errors: list[str] = []
+    ids: set[str] = set()
+    for suite_name, suite_files in split_suites(all_tests):
         res = run_once("plain", suite_files, suite=suite_name, seed=0, root=root, collect_only=True)
         if res.returncode not in (0, 5):
-            all_ok = False
+            errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
             continue
-        for nid in res.collected_nodeids:
-            fp = nodeid_file(nid)
-            if fp in ids_by_file:
-                ids_by_file[fp].add(nid)
-    return all_ok, ids_by_file
+        ids.update(res.collected_nodeids)
+    return errors, ids
+
+
+def _dedup_direct_selectors(selectors: set[str]) -> tuple[str, ...]:
+    base_present = {s for s in selectors if "[" not in s}
+    out = sorted(
+        s for s in selectors
+        if "[" not in s or nodeid_base(s) not in base_present
+    )
+    return tuple(out)
 
 
 def select_changed_tests(
@@ -1334,8 +1191,8 @@ def select_changed_tests(
     base: str | None = None,
     root: Path = ROOT,
     require_origin_main: bool = False,
-) -> tuple[list[str], str]:
-    """Select exact node-id selectors for new or changed tests against ``base``."""
+) -> Selection:
+    """Select direct (new/changed) tests and ranked indirect candidates against ``base``."""
     ref, note = _resolve_flaky_base(base, root, require_origin_main=require_origin_main)
     _git_verify_base(ref, root)
     changed = impacted.changed_files(ref, root)
@@ -1344,156 +1201,135 @@ def select_changed_tests(
         roots = ", ".join(impacted.collected_roots(root))
         raise ValueError(f"test file(s) outside collected pytest folders ({roots}): {', '.join(uncollected)}")
 
+    ref_label = ref[:12] if len(ref) == 40 and all(c in "0123456789abcdef" for c in ref) else ref
+    msg = f"changed vs {ref_label}" + (f" ({note})" if note else "")
+    if not changed:
+        return Selection(direct=(), indirect=(), note=msg)
+
     all_tests = impacted.discover_tests(root)
     all_test_set = set(all_tests)
 
-    ref_label = ref[:12] if len(ref) == 40 and all(c in "0123456789abcdef" for c in ref) else ref
-    msg = f"changed vs {ref_label}" + (f" ({note})" if note else "")
+    # 1. Compare collection for ALL test files at head vs base (catches new parametrize cases from data files / production lists).
+    head_errors, head_ids = _collect_all_ids(root)
+    errors: list[str] = list(head_errors)
+    added_ids: set[str] = set()
+    base_ids: set[str] = set()
+    base_collect_failed = False
+    if not head_errors:
+        with _base_worktree(ref, root) as base_wt:
+            base_errors, base_ids = _collect_all_ids(base_wt)
+        if base_errors:
+            base_collect_failed = True
+            for err in base_errors:
+                print(f"flaky: warning: base {err}; falling back to changed-file collection for base", file=sys.stderr)
+        else:
+            added_ids = head_ids - base_ids
 
-    whole_files: set[str] = set()
-    selected_by_file: dict[str, set[str]] = defaultdict(set)
-    changed_test_exports: list[tuple[str, set[str]]] = []
-    modified_for_collect: list[str] = []
-    graph_changed: list[str] = []
+    direct: set[str] = set(added_ids)
+    indirect_dist: dict[str, int] = {}
+    indirect_test_files: set[str] = set()
+    indirect_graph_changed: list[str] = []
     parsed_cache: dict[str, _ParsedModule | None] = {}
 
-    def get_parsed(rel: str) -> _ParsedModule | None:
-        if rel not in parsed_cache:
-            path = root / rel
-            parsed_cache[rel] = _parse_module(path.read_text(encoding="utf-8", errors="ignore")) if path.is_file() else None
-        return parsed_cache[rel]
+    def record_indirect(sel: str, dist: int) -> None:
+        prev = indirect_dist.get(sel)
+        if prev is None or dist < prev:
+            indirect_dist[sel] = dist
 
     for rel in changed:
         p = PurePosixPath(rel)
         if p.name == "conftest.py":
             scoped = [t for t in all_tests if _file_in_conftest_scope(t, rel)]
             if not (root / rel).is_file():
-                whole_files.update(scoped)
+                for t in scoped:
+                    record_indirect(t, 1 + _dir_depth(t, rel))
                 continue
             old_src = _git_show_optional(ref, rel, root)
             new_src = (root / rel).read_text(encoding="utf-8", errors="ignore")
-            is_whole, _, changed_names = _diff_module(old_src, new_src)
-            if is_whole:
-                whole_files.update(scoped)
-            elif changed_names:
-                desc_conftests = _descendant_conftests(rel, scoped, root)
-                extra_by_conftest: dict[str, set[str]] = {}
-                blocked_conftests: set[str] = set()
-                for cf in desc_conftests:
-                    cf_parent = PurePosixPath(cf).parent
-                    active = set(changed_names)
-                    for prev_cf, prev_names in extra_by_conftest.items():
-                        if cf_parent.is_relative_to(PurePosixPath(prev_cf).parent):
-                            active.update(prev_names)
-                    cf_mod = get_parsed(cf)
-                    if cf_mod is None or cf_mod.has_dynamic:
-                        blocked_conftests.add(cf)
-                        continue
-                    cf_deps = {**cf_mod.helper_refs, **cf_mod.fixture_refs}
-                    cf_expanded = _reverse_closure(active, cf_deps)
-                    if (
-                        (cf_expanded & cf_mod.autouse_fixtures)
-                        or (cf_expanded & cf_mod.other_refs)
-                        or (cf_expanded & set(cf_mod.hook_refs))
-                        or any(cf_mod.hook_refs[h] & cf_expanded for h in cf_mod.hook_refs)
-                    ):
-                        blocked_conftests.add(cf)
-                        continue
-                    extra_by_conftest[cf] = cf_expanded
+            whole_scope, changed_names = _diff_conftest(old_src, new_src)
+            if whole_scope:
                 for t in scoped:
-                    if any(_file_in_conftest_scope(t, cf) for cf in blocked_conftests):
-                        whole_files.add(t)
-                        continue
-                    t_names = set(changed_names)
-                    for cf, cf_names in extra_by_conftest.items():
-                        if _file_in_conftest_scope(t, cf):
-                            t_names.update(cf_names)
-                    mod = get_parsed(t)
-                    if mod is None or mod.has_dynamic or any(s.endswith("conftest") for s in mod.module_import_stars):
-                        whole_files.add(t)
-                        continue
-                    t_deps = {**mod.helper_refs, **mod.fixture_refs}
-                    t_expanded = _reverse_closure(t_names, t_deps)
-                    if (t_expanded & set(mod.hook_refs)) or any(mod.hook_refs[h] & t_expanded for h in mod.hook_refs):
-                        whole_files.add(t)
-                    else:
-                        selected_by_file[t].update(_tests_using_names(mod, t_names))
+                    record_indirect(t, 1 + _dir_depth(t, rel))
+            elif changed_names:
+                whole_files, by_file = _conftest_fixture_users(rel, changed_names, scoped, root, parsed_cache)
+                for t in whole_files:
+                    record_indirect(t, 1 + _dir_depth(t, rel))
+                for t, qids in by_file.items():
+                    d = 1 + _dir_depth(t, rel)
+                    for qid in qids:
+                        record_indirect(f"{t}::{qid}", d)
             continue
 
         if rel in all_test_set:
             if not (root / rel).is_file():
-                continue  # deleted test file: nothing to run
+                continue  # deleted test file
             old_src = _git_show_optional(ref, rel, root)
             new_src = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if old_src is None:
-                whole_files.add(rel)
-                new_mod = get_parsed(rel)
-                if new_mod is not None:
-                    exports = (
-                        set(new_mod.helpers)
-                        | set(new_mod.fixtures)
-                        | set(new_mod.tests)
-                        | set(new_mod.class_tests)
-                        | set(new_mod.imports)
-                    )
-                    if exports:
-                        changed_test_exports.append((rel, exports))
+                # Brand-new test file: added_ids covers it when base collection succeeded.
+                if base_collect_failed and not head_errors:
+                    direct.update(nid for nid in head_ids if nodeid_file(nid) == rel)
+                elif head_errors:
+                    direct.add(rel)
+                new_mod = _parse_module_simple(new_src)
+                if new_mod is not None and new_mod.non_tests:
+                    indirect_test_files.add(rel)
+                    indirect_graph_changed.append(rel)
                 continue
-            is_whole, test_qids, changed_names = _diff_module(old_src, new_src)
-            if is_whole:
-                whole_files.add(rel)
+            d_qids, i_qids, i_whole, nt_changed = _diff_test_file(old_src, new_src)
+            for qid in d_qids:
+                direct.add(f"{rel}::{qid}")
+            if base_collect_failed and not head_errors:
+                with _base_worktree(ref, root) as base_wt:
+                    res_b = run_once("plain", [rel], suite="core" if rel.startswith("core-py/") else "root", seed=0, root=base_wt, collect_only=True)
+                if res_b.returncode in (0, 5):
+                    b_set = set(res_b.collected_nodeids)
+                    h_set = {nid for nid in head_ids if nodeid_file(nid) == rel}
+                    direct.update(h_set - b_set)
+            if i_whole:
+                record_indirect(rel, 0)
             else:
-                if test_qids:
-                    selected_by_file[rel].update(test_qids)
-                modified_for_collect.append(rel)
-            if changed_names:
-                changed_test_exports.append((rel, changed_names))
+                for qid in i_qids:
+                    record_indirect(f"{rel}::{qid}", 0)
+            if nt_changed:
+                indirect_test_files.add(rel)
+                indirect_graph_changed.append(rel)
             continue
 
-        if not rel.endswith(".py") or _is_test_helper_py(rel, root):
-            graph_changed.append(rel)
+        # Production .py files, README*, and pyproject.toml select nothing in the indirect bucket.
+        if _is_test_helper_py(rel, root) or _is_indirect_data_file(rel):
+            indirect_graph_changed.append(rel)
 
-    if graph_changed:
-        imp_plan = impacted.plan(graph_changed, root=root, budget=1e12, base=ref)
-        for t, _d, _s in imp_plan.impacted:
-            whole_files.add(t)
+    if indirect_graph_changed:
+        imp_plan = impacted.plan(indirect_graph_changed, root=root, budget=1e12, base=ref)
+        for t, d, _s in imp_plan.impacted:
+            if t in indirect_test_files:
+                continue  # same-file users already handled above at distance 0
+            record_indirect(t, max(1, d))
 
-    if changed_test_exports:
-        for t in all_tests:
-            get_parsed(t)
-        for src_rel, changed_names in changed_test_exports:
-            w, by_f = _select_cross_file_importers(src_rel, changed_names, all_tests, parsed_cache)
-            whole_files.update(w)
-            for tf, qids in by_f.items():
-                selected_by_file[tf].update(qids)
+    # If head collection failed on a changed test file, keep it in direct so build_plan reports the failure.
+    if head_errors:
+        for rel in changed:
+            if rel in all_test_set and (root / rel).is_file():
+                direct.add(rel)
 
-    # Compare pytest's own collected nodeids at base vs head for modified files not already whole-file.
-    to_diff_collect = [f for f in modified_for_collect if f not in whole_files]
-    if to_diff_collect:
-        head_ok, head_ids = _collect_ids_by_file(to_diff_collect, root)
-        if not head_ok:
-            whole_files.update(to_diff_collect)
-        else:
-            with _base_worktree(ref, root) as base_wt:
-                base_ok, base_ids = _collect_ids_by_file(to_diff_collect, base_wt)
-            for rel in to_diff_collect:
-                if not base_ok:
-                    whole_files.add(rel)
-                    continue
-                new_ids = head_ids.get(rel, set()) - base_ids.get(rel, set())
-                existing_bases = {q.split("[", 1)[0] for q in selected_by_file[rel]}
-                for nid in sorted(new_ids):
-                    tail = nid.split("::", 1)[1] if "::" in nid else nid
-                    if tail.split("[", 1)[0] not in existing_bases:
-                        selected_by_file[rel].add(tail)
-
-    selectors: set[str] = set(whole_files)
-    for rel, qids in selected_by_file.items():
-        if rel in whole_files:
-            continue
-        for qid in qids:
-            selectors.add(f"{rel}::{qid}")
-    return sorted(selectors), msg
+    direct_tuple = _dedup_direct_selectors(direct)
+    direct_set = set(direct_tuple)
+    filtered_indirect = sorted(
+        (
+            (s, d) for s, d in indirect_dist.items()
+            if s not in direct_set and nodeid_base(s) not in direct_set
+        ),
+        key=lambda kv: (kv[1], kv[0]),
+    )
+    return Selection(
+        direct=direct_tuple,
+        indirect=tuple(filtered_indirect),
+        note=msg,
+        errors=tuple(errors),
+        head_nodeids=tuple(sorted(head_ids)) if not head_errors else None,
+        added_nodeids=frozenset(added_ids),
+    )
 
 
 def select_targets(
@@ -1502,14 +1338,14 @@ def select_targets(
     base: str | None = None,
     root: Path = ROOT,
     require_origin_main: bool = False,
-) -> tuple[list[str], str]:
-    """Return sorted target selectors (explicit files/nodeids or changed tests vs base)."""
+) -> Selection:
+    """Return a Selection (explicit targets are all direct; otherwise diff vs base)."""
     if explicit_targets:
-        targets = sorted({normalize_rel(t, root) for t in explicit_targets})
+        targets = tuple(sorted({normalize_rel(t, root) for t in explicit_targets}))
         missing = [t for t in targets if not (root / nodeid_file(t)).is_file()]
         if missing:
             raise FileNotFoundError(f"test target(s) not found: {', '.join(missing)}")
-        return targets, "explicit targets"
+        return Selection(direct=targets, indirect=(), note="explicit targets")
     return select_changed_tests(base=base, root=root, require_origin_main=require_origin_main)
 
 
@@ -1712,12 +1548,16 @@ def run_once(
         outcomes: dict[str, str] = {}
         collected_nodeids: tuple[str, ...] = ()
         marker_skipped: dict[str, str] = {}
+        skip_reasons: dict[str, str] = {}
+        durations: dict[str, float] = {}
         if out_file.is_file():
             data = json.loads(out_file.read_text(encoding="utf-8"))
             failed = tuple(data.get("failed", ()))
             outcomes = {str(k): str(v) for k, v in data.get("outcomes", {}).items()}
             collected_nodeids = tuple(str(x) for x in data.get("collected_nodeids", ()))
             marker_skipped = {str(k): str(v) for k, v in data.get("marker_skipped", {}).items()}
+            skip_reasons = {str(k): str(v) for k, v in data.get("skip_reasons", {}).items()}
+            durations = {str(k): float(v) for k, v in data.get("durations", {}).items()}
 
     return RunResult(
         suite=suite,
@@ -1736,7 +1576,55 @@ def run_once(
         busy_procs=busy_procs if kind == "busy" else 0,
         collected_nodeids=collected_nodeids,
         marker_skipped=marker_skipped,
+        skip_reasons=skip_reasons,
+        durations=durations,
     )
+
+
+def run_normal_outcomes(
+    nodeids: Sequence[str],
+    *,
+    root: Path = ROOT,
+    timeout: float | None = None,
+) -> dict[str, str]:
+    """Run ``nodeids`` in a normal pytest environment (no FLAKY_* env vars) and return outcomes."""
+    outcomes: dict[str, str] = {}
+    if not nodeids:
+        return outcomes
+    for _suite, suite_nids in split_suites(nodeids):
+        with tempfile.TemporaryDirectory(prefix="flaky-normal-") as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "_flaky_normal_probe.py").write_text(_NORMAL_PROBE_PLUGIN_SOURCE, encoding="utf-8")
+            out_file = tmp_path / "normal.json"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FLAKY_")}
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(tmp_path)
+            config_args = ["-c", str(root / "pyproject.toml")] if (root / "pyproject.toml").is_file() else []
+            cmd = [
+                sys.executable,
+                "-m",
+                "pytest",
+                *config_args,
+                "-p",
+                "_flaky_normal_probe",
+                f"--flaky-normal-out={out_file}",
+                f"--basetemp={tmp_path / 'basetemp'}",
+                "-o",
+                f"cache_dir={tmp_path / 'cache'}",
+                "-q",
+                *suite_nids,
+            ]
+            try:
+                subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+            except subprocess.TimeoutExpired:
+                for nid in suite_nids:
+                    outcomes[nid] = "timeout"
+                continue
+            if out_file.is_file():
+                data = json.loads(out_file.read_text(encoding="utf-8"))
+                for k, v in data.get("outcomes", {}).items():
+                    outcomes[str(k)] = str(v)
+    return outcomes
 
 
 def _tail_lines(text: str, limit: int = 30) -> str:
@@ -1753,8 +1641,9 @@ def _build_shards(
     *,
     parts: int | None,
     target_seconds: float | None,
+    measured: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Pack ``(nodeid, round)`` units into balanced shards sized from ``timings``.
+    """Pack ``(nodeid, round)`` units into balanced shards sized from ``measured`` and ``timings``.
 
     Same-file tests stay grouped within a round whenever the file's estimated round fits
     inside ``target_seconds`` so ``kind=order`` still shuffles intra-file order.
@@ -1773,11 +1662,11 @@ def _build_shards(
     for (_suite, fp), nids in by_suite_file.items():
         if fp in timings:
             denom = max(1, total_by_file.get(fp, len(nids)))
-            per = max(0.05, float(timings[fp]) / denom)
+            fallback = max(0.05, float(timings[fp]) / denom)
         else:
-            per = DEFAULT_TEST_SECONDS
+            fallback = DEFAULT_TEST_SECONDS
         for nid in nids:
-            test_sec[nid] = per
+            test_sec[nid] = max(0.05, float(measured[nid])) if (measured and nid in measured) else fallback
 
     batches: list[dict[str, Any]] = []
     for run_idx in range(total_rounds):
@@ -1854,9 +1743,36 @@ def _build_shards(
     return shards
 
 
+def _measure_first_round(
+    nodeids: Sequence[str],
+    *,
+    outer_seed: int,
+    root: Path,
+    timeout: float,
+) -> tuple[dict[str, float], list[str]]:
+    """Run one plain round for tests without timing entries and return ``(durations, errors)``."""
+    measured: dict[str, float] = {}
+    errors: list[str] = []
+    by_suite_file: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for nid in sorted(set(nodeids)):
+        fp = nodeid_file(nid)
+        suite = "core" if fp.startswith("core-py/") else "root"
+        by_suite_file[(suite, fp)].append(nid)
+    for (suite, fp), nids in sorted(by_suite_file.items()):
+        res = run_once("plain", nids, suite=suite, seed=outer_seed, root=root, timeout=timeout)
+        if res.timed_out:
+            errors.append(f"timing probe timed out after {timeout:g}s for {fp} ({len(nids)} test(s))")
+            continue
+        fallback = max(0.05, res.duration / max(1, len(nids)))
+        for nid in nids:
+            measured[nid] = max(0.05, float(res.durations.get(nid, fallback)))
+    return measured, errors
+
+
 def build_plan(
     targets: Sequence[str],
     *,
+    indirect_targets: Sequence[tuple[str, int]] = (),
     root: Path = ROOT,
     parts: int | None = None,
     target_seconds: float | None = None,
@@ -1865,64 +1781,122 @@ def build_plan(
     base_seed: int | None = None,
     exceptions_path: Path = EXCEPTIONS_PATH,
     timings_map: Mapping[str, float] | None = None,
+    sample_cap: int = DEFAULT_SAMPLE_CAP,
+    max_shards: int = DEFAULT_MAX_SHARDS,
+    head_nodeids: Sequence[str] | None = None,
+    added_nodeids: frozenset[str] = frozenset(),
+    initial_errors: Sequence[str] = (),
     note: str = "",
     bootstrap: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Expand ``targets`` via pytest collection, apply explicit exceptions, and shard ``(test x round)``."""
+    """Expand direct and sampled indirect selectors, measure missing timings, apply exceptions and caps, and shard."""
     if parts is not None and parts < 1:
         raise ValueError(f"parts must be >= 1, got {parts}")
     if min_rounds < 1:
         raise ValueError(f"min_rounds must be >= 1, got {min_rounds}")
+    if sample_cap < 0:
+        raise ValueError(f"sample_cap must be >= 0, got {sample_cap}")
+    if max_shards < 1:
+        raise ValueError(f"max_shards must be >= 1, got {max_shards}")
+
     total_rounds = min_rounds if max_runs is None else max_runs
     outer_seed = random.SystemRandom().randint(1, 2**31 - 1) if base_seed is None else base_seed
     exceptions = load_exceptions(exceptions_path)
+    exc_label = _display_path(exceptions_path, root)
     timings = impacted.load_seconds(root) if timings_map is None else timings_map
 
     exempt: list[dict[str, str]] = []
-    active_selectors: list[str] = []
+    errors: list[str] = list(initial_errors)
+
+    if parts is not None and parts > max_shards:
+        errors.append(
+            f"requested {parts} shard(s), exceeding hard cap of {max_shards}; "
+            f"split the change or add explicit entries with reasons to {exc_label}"
+        )
+
+    active_direct: list[str] = []
     for sel in sorted(set(targets)):
         exc = match_exception(sel, exceptions)
         if exc is not None:
             exempt.append({"target": sel, "pattern": exc.pattern, "reason": exc.reason})
         else:
-            active_selectors.append(sel)
+            active_direct.append(sel)
 
-    errors: list[str] = []
-    expected_nodeids: list[str] = []
+    active_indirect: list[tuple[str, int]] = []
+    for sel, dist in indirect_targets:
+        exc = match_exception(sel, exceptions)
+        if exc is not None:
+            exempt.append({"target": sel, "pattern": exc.pattern, "reason": exc.reason})
+        else:
+            active_indirect.append((sel, dist))
+
+    collected_all: list[str] = []
+    if head_nodeids is not None:
+        collected_all = list(head_nodeids)
+    else:
+        all_active = sorted({*active_direct, *(s for s, _d in active_indirect)})
+        for suite_name, suite_targets in split_suites(all_active):
+            unique_files = sorted({nodeid_file(t) for t in suite_targets})
+            res = run_once("plain", unique_files, suite=suite_name, seed=outer_seed, root=root, collect_only=True)
+            if res.returncode == 5 or (res.returncode == 0 and not res.collected_nodeids):
+                errors.append(f"nothing collected for suite {suite_name}: {', '.join(suite_targets)}")
+                continue
+            if res.returncode != 0:
+                errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
+                continue
+            collected_all.extend(res.collected_nodeids)
+
+    collected_by_file: dict[str, list[str]] = defaultdict(list)
     total_by_file: dict[str, int] = defaultdict(int)
     file_non_exempt: dict[str, set[str]] = defaultdict(set)
-    suites = split_suites(active_selectors)
-    for suite_name, suite_targets in suites:
-        unique_files = sorted({nodeid_file(t) for t in suite_targets})
-        res = run_once("plain", unique_files, suite=suite_name, seed=outer_seed, root=root, collect_only=True)
-        if res.returncode == 5 or (res.returncode == 0 and not res.collected_nodeids):
-            errors.append(f"nothing collected for suite {suite_name}: {', '.join(suite_targets)}")
-            continue
-        if res.returncode != 0:
-            errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
-            continue
-        for nid in res.collected_nodeids:
-            fp = nodeid_file(nid)
-            total_by_file[fp] += 1
-            if match_exception(nid, exceptions) is None:
-                file_non_exempt[fp].add(nid)
-        for sel in suite_targets:
-            matched = [nid for nid in res.collected_nodeids if selector_matches_nodeid(sel, nid)]
-            if not matched:
-                errors.append(f"selector collected 0 tests: {sel}")
-                continue
-            for nid in matched:
-                exc = match_exception(nid, exceptions)
-                if exc is not None:
-                    exempt.append({"target": nid, "pattern": exc.pattern, "reason": exc.reason})
-                else:
-                    expected_nodeids.append(nid)
+    for nid in collected_all:
+        fp = nodeid_file(nid)
+        collected_by_file[fp].append(nid)
+        total_by_file[fp] += 1
+        if match_exception(nid, exceptions) is None:
+            file_non_exempt[fp].add(nid)
 
-    expected_nodeids = sorted(set(expected_nodeids))
-    siblings_by_file = {fp: sorted(nids) for fp, nids in sorted(file_non_exempt.items()) if len(nids) > 1}
-    run_selectors = sorted({s for s in active_selectors if any(selector_matches_nodeid(s, nid) for nid in expected_nodeids)})
-    shards = _build_shards(
-        expected_nodeids,
+    direct_set: set[str] = set()
+    for sel in active_direct:
+        fp = nodeid_file(sel)
+        matched = [nid for nid in collected_by_file.get(fp, ()) if selector_matches_nodeid(sel, nid)]
+        if not matched:
+            if not errors:
+                errors.append(f"selector collected 0 tests: {sel}")
+            continue
+        for nid in matched:
+            exc = match_exception(nid, exceptions)
+            if exc is not None:
+                exempt.append({"target": nid, "pattern": exc.pattern, "reason": exc.reason})
+            else:
+                direct_set.add(nid)
+
+    indirect_min_dist: dict[str, int] = {}
+    for sel, dist in active_indirect:
+        fp = nodeid_file(sel)
+        for nid in collected_by_file.get(fp, ()):
+            if not selector_matches_nodeid(sel, nid):
+                continue
+            if nid in direct_set:
+                continue
+            exc = match_exception(nid, exceptions)
+            if exc is not None:
+                exempt.append({"target": nid, "pattern": exc.pattern, "reason": exc.reason})
+                continue
+            prev = indirect_min_dist.get(nid)
+            if prev is None or dist < prev:
+                indirect_min_dist[nid] = dist
+
+    indirect_ranked = sorted(indirect_min_dist.items(), key=lambda kv: (kv[1], kv[0]))
+    indirect_total = len(indirect_ranked)
+    sampled_list = [nid for nid, _d in indirect_ranked[:sample_cap]]
+    indirect_left = max(0, indirect_total - len(sampled_list))
+    direct_list = sorted(direct_set)
+
+    # Pre-check direct shard count with baseline estimates before spending time on timing probes.
+    measured_seconds: dict[str, float] = {}
+    pre_direct_shards = _build_shards(
+        direct_list,
         total_rounds,
         outer_seed,
         timings,
@@ -1930,6 +1904,88 @@ def build_plan(
         parts=parts,
         target_seconds=target_seconds,
     )
+    if len(pre_direct_shards) > max_shards and direct_list:
+        errors.append(
+            f"new and changed tests need {len(pre_direct_shards)} shard(s) for {len(direct_list)} test(s), "
+            f"exceeding hard cap of {max_shards}; split the change or add explicit entries with reasons to {exc_label}"
+        )
+    elif target_seconds is not None and target_seconds > 0:
+        unmeasured = [
+            nid for nid in [*direct_list, *sampled_list]
+            if nodeid_file(nid) not in timings or nid in added_nodeids
+        ]
+        if unmeasured:
+            probe_timeout = max(DEFAULT_BUDGET, float(target_seconds))
+            measured_seconds, probe_errors = _measure_first_round(
+                unmeasured, outer_seed=outer_seed, root=root, timeout=probe_timeout
+            )
+            errors.extend(probe_errors)
+
+    direct_shards = _build_shards(
+        direct_list,
+        total_rounds,
+        outer_seed,
+        timings,
+        total_by_file,
+        parts=parts,
+        target_seconds=target_seconds,
+        measured=measured_seconds,
+    )
+    if len(direct_shards) > max_shards and direct_list:
+        msg = (
+            f"new and changed tests need {len(direct_shards)} shard(s) for {len(direct_list)} test(s), "
+            f"exceeding hard cap of {max_shards}; split the change or add explicit entries with reasons to {exc_label}"
+        )
+        if msg not in errors:
+            errors.append(msg)
+        shards = direct_shards
+        expected_nodeids = direct_list
+    elif sampled_list:
+        shards = _build_shards(
+            [*direct_list, *sampled_list],
+            total_rounds,
+            outer_seed,
+            timings,
+            total_by_file,
+            parts=parts,
+            target_seconds=target_seconds,
+            measured=measured_seconds,
+        )
+        if len(shards) > max_shards:
+            lo, hi = 0, len(sampled_list)
+            best_k = 0
+            best_shards = direct_shards
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = _build_shards(
+                    [*direct_list, *sampled_list[:mid]],
+                    total_rounds,
+                    outer_seed,
+                    timings,
+                    total_by_file,
+                    parts=parts,
+                    target_seconds=target_seconds,
+                    measured=measured_seconds,
+                )
+                if len(cand) <= max_shards:
+                    best_k = mid
+                    best_shards = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            indirect_left += len(sampled_list) - best_k
+            sampled_list = sampled_list[:best_k]
+            shards = best_shards
+        expected_nodeids = sorted(set(direct_list) | set(sampled_list))
+    else:
+        shards = direct_shards
+        expected_nodeids = direct_list
+
+    siblings_by_file = {fp: sorted(nids) for fp, nids in sorted(file_non_exempt.items()) if len(nids) > 1}
+    run_selectors = sorted({
+        s for s in [*active_direct, *(x for x, _d in active_indirect)]
+        if any(selector_matches_nodeid(s, nid) for nid in expected_nodeids)
+    })
     plan: dict[str, Any] = {
         "note": note,
         "bootstrap": bootstrap,
@@ -1938,8 +1994,15 @@ def build_plan(
         "total_rounds": total_rounds,
         "required_kinds": list(REQUIRED_KINDS),
         "seed": outer_seed,
+        "sample_cap": sample_cap,
+        "max_shards": max_shards,
         "selectors": run_selectors,
+        "direct_nodeids": direct_list,
+        "sampled_nodeids": sampled_list,
+        "indirect_total": indirect_total,
+        "indirect_left": indirect_left,
         "expected_nodeids": expected_nodeids,
+        "measured_seconds": {k: round(v, 3) for k, v in sorted(measured_seconds.items())},
         "siblings_by_file": siblings_by_file,
         "shards": shards,
         "exempt": exempt,
@@ -1958,9 +2021,9 @@ def _print_exemptions(exempt: Sequence[Mapping[str, str]]) -> None:
         print(f"flaky: exempt {key[0]} — {key[1]}")
 
 
-def _print_marker_skips(marker_skips: Sequence[Mapping[str, Any]]) -> None:
-    for item in marker_skips:
-        print(f"flaky: not proven (skipped/xfail by marker): {item['target']} — {item['reason']}")
+def _print_not_proven_here(items: Sequence[Mapping[str, Any]]) -> None:
+    for item in items:
+        print(f"flaky: not proven here: {item['target']} — {item['reason']}")
 
 
 def classify_results(
@@ -1968,7 +2031,7 @@ def classify_results(
     reports: Sequence[Mapping[str, Any]],
     expected_parts: int | None = None,
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-    """Verify shards and classify tests into ``(errors, proven_ids, marker_skipped_entries)``."""
+    """Verify shards and classify tests into ``(errors, proven_ids, not_proven_here_entries)``."""
     errors: list[str] = list(plan.get("errors", ()))
     shards = list(plan.get("shards", ()))
     n_parts = int(plan.get("parts", len(shards) or 1)) if expected_parts is None else expected_parts
@@ -1985,6 +2048,8 @@ def classify_results(
     passed_counts: dict[str, dict[str, int]] = {nid: defaultdict(int) for nid in expected_nodeids}
     outcome_seen: dict[str, set[str]] = {nid: set() for nid in expected_nodeids}
     marker_skipped: dict[str, str] = {}
+    skip_reasons: dict[str, str] = {}
+    normal_outcomes: dict[str, str] = {}
 
     for rep in reports:
         label = rep.get("part")
@@ -2024,6 +2089,14 @@ def classify_results(
         if isinstance(by_marker, dict):
             for nid, reason in by_marker.items():
                 marker_skipped.setdefault(str(nid), str(reason))
+        by_reason = rep.get("skip_reasons", {})
+        if isinstance(by_reason, dict):
+            for nid, reason in by_reason.items():
+                skip_reasons.setdefault(str(nid), str(reason))
+        by_normal = rep.get("normal_outcomes", {})
+        if isinstance(by_normal, dict):
+            for nid, state in by_normal.items():
+                normal_outcomes.setdefault(str(nid), str(state))
 
     missing_parts = sorted(expected_labels - seen_labels)
     if missing_parts:
@@ -2040,20 +2113,40 @@ def classify_results(
         errors.append(f"incomplete run: {len(seen_pairs)}/{len(expected_pairs)} test-round(s) completed; missing {preview}{suffix}")
 
     proven: list[str] = []
-    skipped_by_marker: list[dict[str, Any]] = []
+    not_proven_here: list[dict[str, Any]] = []
     for nid in expected_nodeids:
         kmap = passed_counts[nid]
         total_passed = sum(kmap.values())
         missing_kinds = [k for k in required_kinds if kmap.get(k, 0) < 1]
         states = sorted(outcome_seen[nid])
+        has_pass = bool(set(states) & {"passed", "xpassed"})
+        has_skip = bool(set(states) & {"skipped", "xfailed"})
+        normal_out = normal_outcomes.get(nid)
+
+        if has_skip and has_pass:
+            errors.append(f"test skipped only under the gate (observed outcomes: {', '.join(states)}): {nid}")
+            continue
+        if has_skip and normal_out is not None and normal_out not in ("skipped", "xfailed"):
+            errors.append(f"test skipped only under the gate ({normal_out} in a normal run): {nid}")
+            continue
         if total_passed >= min_rounds and not missing_kinds:
             proven.append(nid)
             continue
-        reason = marker_skipped.get(nid)
+
+        marker_reason = marker_skipped.get(nid)
+        raw_reason = skip_reasons.get(nid, "")
+        unavailable = bool(raw_reason and _is_job_unavailable_skip(raw_reason))
         non_pass = set(states) - {"passed", "xpassed"}
-        if reason and "failed" not in states and non_pass and non_pass <= {"skipped", "xfailed"}:
-            skipped_by_marker.append({"target": nid, "reason": reason, "outcomes": states})
+        if (
+            (marker_reason or unavailable)
+            and "failed" not in states
+            and non_pass
+            and non_pass <= {"skipped", "xfailed"}
+            and normal_out in ("skipped", "xfailed")
+        ):
+            not_proven_here.append({"target": nid, "reason": marker_reason or raw_reason, "outcomes": states})
             continue
+
         detail = f"{total_passed}/{min_rounds} passing round(s)"
         if missing_kinds:
             detail += f"; missing kind(s): {', '.join(missing_kinds)}"
@@ -2061,7 +2154,7 @@ def classify_results(
             detail += f"; observed outcomes: {', '.join(states)}"
         errors.append(f"test not proven steady: {nid} ({detail})")
 
-    return errors, proven, skipped_by_marker
+    return errors, proven, not_proven_here
 
 
 def verify_reports(
@@ -2070,7 +2163,7 @@ def verify_reports(
     expected_parts: int | None = None,
 ) -> list[str]:
     """Verify every shard succeeded and every non-exempt test passed required rounds and kinds."""
-    errors, _proven, _marker = classify_results(plan, reports, expected_parts)
+    errors, _proven, _not_proven = classify_results(plan, reports, expected_parts)
     return errors
 
 
@@ -2098,6 +2191,8 @@ def run_plan_part(
         "passed": {},
         "outcomes": {},
         "marker_skipped": {},
+        "skip_reasons": {},
+        "normal_outcomes": {},
         "error": "",
     }
     if plan.get("errors"):
@@ -2122,6 +2217,7 @@ def run_plan_part(
     passed_acc: dict[str, dict[str, int]] = defaultdict(dict)
     outcomes_acc: dict[str, set[str]] = defaultdict(set)
     marker_acc: dict[str, str] = {}
+    reason_acc: dict[str, str] = {}
 
     for b_idx, batch in enumerate(batches):
         if deadline is not None and time.monotonic() >= deadline:
@@ -2201,17 +2297,31 @@ def run_plan_part(
                     passed_acc[nid][kind] = passed_acc[nid].get(kind, 0) + 1
             if nid in res.marker_skipped:
                 marker_acc.setdefault(nid, res.marker_skipped[nid])
+            if nid in res.skip_reasons:
+                reason_acc.setdefault(nid, res.skip_reasons[nid])
+
+    # Confirm any skipped/xfailed tests also skip/xfail in a normal run (without FLAKY_* env vars).
+    skipped_to_check = sorted(
+        nid for nid, states in outcomes_acc.items()
+        if (states & {"skipped", "xfailed"}) and "failed" not in states
+    )
+    if skipped_to_check:
+        remaining = (deadline - time.monotonic()) if deadline is not None else None
+        probe_timeout = max(5.0, remaining) if remaining is not None else None
+        report["normal_outcomes"] = run_normal_outcomes(skipped_to_check, root=root, timeout=probe_timeout)
 
     report["executed"] = {nid: sorted(rs) for nid, rs in sorted(executed_acc.items())}
     report["passed"] = {nid: dict(sorted(km.items())) for nid, km in sorted(passed_acc.items())}
     report["outcomes"] = {nid: sorted(st) for nid, st in sorted(outcomes_acc.items())}
     report["marker_skipped"] = dict(sorted(marker_acc.items()))
+    report["skip_reasons"] = dict(sorted(reason_acc.items()))
     return report
 
 
 def run_flaky(
     targets: Sequence[str],
     *,
+    indirect_targets: Sequence[tuple[str, int]] = (),
     root: Path = ROOT,
     budget: float = DEFAULT_BUDGET,
     max_runs: int | None = None,
@@ -2219,13 +2329,19 @@ def run_flaky(
     base_seed: int | None = None,
     busy_procs: int | None = None,
     exceptions_path: Path = EXCEPTIONS_PATH,
+    sample_cap: int = DEFAULT_SAMPLE_CAP,
+    max_shards: int = DEFAULT_MAX_SHARDS,
+    head_nodeids: Sequence[str] | None = None,
+    added_nodeids: frozenset[str] = frozenset(),
+    initial_errors: Sequence[str] = (),
 ) -> int:
-    """Run ``targets`` across all flake-finding kinds and fail unless every test completes required rounds."""
-    if not targets:
+    """Run ``targets`` (and sampled ``indirect_targets``) across all flake-finding kinds."""
+    if not targets and not indirect_targets and not initial_errors:
         print("flaky: no new or changed tests; nothing to run")
         return 0
     plan, plan_errors = build_plan(
         targets,
+        indirect_targets=indirect_targets,
         root=root,
         parts=1,
         target_seconds=None,
@@ -2233,28 +2349,41 @@ def run_flaky(
         max_runs=max_runs,
         base_seed=base_seed,
         exceptions_path=exceptions_path,
+        sample_cap=sample_cap,
+        max_shards=max_shards,
+        head_nodeids=head_nodeids,
+        added_nodeids=added_nodeids,
+        initial_errors=initial_errors,
     )
     if plan["exempt"]:
         _print_exemptions(plan["exempt"])
+    if plan["indirect_left"] > 0:
+        print(
+            f"flaky: sampled {len(plan['sampled_nodeids'])}/{plan['indirect_total']} affected test(s) "
+            f"({plan['indirect_left']} left to the ordinary suite)"
+        )
     if plan_errors:
         for err in plan_errors:
             print(f"flaky: FAIL: {err}")
         return 1
     if not plan["expected_nodeids"]:
-        print(f"flaky: all {len(plan['exempt'])} selected test(s) are exempt; nothing to run")
+        if plan["exempt"]:
+            print(f"flaky: all {len(plan['exempt'])} selected test(s) are exempt; nothing to run")
+        else:
+            print("flaky: no new or changed tests; nothing to run")
         return 0
 
     report = run_plan_part("1/1", plan, root=root, budget=budget, busy_procs=busy_procs)
-    errors, proven, skipped_by_marker = classify_results(plan, [report], 1)
-    if skipped_by_marker:
-        _print_marker_skips(skipped_by_marker)
+    errors, proven, not_proven = classify_results(plan, [report], 1)
+    if not_proven:
+        _print_not_proven_here(not_proven)
     if errors:
         for err in errors:
             print(f"flaky: FAIL: {err}")
         return 1
     print(
         f"flaky: proven {len(proven)} test(s) across {plan['total_rounds']} round(s) covering every kind"
-        + (f" ({len(skipped_by_marker)} skipped/xfail by marker, not proven)" if skipped_by_marker else "")
+        + (f" ({len(not_proven)} not proven here)" if not_proven else "")
         + f" (outer seed={plan['seed']})"
     )
     return 0
@@ -2367,6 +2496,14 @@ def _write_github_output(path: Path | None, plan: Mapping[str, Any]) -> None:
         fh.write(f"has_work={has_work}\n")
 
 
+def _format_plan_counts(plan: Mapping[str, Any]) -> str:
+    base = f"{len(plan['direct_nodeids'])} new/changed + {len(plan['sampled_nodeids'])} sampled affected test(s)"
+    left = int(plan.get("indirect_left", 0))
+    if left > 0 or int(plan.get("indirect_total", 0)) > 0:
+        return f"{base} ({left} left to the ordinary suite)"
+    return base
+
+
 def _main_subcommand(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="checks.flaky")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2376,6 +2513,8 @@ def _main_subcommand(argv: Sequence[str]) -> int:
     p_plan.add_argument("--parts", type=int, default=None)
     p_plan.add_argument("--target-seconds", type=float, default=SHARD_TARGET_SECONDS)
     p_plan.add_argument("--min-rounds", type=int, default=DEFAULT_MIN_ROUNDS)
+    p_plan.add_argument("--sample-cap", type=int, default=DEFAULT_SAMPLE_CAP)
+    p_plan.add_argument("--max-shards", type=int, default=DEFAULT_MAX_SHARDS)
     p_plan.add_argument("--seed", type=int, default=None)
     p_plan.add_argument("--out", type=Path, required=True)
     p_plan.add_argument("--root", type=Path, default=ROOT)
@@ -2412,8 +2551,15 @@ def _main_subcommand(argv: Sequence[str]) -> int:
                 "total_rounds": args.min_rounds,
                 "required_kinds": list(REQUIRED_KINDS),
                 "seed": 0,
+                "sample_cap": args.sample_cap,
+                "max_shards": args.max_shards,
                 "selectors": [],
+                "direct_nodeids": [],
+                "sampled_nodeids": [],
+                "indirect_total": 0,
+                "indirect_left": 0,
                 "expected_nodeids": [],
+                "measured_seconds": {},
                 "shards": shards,
                 "exempt": [],
                 "errors": [],
@@ -2423,20 +2569,26 @@ def _main_subcommand(argv: Sequence[str]) -> int:
             print(f"flaky plan: empty ({plan['note']})")
             return 0
         try:
-            targets, note = select_targets(args.targets, base=args.base, root=root, require_origin_main=True)
+            sel = select_targets(args.targets, base=args.base, root=root, require_origin_main=True)
         except (FileNotFoundError, ValueError) as exc:
             print(f"flaky plan: FAIL: {exc}", file=sys.stderr)
             return 1
         target_s = None if args.target_seconds <= 0 else args.target_seconds
         plan, errors = build_plan(
-            targets,
+            sel.direct,
+            indirect_targets=sel.indirect,
             root=root,
             parts=args.parts,
             target_seconds=target_s,
             min_rounds=args.min_rounds,
             base_seed=args.seed,
             exceptions_path=exc_path,
-            note=note,
+            sample_cap=args.sample_cap,
+            max_shards=args.max_shards,
+            head_nodeids=sel.head_nodeids,
+            added_nodeids=sel.added_nodeids,
+            initial_errors=sel.errors,
+            note=sel.note,
             bootstrap=args.bootstrap,
         )
         _write_json(args.out, plan)
@@ -2448,11 +2600,11 @@ def _main_subcommand(argv: Sequence[str]) -> int:
                 print(f"flaky plan: FAIL: {err}", file=sys.stderr)
             return 1
         if not plan["expected_nodeids"]:
-            print(f"flaky plan: no new or changed tests ({note}); nothing to run")
+            print(f"flaky plan: no new or changed tests ({sel.note}); nothing to run")
         else:
             print(
-                f"flaky plan: {len(plan['expected_nodeids'])} test(s) across {len(plan['selectors'])} selector(s) "
-                f"({note}), min_rounds={plan['min_rounds']}, shards={plan['parts']}, seed={plan['seed']}"
+                f"flaky plan: {_format_plan_counts(plan)} ({sel.note}), "
+                f"min_rounds={plan['min_rounds']}, shards={plan['parts']}, seed={plan['seed']}"
             )
         return 0
 
@@ -2468,9 +2620,9 @@ def _main_subcommand(argv: Sequence[str]) -> int:
         reports = [json.loads(p.read_text(encoding="utf-8")) for p in args.part_files]
         if plan.get("exempt"):
             _print_exemptions(plan["exempt"])
-        errors, proven, skipped_by_marker = classify_results(plan, reports, args.parts)
-        if skipped_by_marker:
-            _print_marker_skips(skipped_by_marker)
+        errors, proven, not_proven = classify_results(plan, reports, args.parts)
+        if not_proven:
+            _print_not_proven_here(not_proven)
         if errors:
             for err in errors:
                 print(f"FAIL: {err}", file=sys.stderr)
@@ -2481,7 +2633,7 @@ def _main_subcommand(argv: Sequence[str]) -> int:
             n_parts = int(plan.get("parts", 1)) if args.parts is None else args.parts
             print(
                 f"ok: proven {len(proven)} test(s) >= {plan['min_rounds']} round(s) covering every kind across {n_parts} shard(s)"
-                + (f" ({len(skipped_by_marker)} skipped/xfail by marker, not proven)" if skipped_by_marker else "")
+                + (f" ({len(not_proven)} not proven here)" if not_proven else "")
             )
         return 0
 
@@ -2496,6 +2648,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help=f"Time budget in seconds (default: {DEFAULT_BUDGET:g}).")
     parser.add_argument("--runs", type=int, default=None, help=f"Total rounds to run (default: {DEFAULT_MIN_ROUNDS}).")
     parser.add_argument("--min-rounds", type=int, default=DEFAULT_MIN_ROUNDS, help=f"Required passing rounds per test (default: {DEFAULT_MIN_ROUNDS}).")
+    parser.add_argument("--sample-cap", type=int, default=DEFAULT_SAMPLE_CAP, help=f"Max affected indirect tests sampled (default: {DEFAULT_SAMPLE_CAP}).")
+    parser.add_argument("--max-shards", type=int, default=DEFAULT_MAX_SHARDS, help=f"Hard cap on matrix shards (default: {DEFAULT_MAX_SHARDS}).")
     parser.add_argument("--seed", type=int, default=None, help="Deterministic starting seed.")
     parser.add_argument("--busy-procs", type=int, default=None, help="Number of busy worker processes (default: cpu_count + 1).")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root.")
@@ -2524,6 +2678,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--min-rounds must be >= 1")
     if args.runs is not None and args.runs < 1:
         parser.error("--runs must be >= 1")
+    if args.sample_cap < 0:
+        parser.error("--sample-cap must be >= 0")
+    if args.max_shards < 1:
+        parser.error("--max-shards must be >= 1")
     if args.flaky_new:
         if args.files:
             parser.error("--flaky-new does not accept explicit test files")
@@ -2545,18 +2703,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     try:
-        targets, note = select_targets(args.files, base=args.base, root=root, require_origin_main=args.flaky_new)
+        sel = select_targets(args.files, base=args.base, root=root, require_origin_main=args.flaky_new)
     except (FileNotFoundError, ValueError) as exc:
         print(f"flaky: {exc}", file=sys.stderr)
         return 2
 
     if args.once:
-        if not targets:
+        if not sel.direct:
             print("flaky: --once needs at least one test file or nodeid", file=sys.stderr)
             return 2
         companions = tuple(c for c in args.companions.split(",") if c)
         seed = 0 if args.seed is None else args.seed
-        suites = split_suites(targets)
+        suites = split_suites(sel.direct)
         if len(suites) > 1:
             print("flaky: --once cannot mix core-py and non-core test targets in one process", file=sys.stderr)
             return 2
@@ -2576,13 +2734,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(res.output)
         return res.returncode
 
-    if not targets:
-        print(f"flaky: no new or changed tests ({note}); nothing to run")
+    if not sel.direct and not sel.indirect and not sel.errors:
+        print(f"flaky: no new or changed tests ({sel.note}); nothing to run")
         return 0
     total_rounds = args.min_rounds if args.runs is None else args.runs
-    print(f"flaky: {len(targets)} selector(s) ({note}), budget={args.budget:g}s, min_rounds={args.min_rounds}, runs={total_rounds}")
+    print(
+        f"flaky: {len(sel.direct)} direct, {len(sel.indirect)} indirect selector(s) "
+        f"({sel.note}), budget={args.budget:g}s, min_rounds={args.min_rounds}, runs={total_rounds}"
+    )
     return run_flaky(
-        targets,
+        sel.direct,
+        indirect_targets=sel.indirect,
         root=root,
         budget=args.budget,
         max_runs=args.runs,
@@ -2590,6 +2752,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_seed=args.seed,
         busy_procs=args.busy_procs,
         exceptions_path=exc_path,
+        sample_cap=args.sample_cap,
+        max_shards=args.max_shards,
+        head_nodeids=sel.head_nodeids,
+        added_nodeids=sel.added_nodeids,
+        initial_errors=sel.errors,
     )
 
 

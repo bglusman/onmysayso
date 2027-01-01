@@ -130,10 +130,11 @@ def test_new_test_in_big_file_selects_only_new_test_and_its_params(tmp_path: Pat
     )
     _write(tmp_path, "tests/test_big.py", updated)
 
-    selectors, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert selectors == ["tests/test_big.py::test_brand_new"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert list(sel.direct) == ["tests/test_big.py::test_brand_new"]
+    assert sel.indirect == ()
 
-    plan, errors = flaky.build_plan(selectors, root=tmp_path, min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    plan, errors = flaky.build_plan(sel.direct, root=tmp_path, min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
     assert errors == []
     assert plan["expected_nodeids"] == [
         "tests/test_big.py::test_brand_new[1]",
@@ -176,15 +177,17 @@ def test_unrelated():
     _write(tmp_path, "tests/test_deps.py", src)
     base = _commit_all(tmp_path, "test: add deps")
 
-    # Change helper_a -> selects only test_uses_helper_chain (transitively via helper_b).
+    # Change helper_a -> selects only test_uses_helper_chain (transitively via helper_b) as indirect.
     _write(tmp_path, "tests/test_deps.py", src.replace("return 1\n", "return 1 + 0\n"))
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == ["tests/test_deps.py::test_uses_helper_chain"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.direct == ()
+    assert [s for s, _d in sel.indirect] == ["tests/test_deps.py::test_uses_helper_chain"]
 
-    # Change fix_used -> selects test_uses_fixture_chain and test_uses_mark, NOT test_unrelated.
+    # Change fix_used -> selects test_uses_fixture_chain and test_uses_mark as indirect, NOT test_unrelated.
     _write(tmp_path, "tests/test_deps.py", src.replace("return 10", "return 5 + 5"))
-    sels2, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels2 == ["tests/test_deps.py::test_uses_fixture_chain", "tests/test_deps.py::test_uses_mark"]
+    sel2 = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel2.direct == ()
+    assert [s for s, _d in sel2.indirect] == ["tests/test_deps.py::test_uses_fixture_chain", "tests/test_deps.py::test_uses_mark"]
 
 
 def test_unclear_change_and_autouse_fixture_select_whole_file(tmp_path: Path) -> None:
@@ -205,8 +208,9 @@ def test_b():
     base = _commit_all(tmp_path, "test: add autouse")
 
     _write(tmp_path, "tests/test_auto.py", src.replace("yield", "x = 1\n    yield"))
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == ["tests/test_auto.py"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.direct == ()
+    assert [s for s, _d in sel.indirect] == ["tests/test_auto.py"]
 
     # Dynamic lookup fallback.
     dyn = """def helper():
@@ -221,8 +225,9 @@ def test_b():
     _write(tmp_path, "tests/test_dyn.py", dyn)
     base2 = _commit_all(tmp_path, "test: add dyn")
     _write(tmp_path, "tests/test_dyn.py", dyn.replace("return 1", "return 1 + 0"))
-    sels2, _ = flaky.select_changed_tests(base=base2, root=tmp_path)
-    assert sels2 == ["tests/test_dyn.py"]
+    sel2 = flaky.select_changed_tests(base=base2, root=tmp_path)
+    assert sel2.direct == ()
+    assert [s for s, _d in sel2.indirect] == ["tests/test_dyn.py"]
 
 
 def test_changed_conftest_selects_users_or_whole_scope_for_hooks(tmp_path: Path) -> None:
@@ -241,15 +246,17 @@ def pytest_configure(config):
     _write(tmp_path, "tests/sub/test_two.py", "def test_sub_uses(shared_val):\n    assert shared_val == 7\ndef test_sub_nope():\n    assert True\n")
     base = _commit_all(tmp_path, "test: add conftest")
 
-    # Change fixture -> only tests that use shared_val across scope.
+    # Change fixture -> only tests that use shared_val across scope (indirect).
     _write(tmp_path, "tests/conftest.py", conftest.replace("return 7", "return 3 + 4"))
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == ["tests/sub/test_two.py::test_sub_uses", "tests/test_one.py::test_uses"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.direct == ()
+    assert sorted(s for s, _d in sel.indirect) == ["tests/sub/test_two.py::test_sub_uses", "tests/test_one.py::test_uses"]
 
-    # Change pytest hook -> all files in scope.
+    # Change pytest hook -> all files in scope (indirect, closer dirs first).
     _write(tmp_path, "tests/conftest.py", conftest.replace("pass", "x = 1"))
-    sels2, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels2 == ["tests/sub/test_two.py", "tests/test_one.py"]
+    sel2 = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel2.direct == ()
+    assert [s for s, _d in sel2.indirect] == ["tests/test_one.py", "tests/sub/test_two.py"]
 
 
 def test_renamed_and_moved_tests_count_as_new(tmp_path: Path) -> None:
@@ -262,13 +269,13 @@ def test_renamed_and_moved_tests_count_as_new(tmp_path: Path) -> None:
         "tests/test_old.py",
         "def test_stay():\n    assert True\ndef test_renamed():\n    assert True\nclass TestBox:\n    def test_move_me(self):\n        assert True\n",
     )
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == ["tests/test_old.py::TestBox::test_move_me", "tests/test_old.py::test_renamed"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert list(sel.direct) == ["tests/test_old.py::TestBox::test_move_me", "tests/test_old.py::test_renamed"]
 
     # Moved to another file.
     _write(tmp_path, "tests/test_moved.py", "def test_stay():\n    assert True\n")
-    sels2, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_moved.py" in sels2
+    sel2 = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_moved.py::test_stay" in sel2.direct
 
 
 def test_changed_helper_imported_by_another_test_file_is_selected(tmp_path: Path) -> None:
@@ -281,8 +288,9 @@ def test_changed_helper_imported_by_another_test_file_is_selected(tmp_path: Path
     )
     base = _commit_all(tmp_path, "test: cross-file helper")
     _write(tmp_path, "tests/test_src.py", "def shared_fn():\n    return 40 + 2\ndef test_local():\n    assert True\n")
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == ["tests/test_consumer.py::test_uses_shared"]
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.direct == ()
+    assert [s for s, _d in sel.indirect] == ["tests/test_consumer.py"]
 
 
 def test_no_changed_tests_and_deleted_test_file_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -699,7 +707,7 @@ def test_ci_and_nightly_workflows_and_docs() -> None:
     assert "shards" in pjob["outputs"] and "parts" in pjob["outputs"]
     plan_run = next(s["run"] for s in pjob["steps"] if "checks.flaky plan" in s.get("run", ""))
     assert "$RUNNER_TEMP/base" in plan_run and "--exceptions" in plan_run and "--bootstrap" in plan_run
-    assert any(s.get("uses", "").startswith("actions/upload-artifact@") for s in pjob["steps"])
+    assert any(s.get("uses", "").startswith("actions/upload-artifact@") and s.get("with", {}).get("overwrite") is True for s in pjob["steps"])
     for step in pjob["steps"]:
         assert not step.get("continue-on-error")
         uses = step.get("uses")
@@ -716,7 +724,7 @@ def test_ci_and_nightly_workflows_and_docs() -> None:
     assert fpart["permissions"] == {"contents": "read"}
     assert "outputs" not in fpart
     assert any(s.get("uses", "").startswith("actions/download-artifact@") for s in fpart["jobs"]["run"]["steps"])
-    assert any(s.get("uses", "").startswith("actions/upload-artifact@") for s in fpart["jobs"]["run"]["steps"])
+    assert any(s.get("uses", "").startswith("actions/upload-artifact@") and s.get("with", {}).get("overwrite") is True for s in fpart["jobs"]["run"]["steps"])
     part_run = next(s["run"] for s in fpart["jobs"]["run"]["steps"] if "checks.flaky part" in s.get("run", ""))
     assert "$RUNNER_TEMP/base" in part_run
     for step in fpart["jobs"]["run"]["steps"]:
@@ -789,8 +797,9 @@ def test_selection_catches_helpers_and_data_files(tmp_path: Path) -> None:
     _write(tmp_path, "tests/rig.py", "VAL = 1 + 1\n")
     _write(tmp_path, "tests/helpers/hmod.py", "K = 1 + 2\n")
     _write(tmp_path, "tests/data/items.txt", "beta\n")
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == [
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.direct == ()
+    assert sorted(s for s, _d in sel.indirect) == [
         "core-py/tests/test_rig_user.py",
         "tests/test_reads_data.py",
         "tests/test_uses_helper.py",
@@ -822,15 +831,16 @@ def test_selection_catches_autouse_dep_pytestmark_getfixturevalue_and_fixture_na
     _write(tmp_path, "tests/test_cls_fx.py", src_cls.replace("return 1", "return 1 + 0"))
     _write(tmp_path, "tests/test_gfv.py", src_gfv.replace("return 1", "return 1 + 0"))
     _write(tmp_path, "tests/test_fname.py", src_name.replace("return 1", "return 1 + 0"))
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_auto_dep.py" in sels
-    assert "tests/test_pm.py" in sels
-    assert "tests/test_cls_fx.py::TestC::test_1" in sels
-    assert "tests/test_cls_fx.py::test_out" not in sels
-    assert "tests/test_gfv.py::test_g" in sels
-    assert "tests/test_gfv.py::test_no" not in sels
-    assert "tests/test_fname.py::test_u" in sels
-    assert "tests/test_fname.py::test_no" not in sels
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    indirect_sels = {s for s, _d in sel.indirect}
+    assert "tests/test_auto_dep.py" in indirect_sels
+    assert "tests/test_pm.py" in indirect_sels
+    assert "tests/test_cls_fx.py::TestC::test_1" in indirect_sels
+    assert "tests/test_cls_fx.py::test_out" not in indirect_sels
+    assert "tests/test_gfv.py::test_g" in indirect_sels
+    assert "tests/test_gfv.py::test_no" not in indirect_sels
+    assert "tests/test_fname.py::test_u" in indirect_sels
+    assert "tests/test_fname.py::test_no" not in indirect_sels
 
 
 def test_selection_catches_syntax_shapes_imported_tests_and_non_ascii(tmp_path: Path) -> None:
@@ -856,26 +866,26 @@ def test_selection_catches_syntax_shapes_imported_tests_and_non_ascii(tmp_path: 
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 1", "return 1 + 0"))
     _write(tmp_path, "tests/test_imp.py", "from helpers.ext import test_ext\n")
     _write(tmp_path, "tests/test_café.py", "def test_old(): assert True\ndef testNew(): assert True\n")
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_imp.py" in sels
-    assert "tests/test_café.py::testNew" in sels
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_imp.py::test_ext" in sel.direct
+    assert "tests/test_café.py::testNew" in sel.direct
 
     # In-place changes inside existing files.
     base2 = _commit_all(tmp_path, "test: shapes2")
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("self.assertEqual(1, 1)", "self.assertEqual(2, 2)"))
-    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+    assert "tests/test_shapes_mixin.py::OuterSuite::test_u" in flaky.select_changed_tests(base=base2, root=tmp_path).direct
 
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 1", "return 2"))
-    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+    assert "tests/test_shapes_mixin.py" in {s for s, _d in flaky.select_changed_tests(base=base2, root=tmp_path).indirect}
 
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 2\n", "return 2 + 0\n"))
-    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+    assert "tests/test_shapes_mixin.py" in {s for s, _d in flaky.select_changed_tests(base=base2, root=tmp_path).indirect}
 
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("test_dyn = make_test()", "test_dyn = make_test()  # changed\ntest_dyn2 = make_test()"))
-    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+    assert "tests/test_shapes_mixin.py::test_dyn2" in flaky.select_changed_tests(base=base2, root=tmp_path).direct
 
     _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes + "\nclass TestOuter:\n    class TestInner:\n        def test_n(self): assert True\n")
-    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+    assert "tests/test_shapes_mixin.py::TestOuter::TestInner::test_n" in flaky.select_changed_tests(base=base2, root=tmp_path).direct
 
 
 def test_sharding_sizes_matrix_from_timings_and_splits_slow_file(tmp_path: Path) -> None:
@@ -954,7 +964,7 @@ def test_real():
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "proven 1 test(s)" in out
-    assert "3 skipped/xfail by marker, not proven" in out
+    assert "3 not proven here" in out
     assert "test_skip_mark" in out and "test_skipif_mark" in out and "test_xfail_mark" in out
 
 
@@ -1059,26 +1069,23 @@ def test_cross_file_aliases_module_imports_reexports_local_imports_and_new_modul
         "tests/test_new_helper.py",
         "def extra():\n    return 9\ndef test_new_local():\n    assert True\n",
     )
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_alias.py::test_uses_alias" in sels
-    assert "tests/test_alias.py::test_other" not in sels
-    assert "tests/test_modqual.py::test_uses_mod" in sels
-    assert "tests/test_modqual.py::test_other" not in sels
-    assert "tests/test_leaf.py::test_uses_reexport" in sels
-    assert "tests/test_leaf.py::test_other" not in sels
-    assert "tests/test_star_reexport.py" in sels
-    assert "tests/test_star_leaf.py::test_uses_star_leaf" in sels
-    assert "tests/test_star_leaf.py::test_other" not in sels
-    assert "tests/test_local_imp.py::test_has_local_import" in sels
-    assert "tests/test_local_imp.py::test_other" not in sels
-    assert "tests/test_local_helper_imp.py::test_calls_loader" in sels
-    assert "tests/test_local_helper_imp.py::test_other" not in sels
-    assert "tests/test_auto_imp.py" in sels
-    assert "tests/test_cls_auto_imp.py::TestBox::test_1" in sels
-    assert "tests/test_cls_auto_imp.py::test_outside" not in sels
-    assert "tests/test_new_helper.py" in sels
-    assert "tests/test_uses_new_mod.py::test_uses_new" in sels
-    assert "tests/test_uses_new_mod.py::test_other" not in sels
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    indirect_map = dict(sel.indirect)
+    assert "tests/test_new_helper.py::test_new_local" in sel.direct
+    for expected in (
+        "tests/test_alias.py",
+        "tests/test_modqual.py",
+        "tests/test_reexport.py",
+        "tests/test_star_reexport.py",
+        "tests/test_local_imp.py",
+        "tests/test_local_helper_imp.py",
+        "tests/test_auto_imp.py",
+        "tests/test_cls_auto_imp.py",
+        "tests/test_uses_new_mod.py",
+    ):
+        assert indirect_map.get(expected) == 1, (expected, indirect_map)
+    for expected in ("tests/test_leaf.py", "tests/test_star_leaf.py"):
+        assert indirect_map.get(expected) == 2, (expected, indirect_map)
 
 
 def test_descendant_and_same_conftest_fixture_chains(tmp_path: Path) -> None:
@@ -1118,12 +1125,13 @@ def parent_derived(shared):
     base = _commit_all(tmp_path, "test: conftest chains")
 
     _write(tmp_path, "tests/conftest.py", parent_cf.replace("return 1", "return 0 + 1"))
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_parent.py::test_uses_derived" in sels
-    assert "tests/test_parent.py::test_nope" not in sels
-    assert "tests/sub/test_sub.py::test_uses_child" in sels
-    assert "tests/sub/test_sub.py::test_nope" not in sels
-    assert "tests/sub_auto/test_auto.py" in sels
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    indirect_sels = {s for s, _d in sel.indirect}
+    assert "tests/test_parent.py::test_uses_derived" in indirect_sels
+    assert "tests/test_parent.py::test_nope" not in indirect_sels
+    assert "tests/sub/test_sub.py::test_uses_child" in indirect_sels
+    assert "tests/sub/test_sub.py::test_nope" not in indirect_sels
+    assert "tests/sub_auto/test_auto.py" in indirect_sels
 
 
 @pytest.mark.parametrize(
@@ -1191,8 +1199,8 @@ def test_dynamic_getattr_implicit_hooks_side_effect_removal_star_swap_and_testca
     _write(tmp_path, "tests/test_case.py", old_src)
     base = _commit_all(tmp_path, f"test: {name}")
     _write(tmp_path, "tests/test_case.py", new_src)
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert sels == expected
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sorted(s for s, _d in sel.indirect) == expected
 
 
 def test_cross_file_imported_testcase_subclass_selects_whole_importer(tmp_path: Path) -> None:
@@ -1213,8 +1221,8 @@ def test_cross_file_imported_testcase_subclass_selects_whole_importer(tmp_path: 
         "tests/test_tc_src.py",
         "import unittest\nclass SharedCase(unittest.TestCase):\n    def test_one(self): self.assertEqual(2, 2)\n",
     )
-    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
-    assert "tests/test_tc_imp.py" in sels
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_tc_imp.py" in {s for s, _d in sel.indirect}
 
 
 def test_same_file_sibling_order_flake_is_caught_and_exempt_param_is_not_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1292,3 +1300,294 @@ def test_every_part_saves_its_report_under_its_own_name() -> None:
     text = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "flaky-part.yml").read_text(encoding="utf-8")
     assert "/flaky-part.json" not in text and text.count("${{ steps.slug.outputs.name }}.json") == 2
     assert "id: slug" in text
+
+
+# ------------------------------------------------------------------ redesigned gate (requirements 1-6)
+
+
+def test_new_parametrize_case_from_data_file_and_production_list_are_direct(tmp_path: Path) -> None:
+    """Req 1: full collection diff catches new parametrize cases even when the test file is untouched; body/decorator edits are direct."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "tests/data/cases.json", '["a", "b"]\n')
+    _write(tmp_path, "libs/demo/src/demo/__init__.py", "")
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2]\n")
+    _write(
+        tmp_path,
+        "tests/test_from_sources.py",
+        """import json, sys
+from pathlib import Path
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "demo" / "src"))
+from demo.lists import ITEMS
+
+DATA = json.loads((Path(__file__).parent / "data" / "cases.json").read_text(encoding="utf-8"))
+
+@pytest.mark.parametrize("case", DATA)
+def test_data(case):
+    assert isinstance(case, str)
+
+@pytest.mark.parametrize("num", ITEMS)
+def test_prod(num):
+    assert num > 0
+""",
+    )
+    body_dec = """import pytest
+
+def test_unchanged():
+    assert 1 == 1
+
+def test_body():
+    assert 2 == 2
+
+def test_dec():
+    assert 3 == 3
+"""
+    _write(tmp_path, "tests/test_body_dec.py", body_dec)
+    base = _commit_all(tmp_path, "test: base parametrize sources")
+
+    # Modify data file and production list WITHOUT touching test_from_sources.py.
+    _write(tmp_path, "tests/data/cases.json", '["a", "b", "c"]\n')
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2, 3]\n")
+    # Modify only body of test_body and decorator of test_dec.
+    _write(
+        tmp_path,
+        "tests/test_body_dec.py",
+        body_dec.replace("assert 2 == 2", "assert 1 + 1 == 2").replace(
+            "def test_dec():", '@pytest.mark.filterwarnings("default")\ndef test_dec():'
+        ),
+    )
+
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.errors == ()
+    assert list(sel.direct) == [
+        "tests/test_body_dec.py::test_body",
+        "tests/test_body_dec.py::test_dec",
+        "tests/test_from_sources.py::test_data[c]",
+        "tests/test_from_sources.py::test_prod[3]",
+    ]
+    assert "tests/test_from_sources.py::test_data[a]" not in sel.direct
+    assert "tests/test_from_sources.py::test_prod[1]" not in sel.direct
+    assert "tests/test_body_dec.py::test_unchanged" not in sel.direct
+
+
+def test_indirect_sample_cap_ranks_closest_first_and_reports_left(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Req 2: changed conftest samples at most 40 closest tests (full rounds) and prints how many were left."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "conftest.py", "def pytest_configure(config):\n    pass\n")
+    for i in range(25):
+        _write(tmp_path, f"tests/test_near_{i:02d}.py", "def test_ok():\n    assert True\n")
+    for i in range(30):
+        _write(tmp_path, f"tests/deep/sub/test_far_{i:02d}.py", "def test_ok():\n    assert True\n")
+    base = _commit_all(tmp_path, "test: near and far")
+
+    _write(tmp_path, "conftest.py", "def pytest_configure(config):\n    _ = 1\n")
+
+    assert flaky.DEFAULT_SAMPLE_CAP == 40
+    plan_file = tmp_path / "plan.json"
+    rc = flaky.main([
+        "plan",
+        "--base",
+        base,
+        "--root",
+        str(tmp_path),
+        "--target-seconds",
+        "0",
+        "--out",
+        str(plan_file),
+    ])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "15 left to the ordinary suite" in out
+    assert "40 sampled affected test(s)" in out
+    import json
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert plan["direct_nodeids"] == []
+    assert len(plan["sampled_nodeids"]) == 40
+    assert plan["indirect_total"] == 55
+    assert plan["indirect_left"] == 15
+    assert plan["min_rounds"] == flaky.DEFAULT_MIN_ROUNDS
+    # All 25 closer tests (depth 1) come before the deeper tests (depth 3).
+    for i in range(25):
+        assert f"tests/test_near_{i:02d}.py::test_ok" in plan["sampled_nodeids"]
+
+
+def test_production_readme_and_pyproject_select_nothing_indirect(tmp_path: Path) -> None:
+    """Req 2: changes to production code, README, or pyproject.toml select nothing."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["libs/pkg/tests"]\n')
+    _write(tmp_path, "README.md", "# Demo\n")
+    _write(tmp_path, "libs/pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.0"\n')
+    _write(tmp_path, "libs/pkg/README.md", "# Pkg\n")
+    _write(tmp_path, "libs/pkg/src/pkg/__init__.py", "")
+    _write(tmp_path, "libs/pkg/src/pkg/mod.py", "def value():\n    return 1\n")
+    _write(
+        tmp_path,
+        "libs/pkg/tests/test_mod.py",
+        """import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from pkg.mod import value
+def test_val():
+    assert value() >= 1
+""",
+    )
+    base = _commit_all(tmp_path, "chore: pkg setup")
+
+    _write(tmp_path, "README.md", "# Demo updated\n")
+    _write(tmp_path, "libs/pkg/README.md", "# Pkg updated\n")
+    _write(tmp_path, "pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["libs/pkg/tests"]\n# comment\n')
+    _write(tmp_path, "libs/pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.1"\n')
+    _write(tmp_path, "libs/pkg/src/pkg/mod.py", "def value():\n    return 2\n")
+
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.errors == ()
+    assert sel.direct == ()
+    assert sel.indirect == ()
+
+
+def test_shard_cap_fails_loudly_for_direct_and_trims_only_sampled(tmp_path: Path) -> None:
+    """Req 3: >max_shards for direct tests fails naming exceptions file; indirect excess trims only sampled."""
+    _init_repo(tmp_path)
+    assert flaky.DEFAULT_MAX_SHARDS == 60
+    _write(
+        tmp_path,
+        "tests/test_many.py",
+        "\n".join(f"def test_d_{i}():\n    assert True\n" for i in range(4)),
+    )
+    _write(
+        tmp_path,
+        "tests/test_ind.py",
+        "\n".join(f"def test_i_{i}():\n    assert True\n" for i in range(20)),
+    )
+    exc_file = _write(tmp_path, "checks/flaky_exceptions.toml", "")
+
+    # Direct alone exceeds cap of 6 shards -> fails loudly, keeps all 4 direct tests, names exceptions file.
+    plan, errors = flaky.build_plan(
+        ["tests/test_many.py"],
+        root=tmp_path,
+        timings_map={"tests/test_many.py": 400.0},
+        target_seconds=180.0,
+        min_rounds=len(flaky.RUN_CYCLE),
+        max_shards=6,
+        exceptions_path=exc_file,
+        base_seed=1,
+    )
+    assert errors
+    assert any("exceeding hard cap of 6" in e and "checks/flaky_exceptions.toml" in e for e in errors)
+    assert len(plan["direct_nodeids"]) == 4
+
+    # Direct fits (1 test) while direct + indirect exceeds cap -> trims only sampled, preserves direct.
+    plan2, errors2 = flaky.build_plan(
+        ["tests/test_many.py::test_d_0"],
+        indirect_targets=[(f"tests/test_ind.py::test_i_{i}", 1) for i in range(20)],
+        root=tmp_path,
+        timings_map={"tests/test_many.py": 40.0, "tests/test_ind.py": 2000.0},
+        target_seconds=180.0,
+        min_rounds=len(flaky.RUN_CYCLE),
+        max_shards=10,
+        sample_cap=20,
+        exceptions_path=exc_file,
+        base_seed=1,
+    )
+    assert errors2 == []
+    assert plan2["direct_nodeids"] == ["tests/test_many.py::test_d_0"]
+    assert len(plan2["shards"]) <= 10
+    assert len(plan2["sampled_nodeids"]) < 20
+    assert plan2["indirect_left"] == 20 - len(plan2["sampled_nodeids"])
+
+
+def test_slow_new_test_without_timing_is_measured_and_sharded(tmp_path: Path) -> None:
+    """Req 4: slow new test with no timing is measured on round 0 (both new file and new test in timed file)."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "tests/test_slow_new.py", "import time\ndef test_heavy():\n    time.sleep(3.5)\n")
+    # Without probing, DEFAULT_TEST_SECONDS=2.0 -> plain (4.0s) + slow-loop (5.0s) = 9.0s <= 10.0s -> 1 shard.
+    # With probing (~3.5s measured) -> plain (~5.5s) + slow-loop (~7.25s) = ~12.75s > 10.0s -> 2 shards.
+    plan, errors = flaky.build_plan(
+        ["tests/test_slow_new.py"],
+        root=tmp_path,
+        timings_map={},
+        target_seconds=10.0,
+        min_rounds=2,
+        base_seed=1,
+    )
+    assert errors == []
+    assert plan["measured_seconds"]["tests/test_slow_new.py::test_heavy"] >= 3.0
+    assert plan["parts"] == 2
+
+    # Same when the file already has a tiny timing entry, but this nodeid is newly added.
+    plan2, errors2 = flaky.build_plan(
+        ["tests/test_slow_new.py::test_heavy"],
+        root=tmp_path,
+        timings_map={"tests/test_slow_new.py": 0.1},
+        added_nodeids=frozenset({"tests/test_slow_new.py::test_heavy"}),
+        target_seconds=10.0,
+        min_rounds=2,
+        base_seed=1,
+    )
+    assert errors2 == []
+    assert plan2["measured_seconds"]["tests/test_slow_new.py::test_heavy"] >= 3.0
+    assert plan2["parts"] == 2
+
+
+def test_gate_only_skip_fails_and_unavailable_env_skip_is_not_proven_here(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Req 5: skipping only under the gate fails; Playwright/--server-cmd skips are reported 'not proven here'."""
+    _init_repo(tmp_path)
+    # 1. skipif only under stall (passes in plain).
+    _write(
+        tmp_path,
+        "tests/test_skip_stall.py",
+        'import os, pytest\n@pytest.mark.skipif(os.environ.get("FLAKY_KIND") == "stall", reason="no stall")\ndef test_dodge():\n    assert True\n',
+    )
+    rc1 = flaky.run_flaky(["tests/test_skip_stall.py"], root=tmp_path, max_runs=len(flaky.RUN_CYCLE), min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    out1 = capsys.readouterr().out
+    assert rc1 == 1
+    assert "skipped only under the gate" in out1
+
+    # 2. skipif under ANY FLAKY_KIND (skipped in all gate rounds, passes in normal run).
+    _write(
+        tmp_path,
+        "tests/test_skip_all_gate.py",
+        'import os, pytest\n@pytest.mark.skipif("FLAKY_KIND" in os.environ, reason="skip gate")\ndef test_dodge_all():\n    assert True\n',
+    )
+    rc2 = flaky.run_flaky(["tests/test_skip_all_gate.py"], root=tmp_path, max_runs=len(flaky.RUN_CYCLE), min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    out2 = capsys.readouterr().out
+    assert rc2 == 1
+    assert "skipped only under the gate" in out2 and "passed in a normal run" in out2
+
+    # 3. Runtime skip pretending to lack Playwright only under gate.
+    _write(
+        tmp_path,
+        "tests/test_fake_pw.py",
+        'import os, pytest\ndef test_fake():\n    if os.environ.get("FLAKY_KIND"):\n        pytest.skip("Playwright is not installed")\n    assert True\n',
+    )
+    rc3 = flaky.run_flaky(["tests/test_fake_pw.py"], root=tmp_path, max_runs=len(flaky.RUN_CYCLE), min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    out3 = capsys.readouterr().out
+    assert rc3 == 1
+    assert "skipped only under the gate" in out3
+
+    # 4. Genuine Playwright-missing and --server-cmd skips (also skip in normal run) -> "not proven here", rc=0.
+    _write(
+        tmp_path,
+        "tests/test_unavailable.py",
+        """import pytest
+
+def test_no_playwright():
+    pytest.skip("Playwright is not installed: uv sync --package household-admin --group browser")
+
+@pytest.mark.skip(reason="household conformance tests require --server-cmd (or CONFORMANCE_SERVER_CMD)")
+def test_needs_server():
+    assert False
+
+def test_real():
+    assert True
+""",
+    )
+    rc4 = flaky.run_flaky(["tests/test_unavailable.py"], root=tmp_path, max_runs=len(flaky.RUN_CYCLE), min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    out4 = capsys.readouterr().out
+    assert rc4 == 0, out4
+    assert "proven 1 test(s)" in out4
+    assert "2 not proven here" in out4
+    assert "test_no_playwright" in out4 and "test_needs_server" in out4

@@ -78,5 +78,6 @@ jobs:
         with:
           name: ${{ steps.slug.outputs.name }}
           path: ${{ runner.temp }}/${{ steps.slug.outputs.name }}.json
+          overwrite: true
           if-no-files-found: warn
           retention-days: 7
