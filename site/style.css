@@ -197,7 +197,7 @@ figcaption{font-size:16px;margin-top:12px;max-width:42em}
 /* a low window, such as one at 400 %: the two buttons of the slides stay in view */
 @media(max-height:420px){
   .slide{background:inherit;padding-block:0;height:auto;min-height:100%}
-  dialog,.slide>*{background-color:inherit}
+  .slide>*{background-color:inherit}
   .slide .top{position:sticky;top:0;padding-block:6px}
   .slide .bot{position:sticky;bottom:0;padding-block:6px}
   .slide button{padding:4px 14px}

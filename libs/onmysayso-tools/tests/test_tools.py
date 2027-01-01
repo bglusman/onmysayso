@@ -15,7 +15,7 @@ PUBLIC = "93.184.216.34"  # a global address; the test dialer sends it to the lo
 @pytest.mark.parametrize("addr", [
     "127.0.0.1", "10.0.0.5", "172.16.1.1", "192.168.7.99", "169.254.169.254", "100.100.1.1", "0.0.0.0",
     "::1", "fd12:3456::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:192.168.7.8", "224.0.0.1",
-    "64:ff9b::c0a8:101", "64:ff9b::7f00:1", "64:ff9b:1::1", "::192.168.1.1", "fec0::1",
+    "64:ff9b::c0a8:1", "64:ff9b::7f00:1", "64:ff9b:1::1", "::192.168.0.1", "fec0::1",
 ])
 def test_non_global_addresses_are_refused(addr):
     with pytest.raises(tools.FetchRefused):
