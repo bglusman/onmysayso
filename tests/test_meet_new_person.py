@@ -455,8 +455,8 @@ def test_core_gateway_never_grants_high_harm_and_blocks_collisions() -> None:
     ev = reg.identify("voice-robin-a1b2c3d4", score=0.9, method="voice")
     assert ev is not None and ev.state == "identified"
     view = reg.view_for("voice-robin-a1b2c3d4")
-    assert view.person == "robin"
-    # Without a core-side introduction record, dynamic newcomer slots stay restricted ("unknown").
+    # Without a core-side introduction record, dynamic newcomer slots stay restricted ("unknown") and are nobody: no name, no memory.
+    assert view.person is None
     assert view.ceiling == "unknown"
     assert (view.caps & HIGH_HARM) == Cap.NONE
     assert view.caps == PROFILES["unknown"]

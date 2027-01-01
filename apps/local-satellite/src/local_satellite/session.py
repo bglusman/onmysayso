@@ -14,7 +14,7 @@ import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
-from onmysayso_client.people import build_people_wiring
+from onmysayso_client.people import build_people_wiring, saved_speakers_args
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
@@ -151,7 +151,8 @@ class Session:
         self.recording = recording_check(cfg, env)
         log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
-        speakers = cfg.speakers()
+        roles, introduced = saved_speakers_args(cfg.people) if cfg.people is not None else (None, None)
+        speakers = cfg.speakers(roles=roles, introduced=introduced)
         transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
         hint_cb = getattr(transcriber, "set_hints", None)
         if brain is None:

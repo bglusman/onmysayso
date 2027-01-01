@@ -313,6 +313,8 @@ class CeilingPicker:
 
     def introduced_role_for(self, account: str) -> str | None:
         """Role attested by the local voice file for a voice-introduced ``account``, or ``None``."""
+        if not self._read_store and self._had_store:
+            self._load_store()
         return _introduced_role_for(self._introduced, self._roles, account, self._people.children)
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:

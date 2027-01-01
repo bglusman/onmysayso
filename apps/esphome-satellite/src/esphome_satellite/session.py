@@ -28,7 +28,7 @@ from esphome_satellite.config import Config
 from esphome_satellite.device import Device
 from onmysayso_client.hearing import TurnSource, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
-from onmysayso_client.people import build_people_wiring
+from onmysayso_client.people import build_people_wiring, saved_speakers_args
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
 HEARTBEAT_S, RECONNECT_S, PLACE_REFUSED_RETRY_S, PRUNE_S = 20.0, 10.0, 3600.0, 3600.0
@@ -78,11 +78,13 @@ class Session:
         self._turn_source_var: contextvars.ContextVar[TurnSource | None] = contextvars.ContextVar("turn_source", default=None)
         self._follow_lock = asyncio.Lock()
         self._following: set[asyncio.Task[None]] = set()
+        roles, introduced = saved_speakers_args(cfg.people) if cfg.people is not None else (None, None)
+        speakers = cfg.speakers(roles=roles, introduced=introduced)
         transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
         hint_cb = getattr(transcriber, "set_hints", None)
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room, in_house=True,
                                           satellite_kind="room_speaker",
-                                          records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
+                                          records_all=records_everyone(env, [s.identity for s in speakers]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
                                           is_playing=(lambda: self.playback.active) if cfg.playback.sources else None,
                                           stt_host=cfg.stt.host,
@@ -95,11 +97,11 @@ class Session:
         self.device = stand_in or Device(cfg.host, cfg.port, key=key, wake_words=list(cfg.wake_words),
                              on_address=lambda here, there: server.start(here, cfg.audio_port, there),
                              on_change=self._device_changed, **device)
-        self.transport = EspTransport(cfg.speakers(), self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
+        self.transport = EspTransport(speakers, self.device, server, gate, vad_factory(), listen_s=cfg.listen_s, wake_words=cfg.wake_words,
                                       conversation_max_s=cfg.conversation_max_s, barge_in=cfg.barge_in, on_change=on_change)
         self.transport.playback_mode = lambda: self.playback.mode
         self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
-        recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
+        recorder = self.transport.recorder = make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
         log.warning("%s", recording_banner(recorder is not None, env))
         if cfg.people is not None:

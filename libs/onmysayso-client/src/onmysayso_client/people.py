@@ -162,13 +162,31 @@ def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Ma
     return ceiling
 
 
+def saved_speakers_args(people: People) -> tuple[dict[str, Role], dict[str, str]]:
+    """Persisted ``(roles, introduced)`` from ``people.profiles`` for startup speaker lists (empty if missing/unreadable)."""
+    try:
+        store = ProfileStore.load(people.profiles)
+    except (OSError, ValueError, KeyError):
+        return {}, {}
+    used = {*people.accounts.values(), *people.newcomers.values(), people.unknown}
+    introduced = {
+        n: v.account
+        for n, v in store.introduced.items()
+        if n in store.roles and n not in people.accounts and n not in people.newcomers and v.account not in used
+    }
+    return dict(store.roles), introduced
+
+
 def people_speakers(people: People, unknown_ceiling: Tier, base_accounts: Iterable[str],
                     roles: Mapping[str, Role] | None = None,
                     introduced: Mapping[str, str] | None = None) -> list[Speaker]:
     """Who this microphone can stand for when ``[people]`` is enabled. The core's own device entry is the other half of the
     limit; this side only lowers."""
     configured = set(base_accounts) | set(people.accounts.values()) | set(people.newcomers.values()) | {people.unknown}
-    intro_clean = {n: a for n, a in (introduced or {}).items() if a not in configured}
+    intro_clean = {
+        n: a for n, a in (introduced or {}).items()
+        if a not in configured and n not in people.accounts and n not in people.newcomers
+    }
     others = (*people.accounts.values(), *people.newcomers.values(), people.unknown, *intro_clean.values())
     return [Speaker(a, voice_ceiling(people, unknown_ceiling, a, roles, recognized=a != people.unknown, introduced=intro_clean))
             for a in dict.fromkeys((*base_accounts, *others))]

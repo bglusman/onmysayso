@@ -149,7 +149,7 @@ class SpeakerSlot:
         self,
         account: str,
         *,
-        person: str,
+        person: str | None,
         ceiling: str,
         caps: Cap,
         demote_below: float = 0.15,
@@ -182,13 +182,14 @@ class SpeakerSlot:
         with self._lock:
             return self._epoch
 
-    def update_grant(self, *, ceiling: str, caps: Cap) -> bool:
-        """Replace this dynamic slot's ceiling and caps; returns True when either changed."""
+    def update_grant(self, *, ceiling: str, caps: Cap, person: str | None) -> bool:
+        """Replace this dynamic slot's ceiling, caps, and person; returns True when any changed."""
         with self._lock:
-            if self.ceiling == ceiling and self.caps == caps:
+            if self.ceiling == ceiling and self.caps == caps and self.person == person:
                 return False
             self.ceiling = ceiling
             self.caps = caps
+            self.person = person
             self._epoch += 1
             return True
 
@@ -373,7 +374,8 @@ class GatewayRegistry:
         new_ceiling, new_caps = self._newcomer_grant(safe_role)
         if not self._is_grant_drop(slot, new_ceiling, new_caps):
             return False
-        return slot.update_grant(ceiling=new_ceiling, caps=new_caps)
+        new_person = None if new_ceiling == ProfileName.UNKNOWN.value else is_voice_newcomer_account(account)
+        return slot.update_grant(ceiling=new_ceiling, caps=new_caps, person=new_person)
 
     def _try_register_voice_newcomer(self, account: str, *, introduced_role: str | None = None) -> SpeakerSlot | None:
         if not self._gateway_cfg.allow_voice_newcomers:
@@ -391,14 +393,15 @@ class GatewayRegistry:
             if name in self._reserved_names:
                 return None
             if any(
-                k.lower() == name or s.person.strip().lower() == name
+                k.lower() == name or (s.person or "").strip().lower() == name or is_voice_newcomer_account(k) == name
                 for k, s in self._slots.items()
             ):
                 return None
             ceiling, caps = self._newcomer_grant(introduced_role)
+            person = None if ceiling == ProfileName.UNKNOWN.value else name
             slot = SpeakerSlot(
                 account,
-                person=name,
+                person=person,
                 ceiling=ceiling,
                 caps=caps,
                 demote_below=self._gateway_cfg.demote_below,
@@ -468,12 +471,13 @@ class GatewayRegistry:
             existing_slot = self._slots.get(account)
         if is_dynamic and existing_slot is not None:
             new_ceiling, new_caps = self._newcomer_grant(introduced_role)
+            new_person = None if new_ceiling == ProfileName.UNKNOWN.value else is_voice_newcomer_account(account)
             is_drop = self._is_grant_drop(existing_slot, new_ceiling, new_caps)
-            changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps) if is_drop else False
+            changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps, person=new_person) if is_drop else False
             event = existing_slot.identify(score=score, method=method)
             if event is None or event.reason != "identify_refused":
                 if not is_drop:
-                    changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps)
+                    changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps, person=new_person)
                 if event is None and changed:
                     return m.SpeakerState(account=account, state="identified", reason="identified")
             return event
