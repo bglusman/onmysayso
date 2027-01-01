@@ -54,6 +54,14 @@ class PhraseCase:
 BOOKS_NOT_CONNECTED = "books_skill_not_connected_to_the_core"
 
 PHRASE_TABLE: tuple[PhraseCase, ...] = (
+    # conversions and sums (calculator)
+    PhraseCase("calculator", "calculator", "how many tablespoons in a cup"),
+    PhraseCase("calculator", "calculator", "what is 18 percent of 64"),
+    PhraseCase("calculator", "calculator", "what is 5 plus 7"),
+    PhraseCase("calculator", "calculator", "convert 10 miles to kilometers"),
+    PhraseCase("calculator", "calculator", "350 fahrenheit in celsius"),
+    PhraseCase("calculator", "calculator", "what is twenty five times four"),
+    PhraseCase("calculator", "calculator", "how many grams in a cup"),
     # weather (weather_query)
     PhraseCase("weather", "weather_query", "what's the weather like tomorrow"),
     PhraseCase("weather", "weather_query", "do I need an umbrella today"),

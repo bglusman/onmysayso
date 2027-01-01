@@ -203,7 +203,7 @@ def test_changing_a_persons_rights_names_the_rights_that_change(page: Page) -> N
     assert any("open locks" in w.lower() for w in asked["question"]["widens"])
     assert any(
         c.get("setting", "").endswith(".caps")
-        and c.get("before") == "may not open locks, garage doors and blinds"
+        and c.get("before") == "may not open locks, garage doors and blinds, and work the alarm"
         and "open locks" in c.get("after", "").lower()
         and "set timers" not in c.get("after", "").lower()
         for c in asked["question"]["changes"]
