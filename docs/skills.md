@@ -29,6 +29,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | Lists | "add {item} to the shopping list"; "what is on the shopping list"; "is {item} on the shopping list" | grown-up, teen, child; child: only to read, add, and undo | No extra data sent by this ability. | tests only |
 | Alarms | "wake me at 6:30"; "set an alarm for seven tomorrow"; "every weekday at 7" | grown-up, teen, household, guest, child, unknown voice (not on private turns); guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
 | Reminders | "remind me to call the clinic on Friday at 9"; "remind me tomorrow to call the dentist"; "remind me in twenty minutes to check the oven" | grown-up, teen, household, guest, child, unknown voice (not on private turns); teen, household, guest, child, unknown voice: only for themselves; guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
+| Conversions and Sums | "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius" | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
 
 ## Details
 
@@ -207,5 +208,14 @@ Set, list, cancel, or reschedule spoken reminders for yourself or another househ
 
 - **Try saying:** "remind me to call the clinic on Friday at 9"; "remind me tomorrow to call the dentist"; "remind me in twenty minutes to check the oven"
 - **Who may by default:** grown-up, teen, household, guest, child, unknown voice (not on private turns); teen, household, guest, child, unknown voice: only for themselves; guest, unknown voice: once, within 24 hours
+- **What leaves the house:** No extra data sent by this ability.
+- **Tested:** tests only
+
+### Conversions and Sums
+
+Convert between units of measure (length, weight, volume, temperature, time) or work out a simple sum or percentage. Not money, dates or word problems. Pass the question in the speaker's own words.
+
+- **Try saying:** "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius"
+- **Who may by default:** grown-up, teen, household, guest, child, unknown voice
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only

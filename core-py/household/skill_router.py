@@ -91,6 +91,10 @@ NONE_DESCRIPTION = "No listed skill is about the request, the request is also ab
 
 _SECOND_SENTENCE = re.compile(r"[.!?;]\s+\S")
 _COMPOUND_CONNECTOR = re.compile(r"\b(?:and\s+then|then\s+also|as\s+well\s+as|also|plus)\b", re.IGNORECASE)
+# "5 plus 7" is one sum, not two requests.
+_NUMBER_WORD = (r"(?:\d+(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[a-z]+teen|"
+                r"(?:twen|thir|for|fif|six|seven|eigh|nine)ty|hundred|thousand|million|half|quarter)")
+_SUM = re.compile(rf"\b{_NUMBER_WORD}\s+plus\s+(?={_NUMBER_WORD}\b)", re.IGNORECASE)
 _NEVER_DROP = re.compile(r"\b(?:stop|cancel)\b", re.IGNORECASE)
 ADDRESSED_INSTRUCTIONS = (
     "Was this spoken utterance addressed to the household voice assistant? Answer yes if the speaker is asking, "
@@ -105,7 +109,7 @@ def never_drop(text: str) -> bool:
 
 def is_compound(text: str) -> bool:
     """True when ``text`` clearly contains more than one sentence or explicit multi-action connector."""
-    stripped = text.strip()
+    stripped = _SUM.sub(" ", text.strip())
     return bool(_SECOND_SENTENCE.search(stripped) or _COMPOUND_CONNECTOR.search(stripped))
 
 

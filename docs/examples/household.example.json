@@ -89,7 +89,8 @@
       "lights",
       "weather",
       "alarms",
-      "reminders"
+      "reminders",
+      "calculator"
     ],
     "target_picker": "exact",
     "addressed": "log",
