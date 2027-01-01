@@ -160,29 +160,19 @@ def test_partition_enrol_and_test_disjoint_and_cohort_disjoint(tmp_path: Path) -
 
 def test_partition_rejects_overlapping_cohort_root(tmp_path: Path) -> None:
     eval_root = _make_corpus(tmp_path / "eval", {"spk_00": 340.0, "spk_01": 450.0, "spk_02": 560.0}, clips_per_spk=3, clip_s=2.0)
+    # Different audio bytes under the same folder name ("spk_01") must be allowed and namespaced.
     cohort_root = _make_corpus(tmp_path / "cohort", {"spk_01": 450.0, "spk_99": 900.0}, clips_per_spk=2, clip_s=2.0)
     corpus = audio.discover_corpus(eval_root)
-    with pytest.raises(ValueError, match="overlap"):
-        bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.ASNORM, cohort_root=cohort_root)
-
-    # Explicit cross-corpus identity maps allow disjoint people that reuse local directory names.
-    part = bench.partition_speakers(
-        corpus,
-        enroll_seconds=4.0,
-        norm=bench.NormMode.ASNORM,
-        cohort_root=cohort_root,
-        cohort_id_map={"spk_01": "cohort:spk_01", "spk_99": "cohort:spk_99"},
-    )
+    part = bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.ASNORM, cohort_root=cohort_root)
     assert set(part.cohort) == {"cohort:spk_01", "cohort:spk_99"}
-    # A real collision under mapped identities is still refused.
+
+    # Identical file bytes copied under a completely different folder name must be rejected.
+    dup_cohort = tmp_path / "dup_cohort"
+    (dup_cohort / "totally_different_name").mkdir(parents=True)
+    src_file = next((eval_root / "spk_01").rglob("*.wav"))
+    (dup_cohort / "totally_different_name" / "renamed.wav").write_bytes(src_file.read_bytes())
     with pytest.raises(ValueError, match="overlap"):
-        bench.partition_speakers(
-            corpus,
-            enroll_seconds=4.0,
-            norm=bench.NormMode.ASNORM,
-            cohort_root=cohort_root,
-            cohort_id_map={"spk_01": "spk_00", "spk_99": "cohort:spk_99"},
-        )
+        bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.ASNORM, cohort_root=dup_cohort)
 
 
 def test_phone_band_and_opus_absent_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,7 +255,9 @@ def test_benchmark_all_slices_deterministic_and_no_score_norm_import(tmp_path: P
     for lvl in SENSITIVITY:
         entry = slices["crop_0.5s"]["by_strictness"][lvl]
         assert entry["right_person_refused"]["rate"] == 1.0
-        assert entry["wrong_person_accepted"]["rate"] == 0.0
+        assert entry["unenrolled_accepted"]["rate"] == 0.0
+        assert entry["enrolled_as_wrong"]["rate"] == 0.0
+        assert "wrong_person_accepted" not in entry
         assert entry["n_trials"] > 0
         assert entry["right_person_refused"]["ci95"] is not None
 
@@ -617,3 +609,200 @@ def test_cluster_bootstrap_ci_and_atomic_cli_write(tmp_path: Path) -> None:
     cli._atomic_write_text(dest, '{"ok": true}\n')
     assert json.loads(dest.read_text(encoding="utf-8")) == {"ok": True}
     assert [p.name for p in dest.parent.iterdir()] == ["report.json"]
+
+
+def test_asnorm_eer_only_no_policy_rows_and_explains_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_picker(*args, **kwargs):
+        raise AssertionError("VoicePicker must not be constructed under AS-Norm")
+
+    def fail_metrics(*args, **kwargs):
+        raise AssertionError("cosine policy metrics() must not be called under AS-Norm")
+
+    monkeypatch.setattr(bench, "VoicePicker", fail_picker)
+    monkeypatch.setattr(bench, "metrics", fail_metrics)
+
+    root = _make_corpus(tmp_path, FREQS, clips_per_spk=4, clip_s=2.0)
+    report = bench.run_benchmark(
+        root,
+        bench.BenchConfig(
+            enroll_seconds=4.0,
+            seed=0,
+            norm=bench.NormMode.ASNORM,
+            cohort_size=2,
+            asnorm_top=2,
+            household_size=3,
+            n_households=1,
+            include_opus=False,
+            models=("fake",),
+        ),
+        embed_loader=lambda _: _freq_embedder(list(FREQS.values())),
+    )
+    mdata = report["models"]["fake"]
+    assert mdata["norm"]["mode"] == "asnorm"
+    for sdata in mdata["slices"].values():
+        assert sdata["eer_only"] is True
+        assert "by_strictness" not in sdata
+        assert "balanced_policy_metrics" not in sdata
+    md = bench.format_markdown(report)
+    assert "z-scores" in md and "EER only" in md
+    assert "strangers accepted" not in md
+    assert "member taken for another" not in md
+    assert "right refused" not in md
+    assert "| relaxed |" not in md and "| balanced |" not in md and "| strict |" not in md
+
+
+def test_session_disjoint_split_librispeech_and_fallback_count(tmp_path: Path) -> None:
+    rng = np.random.default_rng(11)
+    root = tmp_path / "ls_corpus"
+    # Speaker 1001 & 1002: flat LibriSpeech filenames across two chapters (one short 1.5s chapter, one long 6s chapter).
+    for spk, f in (("1001", 340.0), ("1002", 520.0)):
+        d = root / spk
+        d.mkdir(parents=True)
+        sf.write(d / f"{spk}-10-0000.flac", _tone_clip(f, 1.5, rng), SR)
+        sf.write(d / f"{spk}-20-0000.flac", _tone_clip(f, 3.0, rng), SR)
+        sf.write(d / f"{spk}-20-0001.flac", _tone_clip(f, 3.0, rng), SR)
+    # Speaker 1003: subfolder sessions.
+    for sess in ("sess_a", "sess_b"):
+        d = root / "1003" / sess
+        d.mkdir(parents=True)
+        for i in range(2):
+            sf.write(d / f"utt_{i}.wav", _tone_clip(700.0, 2.5, rng), SR)
+    # Speaker 1004: single session only -> must fall back to file-boundary split.
+    d4 = root / "1004" / "only_one"
+    d4.mkdir(parents=True)
+    for i in range(3):
+        sf.write(d4 / f"utt_{i}.wav", _tone_clip(900.0, 2.5, rng), SR)
+
+    assert audio.clip_session(root / "1001" / "1001-10-0000.flac", "1001") == "10"
+    assert audio.clip_session(root / "1003" / "sess_a" / "utt_0.wav", "1003") == "sess_a"
+    assert audio.clip_session(root / "spk_flat" / "utt_0.wav", "spk_flat") is None
+
+    part = bench.partition_speakers(
+        audio.discover_corpus(root),
+        enroll_seconds=4.0,
+        seed=0,
+        unenrolled_fraction=0.25,
+    )
+    assert set(part.same_session_fallback) <= {"1004"}
+    for spk in part.enrolled:
+        if spk != "1004":
+            e_sess = {c.session for c in part.enrol_clips[spk]}
+            t_sess = {c.session for c in part.test_clips[spk]}
+            assert None not in e_sess and None not in t_sess
+            assert e_sess.isdisjoint(t_sess)
+
+    # Report prints fallback count explicitly.
+    report = bench.run_benchmark(
+        root,
+        bench.BenchConfig(enroll_seconds=4.0, seed=0, include_opus=False, household_size=2, n_households=1, models=("fake",)),
+        embed_loader=lambda _: _freq_embedder([340.0, 520.0, 700.0, 900.0]),
+    )
+    md = bench.format_markdown(report)
+    assert f"{report['speakers']['same_session_fallback']} same-session fallback" in md
+    assert report["speakers"]["same_session_fallback"] == len(part.same_session_fallback)
+
+
+def test_separate_strangers_and_member_wrong_columns(tmp_path: Path) -> None:
+    root = _make_corpus(tmp_path, FREQS, clips_per_spk=4, clip_s=2.0)
+    report = bench.run_benchmark(
+        root,
+        bench.BenchConfig(enroll_seconds=4.0, seed=0, include_opus=False, household_size=3, n_households=1, models=("fake",)),
+        embed_loader=lambda _: _freq_embedder(list(FREQS.values())),
+    )
+    md = bench.format_markdown(report)
+    assert "strangers accepted" in md
+    assert "member taken for another" in md
+    assert "wrong accepted" not in md
+    assert "wrong_person_accepted" not in json.dumps(report)
+
+
+def test_household_rows_include_tv_and_living_room(tmp_path: Path) -> None:
+    root = _make_corpus(tmp_path, FREQS, clips_per_spk=4, clip_s=2.0)
+    expected_hh = {
+        "household_closest",
+        "household_closest_tv_10db",
+        "household_closest_living_room",
+        "household_random",
+        "household_random_tv_10db",
+        "household_random_living_room",
+    }
+    for norm in (bench.NormMode.NONE, bench.NormMode.ASNORM):
+        report = bench.run_benchmark(
+            root,
+            bench.BenchConfig(
+                enroll_seconds=4.0,
+                seed=0,
+                norm=norm,
+                cohort_size=2 if norm is bench.NormMode.ASNORM else None,
+                asnorm_top=2,
+                include_opus=False,
+                household_size=3,
+                n_households=1,
+                models=("fake",),
+            ),
+            embed_loader=lambda _: _freq_embedder(list(FREQS.values())),
+        )
+        slices = report["models"]["fake"]["slices"]
+        assert expected_hh <= set(slices)
+        md = bench.format_markdown(report)
+        for name in expected_hh:
+            assert f"| {name} |" in md
+            assert f"| {name} (meta) |" in md
+
+
+def test_cohort_used_skipped_short_and_no_collapsed_interval(tmp_path: Path) -> None:
+    # 0/N and N/N show count/N instead of a collapsed [0.0-0.0] or [100.0-100.0] interval.
+    zero = bench._fmt_rate_ci({"count": 0, "n": 12, "rate": 0.0, "ci95": [0.0, 0.0]})
+    full = bench._fmt_rate_ci({"count": 12, "n": 12, "rate": 1.0, "ci95": [1.0, 1.0]})
+    assert "0/12" in zero and "[" not in zero
+    assert "12/12" in full and "[" not in full
+    eer_zero = bench._fmt_eer({"value": 0.0, "n_genuine": 5, "n_impostor": 8, "ci95": [0.0, 0.0]})
+    assert "[" not in eer_zero and "5/8" in eer_zero
+
+    # One cohort speaker fails to embed -> partitioned cohort (3) != actually used cohort (2).
+    eval_root = _make_corpus(tmp_path / "eval", {"spk_00": 340.0, "spk_01": 560.0, "spk_02": 800.0}, clips_per_spk=4, clip_s=2.0)
+    cohort_root = _make_corpus(tmp_path / "cohort", {"coh_00": 450.0, "coh_01": 650.0, "coh_02": 950.0}, clips_per_spk=2, clip_s=2.0)
+    for p in (cohort_root / "coh_02").rglob("*"):
+        if p.is_file():
+            sf.write(p, np.zeros(SR * 2, dtype=np.float32), SR)
+
+    base_embed = _freq_embedder([340.0, 450.0, 560.0, 650.0, 800.0, 950.0])
+    report = bench.run_benchmark(
+        eval_root,
+        bench.BenchConfig(
+            enroll_seconds=4.0,
+            seed=0,
+            norm=bench.NormMode.ASNORM,
+            cohort_root=cohort_root,
+            asnorm_top=5,
+            include_opus=False,
+            household_size=2,
+            n_households=1,
+            models=("fake",),
+        ),
+        embed_loader=lambda _: base_embed,
+    )
+    assert report["speakers"]["cohort"] == 3
+    assert report["models"]["fake"]["norm"]["cohort_speakers"] == 2
+    assert report["models"]["fake"]["slices"]["crop_2.5s"]["skipped_clips"] > 0
+    md = bench.format_markdown(report)
+    assert "cohort used: 2 speaker(s) (top=2)" in md
+    assert "skipped short" in md
+    skipped_n = report["models"]["fake"]["slices"]["crop_2.5s"]["skipped_clips"]
+    assert f"| {skipped_n} |" in md
+
+
+def test_norm_none_rejects_cohort_args(tmp_path: Path) -> None:
+    root = _make_corpus(tmp_path, FREQS, clips_per_spk=3, clip_s=2.0)
+    corpus = audio.discover_corpus(root)
+    with pytest.raises(ValueError, match="norm='asnorm'"):
+        bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.NONE, cohort_size=2)
+    with pytest.raises(ValueError, match="norm='asnorm'"):
+        bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.NONE, cohort_root=root)
+
+    with pytest.raises(SystemExit) as exc1:
+        cli.main(["run", "--root", str(root), "--cohort-size", "2"])
+    assert exc1.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        cli.main(["run", "--root", str(root), "--norm", "none", "--cohort-root", str(root)])
+    assert exc2.value.code == 2

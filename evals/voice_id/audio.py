@@ -19,6 +19,20 @@ SR = augment.SR
 AUDIO_SUFFIXES = (".wav", ".flac")
 AUDIO_READ_ERRORS = (sf.LibsndfileError, OSError, RuntimeError, ValueError)
 _BITRATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
+_LIBRISPEECH_RE = re.compile(r"^(?P<spk>\d+)-(?P<chapter>\d+)-(?P<utt>\d+)$")
+
+
+def clip_session(path: Path, speaker: str) -> str | None:
+    """Return a clip's recording session (LibriSpeech chapter from filename, else subfolder under speaker)."""
+    m = _LIBRISPEECH_RE.fullmatch(path.stem)
+    if m is not None and (m.group("spk") == speaker or len(m.group("utt")) >= 4):
+        return m.group("chapter")
+    parts = path.parts[:-1]
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == speaker:
+            sub = parts[i + 1 :]
+            return "/".join(sub) if sub else None
+    return None
 
 
 def discover_corpus(root: Path) -> dict[str, list[Path]]:

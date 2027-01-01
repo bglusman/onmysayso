@@ -57,9 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command != "run":
         return 2
+    if args.norm == NormMode.NONE.value and (args.cohort_root is not None or args.cohort_size is not None):
+        parser.error("--cohort-root and --cohort-size require --norm asnorm")
     config = BenchConfig(
         enroll_seconds=args.enroll_seconds,
         seed=args.seed,
