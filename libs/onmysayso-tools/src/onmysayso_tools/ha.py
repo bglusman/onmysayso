@@ -26,6 +26,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -166,6 +167,19 @@ def check_media(path: str) -> None:
     m = re.fullmatch(r"/api/services/([a-z_]+/[a-z_]+)", path or "")
     if m is None or m.group(1) not in MEDIA_SERVICES:
         raise AllowlistError(f"{path!r} is not a media service call")
+
+
+# To-do list write services (the lists skill). Targets must be ``todo.<name>`` entities.
+TODO_SERVICES: frozenset[str] = frozenset({"todo/add_item", "todo/update_item", "todo/remove_item"})
+_TODO_ENTITY = re.compile(r"todo\.[a-z0-9_]{1,80}")
+
+
+def check_todo(path: str) -> None:
+    """Raise AllowlistError unless ``path`` is one of the ``TODO_SERVICES`` calls. Nothing else is reachable through
+    ``todo_call``: no light, lock, cover, media, or script services."""
+    m = re.fullmatch(r"/api/services/(todo/[a-z_]+)", path or "")
+    if m is None or m.group(1) not in TODO_SERVICES:
+        raise AllowlistError(f"{path!r} is not a to-do service call")
 
 
 CONVERSATION_PATH = "/api/conversation/process"
@@ -549,6 +563,70 @@ class HaClient:
         if not isinstance(node, dict):
             raise HaError("browse_media did not return a listing")
         return [c for c in node.get("children") or [] if isinstance(c, dict)]
+
+    def todo_lists(self) -> list[Device]:
+        """All Home Assistant ``todo.*`` list entities (read-only GET of ``/api/states``), sorted by friendly name."""
+        states = self._req("GET", "/api/states")
+        if not isinstance(states, list):
+            raise HaError("states did not return a list")
+        found: list[Device] = []
+        for st in states:
+            eid = st.get("entity_id", "") if isinstance(st, dict) else ""
+            if not _TODO_ENTITY.fullmatch(eid):
+                continue
+            attrs = st.get("attributes") if isinstance(st, dict) else None
+            raw_name = (attrs.get("friendly_name") or "").strip() if isinstance(attrs, dict) else ""
+            name = raw_name or eid.split(".", 1)[1].replace("_", " ").title()
+            found.append(Device(name=name, domain="todo", entity_id=eid))
+        return sorted(found, key=lambda d: (d.name.lower(), d.entity_id))
+
+    def todo_get_items(self, entity_id: str, *, status: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """Read items on one ``todo.<name>`` list (read-only service call with ``?return_response``)."""
+        if not _TODO_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a todo entity")
+        body: dict[str, Any] = {"entity_id": entity_id}
+        if status:
+            body["status"] = list(status)
+        out = self._req("POST", "/api/services/todo/get_items?return_response", body)
+        node = ((out or {}).get("service_response") or {}).get(entity_id) if isinstance(out, dict) else None
+        if not isinstance(node, dict) or not isinstance(node.get("items"), list):
+            raise HaError("todo.get_items did not return items", "Home Assistant gave an answer I couldn't use")
+        return [item for item in node["items"] if isinstance(item, dict)]
+
+    def todo_call(self, service: str, entity_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One ``TODO_SERVICES`` call on one ``todo.<name>`` entity. Never logs item text; dry-run sends nothing."""
+        if not _TODO_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a todo entity")
+        path = f"/api/services/{service}"
+        check_todo(path)
+        body = {**(data or {}), "entity_id": entity_id}
+        call = {"method": "POST", "path": path, "body": body, "dry_run": self.dry_run}
+        self.calls.append(call)
+        if self.dry_run:
+            log.warning("HA DRY-RUN would call: POST %s", path)  # item text is household content: not logged
+            return call
+        log.warning("HA REAL call: POST %s", path)  # item text is household content: not logged
+        self._req("POST", path, body)
+        return call
+
+    def todo_add_item(self, entity_id: str, item: str) -> dict[str, Any]:
+        """Add ``item`` to ``todo.<name>`` via ``todo.add_item``."""
+        return self.todo_call("todo/add_item", entity_id, {"item": item})
+
+    def todo_update_item(
+        self, entity_id: str, item: str, *, status: str | None = None, rename: str | None = None
+    ) -> dict[str, Any]:
+        """Update ``item`` on ``todo.<name>`` via ``todo.update_item`` (e.g. ``status='completed'``)."""
+        data: dict[str, Any] = {"item": item}
+        if status is not None:
+            data["status"] = status
+        if rename is not None:
+            data["rename"] = rename
+        return self.todo_call("todo/update_item", entity_id, data)
+
+    def todo_remove_item(self, entity_id: str, item: str) -> dict[str, Any]:
+        """Remove ``item`` from ``todo.<name>`` via ``todo.remove_item``."""
+        return self.todo_call("todo/remove_item", entity_id, {"item": item})
 
     def _announce(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         check_announce(path)

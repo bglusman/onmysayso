@@ -278,6 +278,13 @@ def _is_music_assistant_search(call: ast.Call) -> bool:
             and isinstance(a[1], ast.Constant) and a[1].value == "/api/services/music_assistant/search?return_response")
 
 
+def _is_todo_get_items(call: ast.Call) -> bool:
+    """POST todo/get_items?return_response reads items on a to-do list (a read that HA only offers as a POST)."""
+    a = call.args
+    return (len(a) > 1 and isinstance(a[0], ast.Constant) and a[0].value == "POST"
+            and isinstance(a[1], ast.Constant) and a[1].value == "/api/services/todo/get_items?return_response")
+
+
 def _is_forecast_read(call: ast.Call) -> bool:
     """POST weather/get_forecasts?return_response answers with a weather entity's forecast (a read that HA only offers as a POST)."""
     a = call.args
@@ -318,7 +325,7 @@ def _announce_guarded(fn: ast.FunctionDef, write: ast.Call) -> bool:
         return False
     path = ast.dump(write.args[1])
     guards = [st.value for st in fn.body if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)]
-    return any(getattr(c.func, "id", getattr(c.func, "attr", "")) in ("check_announce", "check_media")
+    return any(getattr(c.func, "id", getattr(c.func, "attr", "")) in ("check_announce", "check_media", "check_todo")
                and len(c.args) == 1 and ast.dump(c.args[0]) == path and c.lineno < write.lineno for c in guards)
 
 
@@ -331,7 +338,8 @@ def ha_write_violations(files: dict[str, str]) -> list[str]:
                       and not (n.name in ("area_lights", "light_areas", "music_assistant_entry") and _is_template_render(c))
                       and not (n.name == "browse_media" and _is_media_listing(c))
                       and not (n.name == "music_assistant_search" and _is_music_assistant_search(c))
-                      and not (n.name == "weather_forecast" and _is_forecast_read(c))]
+                      and not (n.name == "weather_forecast" and _is_forecast_read(c))
+                      and not (n.name == "todo_get_items" and _is_todo_get_items(c))]
             # check_allowed guards a light call by name; check_announce must be called on the exact path written, first.
             if writes and "check_allowed" not in _called(n) and not all(
                     _announce_guarded(n, w) or _conversation_guarded(n, w) for w in writes):
@@ -688,6 +696,15 @@ def test_only_music_assistant_search_may_post_search():
     assert ha_write_violations(files) == ["ha.py:music_assistant_search writes without check_allowed"]
 
 
+def test_only_todo_get_items_may_post_todo_read():
+    path = "/api/services/todo/get_items?return_response"
+    files = dict(sources())
+    files["ha.py"] += f"\n\ndef other(self):\n    return self._req('POST', '{path}', {{}})\n"
+    assert ha_write_violations(files) == ["ha.py:other writes without check_allowed"]
+    files["ha.py"] = sources()["ha.py"].replace(path, "/api/services/todo/remove_item")
+    assert ha_write_violations(files) == ["ha.py:todo_get_items writes without check_allowed"]
+
+
 def test_only_weather_forecast_may_post_for_a_forecast_and_checks_the_entity_first():
     path = "/api/services/weather/get_forecasts?return_response"
     files = dict(sources())
@@ -795,6 +812,40 @@ def test_a_media_write_needs_check_media_on_the_exact_path_before_it():
     other = "\n\ndef wrong_path(self, service):\n    check_media('/api/services/media_player/media_play')\n    return self._req('POST', service, {})\n"
     ok = "\n\ndef media_ok(self, path):\n    check_media(path)\n    return self._req('POST', path, {})\n"
     for src, name in ((unguarded, "sneaky_media"), (other, "wrong_path")):
+        assert ha_write_violations({**sources(), "ha.py": base + src}) == [f"ha.py:{name} writes without check_allowed"]
+    assert ha_write_violations({**sources(), "ha.py": base + ok}) == []
+
+
+TODO_SERVICES_REVIEWED = frozenset({"todo/add_item", "todo/update_item", "todo/remove_item"})
+
+
+def test_the_closed_list_of_todo_services_is_exactly_the_reviewed_one(monkeypatch):
+    """Widening it beyond add/update/remove on todo is a security decision: update the literal above in the same commit."""
+    monkeypatch.syspath_prepend(str(ROOT / "libs" / "onmysayso-tools" / "src"))
+    from onmysayso_tools.ha import TODO_SERVICES, AllowlistError, check_todo
+
+    assert TODO_SERVICES == TODO_SERVICES_REVIEWED
+    for service in TODO_SERVICES:
+        check_todo(f"/api/services/{service}")
+    for service in ("todo/remove_completed_items", "light/turn_on", "lock/unlock", "script/turn_on",
+                    "homeassistant/restart", "notify/notify", "media_player/media_play"):
+        try:
+            check_todo(f"/api/services/{service}")
+        except AllowlistError:
+            continue
+        raise AssertionError(f"{service} must not be a todo service")
+    fn = next(n for n in ast.walk(ast.parse(sources()["ha.py"])) if isinstance(n, ast.FunctionDef) and n.name == "check_todo")
+    assert any(isinstance(n, ast.Raise) for n in ast.walk(fn)) and "TODO_SERVICES" in {
+        getattr(n, "id", "") for n in ast.walk(fn)}, "check_todo must still refuse what is not on the list"
+
+
+def test_a_todo_write_needs_check_todo_on_the_exact_path_before_it():
+    base = sources()["ha.py"]
+    assert ha_write_violations({**sources(), "ha.py": base}) == []
+    unguarded = "\n\ndef sneaky_todo(self, service):\n    path = f'/api/services/{service}'\n    return self._req('POST', path, {})\n"
+    other = "\n\ndef wrong_todo_path(self, service):\n    check_todo('/api/services/todo/add_item')\n    return self._req('POST', service, {})\n"
+    ok = "\n\ndef todo_ok(self, path):\n    check_todo(path)\n    return self._req('POST', path, {})\n"
+    for src, name in ((unguarded, "sneaky_todo"), (other, "wrong_todo_path")):
         assert ha_write_violations({**sources(), "ha.py": base + src}) == [f"ha.py:{name} writes without check_allowed"]
     assert ha_write_violations({**sources(), "ha.py": base + ok}) == []
 

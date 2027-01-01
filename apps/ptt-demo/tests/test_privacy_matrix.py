@@ -485,3 +485,63 @@ def test_cohort_store_privacy_invariants(tmp_path):
     np.savez(extra, embeddings=cohort, model=np.array("campplus"), speakers=np.array(["a", "b"]))
     with pytest.raises(ValueError, match="only embeddings and model"):
         load_cohort(extra, "campplus")
+
+
+def test_lists_skill_privacy_shared_room_and_untrusted_turns():
+    """Private lists are neither named nor read in a shared room; unknown/guest/TV turns never write."""
+    from types import SimpleNamespace
+    from onmysayso_tools.form import FormKey
+    from onmysayso_tools.ha import Device
+    from onmysayso_tools.list_skill import ListSettings, ListSkill, ListTurnEnv, _dispatch_todo_op, decide_list_access
+
+    writes: list[tuple[str, str]] = []
+    reads: list[str] = []
+
+    class _StubHa:
+        def todo_lists(self):
+            return [
+                Device("Shopping List", "todo", "todo.shopping_list"),
+                Device("Private Notes", "todo", "todo.private_notes"),
+            ]
+
+        def todo_get_items(self, entity_id: str, **_kw):
+            reads.append(entity_id)
+            return [{"summary": "secret item", "status": "needs_action"}]
+
+        def todo_add_item(self, entity_id: str, item: str):
+            writes.append((entity_id, item))
+            return {"dry_run": False}
+
+    settings = ListSettings(private=frozenset({"Private Notes"}))
+
+    def _make_ctx(*, profile: str = "adult", shared_room: bool = True, guest: bool = False, tv: bool = False, said: str = ""):
+        ha = _StubHa()
+        assistant = SimpleNamespace(
+            c=SimpleNamespace(ha=ha), skill_settings={"lists": settings},
+            turn_profile=profile, turn_lowered=False, turn_perhaps_the_tv=tv, shared_room=shared_room,
+            policy=None, form_store=None, form_key=FormKey("dev", "speaker"), said=said,
+        )
+        ctx = SimpleNamespace(assistant=assistant, user="speaker", child=(profile == "child"), guest=guest, private=False)
+        env = ListTurnEnv(
+            key=FormKey("dev", "speaker"), dispatch=lambda a: _dispatch_todo_op(a, ctx),
+            settings=settings, profile=profile, guest=guest, perhaps_the_tv=tv,
+            shared_room=shared_room, policy=decide_list_access,
+        )
+        return ctx, env
+
+    def _run(text: str, *, profile: str = "adult", shared_room: bool = True, guest: bool = False, tv: bool = False):
+        _ctx, env = _make_ctx(profile=profile, shared_room=shared_room, guest=guest, tv=tv, said=text)
+        return ListSkill(default_settings=settings).handle(text, env)
+
+    ctx_shared, _env_shared = _make_ctx(shared_room=True, said="what lists do we have?")
+    names_res = _dispatch_todo_op({"action": "names"}, ctx_shared)
+    assert "Shopping List" in str(names_res.value) and "Private Notes" not in str(names_res.value)
+    priv_tool_res = _dispatch_todo_op({"action": "read", "list": "Private Notes"}, ctx_shared)
+    assert priv_tool_res.status.value == "refused" and "Private Notes" not in priv_tool_res.reason and "secret item" not in priv_tool_res.reason
+    read_shared = _run("read the private notes list", shared_room=True)
+    assert read_shared.kind == "refused" and "Private Notes" not in read_shared.spoken and "secret item" not in read_shared.spoken
+    assert "todo.private_notes" not in reads
+    for kw in ({"profile": "unknown"}, {"profile": "guest", "guest": True}, {"profile": "adult", "tv": True}):
+        r = _run("add milk to the shopping list", **kw)
+        assert r.kind == "refused"
+    assert writes == []

@@ -519,7 +519,7 @@ def skill_result_outcome(skill: Skill, result: SkillResult, spoken: str) -> str:
     """Convert a ``SkillResult`` and its spoken text into an ``Outcome`` or ``Looked`` string."""
     match result.status:
         case SkillStatus.OK:
-            if skill.changes:
+            if skill.changes and not isinstance(result.value, Looked):
                 return Changed(spoken, "" if spoken == FALLBACK_SPOKEN[SkillStatus.OK] else spoken)
             return Looked(spoken)
         case SkillStatus.REFUSED:

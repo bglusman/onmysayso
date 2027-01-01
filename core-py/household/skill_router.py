@@ -770,6 +770,14 @@ def _execute_form_skill(
     elif isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
         extra = dict(skill_extra.get(chosen.name, ())) if isinstance(skill_extra.get(chosen.name), Mapping) else {}
     extra["just_about"] = just_about
+    skill_settings = getattr(ctx.assistant, "skill_settings", None)
+    if isinstance(skill_settings, Mapping) and chosen.name in skill_settings:
+        extra["skill_settings"] = skill_settings[chosen.name]
+    extra["policy"] = decision.dispatcher
+    extra["profile"] = decision.profile.value
+    extra["lowered"] = decision.lowered
+    extra["guest"] = decision.guest
+    extra["perhaps_the_tv"] = decision.perhaps_the_tv
     if is_priv:
         extra["private_offer"] = True
     if shared:

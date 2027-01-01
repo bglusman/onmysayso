@@ -1,0 +1,1420 @@
+"""End-to-end tests for the ``lists`` form skill through the real gateway WebSocket."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from evals.lists.fake_ha import FakeTodoHa
+from evals.lists.run import FakeListsChatModel, format_massive_summary, run_eval, run_massive_eval, run_wired_eval
+from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.form import OPEN_FORM_TTL_S, FormStore, HandOn
+from onmysayso_tools.ha import AllowlistError, HaClient, HaError
+from onmysayso_tools.list_parser import parse_list_turn
+from onmysayso_tools.list_skill import (
+    LIST_ACCESS_DECISION,
+    LISTS_SKILL,
+    ListHistory,
+    ListSettings,
+    ListSkill,
+    make_lists_skill,
+)
+from web_client.server import create_app
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from household.brain import build_household_config
+from household.config import parse_config
+from household.skill_offers import build_clash_groups
+from household.skill_spec import SkillRegistry
+from test_gateway_ws import _sha, _text_of, _WSSession
+from test_skill_router import FakeLLM
+
+
+class _ListsDecisionClient:
+    """Decision-model stand-in that picks ``lists`` for list utterances and answers ``one``/``two`` item splits."""
+
+    _ONE_ITEM = frozenset({
+        "mac and cheese", "macaroni and cheese", "salt and pepper",
+        "peanut butter and jelly", "batteries for the remote and clock",
+    })
+
+    def __init__(self) -> None:
+        self.choose_calls: list[dict[str, str]] = []
+        self.split_calls: list[dict[str, Any]] = []
+
+    def choose(
+        self, _model: str, state: str, _instructions: str, options: dict[str, str]
+    ) -> tuple[dict[str, float], None, float]:
+        self.choose_calls.append(dict(options))
+        utt = str(json.loads(state).get("utterance", "")).lower()
+        list_cues = ("list", "shopping", "to-do", "todo", "hardware", "grocer", "tick", "clear", "undo")
+        target = "lists" if ("lists" in options and any(w in utt for w in list_cues)) else "none"
+        others = max(1, len(options) - 1)
+        return {k: (0.97 if k == target else 0.03 / others) for k in options}, None, 5.0
+
+    def choose_many(
+        self, _model: str, state: str, prompts: dict[str, tuple[str, dict[str, str]]]
+    ) -> tuple[dict[str, dict[str, float]], None, float]:
+        self.split_calls.append({"prompts": dict(prompts), "state": state})
+        out: dict[str, dict[str, float]] = {}
+        for qk, (inst, opts) in prompts.items():
+            inst_low = inst.lower()
+            target = "one" if any(f"'{p}'" in inst_low or f'"{p}"' in inst_low for p in self._ONE_ITEM) else "two"
+            if target not in opts:
+                target = next(iter(opts))
+            others = max(1, len(opts) - 1)
+            out[qk] = {k: (0.97 if k == target else 0.03 / others) for k in opts}
+        return out, None, 5.0
+
+
+def _make_app(
+    tmp_path: Path,
+    *,
+    fake_ha: FakeTodoHa | None = None,
+    list_settings: dict[str, Any] | None = None,
+    policy_cfg: dict[str, Any] | None = None,
+    routes: list[str] | None = None,
+    turn_deadline_s: float = 5.0,
+    clock: Any = None,
+    decision_client: Any = None,
+    local_decision_client: Any = None,
+    llm_client: Any = None,
+) -> tuple[Any, Any, Any, FakeTodoHa, ListSkill]:
+    llm = llm_client if llm_client is not None else FakeLLM()
+    ha = fake_ha if fake_ha is not None else FakeTodoHa()
+    raw: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "turn_deadline_s": turn_deadline_s,
+        "time_scale": 1.0,
+        "devices": [
+            {
+                "device_id": "room-gw",
+                "token_sha256": _sha("gw-secret-token"),
+                "user": None,
+                "ceiling": "unknown",
+                "gateway": True,
+                "attested_accounts": {
+                    "@adult_one:example.org": {"person": "Adult One", "ceiling": "adult"},
+                    "@adult_two:example.org": {"person": "Adult Two", "ceiling": "adult"},
+                    "@teen_one:example.org": {"person": "Teen One", "ceiling": "teen"},
+                    "@child_one:example.org": {"person": "Child One", "ceiling": "child"},
+                    "@guest_one:example.org": {"person": "Guest One", "ceiling": "guest"},
+                    "@unknown_one:example.org": {"person": "Unknown", "ceiling": "unknown"},
+                },
+            },
+            {
+                "device_id": "personal-adult",
+                "token_sha256": _sha("personal-secret-token"),
+                "user": "Adult One",
+                "ceiling": "adult",
+            },
+            {
+                "device_id": "child-dev",
+                "token_sha256": _sha("child-secret-token"),
+                "user": "Child One",
+                "ceiling": "child",
+            },
+        ],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub-local"},
+        "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
+        "decisions": {
+            "router": "gemini-decision-2" if (decision_client is not None or local_decision_client is not None) else "auto",
+            "routes": routes if routes is not None else ["lists"],
+        },
+    }
+    if list_settings is not None:
+        raw["skills"] = {"lists": list_settings}
+    if policy_cfg is not None:
+        raw["policy"] = policy_cfg
+
+    hh_cfg = parse_config(raw, _config_dir=tmp_path)
+    store = FormStore(clock=clock) if clock is not None else FormStore()
+    history = ListHistory(clock=clock) if clock is not None else ListHistory()
+    parsed_settings = hh_cfg.skills.get("lists") if isinstance(hh_cfg.skills.get("lists"), ListSettings) else ListSettings()
+    handler = ListSkill(form_store=store, history=history, default_settings=parsed_settings, clock=clock or (lambda: 0.0))
+    if clock is None:
+        handler = ListSkill(form_store=store, history=history, default_settings=parsed_settings)
+    custom_lists = make_lists_skill(handler, settings=parsed_settings)
+    extra_routes = [r for r in load_builtin_routes(hh_cfg.decisions.routes) if r.name != "lists"]
+    registry = SkillRegistry((custom_lists, *extra_routes))
+    cfg = build_household_config(
+        hh_cfg,
+        skills=registry,
+        decision_client=decision_client,
+        local_decision_client=local_decision_client,
+    )
+    cfg.brain._local_llm = llm  # type: ignore[union-attr]
+    cfg.brain._ha = ha  # type: ignore[union-attr]
+    cfg.brain._form_store = store  # type: ignore[union-attr]
+    return create_app(cfg), cfg, llm, ha, handler
+
+
+def test_evals_lists_suite_passes() -> None:
+    summary = run_eval()
+    assert summary.total == 60
+    assert summary.failures == [], summary.failures
+
+
+def test_add_split_duplicates_and_keep_together_through_gateway(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.hardware": ("Hardware", []),
+    })
+    router = _ListsDecisionClient()
+    app, cfg, local, ha, _handler = _make_app(
+        tmp_path,
+        fake_ha=ha,
+        list_settings={"default": "Shopping List", "keep_together": ["biscuits and tea"]},
+        decision_client=router,
+    )
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                await s.send({"type": "speaker.identify", "account": "@adult_one:example.org", "method": "voice", "score": 0.95})
+                await s.recv()
+                for idx, text in enumerate((
+                    "add milk, eggs and bread to the shopping list",
+                    "add milk to the shopping list",
+                    "add macaroni and cheese to the shopping list",
+                    "add oats, biscuits and tea, and honey to the shopping list",
+                    "add batteries for the remote and clock to the hardware list",
+                )):
+                    await s.send({
+                        "type": "turn.start", "turn_id": f"add-{idx}", "input": "text",
+                        "speaker": {"account": "@adult_one:example.org"}, "text": text,
+                    })
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert local.requests == []
+    assert router.split_calls  # decision model decided ambiguous "X and Y" items
+    assert ha.active_summaries("todo.shopping_list") == [
+        "milk", "eggs", "bread", "macaroni and cheese", "oats", "biscuits and tea", "honey",
+    ]
+    assert ha.active_summaries("todo.hardware") == ["batteries for the remote and clock"]
+    assert "Added milk, eggs, and bread to Shopping List." in replies[0]
+    assert "already on Shopping List" in replies[1] and "Added" not in replies[1]
+    assert "Added macaroni and cheese as one item to Shopping List." in replies[2]
+    assert "biscuits and tea" in replies[3]
+    assert "Added batteries for the remote and clock as one item to Hardware." in replies[4]
+
+
+def test_read_paging_check_tick_remove_clear_and_list_names_through_gateway(tmp_path: Path) -> None:
+    twelve = [(f"item{i}", "needs_action") for i in range(1, 13)]
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", twelve),
+        "todo.hardware": ("Hardware", [("bolts", "needs_action")]),
+    })
+    chat = FakeListsChatModel()
+    app, cfg, local, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=chat)
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                # Plain read + open-form paging: zero model calls.
+                replies["page1"] = await say("r-1", "what's on the shopping list?")
+                replies["page2"] = await say("r-2", "go on")
+                replies["page3"] = await say("r-3", "yes")
+                assert local.requests == []
+                # Non-plain check/tick go through chat model calling lists tool (code makes reply).
+                replies["chk_yes"] = await say("c-1", "is item1 on the shopping list?")
+                replies["chk_no"] = await say("c-2", "is saffron on the shopping list?")
+                replies["tick"] = await say("t-1", "tick off item1 on the shopping list")
+                replies["chk_ticked"] = await say("c-3", "is item1 on the shopping list?")
+                # Plain take-off: zero additional model calls.
+                reqs_before_take = len(local.requests)
+                replies["remove"] = await say("rm-1", "take item2 off the shopping list")
+                assert len(local.requests) == reqs_before_take
+                # Clear goes through chat model -> asks -> follow-up no/yes handled by open form (no model).
+                replies["clear_ask1"] = await say("cl-1", "clear the ticked ones on the shopping list")
+                reqs_after_ask1 = len(local.requests)
+                replies["clear_no"] = await say("cl-2", "no")
+                assert len(local.requests) == reqs_after_ask1
+                replies["clear_ask2"] = await say("cl-3", "clear the ticked ones on the shopping list")
+                reqs_after_ask2 = len(local.requests)
+                replies["clear_yes"] = await say("cl-4", "yes")
+                assert len(local.requests) == reqs_after_ask2
+                replies["names"] = await say("nm-1", "what lists do we have?")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert len(local.requests) == 3  # tick + 2x clear ticked; check/read/take-off/names handled in code
+    assert "item1" in replies["page1"] and "item5" in replies["page1"] and "and 7 more, go on?" in replies["page1"]
+    assert "item6" not in replies["page1"]
+    assert "item6" in replies["page2"] and "item10" in replies["page2"] and "and 2 more, go on?" in replies["page2"]
+    assert "item11 and item12" in replies["page3"] and "go on" not in replies["page3"]
+    assert "Yes, item1 is on Shopping List" in replies["chk_yes"]
+    assert "No, saffron is not on Shopping List" in replies["chk_no"]
+    assert "Ticked off item1" in replies["tick"]
+    assert "ticked off" in replies["chk_ticked"]
+    assert "Removed item2" in replies["remove"]
+    assert "Clear 1 ticked item from Shopping List?" in replies["clear_ask1"]
+    assert "left the ticked items" in replies["clear_no"]
+    assert "Clear 1 ticked item from Shopping List?" in replies["clear_ask2"]
+    assert "Cleared 1 ticked item" in replies["clear_yes"]
+    assert ha.completed_summaries("todo.shopping_list") == []
+    assert "item1" not in ha.active_summaries("todo.shopping_list")
+    assert "item2" not in ha.active_summaries("todo.shopping_list")
+    assert "Hardware" in replies["names"] and "Shopping List" in replies["names"]
+
+
+def test_which_list_resolution_order_through_gateway(tmp_path: Path) -> None:
+    # 1. Only one list -> uses it without asking.
+    ha_one = FakeTodoHa({"todo.pantry": ("Pantry", [])})
+    app1, cfg1, _llm1, ha_one, _ = _make_app(tmp_path / "one", fake_ha=ha_one)
+
+    # 2. Multiple lists with default setting -> uses default.
+    ha_def = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.hardware": ("Hardware", []),
+    })
+    app2, cfg2, _llm2, ha_def, _ = _make_app(
+        tmp_path / "def", fake_ha=ha_def, list_settings={"default": "Shopping List"},
+    )
+
+    # 3. Multiple lists with NO default -> asks one short question, follow-up finishes.
+    ha_ask = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.hardware": ("Hardware", []),
+    })
+    app3, cfg3, _llm3, ha_ask, _ = _make_app(tmp_path / "ask", fake_ha=ha_ask)
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg1.brain.startup()
+        try:
+            async with _WSSession(app1) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "w1", "input": "text", "text": "add salt to the list"})
+                replies["only"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg1.brain.shutdown()
+
+        await cfg2.brain.startup()
+        try:
+            async with _WSSession(app2) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "w2", "input": "text", "text": "add pepper to the list"})
+                replies["default"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg2.brain.shutdown()
+
+        await cfg3.brain.startup()
+        try:
+            async with _WSSession(app3) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "w3a", "input": "text", "text": "add screws to the list"})
+                replies["ask"] = _text_of(await s.until("reply.done"))
+                await s.send({"type": "turn.start", "turn_id": "w3b", "input": "text", "text": "hardware"})
+                replies["ans"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg3.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Added salt to Pantry." in replies["only"]
+    assert ha_one.active_summaries("todo.pantry") == ["salt"]
+    assert "Added pepper to Shopping List." in replies["default"]
+    assert ha_def.active_summaries("todo.shopping_list") == ["pepper"]
+    assert "Which list:" in replies["ask"] and "Hardware" in replies["ask"] and "Shopping List" in replies["ask"]
+    assert "Added screws to Hardware." in replies["ans"]
+    assert ha_ask.active_summaries("todo.hardware") == ["screws"]
+
+
+def test_who_permissions_policy_lua_unknown_and_tv_through_gateway(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")]),
+    })
+    app, cfg, _llm, ha, _ = _make_app(tmp_path / "builtin", fake_ha=ha, llm_client=FakeListsChatModel())
+    replies: dict[str, str] = {}
+
+    async def case_builtin() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                for acct in ("@teen_one:example.org", "@child_one:example.org", "@unknown_one:example.org", "@guest_one:example.org"):
+                    await s.send({"type": "speaker.identify", "account": acct, "method": "voice", "score": 0.95})
+                    await s.recv()
+
+                async def say(tid: str, acct: str | None, text: str, **extra: Any) -> str:
+                    msg: dict[str, Any] = {"type": "turn.start", "turn_id": tid, "input": "text", "text": text, **extra}
+                    if acct is not None:
+                        msg["speaker"] = {"account": acct}
+                    await s.send(msg)
+                    return _text_of(await s.until("reply.done"))
+
+                # Child may add and read, not remove or clear.
+                replies["child_add"] = await say("ch-1", "@child_one:example.org", "add apples to the shopping list")
+                replies["child_read"] = await say("ch-2", "@child_one:example.org", "read the shopping list")
+                replies["child_rm"] = await say("ch-3", "@child_one:example.org", "take milk off the shopping list")
+                replies["child_tick"] = await say("ch-4", "@child_one:example.org", "tick off milk on the shopping list")
+                replies["child_clr"] = await say("ch-5", "@child_one:example.org", "clear the ticked ones on the shopping list")
+
+                # Unknown voice (both attested unknown account and no speaker) changes nothing.
+                writes_before_unk = len(ha.write_ops())
+                replies["unk_acct"] = await say("uk-1", "@unknown_one:example.org", "add candy to the shopping list")
+                replies["unk_none"] = await say("uk-2", None, "add candy to the shopping list")
+                replies["guest"] = await say("gu-1", "@guest_one:example.org", "add candy to the shopping list")
+                assert len(ha.write_ops()) == writes_before_unk
+
+                # Turn that may be the television changes nothing (playing media + unrecognized voice).
+                cfg.brain._ha.any_playing = lambda _players: True  # type: ignore[attr-defined]
+                replies["tv"] = await say("tv-1", None, "add popcorn to the shopping list", turn_source="wake")
+                assert len(ha.write_ops()) == writes_before_unk
+
+                # Teen may add and remove.
+                replies["teen_rm"] = await say("tn-1", "@teen_one:example.org", "take apples off the shopping list")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case_builtin())
+    assert "Added apples" in replies["child_add"]
+    assert "milk" in replies["child_read"] and "apples" in replies["child_read"]
+    assert "not allowed" in replies["child_rm"]
+    assert "not allowed" in replies["child_tick"]
+    assert "not allowed" in replies["child_clr"]
+    assert "candy" not in ha.active_summaries("todo.shopping_list")
+    assert "popcorn" not in ha.active_summaries("todo.shopping_list")
+    assert "Removed apples" in replies["teen_rm"]
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
+    assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+    # Household Lua policy overrides list_access so a child MAY remove items.
+    policy_dir = tmp_path / "lua_allow" / "policies"
+    policy_dir.mkdir(parents=True)
+    (policy_dir / "list_access.lua").write_text(
+        "function decide(facts, delegate)\n"
+        "  if facts.profile == 'child' and facts.action == 'remove' then\n"
+        "    return { allowed = true }\n"
+        "  end\n"
+        "  return delegate('builtin')\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    ha_lua = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    app_lua, cfg_lua, _llm_l, ha_lua, _ = _make_app(
+        tmp_path / "lua_allow",
+        fake_ha=ha_lua,
+        policy_cfg={
+            "dir": "policies",
+            "decisions": {
+                LIST_ACCESS_DECISION: {"engine": "lua", "file": "list_access.lua", "delegates": ["builtin"]},
+            },
+        },
+    )
+
+    async def case_lua_allow() -> None:
+        await cfg_lua.brain.startup()
+        try:
+            async with _WSSession(app_lua) as s:
+                await s.hello("child-dev", "child-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "la-1", "input": "text", "text": "take milk off the shopping list"})
+                replies["lua_child_rm"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg_lua.brain.shutdown()
+
+    asyncio.run(case_lua_allow())
+    assert "Removed milk" in replies["lua_child_rm"]
+    assert ha_lua.active_summaries("todo.shopping_list") == []
+
+    # Broken Lua policy fails closed (refuses even an adult).
+    bad_dir = tmp_path / "lua_bad" / "policies"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "list_access.lua").write_text("function decide(facts, delegate) error('boom') end\n", encoding="utf-8")
+    ha_bad = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    app_bad, cfg_bad, _llm_b, ha_bad, _ = _make_app(
+        tmp_path / "lua_bad",
+        fake_ha=ha_bad,
+        policy_cfg={
+            "dir": "policies",
+            "decisions": {
+                LIST_ACCESS_DECISION: {"engine": "lua", "file": "list_access.lua", "delegates": []},
+            },
+        },
+    )
+
+    async def case_lua_bad() -> None:
+        await cfg_bad.brain.startup()
+        try:
+            async with _WSSession(app_bad) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "lb-1", "input": "text", "text": "add eggs to the shopping list"})
+                replies["lua_bad"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg_bad.brain.shutdown()
+
+    asyncio.run(case_lua_bad())
+    assert "not allowed" in replies["lua_bad"]
+    assert ha_bad.write_ops() == []
+
+
+def test_private_lists_hidden_in_shared_room_and_visible_in_personal_room(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action")]),
+        "todo.hardware": ("Hardware", [("nails", "needs_action")]),
+        "todo.private_notes": ("Private Notes", [("secret plan", "needs_action")]),
+    })
+    app, cfg, _llm, ha, _ = _make_app(
+        tmp_path,
+        fake_ha=ha,
+        list_settings={"private": ["Private Notes"]},
+        llm_client=FakeListsChatModel(),
+    )
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            # Shared room (gateway): private list is neither named nor read, nor offered in "Which list?".
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                await s.send({"type": "speaker.identify", "account": "@adult_one:example.org", "method": "voice", "score": 0.95})
+                await s.recv()
+
+                async def say_gw(tid: str, text: str) -> str:
+                    await s.send({
+                        "type": "turn.start", "turn_id": tid, "input": "text",
+                        "speaker": {"account": "@adult_one:example.org"}, "text": text,
+                    })
+                    return _text_of(await s.until("reply.done"))
+
+                replies["shared_names"] = await say_gw("sh-1", "what lists do we have?")
+                replies["shared_read"] = await say_gw("sh-2", "read the private notes list")
+                replies["shared_ask"] = await say_gw("sh-3", "add tape to the list")
+
+            # Personal room (adult personal device): private list IS named and read.
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say_p(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                replies["pers_names"] = await say_p("pr-1", "what lists do we have?")
+                replies["pers_read"] = await say_p("pr-2", "read the private notes list")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Shopping List" in replies["shared_names"] and "Hardware" in replies["shared_names"]
+    assert "Private Notes" not in replies["shared_names"]
+    assert "Private Notes" not in replies["shared_read"] and "secret plan" not in replies["shared_read"]
+    assert "private list" in replies["shared_read"]
+    assert "Private Notes" not in replies["shared_ask"]
+    assert not any(c.get("entity_id") == "todo.private_notes" and c["op"] == "todo_get_items" for c in ha.calls[:4])
+    assert "Private Notes" in replies["pers_names"]
+    assert "secret plan" in replies["pers_read"]
+
+
+def test_undo_per_person_device_and_ttl_through_gateway(tmp_path: Path) -> None:
+    now = [100.0]
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action")]),
+    })
+    app, cfg, local, ha, _ = _make_app(tmp_path, fake_ha=ha, clock=lambda: now[0], decision_client=_ListsDecisionClient())
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                for acct in ("@adult_one:example.org", "@adult_two:example.org"):
+                    await s.send({"type": "speaker.identify", "account": acct, "method": "voice", "score": 0.95})
+                    await s.recv()
+
+                async def say(tid: str, acct: str, text: str) -> str:
+                    await s.send({
+                        "type": "turn.start", "turn_id": tid, "input": "text",
+                        "speaker": {"account": acct}, "text": text,
+                    })
+                    return _text_of(await s.until("reply.done"))
+
+                replies["add1"] = await say("u-1", "@adult_one:example.org", "add eggs and butter to the shopping list")
+                # Adult Two saying "undo that" must NOT undo Adult One's add!
+                replies["other_undo"] = await say("u-2", "@adult_two:example.org", "undo that")
+                assert ha.active_summaries("todo.shopping_list") == ["milk", "eggs", "butter"]
+
+                # Just under 60s -> Adult One's undo takes back eggs and butter!
+                now[0] = 100.0 + OPEN_FORM_TTL_S - 1.0
+                replies["undo_ok"] = await say("u-3", "@adult_one:example.org", "undo that")
+                assert ha.active_summaries("todo.shopping_list") == ["milk"]
+
+                # Add again, then advance just past 60s -> expired, undo does NOT touch HA!
+                replies["add2"] = await say("u-4", "@adult_one:example.org", "add tea to the shopping list")
+                now[0] += OPEN_FORM_TTL_S + 0.1
+                writes_before = len(ha.write_ops())
+                replies["undo_exp"] = await say("u-5", "@adult_one:example.org", "undo that")
+                assert len(ha.write_ops()) == writes_before
+                assert ha.active_summaries("todo.shopping_list") == ["milk", "tea"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Undid that: removed eggs and butter" in replies["undo_ok"]
+    assert len(local.requests) >= 2  # other_undo and undo_exp fell through cleanly
+
+
+def test_late_and_failing_ha_never_claims_added_and_reports_missing(tmp_path: Path) -> None:
+    # 1. Partial failure (milk succeeds, eggs fails).
+    ha_part = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    ha_part.fail_items["eggs"] = HaError("ha 500", "Home Assistant hit an internal error")
+    app1, cfg1, _llm1, ha_part, _ = _make_app(tmp_path / "part", fake_ha=ha_part, decision_client=_ListsDecisionClient())
+
+    # 2. Late HA exceeding turn deadline -> times out, never claims added.
+    ha_slow = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    ha_slow.delay_s = 0.5
+    app2, cfg2, _llm2, ha_slow, _ = _make_app(tmp_path / "slow", fake_ha=ha_slow, turn_deadline_s=0.18)
+
+    # 3. Dry-run HA -> never claims added.
+    ha_dry = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])}, dry_run=True)
+    app3, cfg3, _llm3, ha_dry, _ = _make_app(tmp_path / "dry", fake_ha=ha_dry)
+
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg1.brain.startup()
+        try:
+            async with _WSSession(app1) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "f1", "input": "text", "text": "add milk and eggs to the shopping list"})
+                replies["partial"] = _text_of(await s.until("reply.done"))
+                # Undo only removes the confirmed item (milk).
+                await s.send({"type": "turn.start", "turn_id": "f1u", "input": "text", "text": "undo that"})
+                replies["partial_undo"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg1.brain.shutdown()
+
+        await cfg2.brain.startup()
+        try:
+            async with _WSSession(app2) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "f2", "input": "text", "text": "add butter to the shopping list"})
+                replies["slow"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg2.brain.shutdown()
+
+        await cfg3.brain.startup()
+        try:
+            async with _WSSession(app3) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "f3", "input": "text", "text": "add rice to the shopping list"})
+                replies["dry"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg3.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Added milk" in replies["partial"] and "couldn't add eggs" in replies["partial"]
+    assert "removed milk" in replies["partial_undo"]
+    assert ha_part.active_summaries("todo.shopping_list") == []
+    assert "Added" not in replies["slow"]
+    assert "butter" in replies["slow"] or "too long" in replies["slow"] or "time" in replies["slow"].lower()
+    assert "Added" not in replies["dry"] and "dry-run" in replies["dry"]
+
+
+def test_two_people_at_once_through_gateway(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.hardware": ("Hardware", []),
+    })
+    ha.delay_s = 0.02
+    app, cfg, _llm, ha, _ = _make_app(tmp_path, fake_ha=ha)
+    results: dict[str, str] = {}
+
+    async def person_flow(acct: str, list_ans: str, item: str, tag: str) -> None:
+        async with _WSSession(app) as s:
+            await s.hello("room-gw", "gw-secret-token", room="kitchen")
+            await s.send({"type": "speaker.identify", "account": acct, "method": "voice", "score": 0.95})
+            await s.recv()
+            await s.send({
+                "type": "turn.start", "turn_id": f"{tag}-1", "input": "text",
+                "speaker": {"account": acct}, "text": f"add {item} to the list",
+            })
+            results[f"{tag}_ask"] = _text_of(await s.until("reply.done"))
+            await s.send({
+                "type": "turn.start", "turn_id": f"{tag}-2", "input": "text",
+                "speaker": {"account": acct}, "text": list_ans,
+            })
+            results[f"{tag}_ans"] = _text_of(await s.until("reply.done"))
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            await asyncio.gather(
+                person_flow("@adult_one:example.org", "shopping list", "apples", "p1"),
+                person_flow("@adult_two:example.org", "hardware", "bolts", "p2"),
+            )
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Which list:" in results["p1_ask"]
+    assert "Which list:" in results["p2_ask"]
+    assert "Added apples to Shopping List." in results["p1_ans"]
+    assert "Added bolts to Hardware." in results["p2_ans"]
+    assert ha.active_summaries("todo.shopping_list") == ["apples"]
+    assert ha.active_summaries("todo.hardware") == ["bolts"]
+
+
+def test_lists_skill_metadata_ha_guards_config_and_whole_conversation_scene(tmp_path: Path) -> None:
+    assert LISTS_SKILL.changes is True
+    assert LISTS_SKILL.kinds == ("shopping list", "to-do list", "list")
+    # Real built-in routes (timers + lights + lists) form NO unintended clash group.
+    assert build_clash_groups(load_builtin_routes(("timers", "lights", "lists"))) == ()
+
+    # HaClient todo guards refuse non-todo entities and non-allowlisted services.
+    client = HaClient(token="stub-tok", dry_run=True)
+    with pytest.raises(AllowlistError):
+        client.todo_get_items("lock.front_door")
+    with pytest.raises(AllowlistError):
+        client.todo_call("todo/add_item", "light.office_spots", {"item": "x"})
+    with pytest.raises(AllowlistError):
+        client.todo_call("lock/unlock", "todo.shopping_list", {})
+    with pytest.raises(AllowlistError):
+        client.todo_call("todo/remove_completed_items", "todo.shopping_list", {})
+    # Dry-run records the call without touching the network.
+    call = client.todo_add_item("todo.shopping_list", "milk")
+    assert call["dry_run"] is True and call["path"] == "/api/services/todo/add_item"
+
+    # Config validation rejects bad skills.lists keys/types.
+    base: dict[str, Any] = {
+        "version": 1,
+        "state_dir": str(tmp_path / "cfg"),
+        "devices": [],
+        "llm": {"url": "http://127.0.0.1:9", "model": "m"},
+        "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
+    }
+    with pytest.raises(ValueError, match="unknown skills.lists"):
+        parse_config({**base, "skills": {"lists": {"bogus": 1}}})
+    with pytest.raises(ValueError, match="skills.lists.private"):
+        parse_config({**base, "skills": {"lists": {"private": "not-a-list"}}})
+    with pytest.raises(ValueError, match="skills.lists.keep_together"):
+        parse_config({**base, "skills": {"lists": {"keep_together": [123]}}})
+
+    # Whole-conversation scene: timer + list add + open clear confirmation interrupted by stop + question + unknown voice.
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "completed")]),
+    })
+    app, cfg, local, ha, _ = _make_app(
+        tmp_path / "scene",
+        fake_ha=ha,
+        routes=["timers", "lights", "lists"],
+        decision_client=_ListsDecisionClient(),
+        llm_client=FakeListsChatModel(),
+    )
+    replies: list[str] = []
+
+    async def scene() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                await s.send({"type": "speaker.identify", "account": "@adult_one:example.org", "method": "voice", "score": 0.95})
+                await s.recv()
+
+                async def say(tid: str, text: str, acct: str | None = "@adult_one:example.org") -> str:
+                    msg: dict[str, Any] = {"type": "turn.start", "turn_id": tid, "input": "text", "text": text}
+                    if acct is not None:
+                        msg["speaker"] = {"account": acct}
+                    await s.send(msg)
+                    return _text_of(await s.until("reply.done"))
+
+                replies.append(await say("sc-1", "add apples to the shopping list"))
+                replies.append(await say("sc-2", "clear the ticked ones on the shopping list"))
+                replies.append(await say("sc-3", "stop"))
+                replies.append(await say("sc-4", "what is the weather?"))
+                replies.append(await say("sc-5", "take apples off the shopping list", acct=None))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(scene())
+    assert "Added apples" in replies[0]
+    assert "Clear 1 ticked item" in replies[1]
+    # "stop" must NOT clear the ticked item, and unknown voice must NOT remove apples!
+    assert ha.completed_summaries("todo.shopping_list") == ["milk"]
+    assert ha.active_summaries("todo.shopping_list") == ["apples"]
+    assert len(local.requests) >= 1
+    assert threading.active_count() > 0
+
+
+class _ScriptedLLM:
+    """In-process scripted chat model for gateway safety tests (one response tuple per call)."""
+
+    name = "local:scripted"
+
+    def __init__(self, script: list[list[tuple[str, Any]]]) -> None:
+        self._script = list(script)
+        self.requests: list[dict[str, Any]] = []
+        self.schemas: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: Any = None,
+        must_call_within: float | None = None,
+    ) -> Any:
+        del cancel, must_call_within
+        tool_names = [
+            t["function"]["name"]
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+        ]
+        self.requests.append({"messages": messages, "tools": tool_names})
+        self.schemas.append({
+            t["function"]["name"]: t["function"]
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+        })
+        events = self._script.pop(0) if self._script else [("text", "No scripted action.")]
+        yield from events
+
+
+def test_trimmed_parser_plain_shapes_and_handons() -> None:
+    # Plain whole-sentence shapes stay in code (every word accounted for).
+    assert parse_list_turn("add butter to the shopping list").action == "add"  # type: ignore[union-attr]
+    assert parse_list_turn("put nails on the hardware list").action == "add"  # type: ignore[union-attr]
+    assert parse_list_turn("read the shopping list").action == "read"  # type: ignore[union-attr]
+    assert parse_list_turn("what's on the shopping list?").action == "read"  # type: ignore[union-attr]
+    assert parse_list_turn("what's on my to do list?").action == "read"  # type: ignore[union-attr]
+    assert parse_list_turn("is milk on the shopping list?").action == "check"  # type: ignore[union-attr]
+    assert parse_list_turn("is milk on the list?").action == "check"  # type: ignore[union-attr]
+    assert parse_list_turn("take milk off the shopping list").action == "remove"  # type: ignore[union-attr]
+    assert parse_list_turn("clear the shopping list").scope == "all"  # type: ignore[union-attr]
+    assert parse_list_turn("make a new list called holidays").action == "make_list"  # type: ignore[union-attr]
+    assert parse_list_turn("delete the list").action == "delete_list"  # type: ignore[union-attr]
+    assert parse_list_turn("undo that").action == "undo"  # type: ignore[union-attr]
+
+    # Ambiguous "X and Y" items are flagged for the form model (no built-in phrase guess list).
+    mac = parse_list_turn("add mac and cheese to the shopping list")
+    assert not isinstance(mac, HandOn) and mac.ambiguous == ("mac and cheese",)
+    salt = parse_list_turn("add salt and pepper to the shopping list")
+    assert not isinstance(salt, HandOn) and salt.ambiguous == ("salt and pepper",)
+
+    # Non-plain phrasings, leftover words, and non-list domains hand on.
+    for phrasing in (
+        "cancel the milk from the shopping list",
+        "my lists",
+        "read my lists to me",
+        "get rid of bread",
+        "reopen groceries and add milk",
+        "delete an item",
+        "delete bread from shopping list",
+        "remove eggs for the shopping list",
+        "read me back what's on my shopping list",
+        "the list should contain this item",
+        "tick off milk on the shopping list",
+        "clear the ticked ones on the shopping list",
+        "add flour",
+        "add milk to my calendar",
+        "remind me to buy milk",
+        "add idea to my notes",
+        "add this song to my favorite list",
+        "add sam to my contact list",
+    ):
+        assert isinstance(parse_list_turn(phrasing), HandOn), f"expected HandOn for {phrasing!r}"
+
+
+def test_scripted_model_fills_form_rightly_and_code_makes_reply(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": (
+            "Shopping List",
+            [("milk", "needs_action"), ("bread", "needs_action"), ("oat milk", "needs_action"), ("whole milk", "needs_action")],
+        ),
+        "todo.hardware": ("Hardware", [("wood glue", "needs_action")]),
+    })
+    llm = _ScriptedLLM([
+        # 1. "cancel the milk from the shopping list" — model even tries to emit pre-tool text; code must speak instead.
+        [
+            ("text", "MODEL PRE-TEXT SHOULD NOT BE SPOKEN"),
+            ("tool_calls", [{"id": "c1", "name": "lists", "args": {"action": "remove", "items": ["milk"], "list": "shopping list"}}]),
+        ],
+        # 2. "what are all the lists i have"
+        [("tool_calls", [{"id": "c2", "name": "lists", "args": {"action": "names"}}])],
+        # 3. "reopen camping and add milk" -> non-existent list: says it does not exist & lists are made in Home Assistant.
+        [("tool_calls", [{"id": "c3", "name": "lists", "args": {"action": "add", "items": ["milk"], "list": "camping"}}])],
+        # 4. "get rid of bread" -> model GUESSES "Shopping List" even though user didn't name a list -> code asks!
+        [("tool_calls", [{"id": "c4", "name": "lists", "args": {"action": "remove", "items": ["bread"], "list": "Shopping List"}}])],
+        # 5. "put some apples on the shopping list" -> singular/plural tolerance ("apple" matches "apples").
+        [("tool_calls", [{"id": "c5", "name": "lists", "args": {"action": "add", "items": ["apple"], "list": "shopping list"}}])],
+        # 6. "delete an item" -> empty items -> asks, changes nothing.
+        [("tool_calls", [{"id": "c6", "name": "lists", "args": {"action": "remove", "items": []}}])],
+        # 7. "cancel skim milk from the shopping list" -> not on list -> nearest names said, nothing changed.
+        [("tool_calls", [{"id": "c7", "name": "lists", "args": {"action": "remove", "items": ["skim milk"], "list": "shopping list"}}])],
+        # 8. "get rid of oat milk and whole milk from the shopping list" -> >1 item removal asks first!
+        [("tool_calls", [{"id": "c8", "name": "lists", "args": {"action": "remove", "items": ["oat milk", "whole milk"], "list": "shopping list"}}])],
+    ])
+    app, cfg, local, ha, _ = _make_app(tmp_path, fake_ha=ha, llm_client=llm)
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                replies["cancel_milk"] = await say("m-1", "cancel the milk from the shopping list")
+                replies["names"] = await say("m-2", "what are all the lists i have")
+                replies["no_such_list"] = await say("m-3", "reopen camping and add milk")
+                replies["guess_list"] = await say("m-4", "get rid of bread")
+                reqs_after_guess = len(local.requests)
+                replies["pick_list"] = await say("m-4b", "shopping list")
+                assert len(local.requests) == reqs_after_guess  # open-form follow-up, no model call
+                replies["plural"] = await say("m-5", "we need some apples on the shopping list")
+                replies["empty_item"] = await say("m-6", "delete an item")
+                replies["nearest"] = await say("m-7", "cancel skim milk from the shopping list")
+                replies["multi_rm_ask"] = await say("m-8", "get rid of oat milk and whole milk from the shopping list")
+                assert "oat milk" in ha.active_summaries("todo.shopping_list")
+                assert "whole milk" in ha.active_summaries("todo.shopping_list")
+                reqs_after_multi_ask = len(local.requests)
+                replies["multi_rm_yes"] = await say("m-8b", "yes")
+                assert len(local.requests) == reqs_after_multi_ask
+                replies["multi_rm_undo"] = await say("m-8c", "undo that")
+                assert len(local.requests) == reqs_after_multi_ask
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    # Tool schema exposes the exact form: action, items, list.
+    schema_props = local.schemas[0]["lists"]["parameters"]["properties"]
+    assert set(schema_props) == {"action", "items", "list"}
+    assert schema_props["action"]["enum"] == ["add", "read", "check", "tick", "remove", "clear", "names", "make_list", "delete_list"]
+    # Exact 8 LLM steps (never a 2nd reply-writing step after a lists tool call).
+    assert len(local.requests) == 8
+    assert replies["cancel_milk"] == "Removed milk from Shopping List."
+    assert "MODEL PRE-TEXT" not in replies["cancel_milk"]
+    assert "Hardware" in replies["names"] and "Shopping List" in replies["names"]
+    assert "camping" in replies["no_such_list"] and "doesn't exist" in replies["no_such_list"]
+    assert "Home Assistant" in replies["no_such_list"]
+    assert "Which list:" in replies["guess_list"]
+    assert replies["pick_list"] == "Removed bread from Shopping List."
+    assert replies["plural"] == "Added apple to Shopping List."
+    assert replies["empty_item"].endswith("?")
+    assert "isn't on Shopping List" in replies["nearest"]
+    assert "oat milk" in replies["nearest"] and "whole milk" in replies["nearest"]
+    assert "Remove oat milk and whole milk from Shopping List?" == replies["multi_rm_ask"]
+    assert replies["multi_rm_yes"] == "Removed oat milk and whole milk from Shopping List."
+    assert "Undid that: put oat milk and whole milk back" in replies["multi_rm_undo"]
+    assert "oat milk" in ha.active_summaries("todo.shopping_list")
+    assert "whole milk" in ha.active_summaries("todo.shopping_list")
+
+
+def test_scripted_model_invents_item_changes_nothing_and_asks(tmp_path: Path) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "needs_action")])})
+    llm = _ScriptedLLM([
+        # Invents "truffles" when user only said milk.
+        [("tool_calls", [{"id": "c1", "name": "lists", "args": {"action": "add", "items": ["milk", "truffles"], "list": "shopping list"}}])],
+        # Invents "milk" when user said "get rid of bread".
+        [("tool_calls", [{"id": "c2", "name": "lists", "args": {"action": "remove", "items": ["milk"], "list": "shopping list"}}])],
+        # Substring ("mil" instead of whole word "milk").
+        [("tool_calls", [{"id": "c3", "name": "lists", "args": {"action": "add", "items": ["mil"], "list": "shopping list"}}])],
+    ])
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, llm_client=llm)
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                for idx, text in enumerate((
+                    "the shopping list should contain milk",
+                    "get rid of bread",
+                    "the shopping list should contain milk",
+                )):
+                    await s.send({"type": "turn.start", "turn_id": f"inv-{idx}", "input": "text", "text": text})
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert ha.write_ops() == []
+    assert ha.active_summaries("todo.shopping_list") == ["milk", "bread"]
+    assert all(r.rstrip().endswith("?") for r in replies)
+    assert "truffles" in replies[0]
+    assert "milk" in replies[1]
+    assert "mil" in replies[2]
+
+
+def test_scripted_model_picks_private_list_refused_in_shared_room(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action")]),
+        "todo.private_notes": ("Private Notes", [("secret gift", "needs_action")]),
+    })
+    llm = _ScriptedLLM([
+        [("tool_calls", [{"id": "c1", "name": "lists", "args": {"action": "read", "list": "Private Notes"}}])],
+        [("tool_calls", [{"id": "c2", "name": "lists", "args": {"action": "read", "list": "todo.private_notes"}}])],
+    ])
+    app, cfg, _local, ha, _ = _make_app(
+        tmp_path, fake_ha=ha, list_settings={"private": ["Private Notes"]}, llm_client=llm,
+    )
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                await s.send({"type": "speaker.identify", "account": "@adult_one:example.org", "method": "voice", "score": 0.95})
+                await s.recv()
+                for idx, text in enumerate(("read my lists to me", "my lists")):
+                    await s.send({
+                        "type": "turn.start", "turn_id": f"priv-{idx}", "input": "text",
+                        "speaker": {"account": "@adult_one:example.org"}, "text": text,
+                    })
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    for r in replies:
+        assert "private list" in r.lower()
+        assert "Private Notes" not in r and "secret gift" not in r
+    assert not any(c.get("entity_id") == "todo.private_notes" for c in ha.calls)
+
+
+def test_scripted_model_calls_twice_is_safe(tmp_path: Path) -> None:
+    # 1. Two lists calls in the same step (attempting to bypass multi-remove confirmation) -> 0 writes!
+    ha1 = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "needs_action")])})
+    llm1 = _ScriptedLLM([
+        [("tool_calls", [
+            {"id": "c1", "name": "lists", "args": {"action": "remove", "items": ["milk"], "list": "shopping list"}},
+            {"id": "c2", "name": "lists", "args": {"action": "remove", "items": ["bread"], "list": "shopping list"}},
+        ])],
+    ])
+    app1, cfg1, _local1, ha1, _ = _make_app(tmp_path / "batch", fake_ha=ha1, llm_client=llm1)
+
+    # 2. Model scripted to call lists again on step 2 -> step 2 never runs because direct_reply stops after step 1!
+    ha2 = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "needs_action")])})
+    llm2 = _ScriptedLLM([
+        [("tool_calls", [{"id": "s1", "name": "lists", "args": {"action": "remove", "items": ["milk"], "list": "shopping list"}}])],
+        [("tool_calls", [{"id": "s2", "name": "lists", "args": {"action": "remove", "items": ["bread"], "list": "shopping list"}}])],
+    ])
+    app2, cfg2, local2, ha2, _ = _make_app(tmp_path / "step2", fake_ha=ha2, llm_client=llm2)
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg1.brain.startup()
+        try:
+            async with _WSSession(app1) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "d1", "input": "text", "text": "get rid of milk and bread from the shopping list"})
+                replies["same_step"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg1.brain.shutdown()
+
+        await cfg2.brain.startup()
+        try:
+            async with _WSSession(app2) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "d2", "input": "text", "text": "cancel milk from the shopping list"})
+                replies["second_step"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg2.brain.shutdown()
+
+    asyncio.run(case())
+    assert ha1.write_ops() == []
+    assert ha1.active_summaries("todo.shopping_list") == ["milk", "bread"]
+    assert "haven't changed anything" in replies["same_step"]
+    assert len(local2.requests) == 1
+    assert ha2.write_ops() == ["todo_remove_item"]
+    assert ha2.active_summaries("todo.shopping_list") == ["bread"]
+    assert replies["second_step"] == "Removed milk from Shopping List."
+
+
+def test_scripted_model_claims_success_without_calling_is_caught(tmp_path: Path) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    llm = _ScriptedLLM([
+        [("text", "Done, I removed milk from the shopping list.")],
+        [("text", '{"asks": "change"}')],
+        [("text", "I already removed milk from the shopping list.")],
+    ])
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, llm_client=llm)
+    reply = ""
+
+    async def case() -> None:
+        nonlocal reply
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "claim-1", "input": "text", "text": "cancel the milk from the shopping list"})
+                reply = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert ha.write_ops() == []
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
+    assert "Done" not in reply and "removed milk" not in reply
+    assert "haven't done or checked anything" in reply
+
+
+def test_evals_lists_wired_and_massive_modes(tmp_path: Path) -> None:
+    wired = run_wired_eval()
+    assert wired.total == 60
+    assert wired.failures == [], wired.failures
+
+    massive_file = tmp_path / "massive_sample.jsonl"
+    rows = [
+        {"id": "1", "intent": "lists_createoradd", "utt": "add milk to the shopping list"},
+        {"id": "2", "intent": "lists_createoradd", "utt": "reopen groceries and add milk"},
+        {"id": "3", "intent": "lists_query", "utt": "what's on the shopping list"},
+        {"id": "4", "intent": "lists_query", "utt": "what are all the lists i have"},
+        {"id": "5", "intent": "lists_remove", "utt": "cancel the milk from the shopping list"},
+        {"id": "6", "intent": "lists_remove", "utt": "get rid of bread"},
+        {"id": "7", "intent": "weather_query", "utt": "what is the weather today"},
+        {"id": "8", "intent": "iot_hue_lightoff", "utt": "turn off the kitchen light"},
+        {"id": "9", "intent": "calendar_set", "utt": "add a dentist meeting to my calendar"},
+    ]
+    massive_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Code-only MASSIVE run: plain shapes match; non-list requests have 0 wrongly claimed.
+    code_sum = run_massive_eval(massive_file)
+    assert code_sum.list_total == 6
+    assert code_sum.list_code_right == 2
+    assert code_sum.list_wrong == 0
+    assert code_sum.list_handed_on == 4
+    assert code_sum.other_total == 3
+    assert code_sum.other_wrongly_claimed == 0
+
+    # Two-stage MASSIVE run with chat model: all 6 list requests get right action, 0 non-list wrongly claimed.
+    full_sum = run_massive_eval(massive_file, chat_model=FakeListsChatModel())
+    assert full_sum.list_right == 5
+    assert full_sum.list_asked == 1  # "get rid of bread" has no list name -> asks
+    assert full_sum.list_wrong == 0
+    assert full_sum.list_code_right == 2
+    assert full_sum.list_model_right == 3
+    assert full_sum.other_wrongly_claimed == 0
+    report = format_massive_summary(full_sum)
+    assert "right     = 5/6" in report
+    assert "asked     = 1/6" in report
+    assert "false_claims=0/3 (0.000%)" in report
+
+
+@pytest.mark.parametrize(("said", "action", "answer"), [
+    ("start a new list for the party", "make_list", "I can't make a new list."),
+    ("delete my shopping list", "delete_list", "I can't delete a whole list."),
+])
+def test_making_or_deleting_a_whole_list_is_answered_honestly_and_changes_nothing(
+    tmp_path: Path, said: str, action: str, answer: str,
+) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    llm = _ScriptedLLM([[("tool_calls", [{"id": "c1", "name": "lists", "args": {"action": action, "items": ["milk"], "list": "shopping list"}}])]])
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, llm_client=llm)
+
+    async def case() -> str:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "m1", "input": "text", "text": said})
+                return _text_of(await s.until("reply.done"))
+        finally:
+            await cfg.brain.shutdown()
+
+    assert asyncio.run(case()).startswith(answer)
+    assert ha.write_ops() == [] and ha.active_summaries("todo.shopping_list") == ["milk"]
+
+
+def test_round3_decision_splitting_correction_clear_all_and_list_fit(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")]),
+        "todo.to_do_list": ("To-Do List", [("call dentist", "needs_action")]),
+    })
+    router = _ListsDecisionClient()
+    app, cfg, local, ha, _ = _make_app(tmp_path / "split", fake_ha=ha, decision_client=router)
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                replies["two"] = await say("s1", "add tea and coffee to the shopping list")
+                replies["fix_one"] = await say("s2", "no, that's one thing")
+                replies["one"] = await say("s3", "add mac and cheese to the shopping list")
+                replies["fix_two"] = await say("s4", "no, those are two things")
+                replies["salt"] = await say("s5", "add salt and pepper to the shopping list")
+                replies["todo"] = await say("s6", "what's on my to do list?")
+                replies["groc"] = await say("s7", "add oats to the grocery list")
+                replies["make"] = await say("s8", "make a new list called holidays")
+                replies["del"] = await say("s9", "delete the list")
+                replies["clr_ask"] = await say("s10", "clear the shopping list")
+                replies["clr_yes"] = await say("s11", "yes")
+                replies["clr_undo"] = await say("s12", "undo that")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert local.requests == []
+    assert "as two items" in replies["two"] and "tea and coffee" in replies["two"]
+    assert "one item, tea and coffee" in replies["fix_one"]
+    assert "as one item" in replies["one"] and "mac and cheese" in replies["one"]
+    assert "two items, mac and cheese" in replies["fix_two"]
+    assert "as one item" in replies["salt"] and "salt and pepper" in replies["salt"]
+    assert "call dentist" in replies["todo"]
+    assert "Added oats to Shopping List." in replies["groc"]
+    assert replies["make"].startswith("I can't make a new list.")
+    assert replies["del"].startswith("I can't delete a whole list.")
+    assert "Clear all " in replies["clr_ask"] and "Shopping List?" in replies["clr_ask"]
+    assert "Cleared " in replies["clr_yes"] and "ticked" not in replies["clr_yes"]
+    assert "Undid that: put " in replies["clr_undo"]
+    assert "bread" in ha.completed_summaries("todo.shopping_list")
+    assert "milk" in ha.active_summaries("todo.shopping_list")
+
+
+def test_round3_model_keeps_compound_and_two_fitting_lists_ask(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.weekend_shopping": ("Weekend Shopping", []),
+    })
+    llm = _ScriptedLLM([
+        [("tool_calls", [{"id": "c1", "name": "lists", "args": {"action": "add", "items": ["salt and pepper"], "list": "shopping list"}}])],
+    ])
+    app, cfg, _local, ha, _ = _make_app(tmp_path / "fit", fake_ha=ha, llm_client=llm)
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                for tid, text in (
+                    ("f1", "add flour to the grocery list"),
+                    ("f2", "cancel"),
+                    ("f3", "please put salt and pepper in my shopping list"),
+                ):
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert "Which list:" in replies[0] and "Shopping List" in replies[0] and "Weekend Shopping" in replies[0]
+    assert replies[1] == "Okay."
+    assert ha.active_summaries("todo.shopping_list") == ["salt and pepper"]
+    assert "as one item" in replies[2]
+
+
+def test_round3_no_model_hands_on_ambiguous_and_cannot_continue_private_in_shared_room(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", []),
+        "todo.private_notes": ("Private Notes", [(f"s{i}", "needs_action") for i in range(1, 8)]),
+    })
+    app, cfg, local, ha, handler = _make_app(
+        tmp_path / "nomodel", fake_ha=ha, list_settings={"private": ["Private Notes"]},
+    )
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "a1", "input": "text", "text": "add milk and eggs to the shopping list"})
+                replies["amb_handon"] = _text_of(await s.until("reply.done"))
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "p1", "input": "text", "text": "read the private notes list"})
+                replies["p1"] = _text_of(await s.until("reply.done"))
+            # Simulate open private read carried into a shared room: must refuse without reading or naming items.
+            from onmysayso_tools.form import FormKey, OpenForm
+            from onmysayso_tools.list_skill import ListTurnEnv, decide_list_access
+            key = FormKey("room-gw", "Adult One")
+            handler.form_store.put(key, OpenForm("lists", {"action": "read_more", "list_entity_id": "todo.private_notes", "list_name": "Private Notes", "items": ("s6", "s7")}, "continue", private=True))
+            calls_before = len(ha.calls)
+            resp = handler.handle_open(
+                "go on",
+                ListTurnEnv(key=key, dispatch=lambda _a: pytest.fail("must not dispatch"), settings=ListSettings(private=frozenset({"Private Notes"})), shared_room=True, policy=decide_list_access),
+            )
+            assert resp is not None and resp.kind == "refused"
+            assert "Private Notes" not in resp.spoken and "s6" not in resp.spoken
+            assert len(ha.calls) == calls_before
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert ha.active_summaries("todo.shopping_list") == []  # code alone did not guess "milk and eggs"
+    assert len(local.requests) >= 1  # handed on to chat model
+    assert "s1" in replies["p1"] and "and 2 more, go on?" in replies["p1"]
+
+
+def test_many_phrasings_per_action_via_decision_model_with_zero_llm_calls(tmp_path: Path) -> None:
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")]),
+        "todo.to_do_list": ("To-Do List", [("call dentist", "needs_action")]),
+    })
+    router = _ListsDecisionClient()
+    app, cfg, local, ha, _ = _make_app(tmp_path, fake_ha=ha, decision_client=router)
+    replies: list[tuple[str, str]] = []
+
+    phrasings = (
+        ("a1", "add apples to the shopping list"),
+        ("a2", "please put pears on the shopping list"),
+        ("a3", "could you add oats, honey to the grocery list?"),
+        ("a4", "just add tea and coffee to the shopping list"),
+        ("a5", "add mac and cheese to the shopping list please"),
+        ("a6", "put lightbulbs onto the to-do list"),
+        ("c1", "is apples on the shopping list?"),
+        ("c2", "are pears on the grocery list?"),
+        ("c3", "is saffron on the shopping list?"),
+        ("r1", "read the shopping list"),
+        ("r2", "read me the shopping list"),
+        ("r3", "what's on my to do list?"),
+        ("r4", "list the items on the shopping list"),
+        ("r5", "what lists do we have?"),
+        ("r6", "show all my lists"),
+        ("rm1", "take pears off the shopping list"),
+        ("rm2", "remove honey from the shopping list"),
+        ("rm3", "take oats off of the shopping list"),
+        ("cl1", "clear the shopping list"),
+        ("cl2", "no"),
+        ("cl3", "empty the shopping list"),
+        ("cl4", "yes"),
+        ("u1", "undo that"),
+    )
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                for tid, text in phrasings:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    replies.append((tid, _text_of(await s.until("reply.done"))))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    by_id = dict(replies)
+    assert local.requests == []
+    assert router.split_calls  # decision model resolved ambiguous "X and Y" items
+    assert "Added apples" in by_id["a1"]
+    assert "Added pears" in by_id["a2"]
+    assert "Added oats and honey" in by_id["a3"]
+    assert "as two items" in by_id["a4"]
+    assert "as one item" in by_id["a5"]
+    assert "Added lightbulbs to To-Do List." in by_id["a6"]
+    assert "Yes, apples is on Shopping List." in by_id["c1"]
+    assert "Yes, pears is on Shopping List." in by_id["c2"]
+    assert "No, saffron is not on Shopping List." in by_id["c3"]
+    assert "On Shopping List:" in by_id["r1"]
+    assert "On Shopping List:" in by_id["r2"]
+    assert "call dentist" in by_id["r3"] and "lightbulbs" in by_id["r3"]
+    assert "On Shopping List:" in by_id["r4"]
+    assert "Shopping List" in by_id["r5"] and "To-Do List" in by_id["r5"]
+    assert "Shopping List" in by_id["r6"]
+    assert "Removed pears" in by_id["rm1"]
+    assert "Removed honey" in by_id["rm2"]
+    assert "Removed oats" in by_id["rm3"]
+    assert "Clear all " in by_id["cl1"]
+    assert "left everything" in by_id["cl2"]
+    assert "Clear all " in by_id["cl3"]
+    assert "Cleared " in by_id["cl4"]
+    assert "Undid that: put " in by_id["u1"]
+    assert "milk" in ha.active_summaries("todo.shopping_list")
+    assert "bread" in ha.completed_summaries("todo.shopping_list")
+
+
+def test_adult_with_private_memory_facts(tmp_path: Path) -> None:
+    """Private memory blocks hosted decision routing (privacy rule unchanged) while code step and local router still work."""
+    from onmysayso_memory.memory import Event
+
+    # 1. Hosted-only decision router: plain shape runs in code (0 hosted, 0 LLM calls);
+    #    ambiguous "X and Y" MUST NOT call the hosted router because memory holds private facts.
+    ha_hosted = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    hosted_router = _ListsDecisionClient()
+    app_h, cfg_h, local_h, ha_hosted, _ = _make_app(
+        tmp_path / "hosted_only", fake_ha=ha_hosted, decision_client=hosted_router,
+    )
+    # 2. With a local decision client: ambiguous "X and Y" routes locally with 0 hosted calls and 0 chat LLM calls.
+    ha_local = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    hosted_router2 = _ListsDecisionClient()
+    local_router2 = _ListsDecisionClient()
+    app_l, cfg_l, local_l, ha_local, _ = _make_app(
+        tmp_path / "with_local",
+        fake_ha=ha_local,
+        decision_client=hosted_router2,
+        local_decision_client=local_router2,
+    )
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg_h.brain.startup()
+        try:
+            cfg_h.brain._log_memory.append(Event(
+                session_id="priv-seed", said_by="Adult One", kind="remember",
+                text="private clinic appointment on Thursday", visibility="person",
+            ))
+            async with _WSSession(app_h) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "pm-1", "input": "text", "text": "add milk to the shopping list"})
+                replies["h_plain"] = _text_of(await s.until("reply.done"))
+                await s.send({"type": "turn.start", "turn_id": "pm-2", "input": "text", "text": "add eggs and butter to the shopping list"})
+                replies["h_amb"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg_h.brain.shutdown()
+
+        await cfg_l.brain.startup()
+        try:
+            cfg_l.brain._log_memory.append(Event(
+                session_id="priv-seed", said_by="Adult One", kind="remember",
+                text="private clinic appointment on Thursday", visibility="person",
+            ))
+            async with _WSSession(app_l) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "pl-1", "input": "text", "text": "add milk to the shopping list"})
+                replies["l_plain"] = _text_of(await s.until("reply.done"))
+                await s.send({"type": "turn.start", "turn_id": "pl-2", "input": "text", "text": "add eggs and butter to the shopping list"})
+                replies["l_amb"] = _text_of(await s.until("reply.done"))
+        finally:
+            await cfg_l.brain.shutdown()
+
+    asyncio.run(case())
+    # Hosted router never saw private memory turn in either setup.
+    assert hosted_router.choose_calls == [] and hosted_router.split_calls == []
+    assert hosted_router2.choose_calls == [] and hosted_router2.split_calls == []
+    # Plain shape worked in code with 0 chat LLM calls even with private memory.
+    assert "Added milk to Shopping List." in replies["h_plain"]
+    assert ha_hosted.active_summaries("todo.shopping_list") == ["milk"]
+    # Without a local decision client, ambiguous shape fell through to the local chat LLM (privacy rule preserved).
+    assert len(local_h.requests) >= 1
+    # With a local decision client, ambiguous shape was resolved locally with 0 chat LLM calls.
+    assert local_l.requests == []
+    assert local_router2.split_calls
+    assert ha_local.active_summaries("todo.shopping_list") == ["milk", "eggs", "butter"]
+    assert "as two items" in replies["l_amb"]
