@@ -739,3 +739,340 @@ def test_wyoming_wire_framing_roundtrip():
 
     with pytest.raises(ValueError, match="maximum"):
         local_bench._wyoming_read(io.BytesIO(b'{"type":"audio-chunk","payload_length":999999999}\n'))
+
+
+def _valid_chat_report(label: str = "box-a", *, reasoning: str = "off", cap: int = 1024, reply_runs: int = 1,
+                       chip: str = "Example Chip") -> dict:
+    return hardware.build_report(
+        {
+            "chat": hardware._ok(
+                case_set_version="chat-base-v1", case_hash="0123456789abcdef", seed=42, n=15,
+                model_name="Qwen3.5-0.8B-Q8_0", file_or_quant="Q8_0", server="llama-server", server_version="v1",
+                p50_ms=30.0, p95_ms=None, throughput_value=50.0, throughput_unit="tok/s",
+                peak_memory_gb=None, quality={"metric": "correct_rate", "score": 0.9, "errors": 0},
+                extra={"cases": "base", "reasoning": reasoning, "reasoning_style": "all",
+                       "cap": cap, "reply_runs": reply_runs, "warmup": True},
+            ),
+        },
+        label=label,
+        hardware={**_fake_hw(), "chip": chip},
+    )
+
+
+def test_hostile_contributor_files_refused_by_strict_schema(tmp_path: Path):
+    base = _valid_chat_report()
+
+    mutations: list[tuple[str, dict]] = []
+
+    def mutate(name: str, fn) -> None:
+        copy = json.loads(json.dumps(base))
+        fn(copy)
+        mutations.append((name, copy))
+
+    mutate("unknown_root_key", lambda r: r.update({"evil": 1}))
+    mutate("unknown_hw_key", lambda r: r["hardware"].update({"host": "secret"}))
+    mutate("unknown_stage_key", lambda r: r["stages"]["chat"].update({"extra_field": 1}))
+    mutate("unknown_model_key", lambda r: r["stages"]["chat"]["model"].update({"url": "x"}))
+    mutate("unknown_quality_key", lambda r: r["stages"]["chat"]["quality"].update({"note2": "x"}))
+    mutate("unknown_extra_key", lambda r: r["stages"]["chat"]["extra"].update({"cmd": "rm"}))
+    mutate("bad_label_pattern", lambda r: r.update({"label": "@admin"}))
+    mutate("bad_model_pattern", lambda r: r["stages"]["chat"]["model"].update({"name": "[x](y)"}))
+    mutate("bool_as_seed", lambda r: r.update({"seed": True}))
+    mutate("bool_as_ram", lambda r: r["hardware"].update({"ram_gb": True}))
+    mutate("negative_ram", lambda r: r["hardware"].update({"ram_gb": -1.0}))
+    mutate("string_ram", lambda r: r["hardware"].update({"ram_gb": "lots"}))
+    mutate("score_over_one", lambda r: r["stages"]["chat"]["quality"].update({"score": 1.2}))
+    mutate("score_negative", lambda r: r["stages"]["chat"]["quality"].update({"score": -0.1}))
+    mutate("ci95_inverted", lambda r: r["stages"]["chat"]["quality"].update({"ci95": [0.9, 0.1]}))
+    mutate("negative_errors", lambda r: r["stages"]["chat"]["quality"].update({"errors": -1}))
+    mutate("bad_quality_note", lambda r: r["stages"]["chat"]["quality"].update({"note": "<script>alert(1)</script>"}))
+    mutate("bad_privacy_notice", lambda r: r.update({"privacy_notice": "fake @admin"}))
+    mutate("bad_ts", lambda r: r.update({"ts": "not-a-timestamp"}))
+    mutate("bad_reasoning", lambda r: r["stages"]["chat"]["extra"].update({"reasoning": "max"}))
+    mutate("zero_cap", lambda r: r["stages"]["chat"]["extra"].update({"cap": 0}))
+    mutate("missing_stage", lambda r: r["stages"].pop("tts"))
+    mutate("unknown_stage", lambda r: r["stages"].update({"bogus": r["stages"]["tts"]}))
+    mutate("wrong_hardware_type", lambda r: r.update({"hardware": "mac"}))
+    mutate("wrong_model_type", lambda r: r["stages"]["chat"].update({"model": 123}))
+    mutate("control_char_chip", lambda r: r["hardware"].update({"chip": "Chip\x00Evil"}))
+
+    for name, bad in mutations:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "contrib.json").write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="malformed"):
+            hardware.render_results_table(d)
+        assert hardware.main(["--write-results-table", str(d)]) == 2
+
+    # Non-standard JSON NaN constant is also refused.
+    nan_dir = tmp_path / "nan_case"
+    nan_dir.mkdir()
+    (nan_dir / "contrib.json").write_text(json.dumps(base).replace('"ram_gb": 128.0', '"ram_gb": NaN'), encoding="utf-8")
+    with pytest.raises(ValueError):
+        hardware.render_results_table(nan_dir)
+
+    # Hostile filename stem is refused.
+    stem_dir = tmp_path / "stem_case"
+    stem_dir.mkdir()
+    (stem_dir / "bad@name.json").write_text(json.dumps(base), encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed"):
+        hardware.render_results_table(stem_dir)
+
+
+def test_markdown_escaping_kills_html_links_images_mentions_and_wrong_types_never_crash():
+    hostile = "<script>alert(1)</script> [click](foo) ![img](bar) @admin *em* __bold__ ~~del~~ `code` #123 | col \\ esc"
+    escaped = hardware._md_cell(hostile)
+    for forbidden in ("<script>", "</script>", "[click]", "![img]", "(foo)", "(bar)", "@admin", "*em*", "__bold__", "~~del~~", "`code`", "#123"):
+        assert forbidden not in escaped
+    assert r"\|" in escaped
+    assert r"\\" in escaped
+    assert "&#64;admin" in escaped
+    assert "&lt;script&gt;" in escaped
+    assert "&#35;123" in escaped
+
+    # Even with hostile text in chip (allowed free-form hardware string), generated markdown neutralizes it.
+    rep = _valid_chat_report(chip=hostile)
+    md = hardware.render_markdown(rep)
+    assert "<script>" not in md
+    assert "@admin" not in md
+    assert "[click]" not in md
+    assert "![img]" not in md
+
+    # Wrong types passed directly to renderer helpers never crash.
+    broken = {
+        "suite_version": ["bad"],
+        "privacy_notice": 123,
+        "seed": {"not": "int"},
+        "hardware": "not-a-dict",
+        "stages": {
+            "chat": {
+                "status": "ok",
+                "model": 42,
+                "latency": "fast",
+                "throughput": [],
+                "quality": "good",
+                "peak_memory_gb": "<img src=x>",
+                "extra": 7,
+            },
+            "decision": "oops",
+        },
+    }
+    rendered = hardware.render_markdown(broken)
+    assert "&lt;img src=x&gt;" in rendered
+    assert "| `chat` |" in rendered
+    assert hardware._stage_model_cell({"model": 42}) == "—"
+    assert hardware._stage_quality_cell({"quality": ["bad"]}) == "—"
+    assert hardware._stage_errors_cell({"status": "ok", "quality": "bad"}) == "0"
+    assert hardware._stage_tp_cell({"throughput": "bad"}) == "—"
+    assert hardware._stage_lat_cell({"latency": True}) == "—"
+    assert hardware._hw_label({"hardware": "bad", "label": "<x>@y"}) == "&lt;x&gt;&#64;y"
+
+
+def test_decision_and_stt_count_failed_calls_as_wrong_and_reqs_is_honest():
+    rows = [
+        {"split": "test", "text": "set timer", "kind": "skill", "skill": "timer", "params": {}},
+        {"split": "test", "text": "set alarm", "kind": "skill", "skill": "alarm", "params": {}},
+        {"split": "test", "text": "tell a joke", "kind": "open", "skill": None, "params": {}},
+        {"split": "test", "text": "turn it on", "kind": "ambiguous", "skill": None, "params": {}},
+    ]
+
+    class FlakyRouter:
+        name = "flaky"
+
+        def route(self, text: str) -> RouteResult:
+            # First call is warm-up.
+            if not hasattr(self, "_warmed"):
+                self._warmed = True
+                return RouteResult(None, {}, {}, False, 1.0)
+            if text in ("set alarm", "turn it on"):
+                raise RuntimeError("boom")
+            if text == "set timer":
+                return RouteResult("timer", {"timer": 0.9}, {}, False, 50.0)
+            return RouteResult(None, {}, {}, False, 50.0)
+
+    st = hardware.run_decision_stage(
+        backend="small_llm_oai=flaky",
+        decision_url="http://127.0.0.1:18090/v1",
+        router_factory=FlakyRouter,
+        rows_loader=lambda: rows,
+    )
+    assert st["status"] == "partial"
+    assert st["quality"]["errors"] == 2
+    assert st["quality"]["score"] == pytest.approx(0.5, abs=1e-3)
+    assert st["quality"]["skill_recall"] == pytest.approx(0.5, abs=1e-3)
+    assert st["quality"]["ambiguity_detection"] == 0.0
+    # 2 ok calls at 50ms each -> throughput must NOT exceed 20 req/s even on instant fake.
+    assert st["throughput"]["value"] <= 20.0 + 1e-6
+
+    # STT directory WER: 1 perfect clip + 1 failed clip -> wer=0.5, score=0.5, exact=0.5, xRT uses ok clip only.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td)
+        p1 = hardware._float_to_pcm16(hardware.generate_synthetic_speech(1.0, 1))
+        p2 = hardware._float_to_pcm16(hardware.generate_synthetic_speech(3.0, 2))
+        _write_wav(cdir / "c1.wav", p1)
+        _write_wav(cdir / "c2.wav", p2)
+        (cdir / "manifest.jsonl").write_text(
+            json.dumps({"wav": "c1.wav", "text": "turn on lights"}) + "\n"
+            + json.dumps({"wav": "c2.wav", "text": "set a timer"}) + "\n"
+        )
+        seen = 0
+
+        def flaky_stt(_pcm: bytes, _sr: int) -> tuple[str, float]:
+            nonlocal seen
+            seen += 1
+            if seen == 1:
+                return "", 10.0  # warm-up
+            if seen == 3:
+                raise RuntimeError("dropped")
+            return "turn on lights", 500.0
+
+        stt = hardware.run_stt_stage(cases_dir=cdir, model="tiny.en", transcribe_fn=flaky_stt)
+        assert stt["status"] == "partial"
+        assert stt["quality"]["errors"] == 1
+        assert stt["quality"]["wer"] == pytest.approx(0.5, abs=1e-3)
+        assert stt["quality"]["score"] == pytest.approx(0.5, abs=1e-3)
+        assert stt["quality"]["exact_match_rate"] == pytest.approx(0.5, abs=1e-3)
+        # Only 1.0s clip succeeded in 0.5s -> xRT = 2.0 (NOT 4.0s / 0.5s = 8.0!).
+        assert stt["throughput"]["value"] == pytest.approx(2.0, abs=0.05)
+
+
+def test_empty_tts_audio_and_non_finite_speaker_embeddings_are_errors():
+    sr = 16000
+    good_wave = (hardware.generate_synthetic_speech(0.8, 3) * 20000.0).astype("<i2").tobytes()
+
+    # Partial empty TTS audio -> partial, error counted, score penalized.
+    idx = 0
+
+    def partial_empty_tts(_text: str):
+        nonlocal idx
+        idx += 1
+        if idx == 1:
+            return good_wave, sr, 2, 1, 10.0, 50.0  # warm-up
+        if idx == 2:
+            return b"", sr, 2, 1, None, 50.0
+        return good_wave, sr, 2, 1, 10.0, 50.0
+
+    tts_part = hardware.run_tts_stage(voice="en_US-lessac-low", synthesize_fn=partial_empty_tts)
+    assert tts_part["status"] == "partial"
+    assert tts_part["quality"]["errors"] == 1
+    assert tts_part["quality"]["non_empty_rate"] == pytest.approx(5 / 6, abs=1e-3)
+
+    # All empty TTS audio -> failed.
+    tts_fail = hardware.run_tts_stage(voice="en_US-lessac-low", synthesize_fn=lambda _t: (b"", sr, 2, 1, None, 50.0))
+    assert tts_fail["status"] == "failed"
+    assert tts_fail["quality"]["errors"] == 6
+
+    # Partial non-finite speaker embeddings -> partial, error counted, score penalized.
+    sidx = 0
+
+    def partial_nan_embed(_w: np.ndarray) -> np.ndarray:
+        nonlocal sidx
+        sidx += 1
+        if sidx == 1:
+            return np.array([1.0, 2.0, 3.0])  # warm-up
+        if sidx == 2:
+            return np.array([1.0, float("nan"), 3.0])
+        if sidx == 3:
+            return np.array([float("inf"), 2.0, 3.0])
+        return np.array([1.0, 2.0, float(sidx)])
+
+    spk_part = hardware.run_speaker_stage(model="campplus", embed_fn=partial_nan_embed)
+    assert spk_part["status"] == "partial"
+    assert spk_part["quality"]["errors"] == 2
+    assert spk_part["quality"]["score"] == pytest.approx(4 / 6, abs=1e-3)
+
+    # All non-finite speaker embeddings -> failed.
+    spk_fail = hardware.run_speaker_stage(model="campplus", embed_fn=lambda _w: np.array([float("nan"), 0.0]))
+    assert spk_fail["status"] == "failed"
+    assert spk_fail["quality"]["errors"] == 6
+
+
+def test_unwritable_outputs_checked_before_run_and_late_write_failure_still_prints(monkeypatch, tmp_path: Path, capsys):
+    called = False
+
+    def fail_if_called(**_k):
+        nonlocal called
+        called = True
+        raise AssertionError("stage should not run when output is unwritable")
+
+    monkeypatch.setattr(hardware, "run_chat_stage", fail_if_called)
+
+    # --out is an existing directory -> refused before running.
+    d = tmp_path / "is_dir"
+    d.mkdir()
+    assert hardware.main(["--out", str(d), "--stages", "chat"]) == 2
+    assert not called
+
+    # --markdown-out parent is a regular file -> refused before running.
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    assert hardware.main(["--markdown-out", str(afile / "out.md"), "--stages", "chat"]) == 2
+    assert not called
+
+    # --record-jsonl target directory is a regular file -> refused before running.
+    monkeypatch.setenv("HA_RESULTS_DIR", str(afile))
+    assert hardware.main(["--record-jsonl", "--stages", "chat"]) == 2
+    assert not called
+
+    # --out read-only file -> refused before running.
+    ro = tmp_path / "ro.json"
+    ro.write_text("{}")
+    ro.chmod(0o444)
+    try:
+        assert hardware.main(["--out", str(ro), "--stages", "chat"]) == 2
+        assert not called
+    finally:
+        ro.chmod(0o644)
+
+    # Late write failure on --out still writes --markdown-out, prints the report, and returns non-zero.
+    out = tmp_path / "late.json"
+    md_out = tmp_path / "late.md"
+    monkeypatch.setattr(hardware, "run_chat_stage", lambda **_k: hardware._skip("chat", "chat-base-v1", 42, "no_chat_url"))
+    monkeypatch.setattr(results, "write_run", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    rc = hardware.main(["--out", str(out), "--markdown-out", str(md_out), "--stages", "chat"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "# Hardware benchmark" in captured.out
+    assert "disk full" in captured.err
+    assert md_out.is_file()
+
+
+def test_compare_refuses_different_chat_reasoning_cap_reply_runs_and_shows_them():
+    r1 = _valid_chat_report("mac", reasoning="off", cap=1024, reply_runs=3)
+    r2 = _valid_chat_report("dgx", reasoning="off", cap=1024, reply_runs=3)
+    table = hardware.compare_reports([r1, r2])
+    assert "| `chat` | Reasoning | off | off |" in table
+    assert "| `chat` | Output cap | 1024 | 1024 |" in table
+    assert "| `chat` | Reply runs | 3 | 3 |" in table
+
+    with pytest.raises(ValueError, match="reasoning"):
+        hardware.compare_reports([r1, _valid_chat_report("dgx", reasoning="low", cap=1024, reply_runs=3)])
+    with pytest.raises(ValueError, match="cap"):
+        hardware.compare_reports([r1, _valid_chat_report("dgx", reasoning="off", cap=512, reply_runs=3)])
+    with pytest.raises(ValueError, match="reply_runs"):
+        hardware.compare_reports([r1, _valid_chat_report("dgx", reasoning="off", cap=1024, reply_runs=1)])
+
+
+def test_run_chat_stage_counts_reply_probe_partial_errors():
+    st = hardware.run_chat_stage(
+        base_url="http://127.0.0.1:18090/v1",
+        model="m",
+        reply_runs=20,
+        runner=lambda *_a: {
+            "turns": 20, "ttft_ms_p50": 10.0, "ttft_ms_p95": 20.0,
+            "decode_tps_p50": 50.0, "tokens_p50": 20.0, "correct_rate": 1.0, "errors": 0,
+        },
+        probe=lambda *_a: {
+            "reply_total_ms": 400.0, "reply_total_ms_p95": 500.0,
+            "reply_runs": 20, "reply_ok_runs": 18, "reply_errors": 2,
+        },
+        warmup_fn=lambda: None,
+        model_info_fn=lambda *_a: {},
+    )
+    assert st["status"] == "partial"
+    assert st["reason"] == "probe_partial"
+    assert st["quality"]["errors"] == 2
+    assert st["extra"]["reply_errors"] == 2
+    assert st["extra"]["reply_total_ms_p95"] is None

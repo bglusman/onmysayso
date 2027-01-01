@@ -19,6 +19,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 import wave
@@ -90,13 +91,64 @@ QUALITY_ALLOWED_KEYS: frozenset[str] = frozenset({
 })
 EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset({
     "cases", "reasoning", "reasoning_style", "cap", "tokens_p50",
-    "reply_total_ms_p50", "reply_total_ms_p95", "reply_runs", "memory_note",
-    "dev_n", "limit", "total_wall_s", "audio_s", "language",
+    "reply_total_ms_p50", "reply_total_ms_p95", "reply_runs", "reply_errors",
+    "memory_note", "dev_n", "limit", "total_wall_s", "audio_s", "language",
     "ttfa_ms_p50", "ttfa_ms_p95", "threads", "warmup", "probe_failed",
+})
+TOP_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "schema_version", "suite_version", "privacy_notice", "ts", "label", "seed",
+    "hardware", "stages",
+})
+STAGE_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "status", "reason", "case_set_version", "case_hash", "seed", "n",
+    "model", "latency", "throughput", "peak_memory_gb", "quality", "extra",
+})
+MODEL_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "name", "file_or_quant", "server", "server_version",
+})
+LATENCY_ALLOWED_KEYS: frozenset[str] = frozenset({"p50_ms", "p95_ms", "unit"})
+THROUGHPUT_ALLOWED_KEYS: frozenset[str] = frozenset({"value", "unit"})
+THROUGHPUT_UNITS: frozenset[str] = frozenset({"tok/s", "req/s", "xRT"})
+REASONING_VALUES: frozenset[str] = frozenset({"off", "low", "high", "xhigh"})
+REASONING_STYLES: frozenset[str] = frozenset({"all", "ds4"})
+ALLOWED_QUALITY_NOTES: frozenset[str] = frozenset({
+    "synthetic waveform timing probe only; no quality score",
+    "synthetic waveform sanity check; not real speaker EER",
+})
+QUALITY_RATE_KEYS: frozenset[str] = frozenset({
+    "arg_acc_mean", "skill_recall", "wrong_skill_rate", "false_fast_path_rate",
+    "param_exact", "ambiguity_detection", "exact_match_rate", "non_empty_rate",
+    "no_clip_rate",
+})
+QUALITY_INT_KEYS: frozenset[str] = frozenset({
+    "wrong_calls", "missed", "invalid_json_calls", "over_cap", "errors",
 })
 
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._+:-]{1,80}$")
+_SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+_SAFE_METRIC_RE = re.compile(r"^[A-Za-z0-9._+-]{1,40}$")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MD_EDGE_USCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+_MD_ESCAPE_TRANS = str.maketrans({
+    "\\": r"\\",
+    "|": r"\|",
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "[": "&#91;",
+    "]": "&#93;",
+    "!": "&#33;",
+    "(": "&#40;",
+    ")": "&#41;",
+    "`": "&#96;",
+    "@": "&#64;",
+    "*": "&#42;",
+    "~": "&#126;",
+    "#": "&#35;",
+})
+_MAX_COUNT = 1_000_000
+_MAX_MEM_GB = 1_000_000.0
 
 _URL_RE = re.compile(r"\b(?:https?|tcp|ws|wss|ssh|file)://[^\s'\"<>]+", re.I)
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
@@ -643,13 +695,21 @@ def run_chat_stage(
         probe_failed = _exc_reason("probe_failed", exc)
     turns = int(m.get("turns") or 0)
     errors = int(m.get("errors") or 0)
+    reply_errors = int(rep.get("reply_errors") or 0) if isinstance(rep, dict) else 0
     ok_calls = max(0, turns - errors)
-    total_errors = errors + (1 if probe_failed is not None else 0)
+    total_errors = errors + (1 if probe_failed is not None else reply_errors)
     status = _stage_status(ok_calls, total_errors)
-    reason = "all_calls_failed" if status == "failed" else (probe_failed if status == "partial" else None)
+    reason = (
+        "all_calls_failed"
+        if status == "failed"
+        else (probe_failed if (status == "partial" and probe_failed is not None) else (
+            "probe_partial" if (status == "partial" and reply_errors > 0 and errors == 0) else None
+        ))
+    )
     p95_ms = m.get("ttft_ms_p95") if ok_calls >= MIN_P95_SAMPLES else None
-    rep_runs = int(rep.get("reply_runs") or 0)
-    rep_p95 = rep.get("reply_total_ms_p95") if rep_runs >= MIN_P95_SAMPLES else None
+    rep_runs = int(rep.get("reply_runs") or 0) if isinstance(rep, dict) else 0
+    rep_ok_runs = int(rep["reply_ok_runs"]) if (isinstance(rep, dict) and rep.get("reply_ok_runs") is not None) else rep_runs
+    rep_p95 = rep.get("reply_total_ms_p95") if (isinstance(rep, dict) and rep_ok_runs >= MIN_P95_SAMPLES) else None
     tokens_p50 = m.get("tokens_p50")
     decode_tps = m.get("decode_tps_p50")
     if tokens_p50 is not None and tokens_p50 < local_bench.MIN_DECODE_TOKENS:
@@ -660,12 +720,14 @@ def run_chat_stage(
         "reasoning_style": reasoning_style,
         "cap": cap,
         "tokens_p50": _clean_num(tokens_p50, 2),
-        "reply_total_ms_p50": _clean_num(rep.get("reply_total_ms"), 2),
+        "reply_total_ms_p50": _clean_num(rep.get("reply_total_ms") if isinstance(rep, dict) else None, 2),
         "reply_total_ms_p95": _clean_num(rep_p95, 2),
         "reply_runs": rep_runs if rep else None,
         "memory_note": "caller-typed" if mem_gb is not None else None,
         "warmup": True,
     }
+    if reply_errors > 0:
+        extra["reply_errors"] = reply_errors
     if probe_failed is not None:
         extra["probe_failed"] = probe_failed
     return _ok(
@@ -739,7 +801,7 @@ def run_decision_stage(
         return _skip("decision", case_ver, seed, "hosted_backend_excluded", limit=limit)
     if api_key_env and api_key_env not in os.environ:
         return _skip("decision", case_ver, seed, "missing_api_key_env", limit=limit)
-    from onmysayso_router.intents import load, score
+    from onmysayso_router.intents import load, params_match
 
     try:
         all_rows = (rows_loader or load)()
@@ -776,31 +838,51 @@ def run_decision_stage(
     # One uncounted warm-up request.
     _try_warmup(lambda: router.route(test[0]["text"]))
 
-    ok_rows: list[dict[str, Any]] = []
-    ok_preds: list[Any] = []
+    all_results: list[tuple[dict[str, Any], Any]] = []
+    latencies: list[float] = []
+    ok_calls = 0
     errors = 0
     t0 = time.perf_counter()
     for r in test:
         try:
             pred = router.route(r["text"])
-        except Exception:  # noqa: BLE001 - count per-call failure without discarding finished rows
+        except Exception:  # noqa: BLE001 - count per-call failure as wrong without discarding finished rows
             errors += 1
+            all_results.append((r, None))
             continue
-        ok_rows.append(r)
-        ok_preds.append(pred)
+        ok_calls += 1
+        all_results.append((r, pred))
+        lat = getattr(pred, "latency_ms", None)
+        if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(lat) and lat >= 0:
+            latencies.append(float(lat))
     total_s = time.perf_counter() - t0
 
-    if not ok_preds:
+    if ok_calls == 0:
         return _failed(
             case_ver, seed, "all_calls_failed",
             n=len(test), model_name=safe_model, file_or_quant=clean_quant,
             server=clean_server, server_version=clean_version, case_hash=case_hash,
             errors=errors, extra={"dev_n": len(dev), "limit": limit, "warmup": True},
         )
-    m = score(ok_rows, ok_preds)
-    latencies = [float(o.latency_ms) for o in ok_preds if o.latency_ms is not None]
-    throughput = (len(ok_preds) / total_s) if total_s > 0 else None
-    status = _stage_status(len(ok_preds), errors)
+    skill_rows = [(r, o) for r, o in all_results if r.get("kind") == "skill"]
+    nonskill_rows = [(r, o) for r, o in all_results if r.get("kind") != "skill"]
+    amb_rows = [(r, o) for r, o in all_results if r.get("kind") == "ambiguous"]
+    routed_ok = [(r, o) for r, o in skill_rows if o is not None and o.skill == r.get("skill")]
+
+    def _rate(vals: list[bool]) -> float | None:
+        return round(sum(vals) / len(vals), 3) if vals else None
+
+    m = {
+        "skill_acc": _rate([o is not None and o.skill == r.get("skill") for r, o in all_results]),
+        "skill_recall": _rate([o is not None and o.skill == r.get("skill") for r, o in skill_rows]),
+        "wrong_skill_rate": _rate([o is not None and o.skill is not None and o.skill != r.get("skill") for r, o in skill_rows]),
+        "false_fast_path_rate": _rate([o is not None and o.skill is not None for _, o in nonskill_rows]),
+        "ambiguity_detection": _rate([o is not None and bool(o.ambiguous) for _, o in amb_rows]),
+        "param_exact": _rate([params_match(r["params"], o.params) for r, o in routed_ok]),
+    }
+    denom_s = max(total_s, sum(latencies) / 1000.0)
+    throughput = (ok_calls / denom_s) if denom_s > 0 else None
+    status = _stage_status(ok_calls, errors)
     return _ok(
         case_set_version=case_ver,
         case_hash=case_hash,
@@ -909,22 +991,27 @@ def run_stt_stage(
     _try_warmup(lambda: fn(clips[0][0], clips[0][1]))
 
     latencies: list[float] = []
-    audio_s = 0.0
+    ok_audio_s = 0.0
     wall_ms = 0.0
     wers: list[float] = []
     exact = 0
     ok_calls = 0
     errors = 0
     for pcm, sr, ref in clips:
-        audio_s += (len(pcm) / 2) / sr
+        clip_audio_s = (len(pcm) / 2) / sr
         try:
             hyp, elapsed_ms = fn(pcm, sr)
-        except Exception:  # noqa: BLE001 - count per-call failure without discarding finished clips
+            if isinstance(elapsed_ms, bool) or not isinstance(elapsed_ms, (int, float)) or not math.isfinite(elapsed_ms) or elapsed_ms < 0:
+                raise ValueError("invalid_latency")
+        except Exception:  # noqa: BLE001 - count per-call failure as wrong without discarding finished clips
             errors += 1
+            if has_dir:
+                wers.append(1.0)
             continue
         ok_calls += 1
-        latencies.append(elapsed_ms)
-        wall_ms += elapsed_ms
+        ok_audio_s += clip_audio_s
+        latencies.append(float(elapsed_ms))
+        wall_ms += float(elapsed_ms)
         if has_dir:
             w = word_error_rate(ref, hyp)
             wers.append(w)
@@ -937,16 +1024,16 @@ def run_stt_stage(
             n=len(clips), model_name=clean_model or "wyoming-stt",
             file_or_quant=clean_quant, server=srv, server_version=clean_version,
             case_hash=case_hash, errors=errors,
-            extra={"audio_s": round(audio_s, 2), "language": clean_lang, "warmup": True},
+            extra={"audio_s": round(ok_audio_s, 2), "language": clean_lang, "warmup": True},
         )
-    xrt = (audio_s / (wall_ms / 1000.0)) if wall_ms > 0 else None
+    xrt = (ok_audio_s / (wall_ms / 1000.0)) if wall_ms > 0 else None
     if has_dir:
-        mean_wer = round(sum(wers) / len(wers), 4)
+        mean_wer = round(sum(wers) / len(clips), 4)
         quality: dict[str, Any] = {
             "metric": "1-wer",
             "score": round(max(0.0, 1.0 - mean_wer), 4),
             "wer": mean_wer,
-            "exact_match_rate": round(exact / len(wers), 4),
+            "exact_match_rate": round(exact / len(clips), 4),
             "errors": errors,
         }
     else:
@@ -972,7 +1059,7 @@ def run_stt_stage(
         peak_memory_gb=None,
         status=_stage_status(ok_calls, errors),
         quality=quality,
-        extra={"audio_s": round(audio_s, 2), "language": clean_lang, "warmup": True},
+        extra={"audio_s": round(ok_audio_s, 2), "language": clean_lang, "warmup": True},
     )
 
 
@@ -1020,15 +1107,20 @@ def run_tts_stage(
     for phrase in TTS_PHRASES:
         try:
             pcm, rate, width, channels, ttfa_ms, total_ms = fn(phrase)
+            if isinstance(total_ms, bool) or not isinstance(total_ms, (int, float)) or not math.isfinite(total_ms) or total_ms < 0:
+                raise ValueError("invalid_latency")
         except Exception:  # noqa: BLE001 - count per-call failure without discarding finished phrases
             errors += 1
             continue
         dur_s, ne, nc, ok = _pcm_signal_stats(pcm, rate, width, channels)
+        if not pcm or not ne:
+            errors += 1
+            continue
         total_audio_s += dur_s
-        total_wall_ms += total_ms
-        latencies.append(total_ms)
-        if ttfa_ms is not None:
-            ttfas.append(ttfa_ms)
+        total_wall_ms += float(total_ms)
+        latencies.append(float(total_ms))
+        if ttfa_ms is not None and not isinstance(ttfa_ms, bool) and isinstance(ttfa_ms, (int, float)) and math.isfinite(ttfa_ms) and ttfa_ms >= 0:
+            ttfas.append(float(ttfa_ms))
         non_empty += int(ne)
         no_clip += int(nc)
         signal_ok += int(ok)
@@ -1177,12 +1269,11 @@ def run_speaker_stage(
 
     latencies: list[float] = []
     embeddings: list[tuple[int, np.ndarray]] = []
-    audio_s = 0.0
+    ok_audio_s = 0.0
     wall_ms = 0.0
     finite_ok = errors = 0
     dim: int | None = None
     for voice_id, wave_f32, dur in probes:
-        audio_s += dur
         t0 = time.perf_counter()
         try:
             emb = np.asarray(fn(wave_f32), dtype=np.float64).ravel()
@@ -1190,19 +1281,23 @@ def run_speaker_stage(
             errors += 1
             continue
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        norm = float(np.linalg.norm(emb)) if emb.size > 0 else 0.0
+        if emb.size == 0 or not bool(np.all(np.isfinite(emb))) or not math.isfinite(norm) or norm <= 0.0:
+            errors += 1
+            continue
+        ok_audio_s += dur
         latencies.append(elapsed_ms)
         wall_ms += elapsed_ms
-        if emb.size > 0 and bool(np.all(np.isfinite(emb))) and float(np.linalg.norm(emb)) > 0.0:
-            finite_ok += 1
-            dim = int(emb.size)
-            embeddings.append((voice_id, emb))
+        finite_ok += 1
+        dim = int(emb.size)
+        embeddings.append((voice_id, emb))
     if not latencies:
         return _failed(
             case_ver, seed, "all_calls_failed",
             n=len(probes), model_name=clean_model or "custom-embedder",
             file_or_quant=clean_quant or ("fp32" if clean_model == "ecapa" else None),
             server=detected_server, server_version=clean_version,
-            case_hash=case_hash, errors=errors, extra={"audio_s": round(audio_s, 2), "threads": threads, "warmup": True},
+            case_hash=case_hash, errors=errors, extra={"audio_s": round(ok_audio_s, 2), "threads": threads, "warmup": True},
         )
     same_sims: list[float] = []
     diff_sims: list[float] = []
@@ -1213,7 +1308,7 @@ def run_speaker_stage(
             sim = _cosine(ei, ej)
             (same_sims if vi == vj else diff_sims).append(sim)
     gap = round(float(np.mean(same_sims) - np.mean(diff_sims)), 4) if same_sims and diff_sims else None
-    xrt = (audio_s / (wall_ms / 1000.0)) if wall_ms > 0 else None
+    xrt = (ok_audio_s / (wall_ms / 1000.0)) if wall_ms > 0 else None
     return _ok(
         case_set_version=case_ver,
         case_hash=case_hash,
@@ -1237,7 +1332,7 @@ def run_speaker_stage(
             "errors": errors,
             "note": "synthetic waveform sanity check; not real speaker EER",
         },
-        extra={"audio_s": round(audio_s, 2), "threads": threads, "warmup": True},
+        extra={"audio_s": round(ok_audio_s, 2), "threads": threads, "warmup": True},
     )
 
 
@@ -1275,13 +1370,19 @@ def build_report(
     return report
 
 
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
 def _md_cell(val: Any) -> str:
     if val is None:
         return "—"
-    return str(val).replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    cleaned = _CTRL_CHAR_RE.sub(" ", str(val))
+    escaped = cleaned.translate(_MD_ESCAPE_TRANS)
+    return _MD_EDGE_USCORE_RE.sub("&#95;", escaped)
 
 
-def _fmt_num(val: Any) -> str:
+def _fmt_num_raw(val: Any) -> str:
     if val is None:
         return "—"
     if isinstance(val, bool):
@@ -1290,75 +1391,90 @@ def _fmt_num(val: Any) -> str:
         if not math.isfinite(val):
             return "—"
         return f"{val:.3g}"
+    if isinstance(val, int):
+        return str(val)
     return str(val)
 
 
-def _stage_model_cell(stage: dict[str, Any]) -> str:
-    m = stage.get("model")
-    if not isinstance(m, dict):
+def _fmt_num(val: Any) -> str:
+    raw = _fmt_num_raw(val)
+    return "—" if raw == "—" else _md_cell(raw)
+
+
+def _stage_model_cell(stage: Any) -> str:
+    m = _as_dict(_as_dict(stage).get("model"))
+    if not m:
         return "—"
-    parts = [str(m.get("name") or "unknown")]
-    if m.get("file_or_quant"):
-        parts.append(str(m["file_or_quant"]))
-    srv = " ".join(str(x) for x in (m.get("server"), m.get("server_version")) if x)
-    if srv:
-        parts.append(f"({srv})")
-    return _md_cell(" ".join(parts))
+    parts = [_md_cell(m.get("name") or "unknown")]
+    if m.get("file_or_quant") is not None and m.get("file_or_quant") != "":
+        parts.append(_md_cell(m["file_or_quant"]))
+    srv_parts = [_md_cell(x) for x in (m.get("server"), m.get("server_version")) if x is not None and x != ""]
+    if srv_parts:
+        parts.append(f"({' '.join(srv_parts)})")
+    return " ".join(parts)
 
 
-def _stage_quality_cell(stage: dict[str, Any]) -> str:
-    q = stage.get("quality")
-    if not isinstance(q, dict):
+def _stage_quality_cell(stage: Any) -> str:
+    q = _as_dict(_as_dict(stage).get("quality"))
+    if not q:
         return "—"
     metric = q.get("metric")
     score = q.get("score")
     if metric == "timing_probe_only" or score is None:
         return "—"
-    return _md_cell(f"{metric or 'score'}={_fmt_num(score)}")
+    return _md_cell(f"{metric or 'score'}={_fmt_num_raw(score)}")
 
 
-def _stage_errors_cell(stage: dict[str, Any]) -> str:
-    if stage.get("status") == "skipped":
+def _stage_errors_cell(stage: Any) -> str:
+    st = _as_dict(stage)
+    if st.get("status") == "skipped":
         return "—"
-    q = stage.get("quality")
-    if isinstance(q, dict) and q.get("errors") is not None:
-        return _md_cell(q["errors"])
+    q = _as_dict(st.get("quality"))
+    if q.get("errors") is not None:
+        return _fmt_num(q["errors"])
     return "0"
 
 
-def _stage_tp_cell(stage: dict[str, Any]) -> str:
-    tp = stage.get("throughput")
-    if not isinstance(tp, dict) or tp.get("value") is None:
+def _stage_tp_cell(stage: Any) -> str:
+    tp = _as_dict(_as_dict(stage).get("throughput"))
+    if tp.get("value") is None:
         return "—"
-    return _md_cell(f"{_fmt_num(tp['value'])} {tp.get('unit', '')}".strip())
+    unit = tp.get("unit")
+    text = f"{_fmt_num_raw(tp['value'])} {unit}".strip() if unit is not None else _fmt_num_raw(tp["value"])
+    return _md_cell(text)
 
 
-def _stage_lat_cell(stage: dict[str, Any]) -> str:
-    lat = stage.get("latency")
-    if not isinstance(lat, dict):
+def _stage_lat_cell(stage: Any) -> str:
+    lat = _as_dict(_as_dict(stage).get("latency"))
+    if not lat:
         return "—"
-    return _md_cell(f"{_fmt_num(lat.get('p50_ms'))} / {_fmt_num(lat.get('p95_ms'))}")
+    return f"{_fmt_num(lat.get('p50_ms'))} / {_fmt_num(lat.get('p95_ms'))}"
 
 
-def _hw_label(report: dict[str, Any]) -> str:
-    hw = report.get("hardware") or {}
-    name = report.get("label") or hw.get("chip") or "unknown"
-    ram = f"{hw['ram_gb']} GB" if hw.get("ram_gb") else ""
-    return _md_cell(" · ".join(x for x in (str(name), str(hw.get("os") or ""), ram) if x))
+def _hw_label(report: Any) -> str:
+    r = _as_dict(report)
+    hw = _as_dict(r.get("hardware"))
+    name = r.get("label") if r.get("label") is not None else (hw.get("chip") or "unknown")
+    ram = f"{_fmt_num_raw(hw['ram_gb'])} GB" if hw.get("ram_gb") else ""
+    parts = [x for x in (str(name), str(hw.get("os") or ""), ram) if x]
+    return " · ".join(_md_cell(x) for x in parts) if parts else "—"
 
 
-def _has_typed_mem(reports: Sequence[dict[str, Any]]) -> bool:
+def _has_typed_mem(reports: Sequence[Any]) -> bool:
     for r in reports:
+        stages = _as_dict(_as_dict(r).get("stages"))
         for name in STAGES:
-            s = (r.get("stages") or {}).get(name) or {}
+            s = _as_dict(stages.get(name))
             if s.get("peak_memory_gb") is not None:
                 return True
     return False
 
 
-def render_markdown(report: dict[str, Any]) -> str:
-    hw = report.get("hardware") or {}
-    show_mem = _has_typed_mem([report])
+def render_markdown(report: Any) -> str:
+    r = _as_dict(report)
+    hw = _as_dict(r.get("hardware"))
+    stages = _as_dict(r.get("stages"))
+    show_mem = _has_typed_mem([r])
     header = "| Stage | Status | Model | p50 / p95 (ms) | Throughput | "
     sep = "| --- | --- | --- | --- | --- | "
     if show_mem:
@@ -1367,22 +1483,23 @@ def render_markdown(report: dict[str, Any]) -> str:
     header += "Quality | Errors | Reason / notes |"
     sep += "--- | --- | --- |"
     lines = [
-        f"# Hardware benchmark ({_md_cell(report.get('suite_version'))})",
+        f"# Hardware benchmark ({_md_cell(r.get('suite_version'))})",
         "",
-        f"> {_md_cell(report.get('privacy_notice', PRIVACY_NOTICE))}",
+        f"> {_md_cell(r.get('privacy_notice', PRIVACY_NOTICE))}",
         "",
-        f"- **Hardware:** {_md_cell(hw.get('chip', 'unknown'))} ({_md_cell(hw.get('arch', 'unknown'))}, {_md_cell(hw.get('ram_gb', 0))} GB RAM)",
+        f"- **Hardware:** {_md_cell(hw.get('chip', 'unknown'))} ({_md_cell(hw.get('arch', 'unknown'))}, {_fmt_num(hw.get('ram_gb', 0))} GB RAM)",
         f"- **OS:** {_md_cell(hw.get('os', 'unknown'))}",
         f"- **GPU / Driver / Power:** {_md_cell(hw.get('gpu'))} / {_md_cell(hw.get('driver'))} / {_md_cell(hw.get('power_mode'))}",
-        f"- **Seed:** {_md_cell(report.get('seed'))}",
+        f"- **Seed:** {_fmt_num(r.get('seed'))}",
         "",
         header,
         sep,
     ]
     for name in STAGES:
-        s = (report.get("stages") or {}).get(name) or {}
+        s = _as_dict(stages.get(name))
         status = _md_cell(s.get("status", "skipped"))
-        note = _md_cell(s.get("reason") or f"cases={s.get('case_set_version', '—')}, n={s.get('n', 0)}")
+        raw_note = s.get("reason") if s.get("reason") is not None else f"cases={s.get('case_set_version', '—')}, n={_fmt_num_raw(s.get('n', 0))}"
+        note = _md_cell(raw_note)
         row = (
             f"| `{name}` | {status} | {_stage_model_cell(s)} | {_stage_lat_cell(s)} | "
             f"{_stage_tp_cell(s)} | "
@@ -1395,21 +1512,223 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _load_json_strict(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_num(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _err(idx: int, msg: str) -> ValueError:
+    return ValueError(f"report[{idx}] is malformed: {msg}")
+
+
+def _check_keys(d: dict[str, Any], allowed: frozenset[str], idx: int, where: str) -> None:
+    extra = set(d) - allowed
+    if extra:
+        raise _err(idx, f"unknown key(s) in {where}: {', '.join(sorted(map(str, extra)))}")
+
+
+def _check_tag(val: Any, idx: int, where: str, *, allow_none: bool = True, rx: re.Pattern[str] = _SAFE_TAG_RE) -> None:
+    if val is None and allow_none:
+        return
+    if not isinstance(val, str) or val in (".", "..") or not rx.fullmatch(val):
+        raise _err(idx, f"invalid {where}")
+    if _has_structural_leak(val):
+        raise _err(idx, f"forbidden pattern in {where}")
+
+
+def _check_plain_str(val: Any, idx: int, where: str, *, max_len: int, allow_none: bool = False) -> None:
+    if val is None and allow_none:
+        return
+    if not isinstance(val, str) or not (1 <= len(val) <= max_len):
+        raise _err(idx, f"invalid {where}")
+    if _CTRL_CHAR_RE.search(val):
+        raise _err(idx, f"control character in {where}")
+
+
+def _validate_stage(stage_name: str, st: Any, idx: int) -> None:
+    where = f"stages.{stage_name}"
+    if not isinstance(st, dict):
+        raise _err(idx, f"stage {stage_name!r} must be an object")
+    _check_keys(st, STAGE_ALLOWED_KEYS, idx, where)
+    if st.get("status") not in VALID_STATUSES:
+        raise _err(idx, f"invalid status for stage {stage_name!r}")
+    _check_tag(st.get("reason"), idx, f"{where}.reason", allow_none=True, rx=_SAFE_REASON_RE)
+    _check_tag(st.get("case_set_version"), idx, f"{where}.case_set_version", allow_none=False)
+    _check_tag(st.get("case_hash"), idx, f"{where}.case_hash", allow_none=True)
+    if not _is_int(st.get("seed")) or st["seed"] < 0:
+        raise _err(idx, f"invalid {where}.seed")
+    if not _is_int(st.get("n")) or not (0 <= st["n"] <= _MAX_COUNT):
+        raise _err(idx, f"invalid {where}.n")
+    mem = st.get("peak_memory_gb")
+    if mem is not None and (not _is_finite_num(mem) or not (0.0 <= mem <= _MAX_MEM_GB)):
+        raise _err(idx, f"invalid {where}.peak_memory_gb")
+
+    model = st.get("model")
+    if model is not None:
+        if not isinstance(model, dict):
+            raise _err(idx, f"{where}.model must be an object")
+        _check_keys(model, MODEL_ALLOWED_KEYS, idx, f"{where}.model")
+        _check_tag(model.get("name"), idx, f"{where}.model.name", allow_none=False, rx=_SAFE_MODEL_RE)
+        _check_tag(model.get("file_or_quant"), idx, f"{where}.model.file_or_quant")
+        _check_tag(model.get("server"), idx, f"{where}.model.server")
+        _check_tag(model.get("server_version"), idx, f"{where}.model.server_version")
+
+    lat = st.get("latency")
+    if lat is not None:
+        if not isinstance(lat, dict):
+            raise _err(idx, f"{where}.latency must be an object")
+        _check_keys(lat, LATENCY_ALLOWED_KEYS, idx, f"{where}.latency")
+        for k in ("p50_ms", "p95_ms"):
+            v = lat.get(k)
+            if v is not None and (not _is_finite_num(v) or v < 0):
+                raise _err(idx, f"invalid {where}.latency.{k}")
+        if lat.get("unit") != "ms":
+            raise _err(idx, f"invalid {where}.latency.unit")
+
+    tp = st.get("throughput")
+    if tp is not None:
+        if not isinstance(tp, dict):
+            raise _err(idx, f"{where}.throughput must be an object")
+        _check_keys(tp, THROUGHPUT_ALLOWED_KEYS, idx, f"{where}.throughput")
+        tv = tp.get("value")
+        if tv is not None and (not _is_finite_num(tv) or tv < 0):
+            raise _err(idx, f"invalid {where}.throughput.value")
+        if tp.get("unit") not in THROUGHPUT_UNITS:
+            raise _err(idx, f"invalid {where}.throughput.unit")
+
+    q = st.get("quality")
+    if q is not None:
+        if not isinstance(q, dict):
+            raise _err(idx, f"{where}.quality must be an object")
+        _check_keys(q, QUALITY_ALLOWED_KEYS, idx, f"{where}.quality")
+        _check_tag(q.get("metric"), idx, f"{where}.quality.metric", allow_none=True, rx=_SAFE_METRIC_RE)
+        sc = q.get("score")
+        if sc is not None and (not _is_finite_num(sc) or not (0.0 <= sc <= 1.0)):
+            raise _err(idx, f"invalid {where}.quality.score")
+        ci = q.get("ci95")
+        if ci is not None:
+            if (
+                not isinstance(ci, (list, tuple))
+                or len(ci) != 2
+                or not all(_is_finite_num(x) and 0.0 <= x <= 1.0 for x in ci)
+                or ci[0] > ci[1]
+            ):
+                raise _err(idx, f"invalid {where}.quality.ci95")
+        for k in QUALITY_RATE_KEYS:
+            v = q.get(k)
+            if v is not None and (not _is_finite_num(v) or not (0.0 <= v <= 1.0)):
+                raise _err(idx, f"invalid {where}.quality.{k}")
+        wer = q.get("wer")
+        if wer is not None and (not _is_finite_num(wer) or wer < 0.0):
+            raise _err(idx, f"invalid {where}.quality.wer")
+        for k in QUALITY_INT_KEYS:
+            v = q.get(k)
+            if v is not None and (not _is_int(v) or not (0 <= v <= _MAX_COUNT)):
+                raise _err(idx, f"invalid {where}.quality.{k}")
+        dim = q.get("dim")
+        if dim is not None and (not _is_int(dim) or not (1 <= dim <= _MAX_COUNT)):
+            raise _err(idx, f"invalid {where}.quality.dim")
+        gap = q.get("same_minus_diff_cosine")
+        if gap is not None and (not _is_finite_num(gap) or not (-2.0 <= gap <= 2.0)):
+            raise _err(idx, f"invalid {where}.quality.same_minus_diff_cosine")
+        note = q.get("note")
+        if note is not None and (not isinstance(note, str) or note not in ALLOWED_QUALITY_NOTES):
+            raise _err(idx, f"invalid {where}.quality.note")
+
+    extra = st.get("extra")
+    if extra is not None:
+        if not isinstance(extra, dict):
+            raise _err(idx, f"{where}.extra must be an object")
+        _check_keys(extra, EXTRA_ALLOWED_KEYS, idx, f"{where}.extra")
+        if extra.get("cases") is not None and extra["cases"] not in CASE_SETS:
+            raise _err(idx, f"invalid {where}.extra.cases")
+        if extra.get("reasoning") is not None and extra["reasoning"] not in REASONING_VALUES:
+            raise _err(idx, f"invalid {where}.extra.reasoning")
+        if extra.get("reasoning_style") is not None and extra["reasoning_style"] not in REASONING_STYLES:
+            raise _err(idx, f"invalid {where}.extra.reasoning_style")
+        for k in ("cap", "limit", "threads"):
+            v = extra.get(k)
+            if v is not None and (not _is_int(v) or not (1 <= v <= _MAX_COUNT)):
+                raise _err(idx, f"invalid {where}.extra.{k}")
+        for k in ("reply_runs", "reply_errors", "dev_n"):
+            v = extra.get(k)
+            if v is not None and (not _is_int(v) or not (0 <= v <= _MAX_COUNT)):
+                raise _err(idx, f"invalid {where}.extra.{k}")
+        timing_fields = (
+            "reply_total_ms_p50",
+            "reply_total_ms_p95",
+            "total_wall_s",
+            "audio_s",
+            "ttfa_ms_p50",
+            "ttfa_ms_p95",
+            "tokens_p50",
+        )
+        for k in timing_fields:
+            v = extra.get(k)
+            if v is not None and (not _is_finite_num(v) or v < 0):
+                raise _err(idx, f"invalid {where}.extra.{k}")
+        if extra.get("memory_note") is not None and extra["memory_note"] != "caller-typed":
+            raise _err(idx, f"invalid {where}.extra.memory_note")
+        _check_tag(extra.get("language"), idx, f"{where}.extra.language")
+        if extra.get("warmup") is not None and not isinstance(extra["warmup"], bool):
+            raise _err(idx, f"invalid {where}.extra.warmup")
+        _check_tag(extra.get("probe_failed"), idx, f"{where}.extra.probe_failed", rx=_SAFE_REASON_RE)
+
+
 def _validate_report(obj: Any, idx: int) -> dict[str, Any]:
     if not isinstance(obj, dict):
-        raise ValueError(f"report[{idx}] is malformed: expected JSON object")
-    if not isinstance(obj.get("schema_version"), int) or isinstance(obj.get("schema_version"), bool):
-        raise ValueError(f"report[{idx}] is malformed: missing integer schema_version")
-    if not isinstance(obj.get("suite_version"), str) or not obj["suite_version"]:
-        raise ValueError(f"report[{idx}] is malformed: missing suite_version")
-    if not isinstance(obj.get("stages"), dict):
-        raise ValueError(f"report[{idx}] is malformed: missing stages object")
-    for stage_name, st in obj["stages"].items():
-        if not isinstance(st, dict):
-            raise ValueError(f"report[{idx}] is malformed: stage {stage_name!r} must be an object")
-        status = st.get("status")
-        if status not in VALID_STATUSES:
-            raise ValueError(f"report[{idx}] is malformed: invalid status for stage {stage_name!r}")
+        raise _err(idx, "expected JSON object")
+    _check_keys(obj, TOP_ALLOWED_KEYS, idx, "root")
+    if not _is_int(obj.get("schema_version")) or obj["schema_version"] < 1:
+        raise _err(idx, "missing positive integer schema_version")
+    _check_tag(obj.get("suite_version"), idx, "suite_version", allow_none=False)
+    if "privacy_notice" in obj and obj["privacy_notice"] != PRIVACY_NOTICE:
+        raise _err(idx, "invalid privacy_notice")
+    if "ts" in obj:
+        ts = obj["ts"]
+        if not isinstance(ts, str) or len(ts) > 64:
+            raise _err(idx, "invalid ts")
+        try:
+            datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise _err(idx, "invalid ts") from exc
+    _check_tag(obj.get("label"), idx, "label", allow_none=True)
+    if not _is_int(obj.get("seed")) or obj["seed"] < 0:
+        raise _err(idx, "invalid seed")
+
+    hw = obj.get("hardware")
+    if not isinstance(hw, dict):
+        raise _err(idx, "missing hardware object")
+    _check_keys(hw, frozenset(HARDWARE_KEYS), idx, "hardware")
+    _check_plain_str(hw.get("chip"), idx, "hardware.chip", max_len=200)
+    _check_plain_str(hw.get("arch"), idx, "hardware.arch", max_len=64)
+    if not _is_finite_num(hw.get("ram_gb")) or not (0.0 <= hw["ram_gb"] <= _MAX_MEM_GB):
+        raise _err(idx, "invalid hardware.ram_gb")
+    _check_plain_str(hw.get("os"), idx, "hardware.os", max_len=128)
+    _check_plain_str(hw.get("gpu"), idx, "hardware.gpu", max_len=128, allow_none=True)
+    _check_plain_str(hw.get("driver"), idx, "hardware.driver", max_len=64, allow_none=True)
+    _check_plain_str(hw.get("power_mode"), idx, "hardware.power_mode", max_len=64, allow_none=True)
+
+    stages = obj.get("stages")
+    if not isinstance(stages, dict):
+        raise _err(idx, "missing stages object")
+    if set(stages) != set(STAGES):
+        missing = sorted(set(STAGES) - set(stages))
+        extra = sorted(set(stages) - set(STAGES))
+        raise _err(idx, f"invalid stages keys (missing={missing}, unknown={extra})")
+    for stage_name in STAGES:
+        _validate_stage(stage_name, stages[stage_name], idx)
     return obj
 
 
@@ -1430,9 +1749,9 @@ def compare_reports(reports: Sequence[dict[str, Any]]) -> str:
 
     for stage in STAGES:
         active = [
-            (r.get("stages") or {}).get(stage, {})
+            s
             for r in validated
-            if (r.get("stages") or {}).get(stage, {}).get("status") in ("ok", "partial", "failed")
+            if (s := _as_dict(_as_dict(r.get("stages")).get(stage))).get("status") in ("ok", "partial", "failed")
         ]
         if len(active) < 2:
             continue
@@ -1445,8 +1764,13 @@ def compare_reports(reports: Sequence[dict[str, Any]]) -> str:
         hashes = {s.get("case_hash") for s in active}
         if None in hashes or len(hashes) > 1:
             raise ValueError(f"cannot compare stage {stage!r} with different or missing case_hash values")
+        if stage == "chat":
+            for field in ("reasoning", "cap", "reply_runs"):
+                vals = {_as_dict(s.get("extra")).get(field) for s in active}
+                if len(vals) > 1:
+                    raise ValueError(f"cannot compare stage 'chat' with different {field} values: {sorted(map(str, vals))}")
         if stage == "decision":
-            limits = {(s.get("extra") or {}).get("limit") for s in active}
+            limits = {_as_dict(s.get("extra")).get("limit") for s in active}
             if len(limits) > 1:
                 raise ValueError(f"cannot compare stage {stage!r} with different limit values: {sorted(map(str, limits))}")
 
@@ -1463,13 +1787,21 @@ def compare_reports(reports: Sequence[dict[str, Any]]) -> str:
         f"| --- | --- | {run_seps} |",
     ]
     for stage in STAGES:
-        st_list = [(r.get("stages") or {}).get(stage) or {} for r in validated]
+        st_list = [_as_dict(_as_dict(r.get("stages")).get(stage)) for r in validated]
         rows: list[tuple[str, list[str]]] = [
             ("Status", [_md_cell(s.get("status", "skipped")) for s in st_list]),
             ("Model", [_stage_model_cell(s) for s in st_list]),
+        ]
+        if stage == "chat":
+            rows.extend([
+                ("Reasoning", [_md_cell(_as_dict(s.get("extra")).get("reasoning")) for s in st_list]),
+                ("Output cap", [_fmt_num(_as_dict(s.get("extra")).get("cap")) for s in st_list]),
+                ("Reply runs", [_fmt_num(_as_dict(s.get("extra")).get("reply_runs")) for s in st_list]),
+            ])
+        rows.extend([
             ("p50 / p95 (ms)", [_stage_lat_cell(s) for s in st_list]),
             ("Throughput", [_stage_tp_cell(s) for s in st_list]),
-        ]
+        ])
         if show_mem:
             rows.append(("Server mem (GB, typed)", [_fmt_num(s.get("peak_memory_gb")) for s in st_list]))
         rows.extend([
@@ -1490,7 +1822,11 @@ def render_results_table(results_dir: Path = DEFAULT_RESULTS_DIR) -> str:
     files = sorted(results_dir.glob("*.json")) if results_dir.is_dir() else []
     entries: list[tuple[str, dict[str, Any]]] = []
     for idx, p in enumerate(files):
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        if p.is_symlink() or not p.is_file():
+            raise _err(idx, "result entry must be a regular file")
+        if p.stem in (".", "..") or not _SAFE_TAG_RE.fullmatch(p.stem):
+            raise _err(idx, "invalid result filename")
+        raw = _load_json_strict(p)
         report = _validate_report(raw, idx)
         assert_privacy_safe(report)
         entries.append((p.stem, report))
@@ -1539,12 +1875,13 @@ def render_results_table(results_dir: Path = DEFAULT_RESULTS_DIR) -> str:
     sep += "--- | --- |"
     lines.extend([header, sep])
     for stem, report in entries:
-        hw = report.get("hardware") or {}
-        run_name = _md_cell(report.get("label") or stem)
-        hw_desc = _md_cell(f"{hw.get('chip', 'unknown')} ({hw.get('arch', 'unknown')}, {hw.get('ram_gb', 0)} GB)")
+        hw = _as_dict(report.get("hardware"))
+        stages = _as_dict(report.get("stages"))
+        run_name = _md_cell(report.get("label") if report.get("label") is not None else stem)
+        hw_desc = f"{_md_cell(hw.get('chip', 'unknown'))} ({_md_cell(hw.get('arch', 'unknown'))}, {_fmt_num(hw.get('ram_gb', 0))} GB)"
         os_desc = _md_cell(hw.get("os", "unknown"))
         for name in STAGES:
-            s = (report.get("stages") or {}).get(name) or {}
+            s = _as_dict(stages.get(name))
             row = (
                 f"| {run_name} | {hw_desc} | {os_desc} | `{name}` | "
                 f"{_md_cell(s.get('status', 'skipped'))} | {_stage_model_cell(s)} | "
@@ -1664,6 +2001,23 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _check_writable(path: Path, label: str) -> None:
+    """Verify ``path`` can be created or written without leaving files behind or truncating existing data."""
+    if path.exists():
+        if path.is_dir():
+            raise ValueError(f"{label} is a directory: {path}")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        os.close(fd)
+        return
+    ancestor = path.parent
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    if not ancestor.is_dir():
+        raise ValueError(f"{label} parent is not a directory: {ancestor}")
+    with tempfile.NamedTemporaryFile(dir=ancestor, prefix=".hw-bench-check-", delete=True):
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     a = _parse_args(argv)
     if a.write_results_table is not None:
@@ -1679,7 +2033,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if a.compare:
         try:
-            loaded = [json.loads(Path(p).read_text(encoding="utf-8")) for p in a.compare]
+            loaded = [_load_json_strict(Path(p)) for p in a.compare]
             print(compare_reports(loaded))
         except (OSError, ValueError, TypeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -1694,7 +2048,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         _validate_cli_args(a)
-    except ValueError as exc:
+        md_path: Path | None = (
+            a.markdown_out if a.markdown_out is not None else (a.out.with_suffix(".md") if a.out is not None else None)
+        )
+        if a.out is not None:
+            _check_writable(a.out, "--out")
+        if md_path is not None:
+            _check_writable(md_path, "--markdown-out")
+        if a.record_jsonl:
+            _check_writable(results._results_dir() / "hardware.jsonl", "--record-jsonl")
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -1742,32 +2105,41 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report = build_report(stage_results, seed=a.seed, label=a.label, extra_banned=extra_banned)
     md = render_markdown(report)
+    write_errors: list[str] = []
     if a.out is not None:
-        results.write_run(a.out, report)
-        md_path = a.markdown_out if a.markdown_out is not None else a.out.with_suffix(".md")
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(md, encoding="utf-8")
-    elif a.markdown_out is not None:
-        a.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-        a.markdown_out.write_text(md, encoding="utf-8")
+        try:
+            results.write_run(a.out, report)
+        except (OSError, ValueError) as exc:
+            write_errors.append(f"--out: {exc}")
+    if md_path is not None:
+        try:
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(md, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            write_errors.append(f"--markdown-out: {exc}")
     if a.record_jsonl:
-        summary_metrics = {
-            "schema_version": report["schema_version"],
-            "suite_version": report["suite_version"],
-            "seed": report["seed"],
-            "stages_ok": [k for k, v in report["stages"].items() if v["status"] == "ok"],
-            "stages_partial": [k for k, v in report["stages"].items() if v["status"] == "partial"],
-            "stages_failed": [k for k, v in report["stages"].items() if v["status"] == "failed"],
-            "stages_skipped": [k for k, v in report["stages"].items() if v["status"] == "skipped"],
-        }
-        backend_label = report["label"] or "hardware"
-        row_check = {"backend": backend_label, "metrics": summary_metrics, "notes": PRIVACY_NOTICE,
-                     "machine": report["hardware"]}
-        assert_privacy_safe(row_check, extra_banned=extra_banned)
-        results.record("hardware", backend_label, summary_metrics,
-                       notes=PRIVACY_NOTICE, machine=report["hardware"])
+        try:
+            summary_metrics = {
+                "schema_version": report["schema_version"],
+                "suite_version": report["suite_version"],
+                "seed": report["seed"],
+                "stages_ok": [k for k, v in report["stages"].items() if v["status"] == "ok"],
+                "stages_partial": [k for k, v in report["stages"].items() if v["status"] == "partial"],
+                "stages_failed": [k for k, v in report["stages"].items() if v["status"] == "failed"],
+                "stages_skipped": [k for k, v in report["stages"].items() if v["status"] == "skipped"],
+            }
+            backend_label = report["label"] or "hardware"
+            row_check = {"backend": backend_label, "metrics": summary_metrics, "notes": PRIVACY_NOTICE,
+                         "machine": report["hardware"]}
+            assert_privacy_safe(row_check, extra_banned=extra_banned)
+            results.record("hardware", backend_label, summary_metrics,
+                           notes=PRIVACY_NOTICE, machine=report["hardware"])
+        except (OSError, ValueError) as exc:
+            write_errors.append(f"--record-jsonl: {exc}")
     print(md)
-    return 0
+    for err in write_errors:
+        print(f"error: failed to write {err}", file=sys.stderr)
+    return 2 if write_errors else 0
 
 
 if __name__ == "__main__":

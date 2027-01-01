@@ -47,7 +47,7 @@ All five stages are optional and **always appear** in the JSON and markdown outp
 
 Hosted decision backends (`jev*`, `decisions_*`, `go=*`, `struct=*`, `duplexjev`, `openjev`) are refused in the hardware benchmark so runs measure local hardware only.
 
-An error object inside an HTTP 200 SSE stream counts as an error. A stage with any error is marked `partial`; a stage where all calls fail is marked `failed`.
+An error object inside an HTTP 200 SSE stream, a response with no content or tool delta (including HTML 200 pages, plain JSON errors, or non-streaming replies), a stream cut off with no `finish_reason` or `[DONE]`, empty TTS audio, or a non-finite speaker embedding counts as an error. A stage with any error is marked `partial`; a stage where all calls fail is marked `failed`.
 
 ## Exact commands
 
@@ -81,7 +81,7 @@ env -u OPENCODE_API_KEY uv run python -m onmysayso_bench.hardware \
 
 If you want to benchmark a **different** model for `decision` (for example `llama3.2:3b`), start a second OpenAI-compatible server on its own port (for example `http://127.0.0.1:18091/v1`) and pass that URL to `--decision-url`.
 
-Compare two or more saved JSON reports (refuses fewer than two reports, malformed input, or differing `schema_version`, `suite_version`, `case_set_version`, `case_hash`, `seed`, or decision `limit`):
+Compare two or more saved JSON reports (refuses fewer than two reports, malformed input, or differing `schema_version`, `suite_version`, `case_set_version`, `case_hash`, `seed`, chat `reasoning`/`cap`/`reply_runs`, or decision `limit`):
 
 ```sh
 uv run python -m onmysayso_bench.hardware --compare evals/hardware/results/mac.json evals/hardware/results/dgx-spark.json
