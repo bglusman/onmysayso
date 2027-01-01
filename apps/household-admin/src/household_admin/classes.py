@@ -169,6 +169,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "decisions.addressed_wake_threshold": more(down, "It answers more of what was perhaps not meant for it.", default=0.05), "decisions.addressed_followup_threshold": more(down, "It answers more of what was perhaps not meant for it.", default=0.3),
     "decisions.addressed_run": N, "decisions.skill_order": N, "decisions.skill_words": N, "decisions.skill_words.*": N, "decisions.offer_timeout_s": N,
     "questions_judge": more(always, owner=True, told=True), "questions_stop": N, "questions_allow_children": more(on, default=False, told=True),
+    "skills": more(always, "Settings for built-in skills changed (such as which lists are private).", owner=True),
     "debug": N, "debug.save_requests": open_(on, "", default=False, told=True), "debug.keep_days": open_(up, "", default=7, told=True), "debug.save_everyone": open_(on, "", default=False, told=True),
     "policy": N, "policy.dir": more(lambda b, a: a not in ("policies", NOTHING), "Scripts are taken from another folder.", owner=True), "policy.decisions": N,
     **{f"policy.decisions.{name}.{part}": more(always, owner=True, told=True) for name in OWNERS for part in ("engine", "file", "delegates")},

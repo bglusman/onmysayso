@@ -26,6 +26,7 @@ from onmysayso_tools.skill_index import (
 from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, REMINDER_SKILL, RemindOthersFacts
 from onmysayso_tools.announce_skill import ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts
 from onmysayso_tools.books_skill import BOOKS_DECISION, BooksFacts
+from onmysayso_tools.list_skill import LIST_ACCESS_DECISION, LISTS_SKILL, ListAccessFacts
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, SkillResult, SkillStatus, who_may_default
 from onmysayso_tools.tools import BY_NAME, tool_decisions
 from onmysayso_voice.speakerid.access import Cap
@@ -165,6 +166,14 @@ def _may_books(dec: Any) -> bool:
     return PolicyDispatcher().decide(BOOKS_DECISION, facts).value.allow  # type: ignore[union-attr]
 
 
+def _may_lists(dec: Any, *, action: str = "read") -> bool:
+    facts = ListAccessFacts(
+        profile=dec.profile.value, lowered=dec.lowered, guest=dec.guest,
+        perhaps_the_tv=dec.perhaps_the_tv, action=action,  # type: ignore[arg-type]
+    )
+    return PolicyDispatcher().decide(LIST_ACCESS_DECISION, facts).value.allowed  # type: ignore[union-attr]
+
+
 def _may_remind_others(dec: Any) -> bool:
     facts = RemindOthersFacts(profile=dec.profile.value, lowered=dec.lowered, guest=dec.guest, child=dec.child,
                               private_turn=dec.private_turn, perhaps_the_tv=dec.perhaps_the_tv)
@@ -185,6 +194,12 @@ def test_the_list_says_what_the_default_policy_decides_for_every_kind_of_person(
         assert (listed and label not in _narrowed(announce, "only to the room they are in")) is _may_announce(dec, own_room=False), label
         assert label in remind.split(" (")[0].split(", ")
         assert (label not in _narrowed(remind, "only for themselves")) is _may_remind_others(dec), label
+    lists_who = LISTS_SKILL.who_may()
+    for label, ceiling, user, guest_hint in _ALL_PROFILES:
+        dec = _decision(ceiling, user, guest_hint)
+        listed = label in lists_who.split(" (")[0].split("; ")[0].split(", ")
+        assert listed is _may_lists(dec, action="read"), label
+        assert (listed and label not in _narrowed(lists_who, "only to read, add, and undo")) is _may_lists(dec, action="remove"), label
     assert "(not on private turns)" in announce
     assert not _may_announce(_decision("adult", "AdultOne", False, private=True), own_room=True)
     assert _narrowed(announce, "only to the room they are in") == {"household", "guest"} and "unknown voice" not in announce
@@ -220,11 +235,12 @@ def test_every_ability_row_matches_authority_across_all_profiles() -> None:
         who_text = skill.who_may()
         for label, ceiling, user, guest_hint in _ALL_PROFILES:
             dec = _decision(ceiling, user, guest_hint, private=False)
-            expected_allowed = label in who_text.split(" (")[0].split(", ")
+            expected_allowed = label in who_text.split(" (")[0].split("; ")[0].split(", ")
             actual_allowed = (
                 skill_refusal(skill, decision=dec) is None
                 and (skill.name != "announce" or _may_announce(dec, own_room=True))
                 and (skill.name != "books" or _may_books(dec))
+                and (skill.name != "lists" or _may_lists(dec, action="read"))
             )
             assert actual_allowed is expected_allowed, (
                 f"route {skill.name} for {label}: docs says {expected_allowed} ({who_text!r}), "

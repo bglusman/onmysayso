@@ -656,6 +656,13 @@ class _BoundMultiChoice:
             self._turn_log.mark("router_end")
 
 
+def _mark_private_reply(turn_log: Any, ctx: ToolContext) -> None:
+    turn_log.private_context = True
+    turn_log.core_private_reply = True
+    if (mp := getattr(getattr(ctx, "memory", None), "mark_private", None)) is not None:
+        mp()
+
+
 def _dispatch_chosen(
     chosen: Skill,
     args: Mapping[str, Any],
@@ -698,6 +705,8 @@ def _dispatch_chosen(
             turn_log.acted_on = ()
         if result.status is SkillStatus.FAILED:
             turn_log.must_hear = True
+        if result.private:
+            _mark_private_reply(turn_log, ctx)
         if cancel.is_set() or not still_valid():
             if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
                 turn_log.facts.add(target_name, call_args, result.value)
@@ -770,6 +779,14 @@ def _execute_form_skill(
     elif isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
         extra = dict(skill_extra.get(chosen.name, ())) if isinstance(skill_extra.get(chosen.name), Mapping) else {}
     extra["just_about"] = just_about
+    skill_settings = getattr(ctx.assistant, "skill_settings", None)
+    if isinstance(skill_settings, Mapping) and chosen.name in skill_settings:
+        extra["skill_settings"] = skill_settings[chosen.name]
+    extra["policy"] = decision.dispatcher
+    extra["profile"] = decision.profile.value
+    extra["lowered"] = decision.lowered
+    extra["guest"] = decision.guest
+    extra["perhaps_the_tv"] = decision.perhaps_the_tv
     if is_priv:
         extra["private_offer"] = True
     if shared:
@@ -847,6 +864,8 @@ def _execute_form_skill(
         return False, None
     if isinstance(outcome, Ask):
         ask_form = outcome.form.with_changes({}, private=True) if is_priv and not outcome.form.private else outcome.form
+        if outcome.form.private or (existing_open is not None and existing_open.private):
+            _mark_private_reply(turn_log, ctx)
         if store.peek(key) is None or (is_priv and not outcome.form.private):
             store.put(key, ask_form)
         question = outcome.question
@@ -859,6 +878,8 @@ def _execute_form_skill(
         turn_log.route.setdefault("tools", [])
         return True, question
     if isinstance(outcome, Executed):
+        if outcome.private:
+            _mark_private_reply(turn_log, ctx)
         if outcome.must_hear:
             turn_log.must_hear = True
         turn_log.route["via"] = "decision"
@@ -925,6 +946,8 @@ def run_open_form(
         full_fn = owner.form.is_full_request
         is_full = full_fn(command) if full_fn is not None else len(command.split()) >= 4
         if is_full:
+            if existing.asked_field == "confirm" or owner.form.clear_on_other_turn:
+                form_store.clear(form_key)
             return None
     handled, spoken = _execute_form_skill(
         owner,
@@ -946,6 +969,8 @@ def run_open_form(
         open_only=True,
         allow_decision=False,
     )
+    if not handled and owner.form.clear_on_other_turn and form_store.peek(form_key) is existing:
+        form_store.clear(form_key)
     return spoken if handled else None
 
 

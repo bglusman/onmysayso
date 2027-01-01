@@ -103,7 +103,7 @@ from household.questions import (
 )
 from household.questions_judge import DecisionQuestionsJudge
 from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
-from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, offer_tier, overlap_report
+from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, is_shared_room, offer_tier, overlap_report
 from household.skill_router import (
     ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_pending_offers, run_routed_skill)
 from onmysayso_client.settings import host_on_house_network
@@ -323,6 +323,8 @@ class _AssistantAdapter:
         no_voice_for: str | None = None,
         mcp: TurnMcp | None = None,
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
+        skill_settings: Mapping[str, Any] | None = None, policy: PolicyDispatcher | None = None,
+        turn_profile: str = "unknown", turn_lowered: bool = False, turn_perhaps_the_tv: bool = False, shared_room: bool = False,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
         offer_store: OfferStore | None = None, offer_key: OfferKey | None = None,
         skill_order: tuple[str, ...] = (), skill_words: Mapping[str, str] | None = None,
@@ -351,6 +353,10 @@ class _AssistantAdapter:
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
+        self.skill_settings, self.policy = skill_settings or {}, policy
+        self.core_private_reply = False
+        self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
+        self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
         self.pending_offer: tuple[str, str, Any, str] | None = None
         self.asked_rooms: tuple[str, ...] = ()
@@ -713,11 +719,37 @@ class HouseholdAgent(Agent):
             cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
         _offer_store: OfferStore | None = getattr(self.assistant, "offer_store", None)
         _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
+        _form_store: FormStore | None = getattr(self.assistant, "form_store", None)
+        _form_key: FormKey | None = getattr(self.assistant, "form_key", None)
+        _form_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
+        _form_before = _form_store.peek(_form_key) if _form_store is not None and _form_key is not None else None
+        _form_answered = False
+        _clear_form_on_exit = bool(
+            _form_before is not None
+            and _form_reg is not None
+            and any(
+                s.form is not None and s.form.name == _form_before.form_name and s.form.clear_on_other_turn
+                for s in _form_reg.all()
+            )
+        )
+
+        def _drop_stale_form() -> None:
+            if (
+                not decision.perhaps_the_tv
+                and _clear_form_on_exit
+                and not _form_answered
+                and _form_store is not None
+                and _form_key is not None
+                and _form_store.peek(_form_key) is _form_before
+            ):
+                _form_store.clear(_form_key)
+
         # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
         asked = listening_directive(command)
         if asked is not None and getattr(self.assistant, "fixed_listening", False) and not activity_on:
             if _offer_store is not None and _offer_key is not None:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
             turn_log.route["tools"] = []
             yield "I can't change that by voice here. How this device listens is set on the device itself."
             return
@@ -725,6 +757,7 @@ class HouseholdAgent(Agent):
                 and not cancel.is_set() and (game is None or not game.active())):
             if _offer_store is not None and _offer_key is not None:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
             turn_log.route["tools"] = ["set_listening_mode"]
             yield spoken_result(asked, listening.run({"mode": asked}))
             return
@@ -937,6 +970,7 @@ class HouseholdAgent(Agent):
                                     pending_route.abort()
                                 addr_verdict["ignored"] = False
                                 turn_log.route["via"], turn_log.route["tools"] = "unsure_wake", []
+                                _drop_stale_form()  # the next "no" or "yes" answers this question, not the list's
                                 yield UNSURE_WAKE_QUESTION
                                 return
                         if not keep_turn:
@@ -1153,6 +1187,11 @@ class HouseholdAgent(Agent):
                 if offer_reply is not None:
                     yield offer_reply
                     return
+                # A ringing alarm has the first claim on its own words: "cancel" must not answer a list question instead.
+                if _clear_form_on_exit and (ring_first := handle_ringing(self.assistant, command)) is not None:
+                    turn_log.route["tools"] = []
+                    yield ring_first  # the list question is dropped on the way out
+                    return
                 open_reply = run_open_form(
                     command,
                     registry=skills_reg,
@@ -1175,6 +1214,7 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if open_reply is not None:
+                    _form_answered = True
                     yield open_reply
                     return
 
@@ -1356,6 +1396,7 @@ class HouseholdAgent(Agent):
                 pending_route.abort()
             if not decision.perhaps_the_tv and _pending_before is not None and _offer_store is not None and _offer_key is not None and _offer_store.peek(_offer_key) is _pending_before:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
         # Whole-sentence bare home-control commands run after skills and the router, so other skills
         # mentioning devices are handled first.
         if not has_home and not busy and asks_home_control(command):
@@ -1576,7 +1617,9 @@ class HouseholdAgent(Agent):
         turn_log.facts = facts = TurnFacts.of(command, [
             *(home.phrases() if home is not None and HOME_TOOL in names else ()),
             *(media.phrases() if media is not None and MEDIA_TOOL in names else ()),
-            *(TIMER_WORDS if "set_timer" in names else ())],
+            *(TIMER_WORDS if "set_timer" in names else ()),
+            *(k for s in (skills_reg.all() if skills_reg is not None else ())
+              if s.name in names and s.tool is None and s.changes and s.direct_reply for k in s.kinds)],
             skills=skills_reg)
         facts.concerns, facts.now = facts.concerns or bool(about), now
         # What the core says itself when the model checks nothing. An alarm can be the house's, and "remind me" is said of anything.
@@ -1636,8 +1679,15 @@ class HouseholdAgent(Agent):
             return (name == "forget" or mcp is not None and mcp.asked is not None and name == mcp.asked.name
                     or (pend := getattr(self.assistant, "pending_offer", None)) is not None and name == pend[1])
 
+        def _direct_skill(name: str) -> Any:
+            if skills_reg is None or name in TOOL_CAP:
+                return None
+            sk = skills_reg.get(name)
+            return sk if sk is not None and sk.tool is None and sk.direct_reply else None
+
         filler_done = told_started = False
         told_changed: list[Changed] = []
+        called_direct: set[str] = set()
         llm = order.pop(0)
         step = 0
         attempt = 0
@@ -1761,7 +1811,24 @@ class HouseholdAgent(Agent):
                     yield from out_loud(held, first=not spoke)
                 break
             draft = None
-            yield from out_loud(held, first=not spoke)  # said while the tool works
+            direct_names = [c["name"] for c in calls if _direct_skill(c["name"]) is not None]
+            dup_direct = {n for n in direct_names if direct_names.count(n) > 1 or n in called_direct}
+            if dup_direct:
+                calls = [c for c in calls if c["name"] not in dup_direct]
+                refusal = Failed(
+                    "refused: skill called more than once in one turn",
+                    "I wasn't sure what you meant, so I haven't changed anything",
+                )
+                for n in sorted(dup_direct):
+                    turn_log.note_tool(n)
+                    turn_log.tool_results.append((n, {}, refusal))
+                    facts.add(n, {}, refusal)
+                if not calls:
+                    turn_log.must_hear = True
+                    yield from out_loud("I wasn't sure what you meant, so I haven't changed anything.", first=True)
+                    break
+            if not direct_names:
+                yield from out_loud(held, first=not spoke)  # said while the tool works
             if not facts.spoken and not filler_done and not turn_log.wait_line:
                 for c in calls:
                     if c["name"] in FILLERS:
@@ -1781,6 +1848,7 @@ class HouseholdAgent(Agent):
                 ],
             }
             messages.append(tool_call_message)
+            direct_outs: list[tuple[str, str]] = []
             for c in calls:
                 if cancel.is_set():
                     raise TurnCancelled("turn cancelled")
@@ -1796,6 +1864,16 @@ class HouseholdAgent(Agent):
                     out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
                 finally:
                     on_tool(False)
+                if getattr(self.assistant, "core_private_reply", False):
+                    turn_log.private_context = True
+                    turn_log.core_private_reply = True
+                    if (mp := getattr(self.memory, "mark_private", None)) is not None:
+                        mp()
+                # A call to a skill that was not offered is a refusal the model is told; an offered one's own refusal is said as it is.
+                if _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
+                        (t.get("function") or t).get("name") == c["name"] for t in tools)):
+                    called_direct.add(c["name"])
+                    direct_outs.append((c["name"], out))
                 if c["name"] == "recipe" and cursors is not None and not out.startswith(("refused", "error: unknown")):
                     cursors.drop(recipe_key)  # the model moved through a recipe itself: the route's place is out of date
                 if turn_log.wait_line and not facts.spoken and tool_call_message["content"] is None:
@@ -1815,6 +1893,20 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
+            if direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local)) and not dup_direct:
+                spoken_parts: list[str] = []
+                for _dn, dout in direct_outs:
+                    if isinstance(dout, Failed):
+                        turn_log.must_hear = True
+                        line = dout.said or Failed.said
+                        spoken_parts.append(line if line.endswith((".", "!", "?")) else f"{line}.")
+                    else:
+                        line = str(dout).strip()
+                        if line:
+                            spoken_parts.append(line)
+                if spoken_parts:
+                    yield from out_loud(" ".join(spoken_parts), first=True)
+                break
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
                     and all_answered(command, heard)):
@@ -2172,7 +2264,7 @@ class HouseholdBrain:
         if hosted_client is None and local_client is None:
             if active_routes:
                 merged = SkillRegistry(self._skills.all())
-                for route in load_builtin_routes(active_routes, target_picker=dec.target_picker):
+                for route in load_builtin_routes(active_routes, target_picker=dec.target_picker, skill_settings=cfg.skills):
                     if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
                         continue
                     if route.form is not None and route.name not in merged:
@@ -2184,7 +2276,7 @@ class HouseholdBrain:
             return
         if active_routes:
             merged = SkillRegistry(self._skills.all())
-            for route in load_builtin_routes(active_routes, target_picker=dec.target_picker):
+            for route in load_builtin_routes(active_routes, target_picker=dec.target_picker, skill_settings=cfg.skills):
                 if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
                     continue
                 if route.name not in merged:
@@ -3448,6 +3540,12 @@ class HouseholdBrain:
             no_voice_for=unknown_voice_name(voice, decision.person, {p for d in self._cfg.devices for p in (d.user, *(a.person for a in d.attested_accounts.values())) if p}) if m.voice_is_assumed(voice) else None,
             skills=self._skills,
             skill_router=self._skill_router,
+            skill_settings=self._cfg.skills,
+            policy=self._policy,
+            turn_profile=decision.profile.value,
+            turn_lowered=decision.lowered,
+            turn_perhaps_the_tv=decision.perhaps_the_tv,
+            shared_room=is_shared_room(decision),
             form_store=self._form_store,
             form_handons=self._form_handons,
             form_key=FormKey(

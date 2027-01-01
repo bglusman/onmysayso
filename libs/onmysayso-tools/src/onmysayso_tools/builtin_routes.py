@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
 from onmysayso_tools.announce_skill import ANNOUNCE_SKILL
 from onmysayso_tools.books_skill import BOOKS_SKILL
 from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
+from onmysayso_tools.list_skill import LISTS_SKILL, ListSettings, make_lists_skill, parse_list_settings
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 from onmysayso_tools.weather_skill import WEATHER_SKILL
@@ -19,6 +21,7 @@ BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "books": (BOOKS_SKILL,),
     "timers": TIMER_ROUTES,
     "lights": (LIGHTS_SKILL,),
+    "lists": (LISTS_SKILL,),
     "weather": (WEATHER_SKILL,),
     "alarms": (ALARM_SKILL,),
     "reminders": (REMINDER_SKILL,),
@@ -26,8 +29,26 @@ BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
 
 BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
 
+_SETTINGS_PARSERS: dict[str, Any] = {
+    "lists": parse_list_settings,
+}
 
-def load_builtin_routes(names: Sequence[str], *, target_picker: str = "model") -> tuple[Skill, ...]:
+
+def validate_skill_settings(raw_skills: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate known built-in skill settings; unknown skill sections stay as plain dicts."""
+    out: dict[str, Any] = {}
+    for name, value in raw_skills.items():
+        parser = _SETTINGS_PARSERS.get(name)
+        out[name] = parser(value) if parser is not None else dict(value)
+    return out
+
+
+def load_builtin_routes(
+    names: Sequence[str],
+    *,
+    target_picker: str = "model",
+    skill_settings: Mapping[str, Any] | None = None,
+) -> tuple[Skill, ...]:
     """Return all declared routes for the configured group names."""
     if target_picker not in TARGET_PICKERS:
         raise ValueError(f"unknown target_picker {target_picker!r}; expected one of {TARGET_PICKERS}")
@@ -37,6 +58,10 @@ def load_builtin_routes(names: Sequence[str], *, target_picker: str = "model") -
             raise ValueError(f"unknown decisions route group {name!r}; expected one of {BUILTIN_ROUTE_NAMES}")
         if name == "lights":
             out.append(make_lights_skill(send_targets=(target_picker == "model")))
+        elif name == "lists":
+            raw = skill_settings.get("lists") if isinstance(skill_settings, Mapping) else None
+            settings = raw if isinstance(raw, ListSettings) else parse_list_settings(raw)
+            out.append(make_lists_skill(settings=settings))
         else:
             out.extend(BUILTIN_ROUTE_GROUPS[name])
     return tuple(out)
