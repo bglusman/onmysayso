@@ -22,5 +22,4 @@ the same day.
 
 Turns follow each other: none overlap, nothing is disconnected or restarted, and there is no television, music, light or call. The voice
 program of the satellite is not in it, so "stop" means what the core does with the word, and a timer that has rung is the satellite's.
-`tests/test_household_days.py` runs a few seeds and puts a fault into the program for each rule. What the days found and nobody has
-repaired is there as an expected failure.
+`tests/test_household_days.py` runs a few seeds and puts a fault into the program for each rule.

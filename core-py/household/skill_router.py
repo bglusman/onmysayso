@@ -38,6 +38,7 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 
 from household.action_facts import TurnFacts
 from household.authority import (
+    carried_confirm_assumed,
     dispatch_skill,
     has_forecast,
     has_home_control,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from household.mcp_tools import TurnMcp
     from household.policy import TurnDecision
 
+from household.confirm import ASSUMED_GAVE_UP, assumed_refusal
 from household.llm import CancelHandle
 
 log = logging.getLogger(__name__)
@@ -787,6 +789,8 @@ def _execute_form_skill(
     extra["lowered"] = decision.lowered
     extra["guest"] = decision.guest
     extra["perhaps_the_tv"] = decision.perhaps_the_tv
+    if carried_confirm_assumed(decision, getattr(ctx.assistant, "speaker_voice", None)):
+        extra["unsure_voice"] = (assumed_refusal(no_voice_for=getattr(ctx.assistant, "no_voice_for", None)), ASSUMED_GAVE_UP)
     if is_priv:
         extra["private_offer"] = True
     if shared:

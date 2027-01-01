@@ -70,7 +70,7 @@ _CONTINUE_EXTRA = frozenset({
 # Only a plain yes confirms. A sentence that names what to clear or remove is a new command, not an answer:
 # "clear the ticked ones" said to "Clear all 3 items?" must never clear all three.
 _CONFIRM_YES_RE = re.compile(
-    r"^(?:(?:yes|yeah|yep|yup|sure)(?:\s+(?:please|do\s+it|do\s+that|go\s+ahead|clear\s+it|clear\s+the\s+list))?"
+    r"^(?:(?:yes|yeah|yep|yup|sure)(?:\s+(?:please(?:\s+do\s+(?:it|that))?|do\s+it|do\s+that|go\s+ahead|clear\s+it|clear\s+the\s+list))?"
     r"|go\s+ahead|do\s+it)(?:\s+please)?$",
     re.I,
 )

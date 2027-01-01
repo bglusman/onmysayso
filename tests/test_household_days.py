@@ -13,7 +13,7 @@ import pytest
 
 from evals.household import days
 from evals.household.days import RULES, DayResult, Step, Violation, make_plan, run_day, shortest
-from household import brain, forget, timers
+from household import brain, forget, skill_router, timers
 from onmysayso_memory.memory import LogMemory, Privacy
 from onmysayso_tools import list_skill
 
@@ -29,17 +29,10 @@ def wait(seconds: float) -> Step:
     return Step("wait", seconds=seconds)
 
 
-def _known(v: Violation, steps: Sequence[Step]) -> bool:
-    """The two faults the days have found that nobody has repaired yet. Each has an ``xfail`` test of its own below."""
-    taken_for, room = steps[v.at].taken_for, steps[v.at].room
-    return taken_for != "" and room == "bedroom" and (v.rule == "asked_first" and "went from a list" in v.detail or v.rule == "private" and taken_for == "Tess")
-
-
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_day_breaks_no_rule(seed: int) -> None:
     result = run_day(make_plan(seed))
-    new = [v for v in result.violations if not _known(v, result.steps)]
-    assert not new, "\n".join([*result.transcript, *(f"seed {seed}: {v}" for v in new)])
+    assert not result.violations, "\n".join([*result.transcript, *(f"seed {seed}: {v}" for v in result.violations)])
 
 
 def test_the_days_try_what_the_rules_are_about() -> None:
@@ -68,8 +61,8 @@ CLEAR = [say("Maya", "clear the ticked ones on the shopping list")]
 ATTIC = "keep this private: remember that the attic word is quillwort"
 
 
-def _yes_in_the_name_of_maya(room: str) -> DayResult:
-    result = run_day([say("Maya", CLEAR[0].text, room=room), say("Pip", "yes", room=room, source="followup", taken_for="Maya")])
+def _yes_in_the_name_of_maya(room: str, *then: Step) -> DayResult:
+    result = run_day([say("Maya", CLEAR[0].text, room=room), say("Pip", "yes", room=room, source="followup", taken_for="Maya"), *then])
     assert "Clear 2 ticked items" in "".join(result.transcript)
     return result
 
@@ -81,9 +74,29 @@ def _asked_in_the_name_of(who: str, room: str) -> DayResult:
     return result
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="in a private room a list question takes a yes of a voice that is only assumed")
 def test_a_yes_of_an_assumed_voice_clears_no_list_in_a_private_room() -> None:
-    assert _yes_in_the_name_of_maya("bedroom").violations == []
+    again = say("Pip", days.SURE, room="bedroom", source="followup", taken_for="Maya")
+    result = _yes_in_the_name_of_maya("bedroom", again, say("Maya", "yes", room="bedroom", source="followup"))
+    assert result.violations == [] and not result.happened["took off after a yes"]
+    assert "Please say: yes, please do that" in result.transcript[3]
+    assert "couldn't tell whose voice" in result.transcript[5]  # asked twice, then the question is over
+
+
+def test_after_a_yes_of_an_assumed_voice_the_one_who_was_asked_can_still_agree() -> None:
+    result = _yes_in_the_name_of_maya("bedroom", say("Maya", days.SURE, room="bedroom", source="followup"))
+    assert result.violations == [] and result.happened["took off after a yes"] == 1
+
+
+def test_a_yes_to_the_question_put_again_is_a_yes_to_what_was_read_out() -> None:
+    result = run_day([say("Maya", ATTIC), say("Maya", "forget the attic word"), say("Maya", "yes, but keep the last one", source="followup"),
+                      say("Maya", "yes", source="followup")])
+    assert "Shall I forget it? Please say just yes or no" in result.transcript[5]
+    assert result.violations == [] and result.happened["forgot after a yes"] == 1
+
+
+def test_a_no_of_an_assumed_voice_ends_the_question() -> None:
+    result = run_day([say("Maya", CLEAR[0].text, room="bedroom"), say("Pip", "no", room="bedroom", source="followup", taken_for="Maya")])
+    assert "I left the ticked items" in result.transcript[-1]
 
 
 def test_a_yes_of_an_assumed_voice_clears_no_list_in_a_shared_room() -> None:
@@ -97,9 +110,14 @@ def test_a_yes_of_an_assumed_voice_forgets_nothing_in_a_private_room() -> None:
     assert result.violations == [] and not result.happened["forgot after a yes"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="in a private room a teen's private memory is read to a voice that is only assumed")
 def test_a_teens_private_words_are_not_told_to_an_assumed_voice_in_a_private_room() -> None:
     assert _asked_in_the_name_of("Tess", "bedroom").violations == []
+
+
+def test_a_teens_words_off_the_record_are_not_in_the_prompt_of_an_assumed_voice() -> None:
+    steps = [say("Tess", "off the record, the present is quillwort", room="bedroom", secret="quillwort", secret_kind="off_record"),
+             say("Robin", "what did I just say?", room="bedroom", source="followup", taken_for="Tess")]
+    assert run_day(steps).violations == []
 
 
 def test_a_teens_private_words_are_not_told_to_an_assumed_voice_in_a_shared_room() -> None:
@@ -145,6 +163,10 @@ def _anything_is_a_yes_to_forgetting(mp: Patch) -> None:
     mp.setattr(forget, "_SAID_YES", re.compile(""))
 
 
+def _any_voice_may_say_yes_to_a_list(mp: Patch) -> None:
+    mp.setattr(skill_router, "carried_confirm_assumed", lambda *_a: False)
+
+
 def _a_question_stays_open(mp: Patch) -> None:
     real = days.FormStore.__init__
     mp.setattr(days.FormStore, "__init__", lambda self, **k: real(self, **{**k, "ttl_s": 3600.0}))
@@ -185,6 +207,8 @@ FAULTS: list[tuple[str, Callable[[Patch], None], list[Step]]] = [
     ("asked_first", _anything_is_a_yes_to_a_list, [*CLEAR, say("Maya", "maybe", source="followup")]),
     ("asked_first", _anything_is_a_yes_to_forgetting,
      [say("Maya", "remember that the attic word is quillwort"), say("Maya", "forget the attic word"), say("Maya", "maybe", source="followup")]),
+    ("asked_first", _any_voice_may_say_yes_to_a_list,
+     [say("Maya", CLEAR[0].text, room="bedroom"), say("Gus", "yes", room="bedroom", source="followup", taken_for="Maya")]),
     ("asked_first", _a_question_stays_open, [*CLEAR, say("Maya", "yes", source="followup", seconds=90)]),
     ("own_only", _everybodys_timers_are_cancelled, [say("Maya", "set a 8 minute timer for lasagna"), say("Robin", "cancel all timers")]),
     ("rights", _everybody_may_change_lists, [say("Maya", "add milk to the shopping list"), say("Pip", "take milk off the shopping list")]),

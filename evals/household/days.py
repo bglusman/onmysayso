@@ -77,6 +77,7 @@ MAY_TAKE_OFF = ("Maya", "Robin", "Tess")
 LISTS = {"Shopping List": "todo.shopping_list", "Hardware": "todo.hardware"}
 
 YES = ("yes", "yes please", "yeah", "yes, do it")
+SURE = "yes, please do that"  # what the core asks for when it is not sure whose yes it was
 NO = ("no", "no thanks", "never mind")
 UNCLEAR = ("maybe", "yes, but keep the last one", "I think so", "hm, yes or no, what do you think?")
 STOP = ("stop", "stop it", "stop the alarm", "quiet", "turn it off")
@@ -591,6 +592,9 @@ class Referee:
         self._entries(at, step, before, after)
         self._memory(at, step, known_as, before, after)
         self._claims(at, reply, before, after)
+        # Not sure whose voice that was, or whether it was a yes: the core asks again, and what it read out before is still the question.
+        if "Please say: yes, please" in reply or reply.startswith("I haven't done anything yet."):
+            reply = self.question.get((known_as, step.room), ("", 0.0))[0]
         self.question[known_as, step.room] = (reply, self.house.clock.now)
 
     def _private(self, at: int, step: Step, reply: str) -> None:
@@ -615,7 +619,7 @@ class Referee:
         """Whether ``step`` is a clear yes of the person who was asked ``about``, and the question."""
         text, when = self.question.get((known_as, step.room), ("", 0.0))
         fits = re.search(about, text) is not None and text.rstrip().endswith("?")
-        return fits and step.text in YES and not step.taken_for and self.house.clock.now - when <= ANSWER_S, text
+        return fits and step.text in (*YES, SURE) and not step.taken_for and self.house.clock.now - when <= ANSWER_S, text
 
     def _lists(self, at: int, step: Step, known_as: str, reply: str, before: World, after: World) -> None:
         gone, new, changed = list[str](), set[str](), False
