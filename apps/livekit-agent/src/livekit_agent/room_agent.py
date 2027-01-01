@@ -173,7 +173,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
 
 def play_in_call(core: VoiceCore, transport: LiveKitTransport, rate: int) -> None:
     """A book the core plays "here" sounds in this call."""
-    if callable(set_sink := getattr(core._brain, "set_stream_sink", None)):  # the shim brain has none
+    if callable(set_sink := getattr(getattr(core, "_brain", None), "set_stream_sink", None)):  # the shim brain has none
         set_sink(CallStream(transport, rate))
 
 
