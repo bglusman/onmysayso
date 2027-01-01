@@ -51,7 +51,9 @@ from onmysayso_tools.announce_skill import (
 from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
+from onmysayso_books.booklore import BookloreClient, BookRecord
 from onmysayso_tools.audiobookshelf import AbsClient
+from onmysayso_tools.books_skill import BOOKS_DECISION, BookPlayer, BooksFacts, BooksOutcome, BookSummary
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
@@ -285,6 +287,40 @@ class _BrainAnnounceHost:
         return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
 
 
+def _book_summary(book: BookRecord) -> BookSummary:
+    """One Booklore record for the books skill. The web reader and KOReader share one "last read" time on the server, so of two
+    places the further one is taken, as ``resolve_book_place`` does for a tie."""
+    read = [pct for pct in (book.progress.epub_percentage, book.progress.koreader_percentage) if pct is not None]
+    return BookSummary(book.book_id, book.title, book.author, last_read_at=book.latest_read_at, pct=max(read, default=0.0))
+
+
+@dataclass(frozen=True)
+class _BrainBooksHost:
+    """Thin per-turn adapter connecting ``books_skill`` to the Booklore shelf and the ``books`` policy decision."""
+
+    _shelf: BookloreClient
+    _policy: PolicyDispatcher
+    speaker_profile: str
+    speaker_guest: bool
+    speaker_child: bool
+    speaker_voice_known: bool
+    perhaps_the_tv: bool
+    private_turn: bool
+    _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
+    player: BookPlayer | None = None  # nothing reads a Booklore book aloud on a device yet
+
+    def decide(self, facts: BooksFacts) -> BooksOutcome:
+        return unwrap_decision(self._policy.decide(BOOKS_DECISION, facts))
+
+    def reading(self) -> list[BookSummary]:
+        self._on_read()
+        return [_book_summary(b) for b in self._shelf.reading()]
+
+    def find(self, query: str) -> list[BookSummary]:
+        self._on_read()
+        return [_book_summary(b) for b in self._shelf.find(query)]
+
+
 class _AssistantAdapter:
     """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools``."""
 
@@ -350,6 +386,7 @@ class _AssistantAdapter:
         self.mark_satellite = mark_satellite
         self.mark_may_leave_house = mark_may_leave_house
         self.announce_host = announce_host
+        self.books_host: _BrainBooksHost | None = None  # set by the brain when a books server is configured
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
@@ -2107,6 +2144,7 @@ class HouseholdBrain:
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
+        self._book_shelf = BookloreClient(cfg.books.url, cfg.books.user, cfg.books.password) if cfg.books is not None else None
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()
@@ -3590,6 +3628,14 @@ class HouseholdBrain:
             mark_may_leave_house=turn_may_leave_house,
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
+        if self._book_shelf is not None and not state.smoke:
+            assistant.books_host = _BrainBooksHost(
+                _shelf=self._book_shelf, _policy=self._policy,
+                speaker_profile=_policy_profile(decision), speaker_guest=decision.guest, speaker_child=decision.child,
+                speaker_voice_known=named, perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
+                _on_read=lambda: setattr(assistant, "core_private_reply", True),
+            )
+            assistant.skill_extra = {**assistant.skill_extra, "books": {"books_host": assistant.books_host}}
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
         if turn_programs is not None and self._background is not None and not guest and not decision.private_turn:

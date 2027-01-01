@@ -1,0 +1,173 @@
+"""The books skill as the core runs it: a fake Booklore behind ``HouseholdBrain``, turns over the websocket, no network."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from onmysayso_books.place import HttpResponse
+from web_client.server import create_app
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from household.brain import build_household_config
+from household.config import parse_config
+from test_gateway_ws import _sha, _text_of, _WSSession
+from test_skill_router import FakeDecisionClient, FakeLLM
+
+TITLE = "The Salt Almanac"
+OLDER = "Harbour Lights"
+
+
+class FakeBooklore:
+    """Answers login and the book list; ``down`` refuses every connection."""
+
+    def __init__(self, *, down: bool = False) -> None:
+        self.down = down
+        self.paths: list[str] = []
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> HttpResponse:
+        path = "/" + url.split("/", 3)[3]
+        self.paths.append(path)
+        if self.down:
+            raise ConnectionRefusedError("no server")
+        if path.endswith("/login"):
+            return HttpResponse(200, json.dumps({"accessToken": "a", "refreshToken": "r"}).encode())
+        return HttpResponse(200, json.dumps([
+            _book(1, OLDER, "Ada Quillfeather", "2026-01-01T10:00:00Z", web=3.0),
+            _book(2, TITLE, "C. Compass", "2026-02-01T10:00:00Z", web=12.0, koreader=27.0),
+        ]).encode())
+
+
+def _book(book_id: int, title: str, author: str, read_at: str, *, web: float, koreader: float | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": book_id, "metadata": {"title": title, "authors": [author]}, "primaryFile": {"id": book_id, "bookType": "EPUB"},
+        "lastReadTime": read_at, "epubProgress": {"cfi": "", "percentage": web},
+    }
+    if koreader is not None:
+        out["koreaderProgress"] = {"percentage": koreader}
+    return out
+
+
+def _turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shelf: FakeBooklore, turns: list[tuple[str, str]],
+    *, tool_call: tuple[str, dict[str, Any]] | None = None,
+) -> tuple[list[str], list[FakeLLM]]:
+    """``turns``: (who speaks, what is said). Returns the replies and the chat models, which only a handed-on turn reaches."""
+    monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
+    raw = {
+        "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 5.0, "time_scale": 1.0,
+        "devices": [{
+            "device_id": "matrix-gw", "token_sha256": _sha("gw-secret-token"), "user": None, "ceiling": "unknown", "gateway": True,
+            "attested_accounts": {
+                "@alice:example.org": {"person": "Alice", "ceiling": "adult"},
+                "@teo:example.org": {"person": "Teo", "ceiling": "teen"},
+                "@sam:example.org": {"person": "Sam", "ceiling": "child"},
+                "@gus:example.org": {"person": "Gus", "ceiling": "guest"},
+            },
+        }],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub-local", "private_capable": True},
+        "hosted": {"url": "http://127.0.0.1:9", "model": "stub-hosted", "prefer": True},
+        "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
+        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
+        "decisions": {"router": "gemini-decision-2", "routes": ["books"]},
+    }
+    none = FakeDecisionClient(scores={"books": 0.005, "none": 0.99})
+    cfg = build_household_config(parse_config(raw), decision_client=none)
+    brain = cfg.brain
+    assert brain is not None and brain._book_shelf is not None
+    brain._book_shelf._transport = shelf
+    local, hosted = FakeLLM(tool_call), FakeLLM(tool_call)
+    brain._local_llm, brain._hosted_llm = local, hosted  # type: ignore[assignment]
+    app = create_app(cfg)
+    replies: list[str] = []
+
+    async def case() -> None:
+        await brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("matrix-gw", "gw-secret-token", room="kitchen")
+                for n, (who, text) in enumerate(turns):
+                    account = f"@{who}:example.org"
+                    await s.send({"type": "speaker.identify", "account": account, "method": "voice", "score": 0.9})
+                    await s.recv()
+                    await s.send({"type": "turn.start", "turn_id": f"t{n}", "input": "text", "speaker": {"account": account}, "text": text})
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(case())
+    return replies, [local, hosted]
+
+
+def _asked(llms: list[FakeLLM]) -> str:
+    return json.dumps([llm.requests for llm in llms], default=str)
+
+
+def test_an_adult_is_answered_from_the_shelf_without_the_chat_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [
+        ("alice", "read me my book"),
+        ("alice", "where am I in my book"),
+        ("alice", "how much is left in this chapter"),
+        ("alice", "how much is left in the book"),
+    ])
+    assert all(not llm.requests for llm in llms), replies
+    assert replies[0] == f"You're at 27 percent of {TITLE} by C. Compass, but I can't read it aloud here yet."
+    assert replies[1] == f"You're at 27 percent of {TITLE} by C. Compass."
+    assert replies[2] == f"I can't tell how much is left in this chapter. You're at 27 percent of {TITLE}."
+    assert replies[3] == f"I can't tell how long is left in {TITLE}. You're at 27 percent of {TITLE}."
+
+
+@pytest.mark.parametrize("who", ["teo", "sam", "gus"])
+def test_nobody_but_a_grown_up_reaches_the_shelf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, who: str) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [(who, "read me my book"), (who, "where am I in my book")])
+    assert shelf.paths == []
+    assert TITLE not in " ".join(replies) and TITLE not in _asked(llms)
+
+
+def test_a_title_stop_and_go_on_are_left_to_what_can_play_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shelf = FakeBooklore()
+    said = [("teo", "read Harbour Lights"), ("alice", "read me the book Harbour Lights"), ("alice", "stop reading"),
+            ("alice", "continue reading my book")]
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, said)
+    assert shelf.paths == []
+    assert sum(len(llm.requests) for llm in llms) >= len(said), replies
+
+
+def test_what_came_off_the_shelf_is_not_sent_to_the_hosted_model_later(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, (local, hosted) = _turns(tmp_path, monkeypatch, FakeBooklore(), [
+        ("alice", "where am I in my book"),
+        ("alice", "tell me something about lighthouses"),
+    ])
+    assert TITLE in replies[0]
+    assert hosted.requests or local.requests
+    assert TITLE not in json.dumps(hosted.requests, default=str)
+
+
+def test_a_chat_model_that_asks_the_skill_is_not_handed_the_books(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, llms = _turns(tmp_path, monkeypatch, FakeBooklore(), [("alice", "what was that novel of mine again")],
+                           tool_call=("books", {"action": "where"}))
+    assert replies == [f"You're at 27 percent of {TITLE} by C. Compass."]
+    assert sum(len(llm.requests) for llm in llms) == 1  # asked once, and never shown what the skill answered
+
+
+def test_a_shelf_that_breaks_never_says_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken(FakeBooklore):
+        def __call__(self, *_: Any) -> HttpResponse:
+            raise KeyError("unexpected")
+
+    replies, _llms = _turns(tmp_path, monkeypatch, Broken(), [("alice", "read me my book")])
+    assert replies == ["I couldn't do that with your book."]
+
+
+def test_a_shelf_that_is_down_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, llms = _turns(tmp_path, monkeypatch, FakeBooklore(down=True), [("alice", "read me my book")])
+    assert replies == ["I couldn't reach your book shelf right now."]
+    assert all(not llm.requests for llm in llms)

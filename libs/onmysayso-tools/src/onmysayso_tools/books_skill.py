@@ -243,7 +243,7 @@ class BooksHost(Protocol):
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
-    player: BookPlayer
+    player: BookPlayer | None  # None: nothing here reads aloud
 
     def decide(self, facts: BooksFacts) -> BooksOutcome: ...
     def reading(self) -> list[BookSummary]: ...
@@ -340,6 +340,10 @@ def _format_minutes(minutes: float | None) -> str:
     return f"about {h_part} and {m_part}"
 
 
+def _so_far(st: ReadingStatus) -> str:
+    return f" You're at {round(st.pct)} percent of {st.title}." if st.pct > 0 else ""
+
+
 def _format_label(title: str, author: str) -> str:
     return f"{title} by {author}" if author else title
 
@@ -398,7 +402,9 @@ def _status_or_current(host: BooksHost) -> ReadingStatus | None:
 def _start_book(host: BooksHost, book: BookSummary) -> SkillResult:
     player = _get_player(host)
     if player is None:
-        return SkillResult(SkillStatus.FAILED, "Playback isn't set up here.", reason="no_player")
+        at = f"You're at {round(book.pct)} percent of " if book.pct > 0 else "Your book is "
+        return SkillResult(SkillStatus.FAILED, f"{at}{_format_label(book.title, book.author)}, but I can't read it aloud here yet.",
+                           reason="no_player")
     st = player.start(book)
     if not st.playing:
         return SkillResult(SkillStatus.FAILED, f"I couldn't start reading {_format_label(st.title, st.author)}.", reason="not_playing")
@@ -508,6 +514,8 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
         if st is None:
             return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
         ch_part = f", in {st.chapter_title}" if st.chapter_title else (f", chapter {st.chapter_index}" if st.chapter_index else "")
+        if st.pct <= 0 and not ch_part:
+            return SkillResult(SkillStatus.OK, f"You're reading {_format_label(st.title, st.author)}, but I can't tell how far you are.")
         return SkillResult(SkillStatus.OK, f"You're at {round(st.pct)} percent of {_format_label(st.title, st.author)}{ch_part}.")
 
     if action == "left_chapter":
@@ -515,12 +523,16 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
         if st is None:
             return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
         ch_name = st.chapter_title or "this chapter"
+        if st.chapter_minutes_left is None:
+            return SkillResult(SkillStatus.OK, f"I can't tell how much is left in {ch_name}.{_so_far(st)}")
         return SkillResult(SkillStatus.OK, f"There is {_format_minutes(st.chapter_minutes_left)} left in {ch_name}.")
 
     if action == "left_book":
         st = _status_or_current(host)
         if st is None:
             return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+        if st.book_minutes_left is None:
+            return SkillResult(SkillStatus.OK, f"I can't tell how long is left in {st.title}.{_so_far(st)}")
         return SkillResult(SkillStatus.OK, f"There is {_format_minutes(st.book_minutes_left)} left in {st.title}.")
 
     return SkillResult(SkillStatus.FAILED, "I didn't understand that book request.")
@@ -541,6 +553,12 @@ def _pick_candidate(text: str, raw_candidates: list[dict[str, str]]) -> dict[str
         if pat.search(c["title"]) or (c["author"] and pat.search(c["author"]))
     ]
     return hits[0] if len(hits) == 1 else None
+
+
+def _executed(res: SkillResult) -> Executed:
+    """What a dispatched book action says, kept private; a failure without words of its own never says "Done"."""
+    ok = res.status is SkillStatus.OK
+    return Executed(str(res.value or ("Done." if ok else "I couldn't do that with your book.")), changed=ok, failed=not ok, private=True)
 
 
 def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
@@ -569,7 +587,7 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
             call.store.clear(key)
             res = call.dispatch({"action": "read_title", "book_id": picked["book_id"], "query": picked["title"]})
             if isinstance(res, SkillResult):
-                return Executed(str(res.value or "Done."), changed=res.status is SkillStatus.OK, failed=res.status is not SkillStatus.OK)
+                return _executed(res)
             return Executed(str(res or "Done."))
         fresh = parse_books_command(call.text)
         if fresh is None:
@@ -581,6 +599,9 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
     intent = parse_books_command(call.text)
     if intent is None:
         return HandOn("not_a_books_command", mine=False)
+    # With nothing here to read aloud, a title, "stop" or "go on" belongs to whatever else plays (media, ebooks on a device).
+    if _get_player(host) is None and intent.action in ("read_title", "resume", "stop"):
+        return HandOn("no_book_player", mine=False)
 
     # Check policy before querying the shelf (never leak titles to unauthorized speakers).
     gate = _check_policy(host)
@@ -624,8 +645,8 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
 
     call.store.clear(key)
     if isinstance(res, SkillResult):
-        return Executed(str(res.value or "Done."), changed=res.status is SkillStatus.OK, failed=res.status is not SkillStatus.OK)
-    return Executed(str(res or "Done."))
+        return _executed(res)
+    return Executed(str(res or "Done."), private=True)
 
 
 BOOKS_FORM = Form(
@@ -680,4 +701,5 @@ BOOKS_SKILL = Skill(
     limits=(PolicyLimit(_may_read_books),),
     llm=SkillLlm.SOMETIMES,
     decision_model=True,
+    direct_reply=True,  # a chat model that asks for it gets nothing back to retell
 )

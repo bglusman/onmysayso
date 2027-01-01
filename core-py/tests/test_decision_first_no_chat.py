@@ -50,8 +50,8 @@ class PhraseCase:
 
 
 # Every ability with decision_model=True in skill_index must have at least 5 distinct everyday phrasings here.
-# The brain attaches no books_host, so the books skill cannot run in the product: these go to the chat model.
-BOOKS_NOT_CONNECTED = "books_skill_not_connected_to_the_core"
+# Nothing reads a Booklore book aloud yet, so stop, go on and go back are left to whatever else plays (#36).
+NO_BOOK_PLAYER = "nothing_reads_books_aloud_yet"
 
 PHRASE_TABLE: tuple[PhraseCase, ...] = (
     # weather (weather_query)
@@ -97,13 +97,13 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("lists", "lists", "take bread off the shopping list"),
     PhraseCase("lists", "lists", "read the shopping list"),
     # books (books)
-    PhraseCase("books", "books", "read me my book", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "continue reading my book", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "how much is left in this chapter", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "go back a bit", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "where am I in my book", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "pause my book", xfail_reason=BOOKS_NOT_CONNECTED),
-    PhraseCase("books", "books", "put my book back on", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "read me my book"),
+    PhraseCase("books", "books", "continue reading my book", xfail_reason=NO_BOOK_PLAYER),
+    PhraseCase("books", "books", "how much is left in this chapter"),
+    PhraseCase("books", "books", "go back a bit", xfail_reason=NO_BOOK_PLAYER),
+    PhraseCase("books", "books", "where am I in my book"),
+    PhraseCase("books", "books", "pause my book", xfail_reason=NO_BOOK_PLAYER),
+    PhraseCase("books", "books", "put my book back on", xfail_reason=NO_BOOK_PLAYER),
     # alarms (alarms)
     PhraseCase("alarms", "alarms", "wake me at 6:30"),
     PhraseCase("alarms", "alarms", "set an alarm for seven tomorrow"),
