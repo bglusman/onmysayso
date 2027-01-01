@@ -22,6 +22,9 @@ from websockets.exceptions import InvalidStatus
 from privacy_vectors import VECTORS
 from ws_client import CAPS, TOKENS, Conn, modes_of, open_ws, other_port_origin, text_of, types
 
+# All tests share the session server fixture and test_no_token_reaches_the_server_log stops it last.
+pytestmark = pytest.mark.xdist_group("client_protocol_server")
+
 SPEC = Path(__file__).resolve().parents[3] / "docs" / "interfaces" / "client-protocol.md"
 GUEST_MARKER = "Guest mode, I won't remember this. "
 DEVICES = ("web-alice", "web-kitchen", "web-kid")
