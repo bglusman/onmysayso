@@ -1090,7 +1090,8 @@ class CoreBrain:
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
-        self.voice_newcomer_most: str | None = None  # by what the core said when a connection was last made
+        # by what the core said when a connection was last made; until one was, nobody introduced by voice counts as more than a child
+        self.voice_newcomer_most: str | None = "child"
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None

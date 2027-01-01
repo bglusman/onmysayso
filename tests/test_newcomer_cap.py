@@ -249,6 +249,28 @@ def test_the_satellites_own_wiring_passes_the_limit_to_its_pickers(
     assert saved._picker._roles()["robin"] is Role.CHILD  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize("call", [False, True])
+def test_before_the_core_has_answered_a_newcomer_counts_as_a_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: bool,
+) -> None:
+    rig = _Rig(tmp_path)
+    asyncio.run(rig.enroll_new("Robin", ROBIN))
+    robin = ProfileStore.load(rig.profiles).introduced["robin"].account
+    people = People(rig.profiles, "campplus", {"alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0)
+    monkeypatch.setattr(people_module, "_embedder", lambda _model: _embed)
+    brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "sat", "T"), "t" * 32, room="kitchen")  # never connected
+    picker, _ = build_people_wiring(people, brain, private=False, unknown_ceiling=Tier.RESTRICTED,
+                                    default_account_fallback=call, turn_source=lambda: TurnSource.WAKE)
+
+    async def run() -> None:
+        assert await picker.pick(_pcm(ROBIN)) == robin
+        assert picker.ceiling is Tier.RESTRICTED
+        assert await picker.pick(_pcm(ALEX)) == "k-alex"
+        assert picker.ceiling is Tier.ADULT
+
+    asyncio.run(run())
+
+
 def _pcm_floats(level: float) -> np.ndarray:
     return np.frombuffer(_pcm(level), "<i2") / 32768
 
