@@ -13,7 +13,7 @@ from typing import Any, NamedTuple, Protocol
 
 from onmysayso_tools.form import Ask, Executed, Field, FieldLimits, FieldType, Form, FormContext, FormStore, FormTurnCall, FormTurnOutcome, HandOn, OpenForm, parse_duration_text
 from onmysayso_tools.spoken_words import without_stutter
-from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillResult, SkillStatus
+from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus
 from onmysayso_voice.speakerid.access import Cap
 
 ANNOUNCE_DECISION, DEFAULT_MAX_CHARS, DEFAULT_MAX_PER_MINUTE, ANNOUNCE_TTL_S, _RATE_WINDOW_S = "announce", 200, 5, 120.0, 60.0
@@ -1255,4 +1255,5 @@ ANNOUNCE_SKILL = Skill(
     form=ANNOUNCE_FORM, retry_on_miss=False,
     limits=(PolicyLimit(lambda who: _may_announce(who, own_room=True)),
             PolicyLimit(lambda who: _may_announce(who, own_room=False), "only to the room they are in")),
+    llm=SkillLlm.SOMETIMES, decision_model=True,
 )
