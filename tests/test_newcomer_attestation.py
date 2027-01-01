@@ -16,6 +16,7 @@ from typing import Any
 
 import aiohttp
 import numpy as np
+import pytest
 from household_admin.live import RealLive
 from household_admin.operations.people import people_list
 from household_admin.store import Draft
@@ -38,7 +39,7 @@ if _CORE not in sys.path:
 
 from household.brain import HouseholdBrain  # noqa: E402
 from household.config import AttestedAccount, GatewayConfig, parse_config  # noqa: E402
-from household.gateway import GatewayRegistry  # noqa: E402
+from household.gateway import GatewayRegistry, caps_for  # noqa: E402
 
 TOKEN = "SAT_TEST_TOKEN_NEWCOMER_1234"
 ALEX_ACCT = "k-alex"
@@ -583,7 +584,8 @@ def test_lower_role_drops_grant_even_below_identify_min_score() -> None:
     assert reg.view_for(ROBIN_ACCT).ceiling == "unknown"
 
 
-def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("household_kind, lights", [("adult", True), ("child", False)])
+def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path, household_kind: str, lights: bool) -> None:
     profiles = tmp_path / "voices.npz"
     _write_profiles(profiles, robin_role=Role.ADULT)
     sat_toml = (
@@ -599,7 +601,8 @@ def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path) -> No
         "state_dir": str(tmp_path / "state"),
         "llm": {"url": "http://127.0.0.1:8080", "model": "local"},
         "ha": {"url": "http://127.0.0.1:8123", "token": "tok", "dry_run": True},
-        "gateway": {"allow_voice_newcomers": True},
+        "gateway": {"allow_voice_newcomers": True, "voice_newcomer_default_kind": household_kind,
+                    "attested_adult_caps": "all"},
         "devices": [{
             "device_id": "kitchen-sat",
             "token_sha256": "a" * 64,
@@ -623,8 +626,11 @@ def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path) -> No
     ctx = type("Ctx", (), {"ws": ws, "live": live})()
     listing = people_list(ctx, {})  # type: ignore[arg-type]
     robin_row = next(p for p in listing["people"] if p["name"] == "Robin")
+    assert (robin_row["role"], robin_row["roles"], [w["role"] for w in robin_row["where"]]) == (household_kind, [household_kind], [household_kind])
+    assert (robin_row["most"], robin_row["limited_from"]) == (household_kind, "" if household_kind == "adult" else "adult")
     rights = {r["right"]: r for r in robin_row["rights"]}
-    assert rights["DEVICE_CONTROL"]["allowed"] is True and rights["DEVICE_CONTROL"]["answer"] == "yes"
+    assert rights["DEVICE_CONTROL"]["setting"] is (Cap.DEVICE_CONTROL in caps_for("all", household_kind))
+    assert rights["DEVICE_CONTROL"]["allowed"] is lights
     for high in ("LOCKS", "PURCHASES", "READ_PRIVATE_MEMORY", "HOSTED_AUDIO"):
         assert rights[high]["allowed"] is False and rights[high]["answer"] == "no"
     js_text = Path("apps/household-admin/src/household_admin/static/screens/people.js").read_text(encoding="utf-8")
@@ -1019,3 +1025,61 @@ def test_people_children_caps_attested_role_and_set_voice_kind(tmp_path: Path) -
     assert ProfileStore.load(profiles).roles["robin"] is Role.ADULT
     live.set_voice_kind("kitchen-sat", "robin", "child")
     assert ProfileStore.load(profiles).roles["robin"] is Role.CHILD
+
+
+@pytest.mark.parametrize(
+    "household_kind, saved, counts_as",
+    [("child", Role.ADULT, "child"), ("teen", Role.ADULT, "teen"), ("adult", Role.CHILD, "child"), ("adult", Role.ADULT, "adult")],
+)
+def test_the_household_newcomer_kind_takes_effect_and_the_more_protective_wins(
+    tmp_path: Path, household_kind: str, saved: Role, counts_as: str,
+) -> None:
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, robin_role=saved)
+    core, devices, _ = _make_core(tmp_path, gateway_overrides={"voice_newcomer_default_kind": household_kind})
+    core._local_llm = _LightLLM()  # type: ignore[assignment]
+    core._hosted_llm = None
+    cb, picker, sess = _build_satellite_brain(tmp_path, core, devices, profiles)
+
+    async def run() -> None:
+        try:
+            acct = await picker.pick(b"")
+            access = access_for(picker.ceiling, None)
+            access = type(access)(**{**access.__dict__, "person": acct})
+            await cb.reply("Turn on the office light", [], access, check=TurnCheck(pcm=b"", score=0.92, mixed=False),
+                           known_by=picker.known_by, turn_source="wake")
+            sent = [f for f in sess.sockets[0].sent_frames if f.get("type") == "speaker.identify"]
+            assert [f["introduced_role"] for f in sent] == [saved.value]  # the satellite says what it saved
+            state = next(iter(core._sessions.values()))
+            assert state.gateway is not None
+            view = state.gateway.view_for(ROBIN_ACCT)
+            assert view.ceiling == counts_as
+            assert view.caps == caps_for("all_but_high_harm", counts_as) & ~HIGH_HARM
+        finally:
+            await cb.close()
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("household_kind, role, saved", [("child", "adult", False), ("teen", "adult", False), ("teen", "child", True), ("adult", "adult", True)])
+def test_the_admin_refuses_to_save_a_kind_the_household_setting_would_not_give(
+    tmp_path: Path, household_kind: str, role: str, saved: bool,
+) -> None:
+    from household_admin.operations.people import set_voice_kind
+    from household_admin.store import Refused
+
+    cfg = parse_config({"version": 1, "state_dir": str(tmp_path / "state"), "llm": {"url": "http://127.0.0.1:8080", "model": "local"},
+                        "ha": {"url": "http://127.0.0.1:8123", "token": "tok", "dry_run": True},
+                        "devices": [], "gateway": {"voice_newcomer_default_kind": household_kind}})
+    calls: list[tuple[str, str, str]] = []
+    draft = Draft(household={"devices": [{"device_id": "kitchen-sat"}]}, satellites={"kitchen-sat": ""}, labels={"satellites": {"kitchen-sat": {"name": "Kitchen"}}})
+    ws = SimpleNamespace(current=lambda: SimpleNamespace(draft=draft), config=lambda: cfg, note_change=lambda *a, **k: None)
+    ctx = SimpleNamespace(ws=ws, live=SimpleNamespace(set_voice_kind=lambda *a: calls.append(a)), caller=SimpleNamespace(name="owner"))
+    args = {"satellite": "kitchen-sat", "voice": "robin", "role": role}
+    if saved:
+        set_voice_kind(ctx, args)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(Refused, match=f"count as {household_kind} at most"):
+            set_voice_kind(ctx, args)  # type: ignore[arg-type]
+    assert calls == ([("kitchen-sat", "robin", role)] if saved else [])

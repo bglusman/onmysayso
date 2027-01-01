@@ -183,7 +183,8 @@ client                                   server
   `gateway.allow_voice_newcomers = true`, only for a `voice-<name>-<hex>` account that does not collide with any
   configured account, person, or device, and never for a configured account's name (`speaker.state{unknown,identify_refused}`).
   The server grants no more than the household's settings grant that role (never high-harm capabilities), and takes
-  `teen` and `child` limits from policy. A `voice-<name>-<hex>` account sent without `introduced_role` stays
+  `teen` and `child` limits from policy. `gateway.voice_newcomer_default_kind` is the most an attestation can give:
+  the more protective of it and `introduced_role` applies. A `voice-<name>-<hex>` account sent without `introduced_role` stays
   `unknown`. A later `speaker.identify` on the same open connection with a lower `introduced_role` or without it
   drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted). Every
   `speaker.identify` is answered with `speaker.state`.

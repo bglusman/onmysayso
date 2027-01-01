@@ -37,14 +37,17 @@ export function request(r, { small = false } = {}) {
       : button("This was wrong", () => markWrong(r), { kind: "quiet", key: `wrong ${r.id}`, about: r.heard })));
 }
 
-export function view(data, { go }) {
+export const heard = (data) => (data.requests.length === 1 ? "1 request shown." : data.requests.length ? `${data.requests.length} requests shown.` : "Nothing found.");
+
+export function view(data, { narrow: to }) {
   const at = asked();
   const search = input({ type: "search", value: at.search || "", placeholder: "lights, Theo, pancakes …" });
-  const who = select([["", "Everybody"], ...data.people.map((p) => [p, p])], at.person || "");
-  const place = select([["", "Everywhere"], ...data.satellites], at.satellite || "");
+  const who = select([["", "Everybody"], ...data.people.map((p) => [p, p])], at.person || "", { "data-key": "who" });
+  const place = select([["", "Everywhere"], ...data.satellites], at.satellite || "", { "data-key": "where" });
   const look = (more = {}) => {
     const all = Object.entries({ search: search.value.trim(), person: who.value, satellite: place.value, wrong: at.wrong || "", ...more }).filter(([, v]) => v);
-    go(`/activity${all.length ? `?${new URLSearchParams(all)}` : ""}`);
+    search.form.removeAttribute("data-dirty"); // what is chosen is in the address now: the new form shows it
+    to(`/activity${all.length ? `?${new URLSearchParams(all)}` : ""}`);
   };
   who.onchange = () => look();
   place.onchange = () => look();
