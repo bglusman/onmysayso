@@ -27,6 +27,11 @@ from typing import Any
 
 import pytest
 
+# No test gets a real key. With a hosted model's key in the shell, brains built by tests sent their made-up sentences to
+# that service, on the owner's account, and answered differently. Done at import, before any test or library reads it.
+for _name in [n for n in os.environ if n.endswith("_API_KEY") or n in ("HA_TOKEN", "HASS_TOKEN")]:
+    del os.environ[_name]
+
 # Session fixtures that intentionally change state for the whole suite (never add a leak that can be repaired).
 # Key: "<repo-relative fixture file>::<fixture name>" -> (categories allowed to persist, reason).
 SESSION_FIXTURE_ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
