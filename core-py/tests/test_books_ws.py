@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from onmysayso_books.place import HttpResponse
+from onmysayso_voice.speakerid.access import Cap
 from web_client.server import create_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,9 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import build_household_config
 from household.config import parse_config
+from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
 from test_gateway_ws import _sha, _text_of, _WSSession
 from test_skill_router import FakeDecisionClient, FakeLLM
 
+MATCHED = {"how": "voice"}
+UNMATCHED = {"how": "none", "why": "not_alike"}
 TITLE = "The Salt Almanac"
 OLDER = "Harbour Lights"
 
@@ -27,8 +31,8 @@ OLDER = "Harbour Lights"
 class FakeBooklore:
     """Answers login and the book list; ``down`` refuses every connection."""
 
-    def __init__(self, *, down: bool = False) -> None:
-        self.down = down
+    def __init__(self, *, down: bool = False, empty: bool = False) -> None:
+        self.down, self.empty = down, empty
         self.paths: list[str] = []
 
     def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> HttpResponse:
@@ -38,7 +42,7 @@ class FakeBooklore:
             raise ConnectionRefusedError("no server")
         if path.endswith("/login"):
             return HttpResponse(200, json.dumps({"accessToken": "a", "refreshToken": "r"}).encode())
-        return HttpResponse(200, json.dumps([
+        return HttpResponse(200, json.dumps([] if self.empty else [
             _book(1, OLDER, "Ada Quillfeather", "2026-01-01T10:00:00Z", web=3.0),
             _book(2, TITLE, "C. Compass", "2026-02-01T10:00:00Z", web=12.0, koreader=27.0),
         ]).encode())
@@ -54,12 +58,29 @@ def _book(book_id: int, title: str, author: str, read_at: str, *, web: float, ko
     return out
 
 
+class _Calls(FakeLLM):
+    """A model that answers its first request with several tool calls at once."""
+
+    def __init__(self, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **_: Any) -> Any:
+        self.requests.append({"messages": list(messages), "tools": []})
+        if any(m.get("role") == "tool" for m in messages):
+            yield ("text", "Anything else?")
+            return
+        yield ("calls", [{"id": f"c{n}", "name": name, "args": dict(args)} for n, (name, args) in enumerate(self.calls)])
+
+
 def _turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shelf: FakeBooklore, turns: list[tuple[str, str]],
-    *, tool_call: tuple[str, dict[str, Any]] | None = None,
+    *, tool_call: tuple[str, dict[str, Any]] | None = None, tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
+    voice: dict[str, str] = MATCHED, audiobooks: bool = False, playing: bool = False,
 ) -> tuple[list[str], list[FakeLLM]]:
     """``turns``: (who speaks, what is said). Returns the replies and the chat models, which only a handed-on turn reaches."""
     monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
+    monkeypatch.setenv("ABS_TEST_TOKEN", "stub-abs-value")
     raw = {
         "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 5.0, "time_scale": 1.0,
         "devices": [{
@@ -77,12 +98,20 @@ def _turns(
         "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
         "decisions": {"router": "gemini-decision-2", "routes": ["books"]},
     }
+    if audiobooks:
+        raw["media"] = {"speakers": {"kitchen": "media_player.kitchen"}, "default_room": "kitchen",
+                        "audiobookshelf": {"enabled": True, "url": "http://127.0.0.1:9", "token_env": "ABS_TEST_TOKEN"}}
     none = FakeDecisionClient(scores={"books": 0.005, "none": 0.99})
-    cfg = build_household_config(parse_config(raw), decision_client=none)
+    twice = Skill(name="twice", description="A skill whose answer is said as it is.", examples=("twice",), read_args=lambda _t: None,
+                  run=lambda _a, _c: SkillResult(SkillStatus.OK, "Twice."), speak=lambda r: str(r.value), cap=Cap.LOCAL_ANSWER,
+                  direct_reply=True, changes=False, egress=False, allow_private=True, allow_guest=True, allow_child=True)
+    cfg = build_household_config(parse_config(raw), decision_client=none, skills=SkillRegistry([twice]))
     brain = cfg.brain
     assert brain is not None and brain._book_shelf is not None
     brain._book_shelf._transport = shelf
-    local, hosted = FakeLLM(tool_call), FakeLLM(tool_call)
+    if playing:
+        monkeypatch.setattr(brain._places["home"].quieter, "asked_here", lambda _room, said, **_k: {"action": "stop"} if said == "stop" else None)
+    local, hosted = (_Calls(tool_calls), _Calls(tool_calls)) if tool_calls else (FakeLLM(tool_call), FakeLLM(tool_call))
     brain._local_llm, brain._hosted_llm = local, hosted  # type: ignore[assignment]
     app = create_app(cfg)
     replies: list[str] = []
@@ -96,7 +125,7 @@ def _turns(
                     account = f"@{who}:example.org"
                     await s.send({"type": "speaker.identify", "account": account, "method": "voice", "score": 0.9})
                     await s.recv()
-                    await s.send({"type": "turn.start", "turn_id": f"t{n}", "input": "text", "speaker": {"account": account}, "text": text})
+                    await s.send({"type": "turn.start", "turn_id": f"t{n}", "input": "text", "speaker": {"account": account, "voice": voice}, "text": text})
                     replies.append(_text_of(await s.until("reply.done")))
         finally:
             await brain.shutdown()
@@ -156,6 +185,61 @@ def test_a_chat_model_that_asks_the_skill_is_not_handed_the_books(tmp_path: Path
                            tool_call=("books", {"action": "where"}))
     assert replies == [f"You're at 27 percent of {TITLE} by C. Compass."]
     assert sum(len(llm.requests) for llm in llms) == 1  # asked once, and never shown what the skill answered
+
+
+@pytest.mark.parametrize("said", ["go back a bit", "go back 30 seconds", "where am i", "where did i leave off"])
+def test_an_unmatched_voice_is_not_told_about_books_it_did_not_mean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [("alice", said)], voice=UNMATCHED)
+    assert "book" not in replies[0].lower().replace(said, ""), replies
+    assert shelf.paths == [] and any(llm.requests for llm in llms)
+
+
+def test_an_unmatched_voice_that_names_the_book_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shelf = FakeBooklore()
+    replies, _llms = _turns(tmp_path, monkeypatch, shelf, [("alice", "where am i in my book")], voice=UNMATCHED)
+    assert "don't recognize your voice" in replies[0] and shelf.paths == []
+
+
+@pytest.mark.parametrize("said", ["read me my book", "start my book", "open my book", "what chapter am i on",
+                                  "how much is left in this chapter"])
+def test_with_audiobooks_words_that_could_mean_one_are_left_to_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [("alice", said)], audiobooks=True)
+    assert shelf.paths == [] and any(llm.requests for llm in llms), replies
+
+
+def test_with_audiobooks_a_book_place_is_answered_only_when_nothing_plays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, llms = _turns(tmp_path, monkeypatch, FakeBooklore(), [("alice", "where am I in my book")], audiobooks=True)
+    assert replies == [f"You're at 27 percent of {TITLE} by C. Compass."] and not any(llm.requests for llm in llms)
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path / "b", monkeypatch, shelf, [("alice", "where am I in my book")], audiobooks=True, playing=True)
+    assert shelf.paths == [] and any(llm.requests for llm in llms), replies
+
+
+@pytest.mark.parametrize("said", ["read me my book", "where am I in my book", "how much is left in the book"])
+def test_an_empty_shelf_is_handed_on_and_not_claimed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str) -> None:
+    replies, llms = _turns(tmp_path, monkeypatch, FakeBooklore(empty=True), [("alice", said)])
+    assert "don't have a book" not in replies[0] and any(llm.requests for llm in llms), replies
+
+
+@pytest.mark.parametrize(("action", "audiobooks"), [("stop", False), ("resume", False), ("rewind", False), ("read_title", False),
+                                                    ("read_current", True)])
+def test_a_model_that_picks_books_for_playback_is_told_and_the_person_is_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, audiobooks: bool,
+) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [("alice", "hush that story now")],
+                           tool_call=("books", {"action": action}), audiobooks=audiobooks)
+    assert "Use the media tool" in replies[0] and "Playback isn't set up" not in replies[0], replies
+    assert shelf.paths == []
+
+
+def test_a_duplicate_call_beside_the_books_does_not_send_them_to_the_hosted_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, (local, hosted) = _turns(tmp_path, monkeypatch, FakeBooklore(), [("alice", "what was that novel of mine again")],
+                                      tool_calls=[("books", {"action": "where"}), ("twice", {}), ("twice", {})])
+    assert len(hosted.requests) == 1 and not local.requests
+    assert TITLE in replies[0] and "left it" in replies[0]
 
 
 def test_a_shelf_that_breaks_never_says_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

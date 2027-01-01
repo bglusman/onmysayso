@@ -245,6 +245,9 @@ class BooksHost(Protocol):
     private_turn: bool
     player: BookPlayer | None  # None: nothing here reads aloud
 
+    other_playback: bool  # audiobooks or ebooks can be played by other means
+
+    def playing_here(self) -> bool: ...
     def decide(self, facts: BooksFacts) -> BooksOutcome: ...
     def reading(self) -> list[BookSummary]: ...
     def find(self, query: str) -> list[BookSummary]: ...
@@ -322,6 +325,23 @@ def parse_books_command(text: str) -> BooksIntent | None:
             return None
         return BooksIntent("read_title", query=title, explicit=False)
     return None
+
+
+def left_to_other_playback(action: str, host: BooksHost) -> bool:
+    """With nothing here to read aloud, whether ``action`` is for whatever else plays: media, or ebooks on a device."""
+    if _get_player(host) is not None:
+        return False
+    return action in ("read_title", "resume", "stop", "rewind") or (action == "read_current" and host.other_playback)
+
+
+def _for_something_else(intent: BooksIntent, text: str, host: BooksHost) -> bool:
+    """The same for spoken words, which also say whether a book of the shelf is meant at all."""
+    if _get_player(host) is not None:
+        return False
+    if left_to_other_playback(intent.action, host) or (intent.action == "where" and not intent.explicit):
+        return True
+    # Beside audiobooks, "what chapter am I on" may be about one of those: only "... book" with nothing playing is the shelf's.
+    return host.other_playback and (re.search(r"\bbook\b", text, re.I) is None or host.playing_here())
 
 
 def _format_minutes(minutes: float | None) -> str:
@@ -449,7 +469,7 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     if action == "read_current":
         reading = host.reading()
         if not reading:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book in progress right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book in progress right now.", reason="no_book")
         return _start_book(host, reading[0])
 
     if action == "read_title":
@@ -512,7 +532,7 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     if action == "where":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
         ch_part = f", in {st.chapter_title}" if st.chapter_title else (f", chapter {st.chapter_index}" if st.chapter_index else "")
         if st.pct <= 0 and not ch_part:
             return SkillResult(SkillStatus.OK, f"You're reading {_format_label(st.title, st.author)}, but I can't tell how far you are.")
@@ -521,7 +541,7 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     if action == "left_chapter":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
         ch_name = st.chapter_title or "this chapter"
         if st.chapter_minutes_left is None:
             return SkillResult(SkillStatus.OK, f"I can't tell how much is left in {ch_name}.{_so_far(st)}")
@@ -530,7 +550,7 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     if action == "left_book":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
         if st.book_minutes_left is None:
             return SkillResult(SkillStatus.OK, f"I can't tell how long is left in {st.title}.{_so_far(st)}")
         return SkillResult(SkillStatus.OK, f"There is {_format_minutes(st.book_minutes_left)} left in {st.title}.")
@@ -599,9 +619,9 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
     intent = parse_books_command(call.text)
     if intent is None:
         return HandOn("not_a_books_command", mine=False)
-    # With nothing here to read aloud, a title, "stop" or "go on" belongs to whatever else plays (media, ebooks on a device).
-    if _get_player(host) is None and intent.action in ("read_title", "resume", "stop"):
-        return HandOn("no_book_player", mine=False)
+    # Before the policy: what is not about the shelf must not be answered with "I can't open the owner's books".
+    if _for_something_else(intent, call.text, host):
+        return HandOn("not_for_the_shelf", mine=False)
 
     # Check policy before querying the shelf (never leak titles to unauthorized speakers).
     gate = _check_policy(host)
@@ -644,6 +664,8 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
         res = call.dispatch({"action": intent.action, "query": intent.query, "seconds": intent.seconds})
 
     call.store.clear(key)
+    if isinstance(res, SkillResult) and res.reason == "no_book" and _get_player(host) is None:
+        return HandOn("no_book_in_progress", mine=False)  # nothing to say about it: not claimed
     if isinstance(res, SkillResult):
         return _executed(res)
     return Executed(str(res or "Done."), private=True)

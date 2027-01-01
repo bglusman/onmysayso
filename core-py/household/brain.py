@@ -53,7 +53,7 @@ from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaCl
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_books.booklore import BookloreClient, BookRecord
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.books_skill import BOOKS_DECISION, BookPlayer, BooksFacts, BooksOutcome, BookSummary
+from onmysayso_tools.books_skill import BOOKS_DECISION, BookPlayer, BooksFacts, BooksOutcome, BookSummary, left_to_other_playback
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
@@ -307,18 +307,26 @@ class _BrainBooksHost:
     perhaps_the_tv: bool
     private_turn: bool
     _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
+    other_playback: bool  # audiobooks or ebooks can be played by other means
+    _playing_here: Callable[[], bool]
     player: BookPlayer | None = None  # nothing reads a Booklore book aloud on a device yet
 
     def decide(self, facts: BooksFacts) -> BooksOutcome:
         return unwrap_decision(self._policy.decide(BOOKS_DECISION, facts))
 
+    def playing_here(self) -> bool:
+        return self._playing_here()
+
     def reading(self) -> list[BookSummary]:
-        self._on_read()
-        return [_book_summary(b) for b in self._shelf.reading()]
+        return self._read(self._shelf.reading())
 
     def find(self, query: str) -> list[BookSummary]:
-        self._on_read()
-        return [_book_summary(b) for b in self._shelf.find(query)]
+        return self._read(self._shelf.find(query))
+
+    def _read(self, books: list[BookRecord]) -> list[BookSummary]:
+        if books:
+            self._on_read()
+        return [_book_summary(b) for b in books]
 
 
 class _AssistantAdapter:
@@ -1897,8 +1905,12 @@ class HouseholdAgent(Agent):
                     yield from out_loud(". " if tail.isalnum() else " ", first=False)
                 turn_log.running = (c["name"], c["args"])  # before it is said to run: how long to wait depends on it
                 on_tool(True)
+                # A model's "stop" or "go on" sent to the books skill, which nothing here can do: it is told, and nobody else.
+                books_host = getattr(self.assistant, "books_host", None) if c["name"] == "books" else None
+                elsewhere = books_host is not None and left_to_other_playback(str(c["args"].get("action") or ""), books_host)
                 try:
-                    out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
+                    out = (Looked("The books skill cannot do that here. Use the media tool for whatever plays.") if elsewhere
+                           else dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid))
                 finally:
                     on_tool(False)
                 if getattr(self.assistant, "core_private_reply", False):
@@ -1907,7 +1919,7 @@ class HouseholdAgent(Agent):
                     if (mp := getattr(self.memory, "mark_private", None)) is not None:
                         mp()
                 # A call to a skill that was not offered is a refusal the model is told; an offered one's own refusal is said as it is.
-                if _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
+                if not elsewhere and _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
                         (t.get("function") or t).get("name") == c["name"] for t in tools)):
                     called_direct.add(c["name"])
                     direct_outs.append((c["name"], out))
@@ -1930,7 +1942,9 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
-            if direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local)) and not dup_direct:
+            # What is private is never retold to a hosted model, also when a call of the same answer was refused as a duplicate.
+            private_hosted = turn_log.core_private_reply and not viewer.local
+            if direct_outs and (private_hosted or (len(direct_outs) == len(calls) and not dup_direct)):
                 spoken_parts: list[str] = []
                 for _dn, dout in direct_outs:
                     if isinstance(dout, Failed):
@@ -1941,6 +1955,9 @@ class HouseholdAgent(Agent):
                         line = str(dout).strip()
                         if line:
                             spoken_parts.append(line)
+                if dup_direct:
+                    turn_log.must_hear = True
+                    spoken_parts.append("I wasn't sure what you meant by the rest, so I left it.")
                 if spoken_parts:
                     yield from out_loud(" ".join(spoken_parts), first=True)
                 break
@@ -3629,11 +3646,14 @@ class HouseholdBrain:
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
         if self._book_shelf is not None and not state.smoke:
+            media, here = place.media, place.quieter
             assistant.books_host = _BrainBooksHost(
                 _shelf=self._book_shelf, _policy=self._policy,
                 speaker_profile=_policy_profile(decision), speaker_guest=decision.guest, speaker_child=decision.child,
                 speaker_voice_known=named, perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
                 _on_read=lambda: setattr(assistant, "core_private_reply", True),
+                other_playback=media is not None and ((media.config.audiobooks and media.abs is not None) or media.ebooks is not None),
+                _playing_here=lambda: here is not None and here.asked_here(asking_room, "stop", device_id=device.device_id) is not None,
             )
             assistant.skill_extra = {**assistant.skill_extra, "books": {"books_host": assistant.books_host}}
         if turn_programs is not None and self._background is not None:
