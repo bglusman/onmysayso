@@ -164,6 +164,10 @@ client                                   server
 ```
 
 ```json c2s
+{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.85,"method":"voice","introduced_role":"adult"}
+```
+
+```json c2s
 {"type":"speaker.check","turn_id":"t-0003","account":"@alice:example.org","score":0.12,"mixed":false}
 ```
 
@@ -174,7 +178,18 @@ client                                   server
 - Only valid on a device configured as `gateway: true` on the server (a loopback peer or an encrypted connection, no `Origin` header). On a
   non-gateway device they get `error{bad_message}` like any unknown message type.
 - `speaker.identify`: primary per-connection identification for `account` (1-128 chars, matched exactly against
-  lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`).
+  lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`), and optional
+  `introduced_role` (`adult | teen | child`). `introduced_role` is accepted only on a gateway connection with
+  `gateway.allow_voice_newcomers = true`, only for a `voice-<name>-<hex>` account that does not collide with any
+  configured account, person, or device, and never for a configured account's name (`speaker.state{unknown,identify_refused}`).
+  The server grants no more than the household's settings grant that role (never high-harm capabilities), and takes
+  `teen` and `child` limits from policy. A `voice-<name>-<hex>` account sent without `introduced_role` stays
+  `unknown`. A later `speaker.identify` on the same open connection with a lower `introduced_role` or without it
+  drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted), and returns
+  `speaker.state` when the grant changed.
+- Conformance: a non-gateway device sending `speaker.identify` (with or without `introduced_role`) gets
+  `error{bad_message}` without closing; a gateway device sending `introduced_role` for a configured account gets
+  `speaker.state{unknown,identify_refused}`.
 - `speaker.check`: late or mid-turn per-turn check for `turn_id` (must be one of the last 32 turns on this
   connection, else non-fatal `error{bad_message}` and no state change). Replaces any inline check for that turn.
 - `speaker.remove`: requires an identified adult household member on the same connection (a voice-introduced adult only

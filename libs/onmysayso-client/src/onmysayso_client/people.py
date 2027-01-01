@@ -271,6 +271,7 @@ def build_people_wiring(
     """
     from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, RecordingPicker, TurnSource
 
+    core_brain = brain
     if picker is None:
         if can_introduce(people):
             picker = brain = introductions(people, brain, clock=clock, channel=channel, reserved_names=reserved_names)
@@ -286,6 +287,8 @@ def build_people_wiring(
             playback_mode=playback_mode,
             turn_source=turn_source or (lambda: TurnSource.FOLLOWUP),
         )
+    if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
+        set_source(picker.introduced_role_for)
     return picker, brain
 
 

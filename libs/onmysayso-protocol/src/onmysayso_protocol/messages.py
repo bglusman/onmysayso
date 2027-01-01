@@ -33,6 +33,7 @@ DONE_REASONS = ("complete", "cancelled", "error")
 AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
 SPEAKER_METHODS = ("account", "voice", "both")
+SPEAKER_ROLES = ("adult", "teen", "child")
 SPEAKER_STATES = ("identified", "unknown")
 LISTENING_MODES = ("wake_word", "always")
 TURN_SOURCES = ("wake", "followup")
@@ -401,6 +402,7 @@ class SpeakerIdentify:
     account: str
     method: str
     score: float | None = None
+    introduced_role: str | None = None
     type: str = "speaker.identify"
 
 
@@ -665,7 +667,8 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
     "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),
-                                           "method": _enum("method", SPEAKER_METHODS)}),
+                                           "method": _enum("method", SPEAKER_METHODS),
+                                           "introduced_role": _opt(_enum("introduced_role", SPEAKER_ROLES))}),
     "speaker.check": (SpeakerCheck, {"turn_id": _ident_check("turn_id"), "account": _account,
                                      "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
     "speaker.remove": (SpeakerRemove, {"account": _account}),

@@ -237,6 +237,16 @@ def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, acc
                                              saved=known.saved, alike=is_alike))
 
 
+def _introduced_role_for(introduced: Mapping[str, str], roles: Mapping[str, Role], account: str) -> str | None:
+    """Role string from the voice file for a voice-introduced ``account`` (never a configured account), else ``None``."""
+    acct = account.strip().lower()
+    for name, intro_acct in introduced.items():
+        if intro_acct.strip().lower() == acct:
+            role = roles.get(name)
+            return role.value if role is not None else None
+    return None
+
+
 class CeilingPicker:
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
@@ -293,6 +303,10 @@ class CeilingPicker:
         """True when ``account`` belongs to a persisted voice-introduced person (never a configured account)."""
         acct = account.strip().lower()
         return any(a.strip().lower() == acct for a in self._introduced.values())
+
+    def introduced_role_for(self, account: str) -> str | None:
+        """Role attested by the local voice file for a voice-introduced ``account``, or ``None``."""
+        return _introduced_role_for(self._introduced, self._roles, account)
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
         """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
@@ -405,6 +419,10 @@ class CallAccountPicker:
     def roles(self) -> dict[str, Role]:
         roles, _, _ = self._load_store()
         return roles
+
+    def introduced_role_for(self, account: str) -> str | None:
+        """Role attested by the local voice file for a voice-introduced ``account``, or ``None``."""
+        return _introduced_role_for(self._introduced, self._roles, account)
 
     def _sounds_like_account(self, inner: Any, known: KnownBy | None, account: str) -> bool:
         """Whether this utterance sounds like ``account`` (this turn's voice, or a session still sounding alike)."""

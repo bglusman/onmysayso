@@ -136,7 +136,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         grant = cfg.gateway.attested_adult_caps
         setting_caps = caps_for(grant, role) & ~HIGH_HARM
         # Evaluate effective rights through the core's policy path (including household scripts).
-        # Unattributed dynamic voice accounts stay restricted ("unknown") on the core.
+        # The satellite attests the voice-introduced person's saved role; high-harm rights are never granted.
         said: dict[str, dict[str, str]] = {}
         for v_entry in info["voices"]:
             dev_id = v_entry["satellite"]
@@ -146,9 +146,8 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             if dev is not None and dev.gateway and not cfg.gateway.allow_voice_newcomers:
                 said[dev_id] = allowed(cfg, rules, None)
             elif dev is not None and dev.gateway:
-                eff_caps = caps_for(grant, "unknown") & ~HIGH_HARM
-                limit = "restricted" if stored_role == "child" else "teen" if stored_role == "teen" else None
-                sp = Speaker(display, dev_id, "unknown", eff_caps, display.lower(), limit=limit, known=True)
+                eff_caps = caps_for(grant, stored_role) & ~HIGH_HARM
+                sp = Speaker(display, dev_id, stored_role, eff_caps, display.lower(), limit=None, known=True)
                 said[dev_id] = allowed(cfg, rules, sp)
             else:
                 said[dev_id] = allowed(cfg, rules, None)

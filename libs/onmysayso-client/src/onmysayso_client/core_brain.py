@@ -145,6 +145,7 @@ class _CoreClient:
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
         satellite_kind: str | None = None,
+        role_for: Callable[[], str | None] | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._version = version if version is not None else read_version()
@@ -185,6 +186,8 @@ class _CoreClient:
         self._last_turn_id: str | None = None
         self._demoted = False
         self._identified = False
+        self._role_for = role_for
+        self._sent_introduced_role: str | None = None
         self._listening_frame: tuple[str, str] | None = None  # (turn_id, mode) from a ``listening.mode`` frame
         self.listening_request: str | None = None  # set once a turn completes; taken by ``CoreBrain.take_listening_mode``
         self._limit: str | None = "restricted"  # until a turn says otherwise
@@ -243,6 +246,7 @@ class _CoreClient:
     async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
         await self.close()
         self._identified = False
+        self._sent_introduced_role = None
         self.last_flags = (False, False)
         self._done_flags = (False, False)
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
@@ -339,20 +343,28 @@ class _CoreClient:
 
         self._ws = ws
         self._reader_task = asyncio.create_task(self._reader(ws))
+        role = self._role_for() if self._role_for is not None else None
         if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
-            ok = await self._identify(score=check.score, method="voice", timeout_s=timeout_s)
+            ok = await self._identify(score=check.score, method="voice", timeout_s=timeout_s, introduced_role=role)
         else:
-            ok = await self._identify(score=None, method="account", timeout_s=timeout_s)
+            ok = await self._identify(score=None, method="account", timeout_s=timeout_s, introduced_role=role)
         if not ok:
             await self.close()
             raise _CoreNotIdentifiedError("speaker.identify refused")
 
-    async def _identify(self, *, score: float | None, method: str, timeout_s: float) -> bool:
+    async def _identify(
+        self,
+        *,
+        score: float | None,
+        method: str,
+        timeout_s: float,
+        introduced_role: str | None = None,
+    ) -> bool:
         ws = self._ws
         if ws is None or ws.closed:
             raise _CoreConnectionError("socket not open for identify")
         self._drain_state_q()
-        frame = m.SpeakerIdentify(account=self._account, score=score, method=method)
+        frame = m.SpeakerIdentify(account=self._account, score=score, method=method, introduced_role=introduced_role)
         await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=timeout_s)
         deadline = asyncio.get_running_loop().time() + timeout_s
         while True:
@@ -370,6 +382,7 @@ class _CoreClient:
                 if state == "identified" and reason != "identify_refused":
                     self._identified = True
                     self._demoted = False
+                    self._sent_introduced_role = introduced_role
                     log.info(
                         "core identify acct=%s method=%s score=%s outcome=identified",
                         account_tag(self._account),
@@ -719,13 +732,28 @@ class _CoreClient:
                     await self.close()  # or the next turn would take a connection that never said who speaks
                     raise
 
+            current_role = self._role_for() if self._role_for is not None else None
             if self._demoted:
                 if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
                     ok = await self._identify(
-                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s
+                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s,
+                        introduced_role=current_role,
                     )
                     if not ok:
                         return SPOKEN_ERRORS["not_identified"]
+            elif current_role != self._sent_introduced_role:
+                if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
+                    ok = await self._identify(
+                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s,
+                        introduced_role=current_role,
+                    )
+                else:
+                    ok = await self._identify(
+                        score=None, method="account", timeout_s=self._cfg.turn_timeout_s,
+                        introduced_role=current_role,
+                    )
+                if not ok:
+                    return SPOKEN_ERRORS["not_identified"]
 
             ws = self._ws
             if ws is None or ws.closed:
@@ -968,6 +996,7 @@ class CoreBrain:
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
         satellite_kind: str | None = None,
+        role_for: Callable[[], str | None] | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -998,6 +1027,7 @@ class CoreBrain:
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
         self._household_notify_sink: HouseholdNotifySink | None = None
+        self._introduced_role_source: Callable[[str], str | None] | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
         self._stream_url_play = stream_url_play
         self._stream_url_control = stream_url_control
@@ -1101,6 +1131,9 @@ class CoreBrain:
                 stt_host=self._stt_host,
                 on_stt_hints=self._on_stt_hints,
                 satellite_kind=self._satellite_kind,
+                role_for=lambda acct=account_key: (
+                    self._introduced_role_source(acct) if self._introduced_role_source is not None else None
+                ),
             )
             self._clients[account_key] = client
 
@@ -1118,6 +1151,10 @@ class CoreBrain:
         client.notify_sink = self._notify_sink
         client.household_notify_sink = self._household_notify_sink
         return client
+
+    def set_introduced_role_source(self, source: Callable[[str], str | None] | None) -> None:
+        """Where to look up the saved role of a voice-introduced account for ``speaker.identify``."""
+        self._introduced_role_source = source
 
     def set_notify_sink(self, sink: NotifySink | None) -> None:
         """Where the core's server-initiated ``notify`` frames (a timer is due) go: the voice core, which speaks them."""

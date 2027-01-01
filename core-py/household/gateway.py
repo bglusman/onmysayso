@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 from onmysayso_protocol import messages as m
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 
-from household.authority import parse_profile
+from household.authority import ProfileName, parse_profile
 
 if TYPE_CHECKING:
     from household.config import AttestedAccount, GatewayConfig
@@ -182,6 +182,16 @@ class SpeakerSlot:
         with self._lock:
             return self._epoch
 
+    def update_grant(self, *, ceiling: str, caps: Cap) -> bool:
+        """Replace this dynamic slot's ceiling and caps; returns True when either changed."""
+        with self._lock:
+            if self.ceiling == ceiling and self.caps == caps:
+                return False
+            self.ceiling = ceiling
+            self.caps = caps
+            self._epoch += 1
+            return True
+
     def identify(self, *, score: float | None, method: str) -> m.SpeakerState | None:
         """Apply primary identification. Refuses when ``score`` is set and below ``identify_min_score``."""
         with self._lock:
@@ -331,7 +341,41 @@ class GatewayRegistry:
                 window_size=window_size,
             )
 
-    def _try_register_voice_newcomer(self, account: str) -> SpeakerSlot | None:
+    def _newcomer_grant(self, introduced_role: str | None) -> tuple[str, Cap]:
+        """Resolve ``(ceiling, caps)`` for a dynamic voice-newcomer slot from its attested role.
+
+        Without an attestation, it stays ``unknown``. High-harm rights are never granted.
+        """
+        prof = parse_profile(introduced_role) if introduced_role is not None else ProfileName.UNKNOWN
+        ceiling = prof.value
+        caps = caps_for(self._gateway_cfg.attested_adult_caps, ceiling) & ~HIGH_HARM
+        return ceiling, caps
+
+    @staticmethod
+    def _is_grant_drop(slot: SpeakerSlot, new_ceiling: str, new_caps: Cap) -> bool:
+        cur_prof = parse_profile(slot.ceiling)
+        new_prof = parse_profile(new_ceiling)
+        return (
+            bool(slot.caps & ~new_caps)
+            or bool(PROFILES[cur_prof.value] & ~PROFILES[new_prof.value])
+            or (new_prof is ProfileName.UNKNOWN and cur_prof is not ProfileName.UNKNOWN)
+        )
+
+    def lower_newcomer(self, account: str, *, introduced_role: str | None) -> bool:
+        """Immediately lower a dynamic voice-newcomer slot's grant when an attestation is lower or absent."""
+        safe_role = introduced_role if introduced_role in m.SPEAKER_ROLES else None
+        with self._lock:
+            if account not in self._dynamic_slots:
+                return False
+            slot = self._slots.get(account)
+        if slot is None:
+            return False
+        new_ceiling, new_caps = self._newcomer_grant(safe_role)
+        if not self._is_grant_drop(slot, new_ceiling, new_caps):
+            return False
+        return slot.update_grant(ceiling=new_ceiling, caps=new_caps)
+
+    def _try_register_voice_newcomer(self, account: str, *, introduced_role: str | None = None) -> SpeakerSlot | None:
         if not self._gateway_cfg.allow_voice_newcomers:
             return None
         name = is_voice_newcomer_account(account)
@@ -351,10 +395,7 @@ class GatewayRegistry:
                 for k, s in self._slots.items()
             ):
                 return None
-            # An unattributed voice-newcomer account stays restricted until the core has an introduction record for it.
-            ceiling = "unknown"
-            # Honor the household's configured capability grant and never grant high-harm rights.
-            caps = caps_for(self._gateway_cfg.attested_adult_caps, ceiling) & ~HIGH_HARM
+            ceiling, caps = self._newcomer_grant(introduced_role)
             slot = SpeakerSlot(
                 account,
                 person=name,
@@ -381,7 +422,39 @@ class GatewayRegistry:
                 self._dynamic_slots.discard(account)
                 self._slots.pop(account, None)
 
-    def identify(self, account: str, *, score: float | None, method: str) -> m.SpeakerState | None:
+    def identify(
+        self,
+        account: str,
+        *,
+        score: float | None,
+        method: str,
+        introduced_role: str | None = None,
+    ) -> m.SpeakerState | None:
+        if introduced_role is not None:
+            if introduced_role not in m.SPEAKER_ROLES:
+                log.info(
+                    "speaker.identify acct=%s method=%s score=%s outcome=refused_bad_role",
+                    account_tag(account),
+                    method,
+                    score,
+                )
+                return m.SpeakerState(account=account, state="unknown", reason="identify_refused")
+            if account in self._configured_accounts:
+                log.info(
+                    "speaker.identify acct=%s method=%s score=%s outcome=refused_configured_account",
+                    account_tag(account),
+                    method,
+                    score,
+                )
+                return m.SpeakerState(account=account, state="unknown", reason="identify_refused")
+            if not self._gateway_cfg.allow_voice_newcomers or is_voice_newcomer_account(account) is None:
+                log.info(
+                    "speaker.identify acct=%s method=%s score=%s outcome=refused_unlisted",
+                    account_tag(account),
+                    method,
+                    score,
+                )
+                return m.SpeakerState(account=account, state="unknown", reason="identify_refused")
         if account in self._configured_accounts and is_voice_newcomer_account(account) is not None:
             log.info(
                 "speaker.identify acct=%s method=%s score=%s outcome=refused_reserved_namespace",
@@ -390,7 +463,21 @@ class GatewayRegistry:
                 score,
             )
             return m.SpeakerState(account=account, state="unknown", reason="identify_refused")
-        slot = self._slots.get(account) or self._try_register_voice_newcomer(account)
+        with self._lock:
+            is_dynamic = account in self._dynamic_slots
+            existing_slot = self._slots.get(account)
+        if is_dynamic and existing_slot is not None:
+            new_ceiling, new_caps = self._newcomer_grant(introduced_role)
+            is_drop = self._is_grant_drop(existing_slot, new_ceiling, new_caps)
+            changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps) if is_drop else False
+            event = existing_slot.identify(score=score, method=method)
+            if event is None or event.reason != "identify_refused":
+                if not is_drop:
+                    changed = existing_slot.update_grant(ceiling=new_ceiling, caps=new_caps)
+                if event is None and changed:
+                    return m.SpeakerState(account=account, state="identified", reason="identified")
+            return event
+        slot = existing_slot or self._try_register_voice_newcomer(account, introduced_role=introduced_role)
         if slot is None:
             log.info(
                 "speaker.identify acct=%s method=%s score=%s outcome=refused_unlisted",

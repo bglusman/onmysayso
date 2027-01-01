@@ -67,7 +67,7 @@ function person(p, own, go) {
       stage("plain", p.name, h("p.lead", {}, `${p.roles.map((r) => ROLE[r]).join(" or ")} (introduced by voice). Speaks at ${list(p.where.map((w) => w.name))}.`), h("p.back", {}, h("a", { href: "/people" }, "← Everybody"))),
       own && ownRule(),
       h("div.pack", {},
-        part("Counts as", { note: "Saved in the voice file right away. The core keeps voice-introduced accounts restricted until you add them under Add somebody." },
+        part("Counts as", { note: "Saved in the voice file right away. The satellite tells the core this role on the next turn; sensitive things stay off unless you add them under Add somebody." },
           pick("Saved voice role", "role", ROLE_PICK, p.role, (role) => setKind(role))),
         part(`What ${p.name} may do`, { note: "Effective rights as evaluated by the core and your policy. Add them as a household person to grant more rights or set preferences." },
           h("p", {}, allowedNow.length ? allowedNow.map((r) => chip(r.answer === "depends" ? "some" : "yes", `${upper(r.words)}${r.answer === "depends" ? " (depends)" : ""}`)) : chip("no", "Restricted")),

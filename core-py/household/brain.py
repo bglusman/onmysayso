@@ -2943,9 +2943,12 @@ class HouseholdBrain:
             if generation and not reauth_qualifies(
                 msg.method, msg.score, self._cfg.gateway.identify_min_score, self._cfg.gateway.demote_below
             ):
+                state.gateway.lower_newcomer(msg.account, introduced_role=msg.introduced_role)
                 await conn.send_msg(m.SpeakerState(account=msg.account, state="unknown", reason="identify_refused"))
                 return
-            event = state.gateway.identify(msg.account, score=msg.score, method=msg.method)
+            event = state.gateway.identify(
+                msg.account, score=msg.score, method=msg.method, introduced_role=msg.introduced_role
+            )
             if event is None or event.reason != "identify_refused":
                 state.identities[msg.account] = generation
                 self._clear_zone_override(state, msg.account)
