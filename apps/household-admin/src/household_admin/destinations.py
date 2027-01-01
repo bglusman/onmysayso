@@ -81,13 +81,27 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
     add("decision", "the decision model at home", local.get("url"), "What everybody says, as text,", _keys(local, "api_key"))
     if decisions.get("router", "auto") in ("gemini-decision-2", "auto") or household.get("questions_judge") == "gemini-decision-2":
         add("decision", "the online decision model", ONLINE_DECISIONS, "What known adults say, as text,", (decision_key,))
-    add("home", "Home Assistant", ha.get("url"), "What people ask of the house", _keys(ha, "token"))
-    books = _dict(media.get("audiobookshelf"))
-    add("books", "the audiobook server", books.get("url"), "What people listen to", _keys(books))
+    raw_places = _dict(household.get("places"))
+    place_entries: list[tuple[str, Mapping[str, Any]]] = (
+        [(pname, _dict(pspec)) for pname, pspec in raw_places.items() if isinstance(pname, str)]
+        if raw_places else [("home", {"ha": ha, "media": media, "weather": _dict(household.get("weather"))})]
+    )
+    for pname, pspec in place_entries:
+        p_ha, p_media, p_weather = _dict(pspec.get("ha")), _dict(pspec.get("media")), _dict(pspec.get("weather"))
+        label = "Home Assistant" if pname == "home" else f"Home Assistant ({pname})"
+        add("home" if pname == "home" else f"home:{pname}", label, p_ha.get("url"), "What people ask of the house", _keys(p_ha, "token"))
+        books = _dict(p_media.get("audiobookshelf"))
+        add("books" if pname == "home" else f"books:{pname}", "the audiobook server", books.get("url"), "What people listen to", _keys(books))
+        reader = _dict(_dict(p_media.get("ebooks")).get("tts"))
+        if reader.get("host"):
+            add("reading" if pname == "home" else f"reading:{pname}", "the voice that reads ebooks aloud", f"tcp://{reader['host']}:{reader.get('port') or 0}", "The text of the books that are read aloud")
+        if _dict(p_media.get("music")).get("backend") == "spotify":
+            add("music" if pname == "home" else f"music:{pname}", "Spotify", "https://api.spotify.com", "What music people ask for", _keys(_dict(p_media.get("music"))))
+        if p_weather.get("source", "auto") in ("auto", "open_meteo") and isinstance(p_weather.get("place"), dict):
+            add("weather" if pname == "home" else f"weather:{pname}", "Open-Meteo (weather)", "https://api.open-meteo.com",
+                "Coordinates rounded to one decimal (about 10 km), forecast days and units (never who asked or the words)")
     shelf = _dict(household.get("books"))
     add("shelf", "the ebook server", shelf.get("url"), "Which book is read, and how far", _keys(shelf))
-    if _dict(media.get("music")).get("backend") == "spotify":
-        add("music", "Spotify", "https://api.spotify.com", "What music people ask for", _keys(_dict(media.get("music"))))
     servers = _dict(household.get("mcp")).get("servers")
     for s in servers if isinstance(servers, list) else ():
         s = _dict(s)

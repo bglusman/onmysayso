@@ -85,7 +85,11 @@ def ha():
 
 @pytest.fixture
 def make_fast(ha, tmp_path):
+    routers = []
+
     def make(router=None, ha_=None, memory=None, announce=None, clock=None):
+        if router is not None:
+            routers.append(router)
         client = ha_ or ha
         cfg = announce or AnnounceConfig()
         timers = TimerScheduler(tmp_path / "timers.sqlite", Announcer(client, cfg) if cfg.configured else None, cfg,
@@ -95,7 +99,15 @@ def make_fast(ha, tmp_path):
         fp.log_path = tmp_path / "route.jsonl"
         fp.timers = timers
         return fp
-    return make
+
+    try:
+        yield make
+    finally:
+        for router in routers:
+            for attr in ("local_pool", "hosted_pool", "pool"):
+                pool = getattr(router, attr, None)
+                if pool is not None:
+                    pool.shutdown(wait=True)
 
 
 def rows(fp):

@@ -572,6 +572,50 @@ async def test_turn_detector_silence_passes_and_non_silence_enforces_limit(tmp_p
     assert not res_missing.ok
     assert "450" in res_missing.detail
 
+    longer_ok = load_verify_config(
+        _write_toml(tmp_path, '[listening]\nturn_silence_s = 0.9\nturn_detector = "smart_turn"\nturn_detector_min_silence_ms = 750\n')
+    )
+    res_longer_ok = _by_name(
+        await run_verify(longer_ok, TOKEN, environ={}, session=FakeSession(FakeCoreBehavior()), notify_timeout_s=1.0)
+    )["turn_detector"]
+    assert res_longer_ok.ok
+
+    longer_bad = load_verify_config(
+        _write_toml(tmp_path, '[listening]\nturn_silence_s = 0.9\nturn_detector = "smart_turn"\nturn_detector_min_silence_ms = 751\n')
+    )
+    res_longer_bad = _by_name(
+        await run_verify(longer_bad, TOKEN, environ={}, session=FakeSession(FakeCoreBehavior()), notify_timeout_s=1.0)
+    )["turn_detector"]
+    assert not res_longer_bad.ok
+    assert "750" in res_longer_bad.detail
+
+    people_cfg = load_verify_config(
+        _write_toml(
+            tmp_path,
+            '[listening]\nturn_silence_s = 1.2\nturn_detector = "smart_turn"\nturn_detector_min_silence_ms = 451\n'
+            '[people]\nprofiles = "voices.npz"\nunknown = "kitchen-unknown"\naccounts = { maya = "kitchen-maya" }\n',
+        )
+    )
+    res_people = _by_name(
+        await run_verify(people_cfg, TOKEN, environ={}, session=FakeSession(FakeCoreBehavior()), notify_timeout_s=1.0)
+    )["turn_detector"]
+    assert not res_people.ok
+    assert "450" in res_people.detail
+
+
+@pytest.mark.parametrize("extra", ["", 'turn_detector = "silence"\n'])
+@pytest.mark.parametrize("value", [0.29, 3.01, -0.5, 10.0])
+def test_parse_verify_config_rejects_out_of_range_turn_silence_s(tmp_path: Path, extra: str, value: float):
+    path = _write_toml(tmp_path, f"[listening]\nturn_silence_s = {value}\n{extra}")
+    with pytest.raises(ConfigError, match="turn_silence_s.*0\\.3.*3\\.0"):
+        load_verify_config(path)
+
+
+@pytest.mark.parametrize("value", [0.3, 3.0])
+def test_parse_verify_config_accepts_boundary_turn_silence_s(tmp_path: Path, value: float):
+    cfg = load_verify_config(_write_toml(tmp_path, f"[listening]\nturn_silence_s = {value}\n"))
+    assert cfg.turn_silence_ms == round(value * 1000)
+
 
 async def test_notify_refusals_curly_apostrophe_stale_notify_and_core_errors(tmp_path: Path):
     cfg = load_verify_config(_write_toml(tmp_path))

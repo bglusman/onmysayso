@@ -7,6 +7,7 @@ dependencies = [
     "uvicorn>=0.40",
     "esphome-satellite",
     "local-satellite",
+    "onmysayso-books",
     "onmysayso-client",
     "onmysayso-infra",
     "onmysayso-programs",
@@ -18,6 +19,7 @@ dependencies = [
 [tool.uv.sources]
 esphome-satellite = { workspace = true }
 local-satellite = { workspace = true }
+onmysayso-books = { workspace = true }
 onmysayso-client = { workspace = true }
 onmysayso-infra = { workspace = true }
 onmysayso-programs = { workspace = true }

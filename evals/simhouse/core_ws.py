@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 from onmysayso_client.core_brain import CoreBrain
@@ -92,8 +93,9 @@ class _WsServerConn(SimConn):
         on_notify: Callable[[str, m.Notify], None],
         *,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
-        super().__init__(account, room, on_notify, in_house=in_house)
+        super().__init__(account, room, on_notify, in_house=in_house, satellite_kind=satellite_kind)
         self._ws = ws
 
     async def send_stoppable(self, running: bool, here: bool) -> None:
@@ -121,12 +123,14 @@ class InMemoryCoreServer:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = hh_dev
         self.room = room
         self._clock = clock
         self._in_house = in_house
+        self._satellite_kind = satellite_kind
         self.server_reachable = True
         self.ever_disconnected = False
         self.reconnect_count = 0
@@ -195,7 +199,7 @@ class InMemoryCoreServer:
         if mtype == "speaker.identify":
             acct = str(data.get("account", "")).strip().lower()
             if conn is None:
-                conn = _WsServerConn(ws, acct, self.room, self._on_notify, in_house=self._in_house)
+                conn = _WsServerConn(ws, acct, self.room, self._on_notify, in_house=self._in_house, satellite_kind=self._satellite_kind)
                 self._sockets[key] = (ws, conn, tasks)
                 await self.brain.on_connect(self.hh_dev, conn)
             msg = m.SpeakerIdentify(account=acct, score=data.get("score"), method=str(data.get("method", "account")))
@@ -224,14 +228,7 @@ class InMemoryCoreServer:
                 check=m.InlineSpeakerCheck(score=chk_raw.get("score"), mixed=bool(chk_raw.get("mixed")))
                 if isinstance(chk_raw, dict)
                 else None,
-                voice=m.SpeakerVoice(
-                    how=str(v_raw.get("how", "")),
-                    why=v_raw.get("why"),
-                    nearest=v_raw.get("nearest"),
-                    saved=tuple(str(s) for s in (v_raw.get("saved") or ())),
-                )
-                if isinstance(v_raw, dict)
-                else None,
+                voice=m.parse_voice_wire(v_raw),
             )
             started = self._clock()
             await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)
@@ -329,12 +326,13 @@ class RealCoreBridge:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = hh_dev
         self.room = room
         self._clock = clock
-        self.server = InMemoryCoreServer(brain, hh_dev, room, clock=clock, in_house=in_house)
+        self.server = InMemoryCoreServer(brain, hh_dev, room, clock=clock, in_house=in_house, satellite_kind=satellite_kind)
         self._session = _InMemoryWsSession(self.server)
         cfg = CoreConfig(
             url="ws://127.0.0.1:8765/ws",
@@ -344,7 +342,7 @@ class RealCoreBridge:
             turn_timeout_s=10.0,
             heartbeat_s=30.0,
         )
-        self.core_brain = CoreBrain(cfg, "sim-token", room=room, in_house=in_house)
+        self.core_brain = CoreBrain(cfg, "sim-token", room=room, in_house=in_house, satellite_kind=satellite_kind)
         self.core_brain._session = self._session  # type: ignore[assignment]
         self.turns: list[TurnRecord] = self.server.turns
         self.announcements: list[tuple[str, str, str]] = self.server.announcements
@@ -415,19 +413,24 @@ class RealCoreBridge:
         started = self._clock()
         acct = (access.person or "").strip().lower()
         before = len(self.server.turns)
-        out = await self.core_brain.reply(
-            text,
-            history,
-            access,
-            check=check,
-            listening_mode=listening_mode,
-            reply_max_words=reply_max_words,
-            turn_source=turn_source,
-            spoken_question=spoken_question,
-            known_by=known_by,
-            on_delta=on_delta,
-            on_interim=on_interim,
+        hold_fn = getattr(self._clock, "hold", None)
+        hold: contextlib.AbstractContextManager[Any] = (
+            cast(contextlib.AbstractContextManager[Any], hold_fn()) if callable(hold_fn) else contextlib.nullcontext()
         )
+        with hold:
+            out = await self.core_brain.reply(
+                text,
+                history,
+                access,
+                check=check,
+                listening_mode=listening_mode,
+                reply_max_words=reply_max_words,
+                turn_source=turn_source,
+                spoken_question=spoken_question,
+                known_by=known_by,
+                on_delta=on_delta,
+                on_interim=on_interim,
+            )
         if len(self.server.turns) == before:
             now = self._clock()
             self.server.turns.append(

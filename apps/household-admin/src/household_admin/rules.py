@@ -36,7 +36,7 @@ class Rule:
 
 def _access(**facts: Any) -> dict[str, Any]:
     return {"ceiling": "unknown", "device_user": None, "is_gateway": True, "mode": "normal", "guest_hint": False, "limit": None, "speaker_state": "identified", "speaker_person": "Maya",
-            "speaker_ceiling": "adult", "speaker_caps": ADULT, "playing": False, "turn_source": "wake", "voice_recognized": True, **facts}
+            "speaker_ceiling": "adult", "speaker_caps": ADULT, "playing": False, "turn_source": "wake", "voice_recognized": True, "place": "home", **facts}
 
 
 def _route(**facts: Any) -> dict[str, Any]:
@@ -64,7 +64,12 @@ def _open(**facts: Any) -> dict[str, Any]:
 
 
 def _room(**facts: Any) -> dict[str, Any]:
-    return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, **facts}
+    return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, "outside": False, **facts}
+
+
+def _mistake(**facts: Any) -> dict[str, Any]:
+    return {"profile": "adult", "guest": False, "lowered": False, "voice_known": True, "perhaps_the_tv": False,
+            "private_turn": False, "no_store": False, "count_today": 0, "room": "kitchen", "place": "home", **facts}
 
 
 RULES: tuple[Rule, ...] = (
@@ -85,9 +90,9 @@ RULES: tuple[Rule, ...] = (
                  'function decide(facts)\n    if facts.kind == "music" and facts.source ~= "speech" then\n        return { action = "volume", percent = 50 }\n    end\n    return delegate("builtin", facts)\nend\n')),
          everyday=True),
     Rule("media_room", "Music without a room", "Somebody asks for music and names no room, and there is no speaker where they are.",
-         "It asks which room. If the house has one speaker only, it uses that.",
+         "It asks which room. If the house has one speaker only, it uses that. From a call or a chat it starts nothing in the house.",
          (("In the kitchen, which has a speaker", _room(room_has_speaker=True)), ("In the hall, which has none", _room()), ("No idea which room it is, and one speaker in the house", _room(room_known=False, single_speaker=True)),
-          ("In a private bedroom without a speaker", _room(private_room=True))),
+          ("In a private bedroom without a speaker", _room(private_room=True)), ("In a call, from somewhere else", _room(room_known=False, outside=True))),
          (Choice("usual", "Use the usual room", "Never asks: the music starts in the usual room.",
                  'function decide(facts)\n    if facts.has_default_room then\n        return { action = "default_room" }\n    end\n    return { action = "refuse" }\nend\n'),
           Choice("here", "Only where you are", "Music never starts in another room.",
@@ -149,6 +154,22 @@ RULES: tuple[Rule, ...] = (
          "Only a grown-up whose voice is known, on an ordinary turn. Nobody else, and nothing that may be the television.",
          (("Maya asks for the book", _books()), ("Theo, a child", _books(speaker_profile="child", speaker_child=True)), ("A guest", _books(speaker_profile="guest", speaker_guest=True)),
           ("A voice nobody knows", _books(speaker_profile="unknown", speaker_voice_known=False)), ("Perhaps the television", _books(perhaps_the_tv=True)))),
+    Rule("carried_yes", "Short answer after someone else", "A turn's voice is only assumed (not recognized from this turn, nor a session turn that still sounds like them). Allow high-harm actions or a yes to an open confirmation?",
+         "No: ordinary answers and device controls keep working in a private room or on a call wake, but locks, purchases, private memory, and confirmations wait for a voice recognized from this turn (or a session turn that sounds like them).",
+         (("Same person, sounds alike", {"how": "session", "alike": True, "kind": "confirm"}),
+          ("Follow-up does not sound alike, lock or private memory", {"how": "session", "alike": False, "kind": "high_harm"}),
+          ("Follow-up does not sound alike, yes to confirmation", {"how": "session", "alike": False, "kind": "confirm"}),
+          ("Unrecognized voice on wake, lock or private memory", {"how": "none", "alike": False, "kind": "high_harm"}),
+          ("Name only said, yes to confirmation", {"how": "name", "alike": False, "kind": "confirm"}))),
+    Rule("stt_hints", "Own words for speech recognition", "Which word hints may go to this speech-to-text server?",
+         "On your home network, shared words and names in settings are sent (not everybody's names on a guest device), and a person's private words only on their own device or room for a known non-guest account. A room microphone with one account counts as such, even if the room is shared. When a device entry configures stt_host, that address overrides what the satellite reports. To an online speech server, nothing is sent until a script chooses that server for hearing. The default servers (wyoming-faster-whisper 3.13.0 and mlx-stt-server with Cohere 2) ignore per-request word hints today; Qwen3-ASR and Whisper through mlx-stt-server accept them as hotwords.",
+         (("Speech server at home, shared room", {"on_house_network": True, "private_room": False, "has_private_words": False, "guest_device": False, "account_is_unknown": False, "stt_host": "speech.local"}),
+          ("Speech server at home, personal device with private words", {"on_house_network": True, "private_room": True, "has_private_words": True, "guest_device": False, "account_is_unknown": False, "stt_host": "speech.local"}),
+          ("Speech server at home, guest device", {"on_house_network": True, "private_room": False, "has_private_words": False, "guest_device": True, "account_is_unknown": False, "stt_host": "speech.local"}),
+          ("Speech server at home, unknown single account with private words", {"on_house_network": True, "private_room": True, "has_private_words": True, "guest_device": False, "account_is_unknown": True, "stt_host": "speech.local"}),
+          ("Online speech server, personal device with private words", {"on_house_network": False, "private_room": True, "has_private_words": True, "guest_device": False, "account_is_unknown": False, "stt_host": "stt.example.com"})),
+         (Choice("none", "Send no words at all", "Switches off word hints everywhere, including on your home network.",
+                 'function decide(facts)\n    return { send_household = false, send_names = false, send_private = false, send_unknown_names = false }\nend\n'),)),
     Rule("alarm_stop", "Who may stop an alarm", "An alarm rings, and somebody in the room says stop or snooze.",
          "Anybody in the room may, as with an alarm clock. A voice that may be the television, without a wake word, only puts it off: it rings again after five minutes, at most twice.",
          (("Its owner says stop", {"profile": "adult", "own": True, "perhaps_the_tv": False, "woke": False, "snooze": False, "quieted": 0}),
@@ -159,6 +180,16 @@ RULES: tuple[Rule, ...] = (
                  'function decide(facts)\n    if facts.own then\n        return delegate("builtin", facts)\n    end\n    return { action = "quiet" }\nend\n'),
           Choice("anybody", "Any voice at all", "Also what may be the television ends it.",
                  'function decide(facts)\n    return { action = "end" }\nend\n')), everyday=True),
+    Rule("mistake_capture", "Saving a marked moment", "Somebody says “that was wrong”. Save the turn before so the house can learn from it?",
+         "Known adults and teens are saved with their words; children are counted and saved without words; guests and unknown voices are not saved. Private and off-the-record turns are never saved whatever this rule says.",
+         (("An adult says that was wrong", _mistake()),
+          ("A child says that was wrong", _mistake(profile="child")),
+          ("A guest says that was wrong", _mistake(profile="guest", guest=True, voice_known=False)),
+          ("Off the record", _mistake(no_store=True))),
+         (Choice("never", "Never save marked moments", "Disables saving moments for everybody.",
+                 'function decide(facts)\n    return { mode = "none", daily_limit = 0 }\nend\n'),
+          Choice("adults_only", "Only adults, never children or teens", "Only known adults may save moments.",
+                 'function decide(facts)\n    if facts.profile == "adult" then\n        return delegate("builtin", facts)\n    end\n    return { mode = "none", daily_limit = 0 }\nend\n'))),
 )
 BY_NAME = {r.name: r for r in RULES}
 # These decide who may do what, what is kept and which model hears it. A script for them is the owner's, on the page.

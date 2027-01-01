@@ -371,6 +371,18 @@ def git_head(repo: Path) -> str:
     return head if done.returncode == 0 and _SHA.fullmatch(head) else ""
 
 
+def git_commit_date(repo: Path, commit: str) -> str:
+    """Committer date ``YYYY-MM-DD`` of `commit` in `repo`, or "" when unknown."""
+    if not _SHA.fullmatch(commit):
+        return ""
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "show", "--no-ext-diff", "-s", "--format=%cs", commit], capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    text = done.stdout.decode(errors="replace").strip()
+    return text if done.returncode == 0 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) else ""
+
+
 def git_archive(repo: Path, commit: str, runner: Runner = subprocess_runner) -> bytes:
     """`git archive` of one full commit sha from a local checkout, as tar bytes. A branch name or short sha is refused:
     the plan must pin exactly one tree."""

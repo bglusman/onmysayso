@@ -288,16 +288,17 @@ def test_only_last_question_visible_on_followup_without_user_text_or_name(
 
 
 def test_review_f3_shoe_size_fact_cannot_be_stored_for_second_person(tmp_path: Path) -> None:
-    """F3: A says 'My shoe size is 42', we ask 'Shall I remember that?', B says 'Yes please': nothing saved for B."""
+    """F3: A says 'My shoe size is 4207', we ask 'Shall I remember that?', B says 'Yes please': nothing saved for B."""
+    # Four digits: the prompt ends with the time of day, which holds any two-digit number once an hour.
     def script(messages: list[dict[str, Any]], tools: set[str]) -> list[tuple[str, Any]]:
         if messages[-1]["role"] == "tool":
             return [("text", f"SAVED:{messages[-1]['content']}")]
         user = messages[-1]["content"]
         sys_prompt = messages[0]["content"]
         if "shoe size" in user.lower():
-            return [("text", "Got it, your shoe size is 42. Shall I remember that?")]
-        if "yes" in user.lower() and "42" in sys_prompt and "remember" in tools:
-            return [("tool_calls", [{"id": "r1", "name": "remember", "args": {"fact": "Shoe size is 42"}}])]
+            return [("text", "Got it, your shoe size is 4207. Shall I remember that?")]
+        if "yes" in user.lower() and "4207" in sys_prompt and "remember" in tools:
+            return [("tool_calls", [{"id": "r1", "name": "remember", "args": {"fact": "Shoe size is 4207"}}])]
         if "yes" in user.lower() and "Shall I remember that?" in sys_prompt:
             return [("text", "What would you like me to remember?")]
         return [("text", "MISSING-QUESTION")]
@@ -311,8 +312,8 @@ def test_review_f3_shoe_size_fact_cannot_be_stored_for_second_person(tmp_path: P
             await c_a.open(identify=ACCT_ADULT)
             await c_b.open(identify=ACCT_ADULT_B)
             try:
-                r1 = await c_a.say("My shoe size is 42", account=ACCT_ADULT, turn_source="wake")
-                assert r1 == "Got it, your shoe size is 42. Shall I remember that?"
+                r1 = await c_a.say("My shoe size is 4207", account=ACCT_ADULT, turn_source="wake")
+                assert r1 == "Got it, your shoe size is 4207. Shall I remember that?"
                 r2 = await c_b.say(
                     "Yes please", account=ACCT_ADULT_B, turn_source="followup",
                     spoken_question="Shall I remember that?",
@@ -321,7 +322,7 @@ def test_review_f3_shoe_size_fact_cannot_be_stored_for_second_person(tmp_path: P
                 b_sys = model.calls[-1]["messages"][0]["content"]
                 assert "You: Shall I remember that?" in b_sys
                 assert "shoe size" not in b_sys.lower()
-                assert "42" not in b_sys
+                assert "4207" not in b_sys
                 assert "Got it" not in b_sys
                 assert "person_a" not in b_sys
                 assert brain._memory_policy.profile(brain_mod.Viewer("person_b", local=True)) == ""

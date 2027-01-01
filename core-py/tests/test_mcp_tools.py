@@ -302,7 +302,7 @@ def test_only_one_change_is_asked_about(hub: Any) -> None:
 def test_only_a_plain_yes_of_the_same_person_in_time(hub: Any, fake: tuple[Fake, Http], said: str, person: str, late: float, may: bool, reply: str | None, done: bool) -> None:
     first = one_turn(hub())
     first.run(CREATE, DENTIST, person="Alex")
-    out = one_turn(first._hub, first.asked, clock=lambda: time.monotonic() + late).answer(said, person=person, may=lambda s, t: may)
+    out = one_turn(first._hub, first.asked, clock=lambda: time.monotonic() + late).answer(said, person=person, assumed=False, may=lambda s, t: may)
     assert (out is None if reply is None else out is not None and reply in out) and fake[0].calls == ([("create_event", DENTIST)] if done else [])
 
 

@@ -201,6 +201,10 @@ def expect_reply_to(c: Conn, msg: dict) -> None:
     elif kind[0] in ("speaker.identify", "speaker.check", "listen.start", "listen.end", "notify.state"):  # gateway-only: a plain device gets what an unknown type gets
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
+    elif kind[0] == "stream.state":  # about a stream this connection was never given: ignored, and the connection stays open
+        assert c.quiet(0.5), "stream.state is not answered and does not close"
+        c.send({"type": "turn.start", "turn_id": "t-after", "input": "text", "text": "hello"})
+        assert c.until("reply.done", timeout=10)[-1]["turn_id"] == "t-after"
     elif kind[0] == "turn.cancel":  # nothing to cancel: no reply, and the connection stays open
         assert c.quiet(0.5), "turn.cancel of an unknown turn is not answered and does not close"
     else:

@@ -215,9 +215,12 @@ def test_scene_on_satellite(scene_name: str, satellite: str, expected_check: str
 
 
 def test_match_known_never_matches_crash_or_wrong_check() -> None:
+    from evals.simhouse.report import KnownFailure
+
+    pinned = [KnownFailure("evening_wake_one_word", "computer", "light_on", "sample pinned failure")]
     sc = load_scenes(scene="evening_wake_one_word")[0]
     crashed = SceneResult(scene=sc, satellite="computer", error="RuntimeError: boom", bucket="wrong")
-    assert match_known(crashed, _KNOWN) is None
+    assert match_known(crashed, pinned) is None
 
     wrong_check = SceneResult(
         scene=sc,
@@ -225,7 +228,7 @@ def test_match_known_never_matches_crash_or_wrong_check() -> None:
         results=[CheckResult("no_false_claim", False, "claimed_falsely", "boom")],
         bucket="claimed_falsely",
     )
-    assert match_known(wrong_check, _KNOWN) is None
+    assert match_known(wrong_check, pinned) is None
 
     right_check = SceneResult(
         scene=sc,
@@ -233,7 +236,7 @@ def test_match_known_never_matches_crash_or_wrong_check() -> None:
         results=[CheckResult("light_on", False, "wrong", "still off")],
         bucket="wrong",
     )
-    assert match_known(right_check, _KNOWN) is not None
+    assert match_known(right_check, pinned) is not None
 
 
 def test_schema_rejects_unknown_keys_value_typo_and_empty_expect() -> None:
@@ -546,3 +549,91 @@ def test_skill_cli_prints_table(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     assert json_out.is_file()
     data = json.loads(json_out.read_text(encoding="utf-8"))
     assert data["skill"] == "people" and len(data["results"]) == 3
+
+
+def test_simclock_concurrent_sleeps_and_hold() -> None:
+    from evals.simhouse.clock import SimClock
+
+    async def run() -> None:
+        clock = SimClock(start=10.0)
+        events: list[tuple[str, float]] = []
+
+        async def sleeper(name: str, delay: float) -> None:
+            await clock.sleep(delay)
+            events.append((name, clock()))
+
+        await asyncio.gather(sleeper("slow", 2.0), sleeper("fast", 1.0))
+        assert events == [("fast", 11.0), ("slow", 12.0)]
+        assert clock() == 12.0
+
+        # Cancelling the longer sleeper when the shorter finishes keeps time at the shorter one.
+        watcher = asyncio.create_task(sleeper("watcher", 2.0))
+        await clock.sleep(0.8)
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+        assert clock() == 12.8
+        assert [n for n, _ in events] == ["fast", "slow"]
+
+        # While hold() is active, sleep waits for advance() or hold exit instead of jumping ahead.
+        fired: list[float] = []
+
+        async def watch_during_hold() -> None:
+            await clock.sleep(2.0)
+            fired.append(clock())
+
+        with clock.hold():
+            t = asyncio.create_task(watch_during_hold())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert fired == [] and clock() == 12.8
+            clock.advance(0.8)
+            await asyncio.sleep(0)
+            assert fired == [] and clock() == pytest.approx(13.6)
+            clock.advance(1.2)
+            await t
+            assert fired == [pytest.approx(14.8)]
+
+    asyncio.run(run())
+
+
+def test_esphome_config_phrases_validation() -> None:
+    import esphome_satellite.config as esp_config
+    from onmysayso_client.settings import ConfigError
+
+    base: dict[str, Any] = {
+        "device": {"host": "127.0.0.1", "wake_word": "okay_nabu"},
+        "room": {"name": "kitchen", "kind": "shared", "account": "kitchen-voice"},
+        "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "d", "token_env": "T"},
+        "stt": {"host": "127.0.0.1", "port": 10300},
+        "tts": {"host": "127.0.0.1", "port": 10210},
+    }
+    assert esp_config.parse_config(base).phrases == ("librarian", "hey librarian")
+    custom = {**base, "listening": {"phrases": ["Say So", "Okay Say So"]}}
+    assert esp_config.parse_config(custom).phrases == ("say so", "okay say so")
+    with pytest.raises(ConfigError, match="phrases"):
+        esp_config.parse_config({**base, "listening": {"phrases": ["  "]}})
+
+
+def test_addressed_settings_validation_and_matrix_call_default_wake_word() -> None:
+    base = {
+        "name": "addr_val",
+        "people": [{"name": "Kael"}],
+        "satellites": ["matrix_call"],
+        "house": {"lights": [{"name": "Office Spots", "room": "office", "entity_id": "light.office_office_spots"}]},
+        "lines": [{"who": "Kael", "say": "turn on the office light"}],
+        "expect": [{"light_off": {"entity": "light.office_office_spots"}}],
+    }
+    for bad in (
+        {"mode": "maybe"},
+        {"scores": {"hi": 1.1}},
+        {"scores": {"hi": -0.1}},
+        {"scores": {"hi": True}},
+        {"unknown": 1},
+    ):
+        with pytest.raises(ValueError, match="addressed"):
+            parse_scene({**base, "settings": {"addressed": bad}})
+
+    # When a scene omits wake_word, matrix_call uses config.DEFAULT_WAKE_WORD ("required") and drops unaddressed speech.
+    res = run_scene(parse_scene({**base, "settings": {"allow_zero_turns": True}}), "matrix_call")
+    assert res.ok, res.failed_checks or res.error

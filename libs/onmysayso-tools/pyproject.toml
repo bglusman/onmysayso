@@ -4,6 +4,8 @@ version = "0.0.0"
 description = "Agent loop, tools, guarded fetch, Home Assistant client with allowlists, skill logic and timers"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "av>=14",
+    "onmysayso-protocol",
     "onmysayso-memory",
     "onmysayso-router",
     "onmysayso-voice",
@@ -11,6 +13,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
+onmysayso-protocol = { workspace = true }
 onmysayso-memory = { workspace = true }
 onmysayso-router = { workspace = true }
 onmysayso-voice = { workspace = true }

@@ -35,6 +35,8 @@ from household.decisions import (  # noqa: E402
     MemoryStartOutcome,
     MemoryVisibilityFacts,
     MemoryVisibilityOutcome,
+    MistakeCaptureFacts,
+    MistakeCaptureOutcome,
     ModelRouteFacts,
     ModelRouteOutcome,
     OpenQuestionFacts,
@@ -82,7 +84,7 @@ def _sample_facts() -> dict[str, Any]:
             ceiling="adult", device_user="secret_owner_alice", is_gateway=False, mode="normal",
             guest_hint=False, limit=None, speaker_state="none", speaker_person=None,
             speaker_ceiling="unknown", speaker_caps=0,
-            playing=False, turn_source=None, voice_recognized=False,
+            playing=False, turn_source=None, voice_recognized=False, place="home",
         ),
         "hosted_allowed": HostedAllowedFacts(
             caps=(Cap.LOCAL_ANSWER | Cap.HOSTED_MODELS).value, guest=False, holds_private=False,
@@ -109,6 +111,10 @@ def _sample_facts() -> dict[str, Any]:
         ),
         "unsure_wake": UnsureWakeFacts(in_band=True),
         "skill_choice": SkillChoiceFacts(reasons={"alpha": "in_progress", "beta": "catalogue"}, order=("beta", "alpha")),
+        "mistake_capture": MistakeCaptureFacts(
+            profile="adult", guest=False, lowered=False, voice_known=True, perhaps_the_tv=False,
+            private_turn=False, no_store=False, count_today=0, room="kitchen", place="home",
+        ),
     }
 
 
@@ -204,6 +210,7 @@ def test_startup_validation_rejects_bad_config_and_cycles() -> None:
     ("open_question", OpenQuestionOutcome(allow=False)),
     ("unsure_wake", "silent"),
     ("skill_choice", SkillChoiceOutcome(choice="ask")),
+    ("mistake_capture", MistakeCaptureOutcome(mode="none", daily_limit=0)),
 ])
 def test_every_decision_fails_closed_and_logs_only_decision_and_error_kind(
     caplog: pytest.LogCaptureFixture, name: str, expected_fallback: Any,
@@ -236,7 +243,7 @@ def test_fallbacks_are_most_restrictive_and_never_wider_than_builtin() -> None:
     ta_zero = dispatcher.decide("turn_access", TurnAccessFacts(
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False, limit=None,
         speaker_state="identified", speaker_person="alice", speaker_ceiling="adult", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )).value
     assert ta_zero == TurnAccessOutcome(
         profile=ProfileName.UNKNOWN.value, caps=Cap.NONE.value,
@@ -283,6 +290,8 @@ def test_fallbacks_are_most_restrictive_and_never_wider_than_builtin() -> None:
             assert fb == "silent"
         elif name == "skill_choice":
             assert fb == SkillChoiceOutcome(choice="ask")
+        elif name == "mistake_capture":
+            assert fb == MistakeCaptureOutcome(mode="none", daily_limit=0)
 
 
 def _cyclic_dict() -> PlainDict:
@@ -309,6 +318,7 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     "open_question": OpenQuestionOutcome(allow=False),
     "unsure_wake": "silent",
     "skill_choice": SkillChoiceOutcome(choice="ask"),
+    "mistake_capture": MistakeCaptureOutcome(mode="none", daily_limit=0),
 }
 
 
@@ -338,6 +348,9 @@ _EXPECTED_FALLBACKS: dict[str, Any] = {
     ("unsure_wake", {"mode": "shout"}),
     ("skill_choice", {"choice": ""}),
     ("skill_choice", {"choice": "unpermitted_skill"}),
+    ("mistake_capture", {"mode": "always", "daily_limit": 5}),
+    ("mistake_capture", {"mode": "with_words", "daily_limit": -1}),
+    ("mistake_capture", {"mode": "with_words", "daily_limit": True}),
 ])
 def test_bad_result_shapes_fail_closed(decision_name: str, bad_result: Any) -> None:
     dispatcher = PolicyDispatcher(

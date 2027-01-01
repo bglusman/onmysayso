@@ -33,6 +33,7 @@ from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
 from household.decisions import (  # noqa: E402
     AskFirstFacts,
+    CarriedYesFacts,
     DecisionStatus,
     HostedAllowedFacts,
     HostedAllowedOutcome,
@@ -42,11 +43,13 @@ from household.decisions import (  # noqa: E402
     MemoryReadsOutcome,
     MemoryStartFacts,
     MemoryVisibilityFacts,
+    MistakeCaptureFacts,
     ModelRouteFacts,
     OpenQuestionFacts,
     SkillChoiceFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
+    SttHintsFacts,
     UnsureWakeFacts,
     decide,
 )
@@ -182,7 +185,7 @@ def test_example_policy_keeps_child_and_unidentified_turns_local() -> None:
         ta = decide("turn_access", TurnAccessFacts(
             ceiling=ceiling, device_user=user, is_gateway=False, mode="normal", guest_hint=guest_hint,
             limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-            playing=False, turn_source=None, voice_recognized=False,
+            playing=False, turn_source=None, voice_recognized=False, place="home",
         )).value
         assert ta is not None
         hf = HostedAllowedFacts(
@@ -458,23 +461,23 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("turn_access", TurnAccessFacts(
         ceiling="shared", device_user=None, is_gateway=False, mode="normal", guest_hint=True,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )),
     ("turn_access", TurnAccessFacts(
         ceiling="adult", device_user="Alice", is_gateway=False, mode="normal", guest_hint=True,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )),
     ("turn_access", TurnAccessFacts(
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
         limit=None, speaker_state="identified", speaker_person="Alice", speaker_ceiling="adult",
         speaker_caps=Cap.LOCAL_ANSWER.value,
-        playing=True, turn_source="wake", voice_recognized=False,
+        playing=True, turn_source="wake", voice_recognized=False, place="home",
     )),
     ("turn_access", TurnAccessFacts(
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
         limit="teen", speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )),
     ("hosted_allowed", HostedAllowedFacts(caps=Cap.HOSTED_MODELS.value, guest=False, holds_private=False)),
     ("model_route", ModelRouteFacts(
@@ -503,9 +506,15 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     )),
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("skill_choice", SkillChoiceFacts(reasons={"alpha": "own", "beta": "catalogue"}, order=("beta", "alpha"))),
+    ("carried_yes", CarriedYesFacts(how="session", alike=False, kind="confirm")),
+    ("mistake_capture", MistakeCaptureFacts(
+        profile="adult", guest=False, lowered=False, voice_known=True, perhaps_the_tv=False,
+        private_turn=False, no_store=False, count_today=0, room="kitchen", place="home",
+    )),
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
     ("announce", _announce_facts()),
+    ("stt_hints", SttHintsFacts(on_house_network=True, private_room=False, has_private_words=True, stt_host="speech.local", guest_device=False, account_is_unknown=False)),
     ("alarm_stop", AlarmStopFacts("child", own=False, perhaps_the_tv=False, woke=True, snooze=False, quieted=1)),
     ("books", BooksFacts("adult", speaker_guest=False, speaker_child=False, speaker_voice_known=True, perhaps_the_tv=False, private_turn=False)),
     ("remind_others", RemindOthersFacts("adult", lowered=False, guest=False, child=False, private_turn=False, perhaps_the_tv=False)),
@@ -533,7 +542,7 @@ def test_lua_null_outcome_field_survives_while_missing_required_field_fails_clos
     ta_facts = TurnAccessFacts(
         ceiling="guest", device_user=None, is_gateway=False, mode="normal", guest_hint=False,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )
     fallback = TurnAccessOutcome(
         profile=ProfileName.UNKNOWN.value, caps=Cap.NONE.value,
@@ -580,7 +589,7 @@ def test_lua_null_outcome_field_survives_while_missing_required_field_fails_clos
         '    ceiling=f.ceiling, device_user=null, is_gateway=f.is_gateway, mode=f.mode,\n'
         '    guest_hint=f.guest_hint, limit=null, speaker_state=f.speaker_state,\n'
         '    speaker_person=null, speaker_ceiling=f.speaker_ceiling, speaker_caps=f.speaker_caps,\n'
-        '    playing=f.playing, turn_source=null, voice_recognized=f.voice_recognized,\n'
+        '    playing=f.playing, turn_source=null, voice_recognized=f.voice_recognized, place=f.place,\n'
         '  })\n'
         'end\n',
         decision="turn_access", delegates=("builtin",),
@@ -592,7 +601,7 @@ def test_omitting_any_nullable_outcome_field_fails_closed() -> None:
     ta_facts = TurnAccessFacts(
         ceiling="guest", device_user=None, is_gateway=False, mode="normal", guest_hint=False,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )
     # Cover every decision schema that defines a nullable outcome field.
     sample_facts = {name: facts for name, facts in _ROUND_TRIP_CASES}
@@ -626,7 +635,7 @@ def test_cross_decision_delegate_validation_failure_falls_back() -> None:
         'function decide(f) return delegate("turn_access", {'
         'ceiling="guest", is_gateway=false, mode="bogus_mode", guest_hint=false, '
         'speaker_state="none", speaker_ceiling="unknown", speaker_caps=0, '
-        'playing=false, voice_recognized=false}) end',
+        'playing=false, voice_recognized=false, place="home"}) end',
         decision="hosted_allowed", delegates=("turn_access",),
     )
     assert d_ta.decide("hosted_allowed", HostedAllowedFacts(caps=Cap.HOSTED_MODELS.value, guest=False, holds_private=False)).value == HostedAllowedOutcome(allowed=False)
@@ -636,13 +645,13 @@ def test_cross_decision_delegate_validation_failure_falls_back() -> None:
         'function decide(f) return delegate("builtin", {'
         'ceiling="guest", is_gateway=false, mode="bogus_mode", guest_hint=false, '
         'speaker_state="none", speaker_ceiling="unknown", speaker_caps=0, '
-        'playing=false, voice_recognized=false}) end',
+        'playing=false, voice_recognized=false, place="home"}) end',
         decision="turn_access", delegates=("builtin",),
     )
     ta_facts = TurnAccessFacts(
         ceiling="guest", device_user=None, is_gateway=False, mode="normal", guest_hint=False,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )
     assert d_bi.decide("turn_access", ta_facts).value == TurnAccessOutcome(
         profile=ProfileName.UNKNOWN.value, caps=Cap.NONE.value,
@@ -831,7 +840,7 @@ from household.policy_engine import PolicyDispatcher, PolicyLimits, PolicySpec
 from household.policy_lua import LuaPolicyEngine
 
 hf = HostedAllowedFacts(caps=1, guest=True, holds_private=False)
-ta = TurnAccessFacts(ceiling="guest", device_user=None, is_gateway=False, mode="normal", guest_hint=True, limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0, playing=False, turn_source=None, voice_recognized=False)
+ta = TurnAccessFacts(ceiling="guest", device_user=None, is_gateway=False, mode="normal", guest_hint=True, limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0, playing=False, turn_source=None, voice_recognized=False, place="home")
 
 def sweep_boundary(label, run_one, lo, hi, span=12):
     # Binary-search the transition where run_one(n) flips from "answered" to fallback/rejected.
@@ -918,12 +927,12 @@ def test_a_partial_override_keeps_the_teen_limit_unless_it_is_cleared() -> None:
     facts = TurnAccessFacts(
         ceiling="adult", device_user="Alice", is_gateway=False, mode="normal", guest_hint=False,
         limit="teen", speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )
     body = 'function decide(f) return delegate("builtin", {ceiling = f.ceiling, device_user = f.device_user, ' \
         'is_gateway = f.is_gateway, mode = f.mode, guest_hint = f.guest_hint, speaker_state = f.speaker_state, ' \
         'speaker_ceiling = f.speaker_ceiling, speaker_caps = f.speaker_caps, ' \
-        'playing = f.playing, turn_source = null, voice_recognized = f.voice_recognized%s}) end'
+        'playing = f.playing, turn_source = null, voice_recognized = f.voice_recognized, place = f.place%s}) end'
     builtin = PolicyDispatcher().decide("turn_access", facts).value
     kept = _dispatcher(body % "", decision="turn_access", delegates=("builtin",)).decide("turn_access", facts).value
     cleared = _dispatcher(body % ", limit = null", decision="turn_access", delegates=("builtin",)).decide(
@@ -937,7 +946,7 @@ def test_a_missing_fact_is_nil_and_a_missing_delegate_result_is_null() -> None:
     facts = TurnAccessFacts(
         ceiling="adult", device_user=None, is_gateway=False, mode="normal", guest_hint=False,
         limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
-        playing=False, turn_source=None, voice_recognized=False,
+        playing=False, turn_source=None, voice_recognized=False, place="home",
     )
     src = ('function decide(f) local r = delegate("builtin", f); '
            'assert(f.limit == nil and f.limit ~= null); assert(r.person == null and r.person ~= nil); return r end')

@@ -366,18 +366,25 @@ def test_the_forecast_is_read_with_the_get_forecasts_service(home_assistant: tup
     assert re.fullmatch(r"I don't have a forecast for tomorrow(, \w+day)?\.", _tool(ha, day="tomorrow"))
 
 
-def _slow(state_s: float, forecast_s: float, *, left: float | None = None) -> tuple[Any, list[str]]:
+def _slow(state_s: float, forecast_s: float, *, left: float | None = None,
+          release: Any = None) -> tuple[Any, list[str]]:
     """The tool with a Home Assistant that takes its time, and what it was asked for."""
     asked: list[str] = []
 
+    def _wait(seconds: float) -> None:
+        if release is not None:
+            release.wait(seconds)
+        else:
+            time.sleep(seconds)
+
     def state(_eid: str) -> dict[str, Any]:
         asked.append("state")
-        time.sleep(state_s)
+        _wait(state_s)
         return _state("cloudy", 4)
 
     def forecast(_eid: str, kind: str) -> list[dict[str, Any]]:
         asked.append(kind)
-        time.sleep(forecast_s)
+        _wait(forecast_s)
         return _daily(dt.datetime.now(HOME).date().isoformat(), ("cloudy", 4, 1, 0), *[("snowy", 0, -6, 90)] * 5) if kind == "daily" else []
 
     ha = SimpleNamespace(state=state, weather_forecast=forecast)
@@ -398,11 +405,20 @@ def test_only_what_the_question_needs_is_asked_for_and_all_at_once(args: dict[st
 
 
 def test_a_slow_home_assistant_is_named_within_the_time_of_the_turn() -> None:
+    import threading
+
+    release = threading.Event()
     began = time.monotonic()
-    late = dispatch("weather", {"day": "tomorrow"}, _slow(0, 1.5, left=1.2)[0])
-    assert re.fullmatch(r"Home Assistant took too long to give me the forecast for tomorrow(, \w+day)?\.", late)
-    assert dispatch("weather", {"day": "now"}, _slow(1.5, 0, left=1.2)[0]) == "Home Assistant took too long to tell me the weather."
-    assert time.monotonic() - began < 1.4
+    try:
+        late = dispatch("weather", {"day": "tomorrow"}, _slow(0, 1.5, left=1.2, release=release)[0])
+        assert re.fullmatch(r"Home Assistant took too long to give me the forecast for tomorrow(, \w+day)?\.", late)
+        assert dispatch("weather", {"day": "now"}, _slow(1.5, 0, left=1.2, release=release)[0]) == "Home Assistant took too long to tell me the weather."
+        assert time.monotonic() - began < 1.4
+    finally:
+        release.set()
+        for t in threading.enumerate():
+            if t.name.startswith("weather_"):
+                t.join(timeout=2.0)
 
 
 def test_the_day_is_the_one_at_home_and_not_of_the_host(home_assistant: tuple[HaClient, type[_HomeAssistant]]) -> None:

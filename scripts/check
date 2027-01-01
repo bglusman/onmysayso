@@ -5,6 +5,10 @@
 #   ./scripts/check --range A..B    # also check commit messages over A..B
 #   ./scripts/check --fast          # drop slow optional parts (gitleaks git-history scan); nothing mandatory
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
+#   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
+#   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
+#   ./scripts/check --flaky [FILES]    # repeat changed (or given) test files under varied conditions up to --budget (300 s) or --runs (50)
+#   ./scripts/check --counts-out F  # write JSON test counts for --part pytest:K/N or --part pytest-count
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,23 +17,70 @@ unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
 export PYTHONDONTWRITEBYTECODE=1
 
-fast=0 range="" lib=""
+fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 base="" budget="" runs="" flaky_files=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
     --range) range="${2:?--range needs BASE..HEAD}"; shift ;;
     --range=*) range="${1#--range=}" ;;
     --lib) lib="${2:?--lib needs a lib dir name, e.g. onmysayso-bench}"; shift ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
+    --part) part="${2:?--part needs a part name (checks, pytest:K/N, pytest-count, core, rest)}"; shift ;;
+    --part=*) part="${1#--part=}" ;;
+    --counts-out) counts_out="${2:?--counts-out needs a file path}"; shift ;;
+    --counts-out=*) counts_out="${1#--counts-out=}" ;;
+    --impacted) impacted=1; part="checks"; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then base="$2"; shift; fi ;;
+    --flaky) flaky=1 ;;
+    --base) base="${2:?--base needs a git ref}"; shift ;;
+    --runs) runs="${2:?--runs needs a positive integer}"; shift ;;
+    --budget) budget="${2:?--budget needs seconds}"; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *)
+      if [ "$flaky" -eq 1 ]; then
+        flaky_files+=("$1")
+      else
+        echo "unknown argument: $1" >&2; exit 2
+      fi
+      ;;
   esac
   shift
 done
 
+if [ "$flaky" -eq 1 ]; then
+  if [ -n "$part" ] || [ -n "$lib" ]; then
+    echo "--flaky cannot be combined with --part or --lib" >&2
+    exit 2
+  fi
+  flaky_args=()
+  [ -n "$base" ] && flaky_args+=(--base "$base")
+  [ -n "$budget" ] && flaky_args+=(--budget "$budget")
+  [ -n "$runs" ] && flaky_args+=(--runs "$runs")
+  exec uv run python -m checks.flaky ${flaky_args[@]+"${flaky_args[@]}"} ${flaky_files[@]+"${flaky_files[@]}"}
+fi
+
+if [ -n "$part" ] && [ -n "$lib" ]; then
+  echo "--part and --lib cannot be combined" >&2
+  exit 2
+fi
+pytest_spec=""
+case "$part" in
+  ""|checks|core|rest) ;;
+  pytest-count)
+    [ -n "$counts_out" ] || { echo "--part pytest-count requires --counts-out PATH" >&2; exit 2; }
+    ;;
+  pytest:*)
+    pytest_spec="${part#pytest:}"
+    python3 -c 'import sys; from checks.pytest_parts import parse_part; parse_part(sys.argv[1])' "$pytest_spec" || exit 2
+    ;;
+  *)
+    echo "unknown --part: $part (expected checks, pytest:K/N, pytest-count, core, rest)" >&2
+    exit 2
+    ;;
+esac
+
 passed=()
 tree=""
 summary() { rc=$?; [ -n "$tree" ] && rm -rf "$tree"; echo; echo "== scripts/check summary"; for s in ${passed[@]+"${passed[@]}"}; do echo "ok   $s"; done
-  [ "$rc" -ne 0 ] && echo "FAIL ${current:-?} (exit $rc)"; [ "$rc" -eq 0 ] && echo "all passed"; exit "$rc"; }
+  [ "$rc" -ne 0 ] && echo "FAIL ${current:-?} (exit $rc)"; [ "$rc" -eq 0 ] && { [ "$impacted" -eq 1 ] && echo "impacted passed (partial: the full run happens at GitHub)" || echo "all passed"; }; exit "$rc"; }
 trap summary EXIT
 
 step() { current="$1"; shift; echo "== $current"; "$@"; passed+=("$current"); }
@@ -57,40 +108,67 @@ if [ -n "$lib" ]; then
 fi
 
 # Seconds each, and a third of failed CI runs were one of these: they go before anything slow.
-if [ -n "$range" ]; then
-  step "commit_messages $range" python3 -m checks.commit_messages "$range"
+if [ "$impacted" -eq 1 ] && [ -z "$range" ]; then
+  base="${base:-$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)}"
+  [ "$(git rev-parse "$base")" = "$(git rev-parse HEAD)" ] || range="$base..HEAD"
 fi
-step "forbidden_files" python3 -m checks.forbidden_files
-step "infra_literals (report-only)" python3 -m checks.infra_literals
-step "uv sync --locked" uv sync --locked --quiet
-step "privacy_scan" uv run python -m checks.privacy_scan
-step "ruff" uv run ruff check .
-step "pyright" uv run python -m checks.typecheck
-step "pytest" uv run pytest -q
-step "Python core tests" uv run pytest -q core-py/tests
-step "household conformance (core-py)" uv run pytest tests/conformance/household -q --server-cmd "$PWD/.venv/bin/python core-py/endpoint.py --port {port} --config {config}"
-step "household simulation" uv run python -m evals.household.run > /dev/null
-# spec/: the Dafny reference model of the household policy rules (proofs) and the test vectors generated from it.
-# Locally it runs when dafny is installed (brew install dafny; pinned in spec/dafny/VERSION) and is skipped with a message
-# otherwise; CI installs the pinned release and fails without it.
-if command -v dafny >/dev/null 2>&1; then
-  step "dafny reference model: proofs verify, vectors current (spec/check)" spec/check
-elif [ -n "${CI:-}" ]; then
-  echo "== dafny $(cat spec/dafny/VERSION) must be installed in CI (spec/README.md)" >&2; current="dafny toolchain"; exit 1
-else
-  echo "== dafny not installed (brew install dafny): spec/check (proofs, vector freshness) SKIPPED"
-fi
-step "latency budget" python3 -m evals.latency.report --check-budget
-if command -v gitleaks >/dev/null 2>&1; then
-  # Scan tracked + untracked-not-ignored files only (a bare `dir .` would also scan .venv).
-  tree=$(mktemp -d)
-  git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do
-    [ -f "$f" ] && printf '%s\0' "$f"; done | tar --null -T - -cf - | tar -xf - -C "$tree"
-  step "gitleaks (working tree)" gitleaks dir --redact --no-banner "$tree"
-  if [ -n "$range" ] && [ "$fast" -eq 0 ]; then
-    step "gitleaks (commits $range)" gitleaks git --redact --no-banner --log-opts="$range" .
+if [ -z "$part" ] || [ "$part" = "checks" ]; then
+  if [ -n "$range" ]; then
+    step "commit_messages $range" python3 -m checks.commit_messages "$range"
   fi
-else
-  echo "== gitleaks not installed locally: skipped (CI runs it)"
+  step "forbidden_files" python3 -m checks.forbidden_files
+  step "infra_literals (report-only)" python3 -m checks.infra_literals
+fi
+step "uv sync --locked" uv sync --locked --quiet
+if [ -z "$part" ] || [ "$part" = "checks" ]; then
+  step "privacy_scan" uv run python -m checks.privacy_scan
+  step "ruff" uv run ruff check .
+  step "pyright" uv run python -m checks.typecheck
+fi
+if [ -z "$part" ]; then
+  step "pytest" uv run pytest -q
+elif [ -n "$pytest_spec" ]; then
+  if [ -n "$counts_out" ]; then
+    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" --counts-out "$counts_out" -- -q
+  else
+    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" -- -q
+  fi
+elif [ "$part" = "pytest-count" ]; then
+  step "pytest-count" uv run python -m checks.pytest_parts collect --out "$counts_out"
+fi
+if [ -z "$part" ] || [ "$part" = "core" ]; then
+  step "Python core tests" uv run pytest -q core-py/tests
+fi
+if [ -z "$part" ] || [ "$part" = "rest" ]; then
+  step "household conformance (core-py)" uv run pytest tests/conformance/household -q --server-cmd "$PWD/.venv/bin/python core-py/endpoint.py --port {port} --config {config}"
+  step "household simulation" uv run python -m evals.household.run > /dev/null
+  # spec/: the Dafny reference model of the household policy rules (proofs) and the test vectors generated from it.
+  # Locally it runs when dafny is installed (brew install dafny; pinned in spec/dafny/VERSION) and is skipped with a message
+  # otherwise; CI installs the pinned release and fails without it.
+  if command -v dafny >/dev/null 2>&1; then
+    step "dafny reference model: proofs verify, vectors current (spec/check)" spec/check
+  elif [ -n "${CI:-}" ]; then
+    echo "== dafny $(cat spec/dafny/VERSION) must be installed in CI (spec/README.md)" >&2; current="dafny toolchain"; exit 1
+  else
+    echo "== dafny not installed (brew install dafny): spec/check (proofs, vector freshness) SKIPPED"
+  fi
+  step "latency budget" python3 -m evals.latency.report --check-budget
+fi
+if [ -z "$part" ] || [ "$part" = "checks" ]; then
+  if command -v gitleaks >/dev/null 2>&1; then
+    # Scan tracked + untracked-not-ignored files only (a bare `dir .` would also scan .venv).
+    tree=$(mktemp -d)
+    git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do
+      [ -f "$f" ] && printf '%s\0' "$f"; done | tar --null -T - -cf - | tar -xf - -C "$tree"
+    step "gitleaks (working tree)" gitleaks dir --redact --no-banner "$tree"
+    if [ -n "$range" ] && [ "$fast" -eq 0 ]; then
+      step "gitleaks (commits $range)" gitleaks git --redact --no-banner --log-opts="$range" .
+    fi
+  else
+    echo "== gitleaks not installed locally: skipped (CI runs it)"
+  fi
+fi
+if [ "$impacted" -eq 1 ]; then
+  step "impacted tests" uv run python -m checks.impacted ${base:+--base "$base"} ${budget:+--budget "$budget"}
 fi
 current=""

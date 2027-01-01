@@ -2,40 +2,4 @@
 # Every entry is pinned to (scene, satellite, check, reason).
 # max_known_failures is a ratchet: it may only go down once this file is on main.
 
-max_known_failures = 6
-
-[[failure]]
-scene = "evening_wake_one_word"
-satellite = "computer"
-check = "light_on"
-reason = "TranscriptWakeDetector drops joined one-word wake phrase 'SaySo' when trust_wake_model is false (the local-satellite default)."
-
-[[failure]]
-scene = "evening_wake_one_word"
-satellite = "matrix_call"
-check = "light_on"
-reason = "TranscriptWakeDetector drops joined one-word wake phrase 'SaySo' when wake_word is required."
-
-[[failure]]
-scene = "evening_meet_theo_in_call"
-satellite = "matrix_call"
-check = "person_enrolled"
-reason = "livekit_agent.room_agent.build_core does not wire Introductions, so 'Meet Theo' does nothing in a call."
-
-[[failure]]
-scene = "evening_combined"
-satellite = "computer"
-check = "light_on"
-reason = "Combined evening hits 'SaySo' wake drop on local-satellite (default trust_wake_model=false)."
-
-[[failure]]
-scene = "evening_combined"
-satellite = "matrix_call"
-check = "light_on"
-reason = "Combined evening hits 'SaySo' wake drop on matrix_call when wake_word=required."
-
-[[failure]]
-scene = "evening_combined"
-satellite = "room_speaker"
-check = "wording_contains"
-reason = "The room speaker removes only 'librarian' from what was heard, so 'say so, meet Theo' never starts an introduction."
+max_known_failures = 0

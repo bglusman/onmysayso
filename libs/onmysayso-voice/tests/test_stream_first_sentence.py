@@ -656,6 +656,14 @@ def test_a_barge_in_cuts_an_interim_line_and_it_is_not_said_later():
 def test_no_interim_line_over_someone_who_has_gone_on_talking(finished):
     t, tts, core, brain = waiting()
     brain.due.clear()
+    read = core._stt.transcribe
+
+    async def slowly(sound):  # what they said is not known yet when the line comes; noise, once known, does not hold it back
+        text = await read(sound)
+        await asyncio.sleep(0 if text else 0.35)
+        return text
+
+    core._stt.transcribe = slowly
 
     async def script():
         await say(t, ADULT, 0.2)

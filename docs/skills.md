@@ -11,7 +11,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | Ability | Try saying | Who may by default | What leaves the house | Tested |
 | --- | --- | --- | --- | --- |
 | Time and Date | "what time is it"; "what is today's date" | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
-| Weather | "what's the weather like tomorrow"; "do I need a coat today"; "weather this week" | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. Reads Home Assistant state; your HA weather integration may contact its provider. | tests only |
+| Weather | "what's the weather like tomorrow"; "do I need a coat today"; "weather this week" | grown-up, teen, household, guest, child, unknown voice | Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather. | tests only |
 | Timers | "set a timer for 5 minutes"; "how long is left on the pasta timer"; "cancel all timers" | grown-up, teen, household, guest, child, unknown voice (not on private turns) | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
 | Lights | "turn on the kitchen light"; "dim the office lamp to 30 percent"; "make the den spots warmer" | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
 | Other Home Devices | "what is the office temperature"; "turn off the den fan"; "check the front door sensor" | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
@@ -42,13 +42,13 @@ Report the current local date and time.
 
 ### Weather
 
-Read current conditions, today, tonight, tomorrow, named days, or the next few days from Home Assistant, plus rain, freeze, and clothing questions.
+Read current conditions, today, tonight, tomorrow, named days, or the next few days from Home Assistant or Open-Meteo, plus rain, freeze, and clothing questions.
 
 - **Try saying:** "what's the weather like tomorrow"; "do I need a coat today"; "weather this week"
 - **Who may by default:** grown-up, teen, household, guest, child, unknown voice
-- **What leaves the house:** No extra data sent by this ability. Reads Home Assistant state; your HA weather integration may contact its provider.
+- **What leaves the house:** Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.
 - **Tested:** tests only
-- **Note:** Home Assistant only knows your home location; for another place it says so and offers web search when allowed.
+- **Note:** Uses Home Assistant when available, otherwise Open-Meteo if `weather.place` is set in `household.json` (Weather data by Open-Meteo.com, CC BY 4.0). For another place it says so and offers web search when allowed.
 
 ### Timers
 

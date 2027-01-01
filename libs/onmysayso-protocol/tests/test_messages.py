@@ -277,10 +277,13 @@ def test_a_turn_says_how_the_speaker_is_known(voice):
 
 
 @pytest.mark.parametrize("voice", ["voice", {}, {"how": "guess"}, {"how": "none", "why": "bored"}, {"how": "none", "nearest": "a\nb"},
-                                   {"how": "voice", "saved": "alex"}, {"how": "voice", "saved": [""]}, {"how": "voice", "saved": ["x"] * 65}])
-def test_an_odd_account_of_how_the_speaker_is_known_is_left_out(voice):
+                                   {"how": "voice", "saved": "alex"}, {"how": "voice", "saved": [""]}, {"how": "voice", "saved": ["x"] * 65},
+                                   {"how": "session", "alike": "false"}, {"how": "session", "alike": 0}, {"how": "session", "alike": 1}])
+def test_an_odd_account_of_how_the_speaker_is_known_fails_closed(voice):
     frame = {"type": "turn.start", "turn_id": "t1", "input": "text", "text": "hi", "speaker": {"account": "@a:x", "voice": voice}}
-    assert m.parse_client(json.dumps(frame)).speaker == m.TurnSpeaker("@a:x")
+    parsed = m.parse_client(json.dumps(frame)).speaker
+    assert parsed == m.TurnSpeaker("@a:x", voice=m.SpeakerVoice(how="none", why="failed"))
+    assert m.voice_is_assumed(parsed.voice) is True
 
 
 def test_a_device_names_only_media_players_to_watch_and_is_told_only_on_or_off():

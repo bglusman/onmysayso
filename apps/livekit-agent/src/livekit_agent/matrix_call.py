@@ -25,7 +25,7 @@ from onmysayso_voice.speakerid.policy import Tier
 
 from livekit_agent import matrix_rtc as rtc_rules
 from onmysayso_client.settings import on_house_network
-from livekit_agent.config import Config
+from livekit_agent.config import Config, wake_word_status_line
 from livekit_agent.lk_transport import LiveKitTransport
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig
@@ -331,6 +331,7 @@ class CallSession:
             await publisher.start()  # visible in the call only once we can hear and speak
             self.joined = True
             log.info("joined the call in %s", self._room)
+            log.info("%s", wake_word_status_line(self._cfg, room=self._room))
             waits = [asyncio.create_task(w.wait()) for w in (self.stop, publisher.lost)] + [core_task]
             await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
             for w in waits[:2]:

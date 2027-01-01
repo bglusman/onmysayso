@@ -5,6 +5,8 @@ from __future__ import annotations
 import tomllib
 from typing import Any
 
+from onmysayso_voice.turn_config import DEFAULT_TURN_SILENCE_S, MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
+
 from household_admin import pairing
 from household_admin.engine import Context
 from household_admin.operations import registry
@@ -15,13 +17,15 @@ from household_admin.shapes import choice, flag, listing, maybe, number, text, t
 from household_admin.store import Draft, Refused, Workspace, satellite_config
 from household_admin.words import a, satellite_name
 
+_PLACE = thing({"name": STR, "has_home_control": flag(), "has_speakers": flag(), "timezone": STR, "until": STR})
 _WHO = thing({"person": STR, "role": STR, "account": STR})
-_LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(number()), "conversation_max_s": number(), "interrupt": flag(),
+_LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(number()), "conversation_max_s": number(), "turn_silence_s": number(), "interrupt": flag(),
                     "while_playing": STR, "hears_playing": listing(STR), "tone": maybe(flag())})
 _ONE = thing({
     "id": STR, "name": STR, "kind": STR, "room": STR, "place": STR, "room_kind": STR, "owner": STR, "who": listing(_WHO), "privacy": STR,
     "unknown_may": STR, "tells_voices_apart": flag(), "records": flag(), "listening": maybe(_LISTENING), "problem": STR, "settings_here": flag(),
-    "state": STR, "says": STR, "playing": STR, "last_seen": maybe(number()), "muted": maybe(flag())})
+    "state": STR, "says": STR, "playing": STR, "last_seen": maybe(number()), "muted": maybe(flag()),
+    "version_state": STR, "version_says": STR})
 
 
 def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
@@ -38,13 +42,14 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
     if device.get("user"):
         who = [{"person": device["user"], "role": str(device.get("ceiling", "unknown")), "account": ""}]
     out: dict[str, Any] = {
-        "id": device_id, "name": satellite_name(draft.labels, device_id), "place": str(label.get("place", "")), "who": who,
+        "id": device_id, "name": satellite_name(draft.labels, device_id), "place": str(device.get("place") or label.get("place", "")), "who": who,
         "privacy": str(device.get("default_mode") or "normal"), "settings_here": device_id in draft.satellites,
         "problem": Workspace.satellite_problem(draft, device_id) if device_id in draft.satellites else "",
         "kind": "voice" if "host" in raw.get("device", {}) else "computer" if raw else "voice" if device.get("gateway") else "web",
         "room": str(raw.get("room", {}).get("name") or label.get("room", "")), "room_kind": str(raw.get("room", {}).get("kind", "")),
         "owner": "", "unknown_may": "", "tells_voices_apart": False, "records": False, "listening": None,
-        "state": now["state"], "says": now["says"], "playing": now["playing"], "last_seen": now["last_seen"], "muted": now["muted"]}
+        "state": now["state"], "says": now["says"], "playing": now["playing"], "last_seen": now["last_seen"], "muted": now["muted"],
+        "version_state": now["version_state"], "version_says": now["version_says"]}
     if cfg is None:
         return out
     voice = hasattr(cfg, "playback")
@@ -55,13 +60,14 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
         "listening": {
             "wake": "acoustic" if voice else cfg.wake, "names": [w.replace("_", " ") for w in cfg.wake_words] if voice else list(cfg.phrases),
             "after_answer_s": cfg.listen_s if voice else cfg.idle_s, "conversation_max_s": cfg.conversation_max_s,
+            "turn_silence_s": cfg.turn_detector.turn_silence_s,
             "interrupt": cfg.barge_in if voice else cfg.echo != "mute", "tone": None if voice else cfg.tone,
             "while_playing": cfg.playback.behavior if voice and cfg.playback.sources else "", "hears_playing": list(cfg.playback.sources) if voice else []}})
     return out
 
 
 @registry.read("satellites.list", "Lists every satellite: its room, who speaks there, how it listens and what is known of it now. When it last heard somebody is told only to those who may read what people said.",
-               gives=thing({"satellites": listing(_ONE), "rooms": listing(STR), "gaps": thing({}, more=True)}))
+               gives=thing({"satellites": listing(_ONE), "rooms": listing(STR), "places": listing(_PLACE), "gaps": thing({}, more=True)}))
 def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     draft = ctx.ws.current().draft
     devices = [d for d in draft.household.get("devices", []) if isinstance(d, dict) and d.get("device_id")]
@@ -69,8 +75,23 @@ def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     if not (ctx.caller.owner or ctx.caller.words):  # when somebody last spoke comes from the record, and tells who is at home
         now = {i: {**s, "last_seen": None} for i, s in now.items()}
     rows = [_describe(draft, d, now[str(d["device_id"])]) for d in devices]
-    speakers = (draft.household.get("media") or {}).get("speakers") or {}
-    return {"satellites": rows, "rooms": sorted({r["room"] for r in rows if r["room"]} | set(speakers)), "gaps": ctx.live.gaps()}
+    raw_places = draft.household.get("places") if isinstance(draft.household.get("places"), dict) else None
+    if raw_places:
+        speakers: set[str] = set()
+        places_out = []
+        for pname, pspec in raw_places.items():
+            ps = pspec if isinstance(pspec, dict) else {}
+            pm = ps.get("media") if isinstance(ps.get("media"), dict) else None
+            speakers.update((pm or {}).get("speakers") or {})
+            places_out.append({"name": str(pname), "has_home_control": ps.get("ha") is not None,
+                               "has_speakers": pm is not None, "timezone": str(ps.get("timezone") or ""),
+                               "until": str(ps.get("until") or "")})
+    else:
+        speakers = set((draft.household.get("media") or {}).get("speakers") or {})
+        places_out = [{"name": "home", "has_home_control": draft.household.get("ha") is not None,
+                       "has_speakers": draft.household.get("media") is not None,
+                       "timezone": str(draft.household.get("timezone") or ""), "until": ""}]
+    return {"satellites": rows, "rooms": sorted({r["room"] for r in rows if r["room"]} | speakers), "places": places_out, "gaps": ctx.live.gaps()}
 
 
 @registry.edit("satellites.rename", "Changes the name that people see for a satellite.", restart=Restart.NONE,
@@ -147,6 +168,7 @@ def set_unknown(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
                restart=Restart.SATELLITE, needs=("satellite",), takes={
                    "satellite": SATELLITE, "after_answer_s": number(1, 120, what="seconds it keeps listening after an answer"),
                    "conversation_max_s": number(10, 1800, what="after this long its name is needed again"),
+                   "turn_silence_s": number(MIN_TURN_SILENCE_S, MAX_TURN_SILENCE_S, what="seconds it waits when you pause"),
                    "interrupt": flag("talking over an answer stops it"), "tone": flag("a short tone when it wakes"),
                    "while_playing": choice("careful", "button", "off", what="careful: only known voices count; button: only the button wakes it"),
                    "wake": choice("acoustic", "off", what="off: it answers everything it hears")})
@@ -158,6 +180,11 @@ def set_listening(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
         changes[("listening", "listen_s" if voice else "idle_s")] = args["after_answer_s"]
     if "conversation_max_s" in args:
         changes[("listening", "conversation_max_s")] = args["conversation_max_s"]
+    if "turn_silence_s" in args:
+        listening_raw = draft.satellite(device_id).get("listening")
+        has_key = isinstance(listening_raw, dict) and "turn_silence_s" in listening_raw
+        if args["turn_silence_s"] != DEFAULT_TURN_SILENCE_S or has_key:
+            changes[("listening", "turn_silence_s")] = args["turn_silence_s"]
     if "interrupt" in args:
         changes[("listening", "barge_in") if voice else ("echo", "mode")] = args["interrupt"] if voice else ("software" if args["interrupt"] else "mute")
     only_voice, only_computer = {"while_playing"} & set(args), {"tone", "wake"} & set(args)

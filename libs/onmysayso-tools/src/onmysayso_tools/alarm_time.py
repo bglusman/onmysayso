@@ -161,6 +161,12 @@ def resolve_tz(tz_name: str | None) -> dt.tzinfo:
     return ZoneInfo(name) if name else (dt.datetime.now().astimezone().tzinfo or dt.UTC)
 
 
+def now_in_zone(tz_name: str | None, ts: float | None = None) -> dt.datetime:
+    """Current time (or ``ts``) in ``tz_name``, falling back to the system zone when unset."""
+    tz = resolve_tz(tz_name)
+    return dt.datetime.now(tz) if ts is None else dt.datetime.fromtimestamp(ts, tz)
+
+
 def _w2i(raw: str) -> int | None:
     s = raw.strip().lower().replace("-", " ")
     if s.isdigit():

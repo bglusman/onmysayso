@@ -18,12 +18,15 @@ old configuration formats, features that work only with a local model.
 
 ## The gate
 
-Python 3.12 and the `uv` version in `scripts/uv-pin.env`. The whole gate takes about half an hour.
+Python 3.12 and the `uv` version in `scripts/uv-pin.env`. Locally the whole gate runs sequentially and takes about half an hour; in CI the same `./scripts/check` runs in parallel parts (`--part checks`, `--part pytest:1/8`..`8/8`, `--part pytest-count`, `--part core`, `--part rest`) so it finishes in about 10 minutes.
 
 ```sh
 unset UV_ENV_FILE
 uv sync --locked
-./scripts/check          # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check                      # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
+./scripts/check --impacted           # before a push: the cheap checks and the tests your change touches, about 3 minutes; the full run happens at GitHub
+./scripts/check --part checks        # cheap checks only (lint, typing, privacy scan, gitleaks)
+./scripts/check --part pytest:3/8    # one balanced shard of the root pytest suite
 ./scripts/check --lib onmysayso-voice    # one library alone
 ```
 
@@ -34,6 +37,22 @@ uv sync --locked
   review looks for.
 - By contributing you agree that your work is under the licence of this repository ([Apache-2.0](LICENSE)). Say where borrowed code, data,
   sounds or models come from, and under which licence, in [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+## Flaky tests
+
+When a test passes sometimes and fails sometimes, do not guess:
+
+1. **Repeat it:** run `./scripts/check --flaky path/to/test_file.py` (it cycles plain, a sluggish asyncio loop, shuffled
+   order, a busy machine, after and before other files in the same suite, and another `PYTHONHASHSEED`/`TZ`). When it fails, keep the one
+   repro command it prints. Use `pytest --leftovers-per-test` if the root `conftest.py` check flags state left by a file.
+2. **Write down what the test shares:** clock, order, files, ports, threads, logging, environment, or queue of a
+   transport. Anything left behind after the file runs belongs in teardown (or a fixture that restores it).
+3. **Force the bad moment instead of waiting for it:** hold the lock, step the clock, or let the slow side be slow so
+   the interleaving happens on every run, not only on a slow machine.
+4. **Show that the test fails without the repair:** run it against the unfixed code (or a temporary broken copy) and
+   confirm it fails for the right reason every time.
+5. **Repair the cause:** fix the shared state, race, or clock coupling. Never patch a flaky test with a longer timeout,
+   a retry, or a skip.
 
 ## No real households
 

@@ -611,7 +611,6 @@ def test_config_rejects_a_blank_user() -> None:
 
 
 def test_endpoint_refuses_config_together_with_fixture_devices_or_time_scale() -> None:
-    sys.path.insert(0, str(HERE.parent))
     import endpoint
 
     for extra in (["--fixture-devices"], ["--time-scale", "5"]):

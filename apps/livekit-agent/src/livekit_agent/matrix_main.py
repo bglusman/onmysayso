@@ -15,10 +15,12 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
+from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport.raw_audio import expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
+from onmysayso_client.people import check_people
 from onmysayso_client.settings import ConfigError, secret
-from livekit_agent.config import CONFIG_ENV
+from livekit_agent.config import CONFIG_ENV, wake_word_status_line
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig, doctor_findings, load_matrix
@@ -107,7 +109,7 @@ def text_chats(cfg: Any, mcfg: MatrixConfig, client: MatrixClient) -> TextChats 
     if cfg.brain != "core":
         return None
     token = secret(cfg.core.token_env) or ""  # build_core has already refused to start without it
-    return TextChats(client, mcfg.user_id, cfg.participants, lambda room: CoreBrain(cfg.core, token, room=room))
+    return TextChats(client, mcfg.user_id, cfg.participants, lambda room: CoreBrain(cfg.core, token, room=room, satellite_kind="matrix_chat"))
 
 
 async def _watch(cfg: Any, mcfg: MatrixConfig, client: MatrixClient, path: str | None) -> int:
@@ -129,11 +131,22 @@ async def _run(mode: str, path: str | None, require_recording: bool = False, inv
             return 0
         if mode == "check":
             lines = await check(mcfg, client)
+            lines.append(f"ok   {wake_word_status_line(cfg)}")
+            if cfg.people is not None:
+                try:
+                    lines.append(f"ok   {check_people(cfg.people, channel=VoiceChannel.CALL)}")
+                except ConfigError as e:
+                    lines.append(f"FAIL {e}")
             lines.append(recording_line(require_recording, cfg))
             print("\n".join(lines))
             return 1 if any(x.startswith("FAIL") for x in lines) else 0
         export_worker_env(cfg)
-        check_recording(require=require_recording, cfg=cfg)
+        wake_line = wake_word_status_line(cfg)
+        if cfg.wake_word == "off" or any(m == "off" for m in cfg.wake_word_rooms.values()):
+            logging.getLogger("livekit_agent.matrix").warning("%s", wake_line)
+        else:
+            logging.getLogger("livekit_agent.matrix").info("%s", wake_line)
+        check_recording(require=require_recording, cfg=cfg, create=True)
         return await run_until_signal(_watch(cfg, mcfg, client, path))
     finally:
         await client.close()

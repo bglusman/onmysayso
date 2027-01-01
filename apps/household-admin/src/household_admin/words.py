@@ -54,6 +54,7 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "people.*.style": "How it talks to {0}",
     "people.*.ask_first": "Asks {0} what they think first",
     "people.*.memory": "Remembers what {0} says, for them alone",
+    "people.*.words": "Private speech words of {0}",
     "llm.url": "Address of the chat model", "llm.model": "Chat model", "llm.api_key_env": "Name of the chat model's key",
     "llm.private_capable": "Chat model may hear private things",
     "hosted": "Second chat model, for known adults", "hosted.url": "Address of the second chat model", "hosted.model": "Second chat model",
@@ -67,6 +68,11 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "ha.token_env": "Name of the Home Assistant key",
     "media": "Music", "media.music.backend": "Music service", "media.speakers.*": "Speaker of the {0}", "media.default_room": "Usual room for music",
     "media.max_volume": "Loudest volume, in percent", "recipes": "Recipes", "recipes.enabled": "Recipes", "programs": "Several steps in one go",
+    "stt_hints": "Own words for speech-to-text", "stt_hints.max_count": "Most words given as hints", "stt_hints.max_bytes": "Most text given as hints, in bytes",
+    "devices.*.stt_host": "Speech-to-text server of this satellite",
+    "weather": "Weather", "weather.source": "Where weather forecasts come from",
+    "weather.units": "Units of the online weather", "weather.place": "Weather place", "weather.place.name": "Name of the weather place",
+    "weather.place.latitude": "Latitude (sent rounded to 1 decimal)", "weather.place.longitude": "Longitude (sent rounded to 1 decimal)",
     "questions_allow_children": "Children may play the question game",
     "debug.save_requests": "Record of requests", "debug.keep_days": "Days the record is kept", "debug.save_everyone": "Record guests and unknown voices too",
     "policy.dir": "Folder of the scripts", "policy.decisions.*": "Rule “{0}”", "policy.decisions.*.file": "Script of the rule “{0}”",
@@ -78,7 +84,7 @@ _SATELLITE: dict[str, str] = {
     "people.newcomers": "Can be introduced aloud", "people.children": "Children", "people.accounts": "Known voices",
     "people.sensitivity": "How sure it must be of a voice", "listening.wake": "Waits for its name", "listening.phrases": "Names it answers to",
     "listening.idle_s": "Seconds it keeps listening after an answer", "listening.listen_s": "Seconds it waits for somebody to speak",
-    "listening.conversation_max_s": "Longest conversation, in seconds", "listening.barge_in": "Can be interrupted", "echo.mode": "Can be interrupted",
+    "listening.conversation_max_s": "Longest conversation, in seconds", "listening.turn_silence_s": "How long it waits when you pause, in seconds", "listening.barge_in": "Can be interrupted", "echo.mode": "Can be interrupted",
     "listening.tone": "Tone when it wakes", "while_playing.behavior": "While something plays", "while_playing.sources": "What it can hear playing",
     "recording.enabled": "Records the sound", "device.wake_word": "Name it answers to",
 }
@@ -86,6 +92,7 @@ _VALUES: dict[str, str] = {
     "shared": "shared, everybody is a guest", "private": "private", "careful": "careful", "button": "only the button", "off": "off",
     "gemini-decision-2": "online (opencode.ai)", "local": "at home", "auto": "automatic", "all_but_high_harm": "everything but the sensitive things",
     "all": "everything", "music_assistant": "Music Assistant", "acoustic": "yes", "transcript": "yes, by writing down everything it hears",
+    "home_assistant": "Home Assistant", "open_meteo": "Open-Meteo (online)", "metric": "Celsius and kilometres", "imperial": "Fahrenheit and miles",
     **{k: v for k, v in ROLES.items() if k in ("adult", "teen", "child")}, "unknown": "as little as possible", "restricted": "as little as possible",
 }
 
@@ -269,6 +276,11 @@ def _goes_out(cfg: HouseholdConfig) -> dict[str, str]:
         out["music"] = "The names of songs people ask for go to the services set up in Music Assistant."
     if cfg.recipes is not None:
         out["recipes"] = "The names of dishes people ask for go to TheMealDB."
+    if cfg.weather.source in ("auto", "open_meteo") and cfg.weather.place is not None:
+        out["weather"] = (
+            "Coordinates rounded to one decimal (about 10 km), forecast days and units go to "
+            "api.open-meteo.com for weather (never who asked or the words, and never on private turns)."
+        )
     for s in cfg.mcp.servers if cfg.mcp else ():
         for t in s.tools:
             who = f"{t.users.who.value} {sorted(t.users.people)}"
@@ -375,9 +387,9 @@ def widens(now: Current, draft: Draft, cfg: HouseholdConfig) -> list[str]:
     for person, p in cfg.people.items():
         if p.memory and not (old and person in old.people and old.people[person].memory):
             out.append(f"What {person} says is remembered, for them alone.")
-    if old and old.ha.dry_run and not cfg.ha.dry_run:
+    if old and old.ha is not None and old.ha.dry_run and cfg.ha is not None and not cfg.ha.dry_run:
         out.append("Practice mode ends: the assistant really switches things.")
-    if cfg.ha.home_tool and not (old and old.ha.home_tool):
+    if cfg.ha is not None and cfg.ha.home_tool and not (old and old.ha is not None and old.ha.home_tool):
         out.append("People who may use devices can now switch what Home Assistant shares.")
     servers = {s.name: s for s in old.mcp.servers} if old and old.mcp else {}
     for s in cfg.mcp.servers if cfg.mcp else ():

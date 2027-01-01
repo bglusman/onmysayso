@@ -21,17 +21,17 @@ from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscrib
 from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import expire_at_startup, recording_banner, recording_dirs, recording_env
 from onmysayso_voice.transport import BargeIn, Brain, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
 from onmysayso_voice.wakeword import StreamVad
 from esphome_satellite.audio_server import AudioServer
 from esphome_satellite.config import Config
 from esphome_satellite.device import Device
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, make_recorder
+from onmysayso_client.hearing import TurnSource, make_recorder
 from esphome_satellite.loudspeaker import ComputerSpeaker, Loudspeaker
-from onmysayso_client.people import introductions, load_picker
+from onmysayso_client.people import build_people_wiring
 from esphome_satellite.transport import ECHO_SETTLE_MS, EspTransport, Phase, ResetPolicy
 
-HEARTBEAT_S, RECONNECT_S, PRUNE_S = 20.0, 10.0, 3600.0
+HEARTBEAT_S, RECONNECT_S, PLACE_REFUSED_RETRY_S, PRUNE_S = 20.0, 10.0, 3600.0, 3600.0
 log = logging.getLogger(__name__)
 
 
@@ -78,12 +78,17 @@ class Session:
         self._turn_source_var: contextvars.ContextVar[TurnSource | None] = contextvars.ContextVar("turn_source", default=None)
         self._follow_lock = asyncio.Lock()
         self._following: set[asyncio.Task[None]] = set()
+        transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
+        hint_cb = getattr(transcriber, "set_hints", None)
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room, in_house=True,
+                                          satellite_kind="room_speaker",
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
-                                          is_playing=(lambda: self.playback.active) if cfg.playback.sources else None)
+                                          is_playing=(lambda: self.playback.active) if cfg.playback.sources else None,
+                                          stt_host=cfg.stt.host,
+                                          on_stt_hints=hint_cb if callable(hint_cb) else None)
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
-        gate = WakeGate(TranscriptWakeDetector(), mode="wake_word")
+        gate = WakeGate(TranscriptWakeDetector(cfg.phrases), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
             loudspeaker = ComputerSpeaker(cfg.speaker)
         server = AudioServer(loudspeaker)
@@ -97,37 +102,44 @@ class Session:
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in cfg.speakers()], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
         log.warning("%s", recording_banner(recorder is not None, env))
-        if picker is None and cfg.people is not None:
-            if cfg.people.newcomers or cfg.people.still_learning:
-                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
-            else:
-                picker = load_picker(cfg.people, self._brain, clock=clock)
-        if picker is not None and recorder is not None:
-            picker = RecordingPicker(picker, recorder)
-        if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg.people, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
-                                   playback_mode=lambda: self.playback.mode,
-                                   turn_source=self._turn_source_for_picker)
+        if cfg.people is not None:
+            picker, self._brain = build_people_wiring(
+                cfg.people, self._brain, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,
+                recorder=recorder, picker=picker, playback_mode=lambda: self.playback.mode,
+                turn_source=self._turn_source_for_picker, clock=clock,
+            )
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
+        voices_apart = cfg.people is not None or picker is not None
+        _, unfinished_wait_s = turn_patience(cfg.turn_detector, cfg.unfinished_wait_s, voices_apart=voices_apart)
         try:
-            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
         self.core = VoiceCore(
-            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
+            transcriber=transcriber,
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
-            person_picker=picker, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
+            person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, on_event=self._event)
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, on_event=self._event)
         self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon
         self.transport.on_mic_closed = self.core.microphone_closed
         self.transport.on_listen_start = self._listen_start
         self.transport.on_listen_end = self._listen_end
+        if callable(set_urls := getattr(self._brain, "set_stream_url_handlers", None)):
+            set_urls(
+                lambda _sid, url, _kind, _title, _seek, vol: (
+                    self.device.control_media("volume", vol) if vol is not None else None,
+                    self.device.play_media_url(url),
+                ),
+                lambda _sid, action, vol: self.device.control_media(action, vol),
+            )
+            if hasattr(self.device, "on_media"):  # a stand-in for the device plays nothing beside the voice
+                self.device.on_media = getattr(self._brain, "stream_url_state", self.device.on_media)
         if callable(plays_here := getattr(self._brain, "plays_here", None)):
             self.transport.plays_here = lambda: bool(plays_here())
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
@@ -224,7 +236,7 @@ class Session:
             if shown != self.core_problem:
                 self.core_problem = shown
                 self._on_change()
-            await asyncio.sleep(RECONNECT_S)
+            await asyncio.sleep(PLACE_REFUSED_RETRY_S if problem and problem.startswith("core refused:") else RECONNECT_S)
 
     def _transition_mode(self, mode: str) -> tuple[str, str] | None:
         if mode == self._last_mode:

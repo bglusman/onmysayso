@@ -27,7 +27,7 @@ export function view(data, { rest: [id], go }) {
     stage(unknown || !data.satellites.length ? "plain" : away.length ? "some" : "yes", away.length ? `${list(away.map((s) => s.name))} ${away.length === 1 ? "is" : "are"} not there.` : "Where it listens.",
       h("p.lead", {}, "A satellite is a microphone and a speaker in a room: a small device, a computer or your phone."), h("div.actions", {}, goto("Add a satellite", "/rooms/new", "on-colour"))),
     data.satellites.length ? rowTable(["Satellite", "How it is", "What it does", ""], data.satellites.map((s) => row([h("h2.big", {}, h("a", { href: `/rooms/${s.id}`, "data-key": `open ${s.id}` }, s.name)), h("p.small", {}, [upper(s.room || "no room"), KINDS[s.kind], s.place].filter(Boolean).join(", "))],
-      h("p.chips", {}, stateChip(s), s.room_kind === "private" ? chip("hush", `Private, ${s.owner || "one person"}`) : s.tells_voices_apart ? chip("yes", "Knows voices") : s.kind === "web" ? null : chip("some", "Everybody is a guest"), s.records && chip("some", "Records sound"), s.problem && chip("no", "Needs repair")),
+      h("p.chips", {}, stateChip(s), s.room_kind === "private" ? chip("hush", `Private, ${s.owner || "one person"}`) : s.tells_voices_apart ? chip("yes", "Knows voices") : s.kind === "web" ? null : chip("some", "Everybody is a guest"), s.version_state !== "unknown" && chip(s.version_state === "same" ? "yes" : "some", s.version_says), s.records && chip("some", "Records sound"), s.problem && chip("no", "Needs repair")),
       h("p", {}, s.state === "unknown" ? s.last_seen ? `Last heard ${ago(s.last_seen)}.` : "Not heard yet." : `${s.playing ? `${s.says}: ${s.playing}` : s.says}.`, " ", known(s).length ? `Speaks with ${list(known(s).map((w) => w.person))}.` : "Speaks with whoever is there."),
       s.problem && h("p", {}, s.problem), goto("Settings", `/rooms/${s.id}`)))) : empty("It has no ears yet.", "Add a first satellite, and it can hear you.", goto("Add a satellite", "/rooms/new")),
     data.gaps.now && h("p.note", {}, data.gaps.now),
@@ -45,6 +45,7 @@ function detail(s, data) {
   const readOnly = !s.settings_here && s.kind !== "web";
   const after = l && input({ type: "number", value: l.after_answer_s, min: "1", max: "120", inputmode: "decimal" });
   const longest = l && input({ type: "number", value: l.conversation_max_s, min: "10", max: "1800", inputmode: "decimal" });
+  const pause = l && input({ type: "number", value: l.turn_silence_s, min: "0.3", max: "3", step: "0.1", inputmode: "decimal" });
   return [
     stage(s.state === "away" || s.problem ? "some" : s.state === "muted" ? "hush" : s.state === "unknown" ? "plain" : "yes", s.name, h("p.lead", {}, s.kind === "web" ? "A phone or browser. " : `A ${KINDS[s.kind].toLowerCase()} in the ${s.room || "house"}. `, s.playing ? `${s.says}: ${s.playing}.` : `${s.says}.`),
       h("p.back", {}, h("a", { href: "/rooms" }, "← All rooms"))),
@@ -72,10 +73,11 @@ function detail(s, data) {
         l.while_playing, (v) => set("satellites.set_listening", { while_playing: v })),
       toggle("You can talk over its answer", l.interrupt, (on) => set("satellites.set_listening", { interrupt: on }), { key: "interrupt" }),
       l.tone !== null && toggle("A short tone when it wakes", l.tone, (on) => set("satellites.set_listening", { tone: on }), { key: "tone" }),
-      form([h("div.fields", {}, field(s.kind === "voice" ? "Seconds it waits for you to speak" : "Seconds it goes on listening after an answer", after), field("Longest conversation, in seconds", longest, "After that it wants to hear its name again."))],
-        () => set("satellites.set_listening", { after_answer_s: Number(after.value), conversation_max_s: Number(longest.value) }))),
+      form([h("div.fields", {}, field(s.kind === "voice" ? "Seconds it waits for you to speak" : "Seconds it goes on listening after an answer", after), field("Longest conversation, in seconds", longest, "After that it wants to hear its name again."), field("How long it waits when you pause", pause, "In seconds (0.3 to 3). Changing this needs an up-to-date satellite. Higher gives you more time to finish a sentence. Where it tells voices apart, it only waits longer when a sentence trails off and what follows lasts a second or more."))],
+        () => set("satellites.set_listening", { after_answer_s: Number(after.value), conversation_max_s: Number(longest.value), turn_silence_s: Number(pause.value) }))),
     part("Privacy here", {}, pick("What is said here is", "privacy", [["normal", "Ordinary", "People can still say “off the record”."], ["private", "Private from the start", "Kept for the person alone, and never sent to an online model by the second chat model."], ["off_the_record", "Never kept", "Nothing said here is remembered."]], s.privacy, (mode) => set("satellites.set_privacy", { mode })),
       h("p", {}, s.records ? [chip("some", "Records sound"), " The sound of this room is written to files. Everybody who can be heard has to agree. It is switched off in its settings file."] : "It does not record the sound of the room.")),
+    s.version_state !== "unknown" && part("Version", {}, h("p", {}, chip(s.version_state === "same" ? "yes" : "some", s.version_says))),
     part("Settings file and farewell", {}, h("div.actions", {}, s.settings_here && goto("See its settings file", `/settings/file/${s.id}`), button("Remove this satellite", async () => { if (await set("satellites.remove", {})) window.SaySoPage.go("/rooms"); }, { kind: "danger", key: "remove" })))),
   ];
 }

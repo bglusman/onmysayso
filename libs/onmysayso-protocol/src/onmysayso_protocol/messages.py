@@ -7,6 +7,7 @@ fields, so adding an optional field never breaks an older peer. Secrets: ``Hello
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -14,10 +15,13 @@ from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any
 
+from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date
+
 PROTOCOL_VERSION = 1
 SUPPORTED_VERSIONS = (1,)
 
 CLIENT_KINDS = ("web", "ios", "watch", "satellite")
+SATELLITE_KINDS = ("room_speaker", "computer", "matrix_call", "matrix_chat")
 INPUTS = ("audio", "text", "game_timeout")
 MODES = ("normal", "private", "off_the_record")  # least to most restrictive (same order as onmysayso_memory)
 # A gateway's own ceiling for the speaker, sent with the turn: it lowers what the server grants and never raises it.
@@ -34,6 +38,10 @@ LISTENING_MODES = ("wake_word", "always")
 TURN_SOURCES = ("wake", "followup")
 LISTEN_SOURCES = ("wake", "button", "followup", "speech", "speaking")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
+STREAM_KINDS = ("music", "audiobook", "ebook", "radio")
+STREAM_ACTIONS = ("pause", "resume", "stop", "volume")
+STREAM_STATES = ("playing", "paused", "stopped", "ended", "error")
+_STREAM_PATH = re.compile(r"/stream/[A-Za-z0-9_-]{20,128}")
 
 ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large", "rate_limited", "busy",
                "turn_state", "no_audio", "internal")
@@ -176,10 +184,61 @@ def _unit_float(name: str) -> Check:
     return check
 
 
+def _nonneg_float(name: str) -> Check:
+    def check(v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise _bad(name, "expected a finite non-negative number")
+        out = float(v)
+        if not (math.isfinite(out) and out >= 0.0):
+            raise _bad(name, "expected a finite non-negative number")
+        return out
+    return check
+
+
+def _stream_path(v: Any) -> str:
+    if not isinstance(v, str) or not _STREAM_PATH.fullmatch(v):
+        raise _bad("url", "expected a relative /stream/<token> path without scheme, host or query")
+    return v
+
+
 def _features(v: Any) -> list[str]:
     if not isinstance(v, list) or len(v) > 16 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
         raise _bad("features", "expected a list of up to 16 short strings")
     return list(v)
+
+
+def _stt_host(v: Any) -> str:
+    if (not isinstance(v, str) or not 1 <= len(v) <= 253 or not v.isascii()
+            or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", v)):
+        raise _bad("stt_host", "expected an ASCII hostname or IP address")
+    if "[" in v or "]" in v:
+        if not (v.startswith("[") and v.endswith("]")):
+            raise _bad("stt_host", "expected an ASCII hostname or IP address")
+        try:
+            ipaddress.IPv6Address(v[1:-1])
+        except ValueError:
+            raise _bad("stt_host", "expected a valid IPv6 literal inside brackets") from None
+    elif ":" in v:
+        try:
+            ipaddress.IPv6Address(v)
+        except ValueError:
+            raise _bad("stt_host", "expected a hostname or IP address without a port") from None
+    return v
+
+
+def _hints_list(field_name: str) -> Check:
+    max_bytes = int(LIMITS["max_text_frame_bytes"])
+
+    def check(v: Any) -> list[str]:
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and x.isprintable() for x in v):
+            raise _bad(field_name, "expected a list of printable non-empty strings")
+        total = 0
+        for item in v:
+            total += len(item.encode("utf-8"))
+            if total > max_bytes:
+                raise _bad(field_name, f"exceeds {max_bytes} bytes")
+        return list(v)
+    return check
 
 
 def _inline_check(v: Any) -> InlineSpeakerCheck:
@@ -202,21 +261,62 @@ def _name(field_name: str, v: Any) -> str:
     return v
 
 
-def _voice(v: Any) -> SpeakerVoice | None:
-    """It is only for the assistant to say. One that is not understood, such as a newer device's, is left out: it must not cost the turn."""
+def _voice(v: Any) -> SpeakerVoice:
+    """Parse ``speaker.voice``; any malformed value fails closed to ``none`` / ``failed`` so it never looks unchecked."""
     try:
         return _parse_voice(v)
     except ProtocolError:
-        return None
+        return SpeakerVoice(how="none", why="failed")
+
+
+def parse_voice_wire(v: Any) -> SpeakerVoice | None:
+    """Parse an optional wire ``speaker.voice`` value; absent (``None``) stays ``None``, malformed fails closed."""
+    return None if v is None else _voice(v)
+
+
+def voice_is_assumed(voice: SpeakerVoice | None) -> bool:
+    """True when a turn's voice does not prove who is speaking for high-harm actions or open confirmations.
+
+    Only ``how == "voice"`` or ``how == "session"`` with ``alike is True`` proves it.
+    ``None`` (no voice check: typed text, or a satellite with no voice recognition) and
+    ``how == "none"`` with ``why == "nobody_saved"`` (nobody has a saved voice for that channel)
+    stay as today. Every other value (``none``, ``name``, ``short_reply``, ``session`` without
+    ``alike is True``, anything unknown or malformed) counts as assumed.
+    """
+    if voice is None:
+        return False
+    if voice.how == "voice":
+        return False
+    if voice.how == "session" and voice.alike is True:
+        return False
+    if voice.how == "none" and voice.why == "nobody_saved":
+        return False
+    return True
 
 
 def _parse_voice(v: Any) -> SpeakerVoice:
     if not isinstance(v, dict):
         raise _bad("speaker.voice", "expected an object")
     how = _enum("speaker.voice.how", VOICE_HOW)(v.get("how"))
+    alike = v.get("alike")
+    if alike is not None and not isinstance(alike, bool):
+        raise _bad("speaker.voice.alike", "expected a boolean")
     return SpeakerVoice(how=how, why=_opt(_enum("speaker.voice.why", VOICE_WHY))(v.get("why")),
                         nearest=None if v.get("nearest") is None else _name("speaker.voice.nearest", v["nearest"]),
-                        saved=() if v.get("saved") is None else _names(v["saved"]))
+                        saved=() if v.get("saved") is None else _names(v["saved"]),
+                        alike=alike)
+
+
+def _build_version(v: Any) -> BuildVersion:
+    if not isinstance(v, dict):
+        raise _bad("version", "expected an object")
+    commit = v.get("commit")
+    if not is_valid_commit(commit):
+        raise _bad("version.commit", "expected 'unknown' or a lowercase hex sha of 7-40 chars")
+    date = v.get("date")
+    if date is not None and not is_valid_date(date):
+        raise _bad("version.date", "expected YYYY-MM-DD")
+    return BuildVersion(commit=commit, date=date)
 
 
 def _speaker(v: Any) -> TurnSpeaker:
@@ -226,7 +326,7 @@ def _speaker(v: Any) -> TurnSpeaker:
         raise _bad("speaker.account", "required")
     account = _account(v["account"])
     check = None if v.get("check") is None else _inline_check(v["check"])
-    voice = None if v.get("voice") is None else _voice(v["voice"])
+    voice = parse_voice_wire(v.get("voice"))
     return TurnSpeaker(account=account, check=check, voice=voice)
 
 
@@ -245,6 +345,9 @@ class Hello:
     watch: list[str] | None = None  # home players whose state this device asks to be told (``playback.state``)
     smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
     in_house: bool | None = None  # True: ``room`` is a room of the house and this device speaks in it (a satellite; never a chat or a call)
+    version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
+    stt_host: str | None = None  # optional STT server host/IP used for stt_hints policy (never credentials or path)
+    satellite_kind: str | None = None  # informational: which kind of satellite connected
     type: str = "hello"
 
 
@@ -267,6 +370,7 @@ class SpeakerVoice:
     why: str | None = None
     nearest: str | None = None
     saved: tuple[str, ...] = ()
+    alike: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -330,6 +434,17 @@ class NotifyState:
 
 
 @dataclass(frozen=True)
+class StreamState:
+    """Satellite playback status and position report for a core-issued stream."""
+    stream_id: str
+    state: str
+    position_s: float | None = None
+    volume: int | None = None
+    detail: str | None = None
+    type: str = "stream.state"
+
+
+@dataclass(frozen=True)
 class TurnEnd:
     turn_id: str
     type: str = "turn.end"
@@ -351,6 +466,9 @@ class HelloOk:
     user: str | None = None  # display name; absent for a guest
     limits: dict[str, float] = field(default_factory=dict)
     features: list[str] | None = None
+    version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
+    stt_names: list[str] | None = None  # optional recognition bias names (policy-gated by stt_hints)
+    stt_terms: list[str] | None = None  # optional recognition bias terms (policy-gated by stt_hints)
     type: str = "hello.ok"
 
 
@@ -455,6 +573,36 @@ class ProgramState:
 
 
 @dataclass(frozen=True)
+class TurnActing:
+    """This turn has begun to change something (a light, a timer, music): let it finish, do not ask for it again."""
+    turn_id: str
+    type: str = "turn.acting"
+
+
+@dataclass(frozen=True)
+class StreamPlay:
+    """Start playing a core-proxied stream on this satellite. ``url`` is always a short-lived ``/stream/<token>`` path."""
+    stream_id: str
+    url: str
+    kind: str
+    title: str
+    content_type: str | None = None
+    seek_s: float | None = None
+    volume: int | None = None
+    type: str = "stream.play"
+
+
+@dataclass(frozen=True)
+class StreamControl:
+    """Control a stream playing on this satellite."""
+    stream_id: str
+    action: str
+    volume: int | None = None
+    position_s: float | None = None
+    type: str = "stream.control"
+
+
+@dataclass(frozen=True)
 class Error:
     code: str
     message: str
@@ -463,9 +611,9 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState | StreamState
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | Error)
+                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | TurnActing | StreamPlay | StreamControl | Error)
 
 MAX_WATCHED = 8
 # A media player, a soundbar's sensor of what is coming in (it says "no audio" when nothing is), or a binary sensor somebody named
@@ -484,8 +632,10 @@ def _watch(value: Any) -> list[str]:
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
+                      "satellite_kind": _opt(_enum("satellite_kind", SATELLITE_KINDS)),
                       "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke")),
-                      "in_house": _opt(_bool("in_house"))}),
+                      "in_house": _opt(_bool("in_house")), "version": _opt(_build_version),
+                      "stt_host": _opt(_stt_host)}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
@@ -504,14 +654,28 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "listen.start": (ListenStart, {"source": _opt(_enum("source", LISTEN_SOURCES))}),
     "listen.end": (ListenEnd, {}),
     "notify.state": (NotifyState, {"notify_id": _ident_check("notify_id"), "state": _enum("state", NOTIFY_STATES)}),
+    "stream.state": (StreamState, {"stream_id": _ident_check("stream_id"), "state": _enum("state", STREAM_STATES),
+                                   "position_s": _opt(_nonneg_float("position_s")), "volume": _opt(_int("volume", 0, 100)),
+                                   "detail": _opt(_text("detail", 200))}),
 }
 _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "playback.state": (PlaybackState, {"on": _bool("on")}),
     "program.state": (ProgramState, {"running": _bool("running"), "here": _opt(_bool("here"))}),
+    "turn.acting": (TurnActing, {"turn_id": _ident_check("turn_id")}),
+    "stream.play": (StreamPlay, {"stream_id": _ident_check("stream_id"), "url": _stream_path,
+                                 "kind": _enum("kind", STREAM_KINDS), "title": _text("title", 200),
+                                 "content_type": _opt(_text("content_type", 80)),
+                                 "seek_s": _opt(_nonneg_float("seek_s")),
+                                 "volume": _opt(_int("volume", 0, 100))}),
+    "stream.control": (StreamControl, {"stream_id": _ident_check("stream_id"),
+                                       "action": _enum("action", STREAM_ACTIONS),
+                                       "volume": _opt(_int("volume", 0, 100)),
+                                       "position_s": _opt(_nonneg_float("position_s"))}),
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,
-                           "features": _opt(_features)}),
+                           "features": _opt(_features), "version": _opt(_build_version),
+                           "stt_names": _opt(_hints_list("stt_names")), "stt_terms": _opt(_hints_list("stt_terms"))}),
     "mode": (Mode, {"turn_id": _opt(_ident_check("turn_id")), "mode": _enum("mode", MODES),
                     "guest": _bool("guest"), "child": _bool("child")}),
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
@@ -586,6 +750,8 @@ def parse_server(text: str | bytes) -> ServerMessage:
 
 
 def _encode_value(v: Any) -> Any:
+    if isinstance(v, BuildVersion):
+        return {"commit": v.commit, **({"date": v.date} if v.date is not None else {})}
     if isinstance(v, TurnSpeaker):
         out: dict[str, Any] = {"account": v.account}
         if v.check is not None:
@@ -595,7 +761,7 @@ def _encode_value(v: Any) -> Any:
         return out
     if isinstance(v, SpeakerVoice):
         return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),
-                **({"saved": list(v.saved)} if v.saved else {})}
+                **({"saved": list(v.saved)} if v.saved else {}), **({"alike": v.alike} if v.alike is not None else {})}
     if isinstance(v, InlineSpeakerCheck):
         out = {"mixed": v.mixed}
         if v.score is not None:

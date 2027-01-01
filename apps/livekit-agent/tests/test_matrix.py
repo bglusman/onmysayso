@@ -389,8 +389,8 @@ async def test_sync_is_limited_to_the_allowlisted_rooms():
         await c.close()
     flt = json.loads(hs.calls[-1]["query"]["filter"])
     assert flt["room"]["rooms"] == [ROOM] and flt["presence"]["types"] == []
-    wake = {"org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption"}
-    assert set(flt["room"]["timeline"]["types"]) == wake  # chat does not wake us, an encryption change does
+    wake = {"org.matrix.msc3401.call.member", "m.room.member", "m.room.encryption", "m.call.invite"}
+    assert set(flt["room"]["timeline"]["types"]) == wake  # chat does not wake us; an encryption change does, and a call of the old kind, to say so
     assert set(flt["room"]["state"]["types"]) == {"org.matrix.msc3401.call.member", "m.room.encryption"}
 
 

@@ -194,3 +194,52 @@ def test_only_a_2xx_answer_through_curl_is_a_success(monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(module, "curl", lambda *a: (code, "{}"))
         with pytest.raises((ha.HaError, audiobookshelf.AbsError)):
             call("GET", "/x")
+
+
+@pytest.mark.parametrize("via_curl", [False, True])
+def test_a_part_of_an_audiobook_is_fetched_with_its_size_and_a_server_without_parts_is_refused(via_curl: bool) -> None:
+    import http.server
+    import threading
+
+    from onmysayso_tools.audiobookshelf import AbsClient, AbsError, AbsPlayback
+    from onmysayso_tools.stream_proxy import RangedFile
+
+    audio = bytes(range(256)) * 8
+    seen: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a: object) -> None: ...
+
+        def do_GET(self) -> None:
+            seen.append(f"{self.headers['Authorization']} {self.headers['Range']}")
+            a, b = (int(x) for x in self.headers["Range"].removeprefix("bytes=").split("-"))
+            part = audio[a:b + 1] if self.path == "/parts" else audio
+            self.send_response(206 if self.path == "/parts" else 200)
+            if self.path == "/parts":
+                self.send_header("Content-Range", f"bytes {a}-{a + len(part) - 1}/{len(audio)}")
+            self.send_header("Content-Length", str(len(part)))
+            self.end_headers()
+            self.wfile.write(part)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        client = AbsClient(url, "sekrit", via_curl=via_curl)
+
+        def play(path: str) -> AbsPlayback:
+            return AbsPlayback(item_id="b", title="B", url=url + path, offset_s=0, track_start_s=0, duration_s=1, track_duration_s=1)
+
+        file = RangedFile(lambda start, length: client.fetch(play("/parts"), start, length), block=100)
+        assert file.read(10) == audio[:10] and file.seek(0, 2) == len(audio) and file.read(5) == b""
+        assert file.seek(1000) == 1000 and file.read(150) == audio[1000:1100] and file.read(150) == audio[1100:1200]
+        assert seen == ["Bearer sekrit bytes=0-99", "Bearer sekrit bytes=1000-1099", "Bearer sekrit bytes=1100-1199"]
+        with pytest.raises(AbsError):  # it would send the whole book again for every part
+            client.fetch(play("/whole"), 0, 100)
+        with pytest.raises(AbsError):
+            client.fetch(AbsPlayback(item_id="b", title="B", url="http://elsewhere.invalid/x", offset_s=0, track_start_s=0, duration_s=1,
+                                     track_duration_s=1), 0, 100)
+        assert len(seen) <= 4
+    finally:
+        server.shutdown()
+        server.server_close()

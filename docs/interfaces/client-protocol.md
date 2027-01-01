@@ -69,7 +69,7 @@ client                                   server
 ```
 
 ```json c2s
-{"type":"hello","protocol":1,"device_id":"matrix-gw","token":"<gateway device token>","client_kind":"satellite","capabilities":{},"room":"!living:example.org"}
+{"type":"hello","protocol":1,"device_id":"matrix-gw","token":"<gateway device token>","client_kind":"satellite","capabilities":{},"room":"!living:example.org","version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `device_id`: the paired device's id (1-64 of `A-Za-z0-9._-`). `token`: 1-256 chars, issued by pairing (D18).
@@ -82,6 +82,17 @@ client                                   server
   Honoured only for gateway devices (ignored otherwise) and fixed for the connection's life.
 - `in_house`: optional; `true` when `room` is a room of the house and this device speaks in it (a satellite). Household
   announcements go only to such connections: without it `room` may be a chat or a call. Gateway devices only.
+- `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
+  Informational only: the core keeps what it last heard per device in memory and logs one line when it differs from its
+  own. Nothing is spoken, nothing is blocked, and no version is sent to any other service. An older peer that omits it
+  works as before.
+- `stt_host`: optional ASCII hostname or IP address (including IPv6 literals, bare or bracketed) of the satellite's
+  speech-to-text server (no port, path, query or credentials). Reported by the household's own authenticated satellite,
+  which is also who sends audio to that recogniser. When the core's device config sets `devices[].stt_host`, the core
+  uses that configured address instead (so a satellite known to use a hosted recogniser never receives hints by
+  reporting a local host). Used only to evaluate the `stt_hints` policy decision when choosing which recognition hints
+  to return in `hello.ok`. When omitted (and not set in core device config), the built-in rule treats the server as not
+  on the house network and returns no hints.
 
 ### `turn.start`
 
@@ -255,7 +266,7 @@ connection both are false.
 ```
 
 ```json s2c
-{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"]}
+{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `user`: display name, absent for a guest. `mode`, `guest`, `child`: the device's baseline state, so the UI has a
@@ -264,6 +275,22 @@ connection both are false.
   what `how: "session"` of a turn's `voice` means; `smoke_check`: it honours `hello.smoke: true` so a smoke check never consumes household timers or notices), with
   `"debug_log"` added while the server saves what is said for debugging, so that a device that does not save the sound can say so,
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
+- `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
+  Informational only; an older core that omits it works as before.
+- `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending
+  recognition-bias hints to the satellite's recogniser (from core device config `stt_host` when set, otherwise the
+  authenticated satellite's `hello.stt_host`). `stt_names` carries settings names (people and room; omitted on
+  guest devices unless policy says otherwise, and unknown slots are omitted unless policy sets `send_unknown_names`);
+  `stt_terms` carries the household word list and, only on a device or room microphone with exactly one non-guest,
+  known account (even if the room is shared), that person's private words. Both lists are bounded by the core's
+  `stt_hints` settings (`max_count`, `max_bytes`, names first) and trimmed to fit within the client's 16 KiB
+  `max_text_frame_bytes` handshake limit. When a new connection's `hello.ok` omits hints, clients clear any previously
+  applied hints. Clients also bound hints sent to Wyoming STT servers (`max_hints`, `max_hint_bytes`), and
+  `mlx-stt-server` enforces matching server-side limits (`--max-hints`, `--max-hint-bytes`). The LiveKit `AgentSession`
+  path (`engine = "session"`) and `brain = "shim"` do not run the core handshake and therefore omit core `stt_hints`.
+  The default servers shipped today (`wyoming-faster-whisper` 3.13.0 and `mlx-stt-server` with Cohere 2) ignore
+  per-request hints; Qwen3-ASR and Whisper through `mlx-stt-server` accept them as `hotwords` (read in source).
+  Hints never affect identity, authority or spoken replies. Omitted when empty.
 
 ### `mode`
 
@@ -378,6 +405,37 @@ counts only after a wake phrase, then a conversation window stays open) or `alwa
 It is session state held by the client in memory; the server stores nothing and a new call starts from the site
 configuration. A client that does not know the type ignores it. The client still decides: a client never raises
 anyone's authority on this message, and a refused request (guest, child, unknown or demoted speaker) sends nothing.
+
+### `turn.acting`
+
+```json s2c
+{"type":"turn.acting","turn_id":"t-0004"}
+```
+
+Gateway devices only, at most once in a turn: a tool that changes something (a light, a timer, music, a reminder) has begun. A
+voice client whose user speaks meanwhile lets this turn finish and tells its answer with the next one, where it would otherwise
+send `turn.cancel`: a cancelled turn takes back its timers. A client that does not know the type ignores it.
+
+### `stream.play`, `stream.control` and `stream.state`
+
+```json s2c
+{"type":"stream.play","stream_id":"st-0a1b2c3d","url":"/stream/AbCdEfGhIjKlMnOpQrStUvWx","kind":"audiobook","title":"The Quiet Harbour","volume":60}
+```
+
+```json s2c
+{"type":"stream.control","stream_id":"st-0a1b2c3d","action":"pause"}
+```
+
+```json c2s
+{"type":"stream.state","stream_id":"st-0a1b2c3d","state":"playing","position_s":941.5,"volume":60}
+```
+
+Sound to play on the device that asked. `url` is always a path on this server, for this connection's session only and gone with it: the
+address and key of the music or book server are never sent. Only a client whose `hello` lists `stream` in `audio_out` gets it.
+`kind` is `music | audiobook | ebook | radio`; `action` is `pause | resume | stop | volume`; `state` is `playing | paused | stopped | ended | error`,
+sent on a change and every 10 s while it plays. `playing` means that sound comes out: "it is playing" is said only after it.
+`position_s` counts from where the stream began, plus `seek_s` if there was one. A `stream.state` is never answered; one with a
+`stream_id` that this connection was not given is ignored.
 
 ### `error`
 

@@ -127,9 +127,16 @@ def test_hedged_prefers_hosted():
 
 
 def test_hedged_timeout_and_error_fall_back_to_local():
-    assert HedgedRouter("hedged", Fake("h", delay=0.5), Fake("l", "recipe"), 0.05).route("x").used == "local"
-    r = HedgedRouter("hosted", Fake("h", fail=True), Fake("l", "recipe")).route("x")
-    assert (r.used, r.result.skill) == ("local", "recipe") and "error" in r.reason
+    r_timeout = HedgedRouter("hedged", Fake("h", delay=0.5), Fake("l", "recipe"), 0.05)
+    r_error = HedgedRouter("hosted", Fake("h", fail=True), Fake("l", "recipe"))
+    try:
+        assert r_timeout.route("x").used == "local"
+        r = r_error.route("x")
+        assert (r.used, r.result.skill) == ("local", "recipe") and "error" in r.reason
+    finally:
+        for router in (r_timeout, r_error):
+            router.local_pool.shutdown(wait=True)
+            router.hosted_pool.shutdown(wait=True)
 
 
 def test_private_never_reaches_hosted():
@@ -148,9 +155,13 @@ def test_router_takes_the_resolved_decision_not_the_text():
 def test_hung_hosted_calls_never_starve_the_local_path():
     lo = Fake("l", "recipe")
     r = HedgedRouter("hedged", Fake("h", delay=0.4), lo, 0.03)
-    for _ in range(6):  # more hung hosted calls than the hosted pool has threads
-        res = r.route("x")
-        assert res.used == "local" and res.ms < 200
+    try:
+        for _ in range(6):  # more hung hosted calls than the hosted pool has threads
+            res = r.route("x")
+            assert res.used == "local" and res.ms < 200
+    finally:
+        r.local_pool.shutdown(wait=True)
+        r.hosted_pool.shutdown(wait=True)
 
 
 def test_local_mode_never_calls_hosted():

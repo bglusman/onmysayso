@@ -59,13 +59,18 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             why="A small model picks the right skill" + (", and also gets the names of your devices." if cfg.decisions.target_picker == "model" else "."))
     if cfg.decisions.local is not None:
         to("What everybody says, as text", cfg.decisions.local.url, "A small model picks the right skill.")
-    to("What is switched, and names of devices", cfg.ha.url, "Home Assistant switches the devices of the house.")
+    for pname, pcfg in cfg.places.items():
+        if pcfg.ha is not None:
+            to(f"What is switched, and names of devices{' (' + pname + ')' if pname != 'home' else ''}", pcfg.ha.url, "Home Assistant switches the devices of the house.")
     way("Words to search for", "a search engine, online", outside=True, why="Only when somebody who may search the web asks for it.")
     if cfg.media is not None and cfg.media.config.music_backend != "none":
         way("Names of songs and artists", {"music_assistant": "the services set up in Music Assistant", "spotify": "Spotify, online", "plex": "your Plex server"}[cfg.media.config.music_backend],
             outside=cfg.media.config.music_backend != "plex", why="To find the music.")
     if cfg.recipes is not None:
         way("Names of dishes", "themealdb.com, online", outside=True, why="To find the recipe.")
+    if cfg.weather.source in ("auto", "open_meteo") and cfg.weather.place is not None:
+        way("Coordinates rounded to one decimal (about 10 km), days and units", "api.open-meteo.com, online", outside=True,
+            why="Weather forecast without Home Assistant (or when it does not answer). Never sends who asked or the words, and is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather. Weather data by Open-Meteo.com (CC BY 4.0).")
     for server in cfg.mcp.servers if cfg.mcp else ():
         way(f"Questions for {server.name.replace('_', ' ')}", host_of(server.url) if server.url else "a program on the core's computer", outside=server.outside or bool(server.url and not at_home(server.url)), why="An add-on you allowed.")
 
@@ -104,8 +109,8 @@ def set_record(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     return "Change what the record of requests keeps"
 
 
-@registry.act("privacy.delete_record", "Deletes everything in the record of requests.", takes={}, needs=(), gives=thing({"days_deleted": number(whole=True)}), destructive=True,
-              asks="Delete the whole record?", confirm="Everything that was written down about what people said and were told is deleted. Memory and timers stay.")
+@registry.act("privacy.delete_record", "Deletes everything in the record of requests, marked moments and their local scenes.", takes={}, needs=(), gives=thing({"days_deleted": number(whole=True)}), destructive=True,
+              asks="Delete the whole record?", confirm="Everything that was written down about what people said and were told, along with marked moments and their local scenes, is deleted. Memory and timers stay.")
 def delete_record(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     n = ctx.live.delete_activity()
     ctx.ws.note_change("privacy.delete_record", "Delete the record of requests", by=ctx.caller.name)

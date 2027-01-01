@@ -38,13 +38,14 @@
 <tr role="row"><th scope="row" role="rowheader">Web search</th><td role="cell" data-h="Where it runs"><span class="p">Goes out</span></td><td role="cell" data-h="What is sent, and to whom">Your search words, to Brave or DuckDuckGo. Pages it opens see your internet address.</td><td role="cell" data-h="How to change it">Only grown-ups and guests can search at all. Not while something private is in the conversation.</td></tr>
 <tr role="row"><th scope="row" role="rowheader">Music</th><td role="cell" data-h="Where it runs"><span class="p">Goes out</span> unless the music is on your own shelf.</td><td role="cell" data-h="What is sent, and to whom">The name of the song or artist, to the services you set up.</td><td role="cell" data-h="How to change it">Leave music off, or use only your own library.</td></tr>
 <tr role="row"><th scope="row" role="rowheader">Recipes</th><td role="cell" data-h="Where it runs"><span class="p">Goes out</span></td><td role="cell" data-h="What is sent, and to whom">The name of the dish, to TheMealDB.</td><td role="cell" data-h="How to change it">Off until you switch it on. Your own recipes stay home.</td></tr>
-<tr role="row"><th scope="row" role="rowheader">Lights and weather</th><td role="cell" data-h="Where it runs"><span class="y">At home</span> Home Assistant, in your house.</td><td role="cell" data-h="What is sent, and to whom">Nothing from us. What Home Assistant itself sends is up to its settings.</td><td role="cell" data-h="How to change it">There, not here.</td></tr></tbody></table>
+<tr role="row"><th scope="row" role="rowheader">Weather without Home Assistant</th><td role="cell" data-h="Where it runs"><span class="p">Goes out</span>, if you name a place.</td><td role="cell" data-h="What is sent, and to whom">The place to about ten kilometres, how many days, and the units, to Open-Meteo. They see your internet address. Never who asked, or the words.</td><td role="cell" data-h="How to change it">Name no place. Off the record it never asks.</td></tr>
+<tr role="row"><th scope="row" role="rowheader">Lights and weather</th><td role="cell" data-h="Where it runs"><span class="y">At home</span> With Home Assistant, in your house.</td><td role="cell" data-h="What is sent, and to whom">Nothing from us. What Home Assistant itself sends is up to its settings.</td><td role="cell" data-h="How to change it">There, not here.</td></tr></tbody></table>
 <p class="code"><b>In the repository:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#privacy-facts-before-you-speak-to-it">the same facts with the names of the settings</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/core-py/README.md#household-mode">every setting</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/examples/household.example.json">an example of all of them</a>.</p>
 </section>
 <section class="part wrap" id="all-home">
 <h2 class="m big">To keep all the words at home</h2>
 <div class="rows">
-<div class="row"><h3 class="big">Four settings</h3><div><ol><li>Point the main chat model at one on your own network.</li><li>Leave out the second, online one.</li><li>Set the small deciding model to <code>local</code> or <code>off</code>.</li><li>Leave the judge of the question game on <code>local</code>, where it is anyway.</li></ol><p>What still goes out is what you ask for: a web search, a song, a recipe.</p></div></div>
+<div class="row"><h3 class="big">Four settings</h3><div><ol><li>Point the main chat model at one on your own network.</li><li>Leave out the second, online one.</li><li>Set the small deciding model to <code>local</code> or <code>off</code>.</li><li>Leave the judge of the question game on <code>local</code>, where it is anyway.</li></ol><p>What still goes out is what you ask for: a web search, a song, a recipe, the weather if it comes from Open-Meteo.</p></div></div>
 </div>
 </section>
 <section class="part wrap" id="kept">
@@ -59,6 +60,10 @@
 <tr role="row"><th scope="row" role="rowheader">Sound recordings</th><td role="cell" data-h="How long">Off. When on, 7 days, on your machine. “Off the record” does <strong>not</strong> stop them.</td><td role="cell" data-h="How to get rid of it">Leave them off. If you switch them on, tell everybody.</td></tr>
 <tr role="row"><th scope="row" role="rowheader">The log of the program</th><td role="cell" data-h="How long">Lengths and times, never the words.</td><td role="cell" data-h="How to get rid of it">It is an ordinary log file.</td></tr></tbody></table><p class="todo"><b>To do:</b> really erase what is forgotten, and let you set a number of days after which old talk goes. Neither exists yet.</p>
 <p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/README.md#privacy-facts-before-you-speak-to-it">what is recorded and how to turn it off</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/libs/onmysayso-memory/src/onmysayso_memory/memory.py">the memory</a>.</p>
+</section>
+<section class="part wrap" id="this-website">
+<h2 class="m big">This website</h2>
+<div class="rows"><div class="row"><h3 class="big">It counts visits</h3><div><p>With GoatCounter, on a server of our own. For each visit it keeps the page, the page you came from, your browser and system, the width of your screen, your language and your country. There is no date after which this goes.</p><p>It sets no cookie. Your internet address reaches the server, as with every website, and is not kept with the visit. If you block <code>count.js</code>, everything here still works.</p></div></div></div>
 </section>
 <section class="part wrap" id="cannot">
 <h2 class="h big">What it cannot promise</h2>
@@ -75,6 +80,7 @@
 </section>
 <div class="end"></div>
 </main>
-<footer><div class="wrap"><p>The people in the examples are made up.</p><p>This page loads nothing from anybody else and doesn't count you.</p></div></footer>
+<footer><div class="wrap"><p>The people in the examples are made up.</p><p>This page loads nothing from anybody else; it counts anonymous, cookieless page views on our own server.</p></div></footer>
+<script data-goatcounter="https://onmysayso-stats.enjyn.com/count" async src="count.js"></script>
 </body>
 </html>

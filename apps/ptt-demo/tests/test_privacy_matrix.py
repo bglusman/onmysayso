@@ -321,3 +321,142 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         dual_hosted2, dual_local2 = SpyDecision(), SpyDecision()
         SkillRouter(dual_hosted2, local_client=dual_local2).choose("run sample", (skill,), decision=priv_ctx)
         assert dual_hosted2.calls == [] and len(dual_local2.calls) == 1
+
+
+@pytest.mark.parametrize("mode,guest,child", list(itertools.product(MODES, (False, True), (False, True))))
+def test_weather_open_meteo_privacy_matrix(mode, guest, child):
+    """Open-Meteo egress never fires on private/off-the-record turns, and still answers normal turns of guests/children."""
+    import datetime as dt
+    import io
+    import json
+    from types import SimpleNamespace
+    from onmysayso_tools.ha import HaClient
+    from onmysayso_tools.weather_skill import DEFAULT_OPEN_METEO_CACHE, PRIVATE_WEATHER_MESSAGE
+
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    seen = []
+    today = dt.date.today().isoformat()
+    body = json.dumps({
+        "timezone": "UTC",
+        "utc_offset_seconds": 0,
+        "current_units": {"temperature_2m": "°C", "wind_speed_10m": "km/h"},
+        "current": {"time": f"{today}T12:00", "temperature_2m": 12.0, "weather_code": 3, "is_day": 1},
+    }).encode("utf-8")
+
+    class _Resp:
+        status = 200
+
+        def __init__(self):
+            self._buf = io.BytesIO(body)
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+    def opener(req, timeout=0):
+        seen.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return _Resp()
+
+    assistant = SimpleNamespace(
+        c=SimpleNamespace(ha=HaClient(token=None, url="http://127.0.0.1:9")),
+        timers=SimpleNamespace(tz_name="UTC"),
+        _weather=lambda: "ha-fallback",
+        skill_extra={"weather": {"source": "auto", "place": {"name": "Boston", "latitude": 42.3601, "longitude": -71.0589}}},
+    )
+    ctx = tools.ToolContext(
+        assistant, MemoryPolicy(LogMemory(":memory:")), "guest" if guest else "user", "s",
+        private=(mode != "normal"), no_store=(mode == "off_the_record"), guest=guest, child=child, opener=opener,
+    )
+    out = tools.dispatch("weather", {"day": "now"}, ctx)
+    if mode != "normal":
+        assert seen == []
+        assert out == PRIVATE_WEATHER_MESSAGE
+    else:
+        assert len(seen) == 1
+        assert "42.4" in seen[0] and "-71.1" in seen[0]
+        assert "42.3601" not in seen[0] and "-71.0589" not in seen[0]
+        assert "Boston" not in seen[0] and "user" not in seen[0]
+        assert out == "It's cloudy and 12.0 degrees Celsius outside."
+
+
+def test_weather_context_private_blocks_open_meteo_in_core_dispatch(monkeypatch):
+    """Earlier private context (context_private=True) also blocks Open-Meteo egress through core authority.dispatch_tool."""
+    import io
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from onmysayso_tools.ha import HaClient
+    from onmysayso_tools.weather_skill import DEFAULT_OPEN_METEO_CACHE, PRIVATE_WEATHER_MESSAGE
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.authority import dispatch_tool
+    from household.policy import decide_turn
+
+    DEFAULT_OPEN_METEO_CACHE.clear()
+    seen = []
+
+    def opener(req, timeout=0):
+        seen.append(str(req))
+        return io.BytesIO(json.dumps({}).encode("utf-8"))
+
+    assistant = SimpleNamespace(
+        c=SimpleNamespace(ha=HaClient(token=None, url="http://127.0.0.1:9")),
+        timers=SimpleNamespace(tz_name="UTC"),
+        _weather=lambda: "ha-fallback",
+        skill_extra={"weather": {"source": "auto", "place": {"name": "Boston", "latitude": 42.36, "longitude": -71.06}}},
+    )
+    dec = replace(decide_turn(ceiling="adult", user="Adult", mode="normal", guest_hint=False), context_private=True)
+    # As the core builds it: what is private about the conversation is private for its tools.
+    ctx = tools.ToolContext(assistant, MemoryPolicy(LogMemory(":memory:")), "Adult", "s", private=dec.holds_private, opener=opener)
+    out = dispatch_tool("weather", {"day": "now"}, ctx, decision=dec)
+    assert seen == []
+    assert out == PRIVATE_WEATHER_MESSAGE
+
+
+@pytest.mark.parametrize("on_house,private_room,has_private", [
+    (False, False, False),
+    (False, True, True),
+    (True, False, False),
+    (True, False, True),
+    (True, True, False),
+    (True, True, True),
+])
+@pytest.mark.parametrize("guest_device,account_unknown", [
+    (False, False),
+    (True, False),
+    (False, True),
+    (True, True),
+])
+def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_private, guest_device, account_unknown):
+    """Built-in stt_hints never sends hints to hosted STT, never sends names to a guest device, and never sends private words on a shared room or unknown/guest account."""
+    from pathlib import Path
+
+    core = Path(__file__).resolve().parents[3] / "core-py"
+    if not core.exists():
+        pytest.skip("Core is absent in a standalone ptt-demo checkout")
+    monkeypatch.syspath_prepend(str(core))
+    from household.decisions import SttHintsFacts, SttHintsOutcome, decide, unwrap_decision
+
+    host = "speech.local" if on_house else "stt.example.com"
+    out = unwrap_decision(decide("stt_hints", SttHintsFacts(
+        on_house_network=on_house,
+        private_room=private_room,
+        has_private_words=has_private,
+        stt_host=host,
+        guest_device=guest_device,
+        account_is_unknown=account_unknown,
+    )))
+    assert out == SttHintsOutcome(
+        send_household=on_house,
+        send_names=on_house and not guest_device,
+        send_private=on_house and private_room and has_private and not account_unknown and not guest_device,
+        send_unknown_names=False,
+    )

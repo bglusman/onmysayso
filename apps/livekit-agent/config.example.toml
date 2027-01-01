@@ -53,13 +53,17 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
 # barge_in_pause = true             # engine core: the reply falls silent for a voice over it, at most once, and goes on where it was if no
                                     # words came of it (false: it plays on until it is cut)
 # barge_in_verify_ms = 700          # engine core: speech captured before the first transcription
-# wake_word = "off"                 # engine core: "off" = every utterance is a turn. "required" = a turn must start with a wake
+# wake_word = "required"            # engine core: "required" (default) = a turn must start with a wake
                                     # phrase (stripped before the core sees it); a bare phrase answers "Yes?" and opens the
                                     # conversation; follow-ups need no phrase until wake_idle_s of silence; "stop" or
-                                    # "that's all" closes it. An identified adult can switch mode by voice for one call
-                                    # ("switch to always listening" / "use wake word mode"); that is never saved.
+                                    # "that's all" closes it. "off" = every utterance is a turn (risk: TV, side talk, and
+                                    # background speech can trigger turns unless the core's addressed check is "on" with a
+                                    # decision model, and even then an ambiguous sentence can slip through). An identified
+                                    # adult can switch mode by voice for one call ("switch to always listening" / "use wake
+                                    # word mode"); that is never saved.
 # wake_phrases = ["librarian", "hey librarian"]
 # wake_idle_s = 20
+# turn_silence_s = 0.6              # engine core: silence that ends a turn, in seconds (0.3 to 3.0; default 0.6). With [people] or voice_check, each recording is still cut at 0.6 s and extra time only waits for the rest of an unfinished sentence from the same clearly recognized voice
 # reply_target_max_words = 40       # engine core: a SPOKEN reply aims to stay under this many words (about 16 s); the prompt
                                     # asks for it. A ceiling, never a goal: a short reply is not padded. Default 40.
 # reply_absolute_max_words = 48     # the hard cap on a spoken reply; default is reply_target_max_words + 8. A longer reply

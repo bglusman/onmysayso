@@ -7,7 +7,9 @@ SHA-256 digests for constant-time authentication. Token digests and API credenti
 
 from __future__ import annotations
 
+import datetime
 import enum
+import ipaddress
 import json
 import logging
 import math
@@ -18,7 +20,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from onmysayso_books.shelf import ShelfConfig, parse_shelf
 from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
@@ -26,6 +30,7 @@ from onmysayso_tools.announce import AnnounceConfig
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS
 from onmysayso_tools.media import MediaConfig, parse_tv
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_voice.stt_hints import clean_words
 from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
@@ -35,6 +40,7 @@ from household.policy_lua import default_policy_engines
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
 
+log = logging.getLogger(__name__)
 gw_log = logging.getLogger("core_py.gateway")
 
 _GATEWAY_KEYS = frozenset({
@@ -69,11 +75,15 @@ _PROGRAMS_KEYS = frozenset({
     "background_per_person",
 })
 _BOOKS_KEYS = frozenset({"url", "user", "password_env"})
+_WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
 DEFAULT_FOREGROUND_S = 4.0
 DEFAULT_BACKGROUND_S = 600.0
 DEFAULT_PER_PERSON = 2
+DEFAULT_PLACE = "home"
+_PLACE_NAME_RE = re.compile(r"[a-z][a-z0-9_-]*")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class AnnounceMode(enum.StrEnum):
@@ -189,6 +199,55 @@ class GatewayConfig:
                 raise ValueError("gateway requires 0 <= demote_hard_below < demote_below <= 1")
 
 
+DEFAULT_STT_HINT_MAX_COUNT = 128
+DEFAULT_STT_HINT_MAX_BYTES = 2048
+
+
+@dataclass(frozen=True)
+class SttHintsConfig:
+    """Configured bounds on recognition-hint lists returned in ``hello.ok``."""
+
+    max_count: int = DEFAULT_STT_HINT_MAX_COUNT
+    max_bytes: int = DEFAULT_STT_HINT_MAX_BYTES
+
+
+def _parse_stt_host(raw: Any, *, dev_id: str) -> str | None:
+    if raw is None:
+        return None
+    if (not isinstance(raw, str) or not 1 <= len(raw) <= 253 or not raw.isascii()
+            or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", raw)):
+        raise ValueError(f"device {dev_id!r}: stt_host must be an ASCII hostname or IP address")
+    if "[" in raw or "]" in raw:
+        if not (raw.startswith("[") and raw.endswith("]")):
+            raise ValueError(f"device {dev_id!r}: stt_host must be an ASCII hostname or IP address")
+        try:
+            ipaddress.IPv6Address(raw[1:-1])
+        except ValueError as exc:
+            raise ValueError(f"device {dev_id!r}: stt_host must be a valid IPv6 literal inside brackets") from exc
+    elif ":" in raw:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError as exc:
+            raise ValueError(f"device {dev_id!r}: stt_host must not include a port") from exc
+    return raw
+
+
+def _parse_stt_hints(raw: Any) -> SttHintsConfig:
+    if raw is None:
+        return SttHintsConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("stt_hints must be an object with optional max_count and max_bytes")
+    if extra := set(raw) - {"max_count", "max_bytes"}:
+        raise ValueError(f"unknown stt_hints key(s): {sorted(extra)}")
+    max_count = raw.get("max_count", DEFAULT_STT_HINT_MAX_COUNT)
+    max_bytes = raw.get("max_bytes", DEFAULT_STT_HINT_MAX_BYTES)
+    if type(max_count) is not int or max_count < 0:
+        raise ValueError("stt_hints.max_count must be a non-negative integer")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("stt_hints.max_bytes must be a non-negative integer")
+    return SttHintsConfig(max_count=max_count, max_bytes=max_bytes)
+
+
 @dataclass(frozen=True)
 class DeviceRecord:
     """One paired device entry from the household config."""
@@ -200,6 +259,8 @@ class DeviceRecord:
     default_mode: str = "normal"
     gateway: bool = False
     attested_accounts: Mapping[str, AttestedAccount] = field(default_factory=dict)
+    place: str = DEFAULT_PLACE
+    stt_host: str | None = None  # optional configured STT host; overrides client-reported hello.stt_host
 
     def __post_init__(self) -> None:
         if not self.device_id:
@@ -296,6 +357,18 @@ class HAConfig:
 
 
 @dataclass(frozen=True)
+class PlaceConfig:
+    """One place served by the core: its own Home Assistant, speakers, forecast, timezone, and optional end date."""
+
+    name: str
+    ha: HAConfig | None = None
+    media: MediaSettings | None = None
+    weather: WeatherConfig = field(default_factory=lambda: WeatherConfig())
+    timezone: str | None = None
+    until: datetime.date | None = None
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     """Memory zones and household roster file paths (paths only, no secrets)."""
 
@@ -324,13 +397,13 @@ class CoreAnnounceConfig:
 
 @dataclass(frozen=True)
 class ProgramsConfig:
-    """Validated core ``programs`` section (sandboxed Lua program execution limits)."""
+    """Validated core sandboxed Lua execution limits."""
 
     max_runtime_s: float = DEFAULT_LIMITS.max_runtime_s
     max_tool_calls: int = DEFAULT_LIMITS.max_tool_calls
     max_sleep_s: float = DEFAULT_LIMITS.max_sleep_s
     max_instructions: int = DEFAULT_LIMITS.max_instructions
-    foreground_s: float = DEFAULT_FOREGROUND_S  # a program that takes longer goes on after the turn ...
+    foreground_s: float = DEFAULT_FOREGROUND_S  # one that takes longer goes on after the turn ...
     background_s: float = DEFAULT_BACKGROUND_S  # ... for at most this long in all, its sleeps included; 0: it ends with the turn
     background_per_person: int = DEFAULT_PER_PERSON
 
@@ -353,7 +426,7 @@ class ProgramsConfig:
         )
 
     def background_limits(self) -> ProgramLimits | None:
-        """For a program that may go on after its turn, its time within the turn included; None: none may."""
+        """For one that may go on after its turn, its time within the turn included; None: none may."""
         if self.background_s == 0:
             return None
         return replace(self.to_limits(), max_runtime_s=self.background_s, max_sleep_s=self.background_s)
@@ -520,72 +593,100 @@ class SpotifyConfig:
 
 @dataclass(frozen=True)
 class MediaSettings:
-    """Validated core ``media`` section: which speaker is which room, which music backend, optional audiobooks."""
+    """Validated speaker, room, music backend, and optional audio settings."""
 
     config: MediaConfig
     audiobookshelf: AudiobookshelfConfig | None = None
     spotify: SpotifyConfig | None = None
+    ebooks: ShelfConfig | None = None
 
 
 @dataclass(frozen=True)
 class RecipesConfig:
     api_key: str = field(default="1", repr=False)  # TheMealDB's published test key
-    file: Path | None = None  # the household's own recipes, looked in first
+    file: Path | None = None  # household file, looked in first
 
 
-_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "aliases", "tv"})
+_MEDIA_KEYS = frozenset({"speakers", "default_room", "music", "max_volume", "volume_step", "audiobookshelf", "ebooks", "aliases", "tv"})
 
 
-def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | None:
+def _parse_ha(raw: Any, *, environ: Mapping[str, str], name: str = "ha") -> HAConfig:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} must be an object")
+    ha_url = str(raw.get("url") or "").strip()
+    if not ha_url:
+        raise ValueError(f"{name}.url must not be empty")
+    ha_tok = _secret(raw, "token", "token_env", name=name, environ=environ)
+    ha_dry = raw.get("dry_run", False)
+    if not isinstance(ha_dry, bool):
+        raise ValueError(f"{name}.dry_run must be boolean")
+    ha_curl = raw.get("via_curl", False)
+    if not isinstance(ha_curl, bool):
+        raise ValueError(f"{name}.via_curl must be boolean")
+    ha_home_tool = raw.get("home_tool", False)
+    if not isinstance(ha_home_tool, bool):
+        raise ValueError(f"{name}.home_tool must be boolean")
+    ha_home_refresh_s = _positive_float(raw.get("home_refresh_s", 600.0), f"{name}.home_refresh_s")
+    return HAConfig(
+        url=ha_url,
+        token=ha_tok,
+        dry_run=ha_dry,
+        via_curl=ha_curl,
+        home_tool=ha_home_tool,
+        home_refresh_s=ha_home_refresh_s,
+    )
+
+
+def _parse_media(raw: Any, *, environ: Mapping[str, str], name: str = "media") -> MediaSettings | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("media must be an object")
+        raise ValueError(f"{name} must be an object")
     if extra := set(raw) - _MEDIA_KEYS:
-        raise ValueError(f"unknown media config key(s): {sorted(extra)}")
+        raise ValueError(f"unknown {name} config key(s): {sorted(extra)}")
     speakers = raw.get("speakers")
     if not isinstance(speakers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in speakers.items()):
-        raise ValueError("media.speakers must map a room name to a media_player entity")
+        raise ValueError(f"{name}.speakers must map a room name to a media_player entity")
     music = raw.get("music", {})
     if not isinstance(music, dict) or set(music) - {"backend", "plex_library", "client_id_env", "client_secret_env", "market"}:
-        raise ValueError("media.music must be an object with backend, and plex_library (plex) or client_id_env, "
+        raise ValueError(f"{name}.music must be an object with backend, and plex_library (plex) or client_id_env, "
                          "client_secret_env and market (spotify)")
     spotify: SpotifyConfig | None = None
     if music.get("backend") == "spotify":
         client_id, client_secret = (
-            _secret({f"{n}_env": music.get(f"{n}_env")}, n, f"{n}_env", name="media.music", environ=environ)
+            _secret({f"{n}_env": music.get(f"{n}_env")}, n, f"{n}_env", name=f"{name}.music", environ=environ)
             for n in ("client_id", "client_secret"))
         if not client_id or not client_secret:
-            raise ValueError("media.music.client_id_env and client_secret_env are required for the spotify backend: they name "
+            raise ValueError(f"{name}.music.client_id_env and client_secret_env are required for the spotify backend: they name "
                              "the environment variables holding the Spotify app's client ID and client secret")
         market = str(music.get("market", "US")).upper()
         if len(market) != 2 or not market.isalpha():
-            raise ValueError("media.music.market must be a two-letter country code")
+            raise ValueError(f"{name}.music.market must be a two-letter country code")
         spotify = SpotifyConfig(client_id=client_id, client_secret=client_secret, market=market)
     aliases = raw.get("aliases", {})
     if not isinstance(aliases, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items()):
-        raise ValueError("media.aliases must map another spoken name to a room of media.speakers")
+        raise ValueError(f"{name}.aliases must map another spoken name to a room of {name}.speakers")
     abs_raw = raw.get("audiobookshelf")
     abs_cfg: AudiobookshelfConfig | None = None
     if abs_raw is not None:
         if not isinstance(abs_raw, dict) or set(abs_raw) - {"enabled", "url", "token_env", "library_id"}:
-            raise ValueError("media.audiobookshelf must be an object with enabled, url, token_env, library_id")
+            raise ValueError(f"{name}.audiobookshelf must be an object with enabled, url, token_env, library_id")
         enabled = abs_raw.get("enabled", False)
         if not isinstance(enabled, bool):
-            raise ValueError("media.audiobookshelf.enabled must be boolean")
+            raise ValueError(f"{name}.audiobookshelf.enabled must be boolean")
         if enabled:
             url = str(abs_raw.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
-                raise ValueError("media.audiobookshelf.url must be an http(s) URL")
-            token = _secret({"token_env": abs_raw.get("token_env")}, "token", "token_env", name="media.audiobookshelf",
+                raise ValueError(f"{name}.audiobookshelf.url must be an http(s) URL")
+            token = _secret({"token_env": abs_raw.get("token_env")}, "token", "token_env", name=f"{name}.audiobookshelf",
                             environ=environ)
             if not token:
-                raise ValueError("media.audiobookshelf.token_env is required when audiobookshelf is enabled")
+                raise ValueError(f"{name}.audiobookshelf.token_env is required when audiobookshelf is enabled")
             abs_cfg = AudiobookshelfConfig(url=url, token=token, library_id=str(abs_raw.get("library_id") or ""))
     kwargs: dict[str, Any] = {}
     for key in ("max_volume", "volume_step"):
         if key in raw:
-            kwargs[key] = _positive_int(raw[key], f"media.{key}")
+            kwargs[key] = _positive_int(raw[key], f"{name}.{key}")
     cfg = MediaConfig(
         speakers={k.strip().lower(): v for k, v in speakers.items()},
         default_room=str(raw.get("default_room") or "").strip().lower(),
@@ -596,7 +697,56 @@ def _parse_media(raw: Any, *, environ: Mapping[str, str]) -> MediaSettings | Non
         tv=parse_tv(raw.get("tv")),
         **kwargs,
     )
-    return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify)
+    return MediaSettings(config=cfg, audiobookshelf=abs_cfg, spotify=spotify, ebooks=parse_shelf(raw.get("ebooks")))
+
+
+def _parse_tz(raw: Any, *, name: str = "timezone") -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{name} must be a non-empty IANA timezone name")
+    tz = raw.strip()
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"{name}: unknown timezone {tz!r}") from exc
+    return tz
+
+
+_SPEAKERS_KEY, _FORECAST_KEY = "media", "weather"
+_PLACE_KEYS = frozenset({"ha", _SPEAKERS_KEY, _FORECAST_KEY, "timezone", "until"})
+
+
+def _parse_places(raw: Any, *, environ: Mapping[str, str]) -> dict[str, PlaceConfig]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("places must be a non-empty object mapping place names to settings")
+    out: dict[str, PlaceConfig] = {}
+    for pname, spec in raw.items():
+        if not isinstance(pname, str) or len(pname) > 32 or not _PLACE_NAME_RE.fullmatch(pname):
+            raise ValueError(f"place name {pname!r} must be lowercase letters, digits, '-' or '_', starting with a letter")
+        where = f"places.{pname}"
+        if not isinstance(spec, dict):
+            raise ValueError(f"{where} must be an object")
+        if extra := set(spec) - _PLACE_KEYS:
+            raise ValueError(f"unknown {where} config key(s): {sorted(extra)}")
+        ha_raw = spec.get("ha")
+        ha = _parse_ha(ha_raw, environ=environ, name=f"{where}.ha") if ha_raw is not None else None
+        speakers = _parse_media(spec.get(_SPEAKERS_KEY), environ=environ, name=f"{where}.{_SPEAKERS_KEY}")
+        if speakers is not None and ha is None:
+            raise ValueError(f"place {pname!r}: speakers require ha")
+        forecast = _parse_weather(spec.get(_FORECAST_KEY), section=f"{where}.{_FORECAST_KEY}")
+        tz = _parse_tz(spec.get("timezone"), name=f"{where}.timezone")
+        until_raw = spec.get("until")
+        until: datetime.date | None = None
+        if until_raw is not None:
+            if not isinstance(until_raw, str) or not _DATE_RE.fullmatch(until_raw):
+                raise ValueError(f"{where}.until must be a date in YYYY-MM-DD format")
+            try:
+                until = datetime.date.fromisoformat(until_raw)
+            except ValueError as exc:
+                raise ValueError(f"{where}.until is not a valid date: {until_raw!r}") from exc
+        out[pname] = PlaceConfig(pname, ha, speakers, forecast, tz, until)
+    return out
 
 
 def _parse_recipes(raw: Any) -> RecipesConfig | None:
@@ -736,6 +886,7 @@ class PersonStyle:
     style: str = ""  # added to the model's instructions, in the household's own words
     ask_first: bool = False  # ask what they think before telling them, until they turn it off for a while
     memory: bool = False  # for a child, whose profile has none: remember what they say, for them alone
+    words: tuple[str, ...] = ()  # private recognition-hint words for this person (never read aloud, never authority)
 
 
 @dataclass(frozen=True)
@@ -760,6 +911,79 @@ def _parse_gathering(raw: Any) -> GatheringConfig:
 
 
 @dataclass(frozen=True)
+class WeatherPlace:
+    """Household place for Open-Meteo (coordinates sent rounded to one decimal, ~10 km)."""
+
+    name: str
+    latitude: float
+    longitude: float
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    """Validated forecast source settings (default: ``auto``, no place)."""
+
+    source: str = "auto"
+    place: WeatherPlace | None = None
+    units: str = "metric"  # of Open-Meteo; Home Assistant answers in its own
+
+    def startup_note(self, *, ha_ready: bool) -> str | None:
+        if self.source == "off":
+            return "forecast: off (source is 'off')"
+        if self.source == "open_meteo" and self.place is None:
+            return "forecast: open_meteo selected but place is not set; nothing will leave the house"
+        if self.source == "auto" and not ha_ready and self.place is None:
+            return "forecast: no Home Assistant token and no place set"
+        return None
+
+    def as_dict(self) -> dict[str, Any]:
+        place = None if self.place is None else {
+            "name": self.place.name, "latitude": self.place.latitude, "longitude": self.place.longitude,
+        }
+        return {"source": self.source, "place": place, "units": self.units}
+
+
+def _coord(value: Any, name: str, bound: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number in {-bound:g}..{bound:g}")
+    out = float(value)
+    if not (math.isfinite(out) and -bound <= out <= bound):
+        raise ValueError(f"{name} must be finite and in {-bound:g}..{bound:g}")
+    return out
+
+
+def _parse_weather(raw: Any, *, section: str = "weather") -> WeatherConfig:
+    if raw is None:
+        return WeatherConfig()
+    where = section
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be an object")
+    if extra := set(raw) - _WEATHER_KEYS:
+        raise ValueError(f"unknown {where} config key(s): {sorted(extra)}")
+    sources = ("auto", "home_assistant", "open_meteo", "off")
+    source = raw.get("source", "auto")
+    if not isinstance(source, str) or source not in sources:
+        raise ValueError(f"{where}.source must be one of {sources}")
+    units = raw.get("units", "metric")
+    if units not in ("metric", "imperial"):
+        raise ValueError(f"{where}.units must be 'metric' or 'imperial'")
+    place_raw = raw.get("place")
+    if place_raw is None:
+        return WeatherConfig(source=source, units=units)
+    pwhere = f"{where}.place"
+    if not isinstance(place_raw, dict):
+        raise ValueError(f"{pwhere} must be an object with name, latitude and longitude")
+    if extra := set(place_raw) - {"name", "latitude", "longitude"}:
+        raise ValueError(f"unknown {pwhere} key(s): {sorted(extra)}")
+    name = place_raw.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+        raise ValueError(f"{pwhere}.name must be a non-empty string of at most 100 characters")
+    lat = _coord(place_raw.get("latitude"), f"{pwhere}.latitude", 90.0)
+    lon = _coord(place_raw.get("longitude"), f"{pwhere}.longitude", 180.0)
+    return WeatherConfig(source=source, place=WeatherPlace(name=name.strip(), latitude=lat, longitude=lon), units=units)
+
+
+@dataclass(frozen=True)
 class BooksConfig:
     """Validated core ``books`` section for Booklore access (off when omitted)."""
 
@@ -779,7 +1003,8 @@ class HouseholdConfig:
     devices: tuple[DeviceRecord, ...]
     llm: LLMEndpoint
     hosted: LLMEndpoint | None
-    ha: HAConfig
+    ha: HAConfig | None
+    places: Mapping[str, PlaceConfig] = field(default_factory=dict)
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
     memory: MemoryConfig | None = None
     announce: CoreAnnounceConfig | None = None
@@ -787,18 +1012,27 @@ class HouseholdConfig:
     programs: ProgramsConfig | None = None
     language: str | None = "English"  # the language of every reply; None = answer in the language of the question
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
+    words: tuple[str, ...] = ()  # household recognition-hint words (never read aloud, never authority)
+    stt_hints: SttHintsConfig = field(default_factory=SttHintsConfig)
     questions_judge: str = "local"
-    questions_stop: BareStop = "pause"  # what "stop" or "that's all" does to a game being played; "end the game" always ends it
+    questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     gathering: GatheringConfig = field(default_factory=GatheringConfig)
-    media: MediaSettings | None = None  # speaker media tool; None = not offered
-    recipes: RecipesConfig | None = None  # recipe tool; None = not offered
+    media: MediaSettings | None = None  # speaker tool; None = not offered
+    recipes: RecipesConfig | None = None  # None = not offered
+    weather: WeatherConfig = field(default_factory=lambda: WeatherConfig())
     mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
     timezone: str | None = None  # IANA timezone for alarms and reminders; None = system local timezone
+
+    def __post_init__(self) -> None:
+        if not self.places:
+            object.__setattr__(self, "places", {
+                DEFAULT_PLACE: PlaceConfig(DEFAULT_PLACE, self.ha, self.media, self.weather, self.timezone),
+            })
 
     def web_devices(self) -> dict[str, Device]:
         return {d.device_id: d.to_web_device() for d in self.devices}
@@ -857,7 +1091,7 @@ def _parse_endpoint(raw: Any, *, name: str, environ: Mapping[str, str]) -> LLMEn
                        private_capable=private_capable)
 
 
-def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:
+def _parse_announce(raw: Any, *, ha: HAConfig | None) -> CoreAnnounceConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -881,8 +1115,11 @@ def _parse_announce(raw: Any, *, ha: HAConfig) -> CoreAnnounceConfig | None:
         raise ValueError("announce.room_aliases must map a spoken room alias to a room name")
     room_aliases = {k.strip().lower(): v.strip().lower() for k, v in raw_aliases.items()}
     targets = AnnounceConfig.from_dict(raw)
-    if mode != AnnounceMode.WS_ONLY and not ha.dry_run and not ha.token:
-        raise ValueError("announce requires ha.token or ha.token_env when ha.dry_run is false")
+    if mode != AnnounceMode.WS_ONLY:
+        if ha is None:
+            raise ValueError("announce requires a 'home' place with ha when announce.mode is not ws_only")
+        if not ha.dry_run and not ha.token:
+            raise ValueError("announce requires ha.token or ha.token_env when ha.dry_run is false")
     return CoreAnnounceConfig(mode=mode, targets=targets, late_after_s=late_after_s, room_aliases=room_aliases)
 
 
@@ -1023,8 +1260,11 @@ def _parse_mcp_users(raw: Any, *, name: str, known: set[str]) -> Users:
     return Users(Who.NAMED, frozenset(raw))
 
 
-def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpServerConfig:
-    raw = _keys(raw, {"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools"}, name="mcp server")
+_DEVICE_KEYS = frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place", "stt_host"})
+
+
+def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str], places: Mapping[str, PlaceConfig]) -> McpServerConfig:
+    raw = _keys(raw, {"name", "command", "env", "env_from", "url", "token_env", "outside", "timeout_s", "who", "tools", "places"}, name="mcp server")
     server = raw.get("name")
     if not isinstance(server, str) or not re.fullmatch(r"[a-z][a-z0-9]*(_[a-z0-9]+)*", server) or len(server) > 24:
         raise ValueError("an mcp server's name must be lowercase words joined by single underscores, at most 24 characters")
@@ -1080,17 +1320,30 @@ def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str]) 
         tools.append(McpToolConfig(name=tool, offered_as=offered_as, changes=changes, ask_first=_bool(settings, "ask_first", True, name=where),
                                    users=_parse_mcp_users(settings.get("who", raw.get("who", Who.ADULTS.value)), name=where, known=known),
                                    description=description.strip()))
+    raw_places = raw.get("places")
+    place_choices = ", ".join(sorted(places))
+    if raw_places is None:
+        if DEFAULT_PLACE not in places and len(places) > 1:
+            raise ValueError(f"{name}.places must be set when places has multiple entries and none is {DEFAULT_PLACE!r} (choose from: {place_choices})")
+        server_places = frozenset({DEFAULT_PLACE}) if DEFAULT_PLACE in places else frozenset(places)  # its only place, whatever its name
+    else:
+        if not isinstance(raw_places, list) or not raw_places or not all(isinstance(p, str) and p.strip() for p in raw_places):
+            raise ValueError(f"{name}.places must be a non-empty list of place names")
+        server_places = frozenset(p.strip() for p in raw_places)
+        if unknown_p := sorted(server_places - set(places)):
+            raise ValueError(f"{name}.places names unknown place(s) {unknown_p}; choose from: {place_choices}")
     return McpServerConfig(name=server, tools=tuple(tools), command=tuple(command or ()), env=env, url=url or "", token=token, outside=outside,
-                           timeout_s=_positive_float(raw.get("timeout_s", DEFAULT_TIMEOUT_S), f"{name}.timeout_s"))
+                           timeout_s=_positive_float(raw.get("timeout_s", DEFAULT_TIMEOUT_S), f"{name}.timeout_s"),
+                           places=server_places)
 
 
-def _parse_mcp(raw: Any, *, known: set[str], environ: Mapping[str, str]) -> McpConfig | None:
+def _parse_mcp(raw: Any, *, known: set[str], environ: Mapping[str, str], places: Mapping[str, PlaceConfig]) -> McpConfig | None:
     if raw is None:
         return None
     raw = _keys(raw, {"servers", "max_tools"}, name="mcp")
     if not isinstance(raw.get("servers"), list):
         raise ValueError("mcp.servers must be a list")
-    servers = tuple(_parse_mcp_server(s, known=known, environ=environ) for s in raw["servers"])
+    servers = tuple(_parse_mcp_server(s, known=known, environ=environ, places=places) for s in raw["servers"])
     if len({s.name for s in servers}) != len(servers):
         raise ValueError("mcp.servers: two servers have the same name")
     names = [t.offered_as for s in servers for t in s.tools]
@@ -1111,6 +1364,14 @@ def _parse_language(raw: Any) -> str | None:
     return raw.strip()
 
 
+def _parse_words(raw: Any, *, name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{name} must be a list of strings")
+    return clean_words(raw)
+
+
 def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     if raw is None:
         return {}
@@ -1122,7 +1383,7 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
             raise ValueError(f"people: {name!r} is not the person of any device or attested account")
         if not isinstance(spec, dict):
             raise ValueError(f"people.{name} must be an object")
-        if extra := set(spec) - {"style", "ask_first", "memory"}:
+        if extra := set(spec) - {"style", "ask_first", "memory", "words"}:
             raise ValueError(f"people.{name}: unknown key(s): {sorted(extra)}")
         style, ask_first = spec.get("style", ""), spec.get("ask_first", False)
         if not isinstance(style, str) or len(style) > 1000:
@@ -1131,7 +1392,8 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
             raise ValueError(f"people.{name}.ask_first must be boolean")
         if not isinstance(memory := spec.get("memory", False), bool):
             raise ValueError(f"people.{name}.memory must be boolean")
-        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first, memory=memory)
+        words = _parse_words(spec.get("words"), name=f"people.{name}.words")
+        out[name] = PersonStyle(style=style.strip(), ask_first=ask_first, memory=memory, words=words)
     return out
 
 
@@ -1182,26 +1444,28 @@ def parse_config(
     memory = _parse_memory(raw.get("memory"))
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
     books = _parse_books(raw.get("books"), environ=env)
-    media = _parse_media(raw.get("media"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
+    has_places = "places" in raw and raw["places"] is not None
+    if has_places:
+        if any(raw.get(k) is not None for k in _PLACE_KEYS - {"until"}):
+            raise ValueError("use places or top-level ha/speakers/forecast/timezone, not both.")
+        places = _parse_places(raw["places"], environ=env)
+        hp = places.get(DEFAULT_PLACE)
+        ha, speakers, forecast, timezone = (
+            (hp.ha, hp.media, hp.weather, hp.timezone) if hp is not None else (None, None, WeatherConfig(), None)
+        )
+    else:
+        ha = _parse_ha(raw.get("ha"), environ=env)
+        speakers = _parse_media(raw.get("media"), environ=env)
+        forecast = _parse_weather(raw.get("weather"))
+        timezone = _parse_tz(raw.get("timezone"))
+        places = {DEFAULT_PLACE: PlaceConfig(DEFAULT_PLACE, ha, speakers, forecast, timezone)}
     decisions = _parse_decisions(raw.get("decisions"), environ=env)
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
     gathering = _parse_gathering(raw.get("gathering"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
-    tz_raw = raw.get("timezone")
-    if tz_raw is not None:
-        if not isinstance(tz_raw, str) or not tz_raw.strip():
-            raise ValueError("timezone must be an IANA timezone name")
-        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-        try:
-            ZoneInfo(tz_raw.strip())
-        except ZoneInfoNotFoundError as exc:
-            raise ValueError(f"unknown timezone {tz_raw!r}") from exc
-        timezone: str | None = tz_raw.strip()
-    else:
-        timezone = None
     questions_judge = raw.get("questions_judge", "local")
     if questions_judge not in ("local", "gemini-decision-2"):
         raise ValueError("questions_judge must be local or gemini-decision-2")
@@ -1221,6 +1485,11 @@ def parse_config(
         if not isinstance(entry, dict):
             raise ValueError("each device entry must be an object")
         dev_id = str(entry.get("device_id") or "").strip()
+        if extra := sorted(set(entry) - _DEVICE_KEYS):
+            message = f"device {dev_id!r}: unknown key(s) {extra}; valid keys are {sorted(_DEVICE_KEYS)}"
+            if raw.get("places") is not None:  # a typo in "place" would leave open which home it belongs to
+                raise ValueError(message)
+            log.warning("%s", message)
         if dev_id in seen_ids:
             raise ValueError(f"duplicate device_id: {dev_id!r}")
         seen_ids.add(dev_id)
@@ -1238,6 +1507,15 @@ def parse_config(
             if "attested_accounts" in entry and entry["attested_accounts"] is not None:
                 raise ValueError(f"non-gateway device {dev_id!r} must not set attested_accounts")
             attested = {}
+        place_choices = ", ".join(sorted(places))
+        if has_places and "place" not in entry:
+            raise ValueError(f"device {dev_id!r}: missing place; choose one of: {place_choices}")
+        place_raw = entry.get("place") if has_places else entry.get("place", DEFAULT_PLACE)
+        if not isinstance(place_raw, str) or not place_raw.strip():
+            raise ValueError(f"device {dev_id!r}: place must be a non-empty place name (choose one of: {place_choices})")
+        place_name = place_raw.strip()
+        if place_name not in places:
+            raise ValueError(f"device {dev_id!r} names unknown place {place_name!r}; choose one of: {place_choices}")
         devices.append(DeviceRecord(
             device_id=dev_id,
             token_sha256=_parse_sha256_hex(entry.get("token_sha256", "")),
@@ -1246,42 +1524,27 @@ def parse_config(
             default_mode=default_mode,
             gateway=is_gateway,
             attested_accounts=attested,
+            place=place_name,
+            stt_host=_parse_stt_host(entry.get("stt_host"), dev_id=dev_id),
         ))
+
+    if has_places:
+        used_places = {d.place for d in devices}
+        if unused := [p for p in places if p not in used_places]:
+            raise ValueError(f"place {unused[0]!r} is not used by any device.")
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
-    mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env)
+    words = _parse_words(raw.get("words"), name="words")
+    stt_hints = _parse_stt_hints(raw.get("stt_hints"))
+    mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
     hosted_raw = raw.get("hosted")
     hosted = _parse_endpoint(hosted_raw, name="hosted", environ=env) if hosted_raw is not None else None
-
-    ha_raw = raw.get("ha")
-    if not isinstance(ha_raw, dict):
-        raise ValueError("ha must be an object")
-    ha_url = str(ha_raw.get("url") or "").strip()
-    if not ha_url:
-        raise ValueError("ha.url must not be empty")
-    ha_tok = _secret(ha_raw, "token", "token_env", name="ha", environ=env)
-    ha_dry = ha_raw.get("dry_run", False)
-    if not isinstance(ha_dry, bool):
-        raise ValueError("ha.dry_run must be boolean")
-    ha_curl = ha_raw.get("via_curl", False)
-    if not isinstance(ha_curl, bool):
-        raise ValueError("ha.via_curl must be boolean")
-    ha_home_tool = ha_raw.get("home_tool", False)
-    if not isinstance(ha_home_tool, bool):
-        raise ValueError("ha.home_tool must be boolean")
-    ha_home_refresh_s = _positive_float(ha_raw.get("home_refresh_s", 600.0), "ha.home_refresh_s")
-    ha = HAConfig(
-        url=ha_url,
-        token=ha_tok,
-        dry_run=ha_dry,
-        via_curl=ha_curl,
-        home_tool=ha_home_tool,
-        home_refresh_s=ha_home_refresh_s,
-    )
     announce = _parse_announce(raw.get("announce"), ha=ha)
+    if announce is not None and announce.mode == AnnounceMode.HA_ONLY and set(places) != {DEFAULT_PLACE}:
+        raise ValueError("announce.mode 'ha_only' speaks only at home: what is due at another place would never be heard; use 'ws_then_ha'")
 
     granted_high_harm: Cap = caps_for(gateway.attested_adult_caps, "adult") & HIGH_HARM
     for dev in devices:
@@ -1310,17 +1573,21 @@ def parse_config(
         llm=llm,
         hosted=hosted,
         ha=ha,
+        places=places,
         gateway=gateway,
         memory=memory,
         announce=announce,
         books=books,
         programs=programs,
-        media=media,
+        media=speakers,
         recipes=recipes,
+        weather=forecast,
         mcp=mcp,
         wait_line_after_s=wait_line_after_s,
         language=language,
         people=people,
+        words=words,
+        stt_hints=stt_hints,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,

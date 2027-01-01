@@ -14,7 +14,8 @@ c. ``recording``: reports loudly whether raw audio recording is ON or OFF using 
    connected), or when the core advertises ``debug_log`` (saves requests) while not everyone is recorded.
 d. ``turn_detector``: when ``[listening] turn_detector`` / ``turn_detector_min_silence_ms`` are absent, reports SKIP
    ("not configured"); when set to a non-``"silence"`` detector, ``turn_detector_min_silence_ms`` must be
-   ``<= 600 - 150`` (450 ms).
+   ``<= budget_ms - 150``, where ``budget_ms`` is ``[listening] turn_silence_s`` in ms (default 600 ms, so 450 ms),
+   capped at 600 ms (450 ms limit) when ``[people]`` is configured.
 e. ``notify``: skipped when the core does not advertise ``smoke_check`` in ``hello.ok.features``; otherwise runs a
    harmless delayed task ("wait five seconds, then say the word pineapple") and verifies a later ``notify`` arrives
    (matching ``pineapple`` on adult turns, or ``kind == "timer"`` with ``duration_s == 5`` on quiet/restricted turns),
@@ -55,8 +56,10 @@ from onmysayso_client.core_brain import SPOKEN_ERRORS, CoreBrain, account_tag
 from onmysayso_client.recording import records_everyone
 from onmysayso_client.settings import ConfigError, CoreConfig, core_section, secret
 
-TURN_DETECTOR_BUDGET_MS = 600
-TURN_DETECTOR_MARGIN_MS = 150
+from onmysayso_voice.turn_config import HANG_MS, HEADROOM_MS, MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
+
+TURN_DETECTOR_BUDGET_MS = HANG_MS
+TURN_DETECTOR_MARGIN_MS = HEADROOM_MS
 MAX_TURN_DETECTOR_MIN_SILENCE_MS = TURN_DETECTOR_BUDGET_MS - TURN_DETECTOR_MARGIN_MS
 
 DEFAULT_TOTAL_TIMEOUT_S = 55.0
@@ -96,6 +99,7 @@ class VerifyConfig:
     recording_errors: tuple[str, ...]
     turn_detector: str | None
     turn_detector_min_silence_ms: Any  # validated inside check_turn_detector so bad values FAIL with numbers
+    turn_silence_ms: int = TURN_DETECTOR_BUDGET_MS
 
 
 @dataclass(frozen=True)
@@ -219,6 +223,21 @@ def parse_verify_config(raw: dict[str, Any]) -> VerifyConfig:
         else:
             errors.append(f"[listening] turn_detector must be a non-empty string, got {td_raw!r}")
     turn_detector_min_silence_ms = listening.get("turn_detector_min_silence_ms")
+    raw_turn_sil = listening.get("turn_silence_s")
+    turn_silence_ms = TURN_DETECTOR_BUDGET_MS
+    if raw_turn_sil is not None:
+        if (
+            isinstance(raw_turn_sil, bool)
+            or not isinstance(raw_turn_sil, (int, float))
+            or not math.isfinite(float(raw_turn_sil))
+            or not (MIN_TURN_SILENCE_S <= float(raw_turn_sil) <= MAX_TURN_SILENCE_S)
+        ):
+            errors.append(
+                f"[listening] turn_silence_s must be a number between {MIN_TURN_SILENCE_S} and {MAX_TURN_SILENCE_S} seconds, "
+                f"got {raw_turn_sil!r}"
+            )
+        else:
+            turn_silence_ms = round(float(raw_turn_sil) * 1000)
 
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
@@ -235,6 +254,7 @@ def parse_verify_config(raw: dict[str, Any]) -> VerifyConfig:
         recording_errors=tuple(rec_errors),
         turn_detector=turn_detector,
         turn_detector_min_silence_ms=turn_detector_min_silence_ms,
+        turn_silence_ms=turn_silence_ms,
     )
 
 
@@ -326,8 +346,9 @@ def check_turn_detector(cfg: VerifyConfig) -> CheckResult:
         return CheckResult("turn_detector", True, 'turn_detector is "silence" (no min_silence_ms limit)')
     detector_label = cfg.turn_detector if cfg.turn_detector is not None else "unset"
     value = cfg.turn_detector_min_silence_ms
-    limit = MAX_TURN_DETECTOR_MIN_SILENCE_MS
-    expr = f"{TURN_DETECTOR_BUDGET_MS} - {TURN_DETECTOR_MARGIN_MS}"
+    budget_ms = min(cfg.turn_silence_ms, TURN_DETECTOR_BUDGET_MS) if cfg.has_people else cfg.turn_silence_ms
+    limit = budget_ms - TURN_DETECTOR_MARGIN_MS
+    expr = f"{budget_ms} - {TURN_DETECTOR_MARGIN_MS}"
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return CheckResult(
             "turn_detector",

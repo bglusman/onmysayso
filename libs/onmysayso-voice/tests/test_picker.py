@@ -362,6 +362,33 @@ def test_deferred_pick_holds_session_and_unclear_audio_until_commit_or_discard(a
         adding._embed = good
 
 
+def test_asking_whose_voice_it_clearly_is_changes_nothing(picker):
+    """Asked between two turns. An introduction goes on what the last turn was: this must not be in its place."""
+    picks(picker, said("alex"))
+    before = picker.certain, picker.alike, picker.known_by, picker._last, list(picker._unclear)
+    assert [asyncio.run(picker.clearly(c)) for c in (said("sam"), said("alex"), said("guest"), said("alex", 0.5), b"")] == [
+        "room-sam", "room-alex", None, None, None]  # also not "still the one from before"
+    assert (picker.certain, picker.alike, picker.known_by, picker._last, list(picker._unclear)) == before
+
+
+def test_clearly_returns_none_for_a_close_pair():
+    # Two voices close enough to be in close_pairs (an overlapping clip), with a probe strictly between margin (0.05)
+    # and 2*margin (0.10): decide() alone returns "adult_a", so only the unclear_pair check makes clearly() return None.
+    store = ProfileStore()
+    store.enroll("adult_a", Role.ADULT, [np.array([1.0, 0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])])
+    store.enroll("child_b", Role.CHILD, [np.array([0.99, 0.141067, 0.0, 0.0]), np.array([0.85, 0.526783, 0.0, 0.0])])
+
+    def embed(x: np.ndarray) -> np.ndarray:
+        return np.array([1.0, 0.0, 0.0, 0.0])
+
+    picker = VoicePicker(embed, store, {"adult_a": "acct-a", "child_b": "acct-b"}, "acct-unknown",
+                         policy=Policy(threshold=0.4, margin=0.05))
+    assert "adult_a" in picker.close_pairs
+    scores = store.scores(embed(np.zeros(1)))
+    assert 0.05 < scores["adult_a"] - scores["child_b"] < 0.10
+    assert asyncio.run(picker.clearly(said("alex"))) is None
+
+
 # -- C: voice collision detection, close-pair handling, and relaxed first-turn guard ----------------------------------
 
 def test_collision_detection_uses_clips_not_only_means(tmp_path):

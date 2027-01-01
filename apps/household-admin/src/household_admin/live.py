@@ -29,7 +29,7 @@ from onmysayso_tools.home import LOCK_DOMAINS
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map
 
-from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
+from household_admin.core import LOCAL_SCENES_DIR, MARKED_MOMENTS_DIR, REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.files import read_json
 from household_admin.store import Draft, Refused, Workspace, not_found, satellite_config
 from household_admin.words import host_of, satellite_name
@@ -41,6 +41,8 @@ CORE_UNIT = "onmysayso-core.service"
 STAMP_FILE = ".onmysayso-stamp.json"
 DEFAULT_CONFIG_DIR = "/etc/onmysayso"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_MARK_FILE = re.compile(r"[0-9a-f]{12}\.json")
+_SCENE_FILE = re.compile(r"[0-9a-f]{12}\.yaml")
 MOST_READ = 20_000_000  # bytes of the record that are read for one look
 PRIVATE = {"private": True, "satellite": "", "person": "", "heard": "", "reply": "", "did": "", "why": "", "skill": "", "outcome": "", "ms": None}
 GAPS = {
@@ -128,12 +130,14 @@ class RealLive:
     def satellites(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """All that can be known from here is when a satellite last wrote something into the record of requests."""
         if (records := self._records()) is None:
-            return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": ""} for i in ids}
+            return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": "",
+                        "version_state": "unknown", "version_says": "not known"} for i in ids}
         last: dict[str, float] = {}
         for turn in self._turns(records):
             device = str(turn.get("device_id") or "")
             last[device] = max(last.get(device, 0.0), _when(turn))
-        return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": ""} for i in ids}
+        return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": "",
+                    "version_state": "unknown", "version_says": "not known"} for i in ids}
 
     def _voice_file(self, device_id: str) -> Path | None:
         text = self._ws.current().draft.satellites.get(device_id)
@@ -203,7 +207,9 @@ class RealLive:
         out = [self._core_service()]
         if (cfg := now.cfg) is not None:
             out += self._model_services(cfg)
-            if cfg.ha.dry_run and cfg.ha.token is None:
+            if cfg.ha is None:
+                out.append(_service("home", "Home Assistant", "off", "Not set up for home.", ""))
+            elif cfg.ha.dry_run and cfg.ha.token is None:
                 out.append(_service("home", "Home Assistant", "warn", "Not connected: practice mode, nothing is really switched.", "Set its address and key under Models and services."))
             else:
                 out.append(self._look("home", "Home Assistant", cfg.ha.url, f"{host_of(cfg.ha.url)} does not answer", "Is Home Assistant running? Its address is under Models and services."))
@@ -305,10 +311,38 @@ class RealLive:
             return [_shown(t) for t in self._turns(files)], says
         return [_shown(t) for t in self._turns(files)], ""
 
+    def _matching_files(self, subdir: str, pattern: re.Pattern[str]) -> list[Path] | None:
+        cfg = self._ws.current().cfg
+        if cfg is None:
+            return None
+        folder = cfg.state_dir.expanduser() / subdir
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            return []
+        except PermissionError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            return []
+        try:
+            out: list[Path] = []
+            for p in sorted(folder.iterdir()):
+                if not pattern.fullmatch(p.name):
+                    continue
+                if stat.S_ISREG(p.lstat().st_mode):
+                    out.append(p)
+            return out
+        except PermissionError:
+            return None
+
     def delete_activity(self) -> int:
         if (files := self._records()) is None:
             raise Refused(f"{NOT_VISIBLE} So nothing was deleted.", code="not_visible")
-        for path in files:
+        moments = self._matching_files(MARKED_MOMENTS_DIR, _MARK_FILE)
+        scenes = self._matching_files(LOCAL_SCENES_DIR, _SCENE_FILE)
+        if moments is None or scenes is None:
+            raise Refused(f"{NOT_VISIBLE} So nothing was deleted.", code="not_visible")
+        for path in (*files, *moments, *scenes):
             path.unlink(missing_ok=True)
         return len(files)
 
@@ -319,6 +353,8 @@ class RealLive:
 
     def look_for_devices(self) -> dict[str, Any]:
         cfg = self._ws.config()
+        if cfg.ha is None:
+            raise Refused("Home Assistant is not configured for home.", code="not_configured")
         if not cfg.ha.token or cfg.ha.token == "not-visible-here":
             raise Refused("Home Assistant cannot be asked from here: its key is not known to this app.", code="key_missing",
                           hint="Set it under Models and services.")

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar, assert_never, overload
 
 from onmysayso_memory.memory import MODES
+from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_tools.skill_spec import OFFER_REASON_RANK
 from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
 
@@ -29,7 +30,7 @@ T = TypeVar("T")
 DecisionName = Literal[
     "turn_access", "hosted_allowed", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
-    "skill_choice",
+    "skill_choice", "carried_yes", "stt_hints", "mistake_capture",
 ]
 
 
@@ -75,6 +76,7 @@ class TurnAccessFacts:
     playing: bool
     turn_source: str | None
     voice_recognized: bool
+    place: str
 
 
 class PrivateWarningKind(enum.StrEnum):
@@ -139,6 +141,28 @@ class ModelRouteOutcome:
     viewer_local: bool
     prompt_is_hosted: bool
     private_warning_kind: str
+
+
+@dataclass(frozen=True)
+class SttHintsFacts:
+    """Plain input facts for the ``stt_hints`` decision."""
+
+    on_house_network: bool
+    private_room: bool
+    has_private_words: bool
+    stt_host: str
+    guest_device: bool
+    account_is_unknown: bool
+
+
+@dataclass(frozen=True)
+class SttHintsOutcome:
+    """Plain output of the ``stt_hints`` decision."""
+
+    send_household: bool
+    send_names: bool
+    send_private: bool
+    send_unknown_names: bool
 
 
 @dataclass(frozen=True)
@@ -246,6 +270,48 @@ class SkillChoiceFacts:
 class SkillChoiceOutcome:
     """Plain output of ``skill_choice``: one offered skill name, or ``"ask"``."""
     choice: str
+
+
+@dataclass(frozen=True)
+class CarriedYesFacts:
+    """Plain input facts for ``carried_yes``: whether a session-carried turn may act on high-harm or open confirmation."""
+    how: str
+    alike: bool
+    kind: str  # "high_harm" | "confirm"
+
+
+@dataclass(frozen=True)
+class CarriedYesOutcome:
+    """Plain output of ``carried_yes``."""
+    allow: bool
+
+
+MistakeCaptureMode = Literal["with_words", "without_words", "none"]
+DEFAULT_MISTAKE_DAILY_LIMIT = 20
+
+
+@dataclass(frozen=True)
+class MistakeCaptureFacts:
+    """Plain input facts for the ``mistake_capture`` decision."""
+
+    profile: str
+    guest: bool
+    lowered: bool
+    voice_known: bool
+    perhaps_the_tv: bool
+    private_turn: bool
+    no_store: bool
+    count_today: int
+    room: str
+    place: str
+
+
+@dataclass(frozen=True)
+class MistakeCaptureOutcome:
+    """Plain output of the ``mistake_capture`` decision."""
+
+    mode: MistakeCaptureMode
+    daily_limit: int
 
 def is_lowered_adult(reason: str) -> bool:
     """An adult account lowered to teen for this turn."""
@@ -613,15 +679,67 @@ def _decide_skill_choice(facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceO
     return DecisionResult(DecisionStatus.DECIDED, SkillChoiceOutcome(winner))
 
 
+def _decide_carried_yes(facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]:
+    return DecisionResult(
+        DecisionStatus.DECIDED,
+        CarriedYesOutcome(allow=not voice_is_assumed(SpeakerVoice(how=facts.how, alike=facts.alike))),
+    )
+
+
+def _decide_stt_hints(facts: SttHintsFacts) -> DecisionResult[SttHintsOutcome]:
+    """Built-in rule: local STT gets shared words, settings names (not on a guest device), and private words
+    only in a private room for a known non-guest account; hosted STT gets nothing until household policy
+    explicitly chooses that host for hearing."""
+    if not facts.on_house_network:
+        return DecisionResult(
+            DecisionStatus.DECIDED,
+            SttHintsOutcome(send_household=False, send_names=False, send_private=False, send_unknown_names=False),
+        )
+    return DecisionResult(
+        DecisionStatus.DECIDED,
+        SttHintsOutcome(
+            send_household=True,
+            send_names=not facts.guest_device,
+            send_private=(
+                facts.private_room
+                and facts.has_private_words
+                and not facts.account_is_unknown
+                and not facts.guest_device
+            ),
+            send_unknown_names=False,
+        ),
+    )
+
+
+def _decide_mistake_capture(facts: MistakeCaptureFacts) -> DecisionResult[MistakeCaptureOutcome]:
+    limit = DEFAULT_MISTAKE_DAILY_LIMIT
+    if (
+        facts.private_turn
+        or facts.no_store
+        or facts.perhaps_the_tv
+        or facts.guest
+        or facts.lowered
+        or not facts.voice_known
+        or facts.count_today >= limit
+    ):
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="none", daily_limit=limit))
+    if facts.profile in (ProfileName.ADULT.value, ProfileName.TEEN.value):
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="with_words", daily_limit=limit))
+    if facts.profile == ProfileName.CHILD.value:
+        return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="without_words", daily_limit=limit))
+    return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="none", daily_limit=limit))
+
+
 DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
-                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts)
+                 | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts | SttHintsFacts | MistakeCaptureFacts)
 DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
                    | DecisionResult[OpenQuestionOutcome] | DecisionResult[UnsureWakeResult]
-                   | DecisionResult[SkillChoiceOutcome])
+                   | DecisionResult[SkillChoiceOutcome] | DecisionResult[CarriedYesOutcome]
+                   | DecisionResult[SttHintsOutcome] | DecisionResult[MistakeCaptureOutcome])
 
 
 @overload
@@ -652,6 +770,14 @@ def decide(name: Literal["open_question"], facts: OpenQuestionFacts) -> Decision
 def decide(name: Literal["unsure_wake"], facts: UnsureWakeFacts) -> DecisionResult[UnsureWakeResult]: ...
 @overload
 def decide(name: Literal["skill_choice"], facts: SkillChoiceFacts) -> DecisionResult[SkillChoiceOutcome]: ...
+@overload
+def decide(name: Literal["carried_yes"], facts: CarriedYesFacts) -> DecisionResult[CarriedYesOutcome]: ...
+@overload
+def decide(name: Literal["stt_hints"], facts: SttHintsFacts) -> DecisionResult[SttHintsOutcome]: ...
+
+
+@overload
+def decide(name: Literal["mistake_capture"], facts: MistakeCaptureFacts) -> DecisionResult[MistakeCaptureOutcome]: ...
 
 
 def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
@@ -701,5 +827,17 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, SkillChoiceFacts):
                 raise TypeError(f"skill_choice requires SkillChoiceFacts, got {type(facts).__name__}")
             return _decide_skill_choice(facts)
+        case "carried_yes":
+            if not isinstance(facts, CarriedYesFacts):
+                raise TypeError(f"carried_yes requires CarriedYesFacts, got {type(facts).__name__}")
+            return _decide_carried_yes(facts)
+        case "stt_hints":
+            if not isinstance(facts, SttHintsFacts):
+                raise TypeError(f"stt_hints requires SttHintsFacts, got {type(facts).__name__}")
+            return _decide_stt_hints(facts)
+        case "mistake_capture":
+            if not isinstance(facts, MistakeCaptureFacts):
+                raise TypeError(f"mistake_capture requires MistakeCaptureFacts, got {type(facts).__name__}")
+            return _decide_mistake_capture(facts)
         case _:
             assert_never(name)

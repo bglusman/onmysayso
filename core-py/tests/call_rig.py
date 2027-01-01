@@ -229,6 +229,7 @@ class Call:
 
     def __init__(self, app: Any) -> None:
         self._app, self._in, self._out, self._n = app, asyncio.Queue(), asyncio.Queue(), 0
+        self.room = "!room:example.org"
         self.events: list[tuple[float, dict[str, Any]]] = []
         self.waits: list[str] = []  # the interim lines of the last ``say``: spoken, but no part of the reply it returns
 
@@ -246,19 +247,22 @@ class Call:
             "client": ("127.0.0.1", 55000)}, self._in.get, self._out.put))
         assert (await self._recv())["type"] == "websocket.accept"
         await self._send({"type": "hello", "protocol": 1, "device_id": "gw", "token": "gw-tok", "client_kind": "satellite",
-                          "room": "!room:example.org", "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
+                          "room": self.room, "capabilities": {"audio_in": [], "audio_out": [], "notify": ["timer"]}})
         hello = await self._recv()
         assert hello["type"] == "hello.ok"
         self.features: list[str] = hello["features"]
         await self._send({"type": "speaker.identify", "account": ALICE, "score": 0.9, "method": "both"})
         assert (await self._recv())["state"] == "identified"
 
-    async def say(self, text: str, hint: str | None = None, *, voice: bool = False, how: str | None = None, nearest: str | None = None) -> str:
-        """``voice``: say it as the voice agent does, with the state of its call. ``how``: how a shared microphone knows whose voice it is, and ``nearest``, whose it sounds like."""
+    async def say(self, text: str, hint: str | None = None, *, voice: bool = False, how: str | None = None,
+                  nearest: str | None = None, alike: bool | None = None) -> str:
+        """``voice``: say it as the voice agent does, with the state of its call. ``how``: how a shared microphone knows whose voice it is, ``nearest``, whose it sounds like, and ``alike`` for a session match."""
         self._n += 1
         self.events, self.waits, started = [], [], time.monotonic()
+        voice_block = ({"voice": {"how": how, **({"nearest": nearest} if nearest else {}),
+                                  **({"alike": alike} if alike is not None else {})}} if how else {})
         await self._send({"type": "turn.start", "turn_id": f"t{self._n}", "input": "text", "text": text,
-                          "speaker": {"account": ALICE, **({"voice": {"how": how, **({"nearest": nearest} if nearest else {})}} if how else {})}, **({"privacy_hint": hint} if hint else {}),
+                          "speaker": {"account": ALICE, **voice_block}, **({"privacy_hint": hint} if hint else {}),
                           **({"listening_mode": "always", "reply_max_words": 40} if voice else {})})
         said = ""
         while True:
@@ -309,6 +313,8 @@ async def voice_call(tmp_path: Path, model: Callable[[Any], Step], *, ha: HomeAs
     if before is not None:
         before(cfg.brain)
     call = Call(create_app(cfg))
+    if "media" in raw:  # from a call, nothing plays in the house unasked: these are said in a room of it
+        call.room = "living room"
     await cfg.brain.startup()
     try:
         for _ in range(200):

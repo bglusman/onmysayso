@@ -32,6 +32,7 @@ HALF_DUPLEX = ("m5stack.atom",)  # firmware whose microphone is off while it pla
 MUTES = ("mute", "mute_microphones")  # Voice PE and Atom, Satellite1
 ROOM_RECORDING = "room_recording"
 Ev = VoiceAssistantEventType
+MEDIA_STATES = {MediaPlayerState.PLAYING: "playing", MediaPlayerState.PAUSED: "paused", MediaPlayerState.IDLE: "ended"}
 
 
 class Handler(Protocol):
@@ -55,6 +56,8 @@ class Device:
         self._on_address, self._on_change, self._retry_s, self._make = on_address, on_change, retry_s, make_client
         self._client: Any = None
         self._player: int | None = None
+        self._media = "ended"
+        self.on_media: Callable[[str], None] = lambda _state: None  # the stream beside the voice: playing, paused or ended
         self._mute: int | None = None
         self._room_rec: int | None = None
         self._room_rec_stop: asyncio.Task[None] | None = None
@@ -140,6 +143,9 @@ class Device:
                         self._room_rec_stop = asyncio.create_task(handler.on_stop(True))
                     self._turn_off_room_recording()
             elif isinstance(s, MediaPlayerEntityState) and s.key == self._player:
+                if (media := MEDIA_STATES.get(s.state) if s.state is not None else None) is not None and media != self._media:
+                    self._media = media
+                    self.on_media(media)
                 was, self._announcing = self._announcing, s.state is MediaPlayerState.ANNOUNCING
                 if was and not self._announcing:
                     self._quiet = asyncio.create_task(handler.on_player_quiet())
@@ -249,6 +255,27 @@ class Device:
         if self._player is not None:
             key = self._player
             self._send(lambda c: c.media_player_command(key, media_url=url, announcement=True))
+
+    def play_media_url(self, url: str) -> None:
+        """Play a background stream URL (core-proxied ``/stream/<token>``) on the device's media player."""
+        if (key := self._player) is None:
+            raise RuntimeError("this device has no media player")
+        self._send(lambda c: c.media_player_command(key, media_url=url, announcement=False))
+
+    def control_media(self, action: str, volume: int | None = None) -> None:
+        """Send pause/resume/stop/volume to the device's media player (non-announcement)."""
+        if self._player is None:
+            return
+        key = self._player
+        if action == "pause":
+            self._send(lambda c: c.media_player_command(key, command=MediaPlayerCommand.PAUSE, announcement=False))
+        elif action == "resume":
+            self._send(lambda c: c.media_player_command(key, command=MediaPlayerCommand.PLAY, announcement=False))
+        elif action == "stop":
+            self._send(lambda c: c.media_player_command(key, command=MediaPlayerCommand.STOP, announcement=False))
+        elif action == "volume" and volume is not None:
+            level = max(0.0, min(1.0, float(volume) / 100.0))
+            self._send(lambda c: c.media_player_command(key, volume=level, announcement=False))
 
     def stop_playing(self) -> None:
         if self._player is not None:

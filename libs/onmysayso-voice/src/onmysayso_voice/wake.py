@@ -19,28 +19,54 @@ def _variants(word: str) -> set[str]:
     return {word, word + "s", word + "'s", word + "s'"}
 
 
+def _match_tokens(words: list[str], start: int, wake_toks: list[str], *, allow_variants: bool) -> int | None:
+    """Index just past ``wake_toks`` if ``words`` matches from ``start``, else None.
+
+    Two adjacent wake tokens also match when speech-to-text joins them into one word
+    (e.g. ``"say so"`` matches ``"SaySo"`` / ``"Sayso"``).
+    """
+    i, j = start, 0
+    while j < len(wake_toks):
+        if i >= len(words):
+            return None
+        is_last = j == len(wake_toks) - 1
+        want = wake_toks[j]
+        if words[i] == want or (allow_variants and is_last and words[i] in _variants(want)):
+            i += 1
+            j += 1
+            continue
+        if j + 1 < len(wake_toks):
+            joined = want + wake_toks[j + 1]
+            pair_last = j + 1 == len(wake_toks) - 1
+            if words[i] == joined or (allow_variants and pair_last and words[i] in _variants(joined)):
+                i += 1
+                j += 2
+                continue
+        return None
+    return i
+
+
 def match_wake(text: str, wake: str = "librarian") -> str | None:
     """Return the command after a leading wake phrase, or None if there is none.
 
     The wake phrase may be several words ("mr librarian", "hey jarvis"); its tokens must appear in
-    order. The last token also accepts "<w>s", "<w>'s" and "<w>s'" (any case, straight or curly
-    apostrophe). An optional "hey"/"ok"/"okay" may come first, unless the phrase starts with it.
+    order. Two adjacent words of the phrase also match when joined as one ("say so" matches "SaySo").
+    The last token (or joined final pair) also accepts "<w>s", "<w>'s" and "<w>s'" (any case, straight
+    or curly apostrophe). An optional "hey"/"ok"/"okay" may come first, unless the phrase starts with it.
     """
     wake_toks = _WORD.findall(wake.lower().replace("\u2019", "'"))
     if not wake_toks:
         return None
     # ASR and LLM output often uses a curly apostrophe; same length, so offsets still index ``text``.
     low = text.lower().replace("\u2019", "'")
-    words = list(_WORD.finditer(low))
+    matches = list(_WORD.finditer(low))
+    words = [m.group() for m in matches]
     for start in (0, 1):
-        if start == 1 and not (words and words[0].group() in _OPTIONAL_PREFIXES):
+        if start == 1 and not (words and words[0] in _OPTIONAL_PREFIXES):
             break
-        got = words[start:start + len(wake_toks)]
-        if len(got) < len(wake_toks):
-            break
-        if all(g.group() == w for g, w in zip(got[:-1], wake_toks[:-1], strict=True)) and \
-                got[-1].group() in _variants(wake_toks[-1]):
-            return text[got[-1].end():].lstrip(_STRIP).strip()
+        end = _match_tokens(words, start, wake_toks, allow_variants=True)
+        if end is not None:
+            return text[matches[end - 1].end():].lstrip(_STRIP).strip()
     return None
 
 
@@ -61,6 +87,5 @@ def wake_exact(text: str, wake: str = "librarian") -> bool:
     words = _WORD.findall(text.lower().replace("\u2019", "'"))
     if not wake_toks:
         return False
-    if words[:1] and words[0] in _OPTIONAL_PREFIXES and wake_toks[0] not in _OPTIONAL_PREFIXES:
-        words = words[1:]
-    return words[:len(wake_toks)] == wake_toks
+    start = 1 if words[:1] and words[0] in _OPTIONAL_PREFIXES and wake_toks[0] not in _OPTIONAL_PREFIXES else 0
+    return _match_tokens(words, start, wake_toks, allow_variants=False) is not None

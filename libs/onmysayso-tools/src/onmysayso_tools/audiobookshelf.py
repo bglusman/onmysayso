@@ -22,7 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from onmysayso_tools.ha import curl, http_reason, no_redirect_open
+from onmysayso_tools.ha import curl, curl_bytes, http_reason, no_redirect_open
+from onmysayso_tools.stream_proxy import IterableStreamSource, RangedFile, wav_from
 
 log = logging.getLogger(__name__)
 SERVER = "the audiobook server"
@@ -169,6 +170,33 @@ class AbsClient:
             item_id=item_id, title=title or str(sess.get("displayTitle") or ""), url=stream,
             offset_s=max(0.0, at - start), track_start_s=start, duration_s=float(sess.get("duration") or 0),
             track_duration_s=float(track.get("duration") or 0))
+
+    def fetch(self, playback: AbsPlayback, start: int, length: int) -> tuple[bytes, int]:
+        """``length`` bytes of the track from ``start`` on, and its whole size. Neither the address nor the key leaves the core."""
+        if urllib.parse.urlsplit(playback.url)[:2] != urllib.parse.urlsplit(self.url)[:2]:
+            raise AbsError("stream: the track is not on the Audiobookshelf server")
+        headers = {"Authorization": f"Bearer {self.token}", "Range": f"bytes={start}-{start + length - 1}"}
+        try:
+            if self.via_curl:
+                code, said, data = curl_bytes(playback.url, headers, self.timeout, length)
+            else:
+                with self.opener(urllib.request.Request(playback.url, headers=headers), timeout=self.timeout) as r:
+                    code, said, data = int(r.status), str(r.headers.get("Content-Range") or ""), r.read(length)
+        except urllib.error.HTTPError as e:
+            raise AbsError(f"GET stream: http {e.code}", http_reason(SERVER, e.code, "")) from None
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise AbsError("GET stream: timeout", f"{SERVER} took too long to answer") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise AbsError(f"GET stream: {type(e).__name__}", f"{SERVER} could not be reached") from None
+        size = said.rpartition("/")[2]
+        if code != 206 or not size.isdigit():
+            raise AbsError(f"GET stream: http {code} without a range", f"{SERVER} does not give parts of a file")
+        return data, int(size)
+
+    def open_stream(self, playback: AbsPlayback) -> IterableStreamSource:
+        """The sound from the saved place on, as WAV."""
+        file = RangedFile(lambda start, length: self.fetch(playback, start, length))
+        return IterableStreamSource(wav_from(file, playback.offset_s), "audio/wav")
 
     def save_progress(self, item_id: str, current_s: float, duration_s: float) -> None:
         body: dict[str, Any] = {"currentTime": round(current_s, 1)}

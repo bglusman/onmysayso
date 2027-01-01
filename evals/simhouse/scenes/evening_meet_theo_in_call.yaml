@@ -1,10 +1,9 @@
 name: evening_meet_theo_in_call
-description: Kael introduces Theo ("Meet Theo") so Theo can consent and be enrolled. Works on room speakers; fails in a Matrix call where Introductions is not wired.
+description: Kael introduces Theo ("Meet Theo") so Theo can consent and be enrolled on room speakers, computer, and Matrix calls.
 skills: [people, wake]
 when: "2027-03-05T19:35:00"
 room: kitchen
 satellites: [room_speaker, computer, matrix_call]
-known_issue: "apps/livekit-agent/src/livekit_agent/room_agent.py build_core does not wire Introductions, so 'Meet Theo' does nothing in a call."
 
 settings:
   room_kind: shared
@@ -70,6 +69,10 @@ lines:
     say: "If I had a free day I would bake bread and read outside."
     wake: false
     seconds: 4.0
+  - who: Kael
+    say: "Yes."
+    wake: false
+    seconds: 1.5
 
 expect:
   - person_enrolled:

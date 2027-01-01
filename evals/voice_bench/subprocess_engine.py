@@ -250,8 +250,12 @@ class SubprocessEngine:
             start_new_session=True,
         )
         self._reader_task = asyncio.create_task(self._read_loop())
-        await self._send({"type": "start", "sample_rate": SAMPLE_RATE, "frame_ms": FRAME_MS}, timeout_s=self._io_timeout_s)
-        await self._wait_ready(self._ready_timeout_s)
+        try:
+            await self._send({"type": "start", "sample_rate": SAMPLE_RATE, "frame_ms": FRAME_MS}, timeout_s=self._io_timeout_s)
+            await self._wait_ready(self._ready_timeout_s)
+        except BaseException:
+            await self.close()  # whoever could not start it has nothing to close: the program would go on running
+            raise
 
     async def feed(self, pcm: bytes) -> None:
         check_frame(pcm)

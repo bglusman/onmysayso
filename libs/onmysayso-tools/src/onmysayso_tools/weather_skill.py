@@ -9,11 +9,18 @@ turn goes on to the form/chat model instead of dropping words and answering for 
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
+import threading
+import time
+import urllib.parse
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.logic import weather_say
 from onmysayso_tools.skill_spec import Skill, SkillMaturity, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
@@ -29,8 +36,29 @@ _SUN_CONDS = frozenset({"sunny", "partlycloudy", "clear"})
 _SNOW_CONDS = frozenset({"snowy", "snowy-rainy"})
 NO_PLACE_MESSAGE = (
     "No weather place is set yet. Configure the Home Assistant weather entity "
-    "(weather.forecast_home) or set your home location in Home Assistant."
+    "(weather.forecast_home) or set weather.place (name, latitude, longitude) in household.json."
 )
+SET_PLACE_MESSAGE = (
+    "No weather place is set yet; set weather.place (name, latitude, longitude) in household.json "
+    "or configure Home Assistant's weather entity."
+)
+WEATHER_OFF_MESSAGE = 'Weather is turned off in household.json (weather.source is "off").'
+PRIVATE_WEATHER_MESSAGE = (
+    "Getting the weather from Open-Meteo needs the internet, and I don't ask for it on a private turn."
+)
+
+OPEN_METEO_HOST = "api.open-meteo.com"
+OPEN_METEO_PATH = "/v1/forecast"
+OPEN_METEO_URL = f"https://{OPEN_METEO_HOST}{OPEN_METEO_PATH}"
+OPEN_METEO_DAYS = 7
+OPEN_METEO_MAX_BYTES = 200_000
+OPEN_METEO_TIMEOUT_S = 2.5
+OPEN_METEO_CACHE_TTL_S = 600.0
+OPEN_METEO_ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)."
+WEATHER_SOURCES: tuple[str, ...] = ("auto", "home_assistant", "open_meteo", "off")
+_OPEN_METEO_CURRENT = "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,is_day"
+_OPEN_METEO_HOURLY = "temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day"
+_OPEN_METEO_DAILY = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max"
 
 _LEAD_POLITE_RE = re.compile(
     r"^(?:(?:hey|hi|hello|please|thanks|thank\s+you|okay|ok|alright|well|so|"
@@ -421,6 +449,318 @@ def _span(day: str, part: str, now: dt.datetime) -> _Span:
     return _Span(at(date, 0), at(date, 24), base, True)
 
 
+# ------------------------------------------------------------------ forecast source seam (Home Assistant / Open-Meteo)
+
+
+@dataclass(frozen=True)
+class WeatherPlace:
+    """Household place for Open-Meteo; only coordinates rounded to one decimal leave the house."""
+
+    name: str
+    latitude: float
+    longitude: float
+
+    @property
+    def rounded_latitude(self) -> float:
+        v = round(float(self.latitude), 1)
+        return 0.0 if v == 0.0 else v
+
+    @property
+    def rounded_longitude(self) -> float:
+        v = round(float(self.longitude), 1)
+        return 0.0 if v == 0.0 else v
+
+
+@dataclass(frozen=True)
+class WeatherData:
+    """Normalized weather snapshot and daily/hourly forecasts from any provider."""
+
+    state: Mapping[str, Any]
+    daily: list[dict[str, Any]]
+    hourly: list[dict[str, Any]]
+    source_name: str
+
+
+class WeatherProviderError(RuntimeError):
+    """Safe, speakable error from a weather provider (never contains full coordinates or secrets)."""
+
+    def __init__(self, reason: str, *, missing_entity: bool = False, timed_out: bool = False) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.missing_entity = missing_entity
+        self.timed_out = timed_out
+
+
+_WMO_CONDITIONS: Mapping[int, str] = {
+    0: "sunny", 1: "sunny", 2: "partlycloudy", 3: "cloudy",
+    45: "fog", 48: "fog",
+    51: "rainy", 53: "rainy", 55: "rainy", 56: "snowy-rainy", 57: "snowy-rainy",
+    61: "rainy", 63: "rainy", 65: "pouring", 66: "snowy-rainy", 67: "snowy-rainy",
+    71: "snowy", 73: "snowy", 75: "snowy", 77: "snowy",
+    80: "rainy", 81: "rainy", 82: "pouring",
+    85: "snowy", 86: "snowy",
+    95: "lightning", 96: "lightning-rainy", 99: "lightning-rainy",
+}
+
+
+def wmo_condition(code: Any, *, is_day: bool = True) -> str:
+    """Map an Open-Meteo WMO weather interpretation code to an HA-style condition string."""
+    if isinstance(code, bool) or not isinstance(code, (int, float)) or not math.isfinite(code):
+        return "unknown"
+    cond = _WMO_CONDITIONS.get(int(code), "unknown")
+    if cond == "sunny" and not is_day:
+        return "clear-night"
+    return cond
+
+
+def check_open_meteo_url(url: str) -> None:
+    """Refuse any URL that is not HTTPS to the fixed Open-Meteo forecast endpoint."""
+    u = urllib.parse.urlsplit(url)
+    if (
+        u.scheme != "https"
+        or (u.hostname or "").lower() != OPEN_METEO_HOST
+        or u.port not in (None, 443)
+        or u.path != OPEN_METEO_PATH
+        or u.username is not None
+        or u.password is not None
+        or u.fragment
+    ):
+        raise WeatherProviderError("Open-Meteo URL is not allowed")
+
+
+def build_open_meteo_url(
+    place: WeatherPlace,
+    *,
+    days: int = OPEN_METEO_DAYS,
+    temperature_unit: str = "celsius",
+    wind_speed_unit: str = "kmh",
+) -> str:
+    """Build the Open-Meteo /v1/forecast URL carrying only rounded coordinates (~10 km), days and units."""
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 16:
+        raise WeatherProviderError("forecast days must be between 1 and 16")
+    if temperature_unit not in ("celsius", "fahrenheit"):
+        raise WeatherProviderError("unsupported temperature unit")
+    if wind_speed_unit not in ("kmh", "mph"):
+        raise WeatherProviderError("unsupported wind speed unit")
+    query = urllib.parse.urlencode({
+        "latitude": f"{place.rounded_latitude:.1f}",
+        "longitude": f"{place.rounded_longitude:.1f}",
+        "forecast_days": days,
+        "timezone": "auto",
+        "temperature_unit": temperature_unit,
+        "wind_speed_unit": wind_speed_unit,
+        "current": _OPEN_METEO_CURRENT,
+        "hourly": _OPEN_METEO_HOURLY,
+        "daily": _OPEN_METEO_DAILY,
+    })
+    url = f"{OPEN_METEO_URL}?{query}"
+    check_open_meteo_url(url)
+    return url
+
+
+def _norm_place(name: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+
+
+def same_place(requested: str, home: str) -> bool:
+    """True only when two place names match after case, punctuation and whitespace normalization."""
+    req, cur = _norm_place(requested), _norm_place(home)
+    return bool(req and cur and req == cur)
+
+
+def _iso_with_offset(
+    raw: Any,
+    offset_s: int | None,
+    *,
+    tz: ZoneInfo | None = None,
+    fold: int = 0,
+    default_time: str = "",
+) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    stamp = raw.strip()
+    if default_time and "T" not in stamp:
+        stamp = f"{stamp}T{default_time}"
+    if not stamp.endswith("Z") and "+" not in stamp[10:] and "-" not in stamp[10:]:
+        if tz is not None:
+            try:
+                parsed = dt.datetime.fromisoformat(stamp)
+                if parsed.tzinfo is None:
+                    return parsed.replace(tzinfo=tz, fold=fold).isoformat()
+            except ValueError:
+                pass
+        if offset_s is not None:
+            sign = "+" if offset_s >= 0 else "-"
+            hh, rem = divmod(abs(offset_s), 3600)
+            mm = rem // 60
+            stamp = f"{stamp}{sign}{hh:02d}:{mm:02d}"
+    return stamp
+
+
+def _at(seq: Any, idx: int) -> Any:
+    return seq[idx] if isinstance(seq, list) and idx < len(seq) else None
+
+
+def _unit_temp(raw: Any) -> str:
+    return "°F" if isinstance(raw, str) and "F" in raw.upper() else "°C"
+
+
+def _unit_wind(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("mph", "mp/h"):
+        return "mph"
+    if s in ("m/s", "ms"):
+        return "m/s"
+    if s in ("kn", "kt", "knots"):
+        return "kn"
+    return "km/h"
+
+
+def parse_open_meteo_response(payload: Any, *, place_name: str) -> WeatherData:
+    """Normalize an Open-Meteo /v1/forecast JSON body into the HA-shaped state and forecasts."""
+    if not isinstance(payload, Mapping):
+        raise WeatherProviderError("Open-Meteo returned an unreadable forecast")
+    current = payload.get("current")
+    daily_raw = payload.get("daily")
+    hourly_raw = payload.get("hourly")
+    if not isinstance(current, Mapping) and not isinstance(daily_raw, Mapping) and not isinstance(hourly_raw, Mapping):
+        raise WeatherProviderError("Open-Meteo returned an empty forecast")
+    raw_offset = payload.get("utc_offset_seconds")
+    offset_s = raw_offset if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and abs(raw_offset) <= 18 * 3600 else None
+    place_tz: ZoneInfo | None = None
+    raw_tz = payload.get("timezone")
+    if isinstance(raw_tz, str) and raw_tz.strip():
+        try:
+            place_tz = ZoneInfo(raw_tz.strip())
+        except (ZoneInfoNotFoundError, ValueError):
+            place_tz = None
+    raw_cur_units, raw_daily_units, raw_hourly_units = payload.get("current_units"), payload.get("daily_units"), payload.get("hourly_units")
+    cur_units: Mapping[str, Any] = raw_cur_units if isinstance(raw_cur_units, Mapping) else {}
+    daily_units: Mapping[str, Any] = raw_daily_units if isinstance(raw_daily_units, Mapping) else {}
+    hourly_units: Mapping[str, Any] = raw_hourly_units if isinstance(raw_hourly_units, Mapping) else {}
+    temp_unit = _unit_temp(cur_units.get("temperature_2m") or daily_units.get("temperature_2m_max") or hourly_units.get("temperature_2m"))
+    wind_unit = _unit_wind(cur_units.get("wind_speed_10m") or daily_units.get("wind_speed_10m_max") or hourly_units.get("wind_speed_10m"))
+
+    cur = current if isinstance(current, Mapping) else {}
+    is_day = cur.get("is_day")
+    cur_cond = wmo_condition(cur.get("weather_code"), is_day=(is_day != 0))
+    attrs: dict[str, Any] = {
+        "friendly_name": place_name,
+        "temperature_unit": temp_unit,
+        "wind_speed_unit": wind_unit,
+    }
+    if (temp := _num(cur, "temperature_2m")) is not None:
+        attrs["temperature"] = temp
+    if (humidity := _num(cur, "relative_humidity_2m")) is not None:
+        attrs["humidity"] = humidity
+    if (wind := _num(cur, "wind_speed_10m")) is not None:
+        attrs["wind_speed"] = wind
+    if (precip := _num(cur, "precipitation")) is not None:
+        attrs["precipitation"] = precip
+    state: dict[str, Any] = {"state": cur_cond, "attributes": attrs}
+
+    daily: list[dict[str, Any]] = []
+    if isinstance(daily_raw, Mapping) and isinstance(daily_raw.get("time"), list):
+        for i, raw_day in enumerate(daily_raw["time"]):
+            stamp = _iso_with_offset(raw_day, offset_s, tz=place_tz, default_time="12:00:00")
+            if stamp is None:
+                continue
+            entry: dict[str, Any] = {
+                "datetime": stamp,
+                "condition": wmo_condition(_at(daily_raw.get("weather_code"), i), is_day=True),
+            }
+            for dst, src in (
+                ("temperature", "temperature_2m_max"),
+                ("templow", "temperature_2m_min"),
+                ("precipitation_probability", "precipitation_probability_max"),
+                ("precipitation", "precipitation_sum"),
+                ("wind_speed", "wind_speed_10m_max"),
+                ("uv_index", "uv_index_max"),
+            ):
+                val = _at(daily_raw.get(src), i)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    entry[dst] = val
+            daily.append(entry)
+
+    hourly: list[dict[str, Any]] = []
+    if isinstance(hourly_raw, Mapping) and isinstance(hourly_raw.get("time"), list):
+        seen_local: set[str] = set()
+        for i, raw_hour in enumerate(hourly_raw["time"]):
+            key = raw_hour.strip() if isinstance(raw_hour, str) else ""
+            fold = 1 if key and key in seen_local else 0
+            if key:
+                seen_local.add(key)
+            stamp = _iso_with_offset(raw_hour, offset_s, tz=place_tz, fold=fold)
+            if stamp is None:
+                continue
+            is_day_val = _at(hourly_raw.get("is_day"), i)
+            entry = {
+                "datetime": stamp,
+                "condition": wmo_condition(_at(hourly_raw.get("weather_code"), i), is_day=(is_day_val != 0)),
+            }
+            for dst, src in (
+                ("temperature", "temperature_2m"),
+                ("humidity", "relative_humidity_2m"),
+                ("precipitation_probability", "precipitation_probability"),
+                ("precipitation", "precipitation"),
+                ("wind_speed", "wind_speed_10m"),
+            ):
+                val = _at(hourly_raw.get(src), i)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    entry[dst] = val
+            hourly.append(entry)
+
+    if cur_cond == "unknown" and not daily and not hourly:
+        raise WeatherProviderError("Open-Meteo returned an unusable forecast")
+    return WeatherData(state=state, daily=daily, hourly=hourly, source_name="Open-Meteo")
+
+
+OpenMeteoCacheKey = tuple[float, float, int, str, str]
+
+
+class OpenMeteoCache:
+    """Thread-safe TTL cache keyed solely by rounded coordinates, days and units (never user or words)."""
+
+    def __init__(
+        self,
+        *,
+        ttl_s: float = OPEN_METEO_CACHE_TTL_S,
+        max_entries: int = 16,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl_s = ttl_s
+        self._max_entries = max(1, max_entries)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[OpenMeteoCacheKey, tuple[float, WeatherData]] = OrderedDict()
+
+    def get(self, key: OpenMeteoCacheKey) -> WeatherData | None:
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            stored_at, data = item
+            if self._clock() - stored_at >= self._ttl_s:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return data
+
+    def put(self, key: OpenMeteoCacheKey, data: WeatherData) -> None:
+        with self._lock:
+            self._entries[key] = (self._clock(), data)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+DEFAULT_OPEN_METEO_CACHE = OpenMeteoCache()
+
+
 # ------------------------------------------------------------------ what the forecast says of them
 
 ForecastSource = Callable[[str], "Sequence[Mapping[str, Any]] | None"]
@@ -444,7 +784,7 @@ def _timed(entries: Any, tz: dt.tzinfo | None) -> list[_Timed]:
 
 def _num(source: Mapping[str, Any], key: str) -> float | None:
     v = source.get(key)
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
 def _sum_up(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -608,7 +948,7 @@ def _details(topic: _Topic, src: Mapping[str, Any], units: _Units) -> str:
     return f"{cond}, {prob:g} percent chance of rain or snow" if prob is not None else cond
 
 
-def _yes_or_no(question: str, src: Mapping[str, Any], *, when: str, units: _Units, now: bool = False) -> str:
+def _yes_or_no(question: str, src: Mapping[str, Any], *, when: str, units: _Units, now: bool = False, source_name: str = "Home Assistant") -> str:
     if question in ("how_windy", "how_humid"):
         key, word = ("wind_speed", "wind") if question == "how_windy" else ("humidity", "humidity")
         value = _num(src, key)
@@ -618,17 +958,17 @@ def _yes_or_no(question: str, src: Mapping[str, Any], *, when: str, units: _Unit
     topic = _TOPICS[question]
     is_so = _holds(question, src, fahrenheit=units.fahrenheit, wind_unit=units.wind)
     if is_so is None:
-        return f"I can't tell that for {'now' if now else when.rstrip(',')}: Home Assistant doesn't say."
+        return f"I can't tell that for {'now' if now else when.rstrip(',')}: {source_name} doesn't say."
     words = (topic.now_yes if is_so else topic.now_no) if now else (topic.yes if is_so else topic.no)
     return f"{'Yes' if is_so else 'No'}, {words} {when.rstrip(',')} ({_details(topic, src, units)})."
 
 
-def _several_days(days: Sequence[tuple[str, Mapping[str, Any]]], *, question: str, when: str, units: _Units) -> str:
+def _several_days(days: Sequence[tuple[str, Mapping[str, Any]]], *, question: str, when: str, units: _Units, source_name: str = "Home Assistant") -> str:
     if question in _TOPICS:
         topic = _TOPICS[question]
         found = [(name, _holds(question, src, fahrenheit=units.fahrenheit, wind_unit=units.wind)) for name, src in days]
         if any(so is None for _, so in found):
-            return f"I can't tell that for {when}: Home Assistant doesn't say."
+            return f"I can't tell that for {when}: {source_name} doesn't say."
         yes, no = [n for n, so in found if so], [n for n, so in found if not so]
         if not yes:
             return f"No, {topic.no} {when} ({_join(no)})."
@@ -653,11 +993,15 @@ def forecasts_needed(day: str, part: str, question: str) -> tuple[str, ...]:
 def format_weather_answer(
     state: Mapping[str, Any] | None, *, day: str = "now", part: str = "", place: str = "", question: str = "",
     home_place: str = "", now: dt.datetime | None = None, forecast: ForecastSource | None = None, can_web_search: bool = False,
-    missing: str = "I don't have a forecast for",
+    missing: str = "I don't have a forecast for", source_name: str = "Home Assistant",
 ) -> str:
-    """One or two sentences about the weather at home. ``state`` is what Home Assistant's weather entity measures now and is only told as
+    """One or two sentences about the weather at home. ``state`` is what the weather source measures now and is only told as
     that; anything to come is from ``forecast("daily" or "hourly")``, whose times are read in the time zone of ``now``."""
-    if not state or str(state.get("state") or "") in ("", "unknown", "unavailable"):
+    if not state:
+        return NO_PLACE_MESSAGE
+    cur_state = str(state.get("state") or "").strip().lower()
+    cur_known = cur_state not in ("", "unknown", "unavailable")
+    if not cur_known and (day == "now" or forecast is None):
         return NO_PLACE_MESSAGE
     attrs = state.get("attributes") or {}
     if not home_place:
@@ -667,10 +1011,10 @@ def format_weather_answer(
         home_place = friendly
     if place and not home_place:
         return NO_PLACE_MESSAGE
-    if place and place.lower() not in home_place.lower() and home_place.lower() not in place.lower():
+    if place and not same_place(place, home_place):
         if can_web_search:
-            return f"Home Assistant only has weather for {home_place}, not {place}. I can search the web for {place} if you'd like."
-        return f"Home Assistant only has weather for {home_place}, not {place}, and web search isn't available on this turn."
+            return f"{source_name} only has weather for {home_place}, not {place}. I can search the web for {place} if you'd like."
+        return f"{source_name} only has weather for {home_place}, not {place}, and web search isn't available on this turn."
     fahrenheit = "F" in str(attrs.get("temperature_unit") or "°C").upper()
     units = _Units("degrees Fahrenheit" if fahrenheit else "degrees Celsius", fahrenheit, str(attrs.get("wind_speed_unit") or "km/h"))
     measured = {**attrs, "condition": state.get("state"), "conds": frozenset({str(state.get("state"))}), "templow": None}
@@ -679,12 +1023,15 @@ def format_weather_answer(
     if question and question not in _TOPICS and question not in ("how_windy", "how_humid"):
         question = ""
     if day == "now":
-        return _yes_or_no(question, measured, when="right now", units=units, now=True) if question else weather_say(dict(state))
+        return _yes_or_no(question, measured, when="right now", units=units, now=True, source_name=source_name) if question else weather_say(dict(state))
 
-    clock = now if now is not None else dt.datetime.now().astimezone()
+    clock = now if now is not None else now_in_zone(None)
     fc = _Forecast(forecast, clock)
     temp_now = _num(measured, "temperature")
-    only_now = f"right now it's {_cond_label(state.get('state'))}" + (f" and {temp_now} {units.temperature}." if temp_now is not None else ".")
+    only_now = (
+        f"right now it's {_cond_label(state.get('state'))}" + (f" and {temp_now} {units.temperature}." if temp_now is not None else ".")
+        if cur_known else ""
+    )
     if day in ("week", "weekend"):
         today = clock.date()
         to_saturday = 5 - today.weekday()  # -1 on a Sunday, when this weekend is only today
@@ -694,7 +1041,7 @@ def format_weather_answer(
         when = "this weekend" if day == "weekend" else "over the next few days"
         if not days or (day == "weekend" and len(days) < count):
             return f"{missing} {'this weekend' if day == 'weekend' else 'the next few days'}."
-        return _several_days(days, question=question, when=when, units=units)
+        return _several_days(days, question=question, when=when, units=units, source_name=source_name)
 
     if day in NAMED_DAYS and NAMED_DAYS[day] is None:
         return f"I don't know which day {_spoken_day(day)} is this year. Ask me for the day of the week."
@@ -702,7 +1049,7 @@ def format_weather_answer(
         return f"{_spoken_day(day)} is too far ahead for the forecast." if fc.entries("daily") or fc.entries("hourly") else f"{missing} {_spoken_day(day)}."
     span = _span(day, part, clock)
     if span.end <= clock:
-        return f"{span.label.capitalize()} is over already; {only_now}"
+        return f"{span.label.capitalize()} is over already; {only_now}" if only_now else f"{span.label.capitalize()} is over already, and I don't have current conditions."
     when, lead = span.label, ""
     source: Mapping[str, Any] | None
     if span.whole_day and not (day == "today" and question):
@@ -719,9 +1066,9 @@ def format_weather_answer(
             lead = "I only have a forecast for the whole day. "
     if source is None:
         nothing = f"{missing} " + when.removeprefix("over ").removeprefix("on ").rstrip(",")
-        return f"{nothing}; {only_now}" if day in ("coming_hours", "today", "tonight") else f"{nothing}."
+        return f"{nothing}; {only_now}" if only_now and day in ("coming_hours", "today", "tonight") else f"{nothing}."
     if question:
-        return lead + _yes_or_no(question, source, when=when, units=units)
+        return lead + _yes_or_no(question, source, when=when, units=units, source_name=source_name)
     temps = _temps(source, units)
     with_temps = f", with {temps}" if temps.startswith("a high") else f" and {temps}" if temps else ""
     return f"{lead}{when[:1].upper()}{when[1:]} it looks {_cond_label(source.get('condition'))}{with_temps}."
@@ -739,7 +1086,7 @@ WEATHER_SKILL = Skill(
     cap=Cap.LOCAL_ANSWER,
     changes=False,
     egress=False,
-    egress_note="Reads Home Assistant state; your HA weather integration may contact its provider.",
+    egress_note="Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather.",
     allow_private=True,
     allow_guest=True,
     allow_child=True,

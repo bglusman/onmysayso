@@ -308,7 +308,7 @@ def test_run_step_failure_is_a_failed_step():
 def test_tree_step_extracts_the_pinned_commit_marks_it_and_rollback_removes_only_what_it_made():
     from onmysayso_infra import engine
     t = FakeTarget()
-    engine.set_source_provider(lambda commit: b"tar-bytes-for-" + commit.encode())
+    engine.set_source_provider(lambda commit: b"tar-bytes-for-" + commit.encode(), date_fn=lambda _c: "2026-12-31")
     try:
         sha = "a" * 40
         s = [Step("src", "tree", {"dest": "/opt/onmysayso", "commit": sha})]
@@ -316,6 +316,7 @@ def test_tree_step_extracts_the_pinned_commit_marks_it_and_rollback_removes_only
         j = Journal()
         assert apply(plan, plan.hash, t, j, "r1").done == ["src"]
         assert t.files["/opt/onmysayso/.onmysayso-commit"][0].decode().strip() == sha
+        assert t.files["/opt/onmysayso/.onmysayso-commit-date"][0].decode().strip() == "2026-12-31"
         assert make_plan(s, t).steps[0].satisfied is True
         assert make_plan([Step("src", "tree", {"dest": "/opt/onmysayso", "commit": "b" * 40})], t).steps[0].satisfied is False
         rollback(plan, t, j, "r1")

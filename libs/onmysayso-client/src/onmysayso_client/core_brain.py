@@ -18,8 +18,11 @@ import ssl
 from collections.abc import Callable
 from typing import Any
 
+from urllib.parse import urlsplit, urlunsplit
+
 import aiohttp
 from onmysayso_protocol import messages as m
+from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date, read_version
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.speakerid.picker import KnownBy
@@ -28,6 +31,7 @@ from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from onmysayso_voice.transport.types import TurnCheck
 
 from onmysayso_client.settings import CoreConfig, ip_on_house_network
+from onmysayso_client.stream_player import DEFAULT_REPORT_INTERVAL_S, SampleSink, StreamPlayer
 
 log = logging.getLogger("onmysayso_client.core_brain")
 
@@ -46,6 +50,30 @@ SPOKEN_ERRORS: dict[str, str] = {
 NotifySink = Callable[[str, str, str, str | None, int | None], None]
 # Called with (account, notify id, text, how many seconds it may wait) for a household announcement.
 HouseholdNotifySink = Callable[[str, str, str, int | None], None]
+# Optional direct-URL stream handler (e.g. ESPHome media player that fetches HTTP URLs itself).
+StreamUrlPlayHandler = Callable[[str, str, str, str, float | None, int | None], None]
+StreamUrlControlHandler = Callable[[str, str, int | None], None]
+
+
+def is_loopback_url(url: str) -> bool:
+    """True when ``url`` points to localhost or a loopback IP address (unreachable by an external hardware device)."""
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def stream_http_url(ws_url: str, path: str, *, base_url: str | None = None) -> str:
+    """Resolve a validated relative ``/stream/<token>`` path against ``base_url`` (if set) or the core's WebSocket URL."""
+    if base_url:
+        parsed = urlsplit(base_url)
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc, path, "", ""))
+    parsed = urlsplit(ws_url)
+    scheme = "https" if parsed.scheme.lower() == "wss" else "http"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
 
 
 class CoreProtocolError(RuntimeError):
@@ -54,6 +82,10 @@ class CoreProtocolError(RuntimeError):
 
 class _CoreConnectionError(RuntimeError):
     """Transport failure or malformed/oversize server frame on a core connection."""
+
+
+class _CoreRefusedError(_CoreConnectionError):
+    """The core explicitly refused this device (for example, its place is past its ``until`` date)."""
 
 
 class _CoreNotIdentifiedError(RuntimeError):
@@ -106,8 +138,31 @@ class _CoreClient:
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
         is_playing: Callable[[], bool] | None = None,
+        stream_player: StreamPlayer | None = None,
+        stream_url_play: StreamUrlPlayHandler | None = None,
+        stream_url_control: StreamUrlControlHandler | None = None,
+        version: BuildVersion | None = None,
+        stt_host: str | None = None,
+        on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
+        self._version = version if version is not None else read_version()
+        self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
+        self._on_stt_hints = on_stt_hints
+        self.stt_names: tuple[str, ...] = ()
+        self.stt_terms: tuple[str, ...] = ()
+        self._satellite_kind = satellite_kind
+        self.core_version: BuildVersion | None = None
+        self._stream_player = stream_player
+        self._stream_url_play = stream_url_play
+        self._stream_url_control = stream_url_control
+        self._stream_task: asyncio.Task[None] | None = None
+        self._url_played_s = 0.0
+        self._url_since: float | None = None  # how long the device has played its address, and since when it does now
+        self._url_tick: asyncio.TimerHandle | None = None
+        self.stream_id = ""  # the stream this connection was last told to play
+        self.stream_loop: asyncio.AbstractEventLoop | None = None  # where its reports are sent from: the player has a thread of its own
         self._in_house = in_house
         self._cfg = cfg
         self._records_all = records_all
@@ -151,6 +206,7 @@ class _CoreClient:
         self._done_routed: bool | None = None
         self.last_ignored = False  # the last completed turn was judged not addressed; stop follow-up listening
         self._done_ignored = False
+        self.acting = False  # the turn being answered is changing something (``turn.acting``)
 
     @property
     def last_turn_id(self) -> str | None:
@@ -158,6 +214,12 @@ class _CoreClient:
 
     async def close(self) -> None:
         self._listening = self.plays_here = False
+        if self._stream_task is not None and not self._stream_task.done():
+            self._stream_task.cancel()
+            await asyncio.gather(self._stream_task, return_exceptions=True)
+        self._stream_task = None
+        if self._url_tick is not None:
+            self._url_tick.cancel()
         ws = self._ws
         self._ws = None
         if ws is not None and not ws.closed:
@@ -201,9 +263,12 @@ class _CoreClient:
                 raise _CoreConnectionError("redirected or unverifiable WebSocket handshake")
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
+            audio_out = ["stream"] if (self._stream_player is not None or self._stream_url_play is not None) else []
+            caps = {"audio_out": audio_out} if audio_out else {}
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
-                            client_kind="satellite", room=self._room or None, watch=list(self._watch) or None,
-                            smoke=True if self._smoke else None, in_house=True if self._in_house else None)
+                            client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
+                            smoke=True if self._smoke else None, in_house=True if self._in_house else None,
+                            version=self._version, stt_host=self._stt_host, satellite_kind=self._satellite_kind)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -219,10 +284,22 @@ class _CoreClient:
             if not isinstance(data, dict):
                 raise _CoreConnectionError("hello.ok must be an object")
             if data.get("type") == "error":
+                msg = str(data.get("message") or "").strip()
+                if data.get("code") == "unauthorized" and msg and msg != "unknown device or wrong token":
+                    raise _CoreRefusedError(msg)
                 raise _CoreConnectionError(f"hello rejected: {data.get('code')}")
             if data.get("type") != "hello.ok":
                 raise _CoreConnectionError("expected hello.ok")
 
+            raw_ver = data.get("version")
+            if isinstance(raw_ver, dict) and is_valid_commit(raw_ver.get("commit")):
+                ver_date = raw_ver.get("date")
+                self.core_version = BuildVersion(
+                    commit=raw_ver["commit"],
+                    date=ver_date if is_valid_date(ver_date) else None,
+                )
+            else:
+                self.core_version = None
             features = data.get("features")
             if not isinstance(features, list) or "speaker_attestation" not in features:
                 raise CoreProtocolError("core does not support speaker attestation (upgrade core-py)")
@@ -240,6 +317,11 @@ class _CoreClient:
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
             )
+            raw_names, raw_terms = data.get("stt_names"), data.get("stt_terms")
+            self.stt_names = tuple(x for x in raw_names if isinstance(x, str)) if isinstance(raw_names, list) else ()
+            self.stt_terms = tuple(x for x in raw_terms if isinstance(x, str)) if isinstance(raw_terms, list) else ()
+            if self._on_stt_hints is not None:
+                self._on_stt_hints(self.stt_names, self.stt_terms)
             if self.on_connected is not None:
                 self.on_connected()
 
@@ -248,7 +330,7 @@ class _CoreClient:
                 lim_text = limits.get("max_text_frame_bytes")
                 if isinstance(lim_text, (int, float)) and not isinstance(lim_text, bool) and lim_text >= 256:
                     self._max_text_bytes = min(int(lim_text), _WS_MAX_MSG_BYTES)
-        except Exception:
+        except BaseException:  # also when the turn it was for is called off meanwhile
             await ws.close()
             raise
 
@@ -410,6 +492,15 @@ class _CoreClient:
             if turn_id == self._active_turn_id:
                 self._listening_frame = (turn_id, mode)
             return True
+        if mtype == "turn.acting":
+            if not isinstance(data.get("turn_id"), str):
+                return False
+            self.acting = self.acting or data["turn_id"] == self._active_turn_id
+            return True
+        if mtype == "stream.play":
+            return self._dispatch_stream_play(data)
+        if mtype == "stream.control":
+            return self._dispatch_stream_control(data)
         if mtype == "error":
             if not isinstance(data.get("code"), str):
                 return False
@@ -422,6 +513,142 @@ class _CoreClient:
             return True
         # Other server messages (mode, transcript.final, future types) are ignored.
         return True
+
+    def _dispatch_stream_play(self, data: dict[str, Any]) -> bool:
+        try:
+            msg = m.parse_server(json.dumps(data))
+        except m.ProtocolError:
+            return False
+        if not isinstance(msg, m.StreamPlay):
+            return False
+        full_url = stream_http_url(self._cfg.url, msg.url, base_url=self._cfg.stream_url)
+        self.stream_id, self.stream_loop = msg.stream_id, asyncio.get_running_loop()
+        if self._stream_url_play is not None:
+            if is_loopback_url(full_url):
+                log.warning("refusing stream url pointing at loopback id=%s", msg.stream_id)
+                self.report_stream_state(
+                    msg.stream_id, "error", msg.seek_s, msg.volume,
+                    "core address is loopback; set [core] stream_url to an address this device can reach",
+                )
+                return True
+            try:
+                self._stream_url_play(msg.stream_id, full_url, msg.kind, msg.title, msg.seek_s, msg.volume)
+                self._url_played_s, self._url_since = msg.seek_s or 0.0, None  # it plays once the device says so
+            except Exception as exc:  # noqa: BLE001 - playback errors must not kill socket
+                log.warning("stream url handler failed id=%s: %s", msg.stream_id, type(exc).__name__)
+                self.report_stream_state(msg.stream_id, "error", msg.seek_s, msg.volume, type(exc).__name__)
+            return True
+        if self._stream_player is None:
+            self.report_stream_state(msg.stream_id, "error", 0.0, None, "this device has no audio stream player")
+            return True
+        if self._stream_task is not None and not self._stream_task.done():
+            self._stream_task.cancel()
+        self._stream_task = asyncio.get_running_loop().create_task(
+            self._fetch_and_play(msg, full_url)
+        )
+        return True
+
+    def _dispatch_stream_control(self, data: dict[str, Any]) -> bool:
+        try:
+            msg = m.parse_server(json.dumps(data))
+        except m.ProtocolError:
+            return False
+        if not isinstance(msg, m.StreamControl):
+            return False
+        if msg.action == "stop" and self._stream_task is not None and not self._stream_task.done():
+            self._stream_task.cancel()
+        if self._stream_url_control is not None:
+            try:
+                self._stream_url_control(msg.stream_id, msg.action, msg.volume)
+                if msg.action == "stop":
+                    self.url_playing("stopped")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("stream control handler failed id=%s: %s", msg.stream_id, type(exc).__name__)
+            return True
+        if self._stream_player is not None:
+            self._stream_player.control(msg.stream_id, msg.action, volume=msg.volume)
+        return True
+
+    def url_playing(self, state: str) -> None:
+        """What the device says of the address it was given: ``playing``, ``paused``, ``ended``. It does not say how far it is, so
+        the place is the time it has been playing."""
+        if self._stream_url_play is None or not self.stream_id:
+            return
+        now = asyncio.get_running_loop().time()
+        was = self._url_since
+        if was is not None:
+            self._url_played_s += max(0.001, now - was)
+        self._url_since = now if state == "playing" else None
+        if state == "ended" and self._url_played_s == 0.0:
+            return  # idle before it began is not its end
+        self.report_stream_state(self.stream_id, state, self._url_played_s, None)
+        if state in ("stopped", "ended"):
+            self.stream_id = ""
+        if self._url_tick is not None:
+            self._url_tick.cancel()
+            self._url_tick = None
+        if state == "playing":
+            self._url_tick = asyncio.get_running_loop().call_later(DEFAULT_REPORT_INTERVAL_S, self._url_still, self.stream_id)
+
+    def _url_still(self, stream_id: str) -> None:
+        if stream_id == self.stream_id and self._url_since is not None:
+            self.url_playing("playing")
+
+    async def _fetch_and_play(self, msg: m.StreamPlay, full_url: str) -> None:
+        player = self._stream_player
+        assert player is not None
+        session = self._get_session()
+        queue = None
+        try:
+            async with session.get(full_url, ssl=ssl.create_default_context(), allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(sock_connect=self._cfg.connect_timeout_s)) as resp:
+                if resp.status != 200:
+                    self.report_stream_state(msg.stream_id, "error", 0.0, msg.volume, f"http {resp.status}")
+                    return
+                if not self._cfg.url.lower().startswith("wss:"):
+                    _require_local_peer(resp)
+                ctype = str(resp.headers.get("Content-Type") or msg.content_type or "").split(";", 1)[0].strip() or None
+                queue = player.start(msg.stream_id, content_type=ctype, seek_s=msg.seek_s or 0.0, volume=msg.volume)
+                async for chunk in resp.content.iter_chunked(16384):
+                    if chunk:
+                        await asyncio.to_thread(queue.push, chunk)
+                queue.finish()
+        except asyncio.CancelledError:
+            if queue is not None:
+                queue.close()
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak URL or token in error report
+            log.warning("stream fetch failed id=%s: %s", msg.stream_id, type(exc).__name__)
+            if queue is not None:
+                queue.close()
+            self.report_stream_state(msg.stream_id, "error", 0.0, msg.volume, f"fetch failed ({type(exc).__name__})")
+
+    def report_stream_state(
+        self,
+        stream_id: str,
+        state: str,
+        position_s: float | None = None,
+        volume: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        async def send() -> None:
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                frame = m.StreamState(stream_id=stream_id, state=state, position_s=position_s,
+                                      volume=volume, detail=(detail[:200] if detail else None))
+                await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=self._cfg.connect_timeout_s)
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+                log.warning("core stream.state failed acct=%s: %s", account_tag(self._account), type(exc).__name__)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(send())
+        self._reports.add(task)
+        task.add_done_callback(self._reports.discard)
 
     def _dispatch_notify(self, data: dict[str, Any]) -> bool:
         """A server-initiated ``notify`` (a timer is due, an announcement): hand it to the voice core to speak. A frame
@@ -476,6 +703,9 @@ class _CoreClient:
                     await self._connect_and_identify(check)
                 except _CoreNotIdentifiedError:
                     return SPOKEN_ERRORS["not_identified"]
+                except asyncio.CancelledError:
+                    await self.close()  # or the next turn would take a connection that never said who speaks
+                    raise
 
             if self._demoted:
                 if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
@@ -503,7 +733,7 @@ class _CoreClient:
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
-                                     saved=known_by.saved) if known_by is not None else None)
+                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None)
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
@@ -586,7 +816,12 @@ class _CoreClient:
                 log.warning("core turn=%s acct=%s timed out after %gs", turn_id, account_tag(self._account), self._cfg.turn_timeout_s)
                 await self._cancel_turn(ws, turn_id, turn_q)
                 return SPOKEN_ERRORS["core_error"]
+            except asyncio.CancelledError:
+                # The person went on speaking. The core must drop it too, or it answers the next turn with "busy".
+                await self._cancel_turn(ws, turn_id, turn_q)
+                raise
             finally:
+                self.acting = False
                 self._active_turn_id = None
                 self._turn_q = None
 
@@ -692,12 +927,26 @@ class CoreBrain:
         watch: tuple[str, ...] = (),
         on_playback: Callable[[bool], None] | None = None,
         is_playing: Callable[[], bool] | None = None,
+        stream_sink: SampleSink | None = None,
+        stream_url_play: StreamUrlPlayHandler | None = None,
+        stream_url_control: StreamUrlControlHandler | None = None,
+        version: BuildVersion | None = None,
+        stt_host: str | None = None,
+        on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
         ``in_house``: this device speaks in ``room``, a room of the house, so what is announced there may be said here.
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
+        self._version = version if version is not None else read_version()
+        self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
+        self._on_stt_hints = on_stt_hints
+        self.stt_names: tuple[str, ...] = ()
+        self.stt_terms: tuple[str, ...] = ()
+        self._satellite_kind = satellite_kind
+        self.core_version: BuildVersion | None = None
         self._records_all = records_all
         self._smoke, self._in_house = smoke, in_house
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
@@ -715,6 +964,62 @@ class CoreBrain:
         self._notify_sink: NotifySink | None = None
         self._household_notify_sink: HouseholdNotifySink | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
+        self._stream_url_play = stream_url_play
+        self._stream_url_control = stream_url_control
+        self._stream_player: StreamPlayer | None = (
+            StreamPlayer(stream_sink, on_state=self._on_stream_state) if stream_sink is not None else None
+        )
+
+    def _on_stream_state(
+        self,
+        stream_id: str,
+        state: str,
+        position_s: float | None,
+        volume: int | None,
+        detail: str | None,
+    ) -> None:
+        loop = next((c.stream_loop for c in self._clients.values() if c.stream_id == stream_id), None)
+        if loop is None or loop.is_closed():
+            return
+
+        def dispatch() -> None:
+            for client in self._clients.values():  # to the connection it came on: the core takes it from no other
+                if stream_id == client.stream_id:
+                    client.report_stream_state(stream_id, state, position_s, volume, detail)
+                    return
+
+        try:
+            loop.call_soon_threadsafe(dispatch)
+        except RuntimeError:
+            return
+
+    def set_stream_duck(self, active: bool) -> None:
+        """Duck or restore background stream playback while someone speaks or a reply plays."""
+        if self._stream_player is not None:
+            self._stream_player.set_duck(active)
+
+    def stream_url_state(self, state: str) -> None:
+        """The device that was given a stream's address (``set_stream_url_handlers``) says ``playing``, ``paused`` or ``ended``."""
+        for client in self._clients.values():
+            client.url_playing(state)
+
+    def set_stream_sink(self, sink: SampleSink | None) -> None:
+        if self._stream_player is not None:
+            self._stream_player.close()
+        self._stream_player = StreamPlayer(sink, on_state=self._on_stream_state) if sink is not None else None
+        for client in self._clients.values():
+            client._stream_player = self._stream_player
+
+    def set_stream_url_handlers(
+        self,
+        play: StreamUrlPlayHandler | None,
+        control: StreamUrlControlHandler | None = None,
+    ) -> None:
+        self._stream_url_play = play
+        self._stream_url_control = control
+        for client in self._clients.values():
+            client._stream_url_play = play
+            client._stream_url_control = control
 
     @property
     def sound_not_saved(self) -> bool:
@@ -754,6 +1059,13 @@ class CoreBrain:
                 watch=self._watch,
                 on_playback=self._on_playback,
                 is_playing=self._is_playing,
+                stream_player=self._stream_player,
+                stream_url_play=self._stream_url_play,
+                stream_url_control=self._stream_url_control,
+                version=self._version,
+                stt_host=self._stt_host,
+                on_stt_hints=self._on_stt_hints,
+                satellite_kind=self._satellite_kind,
             )
             self._clients[account_key] = client
 
@@ -762,6 +1074,9 @@ class CoreBrain:
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.router_features = client.router_features
+                self.core_version = client.core_version
+                self.stt_names = client.stt_names
+                self.stt_terms = client.stt_terms
 
             client.on_connected = connected
         client.notify_sink = self._notify_sink
@@ -815,6 +1130,11 @@ class CoreBrain:
         """The core plays something in this room: a bare "stop" is about that, whoever says it."""
         return any(c.plays_here for c in self._clients.values())
 
+    def action_in_progress(self, identity: str) -> bool:
+        """The turn of ``identity`` that is being answered has begun to change something in the house: it is not to be cut."""
+        client = self._clients.get(identity.strip().lower())
+        return client is not None and client.acting
+
     def last_turn_ref(self, identity: str) -> tuple[str, str] | None:
         return self._last_turns.get(identity.strip().lower())
 
@@ -853,6 +1173,10 @@ class CoreBrain:
             return SPOKEN_ERRORS["core_old"]
         except _CoreNotIdentifiedError:
             return SPOKEN_ERRORS["not_identified"]
+        except _CoreRefusedError as exc:
+            log.warning("core refused acct=%s: %s", account_tag(account_key), exc)
+            await client.close()
+            return str(exc)
         except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.warning("core unreachable acct=%s: %s", account_tag(account_key), type(exc).__name__)
             await client.close()
@@ -874,6 +1198,11 @@ class CoreBrain:
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             return "core_old"
+        except _CoreRefusedError as exc:
+            reason = str(exc)
+            log.warning("core refused acct=%s: %s", account_tag(identity.strip().lower()), reason)
+            await client.close()
+            return f"core refused: {reason}"
         except (_CoreConnectionError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.info("core not reachable acct=%s: %s", account_tag(identity.strip().lower()), type(exc).__name__)
             await client.close()
@@ -917,6 +1246,7 @@ class CoreBrain:
 
     def listen_start(self, identity: str, source: str = "wake") -> None:
         """Tell the core that this satellite started listening (fire-and-forget; never delays the wake)."""
+        self.set_stream_duck(True)
         if source in ("speaking", "speech", "followup"):
             targets = [c for c in self._clients.values() if c._listening]
             if targets:
@@ -936,6 +1266,7 @@ class CoreBrain:
 
     def listen_end(self, identity: str | None = None) -> None:
         """Tell the core that listening ended on every client that started it."""
+        self.set_stream_duck(False)
         targets = [c for c in self._clients.values() if c._listening]
         if not targets and identity is not None:
             c = self._clients.get(identity.strip().lower())
@@ -959,6 +1290,8 @@ class CoreBrain:
             await client.close()
 
     async def close(self) -> None:
+        if self._stream_player is not None:
+            self._stream_player.close()
         for task in list(self._listen_tasks):
             task.cancel()
         if self._listen_tasks:

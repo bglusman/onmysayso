@@ -8,13 +8,12 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
 from onmysayso_memory.memory import Event, Viewer, fts_query, words
-from onmysayso_protocol.messages import SpeakerVoice
 from onmysayso_tools.outcome import Failed, Looked, Malformed, Untried
 from onmysayso_tools.tools import ToolContext
 
@@ -46,17 +45,12 @@ class Asked:
     read_out: tuple[str, ...] = ()  # as they were said, long ones shortened
     again: bool = False  # the question was put a second time, for a plain yes or no
     more: bool = False  # and for more words, to know the voice
+    copies: tuple[str, ...] = ()  # what repeats a read-out text in the copies kept for a mark: goes with it, never to memory
     private: bool = True  # whether what was found, read out or deleted includes anything a household viewer could not see
 
     @property
     def it(self) -> str:
         return "it" if len(self.read_out) == 1 else "them"
-
-
-def only_assumed(voice: SpeakerVoice | None) -> bool:
-    """The turn counts as the person's who was recognized a moment ago, but does not sound clearly most like them. Nothing lasting is done on that:
-    it may be somebody else."""
-    return voice is not None and voice.how == "session" and not voice.nearest
 
 
 def _plain(text: str) -> str:
@@ -88,8 +82,17 @@ def closest(what: str, found: list[Event]) -> list[str]:
 class ForgetRequest:
     """One turn's part in it. ``before``: what the turn before asked about. ``asked``: what this one does, over all its calls."""
 
-    def __init__(self, before: Asked | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        before: Asked | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        find_extra: Callable[[str, str], list[str]] | None = None,
+        delete_extra: Callable[[str, Collection[str]], int] | None = None,
+    ) -> None:
         self._before, self._clock = before, clock
+        self._find_extra = find_extra
+        self._delete_extra = delete_extra
         self.asked: Asked | None = None
         self.touched_private = False
         self._named: tuple[str, ...] = ()  # what is read out
@@ -141,24 +144,28 @@ class ForgetRequest:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
-        if not texts:
+        extra = self._find_extra(ctx.user, what) if self._find_extra is not None else []
+        # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.
+        merged = texts or list(dict.fromkeys(extra))
+        if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")
-        named = tuple(dict.fromkeys([*self._named, *texts]))
+        named = tuple(dict.fromkeys([*self._named, *merged]))
         if len(named) > MOST:
-            self._too_many = max(self._too_many, len(set(texts) - set(self._named)))
-            return Looked(f"Nothing is forgotten. {len(texts)} things match {what!r}, too many at once. The person is told so after your reply. Do not mention it.")
+            self._too_many = max(self._too_many, len(set(merged) - set(self._named)))
+            return Looked(f"Nothing is forgotten. {len(merged)} things match {what!r}, too many at once. The person is told so after your reply. Do not mention it.")
         self._named = named
         talk = [e.text for e in own if any(repeats(e.text, t) for t in named)]  # it goes too: it says the same
         before = self.asked.texts if self.asked is not None else ()
-        is_private = found_private or (self.asked is not None and self.asked.private)
+        is_private = found_private or (bool(extra) and not texts) or (self.asked is not None and self.asked.private)
         ask_local = (self.asked.local if self.asked is not None else False) or (local and is_private)
         self.asked = Asked(ctx.user, tuple(dict.fromkeys([*named, *before, *talk])), ask_local, self._clock() + ANSWER_S,
-                           tuple(map(_short, named)), private=is_private)
+                           tuple(map(_short, named)), private=is_private,
+                           copies=tuple(t for t in extra if any(repeats(t, n) for n in named)))
         return Looked("Nothing is forgotten yet. After your reply the person is told what would be forgotten, and asked. Do not mention it, "
                       "and do not say that anything is or will be forgotten.")
 
-    def answer(self, said: str, ctx: ToolContext, *, assumed: bool) -> str | None:
+    def answer(self, said: str, ctx: ToolContext, *, assumed: bool, no_voice_for: str | None = None) -> str | None:
         """The whole reply when ``said`` answers the question of the turn before. None: it does not, and the question is over.
         ``assumed``: it is taken for the person recognized a moment ago, and does not sound clearly most like them. That is not enough to forget anything."""
         before, self._before = self._before, None
@@ -182,6 +189,8 @@ class ForgetRequest:
             if before.more:
                 return f"I still couldn't tell whose voice that was, so I kept {before.it}."
             self.asked, self.put = replace(before, until=self._clock() + ANSWER_S, more=True), True
+            if no_voice_for:
+                return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
             return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
         core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
@@ -191,6 +200,7 @@ class ForgetRequest:
         except Exception as e:  # noqa: BLE001 - said aloud and logged: a remote store may be down, with the local part done
             log.error("forgetting failed: %s", type(e).__name__)
             return "I couldn't forget all of that just now. Please ask me again later."
-        if not gone:
+        extra_gone = self._delete_extra(ctx.user, (*self.gone, *before.copies)) if self._delete_extra is not None else 0
+        if not gone and not extra_gone:
             return "I couldn't forget that just now, so it is still there."
         return "Okay, I've forgotten that." if len(before.read_out) == 1 else f"Okay, I've forgotten those {len(before.read_out)} things."

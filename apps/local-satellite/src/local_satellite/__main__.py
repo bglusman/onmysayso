@@ -19,8 +19,8 @@ import sys
 from pathlib import Path
 
 from onmysayso_client.core_brain import CoreBrain
-from onmysayso_client.people import introductions, learn_voice, load_picker, who
-from onmysayso_voice.speakerid.policy import Policy, find_collisions
+from onmysayso_client.people import check_people, learn_voice, who
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
@@ -147,12 +147,9 @@ async def check(cfg: Config) -> int:
             report(False, str(e))
     if cfg.people is not None:
         try:
-            picker = load_picker(cfg.people)
-            if cfg.people.newcomers or cfg.people.still_learning:
-                introductions(cfg.people, None)
-            known = sorted(set(cfg.people.accounts) | (set(cfg.people.newcomers) & set(picker.store.roles)))
-            report(True, f"voices of {', '.join(known)}")
-            for c in find_collisions(picker.store, Policy(threshold=cfg.people.threshold, margin=cfg.people.margin), names={*cfg.people.accounts, *cfg.people.newcomers}):
+            report(True, check_people(cfg.people))
+            store = ProfileStore.load(cfg.people.profiles)
+            for c in find_collisions(store, Policy(threshold=cfg.people.threshold, margin=cfg.people.margin), names={*cfg.people.accounts, *cfg.people.newcomers}):
                 if c.kind == "indistinguishable":
                     report(False, f"voices {c.a} and {c.b} cannot be told apart ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused)")
                 else:
@@ -172,7 +169,7 @@ async def check(cfg: Config) -> int:
         finally:
             await brain.close()
         report(problem is None, "the core knows this device and its account" if problem is None else
-               f"{CORE_PROBLEMS[problem]} at {cfg.core.url} (is the tunnel up? is the device entry in the core's config?)")
+               f"{CORE_PROBLEMS.get(problem, problem)} at {cfg.core.url} (is the tunnel up? is the device entry in the core's config?)")
     try:
         tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         speech = b"".join([c async for c in tts.synthesize_pcm("Librarian is ready.")])

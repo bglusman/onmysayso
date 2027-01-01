@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from onmysayso_client.core_brain import CoreBrain
-from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource, check_recorder_account, make_recorder
-from onmysayso_client.people import introductions, load_picker
+from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
+from onmysayso_client.people import build_people_wiring
 from onmysayso_client.recording import check_recording_env, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
@@ -23,7 +23,7 @@ from onmysayso_voice.transport import (
 )
 from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, expire_at_startup, recording_banner, recording_dirs, recording_env
-from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
 from onmysayso_voice.wakeword import KwsWake, StreamVad
 from local_satellite.audio_io import Backend
 from local_satellite.config import Config, RoomKind
@@ -37,6 +37,7 @@ RECONNECT_S = 10.0
 PRUNE_S = 3600.0
 SETTLE_MS = 500  # an echo canceller needs the start of a reply to adapt: speech in it does not cut
 REFUSED_RETRY_S = 60.0
+PLACE_REFUSED_RETRY_S = 3600.0
 OWN_VOICE_MAX_S = 600.0  # longer than any reply, whose end is always reported: this only bounds a bug
 CORE_PROBLEMS = {"core_down": "core unreachable", "core_old": "core too old", "not_identified": "core refused this device's account"}
 
@@ -61,6 +62,23 @@ class _AfterWake(TranscriptWakeDetector):
         # "okay say so" written as "one might say so" still ends "say so". One word is not enough: "call the librarian".
         ends = any(len(phrase := p.split()) >= 2 and words[-2:] == phrase[-2:] for p in self._said)
         return WakeMatch("") if ends else None
+
+
+class _LocalStreamSink:
+    """Routes background audio stream samples into ``LocalTransport.audio``'s separate duckable buffer."""
+
+    def __init__(self, transport: LocalTransport) -> None:
+        self._transport = transport
+
+    @property
+    def sample_rate(self) -> int:
+        return self._transport.sample_rate
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        self._transport.write(pcm, sample_rate)
+
+    def stop(self) -> None:
+        self._transport.stop_stream()
 
 
 class SileroFrames:
@@ -134,26 +152,26 @@ class Session:
         log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
         speakers = cfg.speakers()
+        transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
+        hint_cb = getattr(transcriber, "set_hints", None)
         if brain is None:
             token = secret(cfg.core.token_env, env)
             if token is None:
                 raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
             brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room, in_house=True,
-                              records_all=records_everyone(env, [s.identity for s in speakers]))
+                              satellite_kind="computer",
+                              records_all=records_everyone(env, [s.identity for s in speakers]),
+                              stt_host=cfg.stt.host,
+                              on_stt_hints=hint_cb if callable(hint_cb) else None)
         self._brain = brain
         self._recorder = (make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
                                         people=cfg.people, reply_rate=cfg.tts_sample_rate)
                           if self.recording and cfg.people is not None else None)
-        if picker is None and cfg.people is not None:
-            if cfg.people.newcomers or cfg.people.still_learning:
-                picker = self._brain = introductions(cfg.people, self._brain, clock=clock)
-            else:
-                picker = load_picker(cfg.people, self._brain, clock=clock)
-        if picker is not None and self._recorder is not None:
-            picker = RecordingPicker(picker, self._recorder)
-        if picker is not None and cfg.people is not None:
-            picker = CeilingPicker(picker, cfg.people, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
-                                   turn_source=lambda: TurnSource.FOLLOWUP)
+        if cfg.people is not None:
+            picker, self._brain = build_people_wiring(
+                cfg.people, self._brain, private=cfg.kind is RoomKind.PRIVATE, unknown_ceiling=cfg.unknown_ceiling,
+                recorder=self._recorder, picker=picker, turn_source=lambda: TurnSource.FOLLOWUP, clock=clock,
+            )
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
@@ -172,23 +190,27 @@ class Session:
                                         echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
                                         retry_s=retry_s)
         self.transport.recorder = self._recorder
+        if callable(set_sink := getattr(self._brain, "set_stream_sink", None)):
+            set_sink(_LocalStreamSink(self.transport))
         gated.transport = self.transport
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
         checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
+        voices_apart = cfg.people is not None or picker is not None
+        _, unfinished_wait_s = turn_patience(cfg.turn_detector, cfg.unfinished_wait_s, voices_apart=voices_apart)
         try:  # loaded and warmed up now, so that the first speaker does not wait for it
-            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+            segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
-            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
+            transcriber=transcriber,
             synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
             raw_audio_dir=env.get(DIR_ENV) if self.recording and cfg.people is None else None,
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,
-            person_picker=picker,
+            person_picker=picker, open_room=True,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=cfg.unfinished_wait_s, barge_words=cfg.barge_in_min_words,
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
         self.transport.more_to_hear = self.core.has_more_to_hear
@@ -411,7 +433,12 @@ class Session:
             if shown != self._core_problem:
                 self._core_problem = shown
                 self._on_change()
-            await asyncio.sleep(REFUSED_RETRY_S if problem == "not_identified" else RECONNECT_S)
+            retry_s = (
+                PLACE_REFUSED_RETRY_S if problem and problem.startswith("core refused:")
+                else REFUSED_RETRY_S if problem == "not_identified"
+                else RECONNECT_S
+            )
+            await asyncio.sleep(retry_s)
 
     async def _expire_recordings(self) -> None:
         while True:

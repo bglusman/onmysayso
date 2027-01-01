@@ -20,6 +20,7 @@ from typing import Any
 
 from onmysayso_memory.memory import Privacy, most_restrictive
 from onmysayso_protocol import messages as m
+from onmysayso_protocol.version import BuildVersion, read_version
 from web_client import mock_brain
 from web_client.devices import Device, authenticate, mock_devices
 
@@ -70,6 +71,7 @@ class Config:
     clock: Callable[[], float] = time.monotonic
     transcriber: Callable[[int], str] = mock_brain.canned_transcript  # audio bytes -> final transcript
     brain: Any | None = None  # optional real brain hook; None keeps the canned mock behaviour
+    version: BuildVersion | None = field(default_factory=read_version)  # optional running commit/date sent in hello.ok
 
 
 class Bucket:
@@ -161,6 +163,42 @@ class AudioTurn:
     speaker: m.TurnSpeaker | None = None
 
 
+def _fit_hello_ok(msg: m.HelloOk, max_frame_bytes: int) -> m.HelloOk:
+    """Trim ``stt_terms`` then ``stt_names`` so the encoded ``hello.ok`` never exceeds ``max_frame_bytes``."""
+    if len(m.encode(msg).encode("utf-8")) <= max_frame_bytes:
+        return msg
+    names = list(msg.stt_names or ())
+    terms = list(msg.stt_terms or ())
+
+    def _build(n_len: int, t_len: int) -> m.HelloOk:
+        return m.HelloOk(
+            protocol=msg.protocol, session=msg.session, mode=msg.mode, guest=msg.guest, child=msg.child,
+            user=msg.user, limits=msg.limits, features=msg.features, version=msg.version,
+            stt_names=names[:n_len] or None, stt_terms=terms[:t_len] or None,
+        )
+
+    def _fits(n_len: int, t_len: int) -> bool:
+        return len(m.encode(_build(n_len, t_len)).encode("utf-8")) <= max_frame_bytes
+
+    if _fits(len(names), 0):
+        lo, hi = 0, len(terms)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _fits(len(names), mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return _build(len(names), lo)
+    lo, hi = 0, len(names)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _fits(mid, 0):
+            lo = mid
+        else:
+            hi = mid - 1
+    return _build(lo, 0)
+
+
 WATCH_EVERY_S = 5.0
 
 
@@ -187,6 +225,8 @@ class Connection:
         self.smoke = False
         self.in_house = False  # a loudspeaker in ``room``, which is a room of the house
         self.watch: list[str] = []
+        self.version: BuildVersion | None = None
+        self.satellite_kind: str | None = None
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -248,16 +288,27 @@ class Connection:
             self.refused.add(self.peer, hello.device_id)
             log.info("auth refused")  # no device id, no token: a log line must not help guess either
             raise Fatal("unauthorized", "unknown device or wrong token")
+        if (self.cfg.brain is not None and hasattr(self.cfg.brain, "refuse_connect")
+                and (refusal := self.cfg.brain.refuse_connect(dev)) is not None):
+            raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
         self.smoke = bool(hello.smoke)
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
+        self.version = hello.version
+        self.satellite_kind = hello.satellite_kind
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
         )
-        await self.send_msg(m.HelloOk(
+        hints_fn = getattr(self.cfg.brain, "stt_hints_for", None)
+        stt_names, stt_terms = (
+            hints_fn(dev.device_id, room=self.room, stt_host=hello.stt_host)
+            if callable(hints_fn) else ([], [])
+        )
+        frame_limit = min(int(self.cfg.limits["max_text_frame_bytes"]), int(m.LIMITS["max_text_frame_bytes"]))
+        hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
             features=["speaker_attestation", "voice_session", "smoke_check",
@@ -265,7 +316,11 @@ class Connection:
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
-            if dev.gateway else None))
+            if dev.gateway else None,
+            version=self.cfg.version,
+            stt_names=stt_names or None,
+            stt_terms=stt_terms or None), frame_limit)
+        await self.send_msg(hello_ok)
         if self.cfg.brain is not None:
             self._brain_connected = True
             if hasattr(self.cfg.brain, "on_connect"):
@@ -314,7 +369,10 @@ class Connection:
         sent, failed = None, 0
         while True:
             try:
-                playing = await self.cfg.brain.any_playing(self.watch)
+                if hasattr(self.cfg.brain, "any_playing_for") and self.device is not None:
+                    playing = await self.cfg.brain.any_playing_for(self.device, self.watch)
+                else:
+                    playing = await self.cfg.brain.any_playing(self.watch)
             except Exception as e:  # noqa: BLE001 - one bad read must not leave the device believing the last state for good
                 log.warning("reading what is playing failed: %s", type(e).__name__)
                 playing = None
@@ -356,8 +414,11 @@ class Connection:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             else:
                 await self.cfg.brain.on_speaker_message(self.device, self, msg)
-        elif isinstance(msg, (m.ListenStart, m.ListenEnd, m.NotifyState)):
-            if self.device is None or not self.device.gateway:
+        elif isinstance(msg, (m.ListenStart, m.ListenEnd, m.NotifyState, m.StreamState)):
+            if isinstance(msg, m.StreamState):
+                if self.cfg.brain is not None and hasattr(self.cfg.brain, "on_stream_state"):
+                    await self.cfg.brain.on_stream_state(self.device, self, msg)
+            elif self.device is None or not self.device.gateway:
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             elif isinstance(msg, m.NotifyState):
                 if self.cfg.brain is not None and hasattr(self.cfg.brain, "on_notify_state"):
@@ -607,6 +668,11 @@ class Connection:
             ))
             if is_ignored and hasattr(self.cfg.brain, "on_listen_end"):
                 await self.cfg.brain.on_listen_end(self.device, self)
+            if (hasattr(self.cfg.brain, "refuse_connect")
+                    and (refusal := self.cfg.brain.refuse_connect(self.device)) is not None):
+                await self.error("unauthorized", refusal, fatal=True, turn_id=None, count=False)
+                await self._send({"type": "websocket.close", "code": 1008})
+                return
         except (asyncio.CancelledError, ConnectionError):
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket
@@ -653,7 +719,7 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
                 if ev["type"] == "lifespan.shutdown":
                     return
         elif scope["type"] == "http":
-            await http(scope, send)
+            await http(scope, send, receive=receive, brain=cfg.brain)
         elif scope["type"] == "websocket":
             await websocket(scope, receive, send)
 
@@ -682,19 +748,85 @@ def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Aw
     return app
 
 
-async def http(scope: Scope, send: Send) -> None:
+async def http(scope: Scope, send: Send, *, receive: Receive | None = None, brain: Any | None = None) -> None:
     method = scope["method"]
-    name = PAGES.get(scope["path"])
+    path = scope["path"]
     if scope.get("query_string"):  # never echoed: a token that landed in a URL must not come back in a page or log
         status, body, extra = 400, b"query strings are not accepted", []
     elif method not in ("GET", "HEAD"):
         status, body, extra = 405, b"method not allowed", [(b"allow", b"GET, HEAD")]
-    elif name is None:
-        status, body, extra = 404, b"not found", []
+    elif path.startswith("/stream/"):
+        stream_key = path.removeprefix("/stream/")
+        opener = getattr(brain, "open_stream", None) if brain is not None else None
+        opened = await asyncio.to_thread(opener, stream_key) if (opener is not None and stream_key and "/" not in stream_key) else None
+        if opened is None:
+            status, body, extra = 404, b"not found", []
+        else:
+            ctype, src = opened
+            headers = [
+                (b"content-type", ctype.encode("latin-1", "replace")),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"referrer-policy", b"no-referrer"),
+            ]
+            if method == "HEAD":
+                src.close()
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            disc_task: asyncio.Task[bool] | None = None
+            disconnected = False
+
+            async def _wait_disconnect() -> bool:
+                assert receive is not None
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        return True
+                    await asyncio.sleep(0)  # whoever answers at once must not keep the sound from being sent
+
+            if receive is not None:
+                disc_task = asyncio.create_task(_wait_disconnect())
+            try:
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                it = iter(src.iter_chunks())
+                while True:
+                    if disc_task is not None and disc_task.done():
+                        disconnected = True
+                        break
+                    chunk_task = asyncio.create_task(asyncio.to_thread(next, it, None))
+                    if disc_task is not None:
+                        done, _ = await asyncio.wait({chunk_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
+                        if disc_task in done:
+                            disconnected = True
+                            src.close()
+                            chunk_task.cancel()
+                            await asyncio.gather(chunk_task, return_exceptions=True)
+                            break
+                        chunk = chunk_task.result()
+                    else:
+                        chunk = await chunk_task
+                    if chunk is None:
+                        break
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if not disconnected:
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+            except (OSError, ConnectionError):
+                pass
+            finally:
+                if disc_task is not None and not disc_task.done():
+                    disc_task.cancel()
+                    await asyncio.gather(disc_task, return_exceptions=True)
+                src.close()
+            return
     else:
-        body = (STATIC / name).read_bytes()
-        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        status, extra = 200, [(b"content-type", f"{ctype}; charset=utf-8".encode())]
+        name = PAGES.get(path)
+        if name is None:
+            status, body, extra = 404, b"not found", []
+        else:
+            body = (STATIC / name).read_bytes()
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            status, extra = 200, [(b"content-type", f"{ctype}; charset=utf-8".encode())]
     headers = [(b"content-length", str(len(body)).encode()), *SECURITY_HEADERS, *extra]
     if not any(k == b"content-type" for k, _ in headers):
         headers.append((b"content-type", b"text/plain; charset=utf-8"))

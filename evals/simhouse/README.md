@@ -71,7 +71,8 @@ Create a `.yaml` file in `evals/simhouse/scenes/`. Unknown keys, missing expecta
 
 ### `settings` keys
 
-`room_kind` (`shared` | `private`), `wake_phrases`, `wake_word` (`off` | `required`),
+`room_kind` (`shared` | `private`), `wake_phrases`, `wake_word` (`off` | `required`; default `required` on `matrix_call`),
+`addressed` (`mode`: `off` | `log` | `on`, `scores`: mapping of utterance to probability for scripted decision model),
 `listen_s`, `idle_s`, `conversation_max_s`, `unfinished_wait_s`, `barge_in`,
 `barge_in_min_words`, `trust_wake_model`, `while_playing` (`sources`, `behavior`, `linger_s`),
 `recording` (`enabled`, `consent`, `account`), `use_people`, `still_learning`,
@@ -116,7 +117,7 @@ Note: YAML 1.1 treats bare `on:` as boolean `True`; light entries accept both `o
 **You may conclude:**
 - The three voice programs start and carry a scripted conversation through to the core.
 - In the scripted cases, one timer is one timer, music plays in the right room and stops on "Librarian, stop", and recordings contain sound.
-- Two similar test voices keep separate notes, a guest cannot switch the light, and introductions work on the computer, and on the room speaker after "Librarian" or no wake phrase (not after "say so": a known failure).
+- Two similar test voices keep separate notes, a guest cannot switch the light, and introductions work on the room speaker, the computer, and in a Matrix call (including after configured and joined wake phrases such as "say so" or "SaySo").
 - `sound_played` hears real playing only in the call; on the other two satellites it counts what was spoken into a file.
 - None of the pinned known failures has silently been repaired.
 
@@ -146,7 +147,7 @@ a substitute for testing a real model and the decision router in `full` mode.
 
 `evals/simhouse/known_failures.toml` pins each known failure to `(scene, satellite, check, reason)`.
 - `max_known_failures` is compared against both `origin/main` and `main` (lowest wins). When neither ref exists, both the CLI and pytest warn loudly.
-- `max_known_failures` started at `17`; round 2 lowered it to `6`; round 3 lowered it to `5` after fixing the echo-guard wait in `split_say` and `wait_listening`.
+- `max_known_failures` started at `17`; round 2 lowered it to `6`; round 3 lowered it to `5` after fixing the echo-guard wait in `split_say` and `wait_listening`; calls3 lowered it to `0` after repairing `solo_always_listen`, `SimClock` concurrent sleeps, `matrix_call` people wiring, and `esphome_satellite` wake phrases.
 - A crash never matches a known failure.
 - A wrong-check failure never matches a known failure.
 - A repaired known failure turns the run **RED** until you remove its entry and lower `max_known_failures`.

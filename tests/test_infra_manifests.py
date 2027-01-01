@@ -178,12 +178,11 @@ def test_household_writes_decisions_default_preserves_explicit_and_manages_local
         _core_steps(tmp_path, decisions_local_url="https://public.example.com/v1", decisions_local_model="q")
 
 
-def test_a_new_install_has_every_built_in_skill_and_its_time_zone(tmp_path):
+def test_a_new_install_has_every_built_in_skill_and_its_time_zone(tmp_path, monkeypatch):
     """One list, the core's own: a skill added to it needs no change of the installer."""
     import json
-    import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core-py"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "core-py"))
     from household.config import parse_config
     from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 
@@ -1159,7 +1158,7 @@ def test_household_takes_a_local_decision_key_only_with_a_site_endpoint(tmp_path
 
 def test_a_service_of_this_repository_has_a_home_of_its_own():
     """Under DynamicUser, Python finds no home directory on a system without nss-systemd (Debian 12), and the core stopped at its start."""
-    ours = [p for p in (ROOT / "deploy").glob("*/*.service.tmpl") if "${app_dir}/.venv" in p.read_text() and "DynamicUser=yes" in p.read_text()]
-    assert {p.parent.name for p in ours} == {"core", "esphome-satellite"}
+    ours = [p for p in (ROOT / "deploy").glob("*/*.service.tmpl") if ("${app_dir}/.venv" in p.read_text() or "${venv_dir}" in p.read_text()) and "DynamicUser=yes" in p.read_text()]
+    assert {p.parent.name for p in ours} == {"core", "esphome-satellite", "nightly-replay"}
     for p in ours:
         assert "\nEnvironment=HOME=${state_dir}\n" in p.read_text(), p

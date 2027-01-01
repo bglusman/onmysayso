@@ -14,6 +14,7 @@ const st = {
   turn: null,                            // { id, input, capturing, dropFrames }
   bubbles: new Map(),                    // `${kind}:${turnId}` -> element
   audio: null, carry: null, nextTime: 0, sources: new Set(),
+  stream: null, streamId: null, streamVol: 1, streamReportAt: 0,
   n: 0, maxTimer: null,
 };
 
@@ -68,6 +69,63 @@ function unlockAudio() {
     s.connect(st.ctx.destination);
     s.start(0);
     st.unlocked = true;
+  }
+}
+
+function stopStream(report) {
+  if (!st.stream) return;
+  const sid = st.streamId;
+  const pos = Number.isFinite(st.stream.currentTime) ? st.stream.currentTime : 0;
+  st.stream.pause();
+  st.stream.removeAttribute('src');
+  st.stream.load();
+  st.stream = null;
+  st.streamId = null;
+  if (report && sid) send({ type: 'stream.state', stream_id: sid, state: 'stopped', position_s: pos, volume: Math.round(st.streamVol * 100) });
+}
+
+function handleStreamPlay(m) {
+  stopStream(false);
+  if (typeof m.url !== 'string' || !m.url.startsWith('/stream/')) return;
+  const el = new Audio(m.url);
+  el.preload = 'auto';
+  if (typeof m.volume === 'number') st.streamVol = Math.max(0, Math.min(1, m.volume / 100));
+  el.volume = st.streamVol;
+  st.stream = el;
+  st.streamId = m.stream_id;
+  st.streamReportAt = 0;
+  const report = (state) => {
+    if (st.streamId !== m.stream_id) return;
+    send({
+      type: 'stream.state', stream_id: m.stream_id, state,
+      position_s: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+      volume: Math.round(st.streamVol * 100),
+    });
+  };
+  el.addEventListener('loadedmetadata', () => {
+    if (typeof m.seek_s === 'number' && m.seek_s > 0) { try { el.currentTime = m.seek_s; } catch (_) {} }
+  });
+  el.addEventListener('playing', () => report('playing'));
+  el.addEventListener('pause', () => { if (!el.ended) report('paused'); });
+  el.addEventListener('ended', () => { report('ended'); st.stream = null; st.streamId = null; });
+  el.addEventListener('error', () => { report('error'); st.stream = null; st.streamId = null; });
+  el.addEventListener('timeupdate', () => {
+    const now = Date.now();
+    if (now - st.streamReportAt >= 10000) { st.streamReportAt = now; report('playing'); }
+  });
+  el.play().catch(() => report('error'));
+}
+
+function handleStreamControl(m) {
+  if (!st.stream || (m.stream_id && st.streamId !== m.stream_id)) return;
+  if (m.action === 'pause') st.stream.pause();
+  else if (m.action === 'resume') st.stream.play().catch(() => {});
+  else if (m.action === 'stop') stopStream(true);
+  else if (m.action === 'volume' && typeof m.volume === 'number') {
+    st.streamVol = Math.max(0, Math.min(1, m.volume / 100));
+    st.stream.volume = st.streamVol;
+    send({ type: 'stream.state', stream_id: st.streamId, state: st.stream.paused ? 'paused' : 'playing',
+      position_s: st.stream.currentTime || 0, volume: Math.round(st.streamVol * 100) });
   }
 }
 
@@ -133,13 +191,14 @@ function connect() {
   ws.onopen = () => send({
     type: 'hello', protocol: PROTOCOL, device_id: st.pairing.deviceId, token: st.pairing.token,
     client_kind: 'web',
-    capabilities: { audio_in: ['pcm16le_16k'], audio_out: ['pcm16le'], notify: ['timer', 'announcement', 'alarm', 'reminder'] },
+    capabilities: { audio_in: ['pcm16le_16k'], audio_out: ['pcm16le', 'stream'], notify: ['timer', 'announcement', 'alarm', 'reminder'] },
   });
   ws.onmessage = (ev) => (typeof ev.data === 'string' ? onJson(ev.data) : playPcm(ev.data));
   ws.onclose = (ev) => {
     if (st.ws !== ws) return;
     endCapture(true);
     stopPlayback();
+    stopStream(false);
     st.ws = null; st.turn = null; setConnected(false);
     setStatus(ev.code === 4401 ? 'refused: unknown device or wrong token' : 'disconnected');
     $('connect').disabled = false;
@@ -173,6 +232,8 @@ function onJson(raw) {
       addBubble('system', m.kind === 'timer' ? `Timer: ${m.text}` : m.text);
       beep();
       break;
+    case 'stream.play': handleStreamPlay(m); break;
+    case 'stream.control': handleStreamControl(m); break;
     case 'error':
       addBubble('system', `Error (${m.code}): ${m.message}`);
       if (m.turn_id && st.turn && st.turn.id === m.turn_id && m.code !== 'busy') { endCapture(true); st.turn = null; }

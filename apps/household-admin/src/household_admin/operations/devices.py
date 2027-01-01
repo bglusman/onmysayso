@@ -15,7 +15,8 @@ _ALL = thing({"known": flag(), "says": STR, "devices": listing(_DEVICE), "skill_
 
 
 def _with_state(ctx: Context, found: dict[str, Any]) -> dict[str, Any]:
-    return {**found, "skill_on": is_on(ctx, "home"), "practice": ctx.ws.config().ha.dry_run, "can_hide": ctx.live.gaps().get("hide_device", "")}
+    ha = ctx.ws.config().ha
+    return {**found, "skill_on": is_on(ctx, "home"), "practice": bool(ha is not None and ha.dry_run), "can_hide": ctx.live.gaps().get("hide_device", "")}
 
 
 @registry.read("devices.list", "Lists the devices of the house: which the assistant may use, which are hidden, and which need a right of their own.", gives=_ALL)

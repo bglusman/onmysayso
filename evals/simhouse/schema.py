@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ DEFAULT_SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 _VALID_ROLES = frozenset({"adult", "teen", "child", "guest"})
 _VALID_ROOM_KINDS = frozenset({"private", "shared"})
 _VALID_WAKE_WORDS = frozenset({"off", "required"})
+_PLACE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 # Single source of truth for allowed expectation kinds and their parameter names.
 # Tested equal to checks.py in test_simhouse.py.
@@ -46,7 +48,7 @@ CHECK_SPECS: dict[str, frozenset[str]] = {
 }
 
 SCENE_KEYS = frozenset({
-    "name", "description", "skills", "when", "room", "satellites",
+    "name", "description", "skills", "when", "place", "room", "satellites",
     "settings", "people", "house", "lines", "expect", "known_issue",
 })
 SETTINGS_KEYS = frozenset({
@@ -55,7 +57,7 @@ SETTINGS_KEYS = frozenset({
     "recording", "use_people", "still_learning", "llm_delay_s", "stt_delay_s",
     "tts_delay_s", "turn_deadline_s", "time_scale", "bad_claim", "bad_claim_kind",
     "timeout_s", "allow_zero_turns", "echo_guard_s", "variation_seed", "variation_index",
-    "barge_in_min_words", "trust_wake_model",
+    "barge_in_min_words", "trust_wake_model", "addressed", "may_leave_house",
 })
 PERSON_KEYS = frozenset({"name", "role", "voice", "known", "account", "newcomer", "voice_similarity"})
 HOUSE_KEYS = frozenset({"default_room", "lights", "players", "books", "tracks", "weather", "fail_targets"})
@@ -66,6 +68,8 @@ TRACK_KEYS = frozenset({"title", "artist", "media_type"})
 WEATHER_KEYS = frozenset({"condition", "temperature", "unit", "forecast"})
 WHILE_PLAYING_KEYS = frozenset({"sources", "behavior", "linger_s"})
 RECORDING_KEYS = frozenset({"enabled", "consent", "account"})
+ADDRESSED_KEYS = frozenset({"mode", "scores"})
+_VALID_ADDRESSED_MODES = frozenset({"off", "log", "on"})
 LINE_KEYS = frozenset({
     "who", "say", "at_s", "wake", "pause_mid_s", "over_answer", "from_next_room",
     "with_noise", "split_say", "stt_as", "seconds", "event", "event_value",
@@ -213,6 +217,7 @@ class Scene:
     settings: dict[str, Any] = field(default_factory=dict)
     known_issue: str = ""
     source_path: str = ""
+    place: str = "home"
 
 
 def _parse_person(raw: dict[str, Any], idx: int) -> PersonSpec:
@@ -375,6 +380,9 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
     if not name:
         raise ValueError("scene name must not be empty")
     room = str(data.get("room", "kitchen")).strip().lower()
+    place = str(data.get("place", "home")).strip().lower()
+    if not _PLACE_RE.fullmatch(place):
+        raise ValueError(f"scene {name!r}: invalid place {place!r} (expected lowercase letters, digits, '-' or '_')")
     sats_raw = data.get("satellites", "all")
     if sats_raw == "all":
         satellites = SATELLITES
@@ -393,6 +401,20 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
         _reject_unknown(settings_raw["while_playing"], WHILE_PLAYING_KEYS, f"scene {name!r}.settings.while_playing")
     if isinstance(settings_raw.get("recording"), dict):
         _reject_unknown(settings_raw["recording"], RECORDING_KEYS, f"scene {name!r}.settings.recording")
+    if "addressed" in settings_raw:
+        addr_raw = settings_raw["addressed"]
+        if not isinstance(addr_raw, dict):
+            raise ValueError(f"scene {name!r}: settings.addressed must be a mapping")
+        _reject_unknown(addr_raw, ADDRESSED_KEYS, f"scene {name!r}.settings.addressed")
+        addr_mode = str(addr_raw.get("mode", "on"))
+        if addr_mode not in _VALID_ADDRESSED_MODES:
+            raise ValueError(f"scene {name!r}: invalid settings.addressed.mode {addr_mode!r}")
+        addr_scores = addr_raw.get("scores", {})
+        if not isinstance(addr_scores, dict):
+            raise ValueError(f"scene {name!r}: settings.addressed.scores must be a mapping")
+        for utt, prob in addr_scores.items():
+            if not isinstance(utt, str) or isinstance(prob, bool) or not isinstance(prob, (int, float)) or not 0.0 <= float(prob) <= 1.0:
+                raise ValueError(f"scene {name!r}: invalid settings.addressed.scores entry {utt!r}: {prob!r}")
     settings = dict(settings_raw)
     rk = settings.get("room_kind", "shared")
     if rk not in _VALID_ROOM_KINDS:
@@ -422,6 +444,7 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
         settings=settings,
         known_issue=str(data.get("known_issue", "")).strip(),
         source_path=source_path,
+        place=place,
     )
 
 
@@ -448,6 +471,7 @@ def scene_to_dict(scene: Scene) -> dict[str, Any]:
         "description": scene.description,
         "skills": list(scene.skills),
         "when": scene.when,
+        "place": scene.place,
         "room": scene.room,
         "satellites": list(scene.satellites),
         "settings": dict(scene.settings),

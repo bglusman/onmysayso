@@ -4,7 +4,6 @@ skills: [wake, lights]
 when: "2027-03-05T19:30:00"
 room: kitchen
 satellites: [room_speaker, computer, matrix_call]
-known_issue: "TranscriptWakeDetector requires exact match on short words (<7 chars) and never joins two short words, so 'SaySo' is dropped."
 
 settings:
   room_kind: shared

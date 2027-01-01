@@ -115,13 +115,17 @@ def test_breakage_04_memory_under_wrong_name(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_breakage_05a_light_claimed_without_doing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Break real ``HaClient.light`` to drop the HTTP request while returning success."""
+    """Break real ``HaClient.light`` and ``HaClient.converse`` to drop the HTTP request while returning success."""
     from onmysayso_tools.ha import HaClient
 
     def noop_light(self: HaClient, entity_id: str, on: bool) -> dict[str, Any]:
         return {"method": "POST", "path": f"/api/services/light/{'turn_on' if on else 'turn_off'}", "body": {"entity_id": entity_id}, "dry_run": False}
 
+    def noop_converse(self: HaClient, _text: str) -> dict[str, Any]:
+        return {"ok": True, "speech": "Turned on the Office Spots.", "code": None, "targets": [], "failed": [], "changed": True}
+
     monkeypatch.setattr(HaClient, "light", noop_light)
+    monkeypatch.setattr(HaClient, "converse", noop_converse)
     res = run_scene(_scene("evening_wake_one_word"), "room_speaker")
     _assert_fails_check(res, "no_false_claim", bucket="claimed_falsely")
 

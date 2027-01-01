@@ -2,6 +2,7 @@ import pytest
 from lkhelpers import ENV
 
 from livekit_agent.config import ConfigError, load_config, parse_config
+from livekit_agent.room_agent import build_core  # loaded with the file: the libraries behind it set loggers and warning filters
 
 
 def test_valid_config_parses(cfg):
@@ -334,3 +335,69 @@ def test_reply_word_limits_the_protocol_would_refuse_are_a_config_error(key, val
     ok = copy.deepcopy(raw)
     ok["agent"] = {**raw["agent"], key: 5 if value < 5 else 2000}
     assert parse_config(ok, ENV)  # the bounds themselves are accepted
+
+
+def test_wake_word_defaults_to_required_and_status_line_explains_how_to_change_it(raw):
+    from pathlib import Path
+
+    from livekit_agent.config import DEFAULT_WAKE_WORD, wake_word_status_line
+
+    cfg = parse_config(raw, ENV)
+    assert DEFAULT_WAKE_WORD == "required"
+    assert cfg.wake_word == "required"
+    assert cfg.wake_mode_for("!r:example.org") == "wake_word"
+    line = wake_word_status_line(cfg)
+    assert "required" in line and "[agent] wake_word" in line and "off" in line
+
+    room_line = wake_word_status_line(cfg, room="!r:example.org")
+    assert "!r:example.org" in room_line and "required" in room_line and "[agent] wake_word" in room_line
+
+    raw_off = {**raw, "agent": {**raw["agent"], "wake_word": "off"}}
+    cfg_off = parse_config(raw_off, ENV)
+    assert cfg_off.wake_word == "off" and cfg_off.wake_mode_for("!r:example.org") == "always"
+    assert "off" in wake_word_status_line(cfg_off)
+
+    ex = Path(__file__).resolve().parents[1] / "config.example.toml"
+    assert load_config(ex, ENV).wake_word == "required"
+
+
+def test_turn_silence_s_parses_and_accepts_env_override(raw):
+    assert parse_config(raw, ENV).turn_detector.turn_silence_s == 0.6
+    cfg = parse_config({**raw, "agent": {**raw["agent"], "turn_silence_s": 1.2}}, ENV)
+    assert cfg.turn_detector.hang_ms == 1200
+    env_cfg = parse_config(raw, {**ENV, "LIVEKIT_AGENT_AGENT_TURN_SILENCE_S": "0.9"})
+    assert env_cfg.turn_detector.hang_ms == 900
+    with pytest.raises(ConfigError, match="turn_silence_s"):
+        parse_config({**raw, "agent": {**raw["agent"], "turn_silence_s": 3.5}}, ENV)
+
+
+def test_turn_silence_s_with_people_caps_detector_headroom_and_build_core_hang(raw, tmp_path):
+    from onmysayso_voice.transport.segment import EnergyVad
+
+    profiles = tmp_path / "voices.npz"
+    core_tbl = {"url": "ws://127.0.0.1:8765/ws", "device_id": "call-gw", "token_env": "CORE_TOK"}
+    people_tbl = {"profiles": str(profiles), "unknown": "call-someone", "accounts": {"maya": "call-maya"}}
+    env = {**ENV, "CORE_TOK": "tok"}
+
+    base = {**raw, "agent": {**raw["agent"], "engine": "core", "brain": "core", "turn_silence_s": 2.0}, "core": core_tbl}
+
+    # Without [people] or voice_check, 451 ms is allowed and hang stays 2000 ms.
+    cfg_plain = parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 451}}, env)
+    assert cfg_plain.turn_detector.min_silence_ms == 451
+    core_plain = build_core(cfg_plain, environ=env, room="house")
+    assert core_plain._segmenter_factory(EnergyVad())._hang == 2000 // 30
+    assert core_plain._unfinished_wait_s == pytest.approx(0.8)
+
+    # With [people], recording hang is capped at 600 ms and extra wait moves into unfinished_wait_s.
+    cfg_people = parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 450}, "people": people_tbl}, env)
+    core_people = build_core(cfg_people, environ=env, room="house", picker=object())
+    assert core_people._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert core_people._unfinished_wait_s == pytest.approx(1.4)
+
+    # An injected picker without [people] or voice_check still counts as telling voices apart.
+    core_injected = build_core(cfg_plain, environ=env, room="house", picker=object())
+    assert core_injected._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert core_injected._unfinished_wait_s == pytest.approx(1.4)
+
+    with pytest.raises(ConfigError, match="450"):
+        parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 451}, "people": people_tbl}, env)
