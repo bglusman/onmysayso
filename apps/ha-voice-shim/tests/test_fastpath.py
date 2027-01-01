@@ -319,3 +319,26 @@ def test_choice_router_private_without_local_goes_straight_to_the_llm(make_fast,
     assert msg(chat(kit.user("keep this private, hi"), up, "Q", fp)) == "ok"
     row = kit.rows(fp)[0]
     assert hosted.calls == [] and row["router_used"] == "none" and len(up.calls) == 1
+
+
+def test_begin_uses_captured_router_if_cleared_mid_turn(make_fast, kit):
+    router = kit.FakeRouter("timer", params={"duration_s": 60})
+    fp = make_fast(router)
+    orig_cls = type(fp)
+
+    class _RacyFastPath(orig_cls):
+        @property
+        def router(self):
+            self._reads += 1
+            return self._r if self._reads <= 2 else None  # read 1: _maybe_retry_router; read 2: r = self.router; read 3: cleared
+
+        @router.setter
+        def router(self, value):
+            self._r = value
+
+    fp.__class__ = _RacyFastPath
+    fp._r = router
+    fp._reads = 0
+    turn = fp.begin("set a timer for one minute", kit.user("set a timer for one minute")["messages"])
+    assert turn.reply is not None and "Timer set for 1 minute" in turn.reply
+    assert "router error" not in turn.row.get("router_reason", "")

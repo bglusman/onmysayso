@@ -180,7 +180,7 @@ def _binary_kappa(f1: list[bool], f2: list[bool]) -> float | None:
     return (po - pe) / (1.0 - pe)
 
 
-def compute_judge_agreement(judged: Sequence[dict[str, Any]]) -> dict[str, dict[str, float | None]]:
+def compute_judge_agreement(judged: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, float | None]]:
     """Compute inter-judge agreement metrics over items scored by two judges."""
     paired = [x for x in judged if isinstance(x.get("by_judge"), list) and len(x["by_judge"]) == 2]
     if not paired:
@@ -273,7 +273,7 @@ def judge_runs(
             raise ValueError(f"judge model {j_name!r} must be separate from evaluated models")
 
     judged: list[dict[str, Any]] = []
-    done_keys: set[tuple[str, int]] = set()
+    done_keys: set[tuple[str, int, str, str]] = set()
     if out_path is not None and out_path.is_file():
         for ln in out_path.read_text(encoding="utf-8").splitlines():
             if ln.strip():

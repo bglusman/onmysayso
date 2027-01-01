@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+from onmysayso_memory.memory import make_memory
 from onmysayso_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient, HaError
 from onmysayso_tools.logic import (
     MAX_TIMER_S,
@@ -198,9 +199,11 @@ class Skills:
         scoped = copy.copy(self.ha)
         scoped.allowlist = frozenset(ids)
         done = 0
+        dry_run = False
         try:
             for eid in ids:
                 call = scoped.light(eid, on)
+                dry_run = bool(call["dry_run"])
                 done += 1
         except HaError as e:
             if not done:
@@ -210,7 +213,7 @@ class Skills:
                                "reach Home Assistant for the rest.", ok=False, note="HaError partial")
         except AllowlistError as e:
             return SkillResult(True, "ha_device", "I'm not allowed to control that.", ok=False, note=str(e)[:80])
-        dry = " This was a dry run, nothing was sent." if call["dry_run"] else ""
+        dry = " This was a dry run, nothing was sent." if dry_run else ""
         return SkillResult(True, "ha_device", f"Okay, the {room} lights are {'on' if on else 'off'}.{dry}")
 
 
@@ -308,7 +311,8 @@ class ShimTools:
         if name in TIMER_TOOLS and (private or no_store):
             return "refused: timers are not available on a private or off-the-record turn"
         sid = self.memory.session_id() if self.memory is not None else ""
-        ctx = ToolContext(self.host, self.memory, user, sid, private=private, no_store=no_store, child=child,
+        mem = self.memory if self.memory is not None else make_memory("none")
+        ctx = ToolContext(self.host, mem, user, sid, private=private, no_store=no_store, child=child,
                           turn_id=turn_id)
         out = dispatch(name, args if isinstance(args, dict) else {}, ctx)
         if name == "set_timer" and out.startswith("Timer set") and isinstance(self.host.timers, TimerScheduler):

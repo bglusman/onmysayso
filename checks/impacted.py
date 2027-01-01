@@ -115,13 +115,15 @@ def _module_name(rel: str) -> str | None:
     p = PurePosixPath(rel)
     if p.suffix != ".py":
         return None
-    parts = p.parts
+    parts = list(p.parts)
+    if not parts:
+        return None
     if len(parts) >= 4 and parts[0] in ("libs", "apps") and parts[2] == "src":
-        mod_parts = list(parts[3:])
+        mod_parts = parts[3:]
     elif parts[0] == "core-py" and len(parts) >= 2 and parts[1] != "tests":
-        mod_parts = list(parts[1:])
+        mod_parts = parts[1:]
     elif parts[0] in ("checks", "evals", "tests"):
-        mod_parts = list(parts)
+        mod_parts = parts
     else:
         return None
     if mod_parts[-1] == "__init__.py":

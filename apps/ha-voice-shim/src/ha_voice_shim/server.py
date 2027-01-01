@@ -177,6 +177,7 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
             turn.row["hermes_ms"] = round(hermes_ms, 1)
     error = None
     llm_ms = None
+    message: dict[str, Any]
     if turn is not None and turn.reply is not None:
         message = {"role": "assistant", "content": turn.reply}
     else:
@@ -317,6 +318,7 @@ def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath
                 for i, c in enumerate(calls)]
         req["messages"].append({"role": "assistant", "content": msg.get("content") or None, "tool_calls": norm})
         for c in norm:
+            assert shim is not None
             fn = c["function"]
             try:
                 args = json.loads(fn.get("arguments") or "{}")
@@ -414,7 +416,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             else:
                 self._send({"error": "not found"}, 404)
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ARG002 - no request bodies, no headers
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: ARG002 - no request bodies, no headers
             log.info("%s %s", self.command, self.path)
 
     return Handler

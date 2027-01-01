@@ -460,3 +460,21 @@ def test_given_the_ha_session_when_a_normal_turn_is_routed_then_it_is_not_privat
     assert router.calls == [("what is the weather like", False)]
     (row,) = kit.rows(fp)
     assert row["text"] == "what is the weather like" and row["user"] == "robin" and row["privacy_mode"] == "normal"
+
+
+def test_shim_tools_run_supplies_memory_policy_when_memory_is_none(kit, monkeypatch):
+    from ha_voice_shim import skills as shim_skills
+    from onmysayso_memory.memory import MemoryPolicy
+    from onmysayso_tools.logic import TimerManager
+
+    seen = []
+    real_dispatch = shim_skills.dispatch
+
+    def spy(name, args, ctx):
+        seen.append(ctx.memory)
+        return real_dispatch(name, args, ctx)
+
+    monkeypatch.setattr(shim_skills, "dispatch", spy)
+    tools = shim_skills.ShimTools(kit.FakeHA(), TimerManager(lambda _: None), None)
+    tools.run("get_time", {})
+    assert len(seen) == 1 and isinstance(seen[0], MemoryPolicy)

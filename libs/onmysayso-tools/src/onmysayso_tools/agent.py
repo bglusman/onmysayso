@@ -209,6 +209,7 @@ def make_local_tool_chat(model: str, base: str, fallback_model: str | None,
         c = (OllamaToolChat(b_model, b_base) if b_base.rstrip("/").endswith(":11434")
              else OpenAIToolChat(b_model, b_base, studio_key()))
         chain = c if chain is None else FallbackToolChat(c, chain, reachable=lambda u=b_base: tcp_reachable(u))
+    assert chain is not None
     return chain
 
 

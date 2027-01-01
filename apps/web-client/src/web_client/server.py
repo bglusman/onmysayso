@@ -13,7 +13,7 @@ import logging
 import mimetypes
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Container, MutableMapping
+from collections.abc import Awaitable, Callable, Container, Coroutine, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -303,10 +303,12 @@ class Connection:
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
         )
         hints_fn = getattr(self.cfg.brain, "stt_hints_for", None)
-        stt_names, stt_terms = (
-            hints_fn(dev.device_id, room=self.room, stt_host=hello.stt_host)
-            if callable(hints_fn) else ([], [])
-        )
+        stt_names: list[str] = []
+        stt_terms: list[str] = []
+        if callable(hints_fn):
+            raw_hints = hints_fn(dev.device_id, room=self.room, stt_host=hello.stt_host)
+            if isinstance(raw_hints, tuple) and len(raw_hints) == 2:
+                stt_names, stt_terms = raw_hints
         frame_limit = min(int(self.cfg.limits["max_text_frame_bytes"]), int(m.LIMITS["max_text_frame_bytes"]))
         hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
@@ -366,13 +368,16 @@ class Connection:
 
     async def watch_players(self) -> None:
         """Tells a voice device when a player it named starts or stops playing. Three failed reads count as not playing."""
+        brain = self.cfg.brain
+        if brain is None:
+            return
         sent, failed = None, 0
         while True:
             try:
-                if hasattr(self.cfg.brain, "any_playing_for") and self.device is not None:
-                    playing = await self.cfg.brain.any_playing_for(self.device, self.watch)
+                if hasattr(brain, "any_playing_for") and self.device is not None:
+                    playing = await brain.any_playing_for(self.device, self.watch)
                 else:
-                    playing = await self.cfg.brain.any_playing(self.watch)
+                    playing = await brain.any_playing(self.watch)
             except Exception as e:  # noqa: BLE001 - one bad read must not leave the device believing the last state for good
                 log.warning("reading what is playing failed: %s", type(e).__name__)
                 playing = None
@@ -702,7 +707,7 @@ class Connection:
 # ----------------------------------------------------------------------------------------------- the app
 
 
-def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
+def create_app(cfg: Config | None = None) -> Callable[[Scope, Receive, Send], Coroutine[Any, Any, None]]:
     cfg = cfg or Config()
     refused = RefusedLogins(cfg.clock, cfg.devices)
 
