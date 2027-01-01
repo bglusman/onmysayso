@@ -460,3 +460,28 @@ def test_stt_hints_privacy_matrix(monkeypatch, on_house, private_room, has_priva
         send_private=on_house and private_room and has_private and not account_unknown and not guest_device,
         send_unknown_names=False,
     )
+
+
+def test_cohort_store_privacy_invariants(tmp_path):
+    """AS-Norm cohort persistence stores only unit embeddings + model name, mode 0600, and refuses git checkouts."""
+    import stat
+
+    from onmysayso_voice.speakerid.score_norm import load_cohort, save_cohort
+
+    cohort = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="git checkout"):
+        save_cohort(repo / "cohort.npz", cohort, "campplus")
+
+    path = tmp_path / "cohort.npz"
+    save_cohort(path, cohort, "campplus")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    with np.load(path, allow_pickle=False) as z:
+        assert set(z.files) == {"embeddings", "model"}
+
+    # Extra metadata (such as speaker names) must be refused on load.
+    extra = tmp_path / "extra.npz"
+    np.savez(extra, embeddings=cohort, model=np.array("campplus"), speakers=np.array(["a", "b"]))
+    with pytest.raises(ValueError, match="only embeddings and model"):
+        load_cohort(extra, "campplus")

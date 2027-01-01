@@ -1053,41 +1053,45 @@ def test_review_p2_non_light_device_without_router_never_asks_about_lights(tmp_p
 
 
 def test_review_p3_parallel_switching_within_time_limit_and_truthful_unsure() -> None:
-    """P3: 20 lights switch in parallel (<1s vs 3s serial) and a slow light past remaining_s is reported unsure."""
-    import time as _time
+    """P3: 20 lights switch in parallel (barrier proves concurrency) and a slow light past remaining_s is reported unsure."""
+    import threading
     from onmysayso_tools.light_skill import LightSkill, LightTurnEnv
 
     devs = tuple(Device(f"Spot {i}", "light", f"light.spot_{i}") for i in range(20))
     screening = tuple((d.name, d.domain) for d in devs)
+    barrier = threading.Barrier(len(devs), timeout=2.0)
 
-    def _slow_ok(args: dict[str, Any]) -> Any:
-        _time.sleep(0.15)
+    def _parallel_ok(args: dict[str, Any]) -> Any:
+        barrier.wait()
         return Changed(f"done: {args['request']}")
 
-    t0 = _time.perf_counter()
     resp = LightSkill().handle(
         "turn off all the lights",
-        LightTurnEnv(key=FormKey("d", "p"), devices=devs, screening_names=screening, dispatch=_slow_ok),
+        LightTurnEnv(key=FormKey("d", "p"), devices=devs, screening_names=screening, dispatch=_parallel_ok),
     )
-    elapsed = _time.perf_counter() - t0
     assert resp.kind == "done" and len(resp.requests_sent) == 20
-    assert elapsed < 1.2, f"expected parallel switching (<1.2s), took {elapsed:.2f}s"
 
     # One slow light exceeds remaining_s while others finish -> truthful partial ("didn't hear back").
+    release = threading.Event()
+    timed_out: list[bool] = []
+
     def _one_hung(args: dict[str, Any]) -> Any:
         if "Spot 19" in args["request"]:
-            _time.sleep(0.6)
-        else:
-            _time.sleep(0.02)
+            if not release.wait(5.0):
+                timed_out.append(True)
         return Changed(f"done: {args['request']}")
 
-    resp_lim = LightSkill().handle(
-        "turn off all the lights",
-        LightTurnEnv(
-            key=FormKey("d", "p"), devices=devs, screening_names=screening,
-            dispatch=_one_hung, remaining_s=0.2,
-        ),
-    )
+    try:
+        resp_lim = LightSkill().handle(
+            "turn off all the lights",
+            LightTurnEnv(
+                key=FormKey("d", "p"), devices=devs, screening_names=screening,
+                dispatch=_one_hung, remaining_s=0.2,
+            ),
+        )
+        assert not timed_out, "parallel light switch waited for the blocked light"
+    finally:
+        release.set()
     assert resp_lim.kind == "partial"
     assert "Spot 19" in resp_lim.spoken and "didn't hear back" in resp_lim.spoken
 

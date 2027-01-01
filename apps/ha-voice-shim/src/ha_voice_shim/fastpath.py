@@ -107,7 +107,7 @@ class FastPath:
             # Below the full-adult tier no utterance text is stored; the id is keyed by device and tier.
             "conversation_id": None if mode == "off_the_record" else (
                 conversation_id(messages) if access is None else session_key(device, access.profile, messages)),
-            "user": self.user if acts_as_device_owner(access) else (access.person or access.profile),
+            "user": self.user if access is None or acts_as_device_owner(access) else (access.person or access.profile),
             "turn": sum(1 for m in messages if m.get("role") == "user"),
             "text": None if quiet else text,
             "privacy_mode": mode, "router_mode": self.mode, "router_used": "none", "hosted_won": False,
@@ -149,7 +149,7 @@ class FastPath:
             return turn
         t1 = time.perf_counter()
         try:
-            routed = self.router.route(text, private=turn.private)
+            routed = r.route(text, private=turn.private)
         except Exception as e:  # noqa: BLE001 - fallback stage, error logged
             row["router_reason"] = f"router error: {type(e).__name__}: {str(e)[:100]}"
             row["route_ms"] = _ms(t1)
@@ -229,15 +229,15 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
     from ha_voice_shim.skills import ShimTools
 
     user = (os.environ.get("SHIM_DEFAULT_USER") or "robin").strip().lower()  # no HA identity reaches the shim yet
-    ha = ha or HaClient.from_env(dry_run=os.environ.get("SHIM_HA_DRY_RUN") == "1")
+    ha_client: HaClient = ha if ha is not None else HaClient.from_env(dry_run=os.environ.get("SHIM_HA_DRY_RUN") == "1")
     announce = AnnounceConfig.from_env()
     if not announce.configured:
         log.warning("timers: no announcement target is set (SHIM_ANNOUNCE_NOTIFY, or SHIM_ANNOUNCE_TTS_ENGINE with "
                     "SHIM_ANNOUNCE_MEDIA_PLAYER): a finished timer will not be announced anywhere")
     timers = TimerScheduler(timer_db or os.environ.get("SHIM_TIMER_DB") or DEFAULT_DB,
-                            Announcer(ha, announce) if announce.configured else None, announce,
-                            can_deliver=ha.has_token and not ha.dry_run)
-    if announce.configured and not (ha.has_token and not ha.dry_run):
+                            Announcer(ha_client, announce) if announce.configured else None, announce,
+                            can_deliver=ha_client.has_token and not ha_client.dry_run)
+    if announce.configured and not (ha_client.has_token and not ha_client.dry_run):
         log.warning("timers: announcements are configured but HA is in dry-run or has no token: nothing will be sent")
     timers.start()  # fires what came due while the service was down (late), then runs the loop
     memory = None
@@ -246,9 +246,9 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
         memory = make_memory("log", {"memory": {"log": {"path": str(db)}}})
     except Exception as e:  # noqa: BLE001 - startup stage: no memory tools, everything else works
         log.error("memory store unavailable, memory tools off: %s: %s", type(e).__name__, e)
-    fp = FastPath(mode, Skills(ha, timers), RouteLog(log_path), tools=ShimTools(ha, timers, memory, user), user=user)
-    log.info("HA: token=%s url=%s %s", "found" if ha.has_token else "MISSING", ha.url,
-             "DRY-RUN" if ha.dry_run else "REAL")
+    fp = FastPath(mode, Skills(ha_client, timers), RouteLog(log_path), tools=ShimTools(ha_client, timers, memory, user), user=user)
+    log.info("HA: token=%s url=%s %s", "found" if ha_client.has_token else "MISSING", ha_client.url,
+             "DRY-RUN" if ha_client.dry_run else "REAL")
 
     def choice_factory() -> ChoiceRouter:
         from onmysayso_providers.opencode_go import OpenCodeGo
@@ -261,7 +261,8 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
         local = None
         try:
             local = make_local_router(model, omlx_base, None)
-            local.route("warm up")  # private turns use it: load it now, not on the first one
+            if local is not None:
+                local.route("warm up")  # private turns use it: load it now, not on the first one
         except Exception as e:  # noqa: BLE001 - fallback stage, error logged: private turns go to the LLM
             log.warning("local router unavailable, private turns go to the LLM: %s: %s", type(e).__name__, e)
             local = None
@@ -275,7 +276,8 @@ def build_fastpath(mode: str, *, timeout: float, omlx_base: str, model: str, log
             except Exception as e:  # noqa: BLE001 - fallback stage, error logged (as the demo does)
                 log.warning("hosted router unavailable, using local only: %s: %s", type(e).__name__, e)
         local = make_local_router(model, omlx_base, None)
-        local.route("warm up")  # load the local router now, not on the first utterance
+        if local is not None:
+            local.route("warm up")  # load the local router now, not on the first utterance
         return HedgedRouter(mode, hosted, local, timeout)
 
     if router == "gemini-choice" and mode == "local":

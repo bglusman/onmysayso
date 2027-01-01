@@ -66,4 +66,6 @@ def test_only_microphone_tracks_are_read_and_nothing_identifying_is_reported(tmp
     (call / "events.jsonl").write_text(json.dumps({"event": "microphone_start", "file": "mic.wav", "identity": "@x:y"}) + "\n"
                                        + json.dumps({"event": "call_start", "reply_file": "reply.wav"}) + "\n")
     assert [p.name for p in vad_hang.mic_tracks(tmp_path)] == ["mic.wav"]
-    assert "@x:y" not in json.dumps(vad_hang.analyse([vad_hang.read_pcm(call / "mic.wav")], (600, 400)))
+    pcm = vad_hang.read_pcm(call / "mic.wav")
+    assert pcm is not None
+    assert "@x:y" not in json.dumps(vad_hang.analyse([pcm], (600, 400)))

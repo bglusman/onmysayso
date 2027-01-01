@@ -15,6 +15,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from typing import cast
 
 from aiohttp import WSMsgType, web
 from wyoming.asr import Transcript
@@ -118,12 +119,15 @@ async def serve(timing: Timing) -> None:
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    core_port = site._server.sockets[0].getsockname()[1]
+    core_server = cast(asyncio.Server, site._server)
+    core_port = core_server.sockets[0].getsockname()[1]
     stt, tts = AsyncTcpServer("127.0.0.1", 0), AsyncTcpServer("127.0.0.1", 0)
     await stt.start(lambda r, w: SttHandler(timing, r, w))
     await tts.start(lambda r, w: TtsHandler(timing, r, w))
-    ports = {"core": core_port, "stt": stt._server.sockets[0].getsockname()[1],
-             "tts": tts._server.sockets[0].getsockname()[1]}
+    stt_server = cast(asyncio.Server, stt._server)
+    tts_server = cast(asyncio.Server, tts._server)
+    ports = {"core": core_port, "stt": stt_server.sockets[0].getsockname()[1],
+             "tts": tts_server.sockets[0].getsockname()[1]}
     print(json.dumps(ports), flush=True)
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, sys.stdin.read)  # the parent closing stdin ends the fakes

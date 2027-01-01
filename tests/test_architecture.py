@@ -1967,3 +1967,29 @@ def test_production_policy_calls_require_dispatcher():
     ]
     for seed in seeds:
         assert _policy_dispatcher_violations({"core-py/household/brain.py": seed}), seed
+
+
+def test_voice_id_benchmark_and_cohort_store_boundaries():
+    """evals/voice_id and score_norm make no outbound network calls; score_norm stays outside git and lazy."""
+    voice_id_dir = ROOT / "evals" / "voice_id"
+    score_norm = ROOT / "libs" / "onmysayso-voice" / "src" / "onmysayso_voice" / "speakerid" / "score_norm.py"
+    for path in (*sorted(voice_id_dir.glob("*.py")), score_norm):
+        if path.name.startswith("test_"):
+            continue
+        assert net_imports(path.read_text()) == set(), f"unexpected network import in {path}"
+
+    # bench.py must not import score_norm at module top level (only lazily inside load_asnorm).
+    bench_tree = ast.parse((voice_id_dir / "bench.py").read_text())
+    for stmt in bench_tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            assert "score_norm" not in ast.unparse(stmt), "bench.py imports score_norm eagerly"
+
+    # save_cohort must guard its destination with assert_outside_git.
+    sn_tree = ast.parse(score_norm.read_text())
+    save_fn = next(n for n in sn_tree.body if isinstance(n, ast.FunctionDef) and n.name == "save_cohort")
+    calls = {
+        (c.func.id if isinstance(c.func, ast.Name) else getattr(c.func, "attr", ""))
+        for c in ast.walk(save_fn)
+        if isinstance(c, ast.Call)
+    }
+    assert "assert_outside_git" in calls

@@ -248,11 +248,13 @@ def record_cases(
                 skipped += 1
                 continue
 
+            cap: _RequestClient | None = None
             for _attempt in range(3):  # one slow answer in 400 must not end the recording
                 cap = _RequestClient(model, client)
                 route_turn(text, router=SkillRouter(cap, timeout_s=timeout_s, backoff_after=10_000), registry=reg, decision=dec)
                 if cap.last_probs is not None or not cap.called or cap.billing_error is not None:
                     break
+            assert cap is not None
             if cap.billing_error is not None:
                 raise cap.billing_error
             if cap.call_error is not None:

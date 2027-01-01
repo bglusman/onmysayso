@@ -104,8 +104,11 @@ def run_files(asst: Any, a: Any, paths: list[Path]) -> list[dict[str, Any]]:
                 row["dropped"] = True
                 st.after_turn()
             elif ev == "turn":
+                audio = st.h.audio
+                if audio is None:
+                    continue
                 t0 = time.perf_counter()
-                t = run_turn_hf(asst, a, st.h.audio, p.stem, t0)
+                t = run_turn_hf(asst, a, audio, p.stem, t0)
                 proc = t.ms.get("total_first_audio")
                 row.update(action=t.action, eot_to_first_audio_ms=proc,
                            wake_to_eot_ms=round((stream_t - t_wake) * 1000) if t_wake is not None else None)
@@ -148,9 +151,12 @@ def run_mic(asst: Any, a: Any) -> None:
                     print(" [no speech, back to listening]", flush=True)
                     st.after_turn()
                 elif ev == "turn":
+                    audio = st.h.audio
+                    if audio is None:
+                        continue
                     print(" [end of turn]", flush=True)
                     n += 1
-                    run_turn_hf(asst, a, st.h.audio, f"hf{n:02d}", time.perf_counter())
+                    run_turn_hf(asst, a, audio, f"hf{n:02d}", time.perf_counter())
                     while not q.empty():  # audio captured while thinking/speaking is echo: discard
                         q.get_nowait()
                     st.after_turn()

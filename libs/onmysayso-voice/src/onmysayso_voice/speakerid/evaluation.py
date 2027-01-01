@@ -139,8 +139,12 @@ def calibrate(trials: list[Trial], roles: dict[str, Role], *, max_child_as_adult
 
 
 def eer(genuine: np.ndarray, impostor: np.ndarray) -> float:
-    ths = np.sort(np.concatenate([genuine, impostor]))
-    fa = np.array([(impostor >= t).mean() for t in ths])
-    fr = np.array([(genuine < t).mean() for t in ths])
+    g = np.sort(np.asarray(genuine, dtype=np.float64).ravel())
+    im = np.sort(np.asarray(impostor, dtype=np.float64).ravel())
+    if g.size == 0 or im.size == 0:
+        raise ValueError("eer needs at least one genuine and one impostor score")
+    ths = np.sort(np.concatenate([g, im]))
+    fa = (im.size - np.searchsorted(im, ths, side="left")) / im.size
+    fr = np.searchsorted(g, ths, side="left") / g.size
     i = int(np.argmin(np.abs(fa - fr)))
     return float((fa[i] + fr[i]) / 2)

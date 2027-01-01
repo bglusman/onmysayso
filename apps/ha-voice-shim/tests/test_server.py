@@ -178,3 +178,13 @@ def test_openai_endpoint_forwards_none_of_the_clients_tools_and_only_room_shim_t
         srv.shutdown()
     offered = {t["function"]["name"] for t in seen.get("tools", [])}
     assert offered == {"get_time", "weather"}  # no HA device tool from the request, no memory tool
+
+
+def test_handler_log_message_accepts_format_keyword():
+    from ha_voice_shim.server import make_handler
+
+    cls = make_handler(lambda b: {}, "Qwen")
+    handler = cls.__new__(cls)
+    handler.command = "GET"
+    handler.path = "/api/tags"
+    handler.log_message(format="GET /api/tags")

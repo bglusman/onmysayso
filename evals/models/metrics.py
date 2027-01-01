@@ -412,7 +412,8 @@ def load_model_prices(models_path: Path | None) -> dict[str, tuple[float, float]
     for m in raw.get("models") or []:
         if not isinstance(m, dict) or not m.get("name"):
             continue
-        prices = m.get("prices") if isinstance(m.get("prices"), dict) else m
+        prices_raw = m.get("prices")
+        prices: dict[str, Any] = prices_raw if isinstance(prices_raw, dict) else m
         in_p = prices.get("input_per_1m", prices.get("prompt_per_1m"))
         out_p = prices.get("output_per_1m", prices.get("completion_per_1m"))
         if isinstance(in_p, (int, float)) and not isinstance(in_p, bool) and isinstance(out_p, (int, float)) and not isinstance(out_p, bool):
