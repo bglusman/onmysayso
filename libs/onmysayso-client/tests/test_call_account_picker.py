@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 
 from onmysayso_client.hearing import CallAccountPicker
-from onmysayso_client.people import People
+from onmysayso_client.people import People, build_people_wiring, check_people
+from onmysayso_client.settings import ConfigError
+from onmysayso_voice.speakerid.embedders import ModelMissing, load_embedder
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
 from onmysayso_voice.transport import Speaker
@@ -122,3 +124,55 @@ def test_missing_or_corrupt_profile_store_fails_closed(tmp_path: Path) -> None:
     picker_corrupt = CallAccountPicker(_StubInner("k-someone", KnownBy("none", "failed")), people_corrupt, unknown_ceiling=Tier.RESTRICTED)
     assert asyncio.run(picker_corrupt.pick(b"", default_speaker=Speaker("k-kael", Tier.ADULT))) == "k-someone"
     assert picker_corrupt.ceiling is Tier.RESTRICTED
+
+
+def test_a_call_does_not_start_without_the_voice_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])], channel=VoiceChannel.CALL)
+    store.save(tmp_path / "voices.npz")
+    people = People(tmp_path / "voices.npz", "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
+    with pytest.raises(ConfigError, match=r"campplus_sv_en_voxceleb_16k\.onnx.*call agent does not start"):
+        build_people_wiring(people, "core", private=False, unknown_ceiling=Tier.RESTRICTED,
+                            channel=VoiceChannel.CALL, default_account_fallback=True)
+    with pytest.raises(ConfigError, match="call agent does not start"):
+        check_people(people, channel=VoiceChannel.CALL)
+
+
+def test_the_missing_voice_model_is_named_with_its_folder_setting_and_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    people = People(tmp_path / "voices.npz", "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(people.profiles)
+    with pytest.raises(ConfigError) as said:
+        check_people(people)
+    for part in ("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx", str(tmp_path / "moved" / "sherpa-models"),
+                 "HA_VENDOR_DIR, set to it", "https://github.com/k2-fsa/sherpa-onnx/releases/download/", "still starts"):
+        assert part in str(said.value)
+    monkeypatch.delenv("HA_VENDOR_DIR")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+    with pytest.raises(ConfigError, match="not set, so the default"):
+        check_people(people)
+
+
+@pytest.mark.parametrize("model,name", [("wespeaker_resnet34", "wespeaker_en_voxceleb_resnet34.onnx"),
+                                        ("ecapa", "voxceleb_ECAPA512.onnx"), ("redimnet2_b3", "repo")])
+def test_every_voice_model_says_which_file_is_missing(tmp_path, monkeypatch, model, name):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path))
+    with pytest.raises(ModelMissing, match=name):
+        load_embedder(model)
+
+
+def test_a_voice_model_that_will_not_load_for_another_reason_says_where_it_looks(tmp_path, monkeypatch):
+    def broken(model):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr("onmysayso_client.people.load_embedder", broken)
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path))
+    people = People(tmp_path / "voices.npz", "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(people.profiles)
+    with pytest.raises(ConfigError, match="RuntimeError.*HA_VENDOR_DIR"):
+        check_people(people)
