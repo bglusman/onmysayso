@@ -228,7 +228,7 @@ class TurnMemoryView:
         unsure_whose: bool,
         session_unsure: bool = False,
     ) -> None:
-        self.unsure_whose = unsure_whose  # the words may be somebody else's: they are not written down as this person's
+        self.unsure_whose = unsure_whose  # the voice is assumed: nothing is written down as this person's, and their private notes are not read
         self.session_unsure = session_unsure  # a session turn without alike: not certain whose turn this is
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
@@ -246,8 +246,9 @@ class TurnMemoryView:
 
     def _viewer(self, viewer: Viewer) -> Viewer:
         # Tool implementations may request a local view on private turns. Both the capability and the model gate apply.
+        # Reading one's own notes needs one's own voice: an assumed one may be anybody's (an adult's capability is gone by then).
         return replace(viewer, local=viewer.local and self._allow_private_reads and (
-            self._access.allows(Cap.READ_PRIVATE_MEMORY) or viewer.profile == self._private_reader
+            self._access.allows(Cap.READ_PRIVATE_MEMORY) or (viewer.profile == self._private_reader and not self.unsure_whose)
         ))
 
     def disallow_private_reads(self) -> None:

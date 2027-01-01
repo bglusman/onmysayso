@@ -29,7 +29,7 @@ from onmysayso_tools.form import (
     OpenForm,
     parse_duration_text,
 )
-from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillResult, SkillStatus
+from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus
 from onmysayso_voice.speakerid.access import Cap
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ _RESUME_RE = re.compile(
     r"continue\s+reading(?:\s+my\s+book)?|carry\s+on\s+reading(?:\s+my\s+book)?|"
     r"resume\s+reading(?:\s+my\s+book)?|continue\s+my\s+book|resume\s+my\s+book|"
     r"go\s+on\s+with\s+my\s+book|carry\s+on\s+with\s+my\s+book|"
+    r"put\s+(?:my|the)\s+book\s+back\s+on|"
     r"pick\s+up\s+where\s+i\s+left\s+off(?:\s+in\s+my\s+book)?)$",
     re.I,
 )
@@ -677,4 +678,6 @@ BOOKS_SKILL = Skill(
     form=BOOKS_FORM,
     retry_on_miss=False,
     limits=(PolicyLimit(_may_read_books),),
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )

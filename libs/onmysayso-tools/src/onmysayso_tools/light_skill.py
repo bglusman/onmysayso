@@ -42,7 +42,7 @@ from onmysayso_tools.light_state import (
     snapshot_device, unsupported_phrase,
 )
 from onmysayso_tools.outcome import Changed, Partly, Unsure
-from onmysayso_tools.skill_spec import Skill, SkillResult, SkillStatus, speak_tool_result
+from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillResult, SkillStatus, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
 
 
@@ -990,6 +990,7 @@ def make_lights_skill(handler: LightSkill | None = None, *, form: Form | None = 
         read_args=lambda _t: None, run=None, speak=speak_lights_skill_result, cap=Cap.DEVICE_CONTROL,
         changes=True, egress=False, allow_private=False, allow_guest=False, allow_child=False,
         form=form if form is not None else make_light_form(handler, send_targets=send_targets), retry_on_miss=False,
+        llm=SkillLlm.SOMETIMES, decision_model=True,
     )
 
 
