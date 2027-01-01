@@ -201,7 +201,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
       - run: uv sync --locked --package household-admin --group browser
-      - run: uv run --no-sync playwright install --with-deps --only-shell ${ADMIN_BROWSERS//,/ }
+      - run: |
+          # shellcheck disable=SC2086  # one word for each browser is wanted
+          uv run --no-sync playwright install --with-deps --only-shell ${ADMIN_BROWSERS//,/ }
       - run: mkdir -p "$ADMIN_BROWSER_TRACES" && uv run --no-sync pytest -q --durations=10 apps/household-admin/tests/browser
       # upload-artifact v7.0.2 (2026-10-07). Tests that display or send tokens, one-time codes or keys are marked no_trace so traces omit them.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
