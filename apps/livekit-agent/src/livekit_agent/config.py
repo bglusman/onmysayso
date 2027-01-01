@@ -216,7 +216,6 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if not phrases:
         errors.append("[agent] wake_phrases must list at least one phrase")
     wake_idle = number(agent, "wake_idle_s", "[agent] wake_idle_s", 20.0, float, errors, positive=True)
-    turn_detector = parse_turn_detector_settings(agent, "[agent]", errors)
     target_words = number(agent, "reply_target_max_words", "[agent] reply_target_max_words", 40, int, errors, positive=True)
     detail_words = number(agent, "reply_detail_max_words", "[agent] reply_detail_max_words", 75, int, errors, positive=True)
     for key, value in (("reply_target_max_words", target_words), ("reply_detail_max_words", detail_words)):
@@ -262,6 +261,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
                 errors.append(f"[people] unknown key(s): {', '.join(extra)}")
             people = people_section(people_raw, errors)
             unknown_ceiling = unknown_ceiling_setting(people_raw, errors)
+    voices_apart = brain == "core" and (people is not None or (core_cfg is not None and core_cfg.voice_check != "off"))
+    turn_detector = parse_turn_detector_settings(agent, "[agent]", errors, voices_apart=voices_apart)
     if (wake != "off" or wake_rooms) and engine != "core" and not errors:
         log.warning("[agent] wake_word is set but engine is %r: only core reads it", engine)
     if barge and engine != "core" and not errors:

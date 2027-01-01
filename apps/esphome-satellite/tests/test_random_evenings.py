@@ -616,6 +616,8 @@ async def _wait_settled(rig: EveningRig, within_s: float = 3.0) -> bool:
     while time.monotonic() < deadline:
         if (
             rig.transport._turns == 0
+            and not rig.transport.holding
+            and not any(rig.core.has_more_to_hear(s.identity) for s in rig.transport.speakers)
             and rig.transport.phase in (Phase.IDLE, Phase.LISTENING)
             and rig.dev.state in ("IDLE", "STREAMING_MICROPHONE")
         ):

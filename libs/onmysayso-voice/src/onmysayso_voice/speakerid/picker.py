@@ -163,8 +163,13 @@ class VoicePicker:
         answer, only a question between turns ("is that still the one who asked?")."""
         def judge() -> str | None:
             x = samples_of(pcm)
-            d = decide(self._store.scores(self._embed(x), channel=self._channel), self._store.roles, len(x) / MODEL_RATE, self._policy) if len(x) else None
-            return self._accounts.get(d.label) if d is not None and d.label is not None else None
+            if not len(x):
+                return None
+            scores = self._store.scores(self._embed(x), channel=self._channel)
+            d = decide(scores, self._store.roles, len(x) / MODEL_RATE, self._policy)
+            if d.label is None or unclear_pair(d.label, scores, self._close_pairs, self._policy.margin):
+                return None
+            return self._accounts.get(d.label)
 
         try:
             return await asyncio.to_thread(judge)

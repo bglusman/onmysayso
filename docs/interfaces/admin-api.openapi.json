@@ -5972,6 +5972,9 @@
                  "conversation_max_s": {
                   "type": "number"
                  },
+                 "turn_silence_s": {
+                  "type": "number"
+                 },
                  "interrupt": {
                   "type": "boolean"
                  },
@@ -5997,6 +6000,7 @@
                  "names",
                  "after_answer_s",
                  "conversation_max_s",
+                 "turn_silence_s",
                  "interrupt",
                  "while_playing",
                  "hears_playing",
@@ -6757,6 +6761,12 @@
           "minimum": 10,
           "maximum": 1800,
           "description": "after this long its name is needed again"
+         },
+         "turn_silence_s": {
+          "type": "number",
+          "minimum": 0.3,
+          "maximum": 3.0,
+          "description": "seconds it waits when you pause"
          },
          "interrupt": {
           "type": "boolean",

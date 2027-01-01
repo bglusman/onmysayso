@@ -41,7 +41,7 @@ _KEYS = {
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
                   "phrases", "barge_in", "barge_in_ms", "barge_in_min_words",
-                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
+                  "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
     "while_playing": None,  # checked by ``playback_settings``
     "reply": {"speaker", "target_max_words", "detail_max_words", "stream_first_sentence"},
 }
@@ -172,7 +172,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
                       "so the reply would interrupt itself")
     barge_ms = number(listening, "barge_in_ms", "[listening] barge_in_ms", 250, int, errors, positive=True)
     barge_words = number(listening, "barge_in_min_words", "[listening] barge_in_min_words", 2, int, errors, minimum=0)
-    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
+    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors, voices_apart=people is not None)
     playback = playback_settings(t["while_playing"], errors, people="people" in raw)
     words = {}
     for key, default in (("target_max_words", 40), ("detail_max_words", 75)):
