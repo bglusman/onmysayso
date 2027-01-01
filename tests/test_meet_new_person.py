@@ -1648,8 +1648,8 @@ def test_round4_ceiling_picker_ignores_introduced_claiming_configured_account(tm
     """CeilingPicker ignores an introduced voice whose stored account matches a configured or unknown account."""
     profiles = tmp_path / "voices.npz"
     store = ProfileStore()
-    store.enroll("alex", Role.ADULT, [ALEX])
-    store.enroll("robin", Role.CHILD, [ROBIN])
+    store.enroll("alex", Role.ADULT, [_embed(np.full(16000, ALEX * 3000 / 32768, np.float32))])
+    store.enroll("robin", Role.CHILD, [_embed(np.full(16000, ROBIN * 3000 / 32768, np.float32))])
     store.mark_introduced("robin", by="alex", day="2026-12-31", at=1.0, account="k-alex")
     store.save(profiles)
 
