@@ -208,11 +208,16 @@ def test_a_phrase_invented_from_noise_is_not_answered_and_one_really_said_is(tex
     ("Pumpernickel.", LOUD, True, True),
 ])
 def test_hallucinated_hint_list_never_reaches_brain_log_or_child_training(text, sound, hints_used, answered, caplog):
+    from onmysayso_voice.transport.careful_stt import TranscriptResult
+
     class HintStub(StubTranscriber):
         hints = ("Nori", "Bramble", "Kitchen", "Bramblewood", "Quokka Club", "Pumpernickel")
 
+        async def transcribe_with_hints(self, pcm: bytes) -> TranscriptResult:
+            heard = await self.transcribe(pcm)
+            return TranscriptResult(heard, hints_used=hints_used, hints=self.hints if hints_used else ())
+
     stub = HintStub(text)
-    stub.hints_used = hints_used  # type: ignore[attr-defined]
     seen_training: list[str] = []
     t, brain, stt, _, core = make(stt=stub)
     core._child_training = type(  # type: ignore[assignment]

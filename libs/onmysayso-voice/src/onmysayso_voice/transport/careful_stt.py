@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -18,6 +20,15 @@ log = logging.getLogger("onmysayso_voice.transport")
 MORE_PHRASES = ["bye bye"]
 
 
+@dataclass(frozen=True)
+class TranscriptResult:
+    """One transcription result paired with the exact hint state used for that request."""
+
+    text: str
+    hints_used: bool = False
+    hints: tuple[str, ...] = ()
+
+
 class CarefulTranscriber:
     """Whisper writes "Thank you." for a click. Such a phrase counts only when there was clear speech. A plain yes, no or okay
     always counts: to lose a quiet answer is worse than to hear one too many."""
@@ -28,10 +39,14 @@ class CarefulTranscriber:
         self._inner, self._filter = inner, SttFilter(FilterConfig(known_phrases=known))
 
     async def transcribe(self, pcm: bytes) -> str:
-        text = await self._inner.transcribe(pcm)
-        uses_hints = getattr(self._inner, "hints_used", False) is True
-        raw_hints = getattr(self._inner, "hints", ()) if uses_hints else ()
-        hints = tuple(h for h in raw_hints if isinstance(h, str)) if isinstance(raw_hints, (tuple, list)) else ()
+        with_hints = getattr(self._inner, "transcribe_with_hints", None)
+        if callable(with_hints):
+            result = await cast(Callable[[bytes], Awaitable[TranscriptResult]], with_hints)(pcm)
+            text = result.text
+            hints = tuple(h for h in result.hints if isinstance(h, str)) if result.hints_used else ()
+        else:
+            text = await self._inner.transcribe(pcm)
+            hints = ()
         audio = np.frombuffer(pcm[: len(pcm) // 2 * 2], "<i2")
         d = self._filter.decide(Utterance(text, "whisper", audio=audio, expecting_yes_no=True, hint_words=hints))
         rms = 20 * np.log10(max(1e-5, float(np.sqrt(np.mean((audio / 32768.0) ** 2))))) if len(audio) else -100.0

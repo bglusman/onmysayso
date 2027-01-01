@@ -280,15 +280,168 @@ def test_lua_policy_can_choose_hosted_stt_guest_names_and_broken_script_fails_cl
 
 
 def test_private_words_never_enter_system_prompt_or_change_authority(tmp_path: Path) -> None:
-    cfg = parse_config(_base_config(tmp_path))
-    # Identity and authority depend only on ceiling/user/mode, never on words.
-    with_words = decide_turn(ceiling="child", user="PersonTwo", mode="normal", guest_hint=False)
-    without_words = decide_turn(ceiling="child", user="PersonTwo", mode="normal", guest_hint=False)
-    assert with_words == without_words
-    assert cfg.people["PersonTwo"].words == ("QuokkaClub",)
+    from household.authority import ProfileName
+    from household.brain import HouseholdAgent, _AssistantAdapter, _TurnLog
+    from household.policy_engine import PolicyDispatcher
+    from household.timers import DeviceTimers
+    from onmysayso_memory.memory import LogMemory, MemoryPolicy, Viewer
+    from onmysayso_voice.speakerid.access import Cap, DeviceProfile
 
-    # Verify brain.py never passes PersonStyle.words or _household_words to LLM prompts.
-    brain = HouseholdBrain(cfg)
+    raw_with = _base_config(tmp_path)
+    raw_with["people"]["PersonOne"]["style"] = "Keep answers concise."
+    cfg_with = parse_config(raw_with)
+
+    raw_without = _base_config(tmp_path)
+    raw_without["words"] = []
+    raw_without["people"]["PersonOne"]["words"] = []
+    raw_without["people"]["PersonOne"]["style"] = "Keep answers concise."
+    raw_without["people"]["PersonTwo"]["words"] = []
+    cfg_without = parse_config(raw_without)
+
+    # Compare otherwise-equivalent configs with and without word lists AND assert exact expected decisions.
+    brain_with = HouseholdBrain(cfg_with)
+    brain_without = HouseholdBrain(cfg_without)
+    child_slot_with = brain_with._records["shared-room"].attested_accounts["@two:example.org"]
+    child_slot_without = brain_without._records["shared-room"].attested_accounts["@two:example.org"]
+    assert cfg_with.people["PersonTwo"].words == ("QuokkaClub",)
+    assert cfg_without.people["PersonTwo"].words == ()
+
+    d_child_with = decide_turn(
+        ceiling=child_slot_with.ceiling, user=child_slot_with.person, mode="normal", guest_hint=False,
+        dispatcher=PolicyDispatcher(),
+    )
+    d_child_without = decide_turn(
+        ceiling=child_slot_without.ceiling, user=child_slot_without.person, mode="normal", guest_hint=False,
+        dispatcher=PolicyDispatcher(),
+    )
+    assert d_child_with == d_child_without
+    assert d_child_with.access.profile == ProfileName.CHILD.value
+    assert d_child_with.access.device_profile == DeviceProfile.CHILD
+    assert d_child_with.access.caps == (Cap.LOCAL_ANSWER | Cap.TIMERS)
+    assert d_child_with.child is True and d_child_with.guest is False
+    assert d_child_with.person == "PersonTwo"
+    assert not d_child_with.allows(Cap.LOCKS)
+
+    adult_rec_with = brain_with._records["personal-one"]
+    adult_rec_without = brain_without._records["personal-one"]
+    d_adult_with = decide_turn(ceiling=adult_rec_with.ceiling, user=adult_rec_with.user, mode="normal", guest_hint=False)
+    d_adult_without = decide_turn(ceiling=adult_rec_without.ceiling, user=adult_rec_without.user, mode="normal", guest_hint=False)
+    assert d_adult_with == d_adult_without
+    assert d_adult_with.access.profile == ProfileName.ADULT.value
+    assert d_adult_with.access.device_profile == DeviceProfile.PERSONAL
+    assert d_adult_with.child is False and d_adult_with.guest is False
+    assert d_adult_with.person == "PersonOne"
+    assert d_adult_with.allows(Cap.DEVICE_CONTROL) and d_adult_with.allows(Cap.TIMERS)
+
+    # Exercise real HouseholdAgent.run_turn and capture the actual system prompt sent to the model.
+    brain = brain_with
     assert brain._household_words == ("Pumpernickel", "Nocturnes in Fjord")
-    prompt_parts = brain._people["PersonOne"].style
-    assert "AxolotlDiary" not in prompt_parts
+    captured_prompts: list[str] = []
+
+    class _FakeLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: Any = None, **_kw: Any) -> Any:
+            captured_prompts.append(str(messages[0]["content"]))
+            yield ("text", "ok")
+
+    for mode, expected_host_path in (("normal", True), ("private", False)):
+        mem = MemoryPolicy(LogMemory(tmp_path / f"mem-{mode}.sqlite"))
+        adapter = _AssistantAdapter(
+            timers=DeviceTimers(brain.timers, "personal-one", "PersonOne"),
+            ha=None,
+            child=None,
+            style=brain._people["PersonOne"].style,
+        )
+        agent = HouseholdAgent(
+            hosted=_FakeLLM() if expected_host_path else None,
+            local=_FakeLLM(),
+            memory=mem,
+            assistant=adapter,
+            user="PersonOne",
+            guest=False,
+            local_is_private=True,
+        )
+        decision = decide_turn(ceiling="adult", user="PersonOne", mode=mode, guest_hint=False)
+        tlog = _TurnLog()
+        reply = "".join(agent.run_turn("hello there", decision=decision, turn_id="t1", turn_log=tlog,
+                                       cancel=type("C", (), {"is_set": lambda self: False})()))
+        assert reply == "ok"
+        direct = agent.system_prompt(Viewer("PersonOne", local=not expected_host_path, guest=False), "hello", tlog,
+                                     hosted=expected_host_path)
+        captured_prompts.append(direct)
+
+    assert len(captured_prompts) == 4
+    # Prove the real run_turn prompt includes PersonOne.style while omitting every household and private word.
+    assert any("How this person wants to be talked to: Keep answers concise." in p for p in captured_prompts)
+    for prompt in captured_prompts:
+        for secret_word in ("Pumpernickel", "Nocturnes in Fjord", "AxolotlDiary", "KookaburraNote", "QuokkaClub"):
+            assert secret_word not in prompt
+
+
+def test_configured_device_stt_host_overrides_client_report(tmp_path: Path) -> None:
+    raw = _base_config(tmp_path)
+    raw["devices"][0]["stt_host"] = "hosted.example.com"  # personal-one is known hosted
+    raw["devices"][2]["stt_host"] = "::1"  # solo-room is known local IPv6
+    brain = HouseholdBrain(parse_config(raw))
+
+    # Even if the client claims a local host, a device configured for hosted STT receives NO hints.
+    assert brain.stt_hints_for("personal-one", room="study", stt_host="speech.local") == ([], [])
+    assert brain.stt_hints_for("personal-one", room="study", stt_host="::1") == ([], [])
+
+    # A device configured for local IPv6 receives hints even if client reports hosted or omits stt_host.
+    names, terms = brain.stt_hints_for("solo-room", room="mezzanine", stt_host="stt.example.com")
+    assert "PersonOne" in names and "AxolotlDiary" in terms
+    names2, terms2 = brain.stt_hints_for("solo-room", room="mezzanine", stt_host=None)
+    assert "PersonOne" in names2 and "AxolotlDiary" in terms2
+
+    # Invalid configured stt_host is rejected at parse time.
+    for bad in ("127.0.0.1:10300", "[not-ipv6]", "user@speech.local", "speech.local/path"):
+        bad_raw = _base_config(tmp_path)
+        bad_raw["devices"][0]["stt_host"] = bad
+        with pytest.raises(ValueError, match="stt_host"):
+            parse_config(bad_raw)
+
+
+def test_ipv6_stt_hosts_work_and_public_ipv6_gets_no_hints(tmp_path: Path) -> None:
+    brain = HouseholdBrain(parse_config(_base_config(tmp_path)))
+    for local_v6 in ("::1", "[::1]", "fd00::1", "[fd00::1]", "fe80::1", "::ffff:127.0.0.1"):
+        names, terms = brain.stt_hints_for("personal-one", room="study", stt_host=local_v6)
+        assert "PersonOne" in names and "AxolotlDiary" in terms, local_v6
+    for public_v6 in ("2001:4860:4860::8888", "[2001:4860:4860::8888]", "::ffff:8.8.8.8"):
+        assert brain.stt_hints_for("personal-one", room="study", stt_host=public_v6) == ([], []), public_v6
+
+
+def test_stt_hints_config_bounds_count_and_bytes(tmp_path: Path) -> None:
+    raw = _base_config(tmp_path)
+    raw["words"] = [f"TermWord{i:02d}" for i in range(20)]
+    raw["stt_hints"] = {"max_count": 5, "max_bytes": 100}
+    brain = HouseholdBrain(parse_config(raw))
+    names, terms = brain.stt_hints_for("shared-room", room="conservatory", stt_host="speech.local")
+    assert len(names) + len(terms) <= 5
+    assert sum(len(w.encode("utf-8")) for w in (*names, *terms)) <= 100
+    assert len(names) > 0  # names take priority over terms
+
+    # Just under byte limit vs over byte limit.
+    tight = _base_config(tmp_path)
+    tight["words"] = ["Alpha", "Beta", "Gamma"]  # 5 + 4 + 5 = 14 bytes
+    tight["stt_hints"] = {"max_count": 10, "max_bytes": 9}
+    brain_tight = HouseholdBrain(parse_config(tight))
+    _, g_terms = brain_tight.stt_hints_for("guest-device", room="hall", stt_host="speech.local")
+    assert g_terms == ["Alpha", "Beta"]
+
+    exact = _base_config(tmp_path)
+    exact["words"] = ["Alpha", "Beta", "Gamma"]
+    exact["stt_hints"] = {"max_count": 10, "max_bytes": 14}
+    brain_exact = HouseholdBrain(parse_config(exact))
+    _, e_terms = brain_exact.stt_hints_for("guest-device", room="hall", stt_host="speech.local")
+    assert e_terms == ["Alpha", "Beta", "Gamma"]
+
+    # Zero disables hints; negative rejected.
+    zero = _base_config(tmp_path)
+    zero["stt_hints"] = {"max_count": 0, "max_bytes": 100}
+    assert HouseholdBrain(parse_config(zero)).stt_hints_for("personal-one", room="study", stt_host="speech.local") == ([], [])
+
+    for bad_cfg in ({"max_count": -1}, {"max_bytes": -1}, {"max_count": True}, {"extra": 1}):
+        bad = _base_config(tmp_path)
+        bad["stt_hints"] = bad_cfg
+        with pytest.raises(ValueError, match="stt_hints"):
+            parse_config(bad)

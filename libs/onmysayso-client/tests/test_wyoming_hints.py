@@ -38,8 +38,10 @@ class _FakeWyomingClient:
 async def test_wyoming_transcriber_omits_hints_when_empty() -> None:
     client = _FakeWyomingClient()
     stt = WyomingTranscriber("127.0.0.1", 10300, language="en", client_factory=lambda _h, _p: client)
-    assert await stt.transcribe(b"\x00\x00" * 10) == "feed Pumpernickel"
-    assert stt.hints_used is False
+    res = await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    assert res.text == "feed Pumpernickel"
+    assert res.hints_used is False and res.hints == ()
+    assert not hasattr(stt, "hints_used")
     req = Transcribe.from_event(client.events[0])
     assert req.language == "en"
     assert req.transcript_names is None
@@ -47,28 +49,86 @@ async def test_wyoming_transcriber_omits_hints_when_empty() -> None:
     assert req.context is None
 
 
-async def test_wyoming_transcriber_tracks_hints_used_from_server_context() -> None:
+async def test_wyoming_transcriber_tracks_hints_used_per_request() -> None:
     used = _FakeWyomingClient(context={"hints_used": True})
     stt = WyomingTranscriber("127.0.0.1", 10300, language="en", terms=["Pumpernickel"], client_factory=lambda _h, _p: used)
-    await stt.transcribe(b"\x00\x00" * 10)
-    assert stt.hints_used is True
+    r1 = await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    assert r1.hints_used is True and r1.hints == ("Pumpernickel",)
 
-    # set_hints clears stale hints_used.
-    stt.set_hints((), ["Pumpernickel"])
-    assert stt.hints_used is False
-
-    # Server that ignores hints (no context / no hints_used) sets hints_used=False.
+    # Server that ignores hints (no context / no hints_used) returns hints_used=False.
     ignored = _FakeWyomingClient(context=None)
     stt._client_factory = lambda _h, _p: ignored
-    await stt.transcribe(b"\x00\x00" * 10)
-    assert stt.hints_used is False
+    r2 = await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    assert r2.hints_used is False and r2.hints == ()
 
     # Server claiming hints_used=True when client sent NO hints still yields False.
     stt.set_hints((), ())
     bogus = _FakeWyomingClient(context={"hints_used": True})
     stt._client_factory = lambda _h, _p: bogus
-    await stt.transcribe(b"\x00\x00" * 10)
-    assert stt.hints_used is False
+    r3 = await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    assert r3.hints_used is False and r3.hints == ()
+
+
+async def test_wyoming_transcriber_concurrent_requests_keep_own_hint_state() -> None:
+    import asyncio
+
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+
+    class _GatedClient:
+        def __init__(self, text: str, context: dict[str, Any] | None, *, gate: bool) -> None:
+            self._text, self._context, self._gate, self._sent = text, context, gate, False
+
+        async def __aenter__(self) -> _GatedClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def write_event(self, _event: Any) -> None:
+            return None
+
+        async def read_event(self) -> Any:
+            if self._sent:
+                return None
+            self._sent = True
+            if self._gate:
+                a_started.set()
+                await release_a.wait()
+            return Transcript(text=self._text, context=self._context).event()
+
+    clients = iter([
+        _GatedClient("first", {"hints_used": True}, gate=True),
+        _GatedClient("second", None, gate=False),
+    ])
+    stt = WyomingTranscriber("127.0.0.1", 10300, names=["Conservatory"], client_factory=lambda _h, _p: next(clients))
+    task_a = asyncio.create_task(stt.transcribe_with_hints(b"\x00\x00" * 10))
+    await a_started.wait()
+    # Mutate hints AND complete a second request while request A is still in flight.
+    stt.set_hints((), ("OtherWord",))
+    res_b = await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    release_a.set()
+    res_a = await task_a
+    assert (res_a.text, res_a.hints_used, res_a.hints) == ("first", True, ("Conservatory",))
+    assert (res_b.text, res_b.hints_used, res_b.hints) == ("second", False, ())
+
+
+async def test_wyoming_transcriber_bounds_outgoing_hints() -> None:
+    client = _FakeWyomingClient()
+    stt = WyomingTranscriber(
+        "127.0.0.1",
+        10300,
+        names=["AliceSlot", "BobSlot"],
+        terms=["Alpha", "Beta", "Gamma"],
+        max_hints=3,
+        max_hint_bytes=25,
+        client_factory=lambda _h, _p: client,
+    )
+    assert stt.hints == ("AliceSlot", "BobSlot", "Alpha")
+    await stt.transcribe_with_hints(b"\x00\x00" * 10)
+    req = Transcribe.from_event(client.events[0])
+    assert req.transcript_names == ["AliceSlot", "BobSlot"]
+    assert req.transcript_terms == ["Alpha"]
 
 
 async def test_wyoming_transcriber_sends_names_terms_and_initial_prompt() -> None:
@@ -272,11 +332,13 @@ def test_protocol_stt_host_and_hint_lists_roundtrip_and_reject_bad_hosts() -> No
 
     from onmysayso_protocol import messages as m
 
-    ok = m.parse_client(m.encode(m.Hello(1, "gw", "made-up-token", "satellite", stt_host="speech.local")))
-    assert isinstance(ok, m.Hello) and ok.stt_host == "speech.local"
+    for good_host in ("speech.local", "::1", "[::1]", "fd00::1"):
+        ok = m.parse_client(m.encode(m.Hello(1, "gw", "made-up-token", "satellite", stt_host=good_host)))
+        assert isinstance(ok, m.Hello) and ok.stt_host == good_host
     assert "stt_host" not in m.to_dict(m.Hello(1, "gw", "made-up-token", "satellite"))
 
-    for bad in ("user@speech.local", "speech.local/path", "speech.local?a=1", "speech local", "café.local"):
+    for bad in ("user@speech.local", "speech.local/path", "speech.local?a=1", "speech local", "café.local",
+                "[not-ipv6]", "[::1", "127.0.0.1:10300"):
         with pytest.raises(m.ProtocolError):
             m.parse_client(json.dumps({
                 "type": "hello", "protocol": 1, "device_id": "gw", "token": "made-up-token",
@@ -288,3 +350,8 @@ def test_protocol_stt_host_and_hint_lists_roundtrip_and_reject_bad_hosts() -> No
     assert isinstance(parsed, m.HelloOk) and parsed.stt_names == ["conservatory"] and parsed.stt_terms == ["Pumpernickel"]
     bare = m.to_dict(m.HelloOk(1, "s1", "normal", True, False))
     assert "stt_names" not in bare and "stt_terms" not in bare
+
+    # Oversized hint list exceeding max_text_frame_bytes is rejected.
+    huge = ["x" * 1000] * 20
+    with pytest.raises(m.ProtocolError):
+        m.parse_server(m.encode(m.HelloOk(1, "s1", "normal", True, False, stt_terms=huge)))

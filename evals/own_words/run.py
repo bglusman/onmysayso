@@ -205,6 +205,10 @@ async def run_wyoming(clips: list[Clip], host: str, port: int, language: str, hi
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Measure own-word STT hint recall and false insertions.")
+    # Defaults (checked 2026-12-31 offline): mlx-whisper 0.4.3 (matches libs/onmysayso-voice/pyproject.toml
+    # mlx>=0.4.3) and mlx-community/whisper-large-v3-turbo (already used in onmysayso_voice.emphasis) accept
+    # per-request initial_prompt offline on Apple silicon, whereas wyoming-faster-whisper 3.13.0 and Cohere 2
+    # ignore it. Upstream release dates could not be fetched online in this offline environment.
     ap.add_argument("--backend", choices=("mlx-whisper", "wyoming", "generate-only"), default="mlx-whisper")
     ap.add_argument("--model", default="mlx-community/whisper-large-v3-turbo")
     ap.add_argument("--host", default="127.0.0.1")

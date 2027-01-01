@@ -301,14 +301,29 @@ def test_clear_listed_words_and_real_sentences_are_kept(filt):
 def test_careful_transcriber_filters_hints_only_when_recogniser_uses_them(caplog):
     import asyncio
 
-    from onmysayso_voice.transport.careful_stt import CarefulTranscriber
+    from onmysayso_voice.transport.careful_stt import CarefulTranscriber, TranscriptResult
 
     class FakeInner:
         def __init__(self, text: str, hints: tuple[str, ...], *, hints_used: bool | None = None) -> None:
             self._text = text
             self.hints = hints
-            if hints_used is not None:
-                self.hints_used = hints_used
+            self._hints_used = hints_used is True
+
+        async def transcribe(self, _pcm: bytes) -> str:
+            return self._text
+
+        async def transcribe_with_hints(self, _pcm: bytes) -> TranscriptResult:
+            return TranscriptResult(
+                text=self._text,
+                hints_used=self._hints_used,
+                hints=self.hints if self._hints_used else (),
+            )
+
+    class LegacyMutableInner:
+        def __init__(self, text: str, hints: tuple[str, ...]) -> None:
+            self._text = text
+            self.hints = hints
+            self.hints_used = True
 
         async def transcribe(self, _pcm: bytes) -> str:
             return self._text
@@ -330,11 +345,15 @@ def test_careful_transcriber_filters_hints_only_when_recogniser_uses_them(caplog
         ct_pair = CarefulTranscriber(FakeInner("Nori, Bramble.", HINTS, hints_used=True))
         assert await ct_pair.transcribe(quiet) == ""
 
-        # Recogniser that ignores hints (hints_used=False or attribute absent): hint filter does NOT run.
+        # Recogniser that ignores hints (hints_used=False or absent): hint filter does NOT run.
         ct_ignored = CarefulTranscriber(FakeInner(FULL_LIST, HINTS, hints_used=False))
         assert await ct_ignored.transcribe(loud) == FULL_LIST
         ct_unknown = CarefulTranscriber(FakeInner("Nori, Bramble.", HINTS))
         assert await ct_unknown.transcribe(quiet) == "Nori, Bramble."
+
+        # Legacy shared mutable attributes are NEVER consulted after await.
+        ct_legacy = CarefulTranscriber(LegacyMutableInner(FULL_LIST, HINTS))
+        assert await ct_legacy.transcribe(loud) == FULL_LIST
 
         # Clearing inner.hints disables hint-list filtering for subsequent turns.
         inner = FakeInner(FULL_LIST, HINTS, hints_used=True)
@@ -342,6 +361,34 @@ def test_careful_transcriber_filters_hints_only_when_recogniser_uses_them(caplog
         assert await ct_clear.transcribe(loud) == ""
         inner.hints = ()
         assert await ct_clear.transcribe(loud) == FULL_LIST
+
+        # Concurrent interleaving: each request is filtered using its own TranscriptResult.
+        gate_a = asyncio.Event()
+        a_waiting = asyncio.Event()
+
+        class OverlappingInner:
+            def __init__(self) -> None:
+                self._n = 0
+
+            async def transcribe(self, _pcm: bytes) -> str:
+                return FULL_LIST
+
+            async def transcribe_with_hints(self, _pcm: bytes) -> TranscriptResult:
+                self._n += 1
+                if self._n == 1:
+                    a_waiting.set()
+                    await gate_a.wait()
+                    return TranscriptResult(FULL_LIST, hints_used=True, hints=HINTS)
+                return TranscriptResult(FULL_LIST, hints_used=False, hints=())
+
+        ct_overlap = CarefulTranscriber(OverlappingInner())
+        task_a = asyncio.create_task(ct_overlap.transcribe(loud))
+        await a_waiting.wait()
+        res_b = await ct_overlap.transcribe(loud)
+        gate_a.set()
+        res_a = await task_a
+        assert res_a == ""
+        assert res_b == FULL_LIST
 
     with caplog.at_level("INFO"):
         asyncio.run(run())

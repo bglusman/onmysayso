@@ -50,7 +50,13 @@ def serves(cfg: Config, room: str) -> bool:
 
 
 def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = None) -> AgentSession:
-    """Turn detection is VAD with barge-in. Hook a custom detector (DuplexJev) in with turn_detection="manual"."""
+    """Turn detection is VAD with barge-in. Hook a custom detector (DuplexJev) in with turn_detection="manual".
+
+    This path uses ``AgentSession`` against the OpenAI-compatible shim endpoint (no core-py ``hello``/``hello.ok``
+    handshake), so policy-gated ``stt_hints`` are not applied here. Use ``engine = "core"`` with ``brain = "core"``
+    for core-managed word hints.
+    """
+    log.info("livekit session path: core stt_hints off (uses AgentSession/shim without core-py handshake)")
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).streaming(vad)
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
@@ -148,6 +154,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
                          barge_pause=cfg.barge_in_pause,
                          on_event=lambda event, detail: brain.set_stream_duck(detail == "start") if event == "hearing" else None)
+    log.info("livekit core path with brain='shim': core stt_hints off (no core-py handshake)")
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,

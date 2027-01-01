@@ -284,3 +284,26 @@ def on_house_network(url: str) -> bool:
     if all(_NUMERIC_LABEL.fullmatch(x) for x in labels):
         return False
     return host == "localhost" or host.endswith(".local") or len(labels) == 1
+
+
+def host_on_house_network(host: str) -> bool:
+    """Whether a bare hostname or IP literal (including IPv6, bracketed or not) is on the house network."""
+    raw = host.strip()
+    if not raw or not raw.isascii() or re.search(r"[\s\x00-\x1f/\\?#@]", raw):
+        return False
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            return False
+        inner = raw[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        return on_house_network(f"http://[{inner}]")
+    if ":" in raw:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError:
+            return False
+        return on_house_network(f"http://[{raw}]")
+    return on_house_network(f"http://{raw}")

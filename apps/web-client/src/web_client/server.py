@@ -163,6 +163,42 @@ class AudioTurn:
     speaker: m.TurnSpeaker | None = None
 
 
+def _fit_hello_ok(msg: m.HelloOk, max_frame_bytes: int) -> m.HelloOk:
+    """Trim ``stt_terms`` then ``stt_names`` so the encoded ``hello.ok`` never exceeds ``max_frame_bytes``."""
+    if len(m.encode(msg).encode("utf-8")) <= max_frame_bytes:
+        return msg
+    names = list(msg.stt_names or ())
+    terms = list(msg.stt_terms or ())
+
+    def _build(n_len: int, t_len: int) -> m.HelloOk:
+        return m.HelloOk(
+            protocol=msg.protocol, session=msg.session, mode=msg.mode, guest=msg.guest, child=msg.child,
+            user=msg.user, limits=msg.limits, features=msg.features, version=msg.version,
+            stt_names=names[:n_len] or None, stt_terms=terms[:t_len] or None,
+        )
+
+    def _fits(n_len: int, t_len: int) -> bool:
+        return len(m.encode(_build(n_len, t_len)).encode("utf-8")) <= max_frame_bytes
+
+    if _fits(len(names), 0):
+        lo, hi = 0, len(terms)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _fits(len(names), mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return _build(len(names), lo)
+    lo, hi = 0, len(names)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _fits(mid, 0):
+            lo = mid
+        else:
+            hi = mid - 1
+    return _build(lo, 0)
+
+
 WATCH_EVERY_S = 5.0
 
 
@@ -271,7 +307,8 @@ class Connection:
             hints_fn(dev.device_id, room=self.room, stt_host=hello.stt_host)
             if callable(hints_fn) else ([], [])
         )
-        await self.send_msg(m.HelloOk(
+        frame_limit = min(int(self.cfg.limits["max_text_frame_bytes"]), int(m.LIMITS["max_text_frame_bytes"]))
+        hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
             features=["speaker_attestation", "voice_session", "smoke_check",
@@ -282,7 +319,8 @@ class Connection:
             if dev.gateway else None,
             version=self.cfg.version,
             stt_names=stt_names or None,
-            stt_terms=stt_terms or None))
+            stt_terms=stt_terms or None), frame_limit)
+        await self.send_msg(hello_ok)
         if self.cfg.brain is not None:
             self._brain_connected = True
             if hasattr(self.cfg.brain, "on_connect"):

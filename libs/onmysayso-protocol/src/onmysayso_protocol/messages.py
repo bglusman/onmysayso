@@ -7,6 +7,7 @@ fields, so adding an optional field never breaks an older peer. Secrets: ``Hello
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -208,15 +209,34 @@ def _features(v: Any) -> list[str]:
 
 def _stt_host(v: Any) -> str:
     if (not isinstance(v, str) or not 1 <= len(v) <= 253 or not v.isascii()
-            or not re.fullmatch(r"[A-Za-z0-9._:-]+", v)):
+            or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", v)):
         raise _bad("stt_host", "expected an ASCII hostname or IP address")
+    if "[" in v or "]" in v:
+        if not (v.startswith("[") and v.endswith("]")):
+            raise _bad("stt_host", "expected an ASCII hostname or IP address")
+        try:
+            ipaddress.IPv6Address(v[1:-1])
+        except ValueError:
+            raise _bad("stt_host", "expected a valid IPv6 literal inside brackets") from None
+    elif ":" in v:
+        try:
+            ipaddress.IPv6Address(v)
+        except ValueError:
+            raise _bad("stt_host", "expected a hostname or IP address without a port") from None
     return v
 
 
 def _hints_list(field_name: str) -> Check:
+    max_bytes = int(LIMITS["max_text_frame_bytes"])
+
     def check(v: Any) -> list[str]:
         if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and x.isprintable() for x in v):
             raise _bad(field_name, "expected a list of printable non-empty strings")
+        total = 0
+        for item in v:
+            total += len(item.encode("utf-8"))
+            if total > max_bytes:
+                raise _bad(field_name, f"exceeds {max_bytes} bytes")
         return list(v)
     return check
 

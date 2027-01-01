@@ -106,8 +106,8 @@ from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe
 from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, offer_tier, overlap_report
 from household.skill_router import (
     ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_pending_offers, run_routed_skill)
-from onmysayso_client.settings import on_house_network
-from onmysayso_voice.stt_hints import clean_words
+from onmysayso_client.settings import host_on_house_network
+from onmysayso_voice.stt_hints import bound_words
 from onmysayso_voice.transport.reply_budget import is_continue, last_question, plain_question
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
@@ -2225,7 +2225,11 @@ class HouseholdBrain:
         """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
 
         ``private_room`` comes strictly from the core's device records (never a client claim).
+        When the device record configures ``stt_host``, the core uses that address instead of the client-reported one
+        (so a satellite known to use a hosted recogniser cannot obtain hints by reporting a local host).
+        Otherwise ``stt_host`` comes from the household's own authenticated satellite, which also sends the audio.
         When ``stt_host`` is absent, ``on_house_network`` is False so the built-in rule sends nothing.
+        Returned lists are bounded by ``cfg.stt_hints`` (names take priority over terms).
         Hints are never read aloud, never logged, and never affect identity or authority.
         """
         rec = self._records.get(device_id)
@@ -2248,8 +2252,9 @@ class HouseholdBrain:
                 guest_device = all(spec.ceiling == "guest" for spec in rec.attested_accounts.values())
                 account_is_unknown = False
         person_words = self._people[person].words if private_room and person and person in self._people else ()
-        host = stt_host.strip() if isinstance(stt_host, str) else ""
-        local = bool(host) and on_house_network(f"http://{host}")
+        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None) else stt_host
+        host = effective_host.strip() if isinstance(effective_host, str) else ""
+        local = bool(host) and host_on_house_network(host)
         outcome = unwrap_decision(self._policy.decide(
             "stt_hints",
             SttHintsFacts(
@@ -2286,7 +2291,15 @@ class HouseholdBrain:
             terms.extend(self._household_words)
         if outcome.send_private and person_words:
             terms.extend(person_words)
-        return list(clean_words(names)), list(clean_words(terms))
+        hint_lim = self._cfg.stt_hints
+        kept_names = bound_words(names, max_count=hint_lim.max_count, max_bytes=hint_lim.max_bytes)
+        used_bytes = sum(len(w.encode("utf-8")) for w in kept_names)
+        kept_terms = bound_words(
+            terms,
+            max_count=max(0, hint_lim.max_count - len(kept_names)),
+            max_bytes=max(0, hint_lim.max_bytes - used_bytes),
+        )
+        return list(kept_names), list(kept_terms)
 
     def _init_zones(
         self, mem_cfg: MemoryConfig

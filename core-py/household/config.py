@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import enum
+import ipaddress
 import json
 import logging
 import math
@@ -198,6 +199,55 @@ class GatewayConfig:
                 raise ValueError("gateway requires 0 <= demote_hard_below < demote_below <= 1")
 
 
+DEFAULT_STT_HINT_MAX_COUNT = 128
+DEFAULT_STT_HINT_MAX_BYTES = 2048
+
+
+@dataclass(frozen=True)
+class SttHintsConfig:
+    """Configured bounds on recognition-hint lists returned in ``hello.ok``."""
+
+    max_count: int = DEFAULT_STT_HINT_MAX_COUNT
+    max_bytes: int = DEFAULT_STT_HINT_MAX_BYTES
+
+
+def _parse_stt_host(raw: Any, *, dev_id: str) -> str | None:
+    if raw is None:
+        return None
+    if (not isinstance(raw, str) or not 1 <= len(raw) <= 253 or not raw.isascii()
+            or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", raw)):
+        raise ValueError(f"device {dev_id!r}: stt_host must be an ASCII hostname or IP address")
+    if "[" in raw or "]" in raw:
+        if not (raw.startswith("[") and raw.endswith("]")):
+            raise ValueError(f"device {dev_id!r}: stt_host must be an ASCII hostname or IP address")
+        try:
+            ipaddress.IPv6Address(raw[1:-1])
+        except ValueError as exc:
+            raise ValueError(f"device {dev_id!r}: stt_host must be a valid IPv6 literal inside brackets") from exc
+    elif ":" in raw:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError as exc:
+            raise ValueError(f"device {dev_id!r}: stt_host must not include a port") from exc
+    return raw
+
+
+def _parse_stt_hints(raw: Any) -> SttHintsConfig:
+    if raw is None:
+        return SttHintsConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("stt_hints must be an object with optional max_count and max_bytes")
+    if extra := set(raw) - {"max_count", "max_bytes"}:
+        raise ValueError(f"unknown stt_hints key(s): {sorted(extra)}")
+    max_count = raw.get("max_count", DEFAULT_STT_HINT_MAX_COUNT)
+    max_bytes = raw.get("max_bytes", DEFAULT_STT_HINT_MAX_BYTES)
+    if type(max_count) is not int or max_count < 0:
+        raise ValueError("stt_hints.max_count must be a non-negative integer")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("stt_hints.max_bytes must be a non-negative integer")
+    return SttHintsConfig(max_count=max_count, max_bytes=max_bytes)
+
+
 @dataclass(frozen=True)
 class DeviceRecord:
     """One paired device entry from the household config."""
@@ -210,6 +260,7 @@ class DeviceRecord:
     gateway: bool = False
     attested_accounts: Mapping[str, AttestedAccount] = field(default_factory=dict)
     place: str = DEFAULT_PLACE
+    stt_host: str | None = None  # optional configured STT host; overrides client-reported hello.stt_host
 
     def __post_init__(self) -> None:
         if not self.device_id:
@@ -962,6 +1013,7 @@ class HouseholdConfig:
     language: str | None = "English"  # the language of every reply; None = answer in the language of the question
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     words: tuple[str, ...] = ()  # household recognition-hint words (never read aloud, never authority)
+    stt_hints: SttHintsConfig = field(default_factory=SttHintsConfig)
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
@@ -1208,7 +1260,7 @@ def _parse_mcp_users(raw: Any, *, name: str, known: set[str]) -> Users:
     return Users(Who.NAMED, frozenset(raw))
 
 
-_DEVICE_KEYS = frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place"})
+_DEVICE_KEYS = frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place", "stt_host"})
 
 
 def _parse_mcp_server(raw: Any, *, known: set[str], environ: Mapping[str, str], places: Mapping[str, PlaceConfig]) -> McpServerConfig:
@@ -1473,6 +1525,7 @@ def parse_config(
             gateway=is_gateway,
             attested_accounts=attested,
             place=place_name,
+            stt_host=_parse_stt_host(entry.get("stt_host"), dev_id=dev_id),
         ))
 
     if has_places:
@@ -1483,6 +1536,7 @@ def parse_config(
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
     words = _parse_words(raw.get("words"), name="words")
+    stt_hints = _parse_stt_hints(raw.get("stt_hints"))
     mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
@@ -1533,6 +1587,7 @@ def parse_config(
         language=language,
         people=people,
         words=words,
+        stt_hints=stt_hints,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,

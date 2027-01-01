@@ -33,35 +33,69 @@ log = logging.getLogger("mlx_stt_server")
 DEFAULT_MODEL = "mlx-community/cohere-transcribe-2.0-8bit"
 RATE = 16000
 MAX_SECONDS = 120  # a client that never stops sending must not fill the memory
+DEFAULT_MAX_HINTS = 128
+DEFAULT_MAX_HINT_BYTES = 2048  # aggregate UTF-8 bytes of hint strings accepted from one Transcribe event
 
 Transcribe = Callable[[NDArray[np.float32], tuple[str, ...]], str]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 _SPACE = re.compile(r"\s+")
+_PROMPT_PART = re.compile(r"[^,]+")
 
 
-def _clean_hints(words: Iterable[Any]) -> tuple[str, ...]:
+def _clean_hints(
+    words: Iterable[Any],
+    *,
+    max_hints: int = DEFAULT_MAX_HINTS,
+    max_hint_bytes: int = DEFAULT_MAX_HINT_BYTES,
+) -> tuple[str, ...]:
+    if max_hints < 0 or max_hint_bytes < 0:
+        raise ValueError("max_hints and max_hint_bytes must be non-negative")
+    if max_hints == 0 or max_hint_bytes == 0:
+        return ()
     seen: set[str] = set()
     out: list[str] = []
+    total_bytes = 0
     for raw in words:
+        if len(out) >= max_hints:
+            break
         if not isinstance(raw, str):
             continue
         word = _SPACE.sub(" ", _CONTROL.sub(" ", raw)).strip()
         if not word or (key := word.casefold()) in seen:
             continue
+        size = len(word.encode("utf-8"))
+        if total_bytes + size > max_hint_bytes:
+            continue
         seen.add(key)
         out.append(word)
+        total_bytes += size
     return tuple(out)
 
 
-def extract_hints(event: TranscribeEvent) -> tuple[str, ...]:
-    """Pull hint words from a Wyoming ``Transcribe`` event (names first, then terms, else ``context.initial_prompt``)."""
-    direct = _clean_hints([*(event.transcript_names or ()), *(event.transcript_terms or ())])
+def extract_hints(
+    event: TranscribeEvent,
+    *,
+    max_hints: int = DEFAULT_MAX_HINTS,
+    max_hint_bytes: int = DEFAULT_MAX_HINT_BYTES,
+) -> tuple[str, ...]:
+    """Pull bounded hint words from a Wyoming ``Transcribe`` event (names first, then terms, else ``context.initial_prompt``)."""
+    direct = _clean_hints(
+        [*(event.transcript_names or ()), *(event.transcript_terms or ())],
+        max_hints=max_hints,
+        max_hint_bytes=max_hint_bytes,
+    )
     if direct:
         return direct
     raw_prompt = (event.context or {}).get("initial_prompt")
     if isinstance(raw_prompt, str):
-        return _clean_hints(part.rstrip(".") for part in raw_prompt.split(","))
+        limit = max(max_hint_bytes * 4, 4096) if max_hint_bytes > 0 else 0
+        bounded_prompt = raw_prompt[:limit]
+        return _clean_hints(
+            (m.group(0).rstrip(".") for m in _PROMPT_PART.finditer(bounded_prompt)),
+            max_hints=max_hints,
+            max_hint_bytes=max_hint_bytes,
+        )
     return ()
 
 
@@ -127,9 +161,18 @@ def build_info(model: str, language: str) -> Info:
 
 
 class SttHandler(AsyncEventHandler):
-    def __init__(self, recognizer: Recognizer, info: Info, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        recognizer: Recognizer,
+        info: Info,
+        *args: Any,
+        max_hints: int = DEFAULT_MAX_HINTS,
+        max_hint_bytes: int = DEFAULT_MAX_HINT_BYTES,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.recognizer, self.info = recognizer, info
+        self.max_hints, self.max_hint_bytes = max_hints, max_hint_bytes
         self._reset()
 
     def _reset(self) -> None:
@@ -143,7 +186,11 @@ class SttHandler(AsyncEventHandler):
             await self.write_event(self.info.event())
         elif TranscribeEvent.is_type(event.type):
             # Hints are taken for this utterance only; the client still cannot change the server's language.
-            self.hints = extract_hints(TranscribeEvent.from_event(event))
+            self.hints = extract_hints(
+                TranscribeEvent.from_event(event),
+                max_hints=getattr(self, "max_hints", DEFAULT_MAX_HINTS),
+                max_hint_bytes=getattr(self, "max_hint_bytes", DEFAULT_MAX_HINT_BYTES),
+            )
         elif AudioStart.is_type(event.type):
             hints = self.hints
             self._reset()
@@ -179,19 +226,33 @@ class SttHandler(AsyncEventHandler):
         return True
 
 
+def _nonneg_int(raw: str) -> int:
+    value = int(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return value
+
+
 def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--uri", default="tcp://127.0.0.1:10300", help="where to listen; there is no password, so name one address")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face name or local folder (default: %(default)s)")
     ap.add_argument("--language", default="en", help='as the model wants it: "en" for Cohere, "English" for Qwen3-ASR')
+    ap.add_argument("--max-hints", type=_nonneg_int, default=DEFAULT_MAX_HINTS,
+                    help="maximum hint words accepted per request (0 disables hints; default: %(default)s)")
+    ap.add_argument("--max-hint-bytes", type=_nonneg_int, default=DEFAULT_MAX_HINT_BYTES,
+                    help="maximum aggregate UTF-8 bytes of hint words per request (0 disables hints; default: %(default)s)")
     return ap.parse_args(argv)
 
 
 async def serve(a: argparse.Namespace, load: Callable[[str, str], Transcribe] = load_mlx) -> None:
     recognizer = Recognizer(partial(load, a.model, a.language))
     await recognizer.transcribe(bytes(RATE * 2))  # load and compile before the first person speaks; a wrong model ends the start
-    log.info("serving %s (%s) on %s", a.model, a.language, a.uri)
-    await AsyncServer.from_uri(a.uri).run(partial(SttHandler, recognizer, build_info(a.model, a.language)))
+    log.info("serving %s (%s) on %s (max_hints=%d, max_hint_bytes=%d)", a.model, a.language, a.uri, a.max_hints, a.max_hint_bytes)
+    await AsyncServer.from_uri(a.uri).run(
+        partial(SttHandler, recognizer, build_info(a.model, a.language),
+                max_hints=a.max_hints, max_hint_bytes=a.max_hint_bytes)
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

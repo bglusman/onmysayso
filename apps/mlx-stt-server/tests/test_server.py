@@ -299,3 +299,42 @@ def test_handler_reports_hints_used_only_when_model_takes_hints() -> None:
     assert asyncio.run(go(True, ("Pumpernickel",))) == {"hints_used": True}
     assert asyncio.run(go(True, ())) is None
     assert asyncio.run(go(False, ("Pumpernickel",))) is None
+
+
+def test_extract_hints_bounds_count_and_aggregate_bytes() -> None:
+    many = [f"word{i:03d}" for i in range(300)]
+    ev_many = Transcribe(language="en", transcript_names=many)
+    got_many = srv.extract_hints(ev_many, max_hints=5, max_hint_bytes=200)
+    assert got_many == ("word000", "word001", "word002", "word003", "word004")
+
+    # Just under vs at vs over aggregate UTF-8 byte limit; oversized single word is skipped.
+    ev_bytes = Transcribe(language="en", transcript_terms=["x" * 50, "Alpha", "Beta", "Gamma"])
+    assert srv.extract_hints(ev_bytes, max_hints=10, max_hint_bytes=9) == ("Alpha", "Beta")
+    assert srv.extract_hints(ev_bytes, max_hints=10, max_hint_bytes=14) == ("Alpha", "Beta", "Gamma")
+
+    # Huge initial_prompt is bounded without retaining all items.
+    huge_prompt = ", ".join(f"item{i:04d}" for i in range(2000)) + "."
+    got_prompt = srv.extract_hints(Transcribe(language="en", context={"initial_prompt": huge_prompt}),
+                                   max_hints=4, max_hint_bytes=200)
+    assert got_prompt == ("item0000", "item0001", "item0002", "item0003")
+
+    # Zero disables hints; negative CLI flags rejected.
+    assert srv.extract_hints(ev_many, max_hints=0, max_hint_bytes=100) == ()
+    assert srv.extract_hints(ev_many, max_hints=10, max_hint_bytes=0) == ()
+    with pytest.raises(SystemExit):
+        srv.parse(["--max-hints", "-1"])
+    with pytest.raises(SystemExit):
+        srv.parse(["--max-hint-bytes", "-1"])
+
+    # SttHandler honours configured limits.
+    async def run_handler() -> tuple[str, ...]:
+        handler = object.__new__(srv.SttHandler)
+        handler.recognizer = type("R", (), {"uses_hints": True})()  # type: ignore[assignment]
+        handler.info = srv.build_info("m", "en")
+        handler.max_hints = 2
+        handler.max_hint_bytes = 20
+        handler._reset()
+        await handler.handle_event(ev_many.event())
+        return handler.hints
+
+    assert asyncio.run(run_handler()) == ("word000", "word001")

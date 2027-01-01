@@ -12,7 +12,8 @@ import contextlib
 from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Any
 
-from onmysayso_voice.stt_hints import clean_words, hint_prompt
+from onmysayso_voice.stt_hints import bound_words, clean_words, hint_prompt
+from onmysayso_voice.transport.careful_stt import TranscriptResult
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.client import AsyncTcpClient
@@ -21,6 +22,8 @@ from wyoming.tts import Synthesize, SynthesizeVoice
 
 WIRE_RATE, WIRE_WIDTH, WIRE_CHANNELS = 16000, 2, 1  # what Wyoming Whisper expects
 CHUNK_SAMPLES = 1600  # 100 ms
+DEFAULT_MAX_HINTS = 128
+DEFAULT_MAX_HINT_BYTES = 2048
 
 
 class WyomingError(ConnectionError):
@@ -34,42 +37,55 @@ class WyomingError(ConnectionError):
 class WyomingTranscriber:
     def __init__(self, host: str, port: int, *, language: str = "en", timeout: float = 30.0,
                  names: Sequence[str] = (), terms: Sequence[str] = (),
+                 max_hints: int = DEFAULT_MAX_HINTS, max_hint_bytes: int = DEFAULT_MAX_HINT_BYTES,
                  client_factory: Callable[[str, int], Any] = AsyncTcpClient) -> None:
+        if max_hints < 0 or max_hint_bytes < 0:
+            raise ValueError("max_hints and max_hint_bytes must be non-negative")
         self._host, self._port, self._language, self._timeout = host, port, language, timeout
+        self._max_hints, self._max_hint_bytes = max_hints, max_hint_bytes
         self._client_factory = client_factory
         self._names: tuple[str, ...] = clean_words(names)
         self._terms: tuple[str, ...] = clean_words(terms)
-        self._hints_used: bool = False
 
     def set_hints(self, names: Sequence[str] = (), terms: Sequence[str] = ()) -> None:
         """Replace recognition bias hints (names take priority over terms). Never logged."""
         self._names = clean_words(names)
         self._terms = clean_words(terms)
-        self._hints_used = False
+
+    def _bound_pair(self, names: tuple[str, ...], terms: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        kept_names = bound_words(names, max_count=self._max_hints, max_bytes=self._max_hint_bytes)
+        used_bytes = sum(len(w.encode("utf-8")) for w in kept_names)
+        seen = {w.casefold() for w in kept_names}
+        kept_terms = bound_words(
+            (t for t in terms if t.casefold() not in seen),
+            max_count=max(0, self._max_hints - len(kept_names)),
+            max_bytes=max(0, self._max_hint_bytes - used_bytes),
+        )
+        return kept_names, kept_terms
 
     @property
     def hints(self) -> tuple[str, ...]:
-        """Current recognition bias hints (names then terms). Never logged."""
-        return clean_words((*self._names, *self._terms))
-
-    @property
-    def hints_used(self) -> bool:
-        """Whether the recogniser confirmed applying hints on the last transcript."""
-        return self._hints_used
+        """Current bounded recognition bias hints (names then terms). Never logged."""
+        names, terms = self._bound_pair(self._names, self._terms)
+        return (*names, *terms)
 
     async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         """16 kHz mono 16-bit PCM -> text, bounded by the timeout."""
-        self._hints_used = False
+        return (await self.transcribe_with_hints(pcm, language)).text
+
+    async def transcribe_with_hints(self, pcm: bytes, language: str | None = None) -> TranscriptResult:
+        """16 kHz mono 16-bit PCM -> ``TranscriptResult`` carrying this request's own hint state."""
         try:
             return await asyncio.wait_for(self._transcribe(pcm, language or self._language), timeout=self._timeout)
         except (OSError, asyncio.TimeoutError, EOFError) as e:
             raise WyomingError(f"Wyoming STT {self._host}:{self._port} failed: {type(e).__name__}") from e
 
-    async def _transcribe(self, pcm: bytes, language: str) -> str:
-        names, terms = self._names, self._terms
-        sent_hints = bool(names or terms)
+    async def _transcribe(self, pcm: bytes, language: str) -> TranscriptResult:
+        names, terms = self._bound_pair(self._names, self._terms)
+        sent = (*names, *terms)
+        sent_hints = bool(sent)
         if sent_hints:
-            prompt = hint_prompt((*names, *terms))
+            prompt = hint_prompt(sent)
             event = Transcribe(
                 language=language,
                 transcript_names=list(names) or None,
@@ -90,10 +106,10 @@ class WyomingTranscriber:
             while (event := await client.read_event()) is not None:
                 if Transcript.is_type(event.type):
                     tr = Transcript.from_event(event)
-                    self._hints_used = bool(
+                    used = bool(
                         sent_hints and isinstance(tr.context, dict) and tr.context.get("hints_used") is True
                     )
-                    return tr.text.strip()
+                    return TranscriptResult(text=tr.text.strip(), hints_used=used, hints=sent if used else ())
         raise EOFError("server closed before sending a transcript")
 
 
