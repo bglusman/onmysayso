@@ -257,7 +257,7 @@ def test_workflows_keep_security_invariants_and_closing_check() -> None:
     jobs = ci["jobs"]
     n_parts = int(ci["env"]["PYTEST_PARTS"])
     expected_pytest = [f"pytest-{i}" for i in range(1, n_parts + 1)]
-    expected_needs = {"checks", "pytest-count", *expected_pytest, "core", "rest", "admin-browser", "flaky"}
+    expected_needs = {"checks", "pytest-count", *expected_pytest, "core", "rest", "admin-browser", "flaky", "livekit-image"}
 
     # Closing job named exactly `check`, never skipped, push-to-main guard permission scoped to it.
     closing = jobs["check"]
@@ -274,10 +274,11 @@ def test_workflows_keep_security_invariants_and_closing_check() -> None:
     # Executing that exact closing step fails when any single part is skipped or cancelled.
     env_ok = {**os.environ, **{k: "success" for k in needs_step["env"]}}
     assert subprocess.run(["bash", "-euo", "pipefail", "-c", needs_step["run"]], cwd=ROOT, env=env_ok, capture_output=True, text=True).returncode == 0
-    for bad_state in ("skipped", "cancelled", "failure"):
-        env_bad = {**env_ok, "R_pytest_3": bad_state}
-        res = subprocess.run(["bash", "-euo", "pipefail", "-c", needs_step["run"]], cwd=ROOT, env=env_bad, capture_output=True, text=True)
-        assert res.returncode != 0, f"closing check accepted {bad_state}"
+    for key in ("R_pytest_3", "R_livekit_image"):
+        for bad_state in ("skipped", "cancelled", "failure"):
+            env_bad = {**env_ok, key: bad_state}
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", needs_step["run"]], cwd=ROOT, env=env_bad, capture_output=True, text=True)
+            assert res.returncode != 0, f"closing check accepted {key}={bad_state}"
 
     # Count step wires full + every shard output.
     count_step = next(s for s in closing["steps"] if s.get("name") == "Every collected pytest test ran")

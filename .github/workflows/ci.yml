@@ -243,7 +243,7 @@ jobs:
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky, livekit-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -270,6 +270,7 @@ jobs:
           R_rest: ${{ needs.rest.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
           R_flaky: ${{ needs.flaky.result }}
+          R_livekit_image: ${{ needs.livekit-image.result }}
         run: |
           python3 -c '
           import json, os, subprocess, sys
@@ -371,7 +372,7 @@ jobs:
           if [ "$EVENT" != pull_request ]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
-            changed=$(git diff --no-ext-diff --name-only "$RANGE")
+            changed=$(git diff --no-ext-diff --no-renames --name-only "$RANGE")
             if grep -E '^(deploy/livekit/Dockerfile|pyproject\.toml|uv\.lock|scripts/uv-pin\.env|\.github/workflows/ci\.yml)$|^(libs|apps/livekit-agent|apps/ha-voice-shim)/' <<<"$changed" >/dev/null; then
               echo "build=true" >> "$GITHUB_OUTPUT"
             else
