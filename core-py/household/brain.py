@@ -3271,7 +3271,11 @@ class HouseholdBrain:
         # Whatever is said now, and by whom, that question is over. It is answered from where it was asked: the same person, zone and rights.
         asked_before, state.asked_to_forget = state.asked_to_forget, None
         raw_turn_source = turn_source
-        _mark_owners = frozenset(p for p in (agent_user, decision.person) if p)
+        _mark_owners = (
+            frozenset({agent_user})
+            if is_voice_newcomer_account(agent_user) is not None
+            else frozenset(p for p in (agent_user, decision.person) if p)
+        )
         forgetting = ForgetRequest(
             asked_before[1] if asked_before is not None and asked_before[0] == history_key else None,
             find_extra=(
@@ -3442,9 +3446,16 @@ class HouseholdBrain:
             skill_router=self._skill_router,
             form_store=self._form_store,
             form_handons=self._form_handons,
-            form_key=FormKey(device.device_id, decision.person or acct or f"~unknown:{state.session_id}"),
+            form_key=FormKey(
+                device.device_id,
+                agent_user if is_voice_newcomer_account(agent_user) is not None else (decision.person or acct or f"~unknown:{state.session_id}"),
+            ),
             offer_store=self._offer_store,
-            offer_key=OfferKey(device.device_id, decision.person or acct or f"~unknown:{state.session_id}", offer_tier(decision)),
+            offer_key=OfferKey(
+                device.device_id,
+                agent_user if is_voice_newcomer_account(agent_user) is not None else (decision.person or acct or f"~unknown:{state.session_id}"),
+                offer_tier(decision),
+            ),
             skill_order=self._cfg.decisions.skill_order,
             skill_words=self._cfg.decisions.skill_words,
             offer_timeout_s=self._cfg.decisions.offer_timeout_s,
@@ -3739,7 +3750,7 @@ class HouseholdBrain:
                     if history_key is not None and key.slot == history_key.slot:
                         past.drop(forgetting.gone)
                 self._marked_moments.delete_matching(
-                    {p for p in (agent_user, decision.person) if p},
+                    _mark_owners,
                     forgetting.gone,
                 )
             if outcome != "complete" and mic_key is not None:

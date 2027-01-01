@@ -456,9 +456,16 @@ def test_core_gateway_never_grants_high_harm_and_blocks_collisions() -> None:
     assert ev is not None and ev.state == "identified"
     view = reg.view_for("voice-robin-a1b2c3d4")
     assert view.person == "robin"
-    assert view.ceiling == "adult"
+    # Without a core-side introduction record, dynamic newcomer slots stay restricted ("unknown").
+    assert view.ceiling == "unknown"
     assert (view.caps & HIGH_HARM) == Cap.NONE
-    assert view.caps == (PROFILES["adult"] & ~HIGH_HARM)
+    assert view.caps == PROFILES["unknown"]
+
+    # Configured capability grant restricts dynamic newcomer slots before masking HIGH_HARM.
+    cfg_restricted = GatewayConfig(attested_adult_caps=("LOCAL_ANSWER",), allow_voice_newcomers=True)
+    reg_restricted = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg_restricted)
+    assert reg_restricted.identify("voice-robin-a1b2c3d4", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
+    assert reg_restricted.view_for("voice-robin-a1b2c3d4").caps == Cap.LOCAL_ANSWER
 
     # Collision with existing person or device is refused.
     assert reg.identify("voice-maya-a1b2c3d4", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
@@ -468,11 +475,11 @@ def test_core_gateway_never_grants_high_harm_and_blocks_collisions() -> None:
     reg_off = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg_off)
     assert reg_off.identify("voice-robin-a1b2c3d4", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
 
-    # Default kind configured as "child" caps gateway ceiling to child.
+    # Default kind configured as "child" also keeps dynamic slots restricted ("unknown").
     cfg_child = GatewayConfig(voice_newcomer_default_kind="child")
     reg_child = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg_child)
     assert reg_child.identify("voice-robin-a1b2c3d4", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
-    assert reg_child.view_for("voice-robin-a1b2c3d4").ceiling == "child"
+    assert reg_child.view_for("voice-robin-a1b2c3d4").ceiling == "unknown"
 
     # Bounded dynamic slots per connection (just under and at limit).
     reg_cap = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg)
@@ -937,7 +944,8 @@ def test_p1_2_core_speaker_forget_and_memory_isolation(tmp_path: Path) -> None:
         assert m.parse_client(m.encode(m.SpeakerRemove(acct1))) == m.SpeakerRemove(acct1)
         assert m.parse_server(m.encode(m.SpeakerRemoved(acct1, True, "removed"))) == m.SpeakerRemoved(acct1, True, "removed")
 
-        # When voice_newcomers_can_manage is True, an identified voice-introduced adult MAY remove another newcomer.
+        # Even when voice_newcomers_can_manage is True, an unattributed voice-introduced account stays restricted
+        # ("unknown") on the core and cannot remove another newcomer by account name alone.
         raw_allow = {**raw, "state_dir": str(tmp_path / "state-allow"), "gateway": {"allow_voice_newcomers": True, "voice_newcomers_can_manage": True}}
         core_allow = HouseholdBrain(parse_config(raw_allow))
         sent_allow: list[Any] = []
@@ -954,7 +962,7 @@ def test_p1_2_core_speaker_forget_and_memory_isolation(tmp_path: Path) -> None:
         ca = _ConnAllow()
         await core_allow.on_speaker_message(dev, ca, m.SpeakerIdentify(account=acct2, method="voice", score=0.9))
         await core_allow.on_speaker_message(dev, ca, m.SpeakerRemove(account=acct1))
-        assert sent_allow[-1] == m.SpeakerRemoved(account=acct1, removed=True, reason="no_memories")
+        assert sent_allow[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
 
         # Zones / unsupported store reports removed=False, unsupported_store and leaves slot intact.
         core._zone_registry = object()  # type: ignore[assignment]
@@ -1618,6 +1626,16 @@ def test_round4_memory_stored_under_account_not_name(tmp_path: Path) -> None:
         try:
             await core.on_connect(dev, conn)
             await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct, method="voice", score=0.9))
+            # Unattributed voice-newcomer account stays restricted and cannot write memory.
+            st = core._conn_state(dev, conn)
+            assert st.gateway is not None and st.gateway.view_for(acct).ceiling == "unknown"
+            # When a slot is attributed as adult (simulated directly, never via name-alone identify),
+            # memories are stored under the unique account id, never the plain name.
+            from household.gateway import SpeakerSlot
+
+            slot = SpeakerSlot(acct, person="robin", ceiling="adult", caps=PROFILES["adult"] & ~HIGH_HARM)
+            slot.identify(score=0.9, method="voice")
+            st.gateway._slots[acct] = slot
             sp = m.TurnSpeaker(account=acct, voice=m.SpeakerVoice(how="voice", alike=True))
             await core.on_turn_start(dev, conn, "t1", sp)
             out = [chunk async for chunk in core.reply(
@@ -1729,6 +1747,13 @@ def test_round4_marked_moment_saved_under_account_not_name(tmp_path: Path) -> No
         try:
             await core.on_connect(dev, conn)
             await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct, method="voice", score=0.9))
+            st = core._conn_state(dev, conn)
+            assert st.gateway is not None and st.gateway.view_for(acct).ceiling == "unknown"
+            from household.gateway import SpeakerSlot
+
+            slot = SpeakerSlot(acct, person="robin", ceiling="adult", caps=PROFILES["adult"] & ~HIGH_HARM)
+            slot.identify(score=0.9, method="voice")
+            st.gateway._slots[acct] = slot
             await core.on_turn_start(dev, conn, "t1", sp)
             async for _ in core.reply(conn=conn, device=dev, turn_id="t1", text="What is the weather?", mode="normal", guest=False, child=False, speaker=sp, turn_source="wake", playing=False):
                 pass
@@ -1866,3 +1891,228 @@ def test_an_unreadable_list_is_kept_aside_not_overwritten(tmp_path: Path) -> Non
     assert record_pending_clear(profiles, "voice-sam-00000000")
     assert load_pending_clear(profiles) == {"voice-sam-00000000": "pending"}
     assert (tmp_path / "voices.npz.to-clear.json.unreadable").read_text(encoding="utf-8") == '{"voice-robin-0'
+
+
+# ================================================================================================
+# Review-meet5 regression tests
+# ================================================================================================
+
+
+def test_review_gateway_refuses_configured_voice_newcomer_namespace(tmp_path: Path) -> None:
+    # Config rejects an attested_accounts key in the reserved voice-<name>-<8hex> namespace.
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {
+                "voice-robin-a1b2c3d4": {"person": "Alex", "ceiling": "adult", "caps": "all"},
+            },
+        }],
+    }
+    with pytest.raises(ValueError, match="reserved voice-newcomer format"):
+        parse_config(raw)
+
+    # Even if GatewayRegistry is built directly bypassing parse_config, a colliding configured account is refused.
+    reg = GatewayRegistry(
+        {"voice-robin-a1b2c3d4": AttestedAccount(person="Alex", ceiling="adult", caps="all")},
+        GatewayConfig(allow_voice_newcomers=True, attested_adult_caps="all"),
+    )
+    ev = reg.identify("voice-robin-a1b2c3d4", score=0.95, method="voice")
+    assert ev is not None and ev.reason == "identify_refused"
+    assert reg._try_register_voice_newcomer("voice-robin-a1b2c3d4") is None
+
+
+def test_review_daily_limit_counts_beyond_64_and_canceled_save_reverts(tmp_path: Path) -> None:
+    # Daily limit > 64 stays exact even after all profiles are forgotten on the same day.
+    store = ProfileStore()
+    day = "2026-12-31"
+    for i in range(69):
+        name = f"person{i}"
+        store.enroll(name, Role.ADULT, [_embed(np.full(16000, int(ROBIN * 3000), "<i2") / 32768)])
+        store.mark_introduced(name, by="alex", day=day, at=float(i))
+        store.forget(name)
+    assert store.added_on(day) == 69  # just under limit 70
+    store.enroll("person69", Role.ADULT, [_embed(np.full(16000, int(ROBIN * 3000), "<i2") / 32768)])
+    store.mark_introduced("person69", by="alex", day=day, at=69.0)
+    store.forget("person69")
+    assert store.added_on(day) == 70  # at limit 70
+    # Survives save/load round-trip.
+    path = tmp_path / "voices.npz"
+    store.save(path)
+    reloaded = ProfileStore.load(path)
+    assert reloaded.added_on(day) == 70
+
+    # Canceled save rolls back its daily-limit count, while normal forget keeps it.
+    rig = _Rig(tmp_path / "cancel", max_new_per_day=1)
+
+    async def run() -> None:
+        from onmysayso_voice.speakerid.introduce import _InFlightLearn
+        import threading
+
+        entry = _InFlightLearn(task=None, cancel=threading.Event())
+        rig.device._in_flight_learn["robin"] = entry
+        clips = [np.full(int(8 * 16000), int(ROBIN * 3000), dtype="<i2").astype(np.float32) / 32768 for _ in range(2)]
+        res = rig.device._learn("robin", clips, introduced_by="alex")
+        assert res is None
+        assert entry.marked_day == rig.day
+        assert ProfileStore.load(rig.profiles).added_on(rig.day) == 1
+        rig.device._revert_learn("robin", entry)
+        assert ProfileStore.load(rig.profiles).added_on(rig.day) == 0
+        assert "robin" not in ProfileStore.load(rig.profiles).roles
+
+    asyncio.run(run())
+
+
+def test_review_concurrent_name_collision_and_stale_role_override(tmp_path: Path) -> None:
+    rig = _Rig(tmp_path, max_new_per_day=5)
+    clips = [np.full(int(8 * 16000), int(ROBIN * 3000), dtype="<i2").astype(np.float32) / 32768 for _ in range(2)]
+    other_clips = [np.full(int(8 * 16000), int(SAM * 3000), dtype="<i2").astype(np.float32) / 32768 for _ in range(2)]
+
+    # Another satellite enrolls "robyn" concurrently (too similar to "robin"); _learn rechecks inside changing().
+    ext = ProfileStore.load(rig.profiles)
+    ext.enroll("robyn", Role.ADULT, [_embed(other_clips[0])])
+    ext.mark_introduced("robyn", by="alex", day=rig.day, at=10.0)
+    ext.save(rig.profiles)
+    from onmysayso_voice.speakerid.introduce import _NAME_COLLISION
+
+    assert rig.device._learn("robin", clips, introduced_by="alex") == _NAME_COLLISION
+    after = ProfileStore.load(rig.profiles)
+    assert "robin" not in after.roles
+    assert after.added_on(rig.day) == 1  # only "robyn" counted
+
+    # Stale role_override=Role.ADULT during re-enrollment never raises a concurrently changed Role.CHILD back to adult.
+    st = ProfileStore.load(rig.profiles)
+    st.roles["robyn"] = Role.CHILD
+    st.save(rig.profiles)
+    assert rig.device._learn("robyn", other_clips, role_override=Role.ADULT) is None
+    assert ProfileStore.load(rig.profiles).roles["robyn"] is Role.CHILD
+
+
+def test_review_configured_newcomer_cannot_change_kind_by_voice(tmp_path: Path) -> None:
+    rig = _Rig(tmp_path, newcomers={"pat": "k-pat"})
+    st = ProfileStore.load(rig.profiles)
+    st.enroll("pat", Role.CHILD, [_embed(np.full(16000, int(PAT * 3000), "<i2") / 32768)])
+    st.save(rig.profiles)
+
+    async def run() -> None:
+        reply = await rig.say(ALEX, "Change Pat to an adult.")
+        assert "admin page" in reply
+        assert ProfileStore.load(rig.profiles).roles["pat"] is Role.CHILD
+        assert "admin page" in rig.device._apply_kind_change("pat", Role.ADULT)
+        assert ProfileStore.load(rig.profiles).roles["pat"] is Role.CHILD
+
+    asyncio.run(run())
+
+
+def test_review_people_speakers_and_transport_include_introduced_accounts(tmp_path: Path) -> None:
+    from onmysayso_client.people import people_speakers
+
+    profiles = tmp_path / "voices.npz"
+    st = ProfileStore()
+    st.enroll("alex", Role.ADULT, [_embed(np.full(16000, int(ALEX * 3000), "<i2") / 32768)])
+    st.enroll("robin", Role.CHILD, [_embed(np.full(16000, int(ROBIN * 3000), "<i2") / 32768)])
+    st.mark_introduced("robin", by="alex", day="2026-12-31", at=1.0, account="voice-robin-a1b2c3d4")
+    # Colliding introduced entry must be ignored.
+    st.enroll("sneaky", Role.ADULT, [_embed(np.full(16000, int(PAT * 3000), "<i2") / 32768)])
+    st.mark_introduced("sneaky", by="alex", day="2026-12-31", at=2.0, account="k-alex")
+    st.save(profiles)
+
+    people = People(profiles, "campplus", {"alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0)
+    speakers = {
+        s.identity: s.ceiling
+        for s in people_speakers(
+            people, Tier.RESTRICTED, ("k-someone",),
+            roles=st.roles, introduced={"robin": "voice-robin-a1b2c3d4", "sneaky": "k-alex"},
+        )
+    }
+    assert speakers["voice-robin-a1b2c3d4"] is Tier.RESTRICTED
+    assert speakers["k-alex"] is Tier.ADULT  # configured account unaffected
+
+    saved = SavedVoices(
+        profiles, {"alex": "k-alex"}, "k-someone",
+        lambda s, a: VoicePicker(_embed, s, a, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+    )
+    cp = CeilingPicker(saved, people, private=False, unknown_ceiling=Tier.RESTRICTED, turn_source=lambda: TurnSource.WAKE)
+    cp._load_store()
+    assert cp.is_introduced_account("voice-robin-a1b2c3d4") is True
+    assert cp.is_introduced_account("k-alex") is False
+    assert cp.is_introduced_account("voice-nobody-00000000") is False
+
+
+def test_review_admin_people_list_uses_policy_and_set_voice_kind_works(tmp_path: Path) -> None:
+    rig = _Rig(tmp_path, default_kind=Role.TEEN)
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN, confirm=True)
+
+    asyncio.run(run())
+    sat_toml = (
+        f'[device]\nhost = "127.0.0.1"\n'
+        f'[room]\nname = "kitchen"\nkind = "shared"\naccount = "k-someone"\n'
+        f'[core]\nurl = "ws://127.0.0.1:8765"\ndevice_id = "kitchen-sat"\ntoken_env = "T"\n'
+        f'[stt]\nhost = "127.0.0.1"\nport = 10300\n'
+        f'[tts]\nhost = "127.0.0.1"\nport = 10200\n'
+        f'[people]\nprofiles = "{rig.profiles}"\nunknown = "k-someone"\naccounts = {{ alex = "k-alex" }}\n'
+    )
+    pol_dir = tmp_path / "policies"
+    pol_dir.mkdir()
+    lua_deny = pol_dir / "deny_timers.lua"
+    lua_deny.write_text(
+        'function decide(facts)\n'
+        '  local r = delegate("builtin", facts)\n'
+        '  r.caps = { "local_answer" }\n'
+        '  return r\n'
+        'end\n',
+        encoding="utf-8",
+    )
+    household = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:8080", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:8123", "token": "tok", "dry_run": True},
+        "policy": {"dir": str(pol_dir), "decisions": {"turn_access": {"engine": "lua", "file": "deny_timers.lua", "delegates": ["builtin"]}}},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {"k-alex": {"person": "Alex", "ceiling": "adult"}},
+        }],
+    }
+    draft = Draft(household=household, satellites={"kitchen-sat": sat_toml}, labels={"satellites": {"kitchen-sat": {"name": "Kitchen"}}})
+
+    class _Ws:
+        def current(self) -> Any:
+            return type("Snap", (), {"draft": draft, "cfg": parse_config(household)})()
+
+        def config(self) -> Any:
+            return parse_config(household)
+
+    ws = _Ws()
+    live = RealLive(ws, core=("127.0.0.1", 8765))  # type: ignore[arg-type]
+    ctx = type("Ctx", (), {"ws": ws, "live": live})()
+    listing = people_list(ctx, {})  # type: ignore[arg-type]
+    robin_row = next(p for p in listing["people"] if p["name"] == "Robin")
+    rights = {r["right"]: r for r in robin_row["rights"]}
+    # Teen WEB_EGRESS must be "no", and the Lua script denying TIMERS must report "no" (NOT baseline "yes").
+    assert rights["WEB_EGRESS"]["allowed"] is False and rights["WEB_EGRESS"]["answer"] == "no"
+    assert rights["TIMERS"]["allowed"] is False and rights["TIMERS"]["answer"] == "no"
+    assert rights["LOCAL_ANSWER"]["allowed"] is True and rights["LOCAL_ANSWER"]["answer"] == "yes"
+    # Setting reflects the raw role baseline (not the core/script restriction).
+    assert rights["TIMERS"]["setting"] is True
+
+    # RealLive.set_voice_kind changes a voice-introduced profile's role and refuses configured accounts.
+    live.set_voice_kind("kitchen-sat", "robin", "child")
+    assert ProfileStore.load(rig.profiles).roles["robin"] is Role.CHILD
+    from household_admin.store import Refused
+
+    with pytest.raises(Refused):
+        live.set_voice_kind("kitchen-sat", "alex", "child")

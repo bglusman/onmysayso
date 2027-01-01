@@ -90,6 +90,7 @@ class Live(Protocol):
     def pending_clear(self) -> list[dict[str, str]]: ...
     def close_voices(self) -> dict[str, dict[str, list[str]]]: ...
     def forget_voice(self, device_id: str, voice: str) -> None: ...
+    def set_voice_kind(self, device_id: str, voice: str, role: str) -> None: ...
     def more_skills(self) -> tuple[Skill, ...]: ...
 
 
@@ -241,6 +242,21 @@ class RealLive:
             if voice in store.introduced:
                 record_pending_clear(file, store.introduced[voice].account, "pending")
             store.forget(voice)
+
+    def set_voice_kind(self, device_id: str, voice: str, role: str) -> None:
+        from onmysayso_voice.speakerid.policy import Role
+
+        file = self._voice_file(device_id)
+        if file is None:
+            raise Refused("The voices of this satellite are kept on its own computer.", code="not_here",
+                          hint=f"Ask a known adult to change {voice} there.")
+        with changing(file) as store:
+            if voice not in store.roles:
+                raise not_found("saved voice of that name")
+            if voice not in store.introduced:
+                raise Refused(f"{voice.title()} is configured in the household settings, not introduced by voice.",
+                              code="bad_input", status=400)
+            store.roles[voice] = Role(role)
 
     def more_skills(self) -> tuple[Skill, ...]:
         return ()

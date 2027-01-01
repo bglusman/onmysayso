@@ -133,17 +133,40 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             row["voices"].append({"satellite": device_id, "voice": voice})
     for display, info in sorted(intro_people.items()):
         role = max(info["roles"], key=lambda r: ("unknown", "child", "guest", "teen", "household", "adult").index(r))
-        caps = caps_for("all_but_high_harm", role)
+        grant = cfg.gateway.attested_adult_caps
+        setting_caps = caps_for(grant, role) & ~HIGH_HARM
+        # Evaluate effective rights through the core's policy path (including household scripts).
+        # Unattributed dynamic voice accounts stay restricted ("unknown") on the core.
+        said: dict[str, dict[str, str]] = {}
+        for v_entry in info["voices"]:
+            dev_id = v_entry["satellite"]
+            w_row = next((w for w in info["where"] if w["satellite"] == dev_id), None)
+            stored_role = w_row["role"] if w_row is not None else role
+            dev = next((d for d in cfg.devices if d.device_id == dev_id), None)
+            if dev is not None and dev.gateway and not cfg.gateway.allow_voice_newcomers:
+                said[dev_id] = allowed(cfg, rules, None)
+            elif dev is not None and dev.gateway:
+                eff_caps = caps_for(grant, "unknown") & ~HIGH_HARM
+                limit = "restricted" if stored_role == "child" else "teen" if stored_role == "teen" else None
+                sp = Speaker(display, dev_id, "unknown", eff_caps, display.lower(), limit=limit, known=True)
+                said[dev_id] = allowed(cfg, rules, sp)
+            else:
+                said[dev_id] = allowed(cfg, rules, None)
+
+        def intro_answer(right: str, said: dict[str, dict[str, str]] = said) -> str:
+            found = {a[right] for a in said.values()}
+            return "yes" if "yes" in found else "depends" if "depends" in found else "no"
+
         rows.append({
             "name": display, "role": role, "roles": info["roles"], "where": info["where"],
             "rights": [{
-                "right": c, "words": w, "note": note, "allowed": Cap[c] in caps,
-                "answer": "yes" if Cap[c] in caps else "no", "setting": Cap[c] in caps,
+                "right": c, "words": w, "note": note, "allowed": intro_answer(c) == "yes",
+                "answer": intro_answer(c), "setting": Cap[c] in setting_caps,
                 "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
-                "where": [w_row["name"] for w_row in info["where"]] if Cap[c] in caps else [],
+                "where": [w_row["name"] for w_row in info["where"] if said.get(w_row["satellite"], {}).get(c, "no") != "no"],
             } for c, (w, note) in CAPS.items()],
             "own_devices": [], "words": [], "style": "", "ask_first": False,
-            "remember": Cap.MEMORY_WRITE in caps, "voice": "saved", "voices": info["voices"],
+            "remember": intro_answer("MEMORY_WRITE") != "no", "voice": "saved", "voices": info["voices"],
             "to_meet": False, "close_to": close_to.get(display, []), "voice_introduced": True,
         })
     unknown = []
@@ -318,6 +341,16 @@ def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     ctx.live.forget_voice(args["satellite"], args["voice"])
     ctx.ws.note_change("people.forget_voice", f"Delete a saved voice at {name}", by=ctx.caller.name, restart={"core": False, "satellites": [args["satellite"]]})
     return {"forgotten": args["voice"]}
+
+
+@registry.act("people.set_voice_kind", "Changes the saved role of a voice-introduced person at one satellite.",
+              takes={"satellite": SATELLITE, "voice": text(longest=60), "role": ROLE}, needs=("satellite", "voice", "role"),
+              gives=thing({"voice": STR, "role": STR}), restart=Restart.SATELLITE)
+def set_voice_kind(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
+    name = say_satellite(ctx.ws.current().draft, args["satellite"])
+    ctx.live.set_voice_kind(args["satellite"], args["voice"], args["role"])
+    ctx.ws.note_change("people.set_voice_kind", f"Change the role of a voice-introduced person at {name}", by=ctx.caller.name, restart={"core": False, "satellites": [args["satellite"]]})
+    return {"voice": args["voice"], "role": args["role"]}
 
 
 __all__ = ["ASKS"]

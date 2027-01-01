@@ -271,7 +271,7 @@ class ProfileStore:
     _clips: dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]])  # (vec, practice, group_id, channel)
     _next_group: int = 0
     introduced: dict[str, _IntroducedVoice] = field(default_factory=dict[str, _IntroducedVoice])
-    added_days: list[str] = field(default_factory=list[str])  # ISO dates of voice-introduced additions (kept after forget)
+    added_counts: dict[str, int] = field(default_factory=dict[str, int])  # ISO date -> count of voice-introduced additions (kept after forget)
 
     def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
                channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
@@ -307,14 +307,22 @@ class ProfileStore:
         else:
             acct = account
         self.introduced[name] = _IntroducedVoice(account=acct, day=day, by=by, at=float(at))
-        self.added_days.append(day)
-        # Keep only the most recent 64 entries from the latest 7 distinct days to stay bounded.
-        recent_days = set(sorted(set(self.added_days))[-7:])
-        self.added_days = [d for d in self.added_days if d in recent_days][-64:]
+        self.added_counts[day] = self.added_counts.get(day, 0) + 1
+        # Keep only the latest 7 distinct days with exact per-day counts (never truncated at 64 entries).
+        for old_day in sorted(self.added_counts)[:-7]:
+            self.added_counts.pop(old_day, None)
+
+    def unmark_added(self, day: str) -> None:
+        """Roll back one voice-introduced addition counted on ``day`` (for canceled saves)."""
+        count = self.added_counts.get(day, 0)
+        if count <= 1:
+            self.added_counts.pop(day, None)
+        else:
+            self.added_counts[day] = count - 1
 
     def added_on(self, day: str) -> int:
         """How many brand-new names were added by voice on ``day`` (survives restarts and forgetting)."""
-        by_log = sum(1 for d in self.added_days if d == day)
+        by_log = self.added_counts.get(day, 0)
         by_meta = sum(1 for v in self.introduced.values() if v.day == day)
         return max(by_log, by_meta)
 
@@ -481,7 +489,8 @@ class ProfileStore:
                          intro_days=np.array([v.day for _, v in intro_rows], dtype=str),
                          intro_by=np.array([v.by for _, v in intro_rows], dtype=str),
                          intro_at=np.array([v.at for _, v in intro_rows], dtype=np.float64),
-                         added_days=np.array(self.added_days, dtype=str))
+                         added_count_days=np.array(sorted(self.added_counts), dtype=str),
+                         added_count_vals=np.array([self.added_counts[d] for d in sorted(self.added_counts)], dtype=np.int64))
             os.replace(name, p)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -513,8 +522,11 @@ class ProfileStore:
                         ns = str(n)
                         if ns in s.roles:
                             s.introduced[ns] = _IntroducedVoice(account=str(acct), day=str(day), by=str(by), at=float(at))
-                if "added_days" in z.files:
-                    s.added_days = [str(d) for d in z["added_days"]]
+                if "added_count_days" in z.files and "added_count_vals" in z.files:
+                    for d, c in zip(z["added_count_days"], z["added_count_vals"], strict=True):
+                        val = int(c)
+                        if val > 0:
+                            s.added_counts[str(d)] = val
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
         return s

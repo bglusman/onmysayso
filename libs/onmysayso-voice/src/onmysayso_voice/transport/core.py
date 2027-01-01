@@ -1693,7 +1693,8 @@ class VoiceCore:
         ceiling: Tier | None = getattr(picker, "ceiling", None)  # a picker that knows whose turn may do what, turn by turn
         person = self._speakers.get(account.lower())
         if person is None:
-            if getattr(picker, "accepts_default_speaker", False) and ceiling is not None:
+            is_intro = getattr(picker, "is_introduced_account", None)
+            if ceiling is not None and (getattr(picker, "accepts_default_speaker", False) or (callable(is_intro) and is_intro(account))):
                 return Speaker(account, ceiling), known, bool(getattr(picker, "drop", False))
             raise RuntimeError("the voice belongs to an account that is not in this room")
         if ceiling is not None:

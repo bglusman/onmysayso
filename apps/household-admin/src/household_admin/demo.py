@@ -298,6 +298,12 @@ class DemoLive:
             raise not_found("saved voice of that name")
         self._voices[device_id].remove(voice)
 
+    def set_voice_kind(self, device_id: str, voice: str, role: str) -> None:
+        if voice not in self._voices.get(device_id, []):
+            raise not_found("saved voice of that name")
+        raise Refused(f"{voice.title()} is configured in the household settings, not introduced by voice.",
+                      code="bad_input", status=400)
+
     def more_skills(self) -> tuple[Skill, ...]:
         """Three made-up skills that want the same sentences, because the ones that exist today do not overlap."""
         return (_made_up("song", "Play a song by its title.", "play {title}", "listen to {title}", kinds=("song",)),

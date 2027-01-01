@@ -261,6 +261,7 @@ class _LearnRejected(Exception):
 _CANCELLED = "\x00cancelled"
 _CROSS_CHANNEL_MISMATCH = "\x00cross_channel"
 _NEEDS_INTRODUCER_CONFIRM = "\x00introducer_confirm"
+_NAME_COLLISION = "\x00name_collision"
 CONFIRM_FAILS = 2  # two failed tries confirming a new adult voice end politely with nothing saved
 _MEETING_ADULT_NOTE = "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest."
 
@@ -277,6 +278,7 @@ class _InFlightLearn:
     before: ProfileStore | None = None
     committed: bool = False
     revert_failed: bool = False
+    marked_day: str | None = None
 
 
 def _snapshot_voice(store: ProfileStore, name: str) -> ProfileStore | None:
@@ -1255,15 +1257,16 @@ class Introductions:
                     f"(it may already exist there, or adding new people by voice is off). You can add {title} on the admin page.")
         return f"I can't check with the core right now whether I can add {title}, so I didn't start. Please try again in a moment."
 
-    def _name_collision(self, name: str) -> str | None:
+    def _name_collision(self, name: str, *, store: ProfileStore | None = None) -> str | None:
         """Refuse or ask again if ``name`` collides with or is too similar to an existing person, device, or account."""
+        active_store = self._voices.store if store is None else store
         existing_accounts = {
             a.lower()
             for a in (
                 *self._accounts.values(),
                 *self._newcomers.values(),
                 self._unknown,
-                *(v.account for v in self._voices.store.introduced.values()),
+                *(v.account for v in active_store.introduced.values()),
             )
         }
         prefix = f"voice-{name}"
@@ -1276,7 +1279,7 @@ class Introductions:
         known_people = {
             *self._accounts,
             *self._newcomers,
-            *self._voices.store.roles,
+            *active_store.roles,
             *(r for r in self._reserved_names if r.isalpha()),
         }
         if (close := _too_similar_name(name, known_people)) is not None:
@@ -1396,6 +1399,8 @@ class Introductions:
         with changing(self._profiles) as store:
             if target not in store.roles:
                 return f"I don't know {target.title()}'s voice yet."
+            if target not in store.introduced or target in self._children:
+                return f"You can change {target.title()} on the admin page."
             store.roles[target] = new_role
         self._voices.refresh()
         if self._last_added is not None and self._last_added.name == target:
@@ -1418,8 +1423,8 @@ class Introductions:
             target = raw_target
             if target not in self._voices.store.roles:
                 return None
-        # Only voice-introduced people and newcomers can have their kind changed by voice.
-        if target not in self._voices.store.introduced and target not in self._newcomers:
+        # Only voice-introduced profiles without a configured child restriction can have their kind changed by voice.
+        if target not in self._voices.store.introduced or target in self._children:
             return f"You can change {target.title()} on the admin page."
         in_window = (
             self._last_added is not None
@@ -1515,6 +1520,9 @@ class Introductions:
                     store.replace(name, entry.before)
                 elif name in store.roles:
                     store.forget(name)
+                if entry.marked_day is not None:
+                    store.unmark_added(entry.marked_day)
+            entry.marked_day = None
             entry.committed = False
             entry.revert_failed = False
             self._saved_names.discard(name)
@@ -1575,6 +1583,9 @@ class Introductions:
         if other == _CANCELLED:
             self._finish_meeting(m, f"No, we stopped before finishing {name}'s voice, so I saved nothing.")
             self._queue_meeting_outcome(m, f"Okay, I stopped learning {name}'s voice. I saved nothing.")
+        elif other == _NAME_COLLISION:
+            self._finish_meeting(m, f"No, I already know somebody called {name} or with a similar name, so I saved nothing.")
+            self._queue_meeting_outcome(m, f"I already know somebody called {name} or with a similar name, so I saved nothing.")
         elif other == _CROSS_CHANNEL_MISMATCH:
             if m.introducer == m.name:
                 self._finish_meeting(m, f"No, that didn't sound enough like the {name} I already know, so I saved nothing.")
@@ -1783,6 +1794,9 @@ class Introductions:
         if other == _CANCELLED:
             self._outcomes[m.name] = f"No, we stopped before finishing {name}'s voice, so I saved nothing."
             return self._next(m, "Okay, I stopped. I saved nothing.")
+        if other == _NAME_COLLISION:
+            self._outcomes[m.name] = f"No, I already know somebody called {name} or with a similar name, so I saved nothing."
+            return self._next(m, f"I already know somebody called {name} or with a similar name, so I saved nothing.")
         if other == _CROSS_CHANNEL_MISMATCH:
             if m.introducer == m.name:
                 self._outcomes[m.name] = f"No, that didn't sound enough like the {name} I already know, so I saved nothing."
@@ -1969,16 +1983,24 @@ class Introductions:
                 if (blocker := self._collision_blocker(store, name, marks, normed, own, practice=practice,
                                                        confirmed_same_person=confirmed_same_person)) is not None:
                     raise _LearnRejected(blocker)
-                if introduced_by is not None and name not in store.roles:
+                if introduced_by is not None:
+                    if name in store.roles or self._name_collision(name, store=store) is not None:
+                        raise _LearnRejected(_NAME_COLLISION)
                     today = self._today()
                     if store.added_on(today) >= self._max_new_per_day:
                         raise _LearnRejected(_CANCELLED)
                 local.before = _snapshot_voice(store, name)
                 local.had_before = local.before is not None
-                final_role = role if role is not None else store.roles.get(name, Role.ADULT)
+                if name in store.roles:
+                    # Keep the current stored role for an existing person (never let a stale meeting role overwrite it).
+                    final_role = Role.CHILD if name in self._children else store.roles[name]
+                else:
+                    final_role = Role.CHILD if name in self._children else (role if role is not None else Role.ADULT)
                 store.enroll(name, final_role, marks, add=True, practice=practice, channel=self._channel)
-                if introduced_by is not None and name not in self._accounts and name not in self._newcomers:
-                    store.mark_introduced(name, by=introduced_by, day=self._today(), at=self._wall_clock())
+                if introduced_by is not None and not local.had_before and name not in self._accounts and name not in self._newcomers:
+                    day = self._today()
+                    store.mark_introduced(name, by=introduced_by, day=day, at=self._wall_clock())
+                    local.marked_day = day
         except _LearnRejected as rejected:
             self._voices.refresh()
             return rejected.blocker

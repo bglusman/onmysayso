@@ -289,6 +289,11 @@ class CeilingPicker:
         roles, _ = self._load_store()
         return roles
 
+    def is_introduced_account(self, account: str) -> bool:
+        """True when ``account`` belongs to a persisted voice-introduced person (never a configured account)."""
+        acct = account.strip().lower()
+        return any(a.strip().lower() == acct for a in self._introduced.values())
+
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
         """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
         last one must also sound like them (``nearest`` and ``alike``), in both shared and private rooms: in a shared

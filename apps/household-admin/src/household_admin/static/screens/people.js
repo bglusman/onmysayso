@@ -60,6 +60,22 @@ function saysWho(asks) {
 }
 
 function person(p, own, go) {
+  if (p.voice_introduced) {
+    const setKind = (role) => Promise.all(p.voices.map((v) => change("people.set_voice_kind", { satellite: v.satellite, voice: v.voice, role })));
+    const allowedNow = p.rights.filter((r) => r.allowed || r.answer === "depends");
+    return [
+      stage("plain", p.name, h("p.lead", {}, `${p.roles.map((r) => ROLE[r]).join(" or ")} (introduced by voice). Speaks at ${list(p.where.map((w) => w.name))}.`), h("p.back", {}, h("a", { href: "/people" }, "← Everybody"))),
+      own && ownRule(),
+      h("div.pack", {},
+        part("Counts as", { note: "Saved in the voice file right away. The core keeps voice-introduced accounts restricted until you add them under Add somebody." },
+          pick("Saved voice role", "role", ROLE_PICK, p.role, (role) => setKind(role))),
+        part(`What ${p.name} may do`, { note: "Effective rights as evaluated by the core and your policy. Add them as a household person to grant more rights or set preferences." },
+          h("p", {}, allowedNow.length ? allowedNow.map((r) => chip(r.answer === "depends" ? "some" : "yes", `${upper(r.words)}${r.answer === "depends" ? " (depends)" : ""}`)) : chip("no", "Restricted")),
+          h("div.actions", {}, goto("Add somebody", "/people/new"))),
+        part("Their voice", {}, h("ul.plain-list", {}, p.voices.map((v) => h("li", {}, chip("yes", "Saved"), h("p", {}, `at ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}`), button("Delete this voice", () => change("people.forget_voice", { satellite: v.satellite, voice: v.voice }), { kind: "danger", key: `voice ${v.satellite}`, about: `${p.name}, ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}` })))),
+          h("p.small", {}, `Deleting this voice removes the voice print at this satellite right away. ${p.name}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core until cleared; only the account name is kept in the still-to-clear list beside the voice file so the assistant can retry (forgotten memories are hidden from use, not erased from the memory file).`))),
+    ];
+  }
   const set = (args) => change("people.change", { name: p.name, ...args });
   const right = (r) => toggle(upper(r.words), own ? r.setting : r.allowed, (allowed) => change("people.set_right", { name: p.name, right: r.right, allowed }), {
     disabled: !r.possible, tone: r.sensitive ? "some" : "yes", key: `right ${r.right}`,

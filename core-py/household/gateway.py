@@ -312,6 +312,7 @@ class GatewayRegistry:
         self._lock = threading.Lock()
         self._recent_turns: dict[str, str | None] = {}
         self._slots: dict[str, SpeakerSlot] = {}
+        self._configured_accounts: frozenset[str] = frozenset(accounts)
         self._dynamic_slots: set[str] = set()
         self._reserved_names = frozenset(
             n.strip().lower() for n in (*reserved_people, *reserved_devices) if n and n.strip()
@@ -337,7 +338,9 @@ class GatewayRegistry:
         if name is None:
             return None
         with self._lock:
-            if account in self._slots:
+            if account in self._configured_accounts:
+                return None
+            if account in self._dynamic_slots:
                 return self._slots[account]
             if len(self._dynamic_slots) >= MAX_DYNAMIC_SLOTS:
                 return None
@@ -348,9 +351,10 @@ class GatewayRegistry:
                 for k, s in self._slots.items()
             ):
                 return None
-            ceiling = self._gateway_cfg.voice_newcomer_default_kind
-            # Voice introductions never grant high-harm rights, even if attested_adult_caps is "all".
-            caps = caps_for("all_but_high_harm", ceiling) & ~HIGH_HARM
+            # An unattributed voice-newcomer account stays restricted until the core has an introduction record for it.
+            ceiling = "unknown"
+            # Honor the household's configured capability grant and never grant high-harm rights.
+            caps = caps_for(self._gateway_cfg.attested_adult_caps, ceiling) & ~HIGH_HARM
             slot = SpeakerSlot(
                 account,
                 person=name,
@@ -378,6 +382,14 @@ class GatewayRegistry:
                 self._slots.pop(account, None)
 
     def identify(self, account: str, *, score: float | None, method: str) -> m.SpeakerState | None:
+        if account in self._configured_accounts and is_voice_newcomer_account(account) is not None:
+            log.info(
+                "speaker.identify acct=%s method=%s score=%s outcome=refused_reserved_namespace",
+                account_tag(account),
+                method,
+                score,
+            )
+            return m.SpeakerState(account=account, state="unknown", reason="identify_refused")
         slot = self._slots.get(account) or self._try_register_voice_newcomer(account)
         if slot is None:
             log.info(

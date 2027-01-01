@@ -34,7 +34,7 @@ from onmysayso_voice.stt_hints import clean_words
 from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
-from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, is_voice_newcomer_account, validate_caps_grant
 from household.policy_engine import DECISION_NAMES, PolicyEngine, PolicySpec, validate_policies
 from household.policy_lua import default_policy_engines
 from household.questions import BareStop
@@ -302,6 +302,8 @@ class DeviceRecord:
                 if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
                         or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
                     raise ValueError(f"gateway device {self.device_id!r}: account keys must be lowercase 1..128 chars")
+                if is_voice_newcomer_account(acct) is not None:
+                    raise ValueError(f"gateway device {self.device_id!r}: account key {acct!r} uses the reserved voice-newcomer format")
         elif self.attested_accounts:
             raise ValueError(f"non-gateway device {self.device_id!r} must not set attested_accounts")
 
@@ -1242,6 +1244,8 @@ def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAcco
         if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
                 or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
             raise ValueError(f"gateway device {dev_id!r}: account keys must be lowercase 1..128 chars")
+        if is_voice_newcomer_account(acct) is not None:
+            raise ValueError(f"gateway device {dev_id!r}: account key {acct!r} uses the reserved voice-newcomer format")
         if not isinstance(spec, dict):
             raise ValueError(f"gateway device {dev_id!r}: attested account entry must be an object")
         person = spec.get("person")

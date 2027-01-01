@@ -163,11 +163,14 @@ def voice_ceiling(people: People, unknown_ceiling: Tier, account: str, roles: Ma
 
 
 def people_speakers(people: People, unknown_ceiling: Tier, base_accounts: Iterable[str],
-                    roles: Mapping[str, Role] | None = None) -> list[Speaker]:
+                    roles: Mapping[str, Role] | None = None,
+                    introduced: Mapping[str, str] | None = None) -> list[Speaker]:
     """Who this microphone can stand for when ``[people]`` is enabled. The core's own device entry is the other half of the
     limit; this side only lowers."""
-    others = (*people.accounts.values(), *people.newcomers.values(), people.unknown)
-    return [Speaker(a, voice_ceiling(people, unknown_ceiling, a, roles, recognized=a != people.unknown))
+    configured = set(base_accounts) | set(people.accounts.values()) | set(people.newcomers.values()) | {people.unknown}
+    intro_clean = {n: a for n, a in (introduced or {}).items() if a not in configured}
+    others = (*people.accounts.values(), *people.newcomers.values(), people.unknown, *intro_clean.values())
+    return [Speaker(a, voice_ceiling(people, unknown_ceiling, a, roles, recognized=a != people.unknown, introduced=intro_clean))
             for a in dict.fromkeys((*base_accounts, *others))]
 
 
