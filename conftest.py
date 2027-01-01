@@ -42,7 +42,7 @@ SESSION_FIXTURE_ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
 }
 
 # Loggers of other people's libraries: whoever starts the library sets their level, and nothing of ours is said through them.
-LIBRARY_LOGGERS = ("uvicorn", "aioesphomeapi", "zeroconf")
+LIBRARY_LOGGERS = ("uvicorn", "aioesphomeapi", "zeroconf", "libav")  # libav: PyAV makes it at its first import
 # Threads that are made once for the whole process, on purpose: prefix of the name -> reason.
 PROCESS_THREADS = {"skill-offer": "one small pool for all skills of the process, made at the first offer (household/skill_offers.py)"}
 
