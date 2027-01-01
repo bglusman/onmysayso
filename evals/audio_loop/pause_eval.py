@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 
-from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter
+from onmysayso_voice.transport.segment import FRAME_BYTES, FRAME_MS, EnergyVad, Segmenter
 from onmysayso_voice.transport.types import SAMPLE_RATE
 
 DEFAULT_WAITS_S: tuple[float, ...] = (0.6, 0.9, 1.2)
@@ -110,8 +110,11 @@ def run_segmenter(pcm: bytes, hang_ms: int) -> tuple[list[bytes], list[int]]:
     seg = Segmenter(EnergyVad(), hang_ms=hang_ms)
     utts: list[bytes] = []
     silences: list[int] = []
-    for i in range(0, len(pcm), CHUNK_BYTES):
-        done = seg.push(pcm[i:i + CHUNK_BYTES])
+    # Let the detector end the last utterance even if the clip ends mid-frame.
+    # Otherwise flush() reports the clip's remaining silence instead of the wait.
+    end = len(pcm) + (hang_ms // FRAME_MS + 1) * FRAME_BYTES
+    for i in range(0, end, CHUNK_BYTES):
+        done = seg.push(pcm[i:i + CHUNK_BYTES].ljust(CHUNK_BYTES, b"\0"))
         if done:
             utts.extend(done)
             silences.extend(seg.end_silence_ms)
@@ -128,8 +131,6 @@ def _load_wav_dir(wav_dir: Path) -> list[tuple[str, str, bytes, int]]:
             if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (SAMPLE_RATE, 1, 2):
                 continue
             pcm = w.readframes(w.getnframes())
-        # Append enough trailing silence so even the longest wait triggers cleanly without relying on flush.
-        pcm = pcm + bytes(SAMPLE_RATE * 2 * 2)
         out.append((path.stem, "wav", pcm, 1))
     return out
 
