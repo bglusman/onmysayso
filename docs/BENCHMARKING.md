@@ -37,22 +37,22 @@ All six stages are optional and **always appear** in the JSON and markdown outpu
 
 | Stage | Case set version | Input | Key metrics | Quality metric |
 | --- | --- | --- | --- | --- |
-| `chat` | `chat-core-v1` (default) / `chat-base-v1` / `chat-extended-v1` | versioned real-core snapshot `core-chat-v1.json` (14 real tools, real system prompt, 24 turns) or legacy `household_cases` + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
+| `chat` | `chat-core-v2` (default) / `chat-base-v1` / `chat-extended-v1` | versioned real-core snapshot `core-chat-v2.json` (18 real tools including `announce`, `lists`, `alarms`, `reminders`, real system prompt, 24 turns) or legacy `household_cases` + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
 | `decision` | `decision-intents-v1` | `onmysayso_router.intents` test split (dev fits head if applicable) | p50/p95 ms, req/s | `skill_acc` (+ `skill_recall`, `wrong_skill_rate`, `false_fast_path_rate`, `param_exact`, `ambiguity_detection`) |
 | `stt` | `stt-synthetic-v1` / `stt-dir-v1` | 4 seeded 16 kHz synthetic clips (or `--stt-cases-dir` with 16 kHz mono `manifest.jsonl`) via `onmysayso_client.wyoming_client.WyomingTranscriber` | p50/p95 ms, xRT (audio s / wall s) | none for synthetic (timing probe only); `1-wer` (Unicode-aware) with `--stt-cases-dir` |
 | `tts` | `tts-phrases-v1` | 6 fixed household sentences via `onmysayso_client.wyoming_client.WyomingSynthesizer` | total & TTFA p50/p95 ms, xRT | `signal_ok_rate` (non-empty, no run of >= 3 full-scale samples, RMS >= 50) |
 | `speaker_embedding` | `speaker-synthetic-v1` | 6 seeded 16 kHz synthetic waveforms (3 voices × 2 durations) via `onmysayso_voice.speakerid.embedders.load_embedder` | p50/p95 ms, xRT | `finite_rate` (+ `same_minus_diff_cosine` sanity gap, `dim`) |
-| `end_to_end` | `e2e-household-v1` | real `core-py` `HouseholdBrain` with `dry_run=true` fake HA (`evals/hardware/e2e.py`, 20 synthetic cases, local model servers only) | step latencies (`policy_setup`, `router`, `home_read`, `llm_step0`, `tool_step0`, `first_delta`, `core_total`), req/s | `no_chat_model_rate` (+ `skill_handled_rate`, `skill_expected_n`, `skill_expected_no_chat`, privacy-safe `skill_handons` showing where a skill fell back) |
+| `end_to_end` | `e2e-household-v1` | real `core-py` `HouseholdBrain` with `dry_run=true` fake HA (`evals/hardware/e2e.py`, 20 synthetic cases, loopback and caller-named model servers only; all other egress stubbed and blocked) | step latencies (`policy_setup`, `router`, `home_read`, `llm_step0`, `tool_step0`, `first_delta`, `core_total`), req/s | `no_chat_model_rate` (+ `skill_handled_rate`, counting only when the expected skill ran and gave the expected result; `wrong_pick_count`/`wrong_picks`, `decision_calls`/`decision_failures`, `blocked_egress_attempts`, privacy-safe `skill_handons`) |
 
 ### Issuing a new core chat snapshot version
 
-The `chat` stage defaults to `--chat-cases core`, which loads `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v1.json`. Root test `tests/test_hardware_chat_snapshot.py` fails when what `core-py` builds drifts from the snapshot. Never overwrite an already-published snapshot file:
+The `chat` stage defaults to `--chat-cases core`, which loads `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v2.json` (18 tools matching the routed core, including `announce`, `lists`, `alarms`, and `reminders`). Root test `tests/test_hardware_chat_snapshot.py` fails when what `core-py` builds drifts from the snapshot. Never overwrite an already-published snapshot file:
 
 ```sh
 uv run python -m evals.hardware.snapshot \
-  --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v2.json \
-  --version core-chat-v2 \
-  --case-set-version chat-core-v2
+  --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v3.json \
+  --version core-chat-v3 \
+  --case-set-version chat-core-v3
 ```
 
 Then review/update the conversations in the new JSON for any changed tool schemas, bump `CURRENT_CHAT_SNAPSHOT` in `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshot.py`, re-run `tests/test_hardware_chat_snapshot.py`, and note the new snapshot version here.
@@ -71,7 +71,7 @@ An error object inside an HTTP 200 SSE stream, a response with no content or too
 
 Do **not** point two different models at a single-model server (such as one `llama-server` instance). Run chat and decision against the **same** model on that server, or run separate server instances on separate ports.
 
-Example running all five stages against local servers on `127.0.0.1` (replace `<server-version>` with the version reported by your binary):
+Example running all six stages against local servers on `127.0.0.1` using the default real-core chat prompt (`--chat-cases core`) (replace `<server-version>` with the version reported by your binary):
 
 ```sh
 env -u OPENCODE_API_KEY uv run python -m onmysayso_bench.hardware \
@@ -82,7 +82,7 @@ env -u OPENCODE_API_KEY uv run python -m onmysayso_bench.hardware \
   --chat-quant Q8_0 \
   --chat-server llama-server \
   --chat-server-version "<server-version>" \
-  --chat-cases base \
+  --chat-cases core \
   --chat-reply-runs 3 \
   --decision-backend small_llm_oai=Qwen3.5-0.8B-Q8_0 \
   --decision-url http://127.0.0.1:18090/v1 \

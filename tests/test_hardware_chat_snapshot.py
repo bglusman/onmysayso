@@ -20,6 +20,9 @@ def test_core_chat_snapshot_matches_what_core_builds() -> None:
     assert snap["tools"] == tools, (
         f"core tool schemas drifted from snapshot {chat_snapshot.CURRENT_CHAT_SNAPSHOT}. {HOW_TO_UPDATE}"
     )
+    tool_names = {t["function"]["name"] for t in snap["tools"]}
+    assert {"announce", "lists", "alarms", "reminders"} <= tool_names
+    assert len(snap["tools"]) == 18
 
 
 def test_core_chat_snapshot_cases_match_tool_schemas() -> None:

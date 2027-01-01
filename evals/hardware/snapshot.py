@@ -33,12 +33,14 @@ if str(CORE_PY) not in sys.path:
 
 from onmysayso_bench.chat_snapshot import CURRENT_CHAT_SNAPSHOT, load_snapshot, snapshot_path  # noqa: E402
 from onmysayso_memory.memory import LogMemory, MemoryPolicy, Viewer  # noqa: E402
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, load_builtin_routes  # noqa: E402
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, Device, HaClient  # noqa: E402
 from onmysayso_tools.home import HomeTool  # noqa: E402
 
-from household.authority import offered_tools  # noqa: E402
+from household.authority import offered_tools, validate_skills  # noqa: E402
 from household.brain import HouseholdAgent, _AssistantAdapter, _prompt_place_line, _prompt_room_line  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
+from household.skill_spec import SkillRegistry  # noqa: E402
 from household.skills import capability_prompt  # noqa: E402
 
 FROZEN_NOW = dt.datetime(2027, 1, 1, 12, 0, tzinfo=dt.UTC)
@@ -113,9 +115,13 @@ def build_core_prompt_and_tools() -> tuple[str, list[dict[str, Any]]]:
                 guest_hint=False,
                 place="home",
             )
+            routes = [r for r in BUILTIN_ROUTE_NAMES if r != "books"]
+            skills = SkillRegistry(load_builtin_routes(routes, target_picker="model"))
+            validate_skills(skills)
             available = offered_tools(
                 decision=decision,
                 home=home,
+                skills=skills,
                 has_home=True,
                 has_open_forecast=True,
             )

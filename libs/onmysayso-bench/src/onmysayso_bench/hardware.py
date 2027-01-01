@@ -33,7 +33,7 @@ from typing import Any
 
 import numpy as np
 
-from onmysayso_bench import chat_snapshot, eval_cases, household_cases, local_bench, results
+from onmysayso_bench import chat_snapshot, eval_cases, eval_score, household_cases, local_bench, results
 from onmysayso_bench.eval_score import median, percentile
 from onmysayso_bench.household_cases import CASE_SETS
 from onmysayso_client import wyoming_client
@@ -47,6 +47,26 @@ CLIP_THRESHOLD = 32760.0
 CLIP_RUN_MIN = 3
 DEFAULT_RESULTS_DIR = Path("evals/hardware/results")
 DEFAULT_E2E_RUNNER = Path("evals/hardware/e2e.py")
+E2E_TIMEOUT_BASE_S = 60.0
+E2E_TIMEOUT_PER_CASE_S = 35.0
+E2E_DEFAULT_CASE_COUNT = 20
+_E2E_KEEP_ENV_EXACT: frozenset[str] = frozenset({
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+    "VIRTUAL_ENV", "SSL_CERT_FILE", "SSL_CERT_DIR", "SYSTEMROOT", "TZ", "TERM",
+    "USER", "LOGNAME",
+})
+_E2E_KEEP_ENV_PREFIXES: tuple[str, ...] = ("PYTHON",)
+_E2E_BLOCKED_ENV_PREFIXES: tuple[str, ...] = (
+    "ONMYSAYSO_", "OPENCODE_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_",
+    "OPENROUTER_", "BRAVE_", "SPOTIFY_", "HOME_ASSISTANT_", "HASS_", "OMLX_",
+    "AUDIOBOOKSHELF_", "DUPLEXJEV_", "LAYA_", "ANYJEV_", "DECISIONS_",
+    "HOSTED_CAP_", "ROUTER_OPENAI_", "OLLAMA_", "MISTRAL_", "GROQ_", "COHERE_",
+    "TOGETHER_", "FIREWORKS_", "PERPLEXITY_", "DEEPSEEK_", "AZURE_OPENAI_",
+)
+_E2E_BLOCKED_ENV_SUFFIXES: tuple[str, ...] = (
+    "_API_KEY", "_API_TOKEN", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET",
+    "_CLIENT_SECRET", "_PRIVATE_KEY",
+)
 PRIVACY_NOTICE = "This file contains no host names, user names, file paths, or network addresses."
 
 STAGES: tuple[str, ...] = ("chat", "decision", "stt", "tts", "speaker_embedding", "end_to_end")
@@ -73,7 +93,7 @@ SPEAKER_SYNTHETIC_F0S: tuple[float, ...] = (115.0, 185.0, 260.0)
 SPEAKER_SYNTHETIC_DURS: tuple[float, ...] = (2.0, 3.0)
 
 CASE_SET_VERSIONS: dict[str, str] = {
-    "chat_core": "chat-core-v1",
+    "chat_core": "chat-core-v2",
     "chat_base": "chat-base-v1",
     "chat_extended": "chat-extended-v1",
     "decision": "decision-intents-v1",
@@ -95,14 +115,16 @@ QUALITY_ALLOWED_KEYS: frozenset[str] = frozenset({
     "false_fast_path_rate", "param_exact", "ambiguity_detection", "wer",
     "exact_match_rate", "non_empty_rate", "no_clip_rate", "dim",
     "same_minus_diff_cosine", "note", "no_chat_model_rate", "skill_handled_rate",
-    "skill_expected_n", "skill_expected_no_chat",
+    "skill_expected_n", "skill_expected_no_chat", "wrong_pick_count", "wrong_pick_rate",
+    "decision_calls", "decision_failures", "blocked_egress_attempts",
 })
 EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset({
     "cases", "snapshot_version", "reasoning", "reasoning_style", "cap", "tokens_p50",
     "reply_total_ms_p50", "reply_total_ms_p95", "reply_runs", "reply_errors",
     "memory_note", "dev_n", "limit", "total_wall_s", "audio_s", "language",
     "ttfa_ms_p50", "ttfa_ms_p95", "threads", "warmup", "probe_failed",
-    "decision_mode", "runner_hash", "step_latency_ms", "skill_handons", "e2e_cases",
+    "decision_mode", "decision_model", "runner_hash", "sources_hash",
+    "step_latency_ms", "skill_handons", "wrong_picks", "e2e_cases", "timed_out",
 })
 TOP_ALLOWED_KEYS: frozenset[str] = frozenset({
     "schema_version", "suite_version", "privacy_notice", "ts", "label", "seed",
@@ -127,11 +149,12 @@ ALLOWED_QUALITY_NOTES: frozenset[str] = frozenset({
 QUALITY_RATE_KEYS: frozenset[str] = frozenset({
     "arg_acc_mean", "skill_recall", "wrong_skill_rate", "false_fast_path_rate",
     "param_exact", "ambiguity_detection", "exact_match_rate", "non_empty_rate",
-    "no_clip_rate", "no_chat_model_rate", "skill_handled_rate",
+    "no_clip_rate", "no_chat_model_rate", "skill_handled_rate", "wrong_pick_rate",
 })
 QUALITY_INT_KEYS: frozenset[str] = frozenset({
     "wrong_calls", "missed", "invalid_json_calls", "over_cap", "errors",
-    "skill_expected_n", "skill_expected_no_chat",
+    "skill_expected_n", "skill_expected_no_chat", "wrong_pick_count",
+    "decision_calls", "decision_failures", "blocked_egress_attempts",
 })
 
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
@@ -372,18 +395,62 @@ def compute_stage_fingerprint(
 
 def _stage_code_hash(stage: str, *, extra_code_hash: str | None = None) -> str:
     if stage == "chat":
-        return _source_hash(run_chat_stage, local_bench.run, local_bench.reply_probe, local_bench.stream_metrics, local_bench.parse_calls)
+        return _source_hash(
+            run_chat_stage,
+            Path(local_bench.__file__),
+            Path(eval_score.__file__),
+            Path(chat_snapshot.__file__),
+        )
     if stage == "decision":
+        from onmysayso_bench import router_eval
         from onmysayso_router import intents as router_intents
-        return _source_hash(run_decision_stage, Path(router_intents.__file__), _make_local_decision_router)
+        from onmysayso_router import route as router_route
+        return _source_hash(
+            run_decision_stage,
+            _make_local_decision_router,
+            Path(router_intents.__file__),
+            Path(router_eval.__file__),
+            Path(router_route.__file__),
+            Path(eval_score.__file__),
+        )
     if stage == "stt":
-        return _source_hash(run_stt_stage, _wyoming_transcribe_client, wyoming_client.WyomingTranscriber, word_error_rate)
+        return _source_hash(
+            run_stt_stage,
+            _wyoming_transcribe_client,
+            Path(wyoming_client.__file__),
+            _load_stt_manifest,
+            generate_synthetic_speech,
+            _float_to_pcm16,
+            repr(STT_SYNTHETIC_DURS),
+            repr(STT_SYNTHETIC_F0S),
+            word_error_rate,
+            _norm_words,
+            Path(eval_score.__file__),
+        )
     if stage == "tts":
-        return _source_hash(run_tts_stage, _wyoming_synthesize_client, wyoming_client.WyomingSynthesizer, _pcm_signal_stats)
+        return _source_hash(
+            run_tts_stage,
+            _wyoming_synthesize_client,
+            Path(wyoming_client.__file__),
+            repr(TTS_PHRASES),
+            _pcm_signal_stats,
+            _has_clipping_run,
+            repr((CLIP_THRESHOLD, CLIP_RUN_MIN)),
+            Path(eval_score.__file__),
+        )
     if stage == "speaker_embedding":
-        return _source_hash(run_speaker_stage, _load_speaker_embedder, Path(speaker_embedders.__file__))
+        return _source_hash(
+            run_speaker_stage,
+            _load_speaker_embedder,
+            Path(speaker_embedders.__file__),
+            generate_synthetic_speech,
+            repr(SPEAKER_SYNTHETIC_F0S),
+            repr(SPEAKER_SYNTHETIC_DURS),
+            _cosine,
+            Path(eval_score.__file__),
+        )
     if stage == "end_to_end":
-        return _source_hash(run_end_to_end_stage, extra_code_hash or "")
+        return _source_hash(run_end_to_end_stage, Path(eval_score.__file__), extra_code_hash or "")
     return _sha256_short(stage.encode("utf-8"))
 
 
@@ -1521,6 +1588,147 @@ def run_speaker_stage(
     )
 
 
+def e2e_timeout_s(
+    num_cases: int,
+    *,
+    per_case_s: float = E2E_TIMEOUT_PER_CASE_S,
+    base_s: float = E2E_TIMEOUT_BASE_S,
+) -> float:
+    """Scale end-to-end child timeout linearly with the number of cases."""
+    n = max(1, int(num_cases))
+    return max(base_s, base_s + n * per_case_s)
+
+
+def _is_e2e_blocked_env(name: str) -> bool:
+    up = name.upper()
+    return up.startswith(_E2E_BLOCKED_ENV_PREFIXES) or up.endswith(_E2E_BLOCKED_ENV_SUFFIXES)
+
+
+def _clean_e2e_env(environ: dict[str, str], *, keep_keys: Sequence[str] = ()) -> dict[str, str]:
+    explicit = {k for k in keep_keys if k and not _is_e2e_blocked_env(k)}
+    out: dict[str, str] = {}
+    for k, v in environ.items():
+        if _is_e2e_blocked_env(k):
+            continue
+        if k in _E2E_KEEP_ENV_EXACT or k.startswith(_E2E_KEEP_ENV_PREFIXES) or k in explicit:
+            out[k] = v
+    return out
+
+
+def _probe_e2e_case_count(runner_path: Path, env: dict[str, str]) -> int:
+    try:
+        res = subprocess.run(
+            [sys.executable, str(runner_path), "--case-count"],
+            capture_output=True, text=True, env=env, timeout=15, check=False,
+        )
+        if res.returncode == 0:
+            val = int(res.stdout.strip())
+            if val > 0:
+                return val
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return E2E_DEFAULT_CASE_COUNT
+
+
+def _partial_from_cases_jsonl(progress_path: Path, *, fallback_total: int, decision_mode: str, decision_model: str | None) -> dict[str, Any] | None:
+    if not progress_path.is_file():
+        return None
+    meta: dict[str, Any] = {}
+    case_rows: list[dict[str, Any]] = []
+    try:
+        lines = progress_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if isinstance(obj.get("_meta"), dict):
+            meta = obj["_meta"]
+        elif isinstance(obj.get("_case"), dict):
+            case_rows.append(obj["_case"])
+    if not case_rows:
+        return None
+
+    total = max(len(case_rows), int(meta.get("total_cases") or fallback_total))
+    finished = len(case_rows)
+    completed = sum(1 for r in case_rows if r.get("outcome") == "complete")
+    errors = sum(1 for r in case_rows if r.get("outcome") not in ("complete", "ignored")) + max(0, total - finished)
+    dec_calls = sum(int(r.get("decision_calls") or 0) for r in case_rows)
+    dec_failures = sum(int(r.get("decision_failures") or 0) for r in case_rows)
+    blocked = sum(int(r.get("blocked_egress_attempts") or 0) for r in case_rows)
+    no_chat_count = sum(1 for r in case_rows if r.get("no_chat_model_ok"))
+    skill_handled_count = sum(1 for r in case_rows if r.get("skill_handled_ok"))
+    skill_expected = [r for r in case_rows if r.get("expected") == "skill"]
+    skill_expected_no_chat = sum(1 for r in skill_expected if r.get("no_chat_model_ok"))
+    handons: list[dict[str, str | None]] = []
+    wrong_picks: list[dict[str, str | None]] = []
+    step_samples: dict[str, list[float]] = {}
+    for r in case_rows:
+        ms = r.get("ms")
+        if isinstance(ms, dict):
+            for sk, sv in ms.items():
+                if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                    step_samples.setdefault(str(sk), []).append(float(sv))
+        if r.get("wrong_pick"):
+            wrong_picks.append({
+                "case_id": r.get("id"),
+                "expected": r.get("expected"),
+                "expected_skill": r.get("expected_skill"),
+                "picked_skill": r.get("skill"),
+                "via": r.get("via"),
+                "reason": r.get("handon_reason") or "wrong_pick",
+            })
+        elif r.get("expected") == "skill" and (r.get("needed_chat_model") or not r.get("skill_handled_ok")):
+            handons.append({
+                "case_id": r.get("id"),
+                "expected_skill": r.get("expected_skill"),
+                "via": r.get("via"),
+                "reason": r.get("handon_reason") or "fell_through_to_chat_model",
+            })
+    step_latency_ms: dict[str, dict[str, float | int | None]] = {}
+    for sk, vals in step_samples.items():
+        med = median(vals)
+        p95 = _p95(vals)
+        step_latency_ms[sk] = {
+            "p50_ms": round(med, 2) if med is not None else None,
+            "p95_ms": round(float(p95), 2) if p95 is not None else None,
+            "n": len(vals),
+        }
+    return {
+        "case_set_version": meta.get("case_set_version") or CASE_SET_VERSIONS["end_to_end"],
+        "case_hash": meta.get("case_hash"),
+        "runner_hash": meta.get("runner_hash"),
+        "sources_hash": meta.get("sources_hash"),
+        "decision_mode": meta.get("decision_mode") or decision_mode,
+        "decision_model": meta.get("decision_model") or decision_model,
+        "decision_calls": dec_calls,
+        "decision_failures": dec_failures,
+        "blocked_egress_attempts": blocked,
+        "timed_out": True,
+        "n": total,
+        "completed": completed,
+        "errors": errors,
+        "no_chat_model_count": no_chat_count,
+        "no_chat_model_rate": round(no_chat_count / finished, 4) if finished else None,
+        "skill_handled_count": skill_handled_count,
+        "skill_handled_rate": round(skill_handled_count / finished, 4) if finished else None,
+        "skill_expected_n": len(skill_expected),
+        "skill_expected_no_chat": skill_expected_no_chat,
+        "wrong_pick_count": len(wrong_picks),
+        "wrong_pick_rate": round(len(wrong_picks) / finished, 4) if finished else None,
+        "wrong_picks": wrong_picks,
+        "skill_handons": handons,
+        "step_latency_ms": step_latency_ms,
+        "cases": case_rows,
+    }
+
+
 def _run_e2e_subprocess(
     runner_path: Path,
     *,
@@ -1530,25 +1738,53 @@ def _run_e2e_subprocess(
     decision_url: str | None,
     decision_model: str | None,
     decision_api_key_env: str | None,
+    timeout_s: float | None = None,
+    case_count: int | None = None,
 ) -> dict[str, Any]:
-    cmd = [
-        sys.executable, str(runner_path),
-        "--chat-url", chat_url,
-        "--chat-model", chat_model,
-    ]
-    if chat_api_key_env:
-        cmd.extend(["--chat-api-key-env", chat_api_key_env])
-    if decision_url and decision_model:
-        cmd.extend(["--decision-url", decision_url, "--decision-model", decision_model])
-        if decision_api_key_env:
-            cmd.extend(["--decision-api-key-env", decision_api_key_env])
-    env = dict(os.environ)
-    env.pop("OPENCODE_API_KEY", None)
-    env.pop("OPENCODE_GO_API_KEY", None)
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"e2e_exit_{proc.returncode}")
-    return json.loads(proc.stdout)
+    keep_keys = [k for k in (chat_api_key_env, decision_api_key_env) if k and not _is_e2e_blocked_env(k)]
+    env = _clean_e2e_env(dict(os.environ), keep_keys=keep_keys)
+    eff_count = case_count if case_count is not None and case_count > 0 else _probe_e2e_case_count(runner_path, env)
+    eff_timeout = timeout_s if timeout_s is not None else e2e_timeout_s(eff_count)
+    decision_mode = "local" if (decision_url and decision_model) else "off"
+
+    with tempfile.TemporaryDirectory(prefix="onmysayso-e2e-out-") as td:
+        progress_path = Path(td) / "cases.jsonl"
+        cmd = [
+            sys.executable, str(runner_path),
+            "--chat-url", chat_url,
+            "--chat-model", chat_model,
+            "--cases-out", str(progress_path),
+        ]
+        if chat_api_key_env and chat_api_key_env in env:
+            cmd.extend(["--chat-api-key-env", chat_api_key_env])
+        if decision_url and decision_model:
+            cmd.extend(["--decision-url", decision_url, "--decision-model", decision_model])
+            if decision_api_key_env and decision_api_key_env in env:
+                cmd.extend(["--decision-api-key-env", decision_api_key_env])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=eff_timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            partial = _partial_from_cases_jsonl(
+                progress_path,
+                fallback_total=eff_count,
+                decision_mode=decision_mode,
+                decision_model=decision_model,
+            )
+            if partial is not None:
+                return partial
+            raise TimeoutError("e2e_timeout") from exc
+        if proc.returncode != 0:
+            partial = _partial_from_cases_jsonl(
+                progress_path,
+                fallback_total=eff_count,
+                decision_mode=decision_mode,
+                decision_model=decision_model,
+            )
+            if partial is not None:
+                partial["timed_out"] = False
+                return partial
+            raise RuntimeError(f"e2e_exit_{proc.returncode}")
+        return json.loads(proc.stdout)
 
 
 def _sanitize_e2e_tag(val: Any) -> str | None:
@@ -1574,6 +1810,7 @@ def run_end_to_end_stage(
     seed: int = DEFAULT_SEED,
     e2e_runner: Callable[..., dict[str, Any]] | None = None,
     runner_path: Path = DEFAULT_E2E_RUNNER,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
     case_ver = CASE_SET_VERSIONS["end_to_end"]
     clean_model = _sanitize_model_name(chat_model, "chat_model") if chat_model is not None else None
@@ -1617,6 +1854,7 @@ def run_end_to_end_stage(
                 decision_url=decision_url,
                 decision_model=clean_dec_model,
                 decision_api_key_env=decision_api_key_env,
+                timeout_s=timeout_s,
             )
         )
     except Exception as exc:  # noqa: BLE001 - fixed reason + class name only
@@ -1629,19 +1867,33 @@ def run_end_to_end_stage(
     case_ver = _sanitize_e2e_tag(raw.get("case_set_version")) or case_ver
     c_hash = raw.get("case_hash") if isinstance(raw.get("case_hash"), str) and _SAFE_HASH_RE.fullmatch(raw["case_hash"]) else None
     r_hash = raw.get("runner_hash") if isinstance(raw.get("runner_hash"), str) and _SAFE_HASH_RE.fullmatch(raw["runner_hash"]) else None
+    s_hash = raw.get("sources_hash") if isinstance(raw.get("sources_hash"), str) and _SAFE_HASH_RE.fullmatch(raw["sources_hash"]) else None
     eff_dec_mode = raw.get("decision_mode") if raw.get("decision_mode") in E2E_DECISION_MODES else decision_mode
+    raw_dec_model = raw.get("decision_model")
+    eff_dec_model: str | None = None
+    if eff_dec_mode == "local":
+        cand_dec = raw_dec_model if isinstance(raw_dec_model, str) and raw_dec_model else clean_dec_model
+        if cand_dec:
+            try:
+                eff_dec_model = _sanitize_model_name(cand_dec, "decision_model")
+            except ValueError:
+                eff_dec_model = clean_dec_model
     fp = compute_stage_fingerprint(
         "end_to_end",
         case_set_version=case_ver,
         case_hash=c_hash,
         seed=seed,
-        settings={"decision_mode": eff_dec_mode},
-        code_hash=_stage_code_hash("end_to_end", extra_code_hash=r_hash),
+        settings={"decision_mode": eff_dec_mode, "decision_model": eff_dec_model},
+        code_hash=_stage_code_hash("end_to_end", extra_code_hash=s_hash or r_hash),
     )
 
     n = int(raw.get("n") or 0)
     completed = int(raw.get("completed") or 0)
     errors = int(raw.get("errors") or 0)
+    dec_calls = max(0, int(raw.get("decision_calls") or 0))
+    dec_failures = max(0, int(raw.get("decision_failures") or 0))
+    blocked_egress = max(0, int(raw.get("blocked_egress_attempts") or 0))
+    timed_out = bool(raw.get("timed_out", False))
     raw_steps_val = raw.get("step_latency_ms")
     raw_steps: dict[str, Any] = raw_steps_val if isinstance(raw_steps_val, dict) else {}
     step_latency: dict[str, dict[str, Any]] = {}
@@ -1669,6 +1921,24 @@ def run_end_to_end_stage(
             "expected_skill": _sanitize_e2e_tag(item.get("expected_skill")),
             "via": _sanitize_e2e_tag(item.get("via")) or "unknown",
             "reason": _sanitize_e2e_tag(item.get("reason")) or "unknown",
+        })
+    raw_wrong_val = raw.get("wrong_picks")
+    raw_wrong: list[Any] = raw_wrong_val if isinstance(raw_wrong_val, list) else []
+    wrong_picks: list[dict[str, str | None]] = []
+    for item in raw_wrong:
+        if not isinstance(item, dict):
+            continue
+        cid = _sanitize_e2e_tag(item.get("case_id"))
+        if not cid:
+            continue
+        exp_kind = str(item.get("expected") or "chat")
+        wrong_picks.append({
+            "case_id": cid,
+            "expected": exp_kind if exp_kind in E2E_EXPECTED_KINDS else "chat",
+            "expected_skill": _sanitize_e2e_tag(item.get("expected_skill")),
+            "picked_skill": _sanitize_e2e_tag(item.get("picked_skill")),
+            "via": _sanitize_e2e_tag(item.get("via")) or "unknown",
+            "reason": _sanitize_e2e_tag(item.get("reason")) or "wrong_pick",
         })
     raw_cases_val = raw.get("cases")
     raw_cases: list[Any] = raw_cases_val if isinstance(raw_cases_val, list) else []
@@ -1698,22 +1968,49 @@ def run_end_to_end_stage(
             "fields": fields,
             "handon_reason": _sanitize_e2e_tag(c.get("handon_reason")),
             "needed_chat_model": bool(c.get("needed_chat_model", True)),
+            "expected_result_ok": bool(c.get("expected_result_ok", False)),
+            "wrong_pick": bool(c.get("wrong_pick", False)),
+            "skill_handled_ok": bool(c.get("skill_handled_ok", False)),
+            "no_chat_model_ok": bool(c.get("no_chat_model_ok", False)),
+            "decision_calls": max(0, int(c.get("decision_calls") or 0)),
+            "decision_failures": max(0, int(c.get("decision_failures") or 0)),
+            "blocked_egress_attempts": max(0, int(c.get("blocked_egress_attempts") or 0)),
             "outcome": _sanitize_e2e_tag(c.get("outcome")) or "unknown",
             "reply_non_empty": bool(c.get("reply_non_empty", False)),
             "reply_chars": max(0, int(c.get("reply_chars") or 0)),
         })
     if completed == 0:
         return _failed(
-            case_ver, seed, "all_calls_failed",
+            case_ver, seed, "egress_blocked" if blocked_egress > 0 else "all_calls_failed",
             n=n, model_name=clean_model, file_or_quant=clean_quant,
             server=clean_server, server_version=clean_version,
-            case_hash=c_hash, fingerprint=fp, errors=errors or n,
-            extra={"decision_mode": eff_dec_mode, "runner_hash": r_hash, "warmup": False},
+            case_hash=c_hash, fingerprint=fp, errors=errors + blocked_egress or n,
+            extra={
+                "decision_mode": eff_dec_mode,
+                "decision_model": eff_dec_model,
+                "runner_hash": r_hash,
+                "sources_hash": s_hash,
+                "timed_out": timed_out,
+                "warmup": False,
+            },
         )
+    if blocked_egress > 0:
+        status, reason = "failed", "egress_blocked"
+    elif eff_dec_mode == "local" and dec_calls > 0 and dec_failures >= dec_calls:
+        status, reason = "failed", "decision_all_failed"
+    elif timed_out:
+        status, reason = "partial", "e2e_timeout"
+    elif eff_dec_mode == "local" and dec_failures > 0:
+        status, reason = "partial", "decision_partial"
+    else:
+        status, reason = _stage_status(completed, errors), None
+    total_errors = errors + dec_failures + blocked_egress
     wall_s = total_ms / 1000.0
     tp = (completed / wall_s) if wall_s > 0 else None
     no_chat_rate = _clean_num(raw.get("no_chat_model_rate"), 4)
     skill_rate = _clean_num(raw.get("skill_handled_rate"), 4)
+    wrong_pick_count = len(wrong_picks) if raw_wrong else max(0, int(raw.get("wrong_pick_count") or 0))
+    wrong_pick_rate = _clean_num(raw.get("wrong_pick_rate"), 4)
     return _ok(
         case_set_version=case_ver,
         case_hash=c_hash,
@@ -1729,7 +2026,8 @@ def run_end_to_end_stage(
         throughput_value=tp,
         throughput_unit="req/s",
         peak_memory_gb=None,
-        status=_stage_status(completed, errors),
+        status=status,
+        reason=reason,
         quality={
             "metric": "no_chat_model_rate",
             "score": no_chat_rate,
@@ -1737,14 +2035,23 @@ def run_end_to_end_stage(
             "skill_handled_rate": skill_rate,
             "skill_expected_n": int(raw.get("skill_expected_n") or 0),
             "skill_expected_no_chat": int(raw.get("skill_expected_no_chat") or 0),
-            "errors": errors,
+            "wrong_pick_count": wrong_pick_count,
+            "wrong_pick_rate": wrong_pick_rate,
+            "decision_calls": dec_calls,
+            "decision_failures": dec_failures,
+            "blocked_egress_attempts": blocked_egress,
+            "errors": total_errors,
         },
         extra={
             "decision_mode": eff_dec_mode,
+            "decision_model": eff_dec_model,
             "runner_hash": r_hash,
+            "sources_hash": s_hash,
             "step_latency_ms": step_latency,
             "skill_handons": handons,
+            "wrong_picks": wrong_picks,
             "e2e_cases": e2e_cases,
+            "timed_out": timed_out,
             "total_wall_s": round(wall_s, 3),
             "warmup": False,
         },
@@ -1949,6 +2256,17 @@ def render_markdown(report: Any) -> str:
         lines.append(row)
     e2e = _as_dict(stages.get("end_to_end"))
     e2e_extra = _as_dict(e2e.get("extra"))
+    e2e_q = _as_dict(e2e.get("quality"))
+    if e2e_extra.get("decision_model") is not None or e2e_q.get("decision_calls") is not None:
+        lines.extend([
+            "",
+            "## End-to-end decision accounting",
+            "",
+            f"- **Decision model:** {_md_cell(e2e_extra.get('decision_model'))}",
+            f"- **Decision calls / failures:** {_fmt_num(e2e_q.get('decision_calls'))} / {_fmt_num(e2e_q.get('decision_failures'))}",
+            f"- **Wrong picks:** {_fmt_num(e2e_q.get('wrong_pick_count'))}",
+            f"- **Blocked egress attempts:** {_fmt_num(e2e_q.get('blocked_egress_attempts'))}",
+        ])
     steps = e2e_extra.get("step_latency_ms")
     if isinstance(steps, dict) and steps:
         lines.extend(["", "## End-to-end step latencies", "", "| Step | p50 (ms) | p95 (ms) | n |", "| --- | --- | --- | --- |"])
@@ -1961,6 +2279,12 @@ def render_markdown(report: Any) -> str:
         for item in handons:
             it = _as_dict(item)
             lines.append(f"| `{_md_cell(it.get('case_id'))}` | {_md_cell(it.get('expected_skill'))} | {_md_cell(it.get('via'))} | {_md_cell(it.get('reason'))} |")
+    wrong_picks = e2e_extra.get("wrong_picks")
+    if isinstance(wrong_picks, list) and wrong_picks:
+        lines.extend(["", "## End-to-end wrong picks", "", "| Case | Expected | Expected skill | Picked skill | Reason |", "| --- | --- | --- | --- | --- |"])
+        for item in wrong_picks:
+            it = _as_dict(item)
+            lines.append(f"| `{_md_cell(it.get('case_id'))}` | {_md_cell(it.get('expected'))} | {_md_cell(it.get('expected_skill'))} | {_md_cell(it.get('picked_skill'))} | {_md_cell(it.get('reason'))} |")
     lines.append("")
     return "\n".join(lines)
 
@@ -2111,8 +2435,14 @@ def _validate_stage(stage_name: str, st: Any, idx: int) -> None:
         _check_tag(extra.get("snapshot_version"), idx, f"{where}.extra.snapshot_version")
         if extra.get("decision_mode") is not None and extra["decision_mode"] not in E2E_DECISION_MODES:
             raise _err(idx, f"invalid {where}.extra.decision_mode")
+        if extra.get("decision_model") is not None:
+            _check_tag(extra.get("decision_model"), idx, f"{where}.extra.decision_model", allow_none=False, rx=_SAFE_MODEL_RE)
         if extra.get("runner_hash") is not None:
             _check_tag(extra.get("runner_hash"), idx, f"{where}.extra.runner_hash", allow_none=False, rx=_SAFE_HASH_RE)
+        if extra.get("sources_hash") is not None:
+            _check_tag(extra.get("sources_hash"), idx, f"{where}.extra.sources_hash", allow_none=False, rx=_SAFE_HASH_RE)
+        if extra.get("timed_out") is not None and not isinstance(extra["timed_out"], bool):
+            raise _err(idx, f"invalid {where}.extra.timed_out")
         if extra.get("step_latency_ms") is not None:
             sl = extra["step_latency_ms"]
             if not isinstance(sl, dict):
@@ -2140,13 +2470,30 @@ def _validate_stage(stage_name: str, st: Any, idx: int) -> None:
                 _check_tag(item.get("expected_skill"), idx, f"{where}.extra.skill_handons.expected_skill", rx=_SAFE_REASON_RE)
                 _check_tag(item.get("via"), idx, f"{where}.extra.skill_handons.via", allow_none=False, rx=_SAFE_REASON_RE)
                 _check_tag(item.get("reason"), idx, f"{where}.extra.skill_handons.reason", allow_none=False, rx=_SAFE_REASON_RE)
+        if extra.get("wrong_picks") is not None:
+            wp = extra["wrong_picks"]
+            if not isinstance(wp, list):
+                raise _err(idx, f"invalid {where}.extra.wrong_picks")
+            for item in wp:
+                if not isinstance(item, dict):
+                    raise _err(idx, f"invalid {where}.extra.wrong_picks entry")
+                _check_keys(item, frozenset({"case_id", "expected", "expected_skill", "picked_skill", "via", "reason"}), idx, f"{where}.extra.wrong_picks")
+                _check_tag(item.get("case_id"), idx, f"{where}.extra.wrong_picks.case_id", allow_none=False, rx=_SAFE_REASON_RE)
+                if item.get("expected") not in E2E_EXPECTED_KINDS:
+                    raise _err(idx, f"invalid {where}.extra.wrong_picks.expected")
+                _check_tag(item.get("expected_skill"), idx, f"{where}.extra.wrong_picks.expected_skill", rx=_SAFE_REASON_RE)
+                _check_tag(item.get("picked_skill"), idx, f"{where}.extra.wrong_picks.picked_skill", rx=_SAFE_REASON_RE)
+                _check_tag(item.get("via"), idx, f"{where}.extra.wrong_picks.via", allow_none=False, rx=_SAFE_REASON_RE)
+                _check_tag(item.get("reason"), idx, f"{where}.extra.wrong_picks.reason", allow_none=False, rx=_SAFE_REASON_RE)
         if extra.get("e2e_cases") is not None:
             ec = extra["e2e_cases"]
             if not isinstance(ec, list):
                 raise _err(idx, f"invalid {where}.extra.e2e_cases")
             allowed_ec = frozenset({
                 "id", "expected", "expected_skill", "via", "skill", "tools", "fields",
-                "handon_reason", "needed_chat_model", "outcome", "reply_non_empty", "reply_chars",
+                "handon_reason", "needed_chat_model", "expected_result_ok", "wrong_pick",
+                "skill_handled_ok", "no_chat_model_ok", "decision_calls", "decision_failures",
+                "blocked_egress_attempts", "outcome", "reply_non_empty", "reply_chars",
             })
             for item in ec:
                 if not isinstance(item, dict):
@@ -2169,6 +2516,12 @@ def _validate_stage(stage_name: str, st: Any, idx: int) -> None:
                 for bk in ("needed_chat_model", "reply_non_empty"):
                     if not isinstance(item.get(bk), bool):
                         raise _err(idx, f"invalid {where}.extra.e2e_cases.{bk}")
+                for opt_bk in ("expected_result_ok", "wrong_pick", "skill_handled_ok", "no_chat_model_ok"):
+                    if opt_bk in item and not isinstance(item[opt_bk], bool):
+                        raise _err(idx, f"invalid {where}.extra.e2e_cases.{opt_bk}")
+                for opt_ik in ("decision_calls", "decision_failures", "blocked_egress_attempts"):
+                    if opt_ik in item and (not _is_int(item[opt_ik]) or not (0 <= item[opt_ik] <= _MAX_COUNT)):
+                        raise _err(idx, f"invalid {where}.extra.e2e_cases.{opt_ik}")
                 if not _is_int(item.get("reply_chars")) or not (0 <= item["reply_chars"] <= _MAX_COUNT):
                     raise _err(idx, f"invalid {where}.extra.e2e_cases.reply_chars")
         if extra.get("reasoning") is not None and extra["reasoning"] not in REASONING_VALUES:

@@ -838,12 +838,12 @@ def test_chat_stage_uses_core_snapshot_by_default_and_fingerprints(monkeypatch):
         model_info_fn=lambda *_a: {},
     )
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "chat-core-v1"
+    assert st["case_set_version"] == "chat-core-v2"
     assert st["extra"]["snapshot_version"] == hardware.chat_snapshot.CURRENT_CHAT_SNAPSHOT
     assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
     assert "You are SaySo" in captured[0]["system"]
     tool_names = {t["function"]["name"] for t in captured[0]["tools"]}
-    assert {"set_timer", "home_assistant", "weather", "remember", "get_time"} <= tool_names
+    assert {"set_timer", "home_assistant", "weather", "remember", "get_time", "announce", "lists", "alarms", "reminders"} <= tool_names
     assert st["n"] >= 20 and st["latency"]["p95_ms"] == 40.0
 
     # Changing reasoning changes the fingerprint
@@ -1327,3 +1327,105 @@ def test_run_chat_stage_counts_reply_probe_partial_errors():
     assert st["quality"]["errors"] == 2
     assert st["extra"]["reply_errors"] == 2
     assert st["extra"]["reply_total_ms_p95"] is None
+
+
+def test_e2e_timeout_scales_and_keeps_finished_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert hardware.e2e_timeout_s(1) < hardware.e2e_timeout_s(20) < hardware.e2e_timeout_s(50)
+    assert hardware.e2e_timeout_s(20) > 300.0
+
+    # Fake child writes _meta + 2 finished cases to --cases-out, verifies env scrubbing, then stalls.
+    fake_runner = tmp_path / "slow_e2e.py"
+    fake_runner.write_text(
+        """import argparse, json, os, sys, time
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument("--case-count", action="store_true")
+ap.add_argument("--chat-url")
+ap.add_argument("--chat-model")
+ap.add_argument("--cases-out", type=Path)
+ap.add_argument("--decision-url")
+ap.add_argument("--decision-model")
+a = ap.parse_args()
+if a.case_count:
+    print(5)
+    raise SystemExit(0)
+for bad in ("OPENCODE_API_KEY", "OPENAI_API_KEY", "ONMYSAYSO_SECRET_DIR", "BRAVE_API_KEY"):
+    if bad in os.environ:
+        raise SystemExit(9)
+with a.cases_out.open("w", encoding="utf-8") as f:
+    f.write(json.dumps({"_meta": {"case_set_version": "e2e-household-v1", "case_hash": "1111222233334444", "runner_hash": "aaaabbbbccccdddd", "sources_hash": "eeeeeeeeffffffff", "decision_mode": "local", "decision_model": "dec-m", "total_cases": 5}}) + "\\n")
+    for cid in ("c1", "c2"):
+        f.write(json.dumps({"_case": {"id": cid, "expected": "skill", "expected_skill": "timer_set", "via": "decision", "skill": "timer_set", "tools": ["set_timer"], "fields": [], "handon_reason": None, "needed_chat_model": False, "expected_result_ok": True, "wrong_pick": False, "skill_handled_ok": True, "no_chat_model_ok": True, "decision_calls": 1, "decision_failures": 0, "blocked_egress_attempts": 0, "outcome": "complete", "reply_non_empty": True, "reply_chars": 12, "ms": {"core_total": 10.0}}}) + "\\n")
+    f.flush()
+time.sleep(10)
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENCODE_API_KEY", "sk-leak")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-leak")
+    monkeypatch.setenv("ONMYSAYSO_SECRET_DIR", "/tmp/leak")
+    monkeypatch.setenv("BRAVE_API_KEY", "sk-leak")
+
+    st = hardware.run_end_to_end_stage(
+        chat_url="http://127.0.0.1:18090/v1",
+        chat_model="local-chat",
+        decision_url="http://127.0.0.1:18090/v1",
+        decision_model="dec-m",
+        runner_path=fake_runner,
+        timeout_s=0.5,
+    )
+    assert st["status"] == "partial"
+    assert st["reason"] == "e2e_timeout"
+    assert st["n"] == 5
+    assert st["extra"]["timed_out"] is True
+    assert len(st["extra"]["e2e_cases"]) == 2
+    assert st["extra"]["decision_model"] == "dec-m"
+    assert st["quality"]["decision_calls"] == 2
+    assert st["quality"]["no_chat_model_rate"] == 1.0
+    rep = hardware.build_report({"end_to_end": st}, label="slow-box", hardware=_fake_hw())
+    hardware._validate_report(rep, 0)
+
+
+def test_stage_code_hashes_cover_inputs_requests_timing_and_scoring(monkeypatch: pytest.MonkeyPatch):
+    from onmysayso_bench import eval_score, router_eval
+    from onmysayso_router import route as router_route
+
+    # Chat hash tracks local_bench, eval_score, and chat_snapshot files.
+    orig_source_hash = hardware._source_hash
+    seen: dict[str, list[object]] = {}
+
+    def spy_hash(*objs):
+        seen.setdefault(current, []).extend(objs)
+        return orig_source_hash(*objs)
+
+    monkeypatch.setattr(hardware, "_source_hash", spy_hash)
+    for stage in ("chat", "decision", "stt", "tts", "speaker_embedding", "end_to_end"):
+        current = stage
+        hardware._stage_code_hash(stage, extra_code_hash="0123456789abcdef")
+
+    assert Path(local_bench.__file__) in seen["chat"]
+    assert Path(eval_score.__file__) in seen["chat"]
+    assert Path(hardware.chat_snapshot.__file__) in seen["chat"]
+    assert Path(router_eval.__file__) in seen["decision"]
+    assert Path(router_route.__file__) in seen["decision"]
+    assert Path(eval_score.__file__) in seen["decision"]
+    assert hardware.generate_synthetic_speech in seen["stt"]
+    assert repr(hardware.STT_SYNTHETIC_DURS) in seen["stt"]
+    assert hardware._norm_words in seen["stt"]
+    assert Path(eval_score.__file__) in seen["stt"]
+    assert repr(hardware.TTS_PHRASES) in seen["tts"]
+    assert hardware._has_clipping_run in seen["tts"]
+    assert hardware.generate_synthetic_speech in seen["speaker_embedding"]
+    assert repr(hardware.SPEAKER_SYNTHETIC_F0S) in seen["speaker_embedding"]
+    assert hardware._cosine in seen["speaker_embedding"]
+    assert Path(eval_score.__file__) in seen["end_to_end"]
+    assert "0123456789abcdef" in seen["end_to_end"]
+
+
+def test_benchmarking_docs_example_uses_real_prompt_and_six_stages():
+    doc = (Path(__file__).resolve().parents[3] / "docs" / "BENCHMARKING.md").read_text(encoding="utf-8")
+    assert "five stages" not in doc.lower()
+    assert "all six stages" in doc.lower()
+    assert "--chat-cases core" in doc
+    assert "--chat-cases base" not in doc
+    assert "core-chat-v2.json" in doc
