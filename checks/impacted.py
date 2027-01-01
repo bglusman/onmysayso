@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from checks import lib_graph
+from checks import lib_graph, pytest_parts
 
 ROOT = lib_graph.ROOT
 SECONDS_FILE = "checks/pytest_timings.json"
@@ -32,7 +32,7 @@ DEFAULT_SECONDS = 1.0
 MAX_JOBS = 4
 SKIP_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".data", ".pytest_cache", ".ruff_cache"}
 GENERIC_DIR_NAMES = {"src", "tests", "test", "docs", "apps", "libs", "checks", "evals", "core-py", "scripts"}
-NON_PY_EXTS = {".json", ".lua", ".toml", ".html", ".js", ".yaml", ".yml", ".md"}
+SKIP_NON_PY_EXTS = {".pyc", ".pyo", ".so", ".dylib", ".dll", ".o", ".a", ".class"}
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ def _iter_py_files(root: Path) -> list[str]:
     return sorted(out)
 
 
-def discover_tests(root: Path = ROOT) -> list[str]:
+def collected_roots(root: Path = ROOT) -> list[str]:
     pyproject = root / "pyproject.toml"
     roots: list[str] = ["tests", "libs", "apps", "core-py/tests"]
     if pyproject.is_file():
@@ -90,8 +90,12 @@ def discover_tests(root: Path = ROOT) -> list[str]:
             roots = [str(p) for p in tp]
             if "core-py/tests" not in roots:
                 roots.append("core-py/tests")
+    return roots
+
+
+def discover_tests(root: Path = ROOT) -> list[str]:
     found: set[str] = set()
-    for base in roots:
+    for base in collected_roots(root):
         p = root / base
         if not p.exists():
             continue
@@ -115,13 +119,15 @@ def _module_name(rel: str) -> str | None:
     p = PurePosixPath(rel)
     if p.suffix != ".py":
         return None
-    parts = p.parts
+    parts = list(p.parts)
+    if not parts:
+        return None
     if len(parts) >= 4 and parts[0] in ("libs", "apps") and parts[2] == "src":
-        mod_parts = list(parts[3:])
+        mod_parts = parts[3:]
     elif parts[0] == "core-py" and len(parts) >= 2 and parts[1] != "tests":
-        mod_parts = list(parts[1:])
+        mod_parts = parts[1:]
     elif parts[0] in ("checks", "evals", "tests"):
-        mod_parts = list(parts)
+        mod_parts = parts
     else:
         return None
     if mod_parts[-1] == "__init__.py":
@@ -271,6 +277,9 @@ def _resolve_imports(
                         add_dotted(f"{node.module}.{alias.name}")
                 if in_tests and not mod_to_files.get(node.module):
                     add_sibling(node.module)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            add_sibling(f"{node.module}.{alias.name}")
     deps.discard(rel)
     return deps
 
@@ -368,20 +377,18 @@ def resolve_base(base: str | None, root: Path = ROOT) -> tuple[str, str]:
 
 def changed_files(base: str, root: Path = ROOT) -> list[str]:
     diff = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--name-only", base],
+        ["git", "diff", "--no-ext-diff", "--name-only", "-z", base],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
-    ).stdout.splitlines()
+    ).stdout.decode("utf-8", "surrogateescape").split("\0")
     untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
-    ).stdout.splitlines()
-    return sorted({p.strip().replace("\\", "/") for p in (*diff, *untracked) if p.strip()})
+    ).stdout.decode("utf-8", "surrogateescape").split("\0")
+    return sorted({p.replace("\\", "/") for p in (*diff, *untracked) if p})
 
 
 def plan(
@@ -464,7 +471,7 @@ def plan(
         if p.name == "pyproject.toml":
             for t in _pyproject_dependents(rel, root, all_tests):
                 seed(t, 1, f"package {rel}")
-        if p.suffix.lower() in NON_PY_EXTS or p.suffix == "":
+        if p.suffix.lower() not in SKIP_NON_PY_EXTS:
             for py_rel in all_py:
                 if _matches_non_py(rel, py_rel, facts[py_rel]):
                     seed(py_rel, 1 if py_rel in all_test_set else 0, f"refs {rel}")
@@ -472,6 +479,14 @@ def plan(
     while queue:
         cur = queue.popleft()
         cur_d = dist[cur]
+        if PurePosixPath(cur).name == "conftest.py":
+            folder = PurePosixPath(cur).parent
+            for t in all_tests:
+                if folder == PurePosixPath(".") or PurePosixPath(t).is_relative_to(folder):
+                    if t not in dist or cur_d + 1 < dist[t]:
+                        dist[t] = cur_d + 1
+                        reasons[t] = f"below {cur}"
+                        queue.append(t)
         for nxt in rev_deps.get(cur, ()):
             nxt_d = cur_d + 1
             if nxt not in dist or nxt_d < dist[nxt]:
@@ -534,9 +549,12 @@ def _partition(files: list[str], seconds_map: dict[str, float], jobs: int) -> li
     return out
 
 
-def _run_chunk(chunk: list[str], root: Path, basetemp: Path, cachedir: Path) -> tuple[int, str]:
+def _run_chunk(
+    chunk: list[str], root: Path, basetemp: Path, cachedir: Path, *, serial: bool = False
+) -> tuple[int, str]:
     cmd = [
         sys.executable, "-m", "pytest", "-q",
+        *(["-n", "0"] if serial else []),
         f"--basetemp={basetemp}",
         "-o", f"cache_dir={cachedir}",
         *chunk,
@@ -544,6 +562,27 @@ def _run_chunk(chunk: list[str], root: Path, basetemp: Path, cachedir: Path) -> 
     run = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
     output = (run.stdout + ("\n" + run.stderr if run.stderr else "")).strip()
     return run.returncode, output
+
+
+def _find_serial_files(files: list[str], root: Path) -> set[str]:
+    """Collect each core/non-core group to find files containing ``@pytest.mark.serial`` tests.
+
+    If collection fails for a group, mark the whole group serial so it runs alone and surfaces the error.
+    """
+    core = [f for f in files if f.startswith("core-py/")]
+    non_core = [f for f in files if not f.startswith("core-py/")]
+    serial: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="impacted-collect-") as tmp:
+        for idx, group in enumerate((non_core, core)):
+            if not group:
+                continue
+            out = Path(tmp) / f"collect-{idx}.json"
+            rc, data = pytest_parts.collect_counts(out, group, root=root)
+            if rc != 0:
+                serial.update(group)
+                continue
+            serial.update(data.get("serial_files", ()))
+    return serial
 
 
 def run_pytest(selected: tuple[str, ...], root: Path = ROOT, seconds_map: dict[str, float] | None = None,
@@ -554,28 +593,48 @@ def run_pytest(selected: tuple[str, ...], root: Path = ROOT, seconds_map: dict[s
     est = sum(timings.get(f, DEFAULT_SECONDS) for f in selected)
     if jobs is None:
         jobs = min(MAX_JOBS, max(1, os.cpu_count() or 1)) if len(selected) > 1 and est >= 5.0 else 1
-    chunks = _partition(list(selected), timings, jobs)
+    serial_set = _find_serial_files(list(selected), root) if jobs > 1 and len(selected) > 1 else set()
+    parallel_files = [f for f in selected if f not in serial_set]
+    serial_files = [f for f in selected if f in serial_set]
+    par_chunks = _partition(parallel_files, timings, jobs) if parallel_files else []
+    ser_groups = [
+        g
+        for g in (
+            [f for f in serial_files if not f.startswith("core-py/")],
+            [f for f in serial_files if f.startswith("core-py/")],
+        )
+        if g
+    ]
+    rc = 0
     with tempfile.TemporaryDirectory(prefix="impacted-pytest-") as tmp:
         tmp_path = Path(tmp)
-        if len(chunks) == 1:
-            rc, out = _run_chunk(chunks[0], root, tmp_path / "b0", tmp_path / "c0")
+        if len(par_chunks) == 1:
+            code, out = _run_chunk(par_chunks[0], root, tmp_path / "b0", tmp_path / "c0")
             if out:
                 print(out)
-            return rc
-        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-            futs = [
-                pool.submit(_run_chunk, chunk, root, tmp_path / f"b{i}", tmp_path / f"c{i}")
-                for i, chunk in enumerate(chunks)
-            ]
-            rc = 0
-            for i, fut in enumerate(futs, 1):
-                code, out = fut.result()
-                print(f"-- worker {i}/{len(chunks)} (exit {code}, {len(chunks[i - 1])} files)")
-                if out:
-                    print(out)
-                if code != 0:
-                    rc = code
-            return rc
+            if code != 0:
+                rc = code
+        elif len(par_chunks) > 1:
+            with ThreadPoolExecutor(max_workers=len(par_chunks)) as pool:
+                futs = [
+                    pool.submit(_run_chunk, chunk, root, tmp_path / f"b{i}", tmp_path / f"c{i}")
+                    for i, chunk in enumerate(par_chunks)
+                ]
+                for i, fut in enumerate(futs, 1):
+                    code, out = fut.result()
+                    print(f"-- worker {i}/{len(par_chunks)} (exit {code}, {len(par_chunks[i - 1])} files)")
+                    if out:
+                        print(out)
+                    if code != 0 and rc == 0:
+                        rc = code
+        for j, group in enumerate(ser_groups):
+            print(f"-- serial pass {j + 1}/{len(ser_groups)} ({len(group)} files)")
+            code, out = _run_chunk(group, root, tmp_path / f"sb{j}", tmp_path / f"sc{j}", serial=True)
+            if out:
+                print(out)
+            if code != 0 and rc == 0:
+                rc = code
+    return rc
 
 
 def _format_summary(p: Plan, ran: bool) -> str:
@@ -602,16 +661,31 @@ def _format_summary(p: Plan, ran: bool) -> str:
     return "\n".join(lines)
 
 
+def _resolve_jobs(jobs: str | int | None) -> int | None:
+    if jobs is not None:
+        parsed = pytest_parts.parse_jobs(str(jobs))
+        return parsed if isinstance(parsed, int) else None
+    raw = os.environ.get("ONMYSAYSO_PYTEST_JOBS")
+    if not raw or raw == "auto":
+        return None
+    parsed = pytest_parts.parse_jobs(raw)
+    return parsed if isinstance(parsed, int) else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run only tests impacted by a change (not the full gate).")
     parser.add_argument("--base", default=None, help="Git ref to diff against (default: merge-base with origin/main).")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help=f"Time budget in seconds (default: {DEFAULT_BUDGET:g}).")
-    parser.add_argument("--jobs", type=int, default=None, help="Number of parallel pytest processes.")
+    parser.add_argument("--jobs", default=None, help="Number of parallel pytest processes: auto or positive integer (or ONMYSAYSO_PYTEST_JOBS).")
     parser.add_argument("--dry-run", action="store_true", help="Print selected and deferred test files without running pytest.")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root.")
     args = parser.parse_args(argv)
     if args.budget < 0:
         parser.error("--budget must be >= 0")
+    try:
+        jobs = _resolve_jobs(args.jobs)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     root = args.root.resolve()
     base, base_note = resolve_base(args.base, root)
@@ -627,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_summary(p, ran=False))
         return 0
 
-    rc = run_pytest(p.selected, root=root, seconds_map=seconds_map, jobs=args.jobs)
+    rc = run_pytest(p.selected, root=root, seconds_map=seconds_map, jobs=jobs)
     print(_format_summary(p, ran=True))
     if rc != 0:
         print("impacted: FAIL")

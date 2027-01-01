@@ -7,8 +7,11 @@
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
 #   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
 #   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
-#   ./scripts/check --flaky [FILES]    # repeat changed (or given) test files under varied conditions up to --budget (300 s) or --runs (50)
+#   ./scripts/check --flaky [FILES]    # repeat changed (or given) tests across every kind until all required rounds pass
+#   ./scripts/check --flaky-new        # before a pull request: prove every new or changed test (vs origin/main) is steady
 #   ./scripts/check --counts-out F  # write JSON test counts for --part pytest:K/N or --part pytest-count
+#   ./scripts/check --serial        # run pytest serially (same as --jobs 1 or ONMYSAYSO_PYTEST_JOBS=1)
+#   ./scripts/check --jobs N        # pytest workers per suite: auto (default) or positive integer (or ONMYSAYSO_PYTEST_JOBS)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,10 +20,13 @@ unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
 export PYTHONDONTWRITEBYTECODE=1
 
-fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 base="" budget="" runs="" flaky_files=()
+fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 flaky_new=0 base="" budget="" runs="" min_rounds="" pytest_jobs="${ONMYSAYSO_PYTEST_JOBS:-auto}" flaky_files=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
+    --serial) pytest_jobs=1 ;;
+    --jobs) pytest_jobs="${2:?--jobs needs auto or a positive integer}"; shift ;;
+    --jobs=*) pytest_jobs="${1#--jobs=}" ;;
     --range) range="${2:?--range needs BASE..HEAD}"; shift ;;
     --range=*) range="${1#--range=}" ;;
     --lib) lib="${2:?--lib needs a lib dir name, e.g. onmysayso-bench}"; shift ;;
@@ -30,12 +36,14 @@ while [ $# -gt 0 ]; do
     --counts-out=*) counts_out="${1#--counts-out=}" ;;
     --impacted) impacted=1; part="checks"; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then base="$2"; shift; fi ;;
     --flaky) flaky=1 ;;
+    --flaky-new) flaky=1; flaky_new=1 ;;
     --base) base="${2:?--base needs a git ref}"; shift ;;
     --runs) runs="${2:?--runs needs a positive integer}"; shift ;;
+    --min-rounds) min_rounds="${2:?--min-rounds needs a positive integer}"; shift ;;
     --budget) budget="${2:?--budget needs seconds}"; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *)
-      if [ "$flaky" -eq 1 ]; then
+      if [ "$flaky" -eq 1 ] && [ "$flaky_new" -eq 0 ]; then
         flaky_files+=("$1")
       else
         echo "unknown argument: $1" >&2; exit 2
@@ -47,19 +55,28 @@ done
 
 if [ "$flaky" -eq 1 ]; then
   if [ -n "$part" ] || [ -n "$lib" ]; then
-    echo "--flaky cannot be combined with --part or --lib" >&2
+    echo "--flaky/--flaky-new cannot be combined with --part or --lib" >&2
     exit 2
   fi
   flaky_args=()
   [ -n "$base" ] && flaky_args+=(--base "$base")
+  [ "${flaky_new:-0}" -eq 1 ] && flaky_args+=(--flaky-new)
+  # New tests need every round, and running out of time fails: the local limit only stops a hang.
+  [ "${flaky_new:-0}" -eq 1 ] && [ -z "$budget" ] && budget=1800
   [ -n "$budget" ] && flaky_args+=(--budget "$budget")
   [ -n "$runs" ] && flaky_args+=(--runs "$runs")
+  [ -n "$min_rounds" ] && flaky_args+=(--min-rounds "$min_rounds")
   exec uv run python -m checks.flaky ${flaky_args[@]+"${flaky_args[@]}"} ${flaky_files[@]+"${flaky_files[@]}"}
 fi
 
 if [ -n "$part" ] && [ -n "$lib" ]; then
   echo "--part and --lib cannot be combined" >&2
   exit 2
+fi
+python3 -c 'import sys; from checks.pytest_parts import parse_jobs; parse_jobs(sys.argv[1])' "$pytest_jobs" || exit 2
+xdist_args=()
+if [ "$pytest_jobs" != "1" ]; then
+  xdist_args=(-n "$pytest_jobs" --dist loadgroup)
 fi
 pytest_spec=""
 case "$part" in
@@ -99,6 +116,7 @@ lib_check() {
   # shellcheck disable=SC2086  # dirs is a space-separated list of paths
   git -C "$tree/repo" sparse-checkout set $dirs
   echo "checked out: $(cd "$tree/repo" && ls -d libs/* | tr '\n' ' ')"
+  # Serial: the sparse clone installs only this package, without the parallel runner, and one library is quick.
   (cd "$tree/repo" && uv run --quiet --package "$lib" pytest -q "libs/$lib/tests")
 }
 if [ -n "$lib" ]; then
@@ -123,24 +141,26 @@ step "uv sync --locked" uv sync --locked --quiet
 if [ -z "$part" ] || [ "$part" = "checks" ]; then
   step "privacy_scan" uv run python -m checks.privacy_scan
   step "ruff" uv run ruff check .
+  step "actionlint" uv run actionlint
+  step "zizmor" uv run zizmor --offline --min-severity medium .github/workflows .github/dependabot.yml
   step "pyright" uv run python -m checks.typecheck
 fi
 if [ -z "$part" ]; then
-  step "pytest" uv run pytest -q
+  step "pytest" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" -- -q
 elif [ -n "$pytest_spec" ]; then
   if [ -n "$counts_out" ]; then
-    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" --counts-out "$counts_out" -- -q
+    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" --counts-out "$counts_out" -- -q ${xdist_args[@]+"${xdist_args[@]}"}
   else
-    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" -- -q
+    step "pytest $pytest_spec" uv run python -m checks.pytest_parts run "$pytest_spec" -- -q ${xdist_args[@]+"${xdist_args[@]}"}
   fi
 elif [ "$part" = "pytest-count" ]; then
   step "pytest-count" uv run python -m checks.pytest_parts collect --out "$counts_out"
 fi
 if [ -z "$part" ] || [ "$part" = "core" ]; then
-  step "Python core tests" uv run pytest -q core-py/tests
+  step "Python core tests" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" -- -q core-py/tests
 fi
 if [ -z "$part" ] || [ "$part" = "rest" ]; then
-  step "household conformance (core-py)" uv run pytest tests/conformance/household -q --server-cmd "$PWD/.venv/bin/python core-py/endpoint.py --port {port} --config {config}"
+  step "household conformance (core-py)" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" -- tests/conformance/household -q --server-cmd "$PWD/.venv/bin/python core-py/endpoint.py --port {port} --config {config}"
   step "household simulation" uv run python -m evals.household.run > /dev/null
   # spec/: the Dafny reference model of the household policy rules (proofs) and the test vectors generated from it.
   # Locally it runs when dafny is installed (brew install dafny; pinned in spec/dafny/VERSION) and is skipped with a message
@@ -169,6 +189,10 @@ if [ -z "$part" ] || [ "$part" = "checks" ]; then
   fi
 fi
 if [ "$impacted" -eq 1 ]; then
-  step "impacted tests" uv run python -m checks.impacted ${base:+--base "$base"} ${budget:+--budget "$budget"}
+  impacted_args=()
+  [ -n "$base" ] && impacted_args+=(--base "$base")
+  [ -n "$budget" ] && impacted_args+=(--budget "$budget")
+  impacted_args+=(--jobs "$pytest_jobs")
+  step "impacted tests" uv run python -m checks.impacted ${impacted_args[@]+"${impacted_args[@]}"}
 fi
 current=""

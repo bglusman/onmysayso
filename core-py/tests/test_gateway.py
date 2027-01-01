@@ -460,3 +460,40 @@ def test_an_attested_adult_is_not_a_child_turn_and_keeps_network_tools() -> None
     d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=reg.view_for("@a:x"))
     assert d.access.basis == "gateway_attestation" and d.child is False
     assert {"web_search", "fetch_url"} <= {t.name for t in offered_tools(decision=d)}
+
+
+def test_unattested_voice_newcomer_stays_unknown_guest_with_no_person() -> None:
+    """An unattested voice-<name>-<hex> account has no newcomer rights, no person, and counts as a guest."""
+    from household.config import AttestedAccount, GatewayConfig
+    from household.gateway import GatewayRegistry
+    from household.policy import decide_turn
+    from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES
+
+    reg = GatewayRegistry({"@a:x": AttestedAccount(person="Alice", ceiling="adult")}, GatewayConfig())
+    # Bare voice-<name> without hex tag is refused outright.
+    bare = reg.identify("voice-robin", score=None, method="account")
+    assert bare is not None and bare.state == "unknown" and bare.reason == "identify_refused"
+
+    acct = "voice-robin-a1b2c3d4"
+    reg.identify(acct, score=None, method="account", introduced_role=None)
+    view = reg.view_for(acct)
+    assert view.ceiling == "unknown"
+    assert view.person is None
+    assert view.caps == (PROFILES["unknown"] & ~HIGH_HARM)
+    d = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=view)
+    assert d.guest is True and d.child is True and d.person is None
+
+    # A second unattested tag for the same name on the same connection is also refused.
+    dup = reg.identify("voice-robin-deadbeef", score=None, method="account", introduced_role="adult")
+    assert dup is not None and dup.reason == "identify_refused"
+
+    # Dropping an attested newcomer back to unattested clears person immediately and revokes in-flight epoch.
+    reg2 = GatewayRegistry({"@a:x": AttestedAccount(person="Alice", ceiling="adult")}, GatewayConfig())
+    reg2.identify(acct, score=0.9, method="voice", introduced_role="adult")
+    _, still_valid = reg2.snapshot_for_turn(acct)
+    assert reg2.view_for(acct).person == "robin" and still_valid()
+    reg2.identify(acct, score=0.9, method="voice", introduced_role=None)
+    assert not still_valid()
+    dropped = reg2.view_for(acct)
+    assert dropped.ceiling == "unknown" and dropped.person is None
+    assert decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=dropped).guest is True

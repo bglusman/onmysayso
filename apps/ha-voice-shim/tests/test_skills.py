@@ -2,6 +2,7 @@
 
 import copy
 import json
+import threading
 
 import pytest
 
@@ -236,7 +237,7 @@ def test_memory_tools_are_not_described_when_the_memory_store_is_missing(kit, ma
     up = llm_script(say("ok"))
     chat(kit.user("hello"), up, "Q", fp)
     system = up.seen[0]["messages"][0]["content"]
-    assert "tell the time" in system and "remember" not in system.split("Librarian, the household")[1].split("\n\n")[0].lower().split("tell the time")[1]
+    assert "tell the time" in system and "remember" not in system.split("Say-So, the household")[1].split("\n\n")[0].lower().split("tell the time")[1]
 
 
 def test_off_the_record_rows_carry_no_text_reply_or_conversation_id(kit, make_fast):
@@ -460,3 +461,43 @@ def test_given_the_ha_session_when_a_normal_turn_is_routed_then_it_is_not_privat
     assert router.calls == [("what is the weather like", False)]
     (row,) = kit.rows(fp)
     assert row["text"] == "what is the weather like" and row["user"] == "robin" and row["privacy_mode"] == "normal"
+
+
+def test_shim_tools_run_supplies_memory_policy_when_memory_is_none(kit, monkeypatch):
+    from ha_voice_shim import skills as shim_skills
+    from onmysayso_memory.memory import MemoryPolicy
+    from onmysayso_tools.logic import TimerManager
+
+    seen = []
+    real_dispatch = shim_skills.dispatch
+
+    def spy(name, args, ctx):
+        seen.append(ctx.memory)
+        return real_dispatch(name, args, ctx)
+
+    monkeypatch.setattr(shim_skills, "dispatch", spy)
+    tools = shim_skills.ShimTools(kit.FakeHA(), TimerManager(lambda _: None), None)
+    tools.run("get_time", {})
+    assert len(seen) == 1 and isinstance(seen[0], MemoryPolicy)
+
+
+def test_tool_calls_without_a_memory_store_do_not_start_a_thread_each(kit):
+    from ha_voice_shim import skills as shim_skills
+    from onmysayso_tools.logic import TimerManager
+
+    tools = shim_skills.ShimTools(kit.FakeHA(), TimerManager(lambda _: None), None)
+    before = threading.active_count()
+    for _ in range(5):
+        tools.run("get_time", {})
+    assert threading.active_count() == before
+
+
+def test_a_named_timer_late_in_a_long_request_does_not_cancel_the_others(kit):
+    from ha_voice_shim.skills import Skills
+    from onmysayso_tools.logic import TimerManager
+
+    skills = Skills(kit.FakeHA(), TimerManager(lambda _: None))
+    skills.timers.set(300, "pasta")
+    skills.timers.set(300, "egg")
+    assert skills.run("timer", {"action": "cancel"}, "um " * 170 + "cancel the pasta timer").ok
+    assert [label for label, _ in skills.timers.remaining()] == ["egg"]

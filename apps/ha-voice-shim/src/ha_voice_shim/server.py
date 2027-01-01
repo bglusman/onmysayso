@@ -31,7 +31,7 @@ if TYPE_CHECKING:  # the fast path pulls in the onmysayso libs; the plain shim d
     from ha_voice_shim.identity import IdentityRuntime
 
 log = logging.getLogger("ha_voice_shim")
-MODEL_NAME = "librarian"
+MODEL_NAME = "sayso"
 UNAVAILABLE = "Sorry, my thinking brain is not answering right now."
 MAX_BODY = 4_000_000
 EMPTY = "Sorry, I did not catch an answer to that."
@@ -177,6 +177,7 @@ def chat(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath | 
             turn.row["hermes_ms"] = round(hermes_ms, 1)
     error = None
     llm_ms = None
+    message: dict[str, Any]
     if turn is not None and turn.reply is not None:
         message = {"role": "assistant", "content": turn.reply}
     else:
@@ -317,6 +318,7 @@ def run_llm(body: dict[str, Any], upstream: Upstream, model: str, fast: FastPath
                 for i, c in enumerate(calls)]
         req["messages"].append({"role": "assistant", "content": msg.get("content") or None, "tool_calls": norm})
         for c in norm:
+            assert shim is not None
             fn = c["function"]
             try:
                 args = json.loads(fn.get("arguments") or "{}")
@@ -379,9 +381,9 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
         def do_GET(self) -> None:
             if self.path == "/api/tags":
                 self._send({"models": [{"name": MODEL_NAME, "model": MODEL_NAME, "modified_at": _now(), "size": 0,
-                                        "digest": "librarian-shim", "details": {}}]})
+                                        "digest": "sayso-shim", "details": {}}]})
             elif self.path == "/v1/models":
-                self._send({"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "librarian"}]})
+                self._send({"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "sayso"}]})
             elif self.path in ("/", "/api/version"):
                 self._send({"version": "0.6.0"})
             else:
@@ -414,7 +416,7 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
             else:
                 self._send({"error": "not found"}, 404)
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ARG002 - no request bodies, no headers
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: ARG002 - no request bodies, no headers
             log.info("%s %s", self.command, self.path)
 
     return Handler

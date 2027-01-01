@@ -101,8 +101,14 @@ def extract_hints(
 
 def load_mlx(model: str, language: str) -> Transcribe:
     """``model``: a Hugging Face name or a local folder. ``language``: as that model wants it ("en" or "English")."""
-    import mlx.core as mx  # pyright: ignore[reportMissingImports] - installed only on the speech host
-    from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports]
+    try:
+        import mlx.core as mx  # pyright: ignore[reportMissingImports] - installed only on the speech host
+        from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports]
+    except ImportError as exc:
+        raise ImportError(
+            "mlx and mlx-audio are required for mlx-stt-server; install them in the server's own venv "
+            "(see docs/matrix-voice-operations.md)"
+        ) from exc
 
     loaded = load_model(model)
     params = inspect.signature(loaded.generate).parameters

@@ -46,7 +46,10 @@ class MLXBackend:
     """AnyJev Backend: next-token log-softmax at the last prompt position via mlx-lm."""
 
     def __init__(self, path: str = DEFAULT_MODEL) -> None:
-        import mlx_lm  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        try:
+            import mlx_lm  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        except ImportError as exc:
+            raise ImportError("mlx-lm is required for MLXBackend; run in the eval vendor venv") from exc
 
         self.model, wrapper = mlx_lm.load(path)
         self.tokenizer = wrapper._tokenizer  # the HF tokenizer (encode / chat_template)
@@ -54,7 +57,10 @@ class MLXBackend:
 
     def next_token_logprobs(self, prompts: Sequence[str],
                             token_ids: Sequence[Sequence[int]]) -> list[np.ndarray]:
-        import mlx.core as mx  # pyright: ignore[reportMissingImports] - not installed on Linux
+        try:
+            import mlx.core as mx  # pyright: ignore[reportMissingImports] - not installed on Linux
+        except ImportError as exc:
+            raise ImportError("mlx is required for MLXBackend; run in the Apple-silicon eval vendor venv") from exc
 
         out = []
         for p, ids in zip(prompts, token_ids, strict=True):
@@ -69,7 +75,10 @@ class AnyJevRouter:
     """Eight AnyJev yes/no (noul) questions per utterance at L0; raw or dev-trained head."""
 
     def __init__(self, mode: str = "head", path: str = DEFAULT_MODEL) -> None:
-        from anyjev import Decider, Question  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        try:
+            from anyjev import Decider, Question  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        except ImportError as exc:
+            raise ImportError("anyjev is required for AnyJevRouter; run in the eval vendor venv") from exc
 
         self.mode = mode
         self.backend = MLXBackend(path)

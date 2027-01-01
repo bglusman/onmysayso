@@ -157,22 +157,46 @@ client                                   server
 {"type":"turn.start","turn_id":"t-0006","input":"text","text":"Yes.","speaker":{"account":"@alice:example.org"},"turn_source":"followup","spoken_question":"Did you mean Dashiell Hammett?"}
 ```
 
-### `speaker.identify` and `speaker.check` (gateway devices only)
+### `speaker.identify`, `speaker.check` and `speaker.remove` (gateway devices only)
 
 ```json c2s
 {"type":"speaker.identify","account":"@alice:example.org","score":0.85,"method":"both"}
 ```
 
 ```json c2s
+{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.85,"method":"voice","introduced_role":"adult"}
+```
+
+```json c2s
 {"type":"speaker.check","turn_id":"t-0003","account":"@alice:example.org","score":0.12,"mixed":false}
 ```
 
+```json c2s
+{"type":"speaker.remove","account":"voice-robin-a1b2c3d4"}
+```
+
 - Only valid on a device configured as `gateway: true` on the server (a loopback peer or an encrypted connection, no `Origin` header). On a
-  non-gateway device both get `error{bad_message}` like any unknown message type.
+  non-gateway device they get `error{bad_message}` like any unknown message type.
 - `speaker.identify`: primary per-connection identification for `account` (1-128 chars, matched exactly against
-  lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`).
+  lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`), and optional
+  `introduced_role` (`adult | teen | child`). `introduced_role` is accepted only on a gateway connection with
+  `gateway.allow_voice_newcomers = true`, only for a `voice-<name>-<hex>` account that does not collide with any
+  configured account, person, or device, and never for a configured account's name (`speaker.state{unknown,identify_refused}`).
+  The server grants no more than the household's settings grant that role (never high-harm capabilities), and takes
+  `teen` and `child` limits from policy. A `voice-<name>-<hex>` account sent without `introduced_role` stays
+  `unknown`. A later `speaker.identify` on the same open connection with a lower `introduced_role` or without it
+  drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted). Every
+  `speaker.identify` is answered with `speaker.state`.
+- Conformance: a non-gateway device sending `speaker.identify` (with or without `introduced_role`) gets
+  `error{bad_message}` without closing; a gateway device sending `introduced_role` for a configured account gets
+  `speaker.state{unknown,identify_refused}`.
 - `speaker.check`: late or mid-turn per-turn check for `turn_id` (must be one of the last 32 turns on this
   connection, else non-fatal `error{bad_message}` and no state change). Replaces any inline check for that turn.
+- `speaker.remove`: requires an identified adult household member on the same connection (a voice-introduced adult only
+  when `gateway.voice_newcomers_can_manage` is `true`, and never on a smoke connection). Clears that
+  `voice-<name>-<hex>` account's saved memories, marked moments, alarms, reminders, timers, dynamic slot, and
+  open-connection histories across all connections. Refuses configured accounts and unauthorized callers; responds with
+  `speaker.removed`.
 
 ### `listen.start` and `listen.end` (gateway devices only)
 
@@ -390,8 +414,18 @@ The server counts any other notify as delivered once the frame is sent: only hou
 {"type":"speaker.state","account":"@alice:example.org","state":"identified","reason":"identified"}
 ```
 
-Sent to gateway devices when an account slot changes state or an identification is refused. `state` is
+Sent to gateway devices in reply to every `speaker.identify` and when an account slot changes state. `state` is
 `identified | unknown`; `reason` is `identified | demoted | identify_refused`.
+
+### `speaker.removed`
+
+```json s2c
+{"type":"speaker.removed","account":"voice-robin-a1b2c3d4","removed":true,"reason":"removed"}
+```
+
+Reply to `speaker.remove`. `removed` is `true` only when the core cleared that voice-introduced account's memories,
+marked moments, alarms, reminders, timers, and open-connection histories safely; `reason` is
+`removed | no_memories | refused | unsupported_store`.
 
 ### `listening.mode`
 

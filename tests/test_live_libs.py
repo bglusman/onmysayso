@@ -17,6 +17,7 @@ RUNNING = (*CORE_RUNNING, "apps/livekit-agent/src", "apps/esphome-satellite/src"
            "apps/local-satellite/src", "apps/web-client/src", "apps/ha-voice-shim/src")
 # Modules nothing running reaches, each with why. A name covers its submodules only when it ends in ".*".
 NOT_RUNNING = {
+    "onmysayso_voice.speakerid.score_norm": "score calibration, measured by evals/voice_id; wired in only if it wins there",
     "onmysayso_bench.*": "evaluation tools",
     "onmysayso_tools.about": "used by apps/household-admin, which is not deployed in the house yet",
     "onmysayso_infra.*": "setup and repair tools, run by hand",

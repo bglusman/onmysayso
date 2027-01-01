@@ -23,7 +23,7 @@ CURSOR_TTL_S = 1800.0
 CURSOR_MAX = 64
 NOT_OFFERED = "I can't look up recipes on this turn."
 
-_LEAD = r"^(?:(?:please|hey|ok|okay|librarian|can you|could you|would you|will you|i(?: would|'d) like|i want|i need|what's|whats)[ ,]*)*"
+_LEAD = r"^(?:(?:please|hey|ok|okay|say ?so|can you|could you|would you|will you|i(?: would|'d) like|i want|i need|what's|whats)[ ,]*)*"
 _PUNCT = re.compile(r"[^\w' ]+|_")  # keeps accented letters: "crème brûlée" is one dish name
 MAX_QUERY_WORDS = 5
 # Words that make a "query" a sentence about someone, not a dish or an ingredient: left to the model, and not sent out.

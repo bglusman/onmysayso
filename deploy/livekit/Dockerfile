@@ -3,7 +3,8 @@
 # Pin PYTHON_IMAGE by digest in your site record once resolved.
 ARG PYTHON_IMAGE=python:3.12.8-slim-bookworm
 FROM ${PYTHON_IMAGE} AS build
-ARG UV_VERSION=0.13.16
+# Mirrors scripts/uv-pin.env (UV_PIN=0.14.0), enforced by scripts/uv-pin-check; not an independent tool choice.
+ARG UV_VERSION=0.14.0
 RUN pip install --no-cache-dir "uv==${UV_VERSION}"
 WORKDIR /src
 COPY pyproject.toml uv.lock ./

@@ -40,7 +40,7 @@ def main() -> None:
     a.out = assert_outside_git(a.out)  # cloned child voices must never land in a checkout
     if a.engine == "qwen3" and not a.ref_text:
         raise SystemExit("qwen3 clones only with the exact transcript of the reference (--ref-text)")
-    from mlx_audio.tts.utils import load_model
+    from mlx_audio.tts.utils import load_model  # pyright: ignore[reportMissingImports] - optional runtime package
 
     m = load_model(ENGINES[a.engine])
     sr = int(getattr(m, "sample_rate", 24000))

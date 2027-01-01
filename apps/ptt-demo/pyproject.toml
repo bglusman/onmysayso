@@ -5,7 +5,11 @@ description = "Push-to-talk household voice assistant demo, wiring the onmysayso
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.5.5",
+    "sherpa-onnx>=2.0.3",
+    "sounddevice>=0.5.6",
     "soundfile>=0.14.0",
+    "soxr>=1.2.0",
+    "websockets>=15",
     "onmysayso-bench",
     "onmysayso-memory",
     "onmysayso-providers",
@@ -13,6 +17,10 @@ dependencies = [
     "onmysayso-tools",
     "onmysayso-voice",
 ]
+
+[project.optional-dependencies]
+# Apple-silicon TTS runtime, imported lazily by ptt_demo.backends.make_tts (matches ha-chatterbox-tts).
+mlx = ["mlx-audio==0.6.9; sys_platform == 'darwin'"]
 
 [tool.uv.sources]
 onmysayso-bench = { workspace = true }

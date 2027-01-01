@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+from onmysayso_memory.memory import make_memory
 from onmysayso_tools.ha import WEATHER_ENTITY, AllowlistError, HaClient, HaError
 from onmysayso_tools.logic import (
     MAX_TIMER_S,
@@ -76,8 +77,9 @@ _DEFERRED = re.compile(r"\b(?:in|after|for)\s+(?:\w+\s+){1,3}?(?:sec|secs|second
                        r"\bin\s+half an hour\b|\b(?:later|tomorrow|tonight|then|when|until|before|after)\b|"
                        r"\bat\s+(?:\d|noon|midnight|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
                        re.IGNORECASE)
-_CANCEL_NAMED = re.compile(r"\b(?:cancel|stop|clear|delete|end)\s+(?:the |my |that |this )?(?!all\b|every\b|timers?\b|it\b|the\b|my\b|that\b|this\b|a\b)"
-                           r"(?P<label>[\w' -]+?)\s+timer\b", re.IGNORECASE)
+# single spaces and a bounded label keep this linear: the caller collapses whitespace first
+_CANCEL_NAMED = re.compile(r"\b(?:cancel|stop|clear|delete|end) (?:the |my |that |this )?(?!all\b|every\b|timers?\b|it\b|the\b|my\b|that\b|this\b|a\b)"
+                           r"(?P<label>[\w' -]{1,200}?) timer\b", re.IGNORECASE)
 # Words that say the question is about the house, not the weather outside: HA's own sensors answer those (LLM path).
 _INDOORS = re.compile(r"\b(inside|in here|indoors|in the house|thermostat|upstairs|downstairs)\b", re.IGNORECASE)
 
@@ -128,7 +130,7 @@ class Skills:
             return SkillResult(True, "timer", say)
         action = a.params["action"]
         if action == "cancel":
-            if m := _CANCEL_NAMED.search(text):  # "cancel the pasta timer": only that one, never all of them
+            if m := _CANCEL_NAMED.search(" ".join(text.split())):  # "cancel the pasta timer": only that one, never all of them
                 n = self.timers.cancel_label(m["label"])
                 return SkillResult(True, "timer", f"Cancelled {n} timer{'s' if n != 1 else ''}." if n
                                    else "No matching timers were running.")
@@ -198,9 +200,11 @@ class Skills:
         scoped = copy.copy(self.ha)
         scoped.allowlist = frozenset(ids)
         done = 0
+        dry_run = False
         try:
             for eid in ids:
                 call = scoped.light(eid, on)
+                dry_run = bool(call["dry_run"])
                 done += 1
         except HaError as e:
             if not done:
@@ -210,7 +214,7 @@ class Skills:
                                "reach Home Assistant for the rest.", ok=False, note="HaError partial")
         except AllowlistError as e:
             return SkillResult(True, "ha_device", "I'm not allowed to control that.", ok=False, note=str(e)[:80])
-        dry = " This was a dry run, nothing was sent." if call["dry_run"] else ""
+        dry = " This was a dry run, nothing was sent." if dry_run else ""
         return SkillResult(True, "ha_device", f"Okay, the {room} lights are {'on' if on else 'off'}.{dry}")
 
 
@@ -247,6 +251,8 @@ class ShimTools:
     def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler, memory: Any | None, user: str = "robin") -> None:
         from onmysayso_tools.tools import BY_NAME
         self.host, self.memory, self.user = _ToolHost(ha, timers), memory, user
+        # one stand-in for the life of the shim: each MemoryPolicy starts a writer thread
+        self._no_memory = None if memory is not None else make_memory("none")
         base = tuple(n for n in SHIM_TOOLS if memory is not None or n not in ("memory_search", "remember"))
         self.base_names = base
         self.names = base + TIMER_TOOLS  # every tool the shim runs (its calls are stripped from replies to HA)
@@ -308,7 +314,8 @@ class ShimTools:
         if name in TIMER_TOOLS and (private or no_store):
             return "refused: timers are not available on a private or off-the-record turn"
         sid = self.memory.session_id() if self.memory is not None else ""
-        ctx = ToolContext(self.host, self.memory, user, sid, private=private, no_store=no_store, child=child,
+        mem: Any = self.memory if self.memory is not None else self._no_memory
+        ctx = ToolContext(self.host, mem, user, sid, private=private, no_store=no_store, child=child,
                           turn_id=turn_id)
         out = dispatch(name, args if isinstance(args, dict) else {}, ctx)
         if name == "set_timer" and out.startswith("Timer set") and isinstance(self.host.timers, TimerScheduler):

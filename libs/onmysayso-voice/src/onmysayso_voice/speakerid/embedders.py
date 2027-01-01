@@ -41,8 +41,14 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
             return np.array(sx.compute(s))
         return run
     if model == "ecapa":
-        import kaldi_native_fbank as knf
-        import onnxruntime as ort
+        try:
+            import kaldi_native_fbank as knf
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise ImportError(
+                "kaldi-native-fbank and onnxruntime are required for the ecapa embedder; "
+                "install onmysayso-voice[ecapa]"
+            ) from exc
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
@@ -59,7 +65,10 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
             f = f - f.mean(axis=0, keepdims=True)
             return np.asarray(sess.run(None, {"feats": f[None].astype(np.float32)})[0])[0]
         return run
-    import torch  # pyright: ignore[reportMissingImports] - not installed on Linux
+    try:
+        import torch  # pyright: ignore[reportMissingImports] - not installed on Linux
+    except ImportError as exc:
+        raise ImportError("torch is required for redimnet2 embedders; install onmysayso-voice[redimnet]") from exc
 
     torch.set_num_threads(num_threads)
     repo = str(v / "redimnet2" / "repo")

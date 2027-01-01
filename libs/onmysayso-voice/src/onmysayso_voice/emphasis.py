@@ -230,7 +230,10 @@ class EmphasisScorer:
         self.detector = detector
 
     def features(self, x) -> tuple[list[str], list[dict[str, float]]]:
-        import mlx_whisper  # pyright: ignore[reportMissingImports] - not installed on Linux
+        try:
+            import mlx_whisper  # pyright: ignore[reportMissingImports] - not installed on Linux
+        except ImportError as exc:
+            raise ImportError("mlx-whisper is required for EmphasisScorer.features; install onmysayso-voice[mlx]") from exc
         import numpy as np
 
         from onmysayso_voice.emphasis_cues import cue_z, norm, word_feats

@@ -612,18 +612,14 @@ def test_runner_up_ttl_boundary_and_addressed_runs_first(tmp_path: Path) -> None
 
 def test_parallel_offers_slow_and_failing_skills_logged_without_words(caplog: pytest.LogCaptureFixture) -> None:
     secret_phrase = "listen to SecretLanternTitle"
-    fast_started = threading.Event()
-    slow_started = threading.Event()
+    parallel_barrier = threading.Barrier(2, timeout=2.0)
 
-    def _fast(_s: str, _c: DryRunContext) -> Offer:
-        fast_started.set()
-        time.sleep(0.08)
+    def _parallel_ok(_s: str, _c: DryRunContext) -> Offer:
+        parallel_barrier.wait()
         return Offer("fast", OfferReason.OWN, {"x": 1})
 
-    def _also_fast(_s: str, _c: DryRunContext) -> Offer:
-        slow_started.set()
-        time.sleep(0.08)
-        return Offer("also", OfferReason.CATALOGUE, {"x": 2})
+    def _fast(_s: str, _c: DryRunContext) -> Offer:
+        return Offer("fast", OfferReason.OWN, {"x": 1})
 
     def _too_slow(_s: str, _c: DryRunContext) -> Offer:
         time.sleep(0.6)
@@ -640,13 +636,11 @@ def test_parallel_offers_slow_and_failing_skills_logged_without_words(caplog: py
             allow_private=True, allow_guest=True, allow_child=True, consider=fn,
         )
 
-    # Just under the limit (both 0.08s in parallel under 0.25s -> both succeed, elapsed < 0.2s)
-    t0 = time.monotonic()
+    # Just under the limit: a Barrier(2) proves both consider() calls overlap concurrently (deadlocks if serial).
     under = collect_offers_parallel(
-        secret_phrase, (_mk("s1", _fast), _mk("s2", _also_fast)), dry_ctx=DryRunContext(), timeout_s=0.25,
+        secret_phrase, (_mk("s1", _parallel_ok), _mk("s2", _parallel_ok)), dry_ctx=DryRunContext(), timeout_s=2.5,
     )
-    elapsed = time.monotonic() - t0
-    assert set(under) == {"s1", "s2"} and elapsed < 0.22
+    assert set(under) == {"s1", "s2"}
 
     # Past the limit + failing skill -> only fast wins, late & failing dropped, logs contain NO spoken words!
     caplog.clear()

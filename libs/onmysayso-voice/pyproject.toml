@@ -16,6 +16,12 @@ dependencies = [
 [project.optional-dependencies]
 # Apple-silicon model runtimes, imported lazily (STT backends, emphasis word timings).
 mlx = ["mlx-whisper>=0.4.3; sys_platform == 'darwin'"]
+mlx-audio = ["mlx-audio==0.6.9; sys_platform == 'darwin'"]
+# Optional speaker-ID embedder backends (default campplus/wespeaker_resnet34 use sherpa-onnx).
+ecapa = ["kaldi-native-fbank>=1.23.3", "onnxruntime>=1.32.0"]
+redimnet = ["torch>=2.15.0"]
+# Optional tokenizer for wake phrases outside the built-in BPE table.
+wake = ["sentencepiece>=0.2"]
 
 [tool.uv.sources]
 onmysayso-providers = { workspace = true }

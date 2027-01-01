@@ -27,6 +27,11 @@ from typing import Any
 
 import pytest
 
+# No test gets a real key. With a hosted model's key in the shell, brains built by tests sent their made-up sentences to
+# that service, on the owner's account, and answered differently. Done at import, before any test or library reads it.
+for _name in [n for n in os.environ if n.endswith(("_API_KEY", "_TOKEN", "_SECRET"))]:
+    del os.environ[_name]
+
 # Session fixtures that intentionally change state for the whole suite (never add a leak that can be repaired).
 # Key: "<repo-relative fixture file>::<fixture name>" -> (categories allowed to persist, reason).
 SESSION_FIXTURE_ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
@@ -37,7 +42,7 @@ SESSION_FIXTURE_ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
 }
 
 # Loggers of other people's libraries: whoever starts the library sets their level, and nothing of ours is said through them.
-LIBRARY_LOGGERS = ("uvicorn", "aioesphomeapi", "zeroconf")
+LIBRARY_LOGGERS = ("uvicorn", "aioesphomeapi", "zeroconf", "libav")  # libav: PyAV makes it at its first import
 # Threads that are made once for the whole process, on purpose: prefix of the name -> reason.
 PROCESS_THREADS = {"skill-offer": "one small pool for all skills of the process, made at the first offer (household/skill_offers.py)"}
 
@@ -339,6 +344,16 @@ def pytest_configure(config: pytest.Config) -> None:
     _install_popen_tracker()
     with contextlib.suppress(ImportError):
         import numpy  # noqa: F401 - sets warning filters when it is first loaded: whoever came first would be blamed for them
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        for mark in item.iter_markers(name="serial"):
+            reason = mark.kwargs.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise pytest.UsageError(
+                    f"{item.nodeid}: @pytest.mark.serial requires a non-empty reason=..."
+                )
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -19,11 +19,11 @@ def post(url, body):
         return [json.loads(line) for line in r.read().decode().splitlines() if line]
 
 
-def test_tags_lists_the_librarian_model():
+def test_tags_lists_the_sayso_model():
     srv, base = start(lambda b: {})
     try:
         with urllib.request.urlopen(f"{base}/api/tags", timeout=5) as r:
-            assert json.load(r)["models"][0]["name"] == "librarian"
+            assert json.load(r)["models"][0]["name"] == "sayso"
     finally:
         srv.shutdown()
 
@@ -36,7 +36,7 @@ def test_chat_streams_one_final_ndjson_chunk_with_text():
         return {"choices": [{"message": {"content": "Done."}}]}
     srv, base = start(up)
     try:
-        out = post(f"{base}/api/chat", {"model": "librarian", "stream": True,
+        out = post(f"{base}/api/chat", {"model": "sayso", "stream": True,
                                          "messages": [{"role": "user", "content": "hi"}]})
     finally:
         srv.shutdown()
@@ -118,7 +118,7 @@ def test_openai_endpoint_returns_a_chat_completion_and_offers_no_tools():
     srv, base = start(up)
     try:
         ctype, raw = post_raw(f"{base}/v1/chat/completions", {
-            "model": "librarian", "tools": [{"type": "function", "function": {"name": n}} for n in ALLOWED_TOOLS],
+            "model": "sayso", "tools": [{"type": "function", "function": {"name": n}} for n in ALLOWED_TOOLS],
             "messages": [{"role": "system", "content": "be brief"},
                          {"role": "user", "content": [{"type": "text", "text": "hi"}]}]})
     finally:
@@ -152,11 +152,11 @@ def test_openai_endpoint_upstream_failure_is_a_spoken_apology():
     assert json.loads(raw)["choices"][0]["message"]["content"] == UNAVAILABLE
 
 
-def test_openai_models_lists_librarian():
+def test_openai_models_lists_sayso():
     srv, base = start(lambda b: {})
     try:
         with urllib.request.urlopen(f"{base}/v1/models", timeout=5) as r:
-            assert json.load(r)["data"][0]["id"] == "librarian"
+            assert json.load(r)["data"][0]["id"] == "sayso"
     finally:
         srv.shutdown()
 
@@ -178,3 +178,13 @@ def test_openai_endpoint_forwards_none_of_the_clients_tools_and_only_room_shim_t
         srv.shutdown()
     offered = {t["function"]["name"] for t in seen.get("tools", [])}
     assert offered == {"get_time", "weather"}  # no HA device tool from the request, no memory tool
+
+
+def test_handler_log_message_accepts_format_keyword():
+    from ha_voice_shim.server import make_handler
+
+    cls = make_handler(lambda b: {}, "Qwen")
+    handler = cls.__new__(cls)
+    handler.command = "GET"
+    handler.path = "/api/tags"
+    handler.log_message(format="GET /api/tags")

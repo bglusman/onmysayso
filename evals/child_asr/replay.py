@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from time import perf_counter
 
-import librosa
+import librosa  # pyright: ignore[reportMissingImports] - optional eval-only dependency
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly

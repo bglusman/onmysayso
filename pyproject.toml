@@ -19,10 +19,15 @@ speech = [
     "soxr>=1.2.0",
 ]
 dev = [
+    # Workflow syntax/security linters (PyPI-installable without Go/Rust toolchains). Upload dates in uv.lock
+    # (live release check unavailable offline): actionlint-py 1.7.12.25 (2026-09-22), zizmor 1.34.0 (2026-12-29).
+    "actionlint-py>=1.7.12.25",
     "pyright[nodejs]==1.1.414",
     "pytest>=8",
+    "pytest-xdist>=3.9.0",
     "pyyaml>=6",
     "ruff>=0.17.6",
+    "zizmor>=1.34.0",
 ]
 redimnet = [
     "scipy>=1.18.1",
@@ -34,12 +39,15 @@ prior = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "libs", "apps", "evals/latency", "evals/audio_loop", "evals/scorecard", "evals/wake", "evals/voice_bench", "evals/simhouse"]
+testpaths = ["tests", "libs", "apps", "evals/latency", "evals/audio_loop", "evals/scorecard", "evals/wake", "evals/voice_bench", "evals/voice_id", "evals/simhouse", "evals/own_words"]
 pythonpath = ["."]
 # Lib test dirs have no __init__.py, so same-named test files in two libs must not collide.
 addopts = "--import-mode=importlib"
+# Dump every thread's traceback if a single test hangs past 2 minutes so CI logs show where it stopped.
+faulthandler_timeout = 120
 markers = [
     "scorecard(kind, followup, person): classify a scene test for evals/scorecard.",
+    "serial(reason): test cannot share a machine with other pytest workers; runs alone with a required reason.",
 ]
 
 # The type gate (checks/typecheck.py, run by scripts/check). Every path is relative and written out: pyright matches
@@ -47,11 +55,16 @@ markers = [
 [tool.pyright]
 include = [
     "core-py",
-    "apps/livekit-agent/src",
     "apps/esphome-satellite/src",
+    "apps/ha-chatterbox-tts/src",
+    "apps/ha-voice-shim/src",
+    "apps/ha-voice-shim/e2e_check.py",
     "apps/household-admin/src",
+    "apps/livekit-agent/src",
     "apps/local-satellite/src",
     "apps/mlx-stt-server/src",
+    "apps/ptt-demo/src",
+    "apps/web-client/src",
     "libs/onmysayso-bench/src",
     "libs/onmysayso-books/src",
     "libs/onmysayso-client/src",
@@ -64,19 +77,25 @@ include = [
     "libs/onmysayso-router/src",
     "libs/onmysayso-tools/src",
     "libs/onmysayso-voice/src",
-    "evals/scorecard",
-    "evals/voice_bench",
-    "evals/simhouse",
+    "checks",
+    "scripts",
+    "deploy",
+    "conftest.py",
+    "evals",
 ]
 exclude = ["core-py/tests", "**/__pycache__"]
 # Workspace packages are read as source; without this an editable install reads as a library with no stubs.
 extraPaths = [
     "core-py",
-    "apps/livekit-agent/src",
     "apps/esphome-satellite/src",
+    "apps/ha-chatterbox-tts/src",
+    "apps/ha-voice-shim/src",
     "apps/household-admin/src",
+    "apps/livekit-agent/src",
+    "apps/livekit-agent/tests",
     "apps/local-satellite/src",
     "apps/mlx-stt-server/src",
+    "apps/ptt-demo/src",
     "apps/web-client/src",
     "libs/onmysayso-bench/src",
     "libs/onmysayso-books/src",

@@ -303,6 +303,7 @@ KNOWN_CORE_BRAIN_HOOKS: dict[str, str] = {
     "take_verbatim": "multi_person_games",
     "take_ignored": "followup_listening",
     "take_listening_mode": "wake_word_by_voice",
+    "set_introduced_role_source": "introductions",
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -427,6 +428,46 @@ class RosterTransport(FakeTransport):
 
     async def roster(self) -> list[Speaker | None] | None:
         return self._roster
+
+
+async def _wait_until(pred: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while not pred():
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError("timed out waiting for condition")
+        await asyncio.sleep(0.005)
+
+
+class _TurnWaiter:
+    """Tracks ``VoiceCore`` turn completions via ``on_event`` so tests wait for the condition instead of sleeping."""
+
+    def __init__(self, core: VoiceCore) -> None:
+        self.done = 0
+        self._event = asyncio.Event()
+        prev = core._on_event
+
+        def hook(name: str, detail: str) -> None:
+            if name == "turn" and detail != "start":
+                self.done += 1
+                self._event.set()
+            if prev is not None:
+                prev(name, detail)
+
+        core._on_event = hook
+
+    async def wait_done(self, target: int, timeout_s: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while self.done < target:
+            self._event.clear()
+            if self.done >= target:
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise AssertionError(f"timed out waiting for turn {target} (got {self.done})")
+            await asyncio.wait_for(self._event.wait(), remaining)
+        # Let VoiceCore._work finish clearing state.active_task after ("turn", outcome) fires in _turn's finally block.
+        for _ in range(6):
+            await asyncio.sleep(0)
 
 
 async def _drive_core(core: VoiceCore, t: FakeTransport, script: Callable[[], Any]) -> None:
@@ -628,10 +669,12 @@ async def _chat_turn(text: str, *, sender: str = RINA_ID, others: tuple[str, ...
         "content": {"msgtype": "m.text", "body": text},
     }
     chats.heard(ROOM_ID, [ev])
-    await asyncio.sleep(0.05)
+    while chats._tasks:
+        await asyncio.gather(*list(chats._tasks))
     if after is not None:
         after(client, b)
-        await asyncio.sleep(0.05)
+        while chats._tasks:
+            await asyncio.gather(*list(chats._tasks))
     await chats.close()
     return client, b
 
@@ -690,9 +733,11 @@ def _prove_voice_intro(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str
         ]))
 
     async def _converse(t: FakeTransport, sp: Speaker, levels: list[float]) -> None:
+        waiter = _TurnWaiter(core)
         for lvl in levels:
+            n = waiter.done
             t.feed(sp.identity, _speech(lvl, ms=8000))
-            await asyncio.sleep(0.2)
+            await waiter.wait_done(n + 1)
 
     asyncio.run(run())
     assert brain.calls == []  # introduction stayed local to Introductions
@@ -719,11 +764,12 @@ def _prove_voice_recognition(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sa
         t = RosterTransport([speaker])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             sp = _register_house_speakers(t, sat, pdict)
             t.feed(sp.identity, _speech(VOICES["kael"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t.feed(sp.identity, _speech(VOICES["maya"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
 
         await _drive_core(core, t, script)
 
@@ -748,9 +794,10 @@ def _prove_unknown_speaker_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             sp_in = _register_house_speakers(t, sat, _people_dict(profiles))
             t.feed(sp_in.identity, _speech(VOICES["stranger"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -778,9 +825,10 @@ def _prove_who_am_i_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: 
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(VOICES["rina"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -804,11 +852,12 @@ def _prove_learning_more_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, 
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(VOICES["rina"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t.feed(sp.identity, _speech(VOICES["rina"], ms=2000))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
 
         await _drive_core(core, t, script)
 
@@ -834,15 +883,16 @@ def _prove_unprepared_newcomer_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(VOICES["rina"], ms=1500))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
     asyncio.run(run())
     assert brain.calls == []
-    assert any("add your name to my settings first" in s for s in tts.spoken)
+    assert any("Hi Theo" in s for s in tts.spoken)
 
 
 def _prove_confirmation_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
@@ -855,11 +905,12 @@ def _prove_confirmation_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, s
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
 
         await _drive_core(core, t, script)
 
@@ -883,7 +934,7 @@ def _prove_games_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str
         async def script() -> None:
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.25)
+            await _wait_until(lambda: sp.identity in brain.timeouts and "Time is up!" in tts.spoken)
 
         await _drive_core(core, t, script)
 
@@ -903,9 +954,9 @@ def _prove_timers_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: st
 
         async def script() -> None:
             t.add_speaker(sp)
-            await asyncio.sleep(0.05)
+            await _wait_until(lambda: brain.notify_sink is not None)
             brain.notify_sink(sp.identity, "timer", "Your pasta timer is done.", "pasta", 60)
-            await asyncio.sleep(0.15)
+            await _wait_until(lambda: any("pasta timer" in s for s in tts.spoken))
 
         await _drive_core(core, t, script)
 
@@ -925,9 +976,9 @@ def _prove_announcements_receive_voice(monkeypatch: pytest.MonkeyPatch, tmp_path
 
         async def script() -> None:
             t.add_speaker(sp)
-            await asyncio.sleep(0.05)
+            await _wait_until(lambda: brain.household_sink is not None)
             brain.household_sink(sp.identity, "ann-1", "Dinner is ready.", 60)
-            await asyncio.sleep(0.15)
+            await _wait_until(lambda: "Dinner is ready." in tts.spoken and (sp.identity, "ann-1", "playing") in brain.notify_states)
 
         await _drive_core(core, t, script)
 
@@ -946,9 +997,10 @@ def _prove_simple_turn_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sa
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -972,11 +1024,12 @@ def _prove_followup_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: 
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
 
         await _drive_core(core, t, script)
 
@@ -1005,9 +1058,10 @@ def _prove_wake_stripped_always(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -1027,9 +1081,10 @@ def _prove_wake_by_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: s
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -1071,9 +1126,10 @@ def _prove_spoken_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: s
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
             t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
 
         await _drive_core(core, t, script)
 
@@ -1085,13 +1141,16 @@ def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str)
     """A slow answer ends for the next request. In a room that takes the wake phrase or the asker's own voice: a remark there may be
     the television's."""
     given_up: list[str] = []
+    slow_entered = asyncio.Event()
+    slow_release = asyncio.Event()
 
     class Slow(RecordingBrain):
         async def reply(self, text: str, history: list[dict[str, str]], access: TurnAccess, **kw: Any) -> str:
             self.calls.append({"text": text, "access": access, "kw": kw})
             if text == "tell me about the tides":
+                slow_entered.set()
                 try:
-                    await asyncio.sleep(0.6)
+                    await slow_release.wait()
                 except asyncio.CancelledError:
                     given_up.append(text)
                     raise
@@ -1102,19 +1161,36 @@ def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str)
     core._gate = WakeGate(TranscriptWakeDetector(("librarian",)), mode="always")
     sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
     core._stt = StubTranscriber("tell me about the tides", "it is late already", "Librarian, what time is it")  # type: ignore[assignment]
+    decisions: list[bool] = []
+    orig_takes_over = core._takes_over
+
+    async def tracked_takes_over(*args: Any, **kw: Any) -> bool:
+        took_over = await orig_takes_over(*args, **kw)
+        decisions.append(took_over)
+        return took_over
+
+    core._takes_over = tracked_takes_over  # type: ignore[method-assign]
 
     async def run() -> None:
         t = RosterTransport([sp])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(sp)
-            t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
-            t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
-            assert given_up == (["tell me about the tides"] if sat == "matrix_call" else [])
-            t.feed(sp.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            try:
+                t.feed(sp.identity, _speech(1.0, ms=600))
+                await asyncio.wait_for(slow_entered.wait(), 5.0)
+                t.feed(sp.identity, _speech(1.0, ms=600))
+                if sat == "matrix_call":
+                    await _wait_until(lambda: given_up == ["tell me about the tides"])
+                else:
+                    await _wait_until(lambda: bool(decisions))
+                    assert decisions == [False]
+                assert given_up == (["tell me about the tides"] if sat == "matrix_call" else [])
+                t.feed(sp.identity, _speech(1.0, ms=600))
+                await _wait_until(lambda: any(c["text"] == "what time is it" for c in brain.calls) and waiter.done >= 2)
+            finally:
+                slow_release.set()
 
         await _drive_core(core, t, script)
 
@@ -1489,18 +1565,19 @@ def test_matrix_call_required_wake_word_wins_solo_and_when_someone_joins(monkeyp
         t = RosterTransport([rina])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(rina)
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(3)
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(4)
             t._roster = [rina, kael]
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(5)
 
         await _drive_core(core, t, script)
 
@@ -1521,12 +1598,13 @@ def test_matrix_call_wake_word_off_answers_solo_and_when_someone_joins(monkeypat
         t = RosterTransport([rina])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(rina)
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(1)
             t._roster = [rina, kael]
             t.feed(rina.identity, _speech(1.0, ms=600))
-            await asyncio.sleep(0.15)
+            await waiter.wait_done(2)
 
         await _drive_core(core, t, script)
 
@@ -1621,15 +1699,16 @@ def test_matrix_call_wake_unrecognized_counts_as_owner_but_followup_unalike_gets
         t = RosterTransport([rina])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(rina)
             t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
-            await asyncio.sleep(0.2)
+            await waiter.wait_done(1)
             t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
-            await asyncio.sleep(0.2)
+            await waiter.wait_done(2)
             t.feed(rina.identity, _speech(VOICES["rina"], ms=1500))
-            await asyncio.sleep(0.2)
+            await waiter.wait_done(3)
             t.feed(rina.identity, _speech(VOICES["stranger"], ms=1500))
-            await asyncio.sleep(0.2)
+            await waiter.wait_done(4)
 
         await _drive_core(core, t, script)
 
@@ -1677,22 +1756,23 @@ def test_matrix_call_open_introduction_hears_answer_without_wake_only_for_intro(
         t = RosterTransport([kael, theo])
 
         async def script() -> None:
+            waiter = _TurnWaiter(core)
             t.add_speaker(kael)
             t.add_speaker(theo)
             t.feed(kael.identity, _speech(VOICES["kael"], ms=1500))
-            await asyncio.sleep(0.25)
+            await waiter.wait_done(1)
             assert core._brain.meeting_open  # type: ignore[attr-defined]
             t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
-            await asyncio.sleep(0.25)
+            await waiter.wait_done(2)
             agreed_after_yes.append(bool(core._brain._meeting and core._brain._meeting.agreed))  # type: ignore[attr-defined]
             assert not core._gate.window_open(theo.identity)
             t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
-            await asyncio.sleep(0.25)
+            await waiter.wait_done(3)
             t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
-            await asyncio.sleep(0.25)
+            await waiter.wait_done(4)
             open_after_stop.append(bool(core._brain.meeting_open))  # type: ignore[attr-defined]
             t.feed(theo.identity, _speech(VOICES["theo"], ms=1500))
-            await asyncio.sleep(0.25)
+            await waiter.wait_done(5)
 
         await _drive_core(core, t, script)
 
