@@ -33,6 +33,14 @@ MAX_DYNAMIC_SLOTS = 64  # bounded per-connection memory for voice-introduced acc
 _VOICE_NEWCOMER_ACCOUNT = re.compile(r"voice-([a-z]{2,40})-[0-9a-f]{8}")
 
 
+_KINDS = ("child", "teen", "adult")  # most protective first
+
+
+def newcomer_kind(introduced_role: str, household_kind: str) -> str:
+    """The kind a voice-introduced person counts as: the more protective of the satellite's and the household's."""
+    return min(introduced_role, household_kind, key=_KINDS.index)
+
+
 def is_voice_newcomer_account(account: str) -> str | None:
     """Return the lowercase person name for a ``voice-<name>-<hex>`` account, or ``None`` if it does not match."""
     match = _VOICE_NEWCOMER_ACCOUNT.fullmatch(account)
@@ -345,8 +353,11 @@ class GatewayRegistry:
     def _newcomer_grant(self, introduced_role: str | None) -> tuple[str, Cap]:
         """Resolve ``(ceiling, caps)`` for a dynamic voice-newcomer slot from its attested role.
 
-        Without an attestation, it stays ``unknown``. High-harm rights are never granted.
+        Without an attestation, it stays ``unknown``. ``gateway.voice_newcomer_default_kind`` is the most any
+        attestation can give. High-harm rights are never granted.
         """
+        if introduced_role is not None:
+            introduced_role = newcomer_kind(introduced_role, self._gateway_cfg.voice_newcomer_default_kind)
         prof = parse_profile(introduced_role) if introduced_role is not None else ProfileName.UNKNOWN
         ceiling = prof.value
         caps = caps_for(self._gateway_cfg.attested_adult_caps, ceiling) & ~HIGH_HARM
