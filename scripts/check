@@ -7,7 +7,8 @@
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
 #   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
 #   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
-#   ./scripts/check --flaky [FILES]    # repeat changed (or given) test files under varied conditions up to --budget (300 s) or --runs (50)
+#   ./scripts/check --flaky [FILES]    # repeat changed (or given) tests across every kind until all required rounds pass
+#   ./scripts/check --flaky-new        # before a pull request: prove every new or changed test (vs origin/main) is steady
 #   ./scripts/check --counts-out F  # write JSON test counts for --part pytest:K/N or --part pytest-count
 #   ./scripts/check --serial        # run pytest serially (same as --jobs 1 or ONMYSAYSO_PYTEST_JOBS=1)
 #   ./scripts/check --jobs N        # pytest workers per suite: auto (default) or positive integer (or ONMYSAYSO_PYTEST_JOBS)
@@ -19,7 +20,7 @@ unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
 export PYTHONDONTWRITEBYTECODE=1
 
-fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 base="" budget="" runs="" pytest_jobs="${ONMYSAYSO_PYTEST_JOBS:-auto}" flaky_files=()
+fast=0 range="" lib="" part="" counts_out="" impacted=0 flaky=0 flaky_new=0 base="" budget="" runs="" min_rounds="" pytest_jobs="${ONMYSAYSO_PYTEST_JOBS:-auto}" flaky_files=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
@@ -35,12 +36,14 @@ while [ $# -gt 0 ]; do
     --counts-out=*) counts_out="${1#--counts-out=}" ;;
     --impacted) impacted=1; part="checks"; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then base="$2"; shift; fi ;;
     --flaky) flaky=1 ;;
+    --flaky-new) flaky=1; flaky_new=1 ;;
     --base) base="${2:?--base needs a git ref}"; shift ;;
     --runs) runs="${2:?--runs needs a positive integer}"; shift ;;
+    --min-rounds) min_rounds="${2:?--min-rounds needs a positive integer}"; shift ;;
     --budget) budget="${2:?--budget needs seconds}"; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *)
-      if [ "$flaky" -eq 1 ]; then
+      if [ "$flaky" -eq 1 ] && [ "$flaky_new" -eq 0 ]; then
         flaky_files+=("$1")
       else
         echo "unknown argument: $1" >&2; exit 2
@@ -52,13 +55,17 @@ done
 
 if [ "$flaky" -eq 1 ]; then
   if [ -n "$part" ] || [ -n "$lib" ]; then
-    echo "--flaky cannot be combined with --part or --lib" >&2
+    echo "--flaky/--flaky-new cannot be combined with --part or --lib" >&2
     exit 2
   fi
   flaky_args=()
   [ -n "$base" ] && flaky_args+=(--base "$base")
+  [ "${flaky_new:-0}" -eq 1 ] && flaky_args+=(--flaky-new)
+  # New tests need every round, and running out of time fails: the local limit only stops a hang.
+  [ "${flaky_new:-0}" -eq 1 ] && [ -z "$budget" ] && budget=1800
   [ -n "$budget" ] && flaky_args+=(--budget "$budget")
   [ -n "$runs" ] && flaky_args+=(--runs "$runs")
+  [ -n "$min_rounds" ] && flaky_args+=(--min-rounds "$min_rounds")
   exec uv run python -m checks.flaky ${flaky_args[@]+"${flaky_args[@]}"} ${flaky_files[@]+"${flaky_files[@]}"}
 fi
 

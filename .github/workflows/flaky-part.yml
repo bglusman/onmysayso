@@ -1,0 +1,83 @@
+name: flaky-part
+
+# Reusable job for one (test x round) shard of the flaky-new gate, called by ci.yml.
+# Plan and report travel via GitHub Artifacts rather than env vars or job outputs (no 128 KiB / 1 MB limit).
+on:
+  workflow_call:
+    inputs:
+      part:
+        required: true
+        type: string
+      base_sha:
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"  # as in ci.yml: a called workflow does not see the caller's env
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          . scripts/uv-pin.env
+          printf 'uv=%s\n' "$UV_PIN" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ steps.pin.outputs.uv }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flaky-plan
+          path: ${{ runner.temp }}/flaky-plan
+      - id: slug
+        env:
+          PART: ${{ inputs.part }}
+        run: printf 'name=flaky-report-%s\n' "${PART//\//-of-}" >> "$GITHUB_OUTPUT"
+      - id: run
+        env:
+          PART: ${{ inputs.part }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          PLAN_FILE: ${{ runner.temp }}/flaky-plan/plan.json
+          OUT_FILE: ${{ runner.temp }}/${{ steps.slug.outputs.name }}.json
+        run: |
+          code_dir="$GITHUB_WORKSPACE"
+          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          if [ -n "$BASE_SHA" ]; then
+            git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE_SHA"
+            if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
+              code_dir="$RUNNER_TEMP/base"
+            else
+              echo "::warning::base commit has no gate of this kind (first introduction); running shard from PR checkout"
+            fi
+          fi
+          if python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); sys.exit(0 if p.get("expected_nodeids") and not p.get("errors") else 1)' "$PLAN_FILE"; then
+            uv sync --locked --quiet
+            (cd "$code_dir" && PYTHONPATH="$code_dir" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 300)
+          else
+            (cd "$code_dir" && PYTHONPATH="$code_dir" python3 -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 300)
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ steps.slug.outputs.name }}
+          path: ${{ runner.temp }}/${{ steps.slug.outputs.name }}.json
+          overwrite: true
+          if-no-files-found: warn
+          retention-days: 7

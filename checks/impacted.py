@@ -32,7 +32,7 @@ DEFAULT_SECONDS = 1.0
 MAX_JOBS = 4
 SKIP_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".data", ".pytest_cache", ".ruff_cache"}
 GENERIC_DIR_NAMES = {"src", "tests", "test", "docs", "apps", "libs", "checks", "evals", "core-py", "scripts"}
-NON_PY_EXTS = {".json", ".lua", ".toml", ".html", ".js", ".yaml", ".yml", ".md"}
+SKIP_NON_PY_EXTS = {".pyc", ".pyo", ".so", ".dylib", ".dll", ".o", ".a", ".class"}
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ def _iter_py_files(root: Path) -> list[str]:
     return sorted(out)
 
 
-def discover_tests(root: Path = ROOT) -> list[str]:
+def collected_roots(root: Path = ROOT) -> list[str]:
     pyproject = root / "pyproject.toml"
     roots: list[str] = ["tests", "libs", "apps", "core-py/tests"]
     if pyproject.is_file():
@@ -90,8 +90,12 @@ def discover_tests(root: Path = ROOT) -> list[str]:
             roots = [str(p) for p in tp]
             if "core-py/tests" not in roots:
                 roots.append("core-py/tests")
+    return roots
+
+
+def discover_tests(root: Path = ROOT) -> list[str]:
     found: set[str] = set()
-    for base in roots:
+    for base in collected_roots(root):
         p = root / base
         if not p.exists():
             continue
@@ -273,6 +277,9 @@ def _resolve_imports(
                         add_dotted(f"{node.module}.{alias.name}")
                 if in_tests and not mod_to_files.get(node.module):
                     add_sibling(node.module)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            add_sibling(f"{node.module}.{alias.name}")
     deps.discard(rel)
     return deps
 
@@ -370,20 +377,18 @@ def resolve_base(base: str | None, root: Path = ROOT) -> tuple[str, str]:
 
 def changed_files(base: str, root: Path = ROOT) -> list[str]:
     diff = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--name-only", base],
+        ["git", "diff", "--no-ext-diff", "--name-only", "-z", base],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
-    ).stdout.splitlines()
+    ).stdout.decode("utf-8", "surrogateescape").split("\0")
     untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
-    ).stdout.splitlines()
-    return sorted({p.strip().replace("\\", "/") for p in (*diff, *untracked) if p.strip()})
+    ).stdout.decode("utf-8", "surrogateescape").split("\0")
+    return sorted({p.replace("\\", "/") for p in (*diff, *untracked) if p})
 
 
 def plan(
@@ -466,7 +471,7 @@ def plan(
         if p.name == "pyproject.toml":
             for t in _pyproject_dependents(rel, root, all_tests):
                 seed(t, 1, f"package {rel}")
-        if p.suffix.lower() in NON_PY_EXTS or p.suffix == "":
+        if p.suffix.lower() not in SKIP_NON_PY_EXTS:
             for py_rel in all_py:
                 if _matches_non_py(rel, py_rel, facts[py_rel]):
                     seed(py_rel, 1 if py_rel in all_test_set else 0, f"refs {rel}")
@@ -474,6 +479,14 @@ def plan(
     while queue:
         cur = queue.popleft()
         cur_d = dist[cur]
+        if PurePosixPath(cur).name == "conftest.py":
+            folder = PurePosixPath(cur).parent
+            for t in all_tests:
+                if folder == PurePosixPath(".") or PurePosixPath(t).is_relative_to(folder):
+                    if t not in dist or cur_d + 1 < dist[t]:
+                        dist[t] = cur_d + 1
+                        reasons[t] = f"below {cur}"
+                        queue.append(t)
         for nxt in rev_deps.get(cur, ()):
             nxt_d = cur_d + 1
             if nxt not in dist or nxt_d < dist[nxt]:
