@@ -4,13 +4,18 @@ version = "0.1.0"
 description = "One admin API for the household's settings, and the page that uses it"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "cryptography>=42",
+    "ifaddr>=0.1.7",
     "uvicorn>=0.40",
+    "zeroconf>=0.152.1",
     "esphome-satellite",
     "local-satellite",
     "onmysayso-books",
     "onmysayso-client",
     "onmysayso-infra",
+    "onmysayso-memory",
     "onmysayso-programs",
+    "onmysayso-protocol",
     "onmysayso-tools",
     "onmysayso-voice",
     "web-client",
@@ -22,7 +27,9 @@ local-satellite = { workspace = true }
 onmysayso-books = { workspace = true }
 onmysayso-client = { workspace = true }
 onmysayso-infra = { workspace = true }
+onmysayso-memory = { workspace = true }
 onmysayso-programs = { workspace = true }
+onmysayso-protocol = { workspace = true }
 onmysayso-tools = { workspace = true }
 onmysayso-voice = { workspace = true }
 web-client = { workspace = true }

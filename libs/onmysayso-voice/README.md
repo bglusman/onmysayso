@@ -6,7 +6,7 @@ scoring. Depends on onmysayso-providers (DuplexJev questions for turn end and em
 
 ## Public API
 - `onmysayso_voice.stt_filter`: `SttFilter`, `FilterConfig`, `Utterance`, `Decision`, `speech_evidence`.
-- `onmysayso_voice.stt`: `Backend`, `make_whisper()`, `make_qwen3_asr(repo)` (MLX; `pip install .[mlx]`).
+- `onmysayso_voice.stt`: `Backend`, `make_whisper()`, `make_qwen3_asr(repo)` (MLX; `pip install .[mlx]` / `.[mlx-audio]`).
 - `onmysayso_voice.wake`: `match_wake`, `wake_exact`, `whisper_hint_prompt` (tolerant text matcher).
 - `onmysayso_voice.wakeword`: `KwsWake` (sherpa-onnx KWS), `StreamVad`, `keyword_lines`.
 - `onmysayso_voice.handsfree`: `HandsFree`, `RingBuffer`, `EndOfTurn`, `looks_unfinished` (pure).
