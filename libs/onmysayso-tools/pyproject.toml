@@ -20,7 +20,7 @@ onmysayso-voice = { workspace = true }
 onmysayso-providers = { workspace = true }
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["hypothesis>=6", "pytest>=8"]
 
 [build-system]
 requires = ["hatchling"]

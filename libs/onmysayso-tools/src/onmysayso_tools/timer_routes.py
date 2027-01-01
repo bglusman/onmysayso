@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from onmysayso_router.route import _FRACTIONS, _UNIT, _count, timer_intent
+from onmysayso_tools.form import MAX_SPOKEN_SECONDS
 from onmysayso_tools.logic import describe_duration
 from onmysayso_tools.skill_spec import Skill, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
@@ -286,7 +287,7 @@ def _parse_strict_duration(raw: str) -> int | None:
                 return None
             total += value * _UNIT[unit_key]
             pos = match.end()
-    if not seen_units:
+    if not seen_units or not 0 < total <= MAX_SPOKEN_SECONDS:
         return None
     seconds = round(total)
     return seconds if seconds > 0 else None
@@ -325,9 +326,14 @@ def _clean_cancel_label(raw: str) -> str | None:
     return _clean_label(raw)
 
 
+def _one_spaced(text: str) -> str:
+    """The patterns above take seconds on a long run of spaces."""
+    return " ".join(text.split())
+
+
 def parse_set_timer_args(text: str) -> dict[str, int | str] | None:
     """Parse a single whole-utterance timer-setting request without a model."""
-    stripped = text.strip()
+    stripped = _one_spaced(text)
     if not stripped or _NEGATION.search(stripped) or timer_intent(stripped.replace("-", " ")) != "set":
         return None
     for pattern in _SET_PATTERNS:
@@ -349,7 +355,7 @@ def parse_set_timer_args(text: str) -> dict[str, int | str] | None:
 
 def parse_query_timer_args(text: str) -> dict[str, object] | None:
     """Parse a single whole-utterance timer-status query without a model."""
-    stripped = text.strip()
+    stripped = _one_spaced(text)
     if not stripped or _NEGATION.search(stripped):
         return None
     for pattern in _QUERY_PATTERNS:
@@ -361,7 +367,7 @@ def parse_query_timer_args(text: str) -> dict[str, object] | None:
 
 def parse_list_timers_args(text: str) -> dict[str, object] | None:
     """Parse a single whole-utterance list-timers request without a model."""
-    stripped = text.strip()
+    stripped = _one_spaced(text)
     if not stripped or _NEGATION.search(stripped):
         return None
     for pattern in _LIST_PATTERNS:
@@ -372,7 +378,7 @@ def parse_list_timers_args(text: str) -> dict[str, object] | None:
 
 def parse_cancel_timer_args(text: str) -> dict[str, str] | None:
     """Parse a single whole-utterance cancel-timer request without a model."""
-    stripped = text.strip()
+    stripped = _one_spaced(text)
     if not stripped or _NEGATION.search(stripped):
         return None
     for pattern in _CANCEL_ALL_PATTERNS:

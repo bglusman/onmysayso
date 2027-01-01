@@ -81,6 +81,7 @@ _WEEK_ON_RE = re.compile(rf"\b(?:(?P<n>{_NW}|a\s+couple\s+of)\s+(?P<unit>days?|w
 _NTH = rf"(?:{_ORD}|{_TENS}[\s-]+{_ORD}|\d{{1,2}}(?:st|nd|rd|th))"
 _WD_NTH_RE = re.compile(rf"\b(?:on\s+)?(?P<wd>{_FULL_DAY})\s*,?\s+(?:the\s+)?(?P<day>{_NTH})(?:\s+(?:of\s+)?(?P<mon>{_MONTH_RE}))?\b", re.I)
 _NTH_RE = re.compile(rf"\b(?:on|for)\s+the\s+(?P<day>{_NTH})\b(?=\s*$|\s*[,.;!?]|\s+(?:at|to|in|for|about|by|around|that|noon|midnight|\d)\b)", re.I)
+_MAX_AHEAD_S = 3660 * 86400  # ten years; further than that overflows the calendar and nobody means it
 _NO_AM_HINT_RE = re.compile(r"\b(?:nap|evening|afternoon|night|tonight|pm)\b", re.I)
 
 
@@ -169,6 +170,8 @@ def now_in_zone(tz_name: str | None, ts: float | None = None) -> dt.datetime:
 
 def _w2i(raw: str) -> int | None:
     s = raw.strip().lower().replace("-", " ")
+    if len(s) > 40:  # no spoken number; int() raises on thousands of digits
+        return None
     if s.isdigit():
         return int(s)
     if m := re.fullmatch(r"(\d+)(?:st|nd|rd|th)", s):
@@ -316,6 +319,8 @@ def _extract_date(buf: _Text, today: dt.date) -> tuple[dt.date | None, int | Non
         day = (m.group("day") or m.group("day2")).lower()
         base = today + dt.timedelta(days={"today": 0, "tomorrow": 1}[day] if day in ("today", "tomorrow") else (_WEEKDAYS[day] - today.weekday()) % 7)
         n = int(_count(m.group("n"))) if m.group("n") else 1
+        if n > _MAX_AHEAD_S // (14 * 86400) or len(m.group("n") or "") > 40:  # ``_w2i`` reads nothing that long
+            raise _BadDate("That is too far off.")
         if n > 0:
             _blank(buf, m.start(), m.end())
             return base + dt.timedelta(days=n * (1 if (m.group("unit") or "week").startswith("day") else 14 if (m.group("unit") or "").startswith("fort") else 7)), None, False
@@ -505,7 +510,10 @@ def parse_when(text: str, *, now_epoch: float, tz_name: str | None = None, wake_
         rel = None  # "for three minutes to eight" is a time of the day
     if rel and not (rel.group("lead") or rel.group("tail") or (rel.start() > 0 and "".join(buf)[: rel.start()].rstrip().endswith("for"))):
         rel = None
-    if rel and not _WEEK_ON_RE.search("".join(buf)) and (secs := round(_seconds(rel.group("dur")))) > 0:
+    ahead = _seconds(rel.group("dur")) if rel else 0.0
+    if ahead > _MAX_AHEAD_S:
+        return ParsedWhen("unsupported", reason="unsupported_when", rest=norm)
+    if rel and not _WEEK_ON_RE.search("".join(buf)) and (secs := round(ahead)) > 0:
         _blank(buf, rel.start(), rel.end())
         if not re.search(r"\b(?:day|week|fortnight)s?\b", rel.group("dur")) or secs % 86400:
             return ParsedWhen("relative", seconds=secs, **left())
