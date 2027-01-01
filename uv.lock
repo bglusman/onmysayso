@@ -1925,8 +1925,10 @@ version = "0.0.0"
 source = { editable = "libs/onmysayso-bench" }
 dependencies = [
     { name = "numpy" },
+    { name = "onmysayso-client" },
     { name = "onmysayso-providers" },
     { name = "onmysayso-router" },
+    { name = "onmysayso-voice" },
 ]
 
 [package.optional-dependencies]
@@ -1945,8 +1947,10 @@ dev = [
 requires-dist = [
     { name = "kaldi-native-fbank", marker = "extra == 'speaker'", specifier = ">=1.23.3" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "onmysayso-client", editable = "libs/onmysayso-client" },
     { name = "onmysayso-providers", editable = "libs/onmysayso-providers" },
     { name = "onmysayso-router", editable = "libs/onmysayso-router" },
+    { name = "onmysayso-voice", editable = "libs/onmysayso-voice" },
     { name = "onnxruntime", marker = "extra == 'speaker'", specifier = ">=1.32.0" },
     { name = "sherpa-onnx", marker = "extra == 'speaker'", specifier = ">=2.0.3" },
 ]

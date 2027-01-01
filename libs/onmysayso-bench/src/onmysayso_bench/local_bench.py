@@ -13,11 +13,10 @@ import http.client
 import json
 import math
 import os
-import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Any, BinaryIO, Iterable
+from typing import Any, Iterable
 
 from onmysayso_bench.household_cases import CASE_SETS
 from onmysayso_bench.eval_cases import (
@@ -261,131 +260,22 @@ def fetch_model_info(base: str, headers: dict[str, str], timeout: float = 10.0) 
     return out
 
 
-_WYOMING_MAX_BYTES = 16 * 1024 * 1024
-
-
-def _wyoming_write(sock: socket.socket, event_type: str, data: dict[str, Any] | None = None,
-                   payload: bytes = b"") -> None:
-    header: dict[str, Any] = {"type": event_type, "version": "1.0.0"}
-    if data:
-        header["data"] = data
-    if payload:
-        header["payload_length"] = len(payload)
-    sock.sendall((json.dumps(header) + "\n").encode("utf-8"))
-    if payload:
-        sock.sendall(payload)
-
-
-def _wyoming_read_exact(stream: BinaryIO, n: int) -> bytes:
-    if n < 0 or n > _WYOMING_MAX_BYTES:
-        raise ValueError("Wyoming frame exceeds maximum allowed size")
-    if n == 0:
-        return b""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = stream.read(n - len(buf))
-        if not chunk:
-            raise EOFError("Wyoming connection closed mid-frame")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _wyoming_read(stream: BinaryIO) -> tuple[str, dict[str, Any], bytes]:
-    line = stream.readline(_WYOMING_MAX_BYTES)
-    if not line:
-        raise EOFError("Wyoming connection closed")
-    header = json.loads(line.decode("utf-8"))
-    data: dict[str, Any] = dict(header.get("data") or {})
-    data_len = int(header.get("data_length") or 0)
-    if data_len:
-        extra = json.loads(_wyoming_read_exact(stream, data_len).decode("utf-8"))
-        if isinstance(extra, dict):
-            data.update(extra)
-    payload_len = int(header.get("payload_length") or 0)
-    payload = _wyoming_read_exact(stream, payload_len)
-    return str(header.get("type") or ""), data, payload
-
-
-def wyoming_transcribe(host: str, port: int, pcm: bytes, *, sample_rate: int = 16000, width: int = 2,
-                       channels: int = 1, language: str = "en", timeout: float = 60.0) -> tuple[str, float]:
-    """Send 16-bit PCM to a Wyoming STT server; returns ``(transcript, elapsed_ms)``."""
-    chunk_bytes = max(width * channels, (sample_rate // 10) * width * channels)
-    t0 = time.perf_counter()
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        with sock.makefile("rb") as stream:
-            _wyoming_write(sock, "transcribe", {"language": language})
-            _wyoming_write(sock, "audio-start", {"rate": sample_rate, "width": width, "channels": channels})
-            for off in range(0, len(pcm), chunk_bytes):
-                _wyoming_write(sock, "audio-chunk", {"rate": sample_rate, "width": width, "channels": channels},
-                               pcm[off : off + chunk_bytes])
-            _wyoming_write(sock, "audio-stop")
-            while True:
-                ev_type, data, _ = _wyoming_read(stream)
-                if ev_type == "transcript":
-                    return str(data.get("text") or "").strip(), round((time.perf_counter() - t0) * 1000, 1)
-                if ev_type == "error":
-                    raise RuntimeError(f"Wyoming STT error: {data.get('code') or 'unknown'}")
-
-
-def wyoming_synthesize(host: str, port: int, text: str, *, voice: str | None = None,
-                       timeout: float = 60.0) -> tuple[bytes, int, int, int, float | None, float]:
-    """Synthesize text via a Wyoming TTS server.
-
-    Returns ``(pcm_bytes, rate, width, channels, ttfa_ms, total_ms)``.
-    """
-    data: dict[str, Any] = {"text": text}
-    if voice:
-        data["voice"] = {"name": voice}
-    t0 = time.perf_counter()
-    ttfa_ms: float | None = None
-    rate, width, channels = 22050, 2, 1
-    chunks: list[bytes] = []
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        with sock.makefile("rb") as stream:
-            _wyoming_write(sock, "synthesize", data)
-            while True:
-                ev_type, ev_data, payload = _wyoming_read(stream)
-                if ev_type == "audio-start":
-                    rate = int(ev_data.get("rate") or rate)
-                    width = int(ev_data.get("width") or width)
-                    channels = int(ev_data.get("channels") or channels)
-                elif ev_type == "audio-chunk":
-                    if ttfa_ms is None and payload:
-                        ttfa_ms = round((time.perf_counter() - t0) * 1000, 1)
-                    if ev_data.get("rate"):
-                        rate = int(ev_data["rate"])
-                    if ev_data.get("width"):
-                        width = int(ev_data["width"])
-                    if ev_data.get("channels"):
-                        channels = int(ev_data["channels"])
-                    chunks.append(payload)
-                elif ev_type == "audio-stop":
-                    pcm = b"".join(chunks)
-                    if not pcm:
-                        raise ValueError("empty_tts_audio")
-                    return pcm, rate, width, channels, ttfa_ms, round((time.perf_counter() - t0) * 1000, 1)
-                elif ev_type == "error":
-                    raise RuntimeError(f"Wyoming TTS error: {ev_data.get('code') or 'unknown'}")
-
-
-def reply_body(model: str, effort: str, cap: int, style: str = "all") -> dict:
+def reply_body(model: str, effort: str, cap: int, style: str = "all", *, system: str = SYSTEM) -> dict:
     """A tool-free two-sentence voice reply, for the end-to-end reply-time probe."""
     return {"model": model, "stream": True, "max_tokens": cap, "stream_options": {"include_usage": True},
-            "messages": [{"role": "system", "content": SYSTEM},
+            "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": "In two sentences, what is a good quick dinner tonight?"}],
             **reasoning_body(effort, style)}
 
 
 def reply_probe(base: str, model: str, effort: str, headers: dict[str, str], style: str = "all",
-                runs: int = 1) -> dict[str, Any]:
+                runs: int = 1, *, system: str = SYSTEM) -> dict[str, Any]:
     """Wall time for a whole two-sentence reply (request sent -> stream done), repeated ``runs`` times."""
     totals, ttfts, toks, errs = [], [], [], 0
     for _ in range(runs):
         t0 = time.perf_counter()
         try:
-            m = chat(base, reply_body(model, effort, 256, style), headers)
+            m = chat(base, reply_body(model, effort, 256, style, system=system), headers)
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             errs += 1
             continue
@@ -398,15 +288,16 @@ def reply_probe(base: str, model: str, effort: str, headers: dict[str, str], sty
 
 
 def run(base: str, model: str, effort: str, cap: int, headers: dict[str, str], style: str = "all",
-        convos: dict[str, list] = CONVERSATIONS) -> dict[str, Any]:
+        convos: dict[str, list] = CONVERSATIONS, *, system: str = SYSTEM,
+        tools: list[dict] | None = None, tool_results: dict[str, Any] = TOOL_RESULTS) -> dict[str, Any]:
     """Play every conversation turn by turn. A failed request counts in ``errors`` and grades as wrong."""
-    tools = openai_tools()
+    active_tools = openai_tools() if tools is None else tools
     grades, ttfts, tps, toks, bad_json, errors = [], [], [], [], 0, []
     for convo in convos.values():
-        msgs: list[dict] = [{"role": "system", "content": SYSTEM}]
+        msgs: list[dict] = [{"role": "system", "content": system}]
         for cid, text, expected in convo:
             msgs.append({"role": "user", "content": text})
-            body = {"model": model, "messages": msgs, "tools": tools, "stream": True, "max_tokens": cap,
+            body = {"model": model, "messages": msgs, "tools": active_tools, "stream": True, "max_tokens": cap,
                     "stream_options": {"include_usage": True}, **reasoning_body(effort, style)}
             try:
                 m = chat(base, body, headers)
@@ -426,7 +317,7 @@ def run(base: str, model: str, effort: str, cap: int, headers: dict[str, str], s
             toks.append(m["completion_tokens"])
             msgs.append({"role": "assistant", "content": m["text"]})
             for c in calls:
-                msgs.append({"role": "user", "content": f"(tool {c['name']} -> {json.dumps(TOOL_RESULTS.get(c['name'], {}))})"})
+                msgs.append({"role": "user", "content": f"(tool {c['name']} -> {json.dumps(tool_results.get(c['name'], {}))})"})
     correct = sum(g["correct"] for g in grades)
     return {"turns": len(grades), "ttft_first_ms": ttfts[0] if ttfts else None, "ttft_ms_p50": median(ttfts),
             "ttft_ms_p95": percentile(ttfts, 95), "decode_tps_p50": median(tps),

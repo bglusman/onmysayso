@@ -16,7 +16,7 @@ from onmysayso_tools.form import (
     Ask, ChoiceQuestion, Executed, Field, FieldType, Form, FormKey,
     FormStore, FormTurnCall, FormTurnOutcome, HandOn, MultiChoiceClient, OpenForm,
 )
-from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillResult, SkillStatus, speak_tool_result
+from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus, speak_tool_result
 from onmysayso_tools.spoken_words import TAKEN_BACK_RE
 from onmysayso_voice.speakerid.access import Cap
 
@@ -972,12 +972,12 @@ ALARM_SKILL = Skill(
     examples=("wake me at 6:30", "set an alarm for seven tomorrow", "every weekday at 7", "what alarms do I have", "cancel the 6:30 alarm", "snooze"),
     read_args=lambda _t: None, run=_run_alarm_action, speak=speak_tool_result, cap=Cap.TIMERS,
     changes=True, egress=False, allow_private=False, allow_guest=True, allow_child=True, form=ALARM_FORM, retry_on_miss=False,
-    limits=(_FOR_ONCE,),
+    limits=(_FOR_ONCE,), llm=SkillLlm.SOMETIMES, decision_model=True,
 )
 REMINDER_SKILL = Skill(
     name="reminders", description="Set, list, cancel, or reschedule spoken reminders for yourself or another household member.",
     examples=("remind me to call the clinic on Friday at 9", "remind me tomorrow to call the dentist", "remind me in twenty minutes to check the oven", "every Tuesday evening put the bins out"),
     read_args=lambda _t: None, run=_run_reminder_action, speak=speak_tool_result, cap=Cap.TIMERS,
     changes=True, egress=False, allow_private=False, allow_guest=True, allow_child=True, form=REMINDER_FORM, retry_on_miss=False,
-    limits=(PolicyLimit(_may_remind_others, "only for themselves"), _FOR_ONCE),
+    limits=(PolicyLimit(_may_remind_others, "only for themselves"), _FOR_ONCE), llm=SkillLlm.SOMETIMES, decision_model=True,
 )

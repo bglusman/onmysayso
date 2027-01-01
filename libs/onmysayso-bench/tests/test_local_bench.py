@@ -331,32 +331,30 @@ def test_invalid_json_tool_call_on_no_tool_turn_grades_wrong(monkeypatch):
     assert out["wrong_calls"] == 1
 
 
-def test_wyoming_synthesize_rejects_empty_audio(monkeypatch):
-    import io
-
+def test_wyoming_synthesize_client_rejects_empty_audio():
     import pytest
+    from wyoming.audio import AudioStart, AudioStop
 
-    from onmysayso_bench import local_bench
+    from onmysayso_bench import hardware
 
-    class _FakeSock:
-        def __enter__(self):
+    class _FakeClient:
+        def __init__(self, _host: str, _port: int) -> None:
+            self._events = [
+                AudioStart(rate=16000, width=2, channels=1).event(),
+                AudioStop().event(),
+            ]
+
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *_a):
+        async def __aexit__(self, *_a):
             return False
 
-        def settimeout(self, _t):
+        async def write_event(self, _ev):
             pass
 
-        def sendall(self, _d):
-            pass
+        async def read_event(self):
+            return self._events.pop(0) if self._events else None
 
-        def makefile(self, _mode):
-            return io.BytesIO(
-                b'{"type":"audio-start","data":{"rate":16000,"width":2,"channels":1}}\n'
-                b'{"type":"audio-stop"}\n'
-            )
-
-    monkeypatch.setattr(local_bench.socket, "create_connection", lambda *_a, **_k: _FakeSock())
     with pytest.raises(ValueError, match="empty_tts_audio"):
-        local_bench.wyoming_synthesize("127.0.0.1", 10200, "hello")
+        hardware._wyoming_synthesize_client("127.0.0.1", 10200, "hello", client_factory=_FakeClient)
