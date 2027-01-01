@@ -113,6 +113,8 @@ class Session:
                 clock=clock,
             )
         self._voice_problem: str | None = getattr(picker, "voice_problem", None)
+        if self._voice_problem and recorder is not None and recorder.needs_voices:
+            log.error("NOT RECORDING: recording one account needs voice recognition, which is not there")
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         voices_apart = cfg.people is not None or picker is not None
@@ -218,7 +220,8 @@ class Session:
         else:
             playback_note = f"   [{reason}]" if reason else ""
         return state + (f"   [{self.core_problem}]" if self.core_problem else "") + (
-            "" if t.recorder is None else "   [NOT RECORDING: it failed, see the log]" if t.recorder.failed else "   [RECORDING]") + (
+            "" if t.recorder is None else "   [NOT RECORDING: it failed, see the log]"
+            if t.recorder.failed or (self._voice_problem and t.recorder.needs_voices) else "   [RECORDING]") + (
             "   [NOT EVERYONE IS RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "") + playback_note
 
     def quit(self) -> None:

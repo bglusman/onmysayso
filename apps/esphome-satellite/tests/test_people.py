@@ -456,6 +456,11 @@ async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys):
     assert await check(config(**PEOPLE)) == 1
     out = capsys.readouterr().out
     assert "PROBLEM  [people] cannot read the voice profiles" in out
+    assert "ok       recording is off" in out
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", "/dev/null/raw")
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
+    assert await check(config(**PEOPLE)) == 1
+    assert "PROBLEM  cannot inspect raw audio directory /dev/null/raw" in capsys.readouterr().out
 
 
 def by_loudness(x):  # a voice is how loud it is
@@ -1157,3 +1162,30 @@ async def test_without_the_voice_model_the_device_is_served_and_everybody_is_unk
         await dev.say(SPEECH)
         await until(lambda: brain.asked)
         assert brain.access[-1].person == SOMEONE and brain.access[-1].profile == "unknown"
+
+
+@pytest.mark.parametrize("folder", ["others can read it", "cannot be made"])
+def test_recording_that_cannot_be_written_refuses_to_start(tmp_path, folder):
+    raw = tmp_path / "raw"
+    if folder == "cannot be made":
+        (tmp_path / "locked").mkdir(mode=0o500)
+        raw = tmp_path / "locked" / "raw"
+    else:
+        raw.mkdir()
+        raw.chmod(0o755)
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(raw), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*", "ESP_TOKEN": "x"}
+    with pytest.raises(ConfigError, match=f"raw audio directory {raw}"):
+        Session(config(recording={"consent": True}), environ=env, vad_factory=EnergyVad)
+
+
+def test_one_persons_recording_says_it_writes_nothing_without_the_voice_model(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    store = ProfileStore()
+    for name in ("alex", "kid"):
+        store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX, "ESP_TOKEN": "x"}
+    s = Session(config(recording={"consent": True}, people=PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")}),
+                environ=env, vad_factory=EnergyVad)
+    s.transport.problem = None
+    assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line() and "NOT RECORDING" in caplog.text

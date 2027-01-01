@@ -16,7 +16,7 @@ from livekit.plugins import silero
 from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
-from onmysayso_voice.transport.raw_audio import RecordingStatus, check_recording_dir
+from onmysayso_voice.transport.raw_audio import RecordingStatus
 
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import build_people_wiring
@@ -244,9 +244,6 @@ def check_recording(environ: Mapping[str, str] | None = None, *, require: bool =
                     err = f"cannot create raw audio directory {directory}: {exc}"
                     log.error("call recording OFF (misconfigured): %s", err)
                     raise ConfigError(err) from exc
-        if directory and (err := check_recording_dir(directory)) is not None:
-            log.error("call recording OFF (misconfigured): %s", err)
-            raise ConfigError(err)
     return status
 
 

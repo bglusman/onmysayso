@@ -54,6 +54,8 @@ def check_recording_dir(directory: str) -> str | None:
         return f"raw audio directory {directory} is not owned by this user"
     if info.st_mode & 0o077:
         return f"raw audio directory {directory} has mode {stat_module.S_IMODE(info.st_mode):04o} (must be 0700)"
+    if not os.access(p, os.W_OK | os.X_OK):
+        return f"raw audio directory {directory} cannot be written to (mode {stat_module.S_IMODE(info.st_mode):04o}, must be 0700)"
     return None
 
 

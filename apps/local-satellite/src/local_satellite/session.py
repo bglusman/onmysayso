@@ -15,7 +15,7 @@ import numpy as np
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
 from onmysayso_client.people import build_people_wiring, saved_speakers_args
-from onmysayso_client.recording import check_recording_env, records_everyone
+from onmysayso_client.recording import check_recording_env, ready_recording_dir, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
@@ -132,6 +132,8 @@ class Session:
         """``mic_in_use``: the name of another app that is using a microphone (a call); then this one is closed. None: do not look."""
         env = recording_env(cfg.recording, os.environ if environ is None else environ)
         self.recording = recording_check(cfg, env)
+        if self.recording:
+            ready_recording_dir(env[DIR_ENV].strip())
         log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
         roles, introduced = saved_speakers_args(cfg.people) if cfg.people is not None else (None, None)
@@ -159,6 +161,8 @@ class Session:
                 clock=clock,
             )
         self._voice_problem: str | None = getattr(picker, "voice_problem", None)
+        if self._voice_problem and self._recorder is not None and self._recorder.needs_voices:
+            log.error("NOT RECORDING: recording one account needs voice recognition, which is not there")
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
@@ -348,8 +352,9 @@ class Session:
         if self.transport.microphone_silent and not self.muted and not self.in_call:
             state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
         rec_failed = self._recorder.failed if self._recorder is not None else self.core.recording_stopped
+        rec_deaf = self._voice_problem and self._recorder is not None and self._recorder.needs_voices
         return state + (f"   [{self._core_problem}]" if self._core_problem else "") + (
-            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if rec_failed else "   [RECORDING]") + (
+            "" if not self.recording else "   [NOT RECORDING: it failed, see the log]" if rec_failed or rec_deaf else "   [RECORDING]") + (
             "   [NOT RECORDED while the core debugs]" if getattr(self._brain, "sound_not_saved", False) else "")
 
     # -- control -----------------------------------------------------------------------------------------------------

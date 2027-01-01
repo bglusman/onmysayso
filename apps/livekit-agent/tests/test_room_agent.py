@@ -445,3 +445,12 @@ def test_the_entry_points_hand_the_selected_config_to_the_recording_preflight(mo
     assert "FAIL recording is required but call recording OFF: engine='core' with brain='shim' does not record" in capsys.readouterr().out
     with pytest.raises(ConfigError, match="does not record"):
         asyncio.run(matrix_main._run("run", None, True))
+
+
+def test_a_call_recording_folder_that_cannot_be_written_to_refuses_to_start(tmp_path):
+    from livekit_agent.room_agent import check_recording
+
+    folder = tmp_path / "raw"
+    folder.mkdir(mode=0o500)
+    with pytest.raises(ConfigError, match=f"raw audio directory {folder} cannot be written to"):
+        check_recording({"ONMYSAYSO_RAW_AUDIO_DIR": str(folder), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ACCOUNT})
