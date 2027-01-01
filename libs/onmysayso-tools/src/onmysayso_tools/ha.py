@@ -421,7 +421,7 @@ class HaClient:
         return [Device(*d) for _, *d in sorted(found)[:limit]]
 
     def restricted_names(self) -> list[tuple[str, str]]:
-        """(friendly name, domain) of locks, covers, the alarm, cameras and people. For screening requests only: these
+        """(friendly name, domain) of locks, covers, valves, the alarm, cameras and people. For screening requests only: these
         names are never offered to a model."""
         states = self._req("GET", "/api/states")
         if not isinstance(states, list):
@@ -431,7 +431,7 @@ class HaClient:
             eid = st.get("entity_id", "") if isinstance(st, dict) else ""
             domain = eid.split(".", 1)[0]
             name = ((st.get("attributes") or {}).get("friendly_name") or "").strip() if isinstance(st, dict) else ""
-            if domain in RESTRICTED_READ_DOMAINS | {"cover"} and name:
+            if domain in RESTRICTED_READ_DOMAINS | {"cover", "valve"} and name:
                 found.append((name, domain))
         return found
 

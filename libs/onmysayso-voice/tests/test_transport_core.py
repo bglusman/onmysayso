@@ -2645,6 +2645,29 @@ def test_what_was_called_off_before_it_became_a_turn_is_dropped_and_the_next_req
     assert [a[0] for a in brain.asked] == ["What time is it?"]
 
 
+def test_no_step_of_the_loop_runs_between_the_end_of_the_hold_and_the_start_of_the_turn():
+    """A satellite's microphone gate is held open by one and then by the other. A frame looked at in between found neither, so
+    the gate closed, the listening ended and the music was turned up again before "stop" had stopped it."""
+    t, told, between = FakeTransport(), [], []
+
+    def on_event(event, detail):
+        told.append((event, detail))
+        if (event, detail) == ("holding", "end"):
+            asyncio.get_running_loop().call_soon(lambda: between.append(told[-1]))
+
+    core = VoiceCore(transcriber=StubTranscriber("What time is it?"), synthesizer=StubSynthesizer(), brain=StubBrain("Noon."),
+                     guard_s=0, unfinished_wait_s=0.4, on_event=on_event)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.15)
+
+    run(drive(core, t, script))
+    assert told.index(("holding", "end")) + 1 == told.index(("turn", "start"))
+    assert len(between) == 1 and between[0] != ("holding", "end")  # by the next step the turn had been told
+
+
 def test_a_failed_transcription_is_a_failed_turn_and_is_tried_once(caplog):
     class Down:
         calls = 0

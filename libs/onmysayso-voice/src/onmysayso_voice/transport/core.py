@@ -464,6 +464,7 @@ class _SpeakerState:
     asker: str = ""  # whose turn the active one is, once that is known (a shared microphone has several people)
     active_talk: _Talk | None = None
     holding: bool = False
+    hold_untold: bool = False  # "holding" ended, but whoever was told it started has not heard so yet
     superseded: set[int] = field(default_factory=set)
     prev_cancelled: asyncio.Task[None] | None = None
     acting: asyncio.Task[None] | None = None  # a turn that was talked over while it changed something: it is let finish
@@ -1456,6 +1457,8 @@ class VoiceCore:
                     state.active_talk = None
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
+            finally:
+                self._tell_hold_over(state)  # no turn came of it
 
     async def _clearly(self, pcm: bytes) -> MatchedAccount | None:
         """The account this sound alone is clearly recognized as (side-effect-free), or None when unsure or unsupported."""
@@ -1501,7 +1504,7 @@ class VoiceCore:
             return item
         dropped, closed, noises = self._abandoned, self._mic_closed, 0
         first_person: MatchedAccount | None = None
-        state.holding = True
+        state.holding = state.hold_untold = True
         self._tell("holding", "start")
         try:
             while True:
@@ -1565,7 +1568,13 @@ class VoiceCore:
                               f"{(item.text or '').rstrip(' .\u2026')} {rest.text}", rest.read,
                               check=merged_check, checked=item.checked and rest.checked)
         finally:
-            state.holding = False
+            state.holding = False  # told by _tell_hold_over, once what follows has been told
+
+    def _tell_hold_over(self, state: _SpeakerState) -> None:
+        """Not when ``_whole`` returns: the turn begins a step of the event loop later, and a microphone gate that saw neither
+        in between closed, which ended the listening and turned the music up before the request was carried out."""
+        if state.hold_untold:
+            state.hold_untold = False
             self._tell("holding", "end")
 
     def _start_read(self, who: Speaker, item: _Heard) -> None:
@@ -1656,6 +1665,8 @@ class VoiceCore:
         if read is not None:
             marks |= {"processing_start": (read[0] - origin) * 1000, "stt_start": (read[0] - origin) * 1000, "stt_end": (read[1] - origin) * 1000}
         outcome = "error"
+        if state is not None:
+            self._tell_hold_over(state)  # with nothing awaited before the next line
         self._tell("turn", "start")
         try:
             if error is not None:

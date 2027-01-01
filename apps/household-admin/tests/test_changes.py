@@ -29,6 +29,8 @@ NOT_ACCEPTED: list[tuple[str, dict[str, Any]]] = [
     ("satellites.set_listening", {"satellite": "maya-phone", "interrupt": True}), ("satellites.set_listening", {"satellite": "kitchen-speaker", "after_answer_s": 0}), ("satellites.set_listening", {"satellite": "kitchen-speaker", "tone": True}),
     ("satellites.add", {"kind": "voice", "name": "Bedroom", "room": "bedroom"}), ("satellites.add", {"kind": "computer", "name": "Kitchen speaker", "room": "x"}), ("satellites.add", {"kind": "computer", "name": "☃", "room": "x"}),
     ("satellites.add", {"kind": "web", "name": "Phone", "owner": "Nobody"}),
+    ("satellites.add", {"kind": "computer", "name": "Loft", "room": "the small room upstairs on left"}),
+    ("satellites.set_room", {"satellite": "office-mac", "room": "the small room upstairs on left"}),
     ("people.add", {"name": "Maya", "role": "adult", "satellites": ["kitchen-speaker"]}), ("people.add", {"name": "Robin", "role": "adult", "satellites": []}), ("people.add", {"name": "Robin", "role": "boss", "satellites": ["kitchen-speaker"]}),
     ("people.add", {"name": "Robin", "role": "adult", "satellites": ["maya-phone"]}), ("people.change", {"name": "Nobody", "role": "teen"}), ("people.change", {"name": "Maya", "style": "x" * 1001}),
     ("people.set_right", {"name": "Theo", "right": "WEB_EGRESS", "allowed": True}), ("people.remove", {"name": "Maya"}), ("people.remove", {"name": "Nobody"}),
@@ -201,7 +203,7 @@ def test_changing_a_persons_rights_names_the_rights_that_change(page: Page) -> N
     assert any("open locks" in w.lower() for w in asked["question"]["widens"])
     assert any(
         c.get("setting", "").endswith(".caps")
-        and c.get("before") == "may not open locks, garage doors and blinds"
+        and c.get("before") == "may not open locks, garage doors and blinds, and work the alarm"
         and "open locks" in c.get("after", "").lower()
         and "set timers" not in c.get("after", "").lower()
         for c in asked["question"]["changes"]

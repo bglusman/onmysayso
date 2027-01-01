@@ -149,9 +149,15 @@ class ForgetRequest:
         # Recent turns and marks say again what was said alone, and nothing tells which of it is private.
         extra = self._find_extra(ctx.user, what) if self._find_extra is not None and not others else []
         # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.
-        merged = texts or list(dict.fromkeys(extra))
+        # Not to an assumed voice: the copies do not say which of them are for this person alone.
+        unsure = bool(getattr(ctx.memory, "unsure_whose", False))
+        merged = texts or ([] if unsure else list(dict.fromkeys(extra)))
         if not merged and others:  # always the same words, so they do not tell that there is something
             return Untried(f"Nothing that others may hear matched {what!r}.", "I found nothing like that which others here may hear. Ask me again when we are alone")
+        if not merged and unsure:
+            # Said whether or not there is a private one: it must not tell.
+            return Untried(f"Nothing matched {what!r}. Private notes were not searched, because it is not certain whose voice this is.",
+                           "I couldn't tell whose voice that was, so I didn't look through private notes, and I found nothing else like that")
         if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")

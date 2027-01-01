@@ -487,6 +487,8 @@ def dispatch_skill(
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
     if (refusal := skill_refusal(skill, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))) is not None:
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
+    if skill.gives_away and getattr(ctx.assistant, "thinking_first", False):
+        return SkillResult(SkillStatus.REFUSED, reason="refused: ask them what they think first, and do not say the answer")
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
     if skill.tool is not None:

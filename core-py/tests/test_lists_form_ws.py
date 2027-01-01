@@ -86,6 +86,7 @@ def _make_app(
     decision_client: Any = None,
     local_decision_client: Any = None,
     llm_client: Any = None,
+    adult_one_caps: str | None = None,
 ) -> tuple[Any, Any, Any, FakeTodoHa, ListSkill]:
     llm = llm_client if llm_client is not None else FakeLLM()
     ha = fake_ha if fake_ha is not None else FakeTodoHa()
@@ -130,6 +131,8 @@ def _make_app(
             "routes": routes if routes is not None else ["lists"],
         },
     }
+    if adult_one_caps is not None:
+        raw["devices"][0]["attested_accounts"]["@adult_one:example.org"]["caps"] = adult_one_caps
     if list_settings is not None:
         raw["skills"] = {"lists": list_settings}
     if policy_cfg is not None:
@@ -2450,6 +2453,31 @@ def test_round3_was_that_for_me_drops_the_open_list_question(tmp_path: Path, mon
                 await say("no", "no")
                 await say("yes", "yes")
                 assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+
+
+def test_what_can_you_do_names_the_lists_only_for_those_who_may_use_them(tmp_path: Path) -> None:
+    app, cfg, _local, _ha, _ = _make_app(tmp_path)
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                for acct in ("@adult_one:example.org", "@guest_one:example.org"):
+                    await s.send({"type": "speaker.identify", "account": acct, "method": "voice", "score": 0.95})
+                    await s.recv()
+
+                async def ask(acct: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": f"t-{acct[1:6]}", "input": "text", "text": "what can you do",
+                                  "speaker": {"account": acct}})
+                    return _text_of(await s.until("reply.done"))
+
+                assert "shopping and to-do lists" in await ask("@adult_one:example.org")
+                assert "to-do" not in await ask("@guest_one:example.org")
         finally:
             await cfg.brain.shutdown()
 

@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.logic import weather_say
-from onmysayso_tools.skill_spec import Skill, SkillMaturity, speak_tool_result
+from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillMaturity, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
 
 DAYS: tuple[str, ...] = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -209,7 +209,7 @@ _WEATHER_CORE_RE = re.compile(
     r"check|get|look\s+up|read|what\s+about|how\s+about)\s+)?"
     r"(?:(?:the|my|our)\s+)?(?:(?:local|daily|hourly)\s+)?(?:weather\s+forecast|weather|forecast)"
     r"(?:\s+(?:report|update|outlook|predictions?|conditions?|details?))?"
-    r"(?:\s+(?:is|will\s+be|be|looks?|is\s+going\s+to\s+be|is\s+gonna\s+be|going\s+to\s+be|gonna\s+be|"
+    r"(?:\s+(?:is|will\s+be|be|looks?|looking|is\s+going\s+to\s+be|is\s+gonna\s+be|going\s+to\s+be|gonna\s+be|"
     r"supposed\s+to\s+be|is\s+supposed\s+to\s+be|likely\s+to\s+be|is\s+likely\s+to\s+be))?"
     r"(?:\s+like)?$",
     re.I,
@@ -233,7 +233,7 @@ _COND_ALT = (
 )
 _YESNO_COND_RE = re.compile(
     rf"^(?:(?:(?P<fut>will\s+it(?:\s+be)?|is\s+it\s+(?:going\s+to|gonna)(?:\s+be)?|is\s+it\s+supposed\s+to(?:\s+be)?|"
-    rf"will\s+there\s+be|are\s+we\s+getting)|is\s+it|does\s+it\s+look(?:\s+like)?|is\s+there(?:\s+(?:any|a))?(?:\s+(?:chance|chances|possibility)\s+of)?)\s+)"
+    rf"will\s+there\s+be|are\s+we\s+getting)|is\s+it|does\s+it\s+look(?:\s+like)?|any|is\s+there(?:\s+(?:any|a))?(?:\s+(?:chance|chances|possibility)\s+of)?)\s+)"
     rf"{_MOD_OPT}(?P<cond>{_COND_ALT})(?:\s+(?:weather|day))?$",
     re.I,
 )
@@ -345,7 +345,7 @@ def parse_weather_args(text: str) -> dict[str, str] | None:
         future_core = bool(m.group("fut"))
         question = f"how_{adj}" if (adj := m.group("adj").lower()) in ("windy", "humid") else ""
     elif (m := _YESNO_COND_RE.fullmatch(core)) is not None:
-        future_core = bool(m.group("fut")) or re.search(r"\b(?:chances?|possibility|look)\b", core, re.I) is not None
+        future_core = bool(m.group("fut")) or re.search(r"\b(?:chances?|possibility|look|any)\b", core, re.I) is not None
         question = _cond_question(m.group("cond"))
     elif (m := _GEAR_CORE_RE.fullmatch(core)) is not None:
         future_core = True
@@ -1091,4 +1091,6 @@ WEATHER_SKILL = Skill(
     allow_guest=True,
     allow_child=True,
     maturity=SkillMaturity.TESTS_ONLY,
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )
