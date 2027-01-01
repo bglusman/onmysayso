@@ -82,7 +82,9 @@ ALT_TIMEZONES: tuple[str, ...] = (
     "UTC",
 )
 _BUSY_WORKER_CODE = "x = 1\nwhile True:\n    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF\n"
-_DYNAMIC_CALLS = frozenset({"eval", "exec", "globals", "locals", "vars", "__import__", "import_module"})
+_DYNAMIC_CALLS = frozenset({"eval", "exec", "globals", "locals", "vars", "getattr", "__import__", "import_module"})
+_XUNIT_MODULE_HOOKS = frozenset({"setup_module", "teardown_module", "setup_function", "teardown_function"})
+_XUNIT_CLASS_HOOKS = frozenset({"setup_class", "teardown_class", "setup_method", "teardown_method"})
 _GLOB_CHARS = frozenset("*?[]")
 
 _PLUGIN_SOURCE = r'''
@@ -221,7 +223,9 @@ def pytest_runtest_call(item):
     if not _STALL_ACTIVE:
         yield
         return
-    _STALL_STATE["test_stalled"] = False
+    with _STALL_LOCK:
+        _STALL_STATE["total"] = 0.0
+        _STALL_STATE["test_stalled"] = False
     delay = _STALL_RNG.uniform(_STALL_DELAY_MIN_S, _STALL_DELAY_MAX_S)
     dur = _STALL_RNG.uniform(_STALL_MIN_S, _STALL_MAX_S)
     stop = threading.Event()
@@ -350,7 +354,9 @@ class _ParsedModule:
     risky_classes: frozenset[str]
     test_assigns: dict[str, str]
     module_import_stars: tuple[str, ...]
-    imported_names_from: dict[str, frozenset[str]]
+    imported_from_bindings: dict[str, tuple[tuple[str, str], ...]]
+    imported_modules: dict[str, tuple[str, ...]]
+    local_imports: dict[tuple[str, str, str], tuple[tuple[str, str, str, bool], ...]]
 
 
 def default_busy_count() -> int:
@@ -561,6 +567,44 @@ def _class_has_test_or_nested(stmt: ast.ClassDef) -> bool:
     return False
 
 
+def _collect_local_imports(node: ast.AST) -> tuple[tuple[str, str, str, bool], ...]:
+    found: list[tuple[str, str, str, bool]] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Import):
+            for alias in sub.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                found.append((alias.name, "*", bound, True))
+        elif isinstance(sub, ast.ImportFrom):
+            mod = "." * sub.level + (sub.module or "")
+            for alias in sub.names:
+                if alias.name == "*":
+                    found.append((mod, "*", "*", False))
+                else:
+                    bound = alias.asname or alias.name
+                    found.append((mod, alias.name, bound, False))
+    return tuple(found)
+
+
+def _all_module_refs(mod: _ParsedModule) -> set[str]:
+    all_refs = set(mod.other_refs)
+    for rs in (
+        mod.test_refs.values(),
+        mod.helper_refs.values(),
+        mod.fixture_refs.values(),
+        mod.hook_refs.values(),
+        mod.class_header_refs.values(),
+    ):
+        for r in rs:
+            all_refs.update(r)
+    for ch_refs in mod.class_helper_refs.values():
+        for r in ch_refs.values():
+            all_refs.update(r)
+    for cf_refs in mod.class_fixture_refs.values():
+        for r in cf_refs.values():
+            all_refs.update(r)
+    return all_refs
+
+
 def _parse_module(source: str) -> _ParsedModule | None:
     try:
         tree = ast.parse(source)
@@ -595,7 +639,9 @@ def _parse_module(source: str) -> _ParsedModule | None:
     risky_classes: set[str] = set()
     test_assigns: dict[str, str] = {}
     module_import_stars: list[str] = []
-    imported_names_from: dict[str, set[str]] = defaultdict(set)
+    imported_from_bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    imported_modules: dict[str, list[str]] = defaultdict(list)
+    local_imports: dict[tuple[str, str, str], list[tuple[str, str, str, bool]]] = defaultdict(list)
 
     body = list(tree.body)
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
@@ -604,23 +650,32 @@ def _parse_module(source: str) -> _ParsedModule | None:
     for stmt in body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             dumped = _dump(stmt)
+            li = _collect_local_imports(stmt)
             is_fix, is_auto, fix_name, dyn_name = _fixture_info(stmt)
             if is_fix:
                 if dyn_name:
                     has_dynamic = True
                 fixtures[fix_name] = dumped
                 fixture_refs[fix_name] = _collect_refs(stmt, include_params=True)
+                if li:
+                    local_imports[("fixture", "", fix_name)].extend(li)
                 if is_auto:
                     autouse_fixtures.add(fix_name)
-            elif stmt.name.startswith("pytest_"):
+            elif stmt.name.startswith("pytest_") or stmt.name in _XUNIT_MODULE_HOOKS:
                 hooks[stmt.name] = dumped
                 hook_refs[stmt.name] = _collect_refs(stmt)
+                if li:
+                    local_imports[("hook", "", stmt.name)].extend(li)
             elif _is_test_name(stmt.name):
                 tests[stmt.name] = dumped
                 test_refs[stmt.name] = _collect_refs(stmt, include_params=True)
+                if li:
+                    local_imports[("test", "", stmt.name)].extend(li)
             else:
                 helpers[stmt.name] = dumped
                 helper_refs[stmt.name] = _collect_refs(stmt)
+                if li:
+                    local_imports[("helper", "", stmt.name)].extend(li)
         elif isinstance(stmt, ast.ClassDef):
             cbases = _base_names(stmt.bases)
             class_bases[stmt.name] = cbases
@@ -654,26 +709,41 @@ def _parse_module(source: str) -> _ParsedModule | None:
                 for m in c_body:
                     if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         mdump = _dump(m)
+                        mli = _collect_local_imports(m)
                         is_fix, is_auto, fix_name, dyn_name = _fixture_info(m)
                         if is_fix:
                             if dyn_name:
                                 has_dynamic = True
                             c_fixtures[fix_name] = mdump
                             c_fixture_refs[fix_name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                            if mli:
+                                local_imports[("class_fixture", cname, fix_name)].extend(mli)
                             if is_auto:
                                 c_autouse.add(fix_name)
+                        elif m.name in _XUNIT_CLASS_HOOKS or m.name.startswith("pytest_"):
+                            c_other.append(mdump)
+                            hdr_refs.update(_collect_refs(m, include_params=True, include_self_attrs=True))
+                            if mli:
+                                local_imports[("class_other", cname, "")].extend(mli)
                         elif _is_test_name(m.name):
                             qid = f"{cname}::{m.name}"
                             tests[qid] = mdump
                             test_refs[qid] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                            if mli:
+                                local_imports[("test", cname, qid)].extend(mli)
                             c_tests.append(qid)
                         else:
                             c_helpers[m.name] = mdump
                             c_helper_refs[m.name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                            if mli:
+                                local_imports[("class_helper", cname, m.name)].extend(mli)
                     elif isinstance(m, ast.ClassDef):
                         nested_test_classes.add(cname)
                         c_other.append(_dump(m))
                         hdr_refs.update(_collect_refs(m))
+                        mli = _collect_local_imports(m)
+                        if mli:
+                            local_imports[("class_other", cname, "")].extend(mli)
                     elif isinstance(m, (ast.Assign, ast.AnnAssign)):
                         names = _assign_names(m)
                         if names and "pytestmark" not in names and not any(n.startswith("test") or n.startswith("Test") for n in names):
@@ -688,6 +758,9 @@ def _parse_module(source: str) -> _ParsedModule | None:
                     else:
                         c_other.append(_dump(m))
                         hdr_refs.update(_collect_refs(m))
+                        mli = _collect_local_imports(m)
+                        if mli:
+                            local_imports[("class_other", cname, "")].extend(mli)
                 class_tests[cname] = tuple(c_tests)
                 class_header_refs[cname] = frozenset(hdr_refs)
                 class_other[cname] = tuple(c_other)
@@ -701,9 +774,12 @@ def _parse_module(source: str) -> _ParsedModule | None:
                     risky_classes.add(stmt.name)
                 helpers[stmt.name] = _dump(stmt)
                 helper_refs[stmt.name] = _collect_refs(stmt)
+                li = _collect_local_imports(stmt)
+                if li:
+                    local_imports[("helper", "", stmt.name)].extend(li)
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
             names = _assign_names(stmt)
-            if names and "pytestmark" not in names:
+            if names and "pytestmark" not in names and "pytest_plugins" not in names:
                 dumped = _dump(stmt)
                 refs = _collect_refs(stmt)
                 for nm in names:
@@ -718,6 +794,7 @@ def _parse_module(source: str) -> _ParsedModule | None:
             for alias in stmt.names:
                 bound = alias.asname or alias.name.split(".", 1)[0]
                 imports[bound] = f"import {alias.name} as {bound}"
+                imported_modules[alias.name].append(bound)
         elif isinstance(stmt, ast.ImportFrom):
             mod = "." * stmt.level + (stmt.module or "")
             for alias in stmt.names:
@@ -727,10 +804,16 @@ def _parse_module(source: str) -> _ParsedModule | None:
                 else:
                     bound = alias.asname or alias.name
                     imports[bound] = f"from {mod} import {alias.name} as {bound}"
-                    imported_names_from[mod].add(alias.name)
+                    imported_from_bindings[mod].append((alias.name, bound))
         else:
             other_stmts.append(_dump(stmt))
             other_refs.update(_collect_refs(stmt))
+            li = _collect_local_imports(stmt)
+            if li:
+                local_imports[("other", "", "")].extend(li)
+
+    if risky_classes:
+        risky_classes = _reverse_closure(risky_classes, class_bases)
 
     return _ParsedModule(
         tests=tests,
@@ -761,7 +844,9 @@ def _parse_module(source: str) -> _ParsedModule | None:
         risky_classes=frozenset(risky_classes),
         test_assigns=test_assigns,
         module_import_stars=tuple(module_import_stars),
-        imported_names_from={k: frozenset(v) for k, v in imported_names_from.items()},
+        imported_from_bindings={k: tuple(v) for k, v in imported_from_bindings.items()},
+        imported_modules={k: tuple(v) for k, v in imported_modules.items()},
+        local_imports={k: tuple(v) for k, v in local_imports.items()},
     )
 
 
@@ -801,7 +886,11 @@ def _tests_using_names(mod: _ParsedModule, target_names: set[str]) -> set[str]:
     for cname, c_tests in mod.class_tests.items():
         c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
         c_expanded = _reverse_closure(expanded, c_deps)
-        if (expanded & mod.class_header_refs.get(cname, frozenset())) or (c_expanded & mod.class_autouse.get(cname, frozenset())):
+        if (
+            (expanded & mod.class_header_refs.get(cname, frozenset()))
+            or (c_expanded & mod.class_header_refs.get(cname, frozenset()))
+            or (c_expanded & mod.class_autouse.get(cname, frozenset()))
+        ):
             selected.update(c_tests)
             continue
         for qid in c_tests:
@@ -843,7 +932,11 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
     if old_mod is None:
         return True, set(new_mod.tests), set(new_mod.helpers) | set(new_mod.fixtures)
 
-    if new_mod.other_stmts != old_mod.other_stmts or new_mod.import_star != old_mod.import_star:
+    if (
+        new_mod.other_stmts != old_mod.other_stmts
+        or new_mod.import_star != old_mod.import_star
+        or new_mod.module_import_stars != old_mod.module_import_stars
+    ):
         return True, set(new_mod.tests), set()
     if _changed_dict_keys(old_mod.test_assigns, new_mod.test_assigns):
         return True, set(new_mod.tests), set()
@@ -882,26 +975,14 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
     if expanded_names & all_base_names:
         return True, set(new_mod.tests), expanded_names
 
-    # Any changed import referenced nowhere in tests/helpers/fixtures may have side effects.
+    # Any changed or removed import referenced nowhere in tests/helpers/fixtures may have side effects.
     if changed_imports:
-        all_refs = set(new_mod.other_refs)
-        for rs in (
-            new_mod.test_refs.values(),
-            new_mod.helper_refs.values(),
-            new_mod.fixture_refs.values(),
-            new_mod.hook_refs.values(),
-            new_mod.class_header_refs.values(),
-        ):
-            for r in rs:
-                all_refs.update(r)
-        for ch_refs in new_mod.class_helper_refs.values():
-            for r in ch_refs.values():
-                all_refs.update(r)
-        for cf_refs in new_mod.class_fixture_refs.values():
-            for r in cf_refs.values():
-                all_refs.update(r)
+        new_all_refs = _all_module_refs(new_mod)
+        old_all_refs = _all_module_refs(old_mod)
         for imp_name in changed_imports:
-            if imp_name in new_mod.imports and imp_name not in all_refs:
+            if imp_name in new_mod.imports and imp_name not in new_all_refs:
+                return True, set(new_mod.tests), expanded_names
+            if imp_name in old_mod.imports and imp_name not in old_all_refs:
                 return True, set(new_mod.tests), expanded_names
 
     # Directly added or modified tests, and tests referencing changed module-level names.
@@ -938,7 +1019,7 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
             }
             c_expanded = _reverse_closure(c_changed, c_deps)
             c_autouse = old_mod.class_autouse.get(cname, frozenset()) | new_mod.class_autouse.get(cname, frozenset())
-            if c_expanded & c_autouse:
+            if (c_expanded & c_autouse) or (c_expanded & new_mod.class_header_refs.get(cname, frozenset())):
                 selected.update(c_tests)
                 continue
             for qid in c_tests:
@@ -1048,39 +1129,187 @@ def _file_in_conftest_scope(test_rel: str, conftest_rel: str) -> bool:
     return PurePosixPath(test_rel).is_relative_to(folder)
 
 
+def _descendant_conftests(conftest_rel: str, scoped: Sequence[str], root: Path) -> list[str]:
+    base_dir = PurePosixPath(conftest_rel).parent
+    candidate_dirs: set[PurePosixPath] = set()
+    for t in scoped:
+        cur = PurePosixPath(t).parent
+        while cur != base_dir and cur != PurePosixPath("."):
+            candidate_dirs.add(cur)
+            cur = cur.parent
+    found: list[str] = []
+    for d in sorted(candidate_dirs, key=lambda x: (len(x.parts), x.as_posix())):
+        cf = (d / "conftest.py").as_posix()
+        if cf != conftest_rel and (root / cf).is_file():
+            found.append(cf)
+    return found
+
+
+def _build_importer_index(
+    all_tests: Sequence[str],
+    parsed_cache: Mapping[str, _ParsedModule | None],
+) -> dict[str, list[str]]:
+    by_stem: dict[str, set[str]] = defaultdict(set)
+    for tref in all_tests:
+        mod = parsed_cache.get(tref)
+        if mod is None:
+            continue
+        for src_mod in mod.module_import_stars:
+            stem = src_mod.split(".")[-1]
+            if stem:
+                by_stem[stem].add(tref)
+        for src_mod in mod.imported_modules:
+            stem = src_mod.split(".")[-1]
+            if stem:
+                by_stem[stem].add(tref)
+        for src_mod, pairs in mod.imported_from_bindings.items():
+            stem = src_mod.split(".")[-1]
+            if stem:
+                by_stem[stem].add(tref)
+            for orig, _bound in pairs:
+                if orig and orig != "*":
+                    by_stem[orig].add(tref)
+        for entries in mod.local_imports.values():
+            for src_mod, orig, _bound, _is_mod in entries:
+                stem = src_mod.split(".")[-1]
+                if stem:
+                    by_stem[stem].add(tref)
+                if orig and orig != "*":
+                    by_stem[orig].add(tref)
+    return {k: sorted(v) for k, v in by_stem.items()}
+
+
 def _select_cross_file_importers(
     changed_rel: str,
     changed_names: set[str],
     all_tests: Sequence[str],
     parsed_cache: dict[str, _ParsedModule | None],
+    *,
+    risky_names: set[str] | None = None,
 ) -> tuple[set[str], dict[str, set[str]]]:
-    """Find other test files that import changed helper names from ``changed_rel``."""
-    stem = PurePosixPath(changed_rel).stem
+    """Find other test files that (directly or via re-exports) import changed names from ``changed_rel``."""
     whole: set[str] = set()
     by_file: dict[str, set[str]] = defaultdict(set)
     if not changed_names:
         return whole, by_file
-    for tref in all_tests:
-        if tref == changed_rel:
-            continue
-        mod = parsed_cache.get(tref)
-        if mod is None:
-            continue
-        for src_mod in mod.module_import_stars:
-            if src_mod.split(".")[-1] == stem:
-                whole.add(tref)
-                break
-        if tref in whole:
-            continue
-        hit_names: set[str] = set()
-        for src_mod, names in mod.imported_names_from.items():
-            if src_mod.split(".")[-1] == stem:
-                hit_names.update(names & changed_names)
-        if hit_names:
-            if mod.has_dynamic or any(n.startswith("test") or n.startswith("Test") for n in hit_names):
+
+    by_stem = _build_importer_index(all_tests, parsed_cache)
+    init_risky = set(risky_names) if risky_names is not None else set()
+    src_parsed = parsed_cache.get(changed_rel)
+    if src_parsed is not None:
+        init_risky.update(src_parsed.risky_classes & changed_names)
+
+    seen_names: dict[str, set[str]] = {changed_rel: set(changed_names)}
+    seen_risky: dict[str, set[str]] = {changed_rel: set(init_risky)}
+    queue: deque[tuple[str, set[str], set[str]]] = deque([(changed_rel, set(changed_names), set(init_risky))])
+
+    while queue:
+        cur_rel, cur_names, cur_risky = queue.popleft()
+        stem = PurePosixPath(cur_rel).stem
+        for tref in by_stem.get(stem, ()):
+            if tref == cur_rel:
+                continue
+            mod = parsed_cache.get(tref)
+            if mod is None:
+                continue
+
+            reexport_star = any(s.split(".")[-1] == stem for s in mod.module_import_stars)
+            local_hits: set[str] = set()
+            prop_risky: set[str] = set()
+            mod_whole = reexport_star
+
+            for src_mod, bounds in mod.imported_modules.items():
+                if src_mod.split(".")[-1] == stem:
+                    local_hits.update(bounds)
+            for src_mod, pairs in mod.imported_from_bindings.items():
+                if src_mod.split(".")[-1] == stem:
+                    for orig, bound in pairs:
+                        if orig in cur_names:
+                            local_hits.add(bound)
+                            if orig.startswith("test") or orig.startswith("Test") or orig in cur_risky:
+                                mod_whole = True
+                            if orig in cur_risky:
+                                prop_risky.add(bound)
+                else:
+                    for orig, bound in pairs:
+                        if orig == stem:
+                            local_hits.add(bound)
+                            if orig.startswith("test") or orig.startswith("Test"):
+                                mod_whole = True
+
+            class_local_hits: dict[str, set[str]] = defaultdict(set)
+            direct_tests: set[str] = set()
+            hit_classes_whole: set[str] = set()
+            for (scope, cname, owner), entries in mod.local_imports.items():
+                matched = False
+                for src_mod, orig, _bound, is_mod in entries:
+                    if is_mod:
+                        if src_mod.split(".")[-1] == stem:
+                            matched = True
+                    elif src_mod.split(".")[-1] == stem:
+                        if orig == "*" or orig in cur_names:
+                            matched = True
+                    elif orig == stem:
+                        matched = True
+                if not matched:
+                    continue
+                if scope == "test":
+                    direct_tests.add(owner)
+                elif scope in ("helper", "fixture"):
+                    local_hits.add(owner)
+                elif scope in ("hook", "other"):
+                    mod_whole = True
+                elif scope in ("class_helper", "class_fixture"):
+                    class_local_hits[cname].add(owner)
+                elif scope == "class_other":
+                    hit_classes_whole.add(cname)
+
+            if not (mod_whole or local_hits or class_local_hits or direct_tests or hit_classes_whole):
+                continue
+
+            mod_deps: dict[str, frozenset[str]] = {**mod.helper_refs, **mod.fixture_refs}
+            expanded = _reverse_closure(local_hits, mod_deps) if local_hits else set()
+            if (local_hits or class_local_hits) and mod.has_dynamic:
+                mod_whole = True
+            if local_hits and (
+                (expanded & mod.autouse_fixtures)
+                or (expanded & mod.other_refs)
+                or (expanded & mod.risky_classes)
+                or (expanded & set(mod.hook_refs))
+                or any(mod.hook_refs[h] & expanded for h in mod.hook_refs)
+            ):
+                mod_whole = True
+
+            if mod_whole:
                 whole.add(tref)
             else:
-                by_file[tref].update(_tests_using_names(mod, hit_names))
+                if expanded:
+                    by_file[tref].update(_tests_using_names(mod, expanded))
+                for cname in hit_classes_whole:
+                    by_file[tref].update(mod.class_tests.get(cname, ()))
+                for cname, c_hits in class_local_hits.items():
+                    c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
+                    c_expanded = _reverse_closure(c_hits, c_deps)
+                    c_tests = mod.class_tests.get(cname, ())
+                    if (c_expanded & mod.class_autouse.get(cname, frozenset())) or (
+                        c_expanded & mod.class_header_refs.get(cname, frozenset())
+                    ):
+                        by_file[tref].update(c_tests)
+                    else:
+                        for qid in c_tests:
+                            if mod.test_refs.get(qid, frozenset()) & c_expanded:
+                                by_file[tref].add(qid)
+                by_file[tref].update(direct_tests)
+
+            propagated = (set(cur_names) | _reverse_closure(set(cur_names), mod_deps)) if reexport_star else set(expanded)
+            if reexport_star:
+                prop_risky.update(cur_risky)
+            new_prop = propagated - seen_names.get(tref, set())
+            new_risky = prop_risky - seen_risky.get(tref, set())
+            if new_prop or new_risky:
+                seen_names.setdefault(tref, set()).update(new_prop)
+                seen_risky.setdefault(tref, set()).update(new_risky)
+                queue.append((tref, new_prop, new_risky))
     return whole, by_file
 
 
@@ -1147,12 +1376,48 @@ def select_changed_tests(
             if is_whole:
                 whole_files.update(scoped)
             elif changed_names:
+                desc_conftests = _descendant_conftests(rel, scoped, root)
+                extra_by_conftest: dict[str, set[str]] = {}
+                blocked_conftests: set[str] = set()
+                for cf in desc_conftests:
+                    cf_parent = PurePosixPath(cf).parent
+                    active = set(changed_names)
+                    for prev_cf, prev_names in extra_by_conftest.items():
+                        if cf_parent.is_relative_to(PurePosixPath(prev_cf).parent):
+                            active.update(prev_names)
+                    cf_mod = get_parsed(cf)
+                    if cf_mod is None or cf_mod.has_dynamic:
+                        blocked_conftests.add(cf)
+                        continue
+                    cf_deps = {**cf_mod.helper_refs, **cf_mod.fixture_refs}
+                    cf_expanded = _reverse_closure(active, cf_deps)
+                    if (
+                        (cf_expanded & cf_mod.autouse_fixtures)
+                        or (cf_expanded & cf_mod.other_refs)
+                        or (cf_expanded & set(cf_mod.hook_refs))
+                        or any(cf_mod.hook_refs[h] & cf_expanded for h in cf_mod.hook_refs)
+                    ):
+                        blocked_conftests.add(cf)
+                        continue
+                    extra_by_conftest[cf] = cf_expanded
                 for t in scoped:
+                    if any(_file_in_conftest_scope(t, cf) for cf in blocked_conftests):
+                        whole_files.add(t)
+                        continue
+                    t_names = set(changed_names)
+                    for cf, cf_names in extra_by_conftest.items():
+                        if _file_in_conftest_scope(t, cf):
+                            t_names.update(cf_names)
                     mod = get_parsed(t)
                     if mod is None or mod.has_dynamic or any(s.endswith("conftest") for s in mod.module_import_stars):
                         whole_files.add(t)
+                        continue
+                    t_deps = {**mod.helper_refs, **mod.fixture_refs}
+                    t_expanded = _reverse_closure(t_names, t_deps)
+                    if (t_expanded & set(mod.hook_refs)) or any(mod.hook_refs[h] & t_expanded for h in mod.hook_refs):
+                        whole_files.add(t)
                     else:
-                        selected_by_file[t].update(_tests_using_names(mod, changed_names))
+                        selected_by_file[t].update(_tests_using_names(mod, t_names))
             continue
 
         if rel in all_test_set:
@@ -1162,6 +1427,17 @@ def select_changed_tests(
             new_src = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if old_src is None:
                 whole_files.add(rel)
+                new_mod = get_parsed(rel)
+                if new_mod is not None:
+                    exports = (
+                        set(new_mod.helpers)
+                        | set(new_mod.fixtures)
+                        | set(new_mod.tests)
+                        | set(new_mod.class_tests)
+                        | set(new_mod.imports)
+                    )
+                    if exports:
+                        changed_test_exports.append((rel, exports))
                 continue
             is_whole, test_qids, changed_names = _diff_module(old_src, new_src)
             if is_whole:
@@ -1237,6 +1513,25 @@ def select_targets(
     return select_changed_tests(base=base, root=root, require_origin_main=require_origin_main)
 
 
+def choose_siblings(
+    batch_nodeids: Sequence[str],
+    siblings_by_file: Mapping[str, Sequence[str]],
+    seed: int,
+    count: int = 2,
+) -> tuple[str, ...]:
+    """Pick up to ``count`` non-exempt sibling nodeids from each target file, deterministically."""
+    if count <= 0 or not siblings_by_file:
+        return ()
+    batch_set = set(batch_nodeids)
+    rng = random.Random(seed)
+    picked: list[str] = []
+    for fp in sorted({nodeid_file(n) for n in batch_nodeids}):
+        candidates = [str(n) for n in siblings_by_file.get(fp, ()) if str(n) not in batch_set]
+        if candidates:
+            picked.extend(rng.sample(candidates, min(count, len(candidates))))
+    return tuple(picked)
+
+
 def choose_companions(
     targets: Sequence[str],
     suite: str,
@@ -1306,7 +1601,7 @@ def format_repro(result: RunResult, *, python_exe: str | None = None) -> str:
     """Return ONE copy-pasteable command that replays the exact failing run."""
     exe = python_exe or sys.executable
     cmd = [exe, "-m", "checks.flaky", "--once", "--kind", result.kind, "--seed", str(result.seed)]
-    if result.kind in ("after-others", "before-others") and result.companions:
+    if result.kind in ("order", "after-others", "before-others") and result.companions:
         cmd.extend(["--companions", ",".join(result.companions)])
     elif result.kind == "env":
         if result.tz:
@@ -1341,6 +1636,8 @@ def run_once(
     if kind == "after-others":
         files_arg = [*comp_tuple, *target_tuple]
     elif kind == "before-others":
+        files_arg = [*target_tuple, *comp_tuple]
+    elif kind == "order" and comp_tuple:
         files_arg = [*target_tuple, *comp_tuple]
     else:
         files_arg = list(target_tuple)
@@ -1593,6 +1890,7 @@ def build_plan(
     errors: list[str] = []
     expected_nodeids: list[str] = []
     total_by_file: dict[str, int] = defaultdict(int)
+    file_non_exempt: dict[str, set[str]] = defaultdict(set)
     suites = split_suites(active_selectors)
     for suite_name, suite_targets in suites:
         unique_files = sorted({nodeid_file(t) for t in suite_targets})
@@ -1604,7 +1902,10 @@ def build_plan(
             errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
             continue
         for nid in res.collected_nodeids:
-            total_by_file[nodeid_file(nid)] += 1
+            fp = nodeid_file(nid)
+            total_by_file[fp] += 1
+            if match_exception(nid, exceptions) is None:
+                file_non_exempt[fp].add(nid)
         for sel in suite_targets:
             matched = [nid for nid in res.collected_nodeids if selector_matches_nodeid(sel, nid)]
             if not matched:
@@ -1618,6 +1919,7 @@ def build_plan(
                     expected_nodeids.append(nid)
 
     expected_nodeids = sorted(set(expected_nodeids))
+    siblings_by_file = {fp: sorted(nids) for fp, nids in sorted(file_non_exempt.items()) if len(nids) > 1}
     run_selectors = sorted({s for s in active_selectors if any(selector_matches_nodeid(s, nid) for nid in expected_nodeids)})
     shards = _build_shards(
         expected_nodeids,
@@ -1638,6 +1940,7 @@ def build_plan(
         "seed": outer_seed,
         "selectors": run_selectors,
         "expected_nodeids": expected_nodeids,
+        "siblings_by_file": siblings_by_file,
         "shards": shards,
         "exempt": exempt,
         "errors": errors,
@@ -1812,6 +2115,7 @@ def run_plan_part(
 
     all_tests = impacted.discover_tests(root)
     seconds_map = impacted.load_seconds(root)
+    siblings_by_file = plan.get("siblings_by_file", {})
     n_busy = default_busy_count() if busy_procs is None else busy_procs
     deadline = time.monotonic() + budget if budget > 0 else None
     executed_acc: dict[str, list[int]] = defaultdict(list)
@@ -1837,7 +2141,11 @@ def run_plan_part(
         tz = ""
         hashseed = ""
         if kind in ("after-others", "before-others"):
-            companions = choose_companions(batch_nodeids, suite_name, all_tests, seconds_map, run_seed)
+            file_comps = choose_companions(batch_nodeids, suite_name, all_tests, seconds_map, run_seed)
+            sib_comps = choose_siblings(batch_nodeids, siblings_by_file, run_seed)
+            companions = (*sib_comps, *file_comps)
+        elif kind == "order":
+            companions = choose_siblings(batch_nodeids, siblings_by_file, run_seed)
         elif kind == "env":
             hashseed, tz = choose_env(run_seed)
 

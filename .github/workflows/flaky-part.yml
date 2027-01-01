@@ -54,7 +54,7 @@ jobs:
           PART: ${{ inputs.part }}
           BASE_SHA: ${{ inputs.base_sha }}
           PLAN_FILE: ${{ runner.temp }}/flaky-plan/plan.json
-          OUT_FILE: ${{ runner.temp }}/${{ steps.name.outputs.name }}.json
+          OUT_FILE: ${{ runner.temp }}/${{ steps.slug.outputs.name }}.json
         run: |
           code_dir="$GITHUB_WORKSPACE"
           cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
@@ -77,6 +77,6 @@ jobs:
         if: always()
         with:
           name: ${{ steps.slug.outputs.name }}
-          path: ${{ runner.temp }}/${{ steps.name.outputs.name }}.json
+          path: ${{ runner.temp }}/${{ steps.slug.outputs.name }}.json
           if-no-files-found: warn
           retention-days: 7

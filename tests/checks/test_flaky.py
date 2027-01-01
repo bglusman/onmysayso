@@ -985,7 +985,310 @@ def test_flaky_new_requires_origin_main_and_refuses_lower_rounds(tmp_path: Path)
         assert res.returncode == 2, bad
 
 
+def test_cross_file_aliases_module_imports_reexports_local_imports_and_new_module(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(
+        tmp_path,
+        "tests/test_src.py",
+        "def shared_fn():\n    return 1\nclass BaseUnit:\n    pass\ndef test_local():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_alias.py",
+        "from test_src import shared_fn as helper\ndef test_uses_alias():\n    assert helper() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_modqual.py",
+        "import test_src as ts\ndef test_uses_mod():\n    assert ts.shared_fn() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_reexport.py",
+        "from test_src import shared_fn as re_fn\ndef test_noop():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_leaf.py",
+        "from test_reexport import re_fn as leaf_fn\ndef test_uses_reexport():\n    assert leaf_fn() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_star_reexport.py",
+        "from test_src import *\ndef test_noop():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_star_leaf.py",
+        "from test_star_reexport import shared_fn\ndef test_uses_star_leaf():\n    assert shared_fn() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_local_imp.py",
+        "def test_has_local_import():\n    from test_src import shared_fn as lf\n    assert lf() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_local_helper_imp.py",
+        "def _load():\n    from test_src import shared_fn\n    return shared_fn()\ndef test_calls_loader():\n    assert _load() == 1\ndef test_other():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_auto_imp.py",
+        "import pytest\nfrom test_src import shared_fn\n@pytest.fixture(autouse=True)\ndef _boot():\n    shared_fn()\ndef test_a():\n    assert True\ndef test_b():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_cls_auto_imp.py",
+        "import pytest\nfrom test_src import shared_fn\nclass TestBox:\n    @pytest.fixture(autouse=True)\n    def _init(self):\n        self._cfg()\n    def _cfg(self):\n        return shared_fn()\n    def test_1(self):\n        assert True\ndef test_outside():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_uses_new_mod.py",
+        "from test_new_helper import extra\ndef test_uses_new():\n    assert extra() == 9\ndef test_other():\n    assert True\n",
+    )
+    base = _commit_all(tmp_path, "test: cross-file graph")
+
+    _write(
+        tmp_path,
+        "tests/test_src.py",
+        "def shared_fn():\n    return 0 + 1\nclass BaseUnit:\n    pass\ndef test_local():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_new_helper.py",
+        "def extra():\n    return 9\ndef test_new_local():\n    assert True\n",
+    )
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_alias.py::test_uses_alias" in sels
+    assert "tests/test_alias.py::test_other" not in sels
+    assert "tests/test_modqual.py::test_uses_mod" in sels
+    assert "tests/test_modqual.py::test_other" not in sels
+    assert "tests/test_leaf.py::test_uses_reexport" in sels
+    assert "tests/test_leaf.py::test_other" not in sels
+    assert "tests/test_star_reexport.py" in sels
+    assert "tests/test_star_leaf.py::test_uses_star_leaf" in sels
+    assert "tests/test_star_leaf.py::test_other" not in sels
+    assert "tests/test_local_imp.py::test_has_local_import" in sels
+    assert "tests/test_local_imp.py::test_other" not in sels
+    assert "tests/test_local_helper_imp.py::test_calls_loader" in sels
+    assert "tests/test_local_helper_imp.py::test_other" not in sels
+    assert "tests/test_auto_imp.py" in sels
+    assert "tests/test_cls_auto_imp.py::TestBox::test_1" in sels
+    assert "tests/test_cls_auto_imp.py::test_outside" not in sels
+    assert "tests/test_new_helper.py" in sels
+    assert "tests/test_uses_new_mod.py::test_uses_new" in sels
+    assert "tests/test_uses_new_mod.py::test_other" not in sels
+
+
+def test_descendant_and_same_conftest_fixture_chains(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    parent_cf = """import pytest
+
+@pytest.fixture
+def shared():
+    return 1
+
+@pytest.fixture
+def parent_derived(shared):
+    return shared + 10
+"""
+    _write(tmp_path, "tests/conftest.py", parent_cf)
+    _write(
+        tmp_path,
+        "tests/test_parent.py",
+        "def test_uses_derived(parent_derived):\n    assert parent_derived == 11\ndef test_nope():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/sub/conftest.py",
+        "import pytest\n@pytest.fixture\ndef child(shared):\n    return shared + 100\n",
+    )
+    _write(
+        tmp_path,
+        "tests/sub/test_sub.py",
+        "def test_uses_child(child):\n    assert child == 101\ndef test_nope():\n    assert True\n",
+    )
+    _write(
+        tmp_path,
+        "tests/sub_auto/conftest.py",
+        "import pytest\n@pytest.fixture(autouse=True)\ndef auto_sub(shared):\n    return shared\n",
+    )
+    _write(tmp_path, "tests/sub_auto/test_auto.py", "def test_a():\n    assert True\ndef test_b():\n    assert True\n")
+    base = _commit_all(tmp_path, "test: conftest chains")
+
+    _write(tmp_path, "tests/conftest.py", parent_cf.replace("return 1", "return 0 + 1"))
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_parent.py::test_uses_derived" in sels
+    assert "tests/test_parent.py::test_nope" not in sels
+    assert "tests/sub/test_sub.py::test_uses_child" in sels
+    assert "tests/sub/test_sub.py::test_nope" not in sels
+    assert "tests/sub_auto/test_auto.py" in sels
+
+
+@pytest.mark.parametrize(
+    ("name", "old_src", "new_src", "expected"),
+    [
+        (
+            "getattr",
+            "import sys\ndef helper(): return 1\ndef test_a(): assert getattr(sys.modules[__name__], 'helper')() == 1\ndef test_b(): assert True\n",
+            "import sys\ndef helper(): return 0 + 1\ndef test_a(): assert getattr(sys.modules[__name__], 'helper')() == 1\ndef test_b(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "pytest_plugins",
+            "pytest_plugins = []\ndef test_a(): assert True\ndef test_b(): assert True\n",
+            "pytest_plugins = ['plug_mod']\ndef test_a(): assert True\ndef test_b(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "xunit_module",
+            "STATE = []\ndef setup_module(module): STATE.append(1)\ndef test_a(): assert True\ndef test_b(): assert True\n",
+            "STATE = []\ndef setup_module(module): STATE.append(2)\ndef test_a(): assert True\ndef test_b(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "xunit_class_helper",
+            "class TestSuite:\n    def setup_method(self): self._prep()\n    def _prep(self): self.x = 1\n    def test_1(self): assert self.x == 1\ndef test_outside(): assert True\n",
+            "class TestSuite:\n    def setup_method(self): self._prep()\n    def _prep(self): self.x = 2\n    def test_1(self): assert self.x == 1\ndef test_outside(): assert True\n",
+            ["tests/test_case.py::TestSuite::test_1"],
+        ),
+        (
+            "removed_side_effect_import",
+            "import os\ndef test_a(): assert True\ndef test_b(): assert True\n",
+            "def test_a(): assert True\ndef test_b(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "star_import_swap",
+            "from one_mod import *\ndef test_a(): assert True\n",
+            "from two_mod import *\ndef test_a(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "indirect_testcase_subclass",
+            "import unittest\nclass BaseCase(unittest.TestCase):\n    VAL = 1\n    def test_val(self): self.assertEqual(self.VAL, self.VAL)\nclass ChildCase(BaseCase):\n    VAL = 2\ndef test_unrelated(): assert True\n",
+            "import unittest\nclass BaseCase(unittest.TestCase):\n    VAL = 1\n    def test_val(self): self.assertEqual(self.VAL, self.VAL)\nclass ChildCase(BaseCase):\n    VAL = 3\ndef test_unrelated(): assert True\n",
+            ["tests/test_case.py"],
+        ),
+        (
+            "class_autouse_helper",
+            "import pytest\nclass TestSuite:\n    @pytest.fixture(autouse=True)\n    def initialize(self): self.configure()\n    def configure(self): self.x = 1\n    def test_1(self): assert self.x == 1\ndef test_outside(): assert True\n",
+            "import pytest\nclass TestSuite:\n    @pytest.fixture(autouse=True)\n    def initialize(self): self.configure()\n    def configure(self): self.x = 2\n    def test_1(self): assert self.x == 1\ndef test_outside(): assert True\n",
+            ["tests/test_case.py::TestSuite::test_1"],
+        ),
+    ],
+)
+def test_dynamic_getattr_implicit_hooks_side_effect_removal_star_swap_and_testcase_subclass(
+    tmp_path: Path, name: str, old_src: str, new_src: str, expected: list[str]
+) -> None:
+    _init_repo(tmp_path)
+    if name == "pytest_plugins":
+        _write(tmp_path, "tests/plug_mod.py", "")
+    elif name == "star_import_swap":
+        _write(tmp_path, "tests/one_mod.py", "A = 1\n")
+        _write(tmp_path, "tests/two_mod.py", "A = 1\n")
+    _write(tmp_path, "tests/test_case.py", old_src)
+    base = _commit_all(tmp_path, f"test: {name}")
+    _write(tmp_path, "tests/test_case.py", new_src)
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sels == expected
+
+
+def test_cross_file_imported_testcase_subclass_selects_whole_importer(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(
+        tmp_path,
+        "tests/test_tc_src.py",
+        "import unittest\nclass SharedCase(unittest.TestCase):\n    def test_one(self): self.assertEqual(1, 1)\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_tc_imp.py",
+        "from test_tc_src import SharedCase\ndef test_other(): assert True\n",
+    )
+    base = _commit_all(tmp_path, "test: tc import")
+    _write(
+        tmp_path,
+        "tests/test_tc_src.py",
+        "import unittest\nclass SharedCase(unittest.TestCase):\n    def test_one(self): self.assertEqual(2, 2)\n",
+    )
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_tc_imp.py" in sels
+
+
+def test_same_file_sibling_order_flake_is_caught_and_exempt_param_is_not_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _init_repo(tmp_path)
+    _write(
+        tmp_path,
+        "tests/test_sib.py",
+        """STATE = []
+def test_polluter():
+    STATE.append(1)
+def test_new():
+    assert STATE == []
+""",
+    )
+    _write(tmp_path, "tests/test_c1.py", "def test_c1(): assert True\n")
+    rc = flaky.run_flaky(["tests/test_sib.py::test_new"], root=tmp_path, budget=60, max_runs=len(flaky.RUN_CYCLE), base_seed=3)
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FLAKY TEST" in out
+    assert "test_polluter" in out
+
+    # Exempting one failing parameter of a parametrized test runs only the non-exempt parameter.
+    _write(
+        tmp_path,
+        "tests/test_param_exc.py",
+        "import pytest\n@pytest.mark.parametrize('v', ['bad', 'good'])\ndef test_p(v):\n    assert v == 'good'\n",
+    )
+    exc = _write(
+        tmp_path,
+        "exc.toml",
+        '[[exception]]\npattern = "tests/test_param_exc.py::test_p[bad]"\nreason = "known issue"\n',
+    )
+    plan, errs = flaky.build_plan(["tests/test_param_exc.py"], root=tmp_path, parts=1, min_rounds=1, max_runs=1, exceptions_path=exc, base_seed=1)
+    assert errs == []
+    assert plan["expected_nodeids"] == ["tests/test_param_exc.py::test_p[good]"]
+    assert "tests/test_param_exc.py::test_p[bad]" not in plan.get("siblings_by_file", {}).get("tests/test_param_exc.py", [])
+    report = flaky.run_plan_part("1/1", plan, root=tmp_path, budget=30)
+    assert report["exitstatus"] == 0, report
+
+
+def test_stall_allowance_resets_per_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init_repo(tmp_path)
+    tfile = _write(
+        tmp_path,
+        "tests/test_many_stall.py",
+        """import threading, time
+def _short_wait():
+    done = threading.Event()
+    t = threading.Thread(target=lambda: (time.sleep(0.02), done.set()), daemon=True)
+    t.start()
+    try:
+        return done.wait(timeout=0.1)
+    finally:
+        t.join(timeout=2.0)
+
+def test_1():
+    time.sleep(0.05)
+
+def test_2():
+    time.sleep(0.05)
+
+def test_3():
+    assert _short_wait()
+""",
+    )
+    monkeypatch.setattr(flaky, "STALL_MAX_TOTAL_S", 0.3)
+    monkeypatch.setattr(flaky, "STALL_MS", (250, 260))
+    res = flaky.run_once("stall", [tfile.relative_to(tmp_path).as_posix()], root=tmp_path, seed=42, timeout=30)
+    assert res.returncode != 0, f"expected test_3 to fail under stall after earlier tests exhausted 0.3s cap: {res.output}"
+    assert "tests/test_many_stall.py::test_3" in res.failed
+
+
 def test_every_part_saves_its_report_under_its_own_name() -> None:
     """The closing job downloads all reports into one folder: one shared file name would mangle them."""
     text = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "flaky-part.yml").read_text(encoding="utf-8")
-    assert "/flaky-part.json" not in text and text.count("${{ steps.name.outputs.name }}.json") == 2
+    assert "/flaky-part.json" not in text and text.count("${{ steps.slug.outputs.name }}.json") == 2
+    assert "id: slug" in text
