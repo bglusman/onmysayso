@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
-from onmysayso_tools.skill_spec import Skill, SkillResult, SkillStatus
+from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillResult, SkillStatus
 from onmysayso_voice.speakerid.access import Cap
 
 MAX_QUESTION = 200
@@ -376,4 +376,6 @@ CALCULATOR_SKILL = Skill(
     allow_private=True,
     allow_guest=True,
     allow_child=True,
+    llm=SkillLlm.NEVER,
+    decision_model=True,
 )
