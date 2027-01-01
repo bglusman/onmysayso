@@ -490,3 +490,14 @@ def test_tool_calls_without_a_memory_store_do_not_start_a_thread_each(kit):
     for _ in range(5):
         tools.run("get_time", {})
     assert threading.active_count() == before
+
+
+def test_a_named_timer_late_in_a_long_request_does_not_cancel_the_others(kit):
+    from ha_voice_shim.skills import Skills
+    from onmysayso_tools.logic import TimerManager
+
+    skills = Skills(kit.FakeHA(), TimerManager(lambda _: None))
+    skills.timers.set(300, "pasta")
+    skills.timers.set(300, "egg")
+    assert skills.run("timer", {"action": "cancel"}, "um " * 170 + "cancel the pasta timer").ok
+    assert [label for label, _ in skills.timers.remaining()] == ["egg"]
