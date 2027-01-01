@@ -302,8 +302,8 @@ connection both are false.
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
-- `english_replies`: optional boolean, sent as `false` when the core's answer language is not English (or follows the
-  question); omitted means English. A voice client then speaks a reply as written: it does not spell out times, money
+- `english_replies`: optional boolean, sent as `false` when the core names an answer language other than English;
+  omitted means English, or an answer in the question's language (`language: null`). A voice client then speaks a reply as written: it does not spell out times, money
   and units in English words.
 - `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending
   recognition-bias hints to the satellite's recogniser (from core device config `stt_host` when set, otherwise the

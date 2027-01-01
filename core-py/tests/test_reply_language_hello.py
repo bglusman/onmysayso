@@ -1,4 +1,4 @@
-"""The core tells voice clients when its answer language is not English, and warns that private words are English only."""
+"""The core tells voice clients when it names an answer language other than English, and warns that private words are English only."""
 
 from __future__ import annotations
 
@@ -47,9 +47,10 @@ async def _hello(app: Any) -> dict[str, Any]:
     return reply
 
 
-@pytest.mark.parametrize(("language", "english"), [("English", True), ("British English", True), ("German", False), (None, False)])
+@pytest.mark.parametrize(("language", "english", "warns"), [
+    ("English", True, False), ("British English", True, False), ("German", False, True), (None, True, True)])
 def test_hello_ok_and_the_log_follow_the_answer_language(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, language: str | None, english: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, language: str | None, english: bool, warns: bool
 ) -> None:
     caplog.set_level(logging.WARNING)
     app = _app(tmp_path, language)
@@ -57,7 +58,7 @@ def test_hello_ok_and_the_log_follow_the_answer_language(
     reply = asyncio.run(_hello(app))
     assert reply["type"] == "hello.ok"
     assert reply.get("english_replies") is (None if english else False)
-    assert ("recognised only in English" in caplog.text) is not english
+    assert ("recognised only in English" in caplog.text) is warns
 
 
 def test_trimming_hints_to_fit_keeps_the_answer_language() -> None:

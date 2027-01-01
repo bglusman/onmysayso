@@ -1986,7 +1986,7 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
-        if not self.english_replies:
+        if self._language is None or not self.english_replies:
             log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
                         'remembered and sent as a normal one (a device with "default_mode": "private" needs no phrase)')
         self._household_words: tuple[str, ...] = cfg.words
@@ -2314,8 +2314,8 @@ class HouseholdBrain:
 
     @property
     def english_replies(self) -> bool:
-        """False when the answer language is not English, or follows the question: voice clients then leave replies as written."""
-        return self._language is not None and "english" in self._language.lower().split()
+        """False only when a language other than English is named: voice clients then leave replies as written."""
+        return self._language is None or "english" in self._language.lower().split()
 
     @property
     def router_features(self) -> tuple[str, ...]:
