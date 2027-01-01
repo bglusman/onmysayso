@@ -22,7 +22,7 @@ def test_core_chat_snapshot_matches_what_core_builds() -> None:
     )
     tool_names = {t["function"]["name"] for t in snap["tools"]}
     assert {"announce", "lists", "alarms", "reminders"} <= tool_names
-    assert len(snap["tools"]) == 18
+    assert len(snap["tools"]) == 19
 
 
 def test_core_chat_snapshot_cases_match_tool_schemas() -> None:
