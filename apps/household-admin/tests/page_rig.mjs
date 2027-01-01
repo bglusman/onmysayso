@@ -120,7 +120,11 @@ root.append(body);
 const until = async (test, what) => { for (const end = Date.now() + 8000; Date.now() < end; await sleep(5)) { const got = test(); if (got) return got; } throw new Error(`never: ${what}`); };
 if (args.early) { const later = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => later(f, ms >= 1000 ? ms - 40 : ms, ...a); } // node on a busy machine: a timer counts from before the work that set it
 let under_way = 0;
-{ const f = globalThis.fetch; globalThis.fetch = async (...a) => { under_way++; try { return await f(...a); } finally { under_way--; } }; }
+{ // A reply that arrived is not yet read, and the page says nothing new before it is: reading counts as under way too.
+  const f = globalThis.fetch;
+  const read = (r) => { const j = r.json.bind(r); r.json = async () => { under_way++; try { return await j(); } finally { under_way--; } }; return r; };
+  globalThis.fetch = async (...a) => { under_way++; try { return read(await f(...a)); } finally { under_way--; } };
+}
 const quiet = async () => { for (let calm = 0; calm < 5; await sleep(4)) calm = under_way ? 0 : calm + 1; };
 const find = (s) => document.querySelector(s) ?? (() => { throw new Error(`not there: ${s}`); })();
 const sheet = () => document.querySelector("dialog[open]");
