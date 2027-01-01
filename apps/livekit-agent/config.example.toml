@@ -25,12 +25,12 @@ language = "en"
 [tts]                               # Wyoming text-to-speech (for example Chatterbox)
 host = "192.0.2.20"
 port = 10210
-voice = "librarian"
+voice = "sayso"
 sample_rate = 24000
 
 [llm]                               # OpenAI-compatible endpoint: apps/ha-voice-shim serves /v1/chat/completions
 base_url = "http://192.0.2.30:11500/v1"
-model = "librarian"
+model = "sayso"
 api_key_env = ""                    # leave empty when the endpoint needs no key
 # allow_hosted_llm = true           # off by default: base_url must be on the house network, or every room transcript leaves it
 
@@ -61,7 +61,7 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
                                     # decision model, and even then an ambiguous sentence can slip through). An identified
                                     # adult can switch mode by voice for one call ("switch to always listening" / "use wake
                                     # word mode"); that is never saved.
-# wake_phrases = ["librarian", "hey librarian"]
+# wake_phrases = ["say so", "hey say so"]
 # wake_idle_s = 20
 # turn_silence_s = 0.6              # engine core: silence that ends a turn, in seconds (0.3 to 3.0; default 0.6). With [people] or voice_check, each recording is still cut at 0.6 s and extra time only waits for the rest of an unfinished sentence from the same clearly recognized voice
 # reply_target_max_words = 40       # engine core: a SPOKEN reply aims to stay under this many words (about 16 s); the prompt
@@ -101,12 +101,12 @@ token_env = "CORE_GATEWAY_TOKEN"    # env var holding the gateway device token (
 
 [matrix]                            # Element Call adapter (livekit-agent-matrix); omit the whole table to leave it off
 # homeserver_url = "https://matrix.example.org"   # https; http only on the house network (the token is sent to it)
-# user_id = "@librarian:example.org"             # the agent's own Matrix account
-# device_id = "LIBRARIAN"                        # a stable device name for it
+# user_id = "@sayso:example.org"                 # the agent's own Matrix account
+# device_id = "SAYSO"                            # a stable device name for it
 # access_token_env = "MATRIX_ACCESS_TOKEN"       # the token itself only ever lives in this environment variable
 # rooms = ["!room:example.org"]                  # allowlist (!id:server or v12 !hash): calls are joined in these rooms only
 # allow_unencrypted_rooms = false  # keep false. true is a FIRST-TEST switch: joins calls whose audio is not end-to-end encrypted
-# display_name = "Librarian"       # the agent's Matrix display name (set at start when it differs)
+# display_name = "Say-So"          # the agent's Matrix display name (set at start when it differs)
 # accept_dm_from = ["@you:example.org"]  # accounts the agent takes DIRECT-chat calls from (default: none). Element X makes new
 #                                  # direct chats encrypted, which are refused with a one-time note; `livekit-agent-matrix dm
 #                                  # @you:example.org` opens an unencrypted one. Calls there need allow_unencrypted_rooms = true
