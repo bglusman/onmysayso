@@ -141,6 +141,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "books": GOES, "books.url": GOES, "books.user": more(always, "The books and reading places of another account are opened.", owner=True), "books.password_env": GOES,
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
+    "devices.*.stt_host": more(always, owner=True, told=True), "stt_hints": N, "stt_hints.max_count": N, "stt_hints.max_bytes": N,
     "gathering": N, "gathering.enabled": more(on, "People in several rooms or homes may be joined in one session.", default=False, owner=True),
     "media": N, "media.speakers": N, "media.speakers.*": N, "media.default_room": N, "media.max_volume": N, "media.volume_step": N, "media.aliases": N, "media.aliases.*": N, "media.tv": N, "media.tv.*": N, "media.tv.*.player": N,
     "media.tv.*.input_sensor": N, "media.music": N, "media.music.backend": more(always, told=True), "media.music.plex_library": N, "media.music.market": N, "media.music.client_id_env": GOES, "media.music.client_secret_env": GOES,
