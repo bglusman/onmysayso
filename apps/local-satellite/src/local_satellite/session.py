@@ -100,7 +100,6 @@ def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bo
     env = recording_env(cfg.recording, os.environ if environ is None else environ)
     status = check_recording_env(env, log=log)
     if status.enabled:
-        check_recording_creatable(env[DIR_ENV].strip())
         if cfg.wake != "acoustic":
             raise ConfigError("recording is on but [listening] wake is not \"acoustic\": everything said in the room would be "
                               f"recorded, all day. Unset {DIR_ENV}")
@@ -118,6 +117,7 @@ def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bo
             if (env.get(ACCOUNT_ENV) or "").strip() not in (cfg.account, EVERYONE):
                 raise ConfigError(f"recording is on for another account than [room] account: nothing would be recorded. Set {ACCOUNT_ENV} "
                                   "to this device's account")
+        check_recording_creatable(env[DIR_ENV].strip())  # last: a setup that is wrong is said first
     return status.enabled
 
 
