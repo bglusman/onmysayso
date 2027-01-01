@@ -737,6 +737,27 @@ class PersistentTimerScheduler:
         self._cancel_tasks_from_any_thread(cancelled)
         return len(cancelled)
 
+    def cancel_owner(self, owner: str) -> int:
+        """Remove every pending or ringing scheduled entry owned by or targeting ``owner``. Thread-safe."""
+        if not owner or _is_nobody(owner):
+            return 0
+        cancelled: list[int] = []
+        with self._db_lock:
+            with self._db:
+                mine = (owner, owner, _PEND, _RING)
+                rows = self._db.execute(
+                    f"SELECT id FROM {_TABLE} WHERE (owner = ? OR target_owner = ?) AND fired IN (?, ?)",
+                    mine,
+                ).fetchall()
+                cancelled.extend(int(r[0]) for r in rows)
+                if rows:
+                    self._db.execute(
+                        f"DELETE FROM {_TABLE} WHERE (owner = ? OR target_owner = ?) AND fired IN (?, ?)",
+                        mine,
+                    )
+        self._cancel_tasks_from_any_thread(cancelled)
+        return len(cancelled)
+
     def cancel_label(self, device_id: str, label: str, *, owner: str = "") -> int:
         """Cancel unfired timers for ``(device_id, owner)`` matching ``label``. Thread-safe."""
         ids = self.pending_ids(device_id, owner=owner, label=label)

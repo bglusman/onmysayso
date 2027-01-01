@@ -346,6 +346,16 @@ def pytest_configure(config: pytest.Config) -> None:
         import numpy  # noqa: F401 - sets warning filters when it is first loaded: whoever came first would be blamed for them
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        for mark in item.iter_markers(name="serial"):
+            reason = mark.kwargs.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise pytest.UsageError(
+                    f"{item.nodeid}: @pytest.mark.serial requires a non-empty reason=..."
+                )
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_fixture_setup(fixturedef: Any, request: pytest.FixtureRequest) -> Iterator[None]:
     if getattr(fixturedef, "scope", None) != "session":

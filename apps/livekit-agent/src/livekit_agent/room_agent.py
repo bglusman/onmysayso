@@ -140,6 +140,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             person_picker, brain = build_people_wiring(
                 cfg.people, brain, private=False, unknown_ceiling=cfg.unknown_ceiling,
                 picker=picker, channel=VoiceChannel.CALL, default_account_fallback=True,
+                reserved_names=(cfg.core.device_id, room) if room else (cfg.core.device_id,),
                 clock=clock if clock is not None else time.monotonic,
             )
         try:

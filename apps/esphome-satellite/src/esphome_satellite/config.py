@@ -82,19 +82,21 @@ class Config:
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     phrases: tuple[str, ...] = DEFAULT_PHRASES
 
-    def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
+    def speakers(self, roles: Mapping[str, Role] | None = None,
+                 introduced: Mapping[str, str] | None = None) -> list[Speaker]:
         """Who this microphone can stand for, first the one for its button. The core's own device entry is the other half of the
         limit; this side only lowers."""
         if self.people is None:
             tier = Tier.ADULT if self.private else Tier.RESTRICTED
             return [Speaker(a, tier) for a in dict.fromkeys((self.account, *self.wake_words.values()))]
-        return people_speakers(self.people, self.unknown_ceiling, (self.account, *self.wake_words.values()), roles)
+        return people_speakers(self.people, self.unknown_ceiling, (self.account, *self.wake_words.values()), roles, introduced=introduced)
 
-    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool) -> Tier:
+    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool,
+                introduced: Mapping[str, str] | None = None) -> Tier:
         """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
         somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's."""
         assert self.people is not None
-        return voice_ceiling(self.people, self.unknown_ceiling, account, roles, recognized=recognized)
+        return voice_ceiling(self.people, self.unknown_ceiling, account, roles, recognized=recognized, introduced=introduced)
 
     def who_line(self) -> str:
         if self.people is not None:

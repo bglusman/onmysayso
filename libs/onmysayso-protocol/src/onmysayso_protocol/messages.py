@@ -33,11 +33,13 @@ DONE_REASONS = ("complete", "cancelled", "error")
 AUDIO_FORMATS = ("pcm16le",)
 UPLOAD_FORMAT = "pcm16le_16k"  # what a client may send: 16 kHz mono PCM16 little endian
 SPEAKER_METHODS = ("account", "voice", "both")
+SPEAKER_ROLES = ("adult", "teen", "child")
 SPEAKER_STATES = ("identified", "unknown")
 LISTENING_MODES = ("wake_word", "always")
 TURN_SOURCES = ("wake", "followup")
 LISTEN_SOURCES = ("wake", "button", "followup", "speech", "speaking")
 SPEAKER_REASONS = ("identified", "demoted", "identify_refused")
+FORGET_REASONS = ("removed", "no_memories", "refused", "unsupported_store")
 STREAM_KINDS = ("music", "audiobook", "ebook", "radio")
 STREAM_ACTIONS = ("pause", "resume", "stop", "volume")
 STREAM_STATES = ("playing", "paused", "stopped", "ended", "error")
@@ -400,6 +402,7 @@ class SpeakerIdentify:
     account: str
     method: str
     score: float | None = None
+    introduced_role: str | None = None
     type: str = "speaker.identify"
 
 
@@ -410,6 +413,13 @@ class SpeakerCheck:
     score: float | None = None
     mixed: bool = False
     type: str = "speaker.check"
+
+
+@dataclass(frozen=True)
+class SpeakerRemove:
+    """Gateway-only request to clear saved records for a voice-introduced account."""
+    account: str
+    type: str = "speaker.remove"
 
 
 @dataclass(frozen=True)
@@ -549,6 +559,15 @@ class SpeakerState:
 
 
 @dataclass(frozen=True)
+class SpeakerRemoved:
+    """Result of ``speaker.remove``: ``removed`` is True only when the core cleared the account's records safely."""
+    account: str
+    removed: bool
+    reason: str
+    type: str = "speaker.removed"
+
+
+@dataclass(frozen=True)
 class ListeningMode:
     """A gateway client is asked to change how it listens for the rest of this call (session state, never stored)."""
     turn_id: str
@@ -611,9 +630,9 @@ class Error:
     type: str = "error"
 
 
-ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | ListenStart | ListenEnd | NotifyState | StreamState
+ClientMessage = Hello | TurnStart | TurnEnd | TurnCancel | SpeakerIdentify | SpeakerCheck | SpeakerRemove | ListenStart | ListenEnd | NotifyState | StreamState
 ServerMessage = (HelloOk | Mode | TranscriptPartial | TranscriptFinal | ReplyText | ReplyAudio | ReplyDone
-                 | Notify | SpeakerState | ListeningMode | PlaybackState | ProgramState | TurnActing | StreamPlay | StreamControl | Error)
+                 | Notify | SpeakerState | SpeakerRemoved | ListeningMode | PlaybackState | ProgramState | TurnActing | StreamPlay | StreamControl | Error)
 
 MAX_WATCHED = 8
 # A media player, a soundbar's sensor of what is coming in (it says "no audio" when nothing is), or a binary sensor somebody named
@@ -648,9 +667,11 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "turn.end": (TurnEnd, {"turn_id": _ident_check("turn_id")}),
     "turn.cancel": (TurnCancel, {"turn_id": _opt(_ident_check("turn_id"))}),
     "speaker.identify": (SpeakerIdentify, {"account": _account, "score": _opt(_unit_float("score")),
-                                           "method": _enum("method", SPEAKER_METHODS)}),
+                                           "method": _enum("method", SPEAKER_METHODS),
+                                           "introduced_role": _opt(_enum("introduced_role", SPEAKER_ROLES))}),
     "speaker.check": (SpeakerCheck, {"turn_id": _ident_check("turn_id"), "account": _account,
                                      "score": _opt(_unit_float("score")), "mixed": _bool("mixed")}),
+    "speaker.remove": (SpeakerRemove, {"account": _account}),
     "listen.start": (ListenStart, {"source": _opt(_enum("source", LISTEN_SOURCES))}),
     "listen.end": (ListenEnd, {}),
     "notify.state": (NotifyState, {"notify_id": _ident_check("notify_id"), "state": _enum("state", NOTIFY_STATES)}),
@@ -694,6 +715,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                         "expires_in_s": _opt(_int("expires_in_s", 0, 3600))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
+    "speaker.removed": (SpeakerRemoved, {"account": _account, "removed": _bool("removed"),
+                                           "reason": _enum("reason", FORGET_REASONS)}),
     "listening.mode": (ListeningMode, {"turn_id": _ident_check("turn_id"), "mode": _enum("mode", LISTENING_MODES)}),
     "error": (Error, {"code": _enum("code", ERROR_CODES), "message": _text("message", 500),
                       "fatal": _bool("fatal"), "turn_id": _opt(_ident_check("turn_id"))}),

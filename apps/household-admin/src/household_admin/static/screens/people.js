@@ -28,6 +28,7 @@ export function view(data, { rest: [name], go }) {
       h("p.chips", {}, sensitive(p), depends(p.rights.filter((r) => r.answer === "depends").map((r) => r.words)), p.voice === "saved" ? chip("yes", "Voice saved") : p.voice === "not_saved" ? chip("some", p.to_meet ? "Not introduced yet" : "Voice not saved") : null, p.ask_first && chip("hush", "Asked first")),
       goto("Change", `/people/${encodeURIComponent(p.name)}`))))),
     part("Everybody else", { note: "Guests, and voices it does not know. They may ask things and set timers. More only where you say so." }, rowTable(["Where", "", "What they may do", ""], data.unknown.map((u) => row([h("h3", {}, u.name)], h("p", {}, u.rights && data.own_rule ? `May ${list(u.rights) || "do nothing"}.` : u.may === "restricted" ? "As little as possible." : `As much as ${u.may === "adult" ? "an adult" : "a teen"}.`, " ", depends(u.depends || []), " ", h("a", { href: `/rooms/${u.satellite}` }, "Change it there")))))),
+    data.pending_clear && data.pending_clear.length > 0 && part("Still to clear", { note: "Voice prints below have been deleted. Only the account name is kept beside the voice file until the core clears the rest (forgotten memories are hidden from use, not erased from the memory file)." }, rowTable(["Account", "Where", "Status"], data.pending_clear.map((item) => row([h("code", {}, item.account)], h("p", {}, item.satellite), h("p", {}, chip(item.reason === "unsupported_store" ? "no" : "some", item.reason === "unsupported_store" ? "Store cannot clear" : "Waiting"), " ", item.says))))),
   ];
 }
 
@@ -59,6 +60,22 @@ function saysWho(asks) {
 }
 
 function person(p, own, go) {
+  if (p.voice_introduced) {
+    const setKind = (role) => Promise.all(p.voices.map((v) => change("people.set_voice_kind", { satellite: v.satellite, voice: v.voice, role })));
+    const allowedNow = p.rights.filter((r) => r.allowed || r.answer === "depends");
+    return [
+      stage("plain", p.name, h("p.lead", {}, `${p.roles.map((r) => ROLE[r]).join(" or ")} (introduced by voice). Speaks at ${list(p.where.map((w) => w.name))}.`), h("p.back", {}, h("a", { href: "/people" }, "← Everybody"))),
+      own && ownRule(),
+      h("div.pack", {},
+        part("Counts as", { note: "Saved in the voice file right away. The satellite tells the core this role on the next turn; sensitive things stay off unless you add them under Add somebody." },
+          pick("Saved voice role", "role", ROLE_PICK, p.role, (role) => setKind(role))),
+        part(`What ${p.name} may do`, { note: "Effective rights as evaluated by the core and your policy. Add them as a household person to grant more rights or set preferences." },
+          h("p", {}, allowedNow.length ? allowedNow.map((r) => chip(r.answer === "depends" ? "some" : "yes", `${upper(r.words)}${r.answer === "depends" ? " (depends)" : ""}`)) : chip("no", "Restricted")),
+          h("div.actions", {}, goto("Add somebody", "/people/new"))),
+        part("Their voice", {}, h("ul.plain-list", {}, p.voices.map((v) => h("li", {}, chip("yes", "Saved"), h("p", {}, `at ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}`), button("Delete this voice", () => change("people.forget_voice", { satellite: v.satellite, voice: v.voice }), { kind: "danger", key: `voice ${v.satellite}`, about: `${p.name}, ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}` })))),
+          h("p.small", {}, `Deleting this voice removes the voice print at this satellite right away. ${p.name}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core until cleared; only the account name is kept in the still-to-clear list beside the voice file so the assistant can retry (forgotten memories are hidden from use, not erased from the memory file).`))),
+    ];
+  }
   const set = (args) => change("people.change", { name: p.name, ...args });
   const right = (r) => toggle(upper(r.words), own ? r.setting : r.allowed, (allowed) => change("people.set_right", { name: p.name, right: r.right, allowed }), {
     disabled: !r.possible, tone: r.sensitive ? "some" : "yes", key: `right ${r.right}`,
@@ -78,10 +95,12 @@ function person(p, own, go) {
       toggle("Asks what they think before it tells them", p.ask_first, (on) => set({ ask_first: on }), { key: "ask first", tone: "hush", why: "Good for homework. They can say “just tell me”." }),
       p.role === "child" && toggle("Remembers what they say, for them alone", p.remember, (on) => set({ remember: on }), { key: "remember" }),
       h("p.small", {}, "A greeting of their own is planned; the assistant cannot do that yet.")),
-    part("Their own words (private)", { note: "One word or phrase per line. Given as hints to speech recognition only on a device or room with exactly one account (a room microphone with a single account counts as such, even if the room is shared), and never for an unknown or guest account unless your policy says so. Never read aloud, never sent online unless you choose that service for hearing, never changes who somebody is taken for or what they may do, and hidden in history and answers to apps without permission to read words. Note: the default speech servers (wyoming-faster-whisper 3.13.0 and mlx-stt-server with Cohere 2) ignore per-request word hints today; Qwen3-ASR and Whisper through mlx-stt-server accept them as hotwords." },
+    p.voice_introduced ? null : part("Their own words (private)", { note: "One word or phrase per line. Given as hints to speech recognition only on a device or room with exactly one account (a room microphone with a single account counts as such, even if the room is shared), and never for an unknown or guest account unless your policy says so. Never read aloud, never sent online unless you choose that service for hearing, never changes who somebody is taken for or what they may do, and hidden in history and answers to apps without permission to read words. Note: the default speech servers (wyoming-faster-whisper 3.13.0 and mlx-stt-server with Cohere 2) ignore per-request word hints today; Qwen3-ASR and Whisper through mlx-stt-server accept them as hotwords." },
       form([field("Private words", words)], () => set({ words: words.value.split("\n").map((w) => w.trim()).filter(Boolean) }))),
     part("Their voice", {}, p.voices.length ? h("ul.plain-list", {}, p.voices.map((v) => h("li", {}, chip("yes", "Saved"), h("p", {}, `at ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}`), button("Delete this voice", () => change("people.forget_voice", { satellite: v.satellite, voice: v.voice }), { kind: "danger", key: `voice ${v.satellite}`, about: `${p.name}, ${p.where.find((w) => w.satellite === v.satellite)?.name || v.satellite}` }))))
-      : h("p", {}, p.voice === "not_known" ? "The voices are kept on the satellites, and this page cannot see them from here." : p.to_meet ? `Not introduced yet. An adult it knows can say “Meet ${p.name}”. ${p.name} is asked too, and then its voice is learned.` : "No voice is saved. Voices are learned at the satellite.")),
+      : h("p", {}, p.voice === "not_known" ? "The voices are kept on the satellites, and this page cannot see them from here." : p.to_meet ? `Not introduced yet. An adult it knows can say “Meet ${p.name}”. ${p.name} is asked too, and then its voice is learned.` : "No voice is saved. Voices are learned at the satellite."),
+      p.voice_introduced ? h("p.small", {}, `Deleting this voice removes the voice print at this satellite right away. ${p.name}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core until cleared; only the account name is kept in the still-to-clear list beside the voice file so the assistant can retry (forgotten memories are hidden from use, not erased from the memory file).`)
+        : p.voices.length ? h("p.small", {}, "Deleting a saved voice removes only the voice print at that satellite. Memories, marked moments, alarms, and reminders on the core are not removed.") : null),
     part("Goodbye", {}, button(`Remove ${p.name}`, async () => { if (await change("people.remove", { name: p.name })) go("/people"); }, { kind: "danger", key: "remove" }))),
   ];
 }
