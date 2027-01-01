@@ -40,6 +40,9 @@
 --   facts.guest         boolean: true when profile is "guest" or person is nil (guest, child device with no user, or unattested/demoted/guest-hinted unknown; false for gateway-attested unknown with a named person, refused by missing "hosted_models" cap)
 --   facts.holds_private boolean: true if this turn or its context carries private content
 --
+-- Reading any other name from facts, such as a misspelled one, is an error:
+-- the decision then gets its cautious answer, { allowed = false }.
+--
 -- Output: table { allowed = true } or { allowed = false }.
 --
 -- "None" values (for decisions with optional fields). It is written two ways:

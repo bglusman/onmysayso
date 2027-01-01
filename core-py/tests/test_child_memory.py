@@ -57,6 +57,28 @@ def test_a_child_finds_what_they_said_and_nothing_that_others_said(tmp_path: Pat
     assert "oak tree" in say(tmp_path, "What did I say?", "present hidden oak tree")[0]
 
 
+@pytest.mark.parametrize("who, settings", [({"person": "Tess", "ceiling": "teen"}, {}), (KID[rig.ALICE], OWN)], ids=["teen", "child"])
+@pytest.mark.parametrize("how, alike, read", [("voice", None, True), ("session", True, True), ("session", None, False), ("name", None, False),
+                                              ("short_reply", None, False)])
+def test_an_assumed_voice_does_not_get_private_notes_read_back(tmp_path: Path, who: dict[str, Any], settings: dict[str, Any], how: str,
+                                                                alike: bool | None, read: bool) -> None:
+    """A name or a short reply may be anybody: the account is right, the voice is not known."""
+    seen: list[str] = []
+
+    def model(body: Any) -> rig.Step:
+        seen.append(json.dumps(body))
+        return [("text", "I see.")] if body["messages"][-1]["role"] == "tool" else [("call", "memory_search", {"query": "marmalade", "scope": "person"})]
+
+    async def call(text: str, hint: str | None = None, **voice: Any) -> None:
+        async with rig.voice_call(tmp_path, model, accounts={rig.ALICE: who}, **settings) as (c, _, _):
+            await c.say(text, hint, voice=True, **voice)
+
+    asyncio.run(call("My diary word is marmalade toast.", "private", how="voice"))
+    seen.clear()
+    asyncio.run(call("What did I tell you?", how=how, alike=alike))
+    assert seen and ("marmalade toast" in " ".join(seen)) is read
+
+
 @pytest.mark.parametrize("scope", ["household", "session", "person", "everything"])
 def test_no_scope_shows_a_child_what_others_said(tmp_path: Path, scope: str) -> None:
     say(tmp_path, FACT)

@@ -89,6 +89,10 @@ def test_teen_can_read_only_own_personal_history(tmp_path: Path):
                                no_store=False, guest=False, private_reader="Tess")
         assert any(e.text == "tess secret" for e in view.search("secret", Viewer("Tess", local=True)))
         assert not view.search("secret", Viewer("Other", local=True))
+        # Whatever a model_route rule answers, an assumed voice does not read them.
+        unsure = memory_for_turn(policy, ConnectionHistory(), unsure_whose=True, session_id="s", access=_teen_access(),
+                                 no_store=False, guest=False, private_reader="Tess")
+        assert not unsure.search("secret", Viewer("Tess", local=True))
     finally:
         policy.close()
         policy._worker.join(timeout=2)
