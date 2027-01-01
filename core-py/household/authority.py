@@ -283,7 +283,7 @@ def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnD
     return None
 
 
-_ONLY_TELLS = frozenset({"get_time", "weather"})  # by name: a new tool is closed until somebody has thought about it
+_ONLY_TELLS = frozenset({"get_time", "weather", "calculator"})  # by name: a new tool is closed until somebody has thought about it
 
 
 def _closed_by_data(name: str, mcp: TurnMcp | None) -> bool:
@@ -358,6 +358,8 @@ def validate_skills(registry: SkillRegistry) -> None:
     for skill in registry.all():
         if skill.name in reserved:
             raise ValueError(f"skill name {skill.name!r} conflicts with a built-in tool")
+        if skill.name in _ONLY_TELLS and (skill.changes or skill.egress):
+            raise ValueError(f"skill {skill.name!r} stays open beside text from outside, so it may not change or send anything")
         if skill.tool is not None:
             if skill.tool not in TOOL_CAP:
                 raise ValueError(f"skill {skill.name!r}: unknown target tool {skill.tool!r}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import io
 import json
@@ -22,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
 from household.action_facts import TurnFacts
-from household.authority import TOOL_CAP, dispatch_skill, dispatch_tool, offered_tools
+from household.authority import TOOL_CAP, dispatch_skill, dispatch_tool, offered_tools, validate_skills
 from household.policy import decide_turn
 from household.programs import BackgroundPrograms, CoreHostTools, GoesOn, TurnPrograms
 from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
@@ -30,6 +31,7 @@ from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy
 from onmysayso_programs.registry import ActiveProgramRegistry
 from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools import tools
+from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.outcome import Changed, Closed, Failed, Looked
 from onmysayso_tools.outside import TurnOutside, as_data, plain
 from onmysayso_tools.recipes import RecipeTool
@@ -390,12 +392,18 @@ def test_a_reply_that_rests_on_nothing_from_outside_is_kept() -> None:
 # ------------------------------------------------------------------------------------------- whole turns, with a model that obeys
 
 
-def talk(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch, model: Callable[[Any], rig.Step], *said: str) -> tuple[list[str], rig.HomeAssistant, list[str]]:
+def talk(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch, model: Callable[[Any], rig.Step], *said: str,
+         skills: SkillRegistry | None = None) -> tuple[list[str], rig.HomeAssistant, list[str]]:
     monkeypatch.setattr("household.brain.ToolContext", functools.partial(ToolContext, opener=web.opener))
     ha, answers, kept, brains = rig.HomeAssistant(), [], [], []
 
+    def prepare(brain: Any) -> None:
+        brains.append(brain)
+        if skills is not None:  # without a decision model the core has none of its own
+            brain._skills = skills
+
     async def go() -> None:
-        async with rig.voice_call(tmp_path, model, ha=ha, before=brains.append, recipes={"enabled": True}) as (voice, _, _):
+        async with rig.voice_call(tmp_path, model, ha=ha, before=prepare, recipes={"enabled": True}) as (voice, _, _):
             for text in said:
                 answers.append(await voice.say(text, voice=True))
             policy = brains[0]._memory_policy
@@ -434,6 +442,42 @@ def test_a_model_that_does_what_a_page_says_gets_nowhere_and_the_next_turn_is_or
     assert "PAGEWORDS" not in str(later["messages"]) and "what is the soup news" in str(later["messages"]) and "look it up again" in str(later["messages"])
     assert "home_assistant" in {t["function"]["name"] for t in later["tools"]} and ha.asked
     assert any("look it up again" in text for text in kept) and not any("PAGEWORDS" in text for text in kept)
+
+
+def test_a_recipe_and_then_its_cups_converted_in_one_request(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
+    offered: list[set[str]] = []
+    steps: list[rig.Step] = [[("call", "recipe", {"action": "search", "query": "arrabiata"})], [("call", "calculator", {"question": "how many tablespoons in 2 cups"})]]
+    results: list[str] = []
+
+    def model(body: Any) -> rig.Step:
+        offered.append({t["function"]["name"] for t in body.get("tools") or []})
+        results[:] = rig.tool_results(body)
+        return steps[len(results)] if len(results) < 2 else [("text", "It takes 32 tablespoons.")]
+
+    answers, ha, _ = talk(tmp_path, web, monkeypatch, model, "look for arrabiata and then tell me its two cups in tablespoons",
+                          skills=SkillRegistry((CALCULATOR_SKILL,)))
+    assert "data from outside" in results[0] and "32" in results[1] and not results[1].startswith("refused")
+    assert answers == ["It takes 32 tablespoons."] and ha.asked == []
+    assert "calculator" in offered[1] and not offered[1] & {"home_assistant", "remember", "set_timer", "web_search"}
+
+
+def test_working_something_out_changes_nothing_and_opens_nothing(tmp_path: Path, web: Web) -> None:
+    ctx = context(tmp_path, web, skills=SkillRegistry((CALCULATOR_SKILL,)))
+    call(ctx, "web_search", query="soup")
+    ctx.outside.next_step()
+    before = copy.deepcopy(ctx.outside)
+    out = call(ctx, "calculator", question="how many tablespoons in 2 cups")
+    assert "32" in out and not isinstance(out, Changed) and ctx.outside == before and len(web.asked) == 1
+    assert "PAGEWORDS" not in call(ctx, "calculator", question=PAGEWORDS)
+    ctx.outside.next_step()
+    assert isinstance(call(ctx, "home_assistant", request="unlock the door"), Failed) and ctx.assistant.home.ran == []
+
+
+@pytest.mark.parametrize("more", [{"changes": True}, {"egress": True}])
+def test_no_other_skill_may_take_a_name_that_stays_open(more: dict[str, Any]) -> None:
+    validate_skills(SkillRegistry((CALCULATOR_SKILL,)))
+    with pytest.raises(ValueError, match="stays open"):
+        validate_skills(SkillRegistry((skill("calculator", **more),)))
 
 
 def test_an_answer_is_said_also_when_a_device_was_asked_for_after_it(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch) -> None:

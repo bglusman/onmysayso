@@ -26,7 +26,7 @@ else did it. By default a recognized voice does not get those rights.
   in that request or that its own search returned in it, never one that the model wrote.
 - **Text from the web** (search results, pages, recipes from the recipe site) is given to the model marked as data. Once it has been read, the
   other tools are closed for the rest of that turn, also for programs and skills: no device, lock, timer, memory, new search or tool of an
-  MCP server. What is left is the time, the weather, opening a result of that search and reading on in a recipe that was found.
+  MCP server. What is left is the time, the weather, sums and unit conversions, opening a result of that search and reading on in a recipe that was found.
   The core refuses this at each call, whatever the model wants. Your own recipe file closes nothing.
 - **Memory and the web:** once the model has seen what a memory search found, it sends no search and opens no page or outside recipe for the
   rest of that turn. A small program that searched the memory is held to the same from its next call on. This is not counted across calls
