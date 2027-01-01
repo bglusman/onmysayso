@@ -6,6 +6,7 @@ shared voice file survival across satellites and restarts, core gateway enforcem
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -13,12 +14,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, TurnSource
 from onmysayso_client.people import People, people_section, voice_ceiling
+from onmysayso_memory.memory import Event, Viewer
+from onmysayso_protocol import messages as m
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from onmysayso_voice.speakerid.introduce import Introductions, _parse_change_kind, _parse_kind_answer, _too_similar_name
 from onmysayso_voice.speakerid.picker import SavedVoices, VoicePicker
-from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, Tier, VoiceChannel, voice_account
+from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, Tier, VoiceChannel, _IntroducedVoice
 from onmysayso_voice.transport import Speaker
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -29,11 +33,14 @@ _ADMIN = str(_ROOT / "apps" / "household-admin" / "src")
 if _ADMIN not in sys.path:
     sys.path.append(_ADMIN)
 
-from household.config import AttestedAccount, GatewayConfig  # noqa: E402
-from household.gateway import MAX_DYNAMIC_SLOTS, GatewayRegistry  # noqa: E402
+from household.brain import HouseholdBrain  # noqa: E402
+from household.config import AttestedAccount, GatewayConfig, parse_config  # noqa: E402
+from household.gateway import MAX_DYNAMIC_SLOTS, GatewayRegistry, is_voice_newcomer_account  # noqa: E402
+from household_admin.classes import HOUSEHOLD, Means  # noqa: E402
 from household_admin.live import RealLive  # noqa: E402
 from household_admin.operations.people import people_list  # noqa: E402
 from household_admin.store import Draft  # noqa: E402
+from web_client.devices import Device  # noqa: E402
 
 ALEX = 1.0
 MAYA = 2.0
@@ -66,9 +73,35 @@ class _Access:
 
 class _Brain:
     knows_voice_sessions = False
+    voice_newcomers_can_manage = False
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        refuse_names: set[str] | None = None,
+        check_status: str | None = None,
+        forget_result: tuple[bool, str] = (True, "removed"),
+        voice_newcomers_can_manage: bool = False,
+    ) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.refuse_names = set(refuse_names or ())
+        self.check_status = check_status
+        self.forget_result = forget_result
+        self.checked_names: list[str] = []
+        self.forgotten_accounts: list[tuple[str, str | None]] = []
+        self.voice_newcomers_can_manage = voice_newcomers_can_manage
+
+    async def check_voice_name(self, name: str) -> str | None:
+        self.checked_names.append(name)
+        if self.check_status is not None:
+            return self.check_status
+        if name in self.refuse_names:
+            return "not_identified"
+        return None
+
+    async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+        self.forgotten_accounts.append((account, by))
+        return self.forget_result
 
     async def reply(self, text: str, _history: list[dict[str, str]], access: Any, **_: Any) -> str:
         self.calls.append((access.person, text))
@@ -89,12 +122,15 @@ class _Rig:
         channel: VoiceChannel = VoiceChannel.HOUSE,
         extra_accounts: dict[str, str] | None = None,
         extra_enroll: dict[str, tuple[Role, float]] | None = None,
+        newcomers: dict[str, str] | None = None,
+        brain: _Brain | None = None,
     ) -> None:
         self.profiles = tmp_path / "voices.npz"
         self.now = 100.0
         self.day = "2026-12-31"
-        self.brain = _Brain()
+        self.brain = brain if brain is not None else _Brain()
         self.accounts = {"alex": "k-alex", **(extra_accounts or {})}
+        self.newcomers = dict(newcomers or {})
         store = ProfileStore()
         store.enroll("alex", Role.ADULT, [_embed(np.full(16000, int(ALEX * 3000), "<i2") / 32768)], channel=channel)
         for name, (role, lvl) in (extra_enroll or {}).items():
@@ -109,7 +145,8 @@ class _Rig:
         self.channel = channel
         self.device = self.make_device()
 
-    def make_device(self, *, channel: VoiceChannel | None = None) -> Introductions:
+    def make_device(self, *, channel: VoiceChannel | None = None,
+                    voice_newcomers_can_manage: bool | None = None) -> Introductions:
         ch = self.channel if channel is None else channel
 
         def maker(store: ProfileStore, accounts: dict[str, str]) -> VoicePicker:
@@ -120,7 +157,7 @@ class _Rig:
             )
 
         return Introductions(
-            self.brain, _embed, self.profiles, self.accounts, {}, "k-someone", maker,
+            self.brain, _embed, self.profiles, self.accounts, self.newcomers, "k-someone", maker,
             channel=ch,
             default_kind=self.default_kind,
             change_kind_s=self.change_kind_s,
@@ -128,6 +165,7 @@ class _Rig:
             max_new_per_day=self.max_new_per_day,
             allow_new_names=self.allow_new_names,
             reserved_names=self.reserved_names,
+            voice_newcomers_can_manage=voice_newcomers_can_manage,
             today=lambda: self.day,
             wall_clock=lambda: 1798750000.0 + self.now,
             clock=lambda: self.now,
@@ -172,9 +210,16 @@ def test_meet_new_name_announces_default_once_and_survives_restart_and_sharing(t
         assert "treating Robin" not in status
         assert "finished learning" in status or "already know" in status
 
+        # Persisted metadata in ProfileStore with a unique random-suffixed account.
+        store = ProfileStore.load(rig.profiles)
+        assert store.roles["robin"] is Role.ADULT
+        robin_acct = store.introduced["robin"].account
+        assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", robin_acct)
+        assert store.introduced["robin"].by == "alex"
+
         # Survives restart (fresh Introductions instance reading the same voices.npz).
         restarted = rig.make_device()
-        assert await restarted.pick(_pcm(ROBIN), "hello") == voice_account("robin")
+        assert await restarted.pick(_pcm(ROBIN), "hello") == robin_acct
 
         # Shared across another satellite using the same voice file via SavedVoices + CeilingPicker.
         people = People(rig.profiles, "campplus", {"alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0)
@@ -183,14 +228,8 @@ def test_meet_new_name_announces_default_once_and_survives_restart_and_sharing(t
             lambda s, a: VoicePicker(_embed, s, a, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
         )
         cp = CeilingPicker(saved, people, private=False, unknown_ceiling=Tier.RESTRICTED, turn_source=lambda: TurnSource.WAKE)
-        assert await cp.pick(_pcm(ROBIN)) == voice_account("robin")
+        assert await cp.pick(_pcm(ROBIN)) == robin_acct
         assert cp.ceiling is Tier.ADULT
-
-        # Persisted metadata in ProfileStore.
-        store = ProfileStore.load(rig.profiles)
-        assert store.roles["robin"] is Role.ADULT
-        assert store.introduced["robin"].account == voice_account("robin")
-        assert store.introduced["robin"].by == "alex"
 
     asyncio.run(run())
 
@@ -408,37 +447,41 @@ def test_core_gateway_never_grants_high_harm_and_blocks_collisions() -> None:
         reserved_people=("Maya",),
         reserved_devices=("kitchen",),
     )
-    ev = reg.identify("voice-robin", score=0.9, method="voice")
+    # Un-suffixed legacy account is refused outright.
+    assert is_voice_newcomer_account("voice-robin") is None
+    assert reg.identify("voice-robin", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+
+    ev = reg.identify("voice-robin-a1b2c3d4", score=0.9, method="voice")
     assert ev is not None and ev.state == "identified"
-    view = reg.view_for("voice-robin")
+    view = reg.view_for("voice-robin-a1b2c3d4")
     assert view.person == "robin"
     assert view.ceiling == "adult"
     assert (view.caps & HIGH_HARM) == Cap.NONE
     assert view.caps == (PROFILES["adult"] & ~HIGH_HARM)
 
     # Collision with existing person or device is refused.
-    assert reg.identify("voice-maya", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
-    assert reg.identify("voice-kitchen", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+    assert reg.identify("voice-maya-a1b2c3d4", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+    assert reg.identify("voice-kitchen-a1b2c3d4", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
     # Disabled setting refuses voice-introduced accounts.
     cfg_off = GatewayConfig(attested_adult_caps="all", allow_voice_newcomers=False)
     reg_off = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg_off)
-    assert reg_off.identify("voice-robin", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+    assert reg_off.identify("voice-robin-a1b2c3d4", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
 
     # Default kind configured as "child" caps gateway ceiling to child.
     cfg_child = GatewayConfig(voice_newcomer_default_kind="child")
     reg_child = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg_child)
-    assert reg_child.identify("voice-robin", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
-    assert reg_child.view_for("voice-robin").ceiling == "child"
+    assert reg_child.identify("voice-robin-a1b2c3d4", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
+    assert reg_child.view_for("voice-robin-a1b2c3d4").ceiling == "child"
 
     # Bounded dynamic slots per connection (just under and at limit).
     reg_cap = GatewayRegistry({"kitchen-maya": AttestedAccount(person="Maya", ceiling="adult")}, cfg)
     for i in range(MAX_DYNAMIC_SLOTS):
-        acct = f"voice-p{chr(ord('a') + i // 26)}{chr(ord('a') + i % 26)}x"
+        acct = f"voice-p{chr(ord('a') + i // 26)}{chr(ord('a') + i % 26)}x-{i:08x}"
         if i == MAX_DYNAMIC_SLOTS - 1:
             assert reg_cap.identify(acct, score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
         else:
             reg_cap.identify(acct, score=0.9, method="voice")
-    assert reg_cap.identify("voice-overflow", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+    assert reg_cap.identify("voice-overflow-deadbeef", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
 
 
 def test_call_channel_uses_voice_introduced_account_and_role(tmp_path: Path) -> None:
@@ -454,7 +497,8 @@ def test_call_channel_uses_voice_introduced_account_and_role(tmp_path: Path) -> 
         )
         cp = CallAccountPicker(saved, people, unknown_ceiling=Tier.RESTRICTED)
         picked = await cp.pick(_pcm(ROBIN), default_speaker=Speaker("k-alex", Tier.ADULT))
-        assert picked == voice_account("robin")
+        assert picked == ProfileStore.load(rig.profiles).introduced["robin"].account
+        assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", picked)
         assert cp.ceiling is Tier.RESTRICTED
 
     asyncio.run(run())
@@ -482,8 +526,9 @@ def test_admin_lists_and_forgets_voice_introduced_person(tmp_path: Path) -> None
     assert parsed_people.change_kind_s == 30.0
     assert parsed_people.ask_kind is False
     assert parsed_people.max_new_per_day == 3
-    assert voice_ceiling(parsed_people, Tier.RESTRICTED, voice_account("robin"), {"robin": Role.CHILD},
-                         recognized=True, introduced={"robin": voice_account("robin")}) is Tier.RESTRICTED
+    robin_acct = ProfileStore.load(rig.profiles).introduced["robin"].account
+    assert voice_ceiling(parsed_people, Tier.RESTRICTED, robin_acct, {"robin": Role.CHILD},
+                         recognized=True, introduced={"robin": robin_acct}) is Tier.RESTRICTED
 
     from household.config import parse_config
 
@@ -528,3 +573,453 @@ def test_admin_lists_and_forgets_voice_introduced_person(tmp_path: Path) -> None
     assert "robin" not in store.roles and "robin" not in store.introduced
     listing_after = people_list(ctx, {})  # type: ignore[arg-type]
     assert not any(p["name"] == "Robin" for p in listing_after["people"])
+
+
+# ================================================================================================
+# Round 2 regression tests (P1 1-3, P2 4-6, and all 10 surviving mutants)
+# ================================================================================================
+
+
+def test_p1_1_introduced_voice_never_gets_configured_account_in_second_room(tmp_path: Path) -> None:
+    rig_a = _Rig(tmp_path)
+
+    async def run() -> None:
+        await rig_a.enroll_new("Robin", ROBIN)
+        assert "robin" in ProfileStore.load(rig_a.profiles).introduced
+
+        # Room B shares the same voice file and has "robin" prepared in its newcomers (and accounts).
+        room_b_people = People(
+            rig_a.profiles, "campplus", {"alex": "k-alex"}, "k-someone", 0.4, 0.05, 180.0,
+            newcomers={"robin": "b-robin"},
+        )
+        saved_b = SavedVoices(
+            rig_a.profiles, {"alex": "k-alex", "robin": "b-robin"}, "k-someone",
+            lambda s, a: VoicePicker(_embed, s, a, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        )
+        cp_b = CeilingPicker(saved_b, room_b_people, private=False, unknown_ceiling=Tier.RESTRICTED,
+                             turn_source=lambda: TurnSource.WAKE)
+        assert await cp_b.pick(_pcm(ROBIN)) == "k-someone"
+        assert cp_b.ceiling is Tier.RESTRICTED
+
+        # Introductions in Room B also refuses to link Robin to its configured newcomer account.
+        room_b_rig = _Rig.__new__(_Rig)
+        room_b_rig.profiles = rig_a.profiles
+        room_b_rig.now = 200.0
+        room_b_rig.day = rig_a.day
+        room_b_rig.brain = _Brain()
+        room_b_rig.accounts = {"alex": "k-alex"}
+        room_b_rig.newcomers = {"robin": "b-robin"}
+        room_b_rig.default_kind = Role.ADULT
+        room_b_rig.change_kind_s = 30.0
+        room_b_rig.ask_kind = False
+        room_b_rig.max_new_per_day = 3
+        room_b_rig.allow_new_names = True
+        room_b_rig.reserved_names = ()
+        room_b_rig.channel = VoiceChannel.HOUSE
+        room_b_dev = room_b_rig.make_device()
+        reply = await room_b_rig.say(ALEX, "Meet Robin.", device=room_b_dev)
+        assert "already introduced by voice" in reply
+        assert room_b_dev._meeting is None
+
+    asyncio.run(run())
+
+
+def test_p1_2_unique_account_per_introduction_and_forget_removes_memory(tmp_path: Path) -> None:
+    brain = _Brain(forget_result=(True, "removed"))
+    rig = _Rig(tmp_path, brain=brain)
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN)
+        acct1 = ProfileStore.load(rig.profiles).introduced["robin"].account
+        assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", acct1)
+
+        # Forget Robin asks the core to forget acct1 and says memories were removed.
+        assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
+        forget_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+        assert "no longer know Robin" in forget_reply
+        assert "removed what I remembered" in forget_reply
+        assert brain.forgotten_accounts == [(acct1, "k-alex")]
+
+        # Re-introducing Robin gets a brand-new account.
+        await rig.enroll_new("Robin", ROBIN)
+        acct2 = ProfileStore.load(rig.profiles).introduced["robin"].account
+        assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", acct2)
+        assert acct2 != acct1
+
+        # When the core store cannot safely clear memories, satellite says what stays.
+        brain.forget_result = (False, "unsupported_store")
+        assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
+        stays_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+        assert "stays until it is removed on the core" in stays_reply
+
+    asyncio.run(run())
+
+
+def test_p1_2_core_speaker_forget_and_memory_isolation(tmp_path: Path) -> None:
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {
+                "k-alex": {"person": "Alex", "ceiling": "adult"},
+                "k-someone": {"person": "Unknown", "ceiling": "unknown"},
+            },
+        }],
+    }
+    cfg = parse_config(raw)
+    core = HouseholdBrain(cfg)
+    sent: list[Any] = []
+
+    class _Conn:
+        room = "kitchen"
+
+        async def send_msg(self, msg: Any) -> None:
+            sent.append(msg)
+
+        async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+            sent.append(("error", code, message, turn_id))
+
+    dev = Device(device_id="kitchen-sat", gateway=True)
+    conn = _Conn()
+    acct1 = "voice-robin-11111111"
+    acct2 = "voice-robin-22222222"
+
+    async def run() -> None:
+        # Store a memory for acct1 directly in LogMemory.
+        assert core._memory_policy is not None and core._log_memory is not None
+        core._memory_policy.append(Event(session_id="s1", said_by=acct1, kind="remember", text="my clinic visit is on Friday"))
+        core._memory_policy.flush()
+        assert "clinic visit" in core._log_memory.profile(Viewer(acct1, local=True))
+        # A second Robin with a fresh account NEVER sees acct1's memory.
+        assert core._log_memory.profile(Viewer(acct2, local=True)) == ""
+
+        # Identify acct1, then refuse SpeakerRemove for a configured account.
+        await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct1, method="voice", score=0.9))
+        await core.on_speaker_message(dev, conn, m.SpeakerRemove(account="k-alex"))
+        assert sent[-1] == m.SpeakerRemoved(account="k-alex", removed=False, reason="refused")
+
+        # SpeakerRemove for acct1 removes both slot and memories.
+        await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=True, reason="removed")
+        assert core._log_memory.profile(Viewer(acct1, local=True)) == ""
+        state = core._conn_state(dev, conn)
+        assert state.gateway is not None and not state.gateway.has_slot(acct1)
+
+        # Wire round-trip for the new messages.
+        assert m.parse_client(m.encode(m.SpeakerRemove(acct1))) == m.SpeakerRemove(acct1)
+        assert m.parse_server(m.encode(m.SpeakerRemoved(acct1, True, "removed"))) == m.SpeakerRemoved(acct1, True, "removed")
+
+    asyncio.run(run())
+
+
+def test_p1_3_teen_requires_introducer_confirm_default_and_asked(tmp_path: Path) -> None:
+    # Default kind = teen: TV alone cannot become a saved person.
+    rig = _Rig(tmp_path / "default_teen", default_kind=Role.TEEN)
+
+    async def run() -> None:
+        replies = await rig.enroll_new("Robin", TV, confirm=False)
+        assert "about to remember this voice as Robin" in replies[-1]
+        assert "Alex, was that Robin speaking?" in replies[-1]
+        assert "robin" not in ProfileStore.load(rig.profiles).roles
+
+        # TV tries to confirm twice -> nothing saved.
+        assert "need Alex" in await rig.say(TV, YES_CONF)
+        end = await rig.say(TV, YES_CONF)
+        assert "saved nothing" in end
+        assert "robin" not in ProfileStore.load(rig.profiles).roles
+
+        # Introducer confirming saves as teen.
+        replies_ok = await rig.enroll_new("Robin", ROBIN, confirm=True)
+        assert "I know your voice now" in replies_ok[-1]
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.TEEN
+
+        # ask_kind = True answered "a teen" also requires introducer confirmation before saving.
+        rig_ask = _Rig(tmp_path / "ask_teen", ask_kind=True)
+        replies_ask = await rig_ask.enroll_new("Robin", TV, confirm=False, kind_answer="A teen.")
+        assert "about to remember this voice as Robin" in replies_ask[-1]
+        assert "robin" not in ProfileStore.load(rig_ask.profiles).roles
+        assert "I know your voice now" in await rig_ask.say(ALEX, YES_CONF)
+        assert ProfileStore.load(rig_ask.profiles).roles["robin"] is Role.TEEN
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", ["José", "Jörg", "Zoë"])
+def test_p2_4_accented_names_refused_before_greeting(tmp_path: Path, name: str) -> None:
+    rig = _Rig(tmp_path)
+
+    async def run() -> None:
+        reply = await rig.say(ALEX, f"Meet {name}.")
+        assert "Hi " not in reply
+        assert "accents" in reply and "A to Z" in reply
+        assert rig.device._meeting is None
+
+    asyncio.run(run())
+
+
+def test_p2_4_core_checked_before_greeting_and_before_saving(tmp_path: Path) -> None:
+    brain = _Brain(refuse_names={"robin"})
+    rig = _Rig(tmp_path, brain=brain)
+
+    async def run() -> None:
+        # Refused immediately before greeting when core knows Robin.
+        reply = await rig.say(ALEX, "Meet Robin.")
+        assert "Hi Robin" not in reply
+        assert "treating Robin" not in reply
+        assert "core can't use that name" in reply
+        assert rig.device._meeting is None
+        assert brain.checked_names == ["robin"]
+
+        # Unreachable core refuses before greeting too.
+        brain.check_status = "core_down"
+        down_reply = await rig.say(ALEX, "Meet Sam.")
+        assert "Hi Sam" not in down_reply
+        assert "can't check with the core" in down_reply
+        assert rig.device._meeting is None
+
+        # Core allows at greeting, then refuses before saving -> never claims "treating Pat as...".
+        brain.check_status = None
+        await rig.say(ALEX, "Meet Pat.")
+        await rig.say(PAT, YES)
+        brain.refuse_names.add("pat")
+        final = ""
+        for _ in range(4):
+            final = await rig.say(PAT, WORDS, 8.0)
+            if "didn't save" in final or "I know your voice" in final:
+                break
+        assert "didn't save Pat's voice" in final
+        assert "treating Pat" not in final
+        assert "pat" not in ProfileStore.load(rig.profiles).roles
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phrase", [
+    "Meet friends",
+    "Meet Friends.",
+    "Can you meet deadlines?",
+    "can you meet deadlines",
+    "Meet Friday",
+    "Meet Dinner",
+    "Meet requirements.",
+    "Meet up.",
+    "Meet tomorrow.",
+    "Meet me.",
+    "I'm late. Meet Robin.",
+    "Can you meet Robin?",
+    "Meet Robin for dinner.",
+])
+def test_p2_5_everyday_phrases_stay_ordinary_talk(tmp_path: Path, phrase: str) -> None:
+    rig = _Rig(tmp_path, newcomers={"sam": "k-sam"})
+
+    async def run() -> None:
+        assert await rig.say(ALEX, phrase) == "from the core"
+        assert rig.device._meeting is None
+
+    asyncio.run(run())
+
+
+def test_p2_5_configured_newcomer_sentences_still_work(tmp_path: Path) -> None:
+    rig = _Rig(tmp_path, newcomers={"sam": "k-sam"})
+
+    async def run() -> None:
+        for sentence in ("I'm late. Meet Sam.", "Can you get to know Sam?", "Hi, meet Sam. She's my daughter."):
+            reply = await rig.say(ALEX, sentence)
+            assert "Hi Sam" in reply
+            await rig.say(ALEX, "stop.")
+
+    asyncio.run(run())
+
+
+def test_p2_6_voice_introduced_person_cannot_manage_until_allowed(tmp_path: Path) -> None:
+    # Default config is strict (False), and admin classes marks it MORE/told/default=False.
+    assert GatewayConfig().voice_newcomers_can_manage is False
+    kind = HOUSEHOLD["gateway.voice_newcomers_can_manage"]
+    assert kind.means is Means.MORE and kind.default is False and kind.told is True
+
+    rig = _Rig(tmp_path)
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN)
+        await rig.enroll_new("Sam", SAM, introducer=ALEX)
+        assert "treating Sam as a child now" in await rig.say(ALEX, "Change Sam to a child.")
+
+        # Default (disallowed): Robin cannot introduce, change kind, or forget.
+        r_meet = await rig.say(ROBIN, "Meet Pat.")
+        assert "admin page" in r_meet and rig.device._meeting is None
+        r_change = await rig.say(ROBIN, "Change Sam to an adult.")
+        assert "admin page" in r_change
+        assert ProfileStore.load(rig.profiles).roles["sam"] is Role.CHILD
+        r_forget = await rig.say(ROBIN, "Forget Sam.")
+        assert "admin page" in r_forget
+        assert "sam" in ProfileStore.load(rig.profiles).roles
+
+        # Robin also cannot decline or confirm Pat during Alex's introduction (goes straight through _adult()).
+        await rig.say(ALEX, "Meet Pat.")
+        await rig.say(PAT, YES)
+        for _ in range(4):
+            r = await rig.say(PAT, WORDS, 8.0)
+            if "about to remember" in r:
+                break
+        assert "need Alex" in await rig.say(ROBIN, "No.")
+        assert rig.device._meeting is not None
+        end = await rig.say(ROBIN, "Yes, that was Pat.")
+        assert "saved nothing" in end
+        assert "pat" not in ProfileStore.load(rig.profiles).roles
+
+        # Once allowed by household setting, Robin can introduce, change kind, and forget.
+        rig.brain.voice_newcomers_can_manage = True
+        assert "Hi Pat" in await rig.say(ROBIN, "Meet Pat.")
+        await rig.say(ROBIN, "stop.")
+        assert "needs confirmation" in await rig.say(ROBIN, "Change Sam to an adult.")
+        assert "treating Sam as an adult now" in await rig.say(ROBIN, "Yes, change Sam to an adult.")
+        assert ProfileStore.load(rig.profiles).roles["sam"] is Role.ADULT
+        assert "deletes what I learned" in await rig.say(ROBIN, "Forget Sam.")
+        assert "no longer know Sam" in await rig.say(ROBIN, "Yes, delete Sam's voice.")
+        assert "sam" not in ProfileStore.load(rig.profiles).roles
+
+    asyncio.run(run())
+
+
+def test_surviving_mutants_covered(tmp_path: Path) -> None:
+    rig = _Rig(
+        tmp_path,
+        change_kind_s=30.0,
+        max_new_per_day=1,
+        extra_accounts={"maya": "k-maya"},
+        extra_enroll={"maya": (Role.ADULT, MAYA)},
+    )
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN)
+
+        # Mutant 1: the 30s window is ONLY for the introducer (Maya cannot use it even for "change that").
+        m1 = await rig.say(MAYA, "Change that to a child.")
+        assert "needs confirmation" in m1
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.ADULT
+        await rig.say(MAYA, "No.")
+
+        # Mutant 5: people from settings (Maya) cannot be changed by voice (must not open confirmation).
+        m5 = await rig.say(ALEX, "Change Maya to a child.")
+        assert "admin page" in m5 and "needs confirmation" not in m5
+        assert rig.device._changing_kind is None
+        assert ProfileStore.load(rig.profiles).roles["maya"] is Role.ADULT
+
+        # Move past 30s window.
+        rig.now += 31.0
+
+        # Mutant 4: no change to one's own kind even AFTER the 30s window.
+        m4 = await rig.say(ROBIN, "Change Robin to a child.")
+        assert "can't change your own" in m4
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.ADULT
+
+        # Mutant 2: confirmation ONLY by the one who asked (Alex asks, Maya says yes -> refused).
+        ask = await rig.say(ALEX, "Change Robin to a child.")
+        assert "needs confirmation" in ask
+        m2 = await rig.say(MAYA, "Yes, change Robin to a child.")
+        assert "need Alex" in m2
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.ADULT
+
+        # Mutant 3: confirmation ONLY from a clear voice (session voice -> refused).
+        orig_certain = rig.device._voices.certain
+        try:
+            await rig.device.pick(_pcm(ALEX), "Yes, change Robin to a child.")
+            rig.device._voices.certain = False
+            m3 = await rig.device.reply("Yes, change Robin to a child.", [], _Access("k-alex"))
+        finally:
+            rig.device._voices.certain = orig_certain
+        assert "need Alex" in m3
+        assert ProfileStore.load(rig.profiles).roles["robin"] is Role.ADULT
+
+        # Cancel pending confirmation.
+        await rig.say(ALEX, "No.")
+
+        # Mutant 10: forgetting ends the 30s window.
+        rig.now = 100.0
+        rig_forget = _Rig(tmp_path / "m10", change_kind_s=30.0)
+        await rig_forget.enroll_new("Robin", ROBIN)
+        assert "deletes what I learned" in await rig_forget.say(ALEX, "Forget Robin.")
+        assert "no longer know Robin" in await rig_forget.say(ALEX, "Yes, delete Robin's voice.")
+        assert await rig_forget.say(ALEX, "Change that to a child.") == "from the core"
+
+        # Mutant 6: daily limit checked again when saving (another process adds one before save).
+        rig_lim = _Rig(tmp_path / "m6", max_new_per_day=1)
+        await rig_lim.say(ALEX, "Meet Pat.")
+        await rig_lim.say(PAT, YES)
+        store = ProfileStore.load(rig_lim.profiles)
+        store.enroll("sam", Role.ADULT, [_embed(np.full(16000, int(SAM * 3000), "<i2") / 32768)])
+        store.mark_introduced("sam", by="alex", day=rig_lim.day, at=1798750000.0)
+        store.save(rig_lim.profiles)
+        end = ""
+        for _ in range(4):
+            end = await rig_lim.say(PAT, WORDS, 8.0)
+            if "about to remember" in end or "stopped" in end or "I know your voice" in end:
+                break
+        if "about to remember" in end:
+            end = await rig_lim.say(ALEX, "Yes, that was Pat.")
+        assert "saved nothing" in end
+        assert "pat" not in ProfileStore.load(rig_lim.profiles).roles
+
+        # Mutant 9: an introduced entry whose account equals a configured account is ignored by SavedVoices.
+        rig_m9 = _Rig(tmp_path / "m9")
+        store9 = ProfileStore.load(rig_m9.profiles)
+        store9.enroll("sneaky", Role.ADULT, [_embed(np.full(16000, int(ROBIN * 3000), "<i2") / 32768)])
+        store9.introduced["sneaky"] = _IntroducedVoice(account="k-alex", day=rig_m9.day, by="alex", at=1.0)
+        store9.save(rig_m9.profiles)
+        saved9 = SavedVoices(
+            rig_m9.profiles, {"alex": "k-alex"}, "k-someone",
+            lambda s, a: VoicePicker(_embed, s, a, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+        )
+        assert await saved9.pick(_pcm(ROBIN)) == "k-someone"
+
+    asyncio.run(run())
+
+
+def test_mutants_7_and_8_core_reserved_names_and_account_key_collision(tmp_path: Path) -> None:
+    # Mutant 7: HouseholdBrain._new_conn_state tells GatewayRegistry which names are taken.
+    raw = {
+        "version": 1,
+        "state_dir": str(tmp_path / "state"),
+        "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
+        "devices": [
+            {
+                "device_id": "kitchen",
+                "token_sha256": "a" * 64,
+                "user": None,
+                "ceiling": "unknown",
+                "gateway": True,
+                "attested_accounts": {"k-alex": {"person": "Alex", "ceiling": "adult"}},
+            },
+            {
+                "device_id": "bedroom",
+                "token_sha256": "b" * 64,
+                "user": "Maya",
+                "ceiling": "adult",
+            },
+        ],
+    }
+    core = HouseholdBrain(parse_config(raw))
+    dev = Device(device_id="kitchen", gateway=True)
+    gw = core._new_conn_state(dev).gateway
+    assert gw is not None
+    for taken in ("voice-alex-11111111", "voice-maya-11111111", "voice-kitchen-11111111", "voice-bedroom-11111111"):
+        ev = gw.identify(taken, score=0.9, method="voice")
+        assert ev is not None and ev.reason == "identify_refused", taken
+    assert gw.identify("voice-robin-11111111", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
+
+    # Mutant 8: a name matching an attested account KEY (even when person differs) is refused.
+    reg = GatewayRegistry(
+        {"dana": AttestedAccount(person="Someone", ceiling="adult")},
+        GatewayConfig(allow_voice_newcomers=True),
+    )
+    assert reg.identify("voice-dana-11111111", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+

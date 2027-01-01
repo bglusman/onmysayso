@@ -350,6 +350,16 @@ class LogMemory:
             self.db.commit()
         return n
 
+    def clear_person(self, profile: str) -> int:
+        """Mark every non-forgotten event recorded for ``profile`` as forgotten (used when removing a voice-introduced account)."""
+        with self._lock:
+            n = self.db.execute(
+                "UPDATE events SET forgotten_at = ? WHERE said_by = ? AND forgotten_at IS NULL",
+                (time.time(), profile),
+            ).rowcount
+            self.db.commit()
+        return n
+
     def health(self) -> str:
         try:
             with self._lock:
@@ -487,6 +497,15 @@ class MemoryPolicy:
         # Same rules as the log: only the viewer's own events, and only ones this viewer may see.
         self._window = [e for e in self._window if not (
             e.said_by == viewer.profile and viewer.can_see(e) and match(e))]
+        return max(n, before - len(self._window))
+
+    def clear_person(self, profile: str) -> int:
+        """Forget every event recorded for ``profile`` in both the backend (if supported) and the in-process window."""
+        self.flush()
+        fn: Callable[[str], int] | None = getattr(self.backend, "clear_person", None)
+        n = int(fn(profile)) if fn is not None else 0
+        before = len(self._window)
+        self._window = [e for e in self._window if e.said_by != profile]
         return max(n, before - len(self._window))
 
     def health(self) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import fcntl
 import os
+import secrets
 import tempfile
 import zipfile
 from collections.abc import Collection, Generator, Mapping
@@ -26,9 +27,10 @@ VOICE_KINDS: tuple[Role, ...] = (Role.ADULT, Role.TEEN, Role.CHILD)
 _VOICE_ACCOUNT_PREFIX = "voice-"
 
 
-def voice_account(name: str) -> str:
-    """Deterministic account name for a person introduced by voice without a pre-configured account."""
-    return f"{_VOICE_ACCOUNT_PREFIX}{name.lower()}"
+def voice_account(name: str, *, suffix: str | None = None) -> str:
+    """Unique account name for a person introduced by voice without a pre-configured account."""
+    tag = secrets.token_hex(4) if suffix is None else suffix
+    return f"{_VOICE_ACCOUNT_PREFIX}{name.lower()}-{tag}"
 
 
 @dataclass(frozen=True)
@@ -70,7 +72,7 @@ ROLE_TIER = {Role.CHILD: Tier.RESTRICTED, Role.TEEN: Tier.TEEN, Role.ADULT: Tier
 _ROLE_PROTECTIONS: dict[Role, _RoleProtections] = {
     role: _RoleProtections(
         consent_by_introducer=ROLE_TIER[role] is Tier.RESTRICTED,
-        confirm_by_introducer=ROLE_TIER[role] is Tier.ADULT,
+        confirm_by_introducer=ROLE_TIER[role] is not Tier.RESTRICTED,
         can_introduce=ROLE_TIER[role] is Tier.ADULT,
         simple_questions=ROLE_TIER[role] is Tier.RESTRICTED,
     )
@@ -293,7 +295,13 @@ class ProfileStore:
 
     def mark_introduced(self, name: str, *, by: str, day: str, at: float, account: str | None = None) -> None:
         """Record that ``name`` was added by voice without a pre-configured account, and count it toward ``day``."""
-        acct = voice_account(name) if account is None else account
+        if account is None:
+            existing = {v.account for v in self.introduced.values()}
+            acct = voice_account(name)
+            while acct in existing:
+                acct = voice_account(name)
+        else:
+            acct = account
         self.introduced[name] = _IntroducedVoice(account=acct, day=day, by=by, at=float(at))
         self.added_days.append(day)
         # Keep only the most recent 64 entries from the latest 7 distinct days to stay bounded.

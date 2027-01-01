@@ -150,7 +150,7 @@ client                                   server
 {"type":"turn.start","turn_id":"t-0006","input":"text","text":"Yes.","speaker":{"account":"@alice:example.org"},"turn_source":"followup","spoken_question":"Did you mean Dashiell Hammett?"}
 ```
 
-### `speaker.identify` and `speaker.check` (gateway devices only)
+### `speaker.identify`, `speaker.check` and `speaker.remove` (gateway devices only)
 
 ```json c2s
 {"type":"speaker.identify","account":"@alice:example.org","score":0.85,"method":"both"}
@@ -160,12 +160,18 @@ client                                   server
 {"type":"speaker.check","turn_id":"t-0003","account":"@alice:example.org","score":0.12,"mixed":false}
 ```
 
+```json c2s
+{"type":"speaker.remove","account":"voice-robin-a1b2c3d4"}
+```
+
 - Only valid on a device configured as `gateway: true` on the server (a loopback peer or an encrypted connection, no `Origin` header). On a
-  non-gateway device both get `error{bad_message}` like any unknown message type.
+  non-gateway device they get `error{bad_message}` like any unknown message type.
 - `speaker.identify`: primary per-connection identification for `account` (1-128 chars, matched exactly against
   lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`).
 - `speaker.check`: late or mid-turn per-turn check for `turn_id` (must be one of the last 32 turns on this
   connection, else non-fatal `error{bad_message}` and no state change). Replaces any inline check for that turn.
+- `speaker.remove`: asks the core to remove memories saved for a voice-introduced `voice-<name>-<hex>` account.
+  Refuses configured accounts; responds with `speaker.removed`.
 
 ### `listen.start` and `listen.end` (gateway devices only)
 
@@ -371,6 +377,15 @@ The server counts any other notify as delivered once the frame is sent: only hou
 
 Sent to gateway devices when an account slot changes state or an identification is refused. `state` is
 `identified | unknown`; `reason` is `identified | demoted | identify_refused`.
+
+### `speaker.removed`
+
+```json s2c
+{"type":"speaker.removed","account":"voice-robin-a1b2c3d4","removed":true,"reason":"removed"}
+```
+
+Reply to `speaker.remove`. `removed` is `true` only when the core cleared that voice-introduced account's memories
+safely; `reason` is `removed | no_memories | refused | unsupported_store`.
 
 ### `listening.mode`
 

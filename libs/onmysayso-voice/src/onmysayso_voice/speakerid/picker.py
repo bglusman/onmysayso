@@ -329,7 +329,7 @@ class SavedVoices:
         """All or nothing."""
         stamp = self._stamp_now()
         store = ProfileStore() if stamp is None else ProfileStore.load(self._path)
-        known = {n: a for n, a in self._accounts.items() if n in store.roles}
+        known = {n: a for n, a in self._accounts.items() if n in store.roles and n not in store.introduced}
         used_accounts = {*self._accounts.values(), self._unknown}
         introduced_accounts: dict[str, str] = {}
         for name, meta in store.introduced.items():

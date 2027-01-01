@@ -52,6 +52,7 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "gateway.attested_adult_caps": "What every known adult may do",
     "gateway.allow_voice_newcomers": "Allow new people introduced by voice",
     "gateway.voice_newcomer_default_kind": "Default kind for voice-introduced people",
+    "gateway.voice_newcomers_can_manage": "Voice-introduced people may introduce, change or forget others",
     "people.*": "Preferences of {0}",
     "people.*.style": "How it talks to {0}",
     "people.*.ask_first": "Asks {0} what they think first",

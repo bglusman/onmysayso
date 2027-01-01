@@ -30,11 +30,11 @@ log = logging.getLogger("core_py.gateway")
 
 MAX_TURN_WINDOW = 32
 MAX_DYNAMIC_SLOTS = 64  # bounded per-connection memory for voice-introduced accounts
-_VOICE_NEWCOMER_ACCOUNT = re.compile(r"voice-([a-z]{2,40})")
+_VOICE_NEWCOMER_ACCOUNT = re.compile(r"voice-([a-z]{2,40})-[0-9a-f]{8}")
 
 
 def is_voice_newcomer_account(account: str) -> str | None:
-    """Return the lowercase person name for a ``voice-<name>`` account, or ``None`` if it does not match."""
+    """Return the lowercase person name for a ``voice-<name>-<hex>`` account, or ``None`` if it does not match."""
     match = _VOICE_NEWCOMER_ACCOUNT.fullmatch(account)
     return match.group(1) if match is not None else None
 # Conservative product floor for recovery after a demotion. Initial account
@@ -369,6 +369,13 @@ class GatewayRegistry:
     def has_slot(self, account: str) -> bool:
         with self._lock:
             return account in self._slots
+
+    def drop_slot(self, account: str) -> None:
+        """Drop a dynamic voice-introduced slot (never touches configured accounts)."""
+        with self._lock:
+            if account in self._dynamic_slots:
+                self._dynamic_slots.discard(account)
+                self._slots.pop(account, None)
 
     def identify(self, account: str, *, score: float | None, method: str) -> m.SpeakerState | None:
         slot = self._slots.get(account) or self._try_register_voice_newcomer(account)

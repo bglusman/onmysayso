@@ -49,6 +49,7 @@ _GATEWAY_KEYS = frozenset({
     "identify_min_score",
     "allow_voice_newcomers",
     "voice_newcomer_default_kind",
+    "voice_newcomers_can_manage",
 })
 _MEMORY_KEYS = frozenset({
     "zones_path",
@@ -183,6 +184,7 @@ class GatewayConfig:
     identify_min_score: float = 0.0
     allow_voice_newcomers: bool = True
     voice_newcomer_default_kind: str = "adult"
+    voice_newcomers_can_manage: bool = False
 
     def __post_init__(self) -> None:
         validate_caps_grant(self.attested_adult_caps)
@@ -192,6 +194,8 @@ class GatewayConfig:
             raise ValueError("gateway.allow_voice_newcomers must be boolean")
         if self.voice_newcomer_default_kind not in ("adult", "teen", "child"):
             raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
+        if not isinstance(self.voice_newcomers_can_manage, bool):
+            raise ValueError("gateway.voice_newcomers_can_manage must be boolean")
         if isinstance(self.demote_after_consecutive, bool) or not isinstance(self.demote_after_consecutive, int):
             raise ValueError("gateway.demote_after_consecutive must be an integer >= 1")
         if self.demote_after_consecutive < 1:
@@ -1160,6 +1164,9 @@ def _parse_gateway(raw: Any) -> GatewayConfig:
     voice_kind = str(raw.get("voice_newcomer_default_kind", "adult")).strip().lower()
     if voice_kind not in ("adult", "teen", "child"):
         raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
+    voice_newcomers_can_manage = raw.get("voice_newcomers_can_manage", False)
+    if not isinstance(voice_newcomers_can_manage, bool):
+        raise ValueError("gateway.voice_newcomers_can_manage must be boolean")
     return GatewayConfig(
         attested_adult_caps=grant,
         demote_below=demote_below,
@@ -1168,6 +1175,7 @@ def _parse_gateway(raw: Any) -> GatewayConfig:
         identify_min_score=identify_min,
         allow_voice_newcomers=allow_voice_newcomers,
         voice_newcomer_default_kind=voice_kind,
+        voice_newcomers_can_manage=voice_newcomers_can_manage,
     )
 
 

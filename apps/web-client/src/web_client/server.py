@@ -270,6 +270,7 @@ class Connection:
             features=["speaker_attestation", "voice_session", "smoke_check",
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
+                      *(["voice_newcomers_can_manage"] if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else []),
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,
@@ -361,7 +362,7 @@ class Connection:
             await self.on_turn_end(msg)
         elif isinstance(msg, m.TurnCancel):
             await self.on_cancel(msg)
-        elif isinstance(msg, (m.SpeakerIdentify, m.SpeakerCheck)):
+        elif isinstance(msg, (m.SpeakerIdentify, m.SpeakerCheck, m.SpeakerRemove)):
             if (self.device is None or not self.device.gateway
                     or self.cfg.brain is None or not hasattr(self.cfg.brain, "on_speaker_message")):
                 await self.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)

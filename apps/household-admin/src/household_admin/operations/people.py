@@ -40,11 +40,15 @@ _TOOL = {"home": "home_assistant", "music": "media", "timers": "set_timer", "mem
 def _voices(ctx: Context) -> dict[str, list[dict[str, str]]]:
     """Person -> the voices saved for them, by satellite."""
     draft, found = ctx.ws.current().draft, dict[str, list[dict[str, str]]]()
+    intro = ctx.live.introduced_voices()
     for device_id, names in ctx.live.voices().items():
         people = tomllib.loads(draft.satellites.get(device_id, "")).get("people", {})
         accounts = {**people.get("accounts", {}), **people.get("newcomers", {})}
         who = next((d.get("attested_accounts") or {} for d in draft.household.get("devices", []) if d.get("device_id") == device_id), {})
+        introduced_here = intro.get(device_id, {})
         for voice in names:
+            if voice in introduced_here:
+                continue
             person = str((who.get(accounts.get(voice, "")) or {}).get("person", ""))
             found.setdefault(person, []).append({"satellite": device_id, "voice": voice})
     return found
@@ -53,16 +57,20 @@ def _voices(ctx: Context) -> dict[str, list[dict[str, str]]]:
 def _close_to(ctx: Context) -> dict[str, list[str]]:
     """Person -> sorted names of people whose voice sounds close to theirs on any satellite."""
     draft, found = ctx.ws.current().draft, dict[str, set[str]]()
+    intro = ctx.live.introduced_voices()
     for device_id, pairs in ctx.live.close_voices().items():
         people = tomllib.loads(draft.satellites.get(device_id, "")).get("people", {})
         accounts = {**people.get("accounts", {}), **people.get("newcomers", {})}
         who = next((d.get("attested_accounts") or {} for d in draft.household.get("devices", []) if d.get("device_id") == device_id), {})
+        introduced_here = intro.get(device_id, {})
         for voice, others in pairs.items():
+            if voice in introduced_here:
+                continue
             person = str((who.get(accounts.get(voice, "")) or {}).get("person", ""))
             if not person:
                 continue
             for other in others:
-                other_person = str((who.get(accounts.get(other, "")) or {}).get("person", "")) or other
+                other_person = other.title() if other in introduced_here else (str((who.get(accounts.get(other, "")) or {}).get("person", "")) or other)
                 found.setdefault(person, set()).add(other_person)
     return {p: sorted(o) for p, o in found.items()}
 

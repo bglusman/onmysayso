@@ -24,7 +24,7 @@ import aiohttp
 from onmysayso_protocol import messages as m
 from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date, read_version
 from onmysayso_voice.speakerid.access import TurnAccess
-from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.speakerid.policy import Tier, voice_account
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
@@ -170,6 +170,7 @@ class _CoreClient:
         self._listening = False
         self.plays_here = False  # the core plays something in this room
         self._state_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._forget_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._turn_q: asyncio.Queue[dict[str, Any] | None] | None = None
         self._active_turn_id: str | None = None
         self._turn_seq = 0
@@ -188,6 +189,7 @@ class _CoreClient:
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
+        self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
         self.router_features: tuple[str, ...] = ()
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
@@ -305,6 +307,7 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
+            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
@@ -413,6 +416,7 @@ class _CoreClient:
             if self._ws is ws:
                 self._ws = None
             self._state_q.put_nowait(None)
+            self._forget_q.put_nowait(None)
             if self._turn_q is not None:
                 self._turn_q.put_nowait(None)
 
@@ -447,6 +451,14 @@ class _CoreClient:
                     self._demoted = False
                     self._identified = True
                 self._state_q.put_nowait(data)
+            return True
+        if mtype == "speaker.removed":
+            acct = data.get("account")
+            removed = data.get("removed")
+            reason = data.get("reason")
+            if not isinstance(acct, str) or not isinstance(removed, bool) or not isinstance(reason, str):
+                return False
+            self._forget_q.put_nowait(data)
             return True
         if mtype == "reply.text":
             if not isinstance(data.get("turn_id"), str) or not isinstance(data.get("delta"), str):
@@ -889,6 +901,28 @@ class _CoreClient:
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.warning("core speaker.check failed turn=%s acct=%s: %s", turn_id, account_tag(self._account), type(exc).__name__)
 
+    async def forget_voice_account(self, account: str, *, timeout_s: float) -> tuple[bool, str]:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return False, "core_down"
+        while True:
+            try:
+                self._forget_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        frame = m.SpeakerRemove(account=account)
+        await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=timeout_s)
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                return False, "core_down"
+            item = await asyncio.wait_for(self._forget_q.get(), timeout=rem)
+            if item is None:
+                return False, "core_down"
+            if item.get("account") == account:
+                return bool(item.get("removed")), str(item.get("reason") or "refused")
+
 
 class CoreBrain:
     """``Brain`` implementation backed by ``core-py`` over gateway WebSockets (one connection per ``(room, account)``)."""
@@ -938,6 +972,7 @@ class CoreBrain:
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
+        self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
@@ -1049,6 +1084,7 @@ class CoreBrain:
                 self.knows_voice_sessions = client.knows_voice_sessions
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
+                self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
                 self.router_features = client.router_features
                 self.core_version = client.core_version
 
@@ -1182,6 +1218,51 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def check_voice_name(self, name: str) -> str | None:
+        """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""
+        candidate = voice_account(name.strip().lower())
+        existed = candidate in self._clients
+        try:
+            err = await self.ensure_connected(candidate)
+        finally:
+            if not existed:
+                client = self._clients.pop(candidate, None)
+                if client is not None:
+                    await client.close()
+        return err
+
+    async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+        """Ask the core to forget memories for a voice-introduced ``account``."""
+        acct = account.strip().lower()
+        sender: _CoreClient | None = None
+        if by is not None and (c := self._clients.get(by.strip().lower())) is not None and c._ws is not None and not c._ws.closed:
+            sender = c
+        if sender is None:
+            sender = next((c for c in self._clients.values() if c._ws is not None and not c._ws.closed), None)
+        close_after = False
+        temp_key: str | None = None
+        if sender is None and by is not None:
+            temp_key = by.strip().lower()
+            err = await self.ensure_connected(temp_key)
+            if err is not None:
+                return False, "core_down"
+            sender = self._clients.get(temp_key)
+            close_after = True
+        if sender is None:
+            return False, "core_down"
+        try:
+            result = await sender.forget_voice_account(acct, timeout_s=self._cfg.connect_timeout_s)
+        except (TimeoutError, OSError, aiohttp.ClientError, _CoreConnectionError):
+            result = (False, "core_down")
+        finally:
+            old = self._clients.pop(acct, None)
+            if old is not None:
+                await old.close()
+            if close_after and temp_key is not None and sender is not None:
+                self._clients.pop(temp_key, None)
+                await sender.close()
+        return result
 
     def take_listening_mode(self, identity: str) -> str | None:
         """The listening mode the core asked for on this account's last completed turn, once (None if none)."""

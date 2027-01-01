@@ -272,7 +272,8 @@ class CeilingPicker:
         try:
             store = ProfileStore.load(self._people.profiles)
             self._roles = store.roles
-            self._introduced = {n: v.account for n, v in store.introduced.items()}
+            used = {*self._people.accounts.values(), *self._people.newcomers.values(), self._people.unknown}
+            self._introduced = {n: v.account for n, v in store.introduced.items() if v.account not in used}
             self._had_store = self._read_store = True
             return self._roles, True
         except FileNotFoundError:
@@ -389,7 +390,8 @@ class CallAccountPicker:
             self._store_ok = False
             return self._roles, self._has_call_voices, self._store_ok
         self._roles = store.roles
-        self._introduced = {n: v.account for n, v in store.introduced.items()}
+        used = {*self._people.accounts.values(), *self._people.newcomers.values(), self._people.unknown}
+        self._introduced = {n: v.account for n, v in store.introduced.items() if v.account not in used}
         names = (*self._people.accounts, *self._people.newcomers, *self._introduced)
         self._has_call_voices = any(store.prints_for(n, VoiceChannel.CALL) for n in names)
         self._store_ok = True

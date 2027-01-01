@@ -81,7 +81,7 @@ from household.decisions import (
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
-from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag
+from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag, is_voice_newcomer_account
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, ErrorCategory, TurnCancelled
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
 from household.memory_view import ConnectionHistory, EndpointKey, HistoryTurn, TurnMemoryView, memory_for_turn
@@ -2045,6 +2045,11 @@ class HouseholdBrain:
             log.info("decision router: %s routes %s (all local; none sent to hosted)", local_desc, routes_str)
 
     @property
+    def voice_newcomers_can_manage(self) -> bool:
+        """Whether people introduced by voice may introduce others, change kinds, or remove voices."""
+        return self._cfg.gateway.voice_newcomers_can_manage
+
+    @property
     def router_features(self) -> tuple[str, ...]:
         """Gateway ``hello.ok.features`` flags describing active decision-router capabilities."""
         if self._skill_router is None:
@@ -2628,12 +2633,33 @@ class HouseholdBrain:
         self,
         device: Device,
         conn: Any,
-        msg: m.SpeakerIdentify | m.SpeakerCheck,
+        msg: m.SpeakerIdentify | m.SpeakerCheck | m.SpeakerRemove,
     ) -> None:
-        """Handle gateway ``speaker.identify`` and ``speaker.check`` frames on ``conn``."""
+        """Handle gateway ``speaker.identify``, ``speaker.check``, and ``speaker.remove`` frames on ``conn``."""
         state = self._conn_state(device, conn)
         if state.gateway is None:
             await conn.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
+            return
+        if isinstance(msg, m.SpeakerRemove):
+            if is_voice_newcomer_account(msg.account) is None:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            state.gateway.drop_slot(msg.account)
+            state.identities.pop(msg.account, None)
+            self._clear_zone_override(state, msg.account)
+            for key in [k for k in state.histories if k.slot == msg.account]:
+                state.histories.pop(key, None)
+            if state.delivery_account == msg.account:
+                state.delivery_account = state.delivery_owner = None
+            if state.own_account == msg.account:
+                state.own_account = None
+            if self._zone_registry is None and self._memory_policy is not None and self._log_memory is not None:
+                removed_count = self._memory_policy.clear_person(msg.account)
+                await conn.send_msg(
+                    m.SpeakerRemoved(account=msg.account, removed=True, reason="removed" if removed_count > 0 else "no_memories")
+                )
+            else:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="unsupported_store"))
             return
         if isinstance(msg, m.SpeakerIdentify):
             generation = self._demotions.generation(device.device_id, msg.account)
@@ -2806,7 +2832,9 @@ class HouseholdBrain:
             )
             if slot_view.state == SlotState.IDENTIFIED and not decision.guest:
                 attested_acct = slot_view.account
-                if decision.person is not None:
+                if attested_acct is not None and is_voice_newcomer_account(attested_acct) is not None:
+                    mem_person = PersonId(attested_acct)
+                elif decision.person is not None:
                     mem_person = PersonId(decision.person)
         else:
             guest_hint = guest or device.shared
@@ -2873,6 +2901,8 @@ class HouseholdBrain:
         person = decision.person
         if self._zone_registry is not None:
             agent_user = str(mem_person) if mem_person is not None else (person or "guest")
+        elif mem_person is not None and attested_acct is not None and is_voice_newcomer_account(attested_acct) is not None:
+            agent_user = str(mem_person)
         else:
             agent_user = person or "household"
         no_store = mode == "off_the_record"

@@ -45,7 +45,6 @@ from onmysayso_voice.speakerid.policy import (
     parse_role_word,
     protections_for,
     unclear_pair,
-    voice_account,
     with_article,
 )
 from onmysayso_voice.speakerid.windows import MODEL_RATE
@@ -117,10 +116,22 @@ _AGAIN = re.compile(_BEFORE + r"(?:meet|get to know|introduc|learn|train|start t
 _MY_VOICE = re.compile(_BEFORE + r"(?:re)?(?:learn|train on|practi[sc]e) my voice(?: (?:better|again|here|now|please))*\W*", re.I)
 _I_AM = re.compile(r"(?:.*[,.!?]\s*|\W*(?i:hi|hey|hello)\s+)?(?i:i'm|i’m|i am|this is|it's|it’s|my name is)\s+([A-Z][^\W\d_]+)\W*")
 _NOT_A_NAME = (
-    r"me|us|him|her|them|you|it|this|that|every(?:one|body)|some(?:one|body)|any(?:one|body)|no(?:body|thing)"
-    r"|tomorrow|today|tonight|yesterday|up|down|out|in|over|here|there|again|later|soon|now|early|late|halfway|together"
+    r"me|us|him|her|them|you|it|this|that|these|those|every(?:one|body|thing)|some(?:one|body|thing)|any(?:one|body|thing)|no(?:one|body|thing)|others?|both|all"
+    r"|tomorrow|today|tonight|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|weekend|week|month|year|morning|afternoon|evening|night|noon|midnight"
+    r"|breakfast|lunch|dinner|supper|brunch|coffee|tea|drinks"
+    r"|friends?|folks?|people|guests?|visitors?|neighbors?|neighbours?|family|parents?|kids?|children|team|staff|clients?|customers?|boss|managers?|doctors?|dentists?|teachers?|colleagues?|coworkers?|classmates?|roommates?|strangers?|relatives?|cousins?|uncles?|aunts?|sisters?|brothers?"
+    r"|deadlines?|goals?|targets?|needs?|demands?|requirements?|expectations?|standards?|criteria|quotas?|budgets?|schedules?|plans?|conditions?|terms?|rules?|regulations?|obligations?|commitments?|challenges?|expenses?|costs?|bills?|payments?|specifications?|payroll|traffic|resistance"
+    r"|up|down|out|in|over|here|there|again|later|soon|now|early|late|halfway|together|away|back|online|offline|personally"
 )
-_STRANGER = re.compile(rf"(?i:{_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO}(?!(?:{_NOT_A_NAME})\b)([A-Za-z][^\W\d_]+)\W*)")
+_STRANGER_BEFORE = (
+    r"\W*(?:(?:hi|hey|hello|ok|okay|so|now|and|please|librarian)\W+)*"
+    r"(?:(?:i|we)(?:'d|’d| would) like (?:you )?to |(?:i|we) want (?:you )?to |let me )?(?:please )?"
+)
+_STRANGER = re.compile(
+    rf"(?i:{_STRANGER_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO})"
+    rf"(?!(?i:(?:{_NOT_A_NAME})\b))([A-Za-z][^\W\d_]+)[.!]?\s*"
+)
 _STATUS_ASK = re.compile(
     r"\W*(?:(?:are|have|did) you (?:done|finished|learn(?:ed|ing)?) (?:with |learning )?|"
     r"(?:is|how(?:'s|’s| is)) )(?:my|(?P<name>[A-Za-z]+)(?:['’]s)?) voice(?: (?:done|finished|ready|learned|yet|going|coming along))*\W*", re.I)
@@ -346,6 +357,7 @@ class Introductions:
                  max_new_per_day: int = DEFAULT_MAX_NEW_PER_DAY,
                  allow_new_names: bool = True,
                  reserved_names: Collection[str] = (),
+                 voice_newcomers_can_manage: bool | Callable[[], bool] | None = None,
                  today: Callable[[], str] = lambda: datetime.date.today().isoformat(),
                  wall_clock: Callable[[], float] = time.time,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -368,6 +380,7 @@ class Introductions:
         self._max_new_per_day = int(max_new_per_day)
         self._allow_new_names = bool(allow_new_names)
         self._reserved_names = frozenset(r.strip().lower() for r in reserved_names if r.strip())
+        self._newcomers_manage_override = voice_newcomers_can_manage
         self._today = today
         self._wall_clock = wall_clock
         self._meeting: _Meeting | None = None
@@ -1057,7 +1070,7 @@ class Introductions:
                 if taken == asker and self._clock() - self._touched <= CONFIRM_S:
                     if not text.rstrip().endswith("?") and re.fullmatch(_OPEN + rf"(?:{_DELETE.format(name=re.escape(name))})" + _END, text, re.I):
                         if self._voices.certain:
-                            return self._forget(name)
+                            return await self._forget_with_memory(name, asker_account=self._account_for_name(asker))
                         self._forgetting = name, asker
                         return f"I need to hear a little more to be sure it's you. Please say: yes, delete {name.title()}'s voice."
                     if _KEEP.fullmatch(text) or answered(text) is False:
@@ -1142,6 +1155,8 @@ class Introductions:
             if name in self._voices.store.roles and re.fullmatch(rf"\W*(please\s+)?forget\s+(about\s+)?{re.escape(name)}(['’]s voice)?\W*", text, re.I):
                 if voice is None and self._adult(taken):
                     return f"I need to hear a little more to be sure it's you. Please say: please forget about {name.title()}'s voice."
+                if self._introduced_adult_blocked(voice):
+                    return self._newcomer_manage_refusal()
                 if voice is None or not self._adult(voice):
                     return "Only an adult whose voice I know can ask me that."
                 self._forgetting = name, voice
@@ -1174,11 +1189,16 @@ class Introductions:
                 return None
             if self._adult(taken) and not self._voices.certain:
                 return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {new_name.title()}."
+            if self._introduced_adult_blocked(voice):
+                return self._newcomer_manage_refusal()
             if not self._adult(voice):
                 return (f"I'd love to meet {new_name.title()}, but I didn't recognize your voice, and an adult I know has to introduce people. "
                         "Tell me who you are first, or say that again.")
             assert voice is not None
-            if not new_name.isalpha() or len(new_name) < 2 or new_name.startswith("voice"):
+            if not (new_name.isascii() and new_name.isalpha()) or len(new_name) < 2 or len(new_name) > 40 or new_name.startswith("voice"):
+                if new_name.isalpha() and not new_name.isascii():
+                    return (f"I can't use {new_name.title()} yet because names here can only use the letters A to Z without accents. "
+                            "Please pick a name without accents, or add them on the admin page.")
                 return f"I can't use {new_name.title()} as a name here. Please pick a different first name."
             if (collision := self._name_collision(new_name)) is not None:
                 return collision
@@ -1189,22 +1209,42 @@ class Introductions:
                 noun = "person" if self._max_new_per_day == 1 else "people"
                 return (f"I've already added the limit of {self._max_new_per_day} new {noun} by voice today. "
                         f"You can add {new_name.title()} on the admin page, or try again tomorrow.")
+            if (core_refusal := await self._check_new_name_with_core(new_name)) is not None:
+                return core_refusal
             intro_mark = await asyncio.to_thread(self._embed, x) if len(x) >= MODEL_RATE else None
             log.info("introduction started for new name")
             return self._meet([new_name], voice, is_new_name=True, introducer_mark=intro_mark)
         if self._adult(taken) and not self._voices.certain:  # it ends with a voice being saved
             return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {' and '.join(n.title() for n in names)}."
+        if self._introduced_adult_blocked(voice):
+            return self._newcomer_manage_refusal()
         if not self._adult(voice):
             return (f"I'd love to meet {names[0].title()}, but I didn't recognize your voice, and an adult I know has to introduce people. "
                     "Tell me who you are first, or say that again.")
+        if conflict := next((n for n in names if n in self._newcomers and n in self._voices.store.introduced), None):
+            return (f"{conflict.title()} was already introduced by voice elsewhere, so I won't link that voice to the "
+                    f"{conflict.title()} in my settings. Forget {conflict.title()} first, or change it on the admin page.")
         assert voice is not None
         log.info("introduction started (%d to meet)", len(names))
         intro_mark = await asyncio.to_thread(self._embed, x) if len(x) >= MODEL_RATE else None
         return self._meet(names, voice, introducer_mark=intro_mark)
 
+    async def _check_new_name_with_core(self, name: str) -> str | None:
+        checker = getattr(self._brain, "check_voice_name", None)
+        if not callable(checker):
+            return None
+        res = checker(name)
+        status = await res if inspect.isawaitable(res) else res
+        if status is None:
+            return None
+        title = name.title()
+        if status == "not_identified":
+            return (f"I can't add {title} because the core can't use that name "
+                    f"(it may already exist there, or adding new people by voice is off). You can add {title} on the admin page.")
+        return f"I can't check with the core right now whether I can add {title}, so I didn't start. Please try again in a moment."
+
     def _name_collision(self, name: str) -> str | None:
         """Refuse or ask again if ``name`` collides with or is too similar to an existing person, device, or account."""
-        acct = voice_account(name)
         existing_accounts = {
             a.lower()
             for a in (
@@ -1214,7 +1254,12 @@ class Introductions:
                 *(v.account for v in self._voices.store.introduced.values()),
             )
         }
-        if acct in existing_accounts or name in existing_accounts or name in self._reserved_names:
+        prefix = f"voice-{name}"
+        if (
+            name in existing_accounts
+            or name in self._reserved_names
+            or any(a == prefix or a.startswith(f"{prefix}-") for a in existing_accounts)
+        ):
             return f"I already have a person, device or account called {name.title()}. Please pick a different name."
         known_people = {
             *self._accounts,
@@ -1241,8 +1286,25 @@ class Introductions:
         questions = CHILD_QUESTIONS if protections_for(self._meeting_role(m)).simple_questions else QUESTIONS
         return questions[m.turns % len(questions)]
 
+    def _voice_newcomers_can_manage(self) -> bool:
+        if self._newcomers_manage_override is not None:
+            return bool(self._newcomers_manage_override() if callable(self._newcomers_manage_override) else self._newcomers_manage_override)
+        return bool(getattr(self._brain, "voice_newcomers_can_manage", False))
+
+    def _introduced_adult_blocked(self, voice: str | None) -> bool:
+        if voice is None or voice in self._children or voice not in self._voices.store.introduced:
+            return False
+        role = self._voices.store.roles.get(voice)
+        return role is not None and protections_for(role).can_introduce and not self._voice_newcomers_can_manage()
+
+    @staticmethod
+    def _newcomer_manage_refusal() -> str:
+        return "People introduced by voice can't introduce others, change anybody's kind or forget voices until that is allowed on the admin page."
+
     def _adult(self, voice: str | None) -> bool:
         if voice is None or voice in self._children:
+            return False
+        if voice in self._voices.store.introduced and not self._voice_newcomers_can_manage():
             return False
         role = self._voices.store.roles.get(voice)
         return role is not None and protections_for(role).can_introduce
@@ -1368,6 +1430,8 @@ class Introductions:
                         f"use the admin page, or have another adult I recognize from this sentence confirm once.")
         if voice == target:
             return "You can't change your own kind by voice. Use the admin page, or have another adult I recognize from this sentence confirm once."
+        if self._introduced_adult_blocked(voice):
+            return self._newcomer_manage_refusal()
         if self._adult(voice) and self._voices.certain and self.known_by.how == "voice":
             assert voice is not None
             self._changing_kind = (target, new_role, voice, self._clock())
@@ -1675,6 +1739,9 @@ class Introductions:
     async def _save_meeting(self, m: _Meeting, *, confirmed_same_person: bool = False,
                             confirmed_introducer: bool = False) -> str:
         name = m.name.title()
+        if m.is_new_name and (core_refusal := await self._check_new_name_with_core(m.name)) is not None:
+            self._outcomes[m.name] = f"No, I couldn't save {name}'s voice because the core can't use that name."
+            return self._next(m, f"I didn't save {name}'s voice. {core_refusal}")
         if (pending := self._in_flight_learn.get(m.name)) is not None and pending.task is not None and not pending.task.done():
             return f"I'm still finishing saving {name}'s voice. Ask me in a moment if I know your voice."
         cancel = threading.Event()
@@ -1911,6 +1978,29 @@ class Introductions:
         self._saved_during_turn = True
         self._voices.refresh()
         return None
+
+    async def _forget_with_memory(self, name: str, *, asker_account: str | None = None) -> str:
+        meta = self._voices.store.introduced.get(name)
+        base = self._forget(name)
+        if meta is None:
+            return base
+        title = name.title()
+        forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
+        if not callable(forgetter):
+            return f"{base} What I remembered from {title} stays until it is removed on the core."
+        try:
+            res: Any = forgetter(meta.account, by=asker_account)
+            removed, reason = await res if inspect.isawaitable(res) else res
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not ask core to forget memories for %s: %s", name, type(e).__name__)
+            return f"{base} I couldn't reach the core to remove what I remembered from {title}, so those memories may still stay there."
+        if removed:
+            if reason == "no_memories":
+                return f"{base} I had no saved memories for {title}."
+            return f"{base} I also removed what I remembered from {title}."
+        if reason == "unsupported_store":
+            return f"{base} What I remembered from {title} stays until it is removed on the core, because this memory store cannot safely clear it all."
+        return f"{base} What I remembered from {title} may still stay on the core."
 
     def _forget(self, name: str) -> str:
         with changing(self._profiles) as store:
