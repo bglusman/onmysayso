@@ -88,13 +88,6 @@ _DYNAMIC_CALLS = frozenset({"eval", "exec", "globals", "locals", "vars", "getatt
 _XUNIT_MODULE_HOOKS = frozenset({"setup_module", "teardown_module", "setup_function", "teardown_function"})
 _XUNIT_CLASS_HOOKS = frozenset({"setup_class", "teardown_class", "setup_method", "teardown_method"})
 _GLOB_CHARS = frozenset("*?[]")
-# Substrings matching skip reasons from tests that genuinely cannot run in this job (no Playwright/browser, no --server-cmd).
-_JOB_UNAVAILABLE_SKIP_REASONS: tuple[str, ...] = (
-    "playwright is not installed",
-    "uv run playwright install",
-    "--server-cmd",
-    "conformance_server_cmd",
-)
 
 _PLUGIN_SOURCE = r'''
 import json
@@ -518,11 +511,6 @@ def match_exception(target: str, exceptions: Sequence[ExceptionEntry]) -> Except
         if target == pat or base == pat or file_part == pat:
             return entry
     return None
-
-
-def _is_job_unavailable_skip(reason: str) -> bool:
-    low = reason.lower()
-    return any(tok in low for tok in _JOB_UNAVAILABLE_SKIP_REASONS)
 
 
 # ------------------------------------------------------------------ AST parsing & simple selection
@@ -1161,7 +1149,22 @@ def _conftest_fixture_users(
     return whole, by_file
 
 
-def _collect_all_ids(root: Path) -> tuple[list[str], set[str]]:
+def _source_paths(root: Path) -> tuple[str, ...]:
+    paths: list[Path] = []
+    for pattern in ("libs/*/src", "apps/*/src"):
+        paths.extend(sorted(p for p in root.glob(pattern) if p.is_dir()))
+    core = root / "core-py"
+    if core.is_dir():
+        paths.append(core)
+    return tuple(str(p) for p in paths)
+
+
+def _collect_all_ids(
+    root: Path,
+    *,
+    extra_pythonpath: Sequence[str] = (),
+    allow_failed_files: bool = False,
+) -> tuple[list[str], set[str]]:
     """Collect pytest nodeids for ALL discovered test files under ``root``."""
     all_tests = impacted.discover_tests(root)
     if not all_tests:
@@ -1169,12 +1172,46 @@ def _collect_all_ids(root: Path) -> tuple[list[str], set[str]]:
     errors: list[str] = []
     ids: set[str] = set()
     for suite_name, suite_files in split_suites(all_tests):
-        res = run_once("plain", suite_files, suite=suite_name, seed=0, root=root, collect_only=True)
+        suite_set = set(suite_files)
+        res = run_once(
+            "plain",
+            suite_files,
+            suite=suite_name,
+            seed=0,
+            root=root,
+            collect_only=True,
+            extra_pythonpath=extra_pythonpath,
+        )
         if res.returncode not in (0, 5):
+            failed_files = {nodeid_file(n) for n in res.failed}
+            if allow_failed_files and failed_files and failed_files <= suite_set:
+                print(
+                    f"flaky: warning: base collection failed for {', '.join(sorted(failed_files))}; "
+                    "treating all their head ids as new",
+                    file=sys.stderr,
+                )
+                ids.update(nid for nid in res.collected_nodeids if nodeid_file(nid) not in failed_files)
+                continue
             errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
             continue
         ids.update(res.collected_nodeids)
     return errors, ids
+
+
+def _inherited_subclasses(owner: str, method: str, mod: _ParsedModule) -> set[str]:
+    rev: dict[str, set[str]] = defaultdict(set)
+    for cls, bases in mod.class_bases.items():
+        for b in bases:
+            rev[b].add(cls)
+    found: set[str] = set()
+    q = deque(rev.get(owner, ()))
+    while q:
+        sub = q.popleft()
+        if sub in found or f"{sub}::{method}" in mod.tests:
+            continue
+        found.add(sub)
+        q.extend(rev.get(sub, ()))
+    return found
 
 
 def _dedup_direct_selectors(selectors: set[str]) -> tuple[str, ...]:
@@ -1214,18 +1251,22 @@ def select_changed_tests(
     errors: list[str] = list(head_errors)
     added_ids: set[str] = set()
     base_ids: set[str] = set()
-    base_collect_failed = False
     if not head_errors:
         with _base_worktree(ref, root) as base_wt:
-            base_errors, base_ids = _collect_all_ids(base_wt)
+            base_errors, base_ids = _collect_all_ids(
+                base_wt, extra_pythonpath=_source_paths(base_wt), allow_failed_files=True
+            )
         if base_errors:
-            base_collect_failed = True
-            for err in base_errors:
-                print(f"flaky: warning: base {err}; falling back to changed-file collection for base", file=sys.stderr)
+            errors.extend(f"base {err}" for err in base_errors)
         else:
             added_ids = head_ids - base_ids
 
+    head_ids_by_file: dict[str, list[str]] = defaultdict(list)
+    for nid in head_ids:
+        head_ids_by_file[nodeid_file(nid)].append(nid)
+
     direct: set[str] = set(added_ids)
+    uncollected_methods: list[tuple[str, str, str]] = []
     indirect_dist: dict[str, int] = {}
     indirect_test_files: set[str] = set()
     indirect_graph_changed: list[str] = []
@@ -1267,9 +1308,7 @@ def select_changed_tests(
             new_src = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if old_src is None:
                 # Brand-new test file: added_ids covers it when base collection succeeded.
-                if base_collect_failed and not head_errors:
-                    direct.update(nid for nid in head_ids if nodeid_file(nid) == rel)
-                elif head_errors:
+                if head_errors:
                     direct.add(rel)
                 new_mod = _parse_module_simple(new_src)
                 if new_mod is not None and new_mod.non_tests:
@@ -1278,14 +1317,15 @@ def select_changed_tests(
                 continue
             d_qids, i_qids, i_whole, nt_changed = _diff_test_file(old_src, new_src)
             for qid in d_qids:
-                direct.add(f"{rel}::{qid}")
-            if base_collect_failed and not head_errors:
-                with _base_worktree(ref, root) as base_wt:
-                    res_b = run_once("plain", [rel], suite="core" if rel.startswith("core-py/") else "root", seed=0, root=base_wt, collect_only=True)
-                if res_b.returncode in (0, 5):
-                    b_set = set(res_b.collected_nodeids)
-                    h_set = {nid for nid in head_ids if nodeid_file(nid) == rel}
-                    direct.update(h_set - b_set)
+                sel = f"{rel}::{qid}"
+                if head_errors or "::" not in qid or any(selector_matches_nodeid(sel, nid) for nid in head_ids_by_file.get(rel, ())):
+                    direct.add(sel)
+                else:
+                    owner, method = qid.rsplit("::", 1)
+                    uncollected_methods.append((rel, owner, method))
+                    indirect_test_files.add(rel)
+                    if rel not in indirect_graph_changed:
+                        indirect_graph_changed.append(rel)
             if i_whole:
                 record_indirect(rel, 0)
             else:
@@ -1293,19 +1333,54 @@ def select_changed_tests(
                     record_indirect(f"{rel}::{qid}", 0)
             if nt_changed:
                 indirect_test_files.add(rel)
-                indirect_graph_changed.append(rel)
+                if rel not in indirect_graph_changed:
+                    indirect_graph_changed.append(rel)
             continue
 
         # Production .py files, README*, and pyproject.toml select nothing in the indirect bucket.
         if _is_test_helper_py(rel, root) or _is_indirect_data_file(rel):
             indirect_graph_changed.append(rel)
 
+    imp_files: list[str] = []
     if indirect_graph_changed:
         imp_plan = impacted.plan(indirect_graph_changed, root=root, budget=1e12, base=ref)
         for t, d, _s in imp_plan.impacted:
+            imp_files.append(t)
             if t in indirect_test_files:
                 continue  # same-file users already handled above at distance 0
             record_indirect(t, max(1, d))
+
+    if uncollected_methods:
+        def _get_mod(fp: str) -> _ParsedModule | None:
+            if fp not in parsed_cache:
+                path = root / fp
+                parsed_cache[fp] = _parse_module_simple(path.read_text(encoding="utf-8", errors="ignore")) if path.is_file() else None
+            return parsed_cache[fp]
+
+        for rel, owner, method in uncollected_methods:
+            candidates = sorted({rel, *imp_files})
+            owners = {owner}
+            seen_subs: set[str] = set()
+            changed_owners = True
+            while changed_owners:
+                changed_owners = False
+                for fp in candidates:
+                    mod = _get_mod(fp)
+                    if mod is None:
+                        continue
+                    for cur_owner in list(owners):
+                        for sub in _inherited_subclasses(cur_owner, method, mod):
+                            key = f"{fp}::{sub}"
+                            if key in seen_subs:
+                                continue
+                            seen_subs.add(key)
+                            sel = f"{key}::{method}"
+                            if any(selector_matches_nodeid(sel, nid) for nid in head_ids_by_file.get(fp, ())):
+                                direct.add(sel)
+                            sub_name = sub.rsplit("::", 1)[-1]
+                            if sub_name not in owners:
+                                owners.add(sub_name)
+                                changed_owners = True
 
     # If head collection failed on a changed test file, keep it in direct so build_plan reports the failure.
     if head_errors:
@@ -1465,6 +1540,7 @@ def run_once(
     timeout: float | None = None,
     pytest_args: Sequence[str] = ("-q",),
     collect_only: bool = False,
+    extra_pythonpath: Sequence[str] = (),
 ) -> RunResult:
     """Execute one pytest invocation for ``targets`` under the requested ``kind``."""
     target_tuple = tuple(targets)
@@ -1501,7 +1577,10 @@ def run_once(
             env["FLAKY_STALL_DELAY_MIN_MS"] = str(STALL_DELAY_MS[0])
             env["FLAKY_STALL_DELAY_MAX_MS"] = str(STALL_DELAY_MS[1])
             env["FLAKY_STALL_MAX_TOTAL_S"] = str(STALL_MAX_TOTAL_S)
-        env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(tmp_path)
+        py_paths = [str(tmp_path), *extra_pythonpath]
+        if env.get("PYTHONPATH"):
+            py_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
         if kind == "env":
             if not hashseed or not tz:
                 def_hs, def_tz = choose_env(seed, env)
@@ -1750,7 +1829,7 @@ def _measure_first_round(
     root: Path,
     timeout: float,
 ) -> tuple[dict[str, float], list[str]]:
-    """Run one plain round for tests without timing entries and return ``(durations, errors)``."""
+    """Run one plain round for tests to size shards and return ``(durations, errors)``."""
     measured: dict[str, float] = {}
     errors: list[str] = []
     by_suite_file: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -1911,8 +1990,8 @@ def build_plan(
         )
     elif target_seconds is not None and target_seconds > 0:
         unmeasured = [
-            nid for nid in [*direct_list, *sampled_list]
-            if nodeid_file(nid) not in timings or nid in added_nodeids
+            *direct_list,
+            *(nid for nid in sampled_list if nodeid_file(nid) not in timings or nid in added_nodeids),
         ]
         if unmeasured:
             probe_timeout = max(DEFAULT_BUDGET, float(target_seconds))
@@ -2135,16 +2214,14 @@ def classify_results(
 
         marker_reason = marker_skipped.get(nid)
         raw_reason = skip_reasons.get(nid, "")
-        unavailable = bool(raw_reason and _is_job_unavailable_skip(raw_reason))
         non_pass = set(states) - {"passed", "xpassed"}
         if (
-            (marker_reason or unavailable)
-            and "failed" not in states
+            "failed" not in states
             and non_pass
             and non_pass <= {"skipped", "xfailed"}
             and normal_out in ("skipped", "xfailed")
         ):
-            not_proven_here.append({"target": nid, "reason": marker_reason or raw_reason, "outcomes": states})
+            not_proven_here.append({"target": nid, "reason": marker_reason or raw_reason or "skipped in ordinary run", "outcomes": states})
             continue
 
         detail = f"{total_passed}/{min_rounds} passing round(s)"

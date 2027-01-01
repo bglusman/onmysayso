@@ -370,7 +370,7 @@ def test_collection_error_and_nothing_collected_fail(tmp_path: Path, capsys: pyt
     assert "nothing collected" in out2
 
 
-def test_skipped_everywhere_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_skipped_in_ordinary_run_is_not_proven_here(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _init_repo(tmp_path)
     skip_file = _write(tmp_path, "tests/test_skip.py", "import pytest\ndef test_always_skipped():\n    pytest.skip('nope')\n")
     rc = flaky.run_flaky(
@@ -382,9 +382,9 @@ def test_skipped_everywhere_fails(tmp_path: Path, capsys: pytest.CaptureFixture[
         base_seed=1,
     )
     out = capsys.readouterr().out
-    assert rc == 1
-    assert "not proven steady" in out
-    assert "skipped" in out
+    assert rc == 0, out
+    assert "not proven here" in out
+    assert "test_always_skipped" in out
 
 
 def test_fewer_rounds_than_cycle_fails_even_if_min_rounds_lowered(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1529,6 +1529,20 @@ def test_slow_new_test_without_timing_is_measured_and_sharded(tmp_path: Path) ->
     assert plan2["measured_seconds"]["tests/test_slow_new.py::test_heavy"] >= 3.0
     assert plan2["parts"] == 2
 
+    # Same for an existing (not newly added) direct test in an already-timed file.
+    plan3, errors3 = flaky.build_plan(
+        ["tests/test_slow_new.py::test_heavy"],
+        root=tmp_path,
+        timings_map={"tests/test_slow_new.py": 0.1},
+        added_nodeids=frozenset(),
+        target_seconds=10.0,
+        min_rounds=2,
+        base_seed=1,
+    )
+    assert errors3 == []
+    assert plan3["measured_seconds"]["tests/test_slow_new.py::test_heavy"] >= 3.0
+    assert plan3["parts"] == 2
+
 
 def test_gate_only_skip_fails_and_unavailable_env_skip_is_not_proven_here(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1591,3 +1605,150 @@ def test_real():
     assert "proven 1 test(s)" in out4
     assert "2 not proven here" in out4
     assert "test_no_playwright" in out4 and "test_needs_server" in out4
+
+
+def test_base_collection_uses_base_libraries_and_fails_loudly_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1: base collection puts base worktree libs on PYTHONPATH; unrecoverable base error fails the plan."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "libs/demo/src/demo/__init__.py", "")
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2]\n")
+    _write(tmp_path, "libs/demo/src/demo/api.py", "OLD = 1\n")
+    _write(
+        tmp_path,
+        "tests/test_lib_list.py",
+        "import pytest\nfrom demo.lists import ITEMS\n\n@pytest.mark.parametrize('x', ITEMS)\ndef test_item(x):\n    assert x > 0\n",
+    )
+    _write(
+        tmp_path,
+        "tests/test_api.py",
+        "from demo.api import OLD\n\ndef test_api():\n    assert OLD == 1\n",
+    )
+    base = _commit_all(tmp_path, "test: base lib")
+
+    # Simulate editable .pth pointing at HEAD's libs/demo/src.
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "libs" / "demo" / "src"))
+
+    # Add a parametrize case in the library list AND rename OLD -> NEW in HEAD.
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2, 3]\n")
+    _write(tmp_path, "libs/demo/src/demo/api.py", "NEW = 1\n")
+    _write(
+        tmp_path,
+        "tests/test_api.py",
+        "from demo.api import NEW\n\ndef test_api():\n    assert NEW == 1\n",
+    )
+
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.errors == ()
+    assert "tests/test_lib_list.py::test_item[3]" in sel.direct
+    assert "tests/test_lib_list.py::test_item[1]" not in sel.direct
+    assert "tests/test_api.py::test_api" in sel.direct
+
+    # If a single base file fails collection, treat all its head ids as new and keep diffing healthy files.
+    _write(tmp_path, "tests/test_broken_base.py", "def test_bad(\n")
+    broken_base = _commit_all(tmp_path, "test: broken base")
+    _write(tmp_path, "tests/test_broken_base.py", "def test_fixed():\n    assert True\n")
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2, 3, 4]\n")
+
+    sel_broken = flaky.select_changed_tests(base=broken_base, root=tmp_path)
+    assert sel_broken.errors == ()
+    assert "tests/test_broken_base.py::test_fixed" in sel_broken.direct
+    assert "tests/test_lib_list.py::test_item[4]" in sel_broken.direct
+
+    # If base collection fails suite-wide (e.g. broken conftest.py), fail the plan with a clear message.
+    _write(tmp_path, "tests/conftest.py", "from missing_conftest_dep import nope\n")
+    broken_cf_base = _commit_all(tmp_path, "test: broken conftest base")
+    _write(tmp_path, "tests/conftest.py", "")
+    _write(tmp_path, "libs/demo/src/demo/lists.py", "ITEMS = [1, 2, 3, 4, 5]\n")
+
+    sel_cf = flaky.select_changed_tests(base=broken_cf_base, root=tmp_path)
+    assert any("base collection failed" in e for e in sel_cf.errors)
+    _plan, plan_errs = flaky.build_plan(
+        sel_cf.direct,
+        root=tmp_path,
+        head_nodeids=sel_cf.head_nodeids,
+        added_nodeids=sel_cf.added_nodeids,
+        initial_errors=sel_cf.errors,
+    )
+    assert any("base collection failed" in e for e in plan_errs)
+
+
+def test_uncollected_and_inherited_class_methods_in_plan(tmp_path: Path) -> None:
+    """Fix 3: uncollected class methods do not fail the plan; inherited methods select collected subclass ids."""
+    _init_repo(tmp_path)
+    helper_src = """class Helper:
+    def test_not_collected(self):
+        assert True
+
+def test_unrelated():
+    assert True
+"""
+    same_base_src = """class SharedBase:
+    def test_shared(self):
+        assert True
+
+class TestSubA(SharedBase):
+    pass
+
+class TestSubB(SharedBase):
+    def test_shared(self):
+        assert 2 == 2
+
+class TestDisabledBase:
+    __test__ = False
+
+    def test_from_disabled(self):
+        assert True
+
+class TestSubDisabled(TestDisabledBase):
+    __test__ = True
+
+def test_other():
+    assert 3 == 3
+"""
+    cross_base_src = """class CrossBase:
+    def test_cross(self):
+        assert True
+"""
+    cross_sub_src = """from test_cross_base import CrossBase
+
+class TestCrossChild(CrossBase):
+    pass
+"""
+    _write(tmp_path, "tests/test_helper_cls.py", helper_src)
+    _write(tmp_path, "tests/test_same_base.py", same_base_src)
+    _write(tmp_path, "tests/test_cross_base.py", cross_base_src)
+    _write(tmp_path, "tests/test_cross_sub.py", cross_sub_src)
+    base = _commit_all(tmp_path, "test: class methods")
+
+    _write(tmp_path, "tests/test_helper_cls.py", helper_src.replace("assert True", "assert 1 == 1", 1))
+    _write(
+        tmp_path,
+        "tests/test_same_base.py",
+        same_base_src.replace("assert True", "assert 1 == 1"),
+    )
+    _write(tmp_path, "tests/test_cross_base.py", cross_base_src.replace("assert True", "assert 1 == 1"))
+
+    sel = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sel.errors == ()
+    assert list(sel.direct) == [
+        "tests/test_cross_sub.py::TestCrossChild::test_cross",
+        "tests/test_same_base.py::TestSubA::test_shared",
+        "tests/test_same_base.py::TestSubDisabled::test_from_disabled",
+    ]
+    plan, errs = flaky.build_plan(
+        sel.direct,
+        indirect_targets=sel.indirect,
+        root=tmp_path,
+        head_nodeids=sel.head_nodeids,
+        added_nodeids=sel.added_nodeids,
+        min_rounds=len(flaky.RUN_CYCLE),
+        base_seed=1,
+    )
+    assert errs == []
+    assert plan["direct_nodeids"] == [
+        "tests/test_cross_sub.py::TestCrossChild::test_cross",
+        "tests/test_same_base.py::TestSubA::test_shared",
+        "tests/test_same_base.py::TestSubDisabled::test_from_disabled",
+    ]
