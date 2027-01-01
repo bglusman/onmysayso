@@ -25,6 +25,7 @@ from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import async_read_event, async_write_event
 
 from livekit_agent.config import CoreConfig
+from livekit_agent import room_agent  # noqa: F401 - loaded with the file: the libraries behind it set loggers and warning filters
 from livekit_agent.lk_transport import CallStream, LiveKitTransport
 
 RINA = "@alice:example.org"  # the adult of the made-up core
