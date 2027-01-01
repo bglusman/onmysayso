@@ -64,7 +64,10 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
     "devices.*.attested_accounts.*": frozenset({"person", "ceiling", "caps"}),
     "places.*": frozenset({"ha", "media", "weather", "timezone", "until"}),
     "places.*.ha": frozenset({"url", "token", "token_env", "dry_run", "via_curl", "home_tool", "home_refresh_s"}),
-    "gateway": frozenset({"attested_adult_caps", "demote_below", "demote_after_consecutive", "demote_hard_below", "identify_min_score"}),
+    "gateway": frozenset({
+        "attested_adult_caps", "demote_below", "demote_after_consecutive", "demote_hard_below", "identify_min_score",
+        "allow_voice_newcomers", "voice_newcomer_default_kind", "voice_newcomers_can_manage",
+    }),
     "memory": frozenset({"zones_path", "people_path", "allow_honcho"}),
     "announce": frozenset({"mode", "notify", "tts_engine", "media_player", "when_busy", "media_interrupt", "late_after_s", "room_aliases"}),
     "programs": frozenset({"max_runtime_s", "max_tool_calls", "max_sleep_s", "max_instructions", "foreground_s", "background_s", "background_per_person"}),

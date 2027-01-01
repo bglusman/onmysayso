@@ -21,6 +21,7 @@ speech = [
 dev = [
     "pyright[nodejs]==1.1.414",
     "pytest>=8",
+    "pytest-xdist>=3.9.0",
     "pyyaml>=6",
     "ruff>=0.17.6",
 ]
@@ -40,6 +41,7 @@ pythonpath = ["."]
 addopts = "--import-mode=importlib"
 markers = [
     "scorecard(kind, followup, person): classify a scene test for evals/scorecard.",
+    "serial(reason): test cannot share a machine with other pytest workers; runs alone with a required reason.",
 ]
 
 # The type gate (checks/typecheck.py, run by scripts/check). Every path is relative and written out: pyright matches

@@ -21,8 +21,10 @@ from household_admin.words import CAPS, SENSITIVE, satellite_name
 _RIGHT = thing({"right": STR, "words": STR, "note": STR, "allowed": flag(), "answer": choice("yes", "no", "depends", what="what the core answers; depends: your script decides by the moment"), "setting": flag("what is set here; a script may say otherwise"), "sensitive": flag(), "possible": flag(), "where": listing(STR)})
 _PERSON = thing({
     "name": STR, "role": STR, "roles": listing(STR), "where": listing(thing({"satellite": STR, "name": STR, "role": STR})), "rights": listing(_RIGHT),
-    "style": STR, "ask_first": flag(), "remember": flag(), "words": listing(STR), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR)})
+    "style": STR, "ask_first": flag(), "remember": flag(), "words": listing(STR), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
+    "voice_introduced": flag()})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
+_PENDING_CLEAR = thing({"satellite": STR, "account": STR, "reason": STR, "says": STR})
 
 # One sentence for each kind of thing people ask for: what it needs, and what happens when the answer is no.
 ASKS: tuple[tuple[str, str, str, str], ...] = (  # sentence, skill it belongs to ("" = plain talk), right, the answer when it may
@@ -40,11 +42,15 @@ _TOOL = {"home": "home_assistant", "music": "media", "timers": "set_timer", "mem
 def _voices(ctx: Context) -> dict[str, list[dict[str, str]]]:
     """Person -> the voices saved for them, by satellite."""
     draft, found = ctx.ws.current().draft, dict[str, list[dict[str, str]]]()
+    intro = ctx.live.introduced_voices()
     for device_id, names in ctx.live.voices().items():
         people = tomllib.loads(draft.satellites.get(device_id, "")).get("people", {})
         accounts = {**people.get("accounts", {}), **people.get("newcomers", {})}
         who = next((d.get("attested_accounts") or {} for d in draft.household.get("devices", []) if d.get("device_id") == device_id), {})
+        introduced_here = intro.get(device_id, {})
         for voice in names:
+            if voice in introduced_here:
+                continue
             person = str((who.get(accounts.get(voice, "")) or {}).get("person", ""))
             found.setdefault(person, []).append({"satellite": device_id, "voice": voice})
     return found
@@ -53,22 +59,26 @@ def _voices(ctx: Context) -> dict[str, list[dict[str, str]]]:
 def _close_to(ctx: Context) -> dict[str, list[str]]:
     """Person -> sorted names of people whose voice sounds close to theirs on any satellite."""
     draft, found = ctx.ws.current().draft, dict[str, set[str]]()
+    intro = ctx.live.introduced_voices()
     for device_id, pairs in ctx.live.close_voices().items():
         people = tomllib.loads(draft.satellites.get(device_id, "")).get("people", {})
         accounts = {**people.get("accounts", {}), **people.get("newcomers", {})}
         who = next((d.get("attested_accounts") or {} for d in draft.household.get("devices", []) if d.get("device_id") == device_id), {})
+        introduced_here = intro.get(device_id, {})
         for voice, others in pairs.items():
+            if voice in introduced_here:
+                continue
             person = str((who.get(accounts.get(voice, "")) or {}).get("person", ""))
             if not person:
                 continue
             for other in others:
-                other_person = str((who.get(accounts.get(other, "")) or {}).get("person", "")) or other
+                other_person = other.title() if other in introduced_here else (str((who.get(accounts.get(other, "")) or {}).get("person", "")) or other)
                 found.setdefault(person, set()).add(other_person)
     return {p: sorted(o) for p, o in found.items()}
 
 
 @registry.read("people.list", "Lists the people of the household: what each counts as, may do and prefers, and whose voice is saved.",
-               gives=thing({"people": listing(_PERSON), "unknown": listing(thing({"satellite": STR, "name": STR, "may": STR, "rights": listing(STR), "depends": listing(STR)})), "voices_known": flag(), "own_rule": flag("a script of the household decides who may do what")}))
+               gives=thing({"people": listing(_PERSON), "unknown": listing(thing({"satellite": STR, "name": STR, "may": STR, "rights": listing(STR), "depends": listing(STR)})), "pending_clear": listing(_PENDING_CLEAR), "voices_known": flag(), "own_rule": flag("a script of the household decides who may do what")}))
 def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     cfg, draft = ctx.ws.config(), ctx.ws.current().draft
     by_name: dict[str, list[Speaker]] = {}
@@ -107,14 +117,68 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             "own_devices": [satellite_name(draft.labels, p.device) for p in own], "style": prefs.style if prefs else "", "ask_first": bool(prefs and prefs.ask_first),
             "remember": bool(prefs and prefs.memory) if role == "child" else answer("MEMORY_WRITE") != "no",
             "words": list(prefs.words) if prefs and (ctx.caller.owner or ctx.caller.words) else [],
-            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, [])})
+            "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, []),
+            "voice_introduced": False})
+    intro_by_sat = ctx.live.introduced_voices()
+    intro_people: dict[str, dict[str, Any]] = {}
+    for device_id, entries in intro_by_sat.items():
+        for voice, meta in entries.items():
+            display = voice.title()
+            if display in by_name:
+                continue
+            row = intro_people.setdefault(display, {"role": meta["role"], "roles": [], "where": [], "voices": []})
+            if meta["role"] not in row["roles"]:
+                row["roles"].append(meta["role"])
+            row["where"].append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "role": meta["role"]})
+            row["voices"].append({"satellite": device_id, "voice": voice})
+    for display, info in sorted(intro_people.items()):
+        role = max(info["roles"], key=lambda r: ("unknown", "child", "guest", "teen", "household", "adult").index(r))
+        grant = cfg.gateway.attested_adult_caps
+        setting_caps = caps_for(grant, role) & ~HIGH_HARM
+        # Evaluate effective rights through the core's policy path (including household scripts).
+        # The satellite attests the voice-introduced person's saved role; high-harm rights are never granted.
+        said: dict[str, dict[str, str]] = {}
+        for v_entry in info["voices"]:
+            dev_id = v_entry["satellite"]
+            w_row = next((w for w in info["where"] if w["satellite"] == dev_id), None)
+            stored_role = w_row["role"] if w_row is not None else role
+            dev = next((d for d in cfg.devices if d.device_id == dev_id), None)
+            if dev is not None and dev.gateway and not cfg.gateway.allow_voice_newcomers:
+                said[dev_id] = allowed(cfg, rules, None)
+            elif dev is not None and dev.gateway:
+                eff_caps = caps_for(grant, stored_role) & ~HIGH_HARM
+                sp = Speaker(display, dev_id, stored_role, eff_caps, display.lower(), limit=None, known=True)
+                said[dev_id] = allowed(cfg, rules, sp)
+            else:
+                said[dev_id] = allowed(cfg, rules, None)
+
+        def intro_answer(right: str, said: dict[str, dict[str, str]] = said) -> str:
+            found = {a[right] for a in said.values()}
+            return "yes" if "yes" in found else "depends" if "depends" in found else "no"
+
+        rows.append({
+            "name": display, "role": role, "roles": info["roles"], "where": info["where"],
+            "rights": [{
+                "right": c, "words": w, "note": note, "allowed": intro_answer(c) == "yes",
+                "answer": intro_answer(c), "setting": Cap[c] in setting_caps,
+                "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
+                "where": [w_row["name"] for w_row in info["where"] if said.get(w_row["satellite"], {}).get(c, "no") != "no"],
+            } for c, (w, note) in CAPS.items()],
+            "own_devices": [], "words": [], "style": "", "ask_first": False,
+            "remember": intro_answer("MEMORY_WRITE") != "no", "voice": "saved", "voices": info["voices"],
+            "to_meet": False, "close_to": close_to.get(display, []), "voice_introduced": True,
+        })
     unknown = []
     for s in everybody:
         if s.who == UNKNOWN:
             says = allowed(cfg, rules, s)
             unknown.append({"satellite": s.device, "name": satellite_name(draft.labels, s.device), "may": s.limit or "adult" if s.ceiling != "unknown" else "restricted",
                             "rights": [CAPS[c][0] for c in CAPS if says[c] == "yes"], "depends": [CAPS[c][0] for c in CAPS if says[c] == "depends"]})
-    return {"people": rows, "unknown": unknown, "voices_known": bool(known), "own_rule": has_own_rule(cfg)}
+    pending_clear = [
+        {**item, "satellite": satellite_name(draft.labels, item["satellite"])}
+        for item in ctx.live.pending_clear()
+    ]
+    return {"people": rows, "unknown": unknown, "pending_clear": pending_clear, "voices_known": bool(known), "own_rule": has_own_rule(cfg)}
 
 
 @registry.read("people.compare", "Shows what the same sentence gets from everybody: the answer depends on who asks.",
@@ -269,12 +333,24 @@ def remove(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
 
 @registry.act("people.forget_voice", "Deletes the saved voice of somebody at one satellite.", takes={"satellite": SATELLITE, "voice": text(longest=60)}, needs=("satellite", "voice"),
               gives=thing({"forgotten": STR}), destructive=True, restart=Restart.SATELLITE,
-              asks="Delete this voice?", confirm="It no longer knows this voice there. To bring it back, the person has to be introduced again.")
+              asks="Delete this voice?",
+              confirm="Deletes the saved voice at this satellite right away. Memories, marked moments, alarms, reminders, and open-connection histories on the core stay until the core clears them. For a voice-introduced person, only the account name is kept in the still-to-clear list beside the voice file so the assistant can retry clearing it on the core (forgotten memories are hidden from use, not erased from the memory file).")
 def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     name = say_satellite(ctx.ws.current().draft, args["satellite"])
     ctx.live.forget_voice(args["satellite"], args["voice"])
     ctx.ws.note_change("people.forget_voice", f"Delete a saved voice at {name}", by=ctx.caller.name, restart={"core": False, "satellites": [args["satellite"]]})
     return {"forgotten": args["voice"]}
+
+
+@registry.act("people.set_voice_kind", "Changes the saved role of a voice-introduced person at one satellite.",
+              takes={"satellite": SATELLITE, "voice": text(longest=60), "role": ROLE}, needs=("satellite", "voice", "role"),
+              gives=thing({"voice": STR, "role": STR}), restart=Restart.SATELLITE,
+              asks="Give this person these rights?", confirm="They may then do by voice what that role allows.", asks_if=lambda args: args["role"] != "child")
+def set_voice_kind(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
+    name = say_satellite(ctx.ws.current().draft, args["satellite"])
+    ctx.live.set_voice_kind(args["satellite"], args["voice"], args["role"])
+    ctx.ws.note_change("people.set_voice_kind", f"Change the role of a voice-introduced person at {name}", by=ctx.caller.name, restart={"core": False, "satellites": [args["satellite"]]})
+    return {"voice": args["voice"], "role": args["role"]}
 
 
 __all__ = ["ASKS"]

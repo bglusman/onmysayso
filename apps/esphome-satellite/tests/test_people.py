@@ -1127,3 +1127,17 @@ async def test_between_two_adults_with_restricted_unknown_ceiling_sets_restricte
                            turn_source=lambda: TurnSource.WAKE)
     assert await picker.pick(b"") == SOMEONE
     assert picker.ceiling == Tier.RESTRICTED
+
+
+def test_session_includes_persisted_voice_introduced_speakers_with_stored_roles(tmp_path):
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("robin", Role.TEEN, [np.array([0.0, 1.0])])
+    store.mark_introduced("robin", by="alex", day="2026-12-01", at=1.0, account="voice-robin-aabbccdd")
+    profiles = tmp_path / "voices.npz"
+    store.save(profiles)
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(profiles)})
+    s = Session(cfg, stand_in=FakeDevice(), stt=Stt(), tts=Tts(), brain=Brain(), picker=Picker(ALEX, SOMEONE),
+                vad_factory=EnergyVad, environ={"KEY": "k"})
+    ceilings = {sp.identity: sp.ceiling for sp in s.transport.speakers}
+    assert ceilings["voice-robin-aabbccdd"] is Tier.TEEN

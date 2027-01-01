@@ -4,22 +4,57 @@ from __future__ import annotations
 
 import enum
 import fcntl
+import json
+import logging
 import os
+import secrets
 import tempfile
 import zipfile
 from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 class Role(enum.Enum):
     CHILD = "child"
     TEEN = "teen"
     ADULT = "adult"
+
+
+VOICE_KINDS: tuple[Role, ...] = (Role.ADULT, Role.TEEN, Role.CHILD)
+_VOICE_ACCOUNT_PREFIX = "voice-"
+
+
+def voice_account(name: str, *, suffix: str | None = None) -> str:
+    """Unique account name for a person introduced by voice without a pre-configured account."""
+    tag = secrets.token_hex(4) if suffix is None else suffix
+    return f"{_VOICE_ACCOUNT_PREFIX}{name.lower()}-{tag}"
+
+
+@dataclass(frozen=True)
+class _IntroducedVoice:
+    """Metadata stored alongside a voice that was added aloud without a pre-configured account."""
+
+    account: str
+    day: str  # ISO date YYYY-MM-DD when added
+    by: str  # lowercase voice name of the introducing adult
+    at: float  # unix timestamp when saved
+
+
+@dataclass(frozen=True)
+class _RoleProtections:
+    """What an introduction must do for a person of a given role (derived from ``ROLE_TIER``, no name branches)."""
+
+    consent_by_introducer: bool  # introducer must consent instead of the newcomer
+    confirm_by_introducer: bool  # introducer must confirm once before saving
+    can_introduce: bool  # may introduce, change, or forget voices
+    simple_questions: bool  # uses the shorter/simpler question set
 
 
 class VoiceChannel(enum.StrEnum):
@@ -38,6 +73,43 @@ class Tier(enum.IntEnum):
 
 
 ROLE_TIER = {Role.CHILD: Tier.RESTRICTED, Role.TEEN: Tier.TEEN, Role.ADULT: Tier.ADULT}
+_ROLE_PROTECTIONS: dict[Role, _RoleProtections] = {
+    role: _RoleProtections(
+        consent_by_introducer=ROLE_TIER[role] is Tier.RESTRICTED,
+        confirm_by_introducer=ROLE_TIER[role] is not Tier.RESTRICTED,
+        can_introduce=ROLE_TIER[role] is Tier.ADULT,
+        simple_questions=ROLE_TIER[role] is Tier.RESTRICTED,
+    )
+    for role in VOICE_KINDS
+}
+
+
+def protections_for(role: Role) -> _RoleProtections:
+    """Return the introduction protections for ``role`` (defaults to most restrictive if unexpected)."""
+    return _ROLE_PROTECTIONS.get(
+        role,
+        _RoleProtections(consent_by_introducer=True, confirm_by_introducer=False, can_introduce=False, simple_questions=True),
+    )
+
+
+def parse_role_word(word: str) -> Role | None:
+    """Exact lookup of a spoken role name (no fuzzy matching)."""
+    low = word.strip().lower()
+    return next((r for r in VOICE_KINDS if r.value == low), None)
+
+
+def with_article(word: str) -> str:
+    return f"an {word}" if word[:1].lower() in "aeiou" else f"a {word}"
+
+
+def format_kind_choices(roles: Collection[Role] = VOICE_KINDS, *, joiner: str = "or") -> str:
+    """Human-readable list of roles with articles, e.g. 'an adult, a teen or a child'."""
+    items = [with_article(r.value) for r in roles]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return f"{', '.join(items[:-1])} {joiner} {items[-1]}"
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -198,6 +270,8 @@ class ProfileStore:
     _prints: dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, VoiceChannel]]])  # (mean, from practice, channel), newest last
     _clips: dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]] = field(default_factory=dict[str, list[tuple[np.ndarray, bool, int, VoiceChannel]]])  # (vec, practice, group_id, channel)
     _next_group: int = 0
+    introduced: dict[str, _IntroducedVoice] = field(default_factory=dict[str, _IntroducedVoice])
+    added_counts: dict[str, int] = field(default_factory=dict[str, int])  # ISO date -> count of voice-introduced additions (kept after forget)
 
     def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
                channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
@@ -223,13 +297,47 @@ class ProfileStore:
         kept_clips = [*[c for c in same_clips if not c[1]][-MAX_CLIPS:], *[c for c in same_clips if c[1]][-MAX_PRACTICE_CLIPS:]]
         self._clips[name] = [*other_clips, *kept_clips]
 
+    def mark_introduced(self, name: str, *, by: str, day: str, at: float, account: str | None = None) -> None:
+        """Record that ``name`` was added by voice without a pre-configured account, and count it toward ``day``."""
+        if account is None:
+            existing = {v.account for v in self.introduced.values()}
+            acct = voice_account(name)
+            while acct in existing:
+                acct = voice_account(name)
+        else:
+            acct = account
+        self.introduced[name] = _IntroducedVoice(account=acct, day=day, by=by, at=float(at))
+        self.added_counts[day] = self.added_counts.get(day, 0) + 1
+        # Keep only the latest 7 distinct days with exact per-day counts (never truncated at 64 entries).
+        for old_day in sorted(self.added_counts)[:-7]:
+            self.added_counts.pop(old_day, None)
+
+    def unmark_added(self, day: str) -> None:
+        """Roll back one voice-introduced addition counted on ``day`` (for canceled saves)."""
+        count = self.added_counts.get(day, 0)
+        if count <= 1:
+            self.added_counts.pop(day, None)
+        else:
+            self.added_counts[day] = count - 1
+
+    def added_on(self, day: str) -> int:
+        """How many brand-new names were added by voice on ``day`` (survives restarts and forgetting)."""
+        by_log = self.added_counts.get(day, 0)
+        by_meta = sum(1 for v in self.introduced.values() if v.day == day)
+        return max(by_log, by_meta)
+
     def forget(self, name: str) -> None:
         del self.roles[name], self._prints[name]
         self._clips.pop(name, None)
+        self.introduced.pop(name, None)
 
     def replace(self, name: str, other: ProfileStore) -> None:
         """What ``other`` knows of this voice, in place of what is known here."""
         self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
+        if name in other.introduced:
+            self.introduced[name] = other.introduced[name]
+        else:
+            self.introduced.pop(name, None)
         if name in other._clips:
             remap: dict[int, int] = {}
             new_clips: list[tuple[np.ndarray, bool, int, VoiceChannel]] = []
@@ -363,6 +471,7 @@ class ProfileStore:
         p.parent.mkdir(parents=True, exist_ok=True)
         rows = [(n, c, practice, ch) for n in sorted(self._prints) for c, practice, ch in self._prints[n]]
         clip_rows = [(n, c, practice, gid, ch) for n in sorted(self._clips) for c, practice, gid, ch in self._clips[n]]
+        intro_rows = [(n, self.introduced[n]) for n in sorted(self.introduced) if n in self.roles]
         fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
         try:
             with os.fdopen(fd, "wb") as f:
@@ -374,7 +483,14 @@ class ProfileStore:
                          clip_vecs=np.stack([c for _, c, _, _, _ in clip_rows]) if clip_rows else np.zeros((0, 1)),
                          clip_practice=np.array([x for _, _, x, _, _ in clip_rows], dtype=bool),
                          clip_groups=np.array([g for _, _, _, g, _ in clip_rows], dtype=np.int64),
-                         clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]))
+                         clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]),
+                         intro_names=np.array([n for n, _ in intro_rows], dtype=str),
+                         intro_accounts=np.array([v.account for _, v in intro_rows], dtype=str),
+                         intro_days=np.array([v.day for _, v in intro_rows], dtype=str),
+                         intro_by=np.array([v.by for _, v in intro_rows], dtype=str),
+                         intro_at=np.array([v.at for _, v in intro_rows], dtype=np.float64),
+                         added_count_days=np.array(sorted(self.added_counts), dtype=str),
+                         added_count_vals=np.array([self.added_counts[d] for d in sorted(self.added_counts)], dtype=np.int64))
             os.replace(name, p)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -399,6 +515,18 @@ class ProfileStore:
                             gid = int(g)
                             s._clips.setdefault(str(n), []).append((v, bool(x), gid, VoiceChannel(str(ch))))
                             s._next_group = max(s._next_group, gid + 1)
+                if "intro_names" in z.files:
+                    for n, acct, day, by, at in zip(
+                        z["intro_names"], z["intro_accounts"], z["intro_days"], z["intro_by"], z["intro_at"], strict=True
+                    ):
+                        ns = str(n)
+                        if ns in s.roles:
+                            s.introduced[ns] = _IntroducedVoice(account=str(acct), day=str(day), by=str(by), at=float(at))
+                if "added_count_days" in z.files and "added_count_vals" in z.files:
+                    for d, c in zip(z["added_count_days"], z["added_count_vals"], strict=True):
+                        val = int(c)
+                        if val > 0:
+                            s.added_counts[str(d)] = val
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
         return s
@@ -552,6 +680,94 @@ def changing(path: Path) -> Generator[ProfileStore]:
         store = ProfileStore.load(p) if p.exists() else ProfileStore()
         yield store
         store.save(p)
+
+
+PENDING_CLEAR_REASONS = frozenset({"pending", "unsupported_store", "core_down", "refused", "no_forget_method"})
+
+
+def pending_clear_path(path: Path) -> Path:
+    """Sidecar file beside ``path`` listing only voice-introduced account names still to clear on the core."""
+    p = assert_outside_git(path)
+    if p.suffix != ".npz":
+        p = p.with_name(p.name + ".npz")
+    return p.with_name(p.name + ".to-clear.json")
+
+
+def _write_pending_clear_locked(sidecar: Path, entries: dict[str, str]) -> None:
+    if not entries:
+        sidecar.unlink(missing_ok=True)
+        return
+    cleaned = {k.strip().lower(): (v if v in PENDING_CLEAR_REASONS else "pending") for k, v in sorted(entries.items()) if k.strip()}
+    if not cleaned:
+        sidecar.unlink(missing_ok=True)
+        return
+    fd, tmp = tempfile.mkstemp(dir=sidecar.parent, prefix=f".{sidecar.stem}-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cleaned, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, sidecar)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _read_pending_clear(sidecar: Path) -> dict[str, str]:
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.error("the still-to-clear list cannot be read: %s", type(e).__name__)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k.strip().lower(): (v if isinstance(v, str) and v in PENDING_CLEAR_REASONS else "pending")
+        for k, v in cast("dict[object, object]", raw).items()
+        if isinstance(k, str) and k.strip()
+    }
+
+
+def load_pending_clear(path: Path) -> dict[str, str]:
+    """Return ``{account: reason}`` entries waiting to be cleared on the core (empty when none or missing)."""
+    return _read_pending_clear(pending_clear_path(path))
+
+
+def record_pending_clear(path: Path, account: str, reason: str = "pending") -> bool:
+    """Add or update ``account`` in the still-to-clear sidecar beside ``path`` (account name and status only).
+
+    False when it could not be written down. It never raises for that: deleting a voice print must not depend on this file."""
+    acct = account.strip().lower()
+    if not acct:
+        return False
+    sidecar = pending_clear_path(path)
+    status = reason if reason in PENDING_CLEAR_REASONS else "pending"
+    try:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _read_pending_clear(sidecar)
+            if not entries and sidecar.is_file() and sidecar.stat().st_size:
+                os.replace(sidecar, sidecar.with_name(sidecar.name + ".unreadable"))  # kept for a person, not overwritten
+            entries[acct] = status
+            _write_pending_clear_locked(sidecar, entries)
+    except OSError as e:
+        log.error("an account to clear could not be written down: %s", type(e).__name__)
+        return False
+    return True
+
+
+def remove_pending_clear(path: Path, account: str) -> None:
+    """Remove ``account`` from the still-to-clear sidecar beside ``path`` (unlinks the file when empty)."""
+    acct = account.strip().lower()
+    sidecar = pending_clear_path(path)
+    if not acct or not sidecar.exists():
+        return
+    with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = _read_pending_clear(sidecar)
+        if entries.pop(acct, None) is not None:
+            _write_pending_clear_locked(sidecar, entries)
 
 
 def decide(scores: dict[str, float], roles: dict[str, Role], seconds: float, policy: Policy) -> Decision:

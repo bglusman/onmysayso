@@ -609,3 +609,16 @@ async def test_closing_stop_through_real_recorder_and_introductions_skips_record
     (call,) = (tmp_path / "raw").iterdir()
     events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
     assert [e for e in events if e["event"] == "run_start"] == []
+
+
+def test_session_includes_persisted_voice_introduced_speakers_with_stored_roles(tmp_path):
+    profiles = tmp_path / "voices.npz"
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.eye(4)[0]])
+    store.enroll("robin", Role.TEEN, [np.eye(4)[2]])
+    store.mark_introduced("robin", by="alex", day="2026-12-01", at=1.0, account="voice-robin-aabbccdd")
+    store.save(profiles)
+    cfg = config(room={"kind": "shared"}, people=PEOPLE["people"] | {"profiles": str(profiles)})
+    s = Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(0.1), brain=Brain(), picker=Picker(ALEX, SOMEONE), **parts())
+    ceilings = {sp.identity: sp.ceiling for sp in s.transport.speakers}
+    assert ceilings["voice-robin-aabbccdd"] is Tier.TEEN
