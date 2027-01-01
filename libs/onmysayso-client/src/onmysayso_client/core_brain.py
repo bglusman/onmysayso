@@ -1240,32 +1240,32 @@ class CoreBrain:
     async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
         """Ask the core to forget memories for a voice-introduced ``account``."""
         acct = account.strip().lower()
-        sender: _CoreClient | None = None
-        if by is not None and (c := self._clients.get(by.strip().lower())) is not None and c._ws is not None and not c._ws.closed:
-            sender = c
-        if sender is None:
-            sender = next((c for c in self._clients.values() if c._ws is not None and not c._ws.closed), None)
+        if not by or not by.strip():
+            return False, "refused"
+        sender_key = by.strip().lower()
+        sender: _CoreClient | None = self._clients.get(sender_key)
         close_after = False
-        temp_key: str | None = None
-        if sender is None and by is not None:
-            temp_key = by.strip().lower()
-            err = await self.ensure_connected(temp_key)
+        if sender is None or sender._ws is None or sender._ws.closed:
+            existed = sender is not None
+            err = await self.ensure_connected(sender_key)
             if err is not None:
-                return False, "core_down"
-            sender = self._clients.get(temp_key)
-            close_after = True
+                return False, "refused" if err == "not_identified" else "core_down"
+            sender = self._clients.get(sender_key)
+            close_after = not existed
         if sender is None:
             return False, "core_down"
+        result: tuple[bool, str] = (False, "core_down")
         try:
             result = await sender.forget_voice_account(acct, timeout_s=self._cfg.connect_timeout_s)
         except (TimeoutError, OSError, aiohttp.ClientError, _CoreConnectionError):
             result = (False, "core_down")
         finally:
-            old = self._clients.pop(acct, None)
-            if old is not None:
-                await old.close()
-            if close_after and temp_key is not None and sender is not None:
-                self._clients.pop(temp_key, None)
+            if result[0]:
+                old = self._clients.pop(acct, None)
+                if old is not None:
+                    await old.close()
+            if close_after:
+                self._clients.pop(sender_key, None)
                 await sender.close()
         return result
 

@@ -211,6 +211,14 @@ class RealLive:
         with changing(file) as store:
             if voice not in store.roles:
                 raise not_found("saved voice of that name")
+            if voice in store.introduced:
+                acct = store.introduced[voice].account
+                raise Refused(
+                    f"{voice.title()} was introduced by voice, and this page cannot ask the core to remove their memories yet, "
+                    f"so their voice and account ({acct}) stay recorded here.",
+                    code="core_confirm_needed",
+                    hint=f"Ask a known adult to say \u201cforget {voice}\u201d to the assistant so the core confirms removing their memories, marked moments, alarms, reminders, and open-connection histories.",
+                )
             store.forget(voice)
 
     def more_skills(self) -> tuple[Skill, ...]:

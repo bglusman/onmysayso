@@ -516,6 +516,8 @@ class MemoryPolicy:
 
     def close(self) -> None:
         self._q.put(None)
+        if threading.current_thread() is not self._worker:
+            self._worker.join(timeout=5.0)
 
 
 def load_config(path: Path | None) -> dict[str, Any]:

@@ -568,11 +568,16 @@ def test_admin_lists_and_forgets_voice_introduced_person(tmp_path: Path) -> None
     assert robin_row["voices"] == [{"satellite": "kitchen-sat", "voice": "robin"}]
     assert all(not r["allowed"] for r in robin_row["rights"] if r["sensitive"])
 
-    live.forget_voice("kitchen-sat", "robin")
+    from household_admin.store import Refused
+
+    with pytest.raises(Refused) as exc_info:
+        live.forget_voice("kitchen-sat", "robin")
+    assert exc_info.value.code == "core_confirm_needed"
+    assert robin_acct in str(exc_info.value)
     store = ProfileStore.load(rig.profiles)
-    assert "robin" not in store.roles and "robin" not in store.introduced
+    assert "robin" in store.roles and store.introduced["robin"].account == robin_acct
     listing_after = people_list(ctx, {})  # type: ignore[arg-type]
-    assert not any(p["name"] == "Robin" for p in listing_after["people"])
+    assert any(p["name"] == "Robin" for p in listing_after["people"])
 
 
 # ================================================================================================
@@ -646,11 +651,29 @@ def test_p1_2_unique_account_per_introduction_and_forget_removes_memory(tmp_path
         assert re.fullmatch(r"voice-robin-[0-9a-f]{8}", acct2)
         assert acct2 != acct1
 
-        # When the core store cannot safely clear memories, satellite says what stays.
-        brain.forget_result = (False, "unsupported_store")
+        # When the core store cannot safely clear memories (or is unreachable / refuses), voice AND account stay recorded.
+        for fail_result, expected in (
+            ((False, "unsupported_store"), "kept Robin's voice and account"),
+            ((False, "core_down"), "couldn't reach the core"),
+            ((False, "refused"), "didn't allow this removal"),
+        ):
+            brain.forget_result = fail_result
+            assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
+            stays_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+            assert expected in stays_reply
+            store_kept = ProfileStore.load(rig.profiles)
+            assert "robin" in store_kept.roles and store_kept.introduced["robin"].account == acct2
+
+        # When the forget call raises, voice AND account also stay recorded.
+        async def boom(account: str, *, by: str | None = None) -> tuple[bool, str]:
+            raise RuntimeError("boom")
+
+        brain.forget_voice_account = boom  # type: ignore[method-assign]
         assert "deletes what I learned" in await rig.say(ALEX, "Forget Robin.")
-        stays_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
-        assert "stays until it is removed on the core" in stays_reply
+        err_reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+        assert "kept Robin's voice and account" in err_reply
+        store_kept = ProfileStore.load(rig.profiles)
+        assert "robin" in store_kept.roles and store_kept.introduced["robin"].account == acct2
 
     asyncio.run(run())
 
@@ -662,17 +685,27 @@ def test_p1_2_core_speaker_forget_and_memory_isolation(tmp_path: Path) -> None:
         "llm": {"url": "http://127.0.0.1:18080/v1", "model": "local"},
         "ha": {"url": "http://127.0.0.1:18123", "token": "tok", "dry_run": True},
         "gateway": {"allow_voice_newcomers": True},
-        "devices": [{
-            "device_id": "kitchen-sat",
-            "token_sha256": "a" * 64,
-            "user": None,
-            "ceiling": "unknown",
-            "gateway": True,
-            "attested_accounts": {
-                "k-alex": {"person": "Alex", "ceiling": "adult"},
-                "k-someone": {"person": "Unknown", "ceiling": "unknown"},
+        "devices": [
+            {
+                "device_id": "kitchen-sat",
+                "token_sha256": "a" * 64,
+                "user": None,
+                "ceiling": "unknown",
+                "gateway": True,
+                "attested_accounts": {
+                    "k-alex": {"person": "Alex", "ceiling": "adult"},
+                    "k-child": {"person": "Kid", "ceiling": "child"},
+                    "k-someone": {"person": "Unknown", "ceiling": "unknown"},
+                },
             },
-        }],
+            {
+                "device_id": "plain-sat",
+                "token_sha256": "b" * 64,
+                "user": "Alex",
+                "ceiling": "adult",
+                "gateway": False,
+            },
+        ],
     }
     cfg = parse_config(raw)
     core = HouseholdBrain(cfg)
@@ -688,34 +721,168 @@ def test_p1_2_core_speaker_forget_and_memory_isolation(tmp_path: Path) -> None:
             sent.append(("error", code, message, turn_id))
 
     dev = Device(device_id="kitchen-sat", gateway=True)
+    plain_dev = Device(device_id="plain-sat", gateway=False)
     conn = _Conn()
+    conn_other = _Conn()
     acct1 = "voice-robin-11111111"
     acct2 = "voice-robin-22222222"
 
     async def run() -> None:
-        # Store a memory for acct1 directly in LogMemory.
+        from household.brain import ConnectionHistory, _HistoryKey
+        from household.marked_moments import RecentTurn
+
+        # Store memories for acct1, acct2, and k-alex/alex in both LogMemory and the in-process window.
         assert core._memory_policy is not None and core._log_memory is not None
         core._memory_policy.append(Event(session_id="s1", said_by=acct1, kind="remember", text="my clinic visit is on Friday"))
+        core._memory_policy.append(Event(session_id="s1", said_by=acct2, kind="remember", text="my piano lesson is Tuesday"))
+        core._memory_policy.append(Event(session_id="s1", said_by="alex", kind="remember", text="alex dentist is Monday"))
+        core._memory_policy.append(Event(session_id="s1", said_by=acct1, kind="utterance", text="temp window note for robin1", no_store=True))
+        core._memory_policy.append(Event(session_id="s1", said_by=acct2, kind="utterance", text="temp window note for robin2", no_store=True))
         core._memory_policy.flush()
         assert "clinic visit" in core._log_memory.profile(Viewer(acct1, local=True))
         # A second Robin with a fresh account NEVER sees acct1's memory.
-        assert core._log_memory.profile(Viewer(acct2, local=True)) == ""
+        assert "clinic visit" not in core._log_memory.profile(Viewer(acct2, local=True))
+        assert "piano lesson" in core._log_memory.profile(Viewer(acct2, local=True))
 
-        # Identify acct1, then refuse SpeakerRemove for a configured account.
-        await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account=acct1, method="voice", score=0.9))
+        # Record marked moments and recent turns for acct1, acct2, and alex.
+        for who, text in ((acct1, "robin one private remark"), (acct2, "robin two remark"), ("alex", "alex remark")):
+            core._marked_moments.record(RecentTurn(
+                ts=core._marked_moments.now_iso(), at=core._marked_moments.monotonic(),
+                place="home", device_id="kitchen-sat", room="kitchen", person=who, mode="normal",
+                heard=text, reply="ok", tools=(), via="model", outcome="complete", addressed=None, tainted=False,
+                voice_known=True, may_leave_house=False, satellite="room_speaker", turn_input="voice",
+            ))
+            assert core._marked_moments.save(
+                device_id="kitchen-sat", place="home", room="kitchen", person=who,
+                role="adult", note=f"wrong for {who}", include_words=True, daily_limit=10,
+                satellite="room_speaker", may_leave_house=False,
+            ) is not None
+
+        # Set alarms and reminders for acct1, acct2, and alex.
+        a1 = core._sched.set_entry("kitchen-sat", kind="alarm", due_epoch=9_999_999_000.0, label="robin1 alarm", owner=acct1, wall_time="07:00")
+        r1 = core._sched.set_entry("kitchen-sat", kind="reminder", due_epoch=9_999_999_100.0, label="robin1 reminder", owner=acct1)
+        a2 = core._sched.set_entry("kitchen-sat", kind="alarm", due_epoch=9_999_999_000.0, label="robin2 alarm", owner=acct2, wall_time="08:00")
+        aa = core._sched.set_entry("kitchen-sat", kind="alarm", due_epoch=9_999_999_000.0, label="alex alarm", owner="alex", wall_time="09:00")
+        assert a1 > 0 and r1 > 0 and a2 > 0 and aa > 0
+
+        # Non-gateway device cannot send speaker.remove.
+        await core.on_speaker_message(plain_dev, _Conn(), m.SpeakerRemove(account=acct1))
+        assert sent[-1][0] == "error" and sent[-1][1] == "bad_message"
+
+        # Unidentified gateway connection cannot remove.
+        await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
+
+        # Child gateway connection cannot remove.
+        child_conn = _Conn()
+        await core.on_speaker_message(dev, child_conn, m.SpeakerIdentify(account="k-child", method="voice", score=0.9))
+        await core.on_speaker_message(dev, child_conn, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
+
+        # Another voice-introduced adult cannot remove when voice_newcomers_can_manage is False.
+        await core.on_speaker_message(dev, conn_other, m.SpeakerIdentify(account=acct2, method="voice", score=0.9))
+        await core.on_speaker_message(dev, conn_other, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
+
+        # Smoke connection cannot remove even as an adult.
+        smoke_conn = _Conn()
+        smoke_state = core._conn_state(dev, smoke_conn)
+        smoke_state.smoke = True
+        await core.on_speaker_message(dev, smoke_conn, m.SpeakerIdentify(account="k-alex", method="voice", score=0.9))
+        await core.on_speaker_message(dev, smoke_conn, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
+
+        # Open a second connection holding acct1's slot, identity, and conversation history (plus k-alex's history).
+        robin_conn = _Conn()
+        await core.on_speaker_message(dev, robin_conn, m.SpeakerIdentify(account=acct1, method="voice", score=0.9))
+        robin_state = core._conn_state(dev, robin_conn)
+        hk1 = _HistoryKey(slot=acct1, zone=None, level="adult")
+        hka = _HistoryKey(slot="k-alex", zone=None, level="adult")
+        from household.memory_view import HistoryTurn
+
+        h1 = ConnectionHistory()
+        h1.add(HistoryTurn(user_text="my clinic is on friday", reply_text="noted", said_by=acct1, visibility="person", no_store=False, guest=False))
+        ha = ConnectionHistory()
+        ha.add(HistoryTurn(user_text="alex note", reply_text="noted", said_by="alex", visibility="person", no_store=False, guest=False))
+        robin_state.histories[hk1] = h1
+        robin_state.histories[hka] = ha
+
+        # Identify configured adult on sender conn, then refuse SpeakerRemove for a configured account.
+        await core.on_speaker_message(dev, conn, m.SpeakerIdentify(account="k-alex", method="voice", score=0.9))
         await core.on_speaker_message(dev, conn, m.SpeakerRemove(account="k-alex"))
         assert sent[-1] == m.SpeakerRemoved(account="k-alex", removed=False, reason="refused")
 
-        # SpeakerRemove for acct1 removes both slot and memories.
+        # Lowered/uncertain adult (sure_who=False) cannot remove.
+        conn_state = core._conn_state(dev, conn)
+        conn_state.sure_who = False
+        await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=acct1))
+        assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=False, reason="refused")
+        conn_state.sure_who = True
+
+        # SpeakerRemove for acct1 from identified adult removes ONLY acct1's records everywhere.
         await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=acct1))
         assert sent[-1] == m.SpeakerRemoved(account=acct1, removed=True, reason="removed")
+
+        # Memories: acct1 cleared from LogMemory AND window; acct2 and alex STAY.
         assert core._log_memory.profile(Viewer(acct1, local=True)) == ""
-        state = core._conn_state(dev, conn)
-        assert state.gateway is not None and not state.gateway.has_slot(acct1)
+        assert "piano lesson" in core._log_memory.profile(Viewer(acct2, local=True))
+        assert "alex dentist" in core._log_memory.profile(Viewer("alex", local=True))
+        win_texts = {e.text for e in core._memory_policy._window}
+        assert "temp window note for robin1" not in win_texts
+        assert "temp window note for robin2" in win_texts
+
+        # Marked moments: acct1 gone; acct2 and alex STAY.
+        assert core._marked_moments.find_matching({acct1}, "robin") == []
+        assert core._marked_moments.count_today(acct1) == 0
+        assert core._marked_moments.count_today(acct2) == 1
+        assert core._marked_moments.count_today("alex") == 1
+
+        # Alarms and reminders: acct1 gone; acct2 and alex STAY.
+        assert core._sched.list_entries("kitchen-sat", kind="alarm", owner=acct1) == []
+        assert core._sched.list_entries("kitchen-sat", kind="reminder", owner=acct1) == []
+        assert len(core._sched.list_entries("kitchen-sat", kind="alarm", owner=acct2)) == 1
+        assert len(core._sched.list_entries("kitchen-sat", kind="alarm", owner="alex")) == 1
+
+        # Other open connection: acct1's slot, identity, delivery/own account, and history are gone; k-alex history stays.
+        assert robin_state.gateway is not None and not robin_state.gateway.has_slot(acct1)
+        assert acct1 not in robin_state.identities
+        assert hk1 not in robin_state.histories
+        assert hka in robin_state.histories
+        assert robin_state.delivery_account is None and robin_state.own_account is None
 
         # Wire round-trip for the new messages.
         assert m.parse_client(m.encode(m.SpeakerRemove(acct1))) == m.SpeakerRemove(acct1)
         assert m.parse_server(m.encode(m.SpeakerRemoved(acct1, True, "removed"))) == m.SpeakerRemoved(acct1, True, "removed")
+
+        # When voice_newcomers_can_manage is True, an identified voice-introduced adult MAY remove another newcomer.
+        raw_allow = {**raw, "state_dir": str(tmp_path / "state-allow"), "gateway": {"allow_voice_newcomers": True, "voice_newcomers_can_manage": True}}
+        core_allow = HouseholdBrain(parse_config(raw_allow))
+        sent_allow: list[Any] = []
+
+        class _ConnAllow:
+            room = "kitchen"
+
+            async def send_msg(self, msg: Any) -> None:
+                sent_allow.append(msg)
+
+            async def error(self, code: str, message: str, *, turn_id: str | None = None) -> None:
+                sent_allow.append(("error", code, message, turn_id))
+
+        ca = _ConnAllow()
+        await core_allow.on_speaker_message(dev, ca, m.SpeakerIdentify(account=acct2, method="voice", score=0.9))
+        await core_allow.on_speaker_message(dev, ca, m.SpeakerRemove(account=acct1))
+        assert sent_allow[-1] == m.SpeakerRemoved(account=acct1, removed=True, reason="no_memories")
+
+        # Zones / unsupported store reports removed=False, unsupported_store and leaves slot intact.
+        core._zone_registry = object()  # type: ignore[assignment]
+        await core.on_speaker_message(dev, conn, m.SpeakerRemove(account=acct2))
+        assert sent[-1] == m.SpeakerRemoved(account=acct2, removed=False, reason="unsupported_store")
+        conn_other_state = core._conn_state(dev, conn_other)
+        assert conn_other_state.gateway is not None and conn_other_state.gateway.has_slot(acct2)
+        core._zone_registry = None
+
+        await core.shutdown()
+        await core_allow.shutdown()
 
     asyncio.run(run())
 
@@ -752,14 +919,15 @@ def test_p1_3_teen_requires_introducer_confirm_default_and_asked(tmp_path: Path)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("name", ["José", "Jörg", "Zoë"])
+@pytest.mark.parametrize("name", ["José", "Jörg", "Zoë", "Émile", "Anne-Marie"])
 def test_p2_4_accented_names_refused_before_greeting(tmp_path: Path, name: str) -> None:
     rig = _Rig(tmp_path)
 
     async def run() -> None:
         reply = await rig.say(ALEX, f"Meet {name}.")
         assert "Hi " not in reply
-        assert "accents" in reply and "A to Z" in reply
+        assert "from the core" not in reply
+        assert "A to Z" in reply
         assert rig.device._meeting is None
 
     asyncio.run(run())
@@ -1016,10 +1184,186 @@ def test_mutants_7_and_8_core_reserved_names_and_account_key_collision(tmp_path:
         assert ev is not None and ev.reason == "identify_refused", taken
     assert gw.identify("voice-robin-11111111", score=0.9, method="voice").state == "identified"  # type: ignore[union-attr]
 
-    # Mutant 8: a name matching an attested account KEY (even when person differs) is refused.
+    # Mutant 8: a name matching an attested account KEY OR person (without reserved_people) is refused.
     reg = GatewayRegistry(
-        {"dana": AttestedAccount(person="Someone", ceiling="adult")},
+        {"dana": AttestedAccount(person="Patty", ceiling="adult")},
         GatewayConfig(allow_voice_newcomers=True),
     )
     assert reg.identify("voice-dana-11111111", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+    assert reg.identify("voice-patty-11111111", score=0.9, method="voice").reason == "identify_refused"  # type: ignore[union-attr]
+
+
+def test_round3_server_announces_manage_setting_and_blocks_non_gateway_remove(tmp_path: Path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from onmysayso_client.core_brain import CoreBrain
+    from onmysayso_client.settings import CoreConfig
+    from web_client.devices import digest
+    from web_client.server import Connection, RefusedLogins
+
+    class _FakeWs:
+        closed = False
+
+        def __init__(self, incoming: list[str] | None = None) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self._incoming = list(incoming or ())
+
+        async def send_str(self, data: str) -> None:
+            self.sent.append(json.loads(data))
+
+        async def send_bytes(self, data: bytes) -> None:
+            pass
+
+        async def receive(self) -> dict[str, Any]:
+            return {"type": "websocket.receive", "text": self._incoming.pop(0)} if self._incoming else {"type": "websocket.disconnect"}
+
+        async def send(self, msg: dict[str, Any]) -> None:
+            if "text" in msg:
+                self.sent.append(json.loads(msg["text"]))
+
+        async def close(self, code: int = 1000, message: bytes = b"") -> None:
+            self.closed = True
+
+    class _FakeClientWs:
+        closed = False
+        _response = SimpleNamespace(
+            history=(),
+            connection=SimpleNamespace(
+                transport=SimpleNamespace(get_extra_info=lambda k: ("127.0.0.1", 1234) if k == "peername" else None)
+            ),
+        )
+
+        def __init__(self, hello_ok: dict[str, Any]) -> None:
+            self._hello_ok = hello_ok
+            self._msgs = [
+                json.dumps(hello_ok),
+                json.dumps({"type": "speaker.state", "account": "k-alex", "state": "identified", "reason": "identified"}),
+            ]
+
+        async def send_str(self, data: str) -> None:
+            pass
+
+        async def receive_str(self) -> str:
+            return self._msgs.pop(0)
+
+        async def receive(self, **_k: Any) -> Any:
+            if self._msgs:
+                return SimpleNamespace(type=1, data=self._msgs.pop(0))  # WSMsgType.TEXT == 1
+            await asyncio.sleep(3600)
+
+        def __aiter__(self) -> Any:
+            return self
+
+        async def __anext__(self) -> Any:
+            if self._msgs:
+                return SimpleNamespace(type=1, data=self._msgs.pop(0))
+            raise StopAsyncIteration
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeSession:
+        def __init__(self, hello_ok: dict[str, Any]) -> None:
+            self._hello_ok = hello_ok
+
+        async def ws_connect(self, *_a: Any, **_k: Any) -> _FakeClientWs:
+            return _FakeClientWs(self._hello_ok)
+
+        async def close(self) -> None:
+            pass
+
+    token = "t" * 32
+    dev = Device(device_id="sat", token_sha256=digest(token), gateway=True)
+    devices = {"sat": dev}
+
+    async def run() -> None:
+        for flag in (False, True):
+            hello_raw = json.dumps({
+                "type": "hello", "protocol": 1, "device_id": "sat", "token": token,
+                "client_kind": "satellite", "capabilities": {"audio_out": []}, "room": "kitchen",
+            })
+            ws = _FakeWs([hello_raw])
+            brain = SimpleNamespace(
+                saves_requests=False,
+                announce_ha_only=False,
+                voice_newcomers_can_manage=flag,
+                router_features=(),
+                smoke_router_feature=lambda: None,
+                on_speaker_message=lambda *_a, **_k: None,
+            )
+            cfg = SimpleNamespace(
+                brain=brain,
+                limits={"max_text_chars": 1000, "max_text_frame_bytes": 4096, "max_audio_frame_bytes": 4096, "max_turn_audio_s": 30, "max_control_per_s": 100, "max_audio_bytes_per_s": 100_000},
+                version=None,
+                hello_timeout_s=5.0,
+                devices=devices,
+                clock=lambda: 1.0,
+            )
+            conn = Connection(cfg, ws.receive, ws.send, peer="127.0.0.1", encrypted=True, has_origin=False, refused=RefusedLogins(cfg.clock, devices))  # type: ignore[arg-type]
+            await conn.handshake()
+            hello_ok = ws.sent[-1]
+            assert ("voice_newcomers_can_manage" in hello_ok["features"]) is flag
+
+            # Real CoreBrain client parses hello.ok.features and mirrors the flag onto CoreBrain.
+            cb = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "sat", "T"), token, room="kitchen")
+            client = cb._client_for("k-alex")
+            client._get_session = lambda ho=hello_ok: _FakeSession(ho)  # type: ignore[assignment]
+            await client.ensure_connected()
+            assert client.voice_newcomers_can_manage is flag
+            assert cb.voice_newcomers_can_manage is flag
+            await client.close()
+
+        # Non-gateway Connection.on_text refuses speaker.remove with bad_message.
+        ws_plain = _FakeWs()
+        called: list[Any] = []
+
+        async def record_speaker(*args: Any) -> None:
+            called.append(args)
+
+        cfg_plain = SimpleNamespace(
+            brain=SimpleNamespace(on_speaker_message=record_speaker),
+            limits={"max_text_chars": 1000, "max_text_frame_bytes": 4096, "max_audio_frame_bytes": 4096, "max_turn_audio_s": 30, "max_control_per_s": 100, "max_audio_bytes_per_s": 100_000},
+            version=None,
+            devices={"plain": Device(device_id="plain", gateway=False)},
+            clock=lambda: 1.0,
+        )
+        conn_plain = Connection(cfg_plain, ws_plain.receive, ws_plain.send, peer="127.0.0.1", encrypted=True, has_origin=False, refused=RefusedLogins(cfg_plain.clock, cfg_plain.devices))  # type: ignore[arg-type]
+        conn_plain.device = cfg_plain.devices["plain"]
+        await conn_plain.on_text(m.encode(m.SpeakerRemove(account="voice-robin-11111111")))
+        assert called == []
+        assert ws_plain.sent[-1]["type"] == "error" and ws_plain.sent[-1]["code"] == "bad_message"
+
+        # CoreBrain.forget_voice_account never falls back to another person's open connection.
+        cb = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "d1", "T"), "tok")
+        child_sent: list[str] = []
+
+        class _OpenChild:
+            _ws = _FakeWs()
+
+            async def forget_voice_account(self, account: str, *, timeout_s: float) -> tuple[bool, str]:
+                child_sent.append(account)
+                return True, "removed"
+
+        cb._clients["k-child"] = _OpenChild()  # type: ignore[assignment]
+        assert await cb.forget_voice_account("voice-robin-11111111", by=None) == (False, "refused")
+        assert child_sent == []
+
+        async def fail_connect(identity: str) -> str:
+            return "not_identified"
+
+        cb.ensure_connected = fail_connect  # type: ignore[method-assign]
+        assert await cb.forget_voice_account("voice-robin-11111111", by="k-alex") == (False, "refused")
+        assert child_sent == []
+
+    asyncio.run(run())
+
+
+def test_round3_memory_policy_close_joins_worker_thread(tmp_path: Path) -> None:
+    from onmysayso_memory.memory import LogMemory, MemoryPolicy
+
+    policy = MemoryPolicy(LogMemory(tmp_path / "mem.sqlite"))
+    assert policy._worker.is_alive()
+    policy.close()
+    assert not policy._worker.is_alive()
 

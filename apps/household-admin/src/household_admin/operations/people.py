@@ -297,7 +297,8 @@ def remove(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
 
 @registry.act("people.forget_voice", "Deletes the saved voice of somebody at one satellite.", takes={"satellite": SATELLITE, "voice": text(longest=60)}, needs=("satellite", "voice"),
               gives=thing({"forgotten": STR}), destructive=True, restart=Restart.SATELLITE,
-              asks="Delete this voice?", confirm="It no longer knows this voice there. To bring it back, the person has to be introduced again.")
+              asks="Delete this voice?",
+              confirm="For a configured person, only the saved voice at this satellite is deleted; memories, marked moments, alarms, and reminders on the core are not removed. For a voice-introduced person, their voice and account stay recorded until the core confirms removing their memories (say \u201cforget <name>\u201d to the assistant).")
 def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     name = say_satellite(ctx.ws.current().draft, args["satellite"])
     ctx.live.forget_voice(args["satellite"], args["voice"])

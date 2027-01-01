@@ -170,8 +170,11 @@ client                                   server
   lowercase config keys), `score` (`0..1` or `null`), `method` (`account | voice | both`).
 - `speaker.check`: late or mid-turn per-turn check for `turn_id` (must be one of the last 32 turns on this
   connection, else non-fatal `error{bad_message}` and no state change). Replaces any inline check for that turn.
-- `speaker.remove`: asks the core to remove memories saved for a voice-introduced `voice-<name>-<hex>` account.
-  Refuses configured accounts; responds with `speaker.removed`.
+- `speaker.remove`: requires an identified adult household member on the same connection (a voice-introduced adult only
+  when `gateway.voice_newcomers_can_manage` is `true`, and never on a smoke connection). Clears that
+  `voice-<name>-<hex>` account's saved memories, marked moments, alarms, reminders, timers, dynamic slot, and
+  open-connection histories across all connections. Refuses configured accounts and unauthorized callers; responds with
+  `speaker.removed`.
 
 ### `listen.start` and `listen.end` (gateway devices only)
 
@@ -384,8 +387,9 @@ Sent to gateway devices when an account slot changes state or an identification 
 {"type":"speaker.removed","account":"voice-robin-a1b2c3d4","removed":true,"reason":"removed"}
 ```
 
-Reply to `speaker.remove`. `removed` is `true` only when the core cleared that voice-introduced account's memories
-safely; `reason` is `removed | no_memories | refused | unsupported_store`.
+Reply to `speaker.remove`. `removed` is `true` only when the core cleared that voice-introduced account's memories,
+marked moments, alarms, reminders, timers, and open-connection histories safely; `reason` is
+`removed | no_memories | refused | unsupported_store`.
 
 ### `listening.mode`
 

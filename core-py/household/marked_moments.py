@@ -590,3 +590,27 @@ class MarkedMoments:
                         self._remove_scene_locked(moment_id)
                         removed += 1
         return removed
+
+    def delete_person(self, person: str) -> int:
+        """Delete every recent turn, saved moment, and matching local scene belonging to ``person``."""
+        who = person.strip().lower()
+        if not who:
+            return 0
+        removed = 0
+        with self._lock:
+            for device_id, buf in list(self._recent.items()):
+                kept = deque(
+                    (t for t in buf if t.person.strip().lower() != who),
+                    maxlen=buf.maxlen,
+                )
+                removed += len(buf) - len(kept)
+                self._recent[device_id] = kept
+            for path, moment_id, _size, _dt, data in self._iter_files_locked():
+                if data is None:
+                    continue
+                owner = data.get("person")
+                if isinstance(owner, str) and owner.strip().lower() == who:
+                    if _unlink_regular(path):
+                        self._remove_scene_locked(moment_id)
+                        removed += 1
+        return removed

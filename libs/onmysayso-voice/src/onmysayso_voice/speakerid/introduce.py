@@ -130,7 +130,7 @@ _STRANGER_BEFORE = (
 )
 _STRANGER = re.compile(
     rf"(?i:{_STRANGER_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO})"
-    rf"(?!(?i:(?:{_NOT_A_NAME})\b))([A-Za-z][^\W\d_]+)[.!]?\s*"
+    rf"(?!(?i:(?:{_NOT_A_NAME})\b))([^\W\d_][^\W\d_]*(?:-[^\W\d_]+)*)[.!]?\s*"
 )
 _STATUS_ASK = re.compile(
     r"\W*(?:(?:are|have|did) you (?:done|finished|learn(?:ed|ing)?) (?:with |learning )?|"
@@ -1199,6 +1199,9 @@ class Introductions:
                 if new_name.isalpha() and not new_name.isascii():
                     return (f"I can't use {new_name.title()} yet because names here can only use the letters A to Z without accents. "
                             "Please pick a name without accents, or add them on the admin page.")
+                if "-" in new_name:
+                    return (f"I can't use {new_name.title()} yet because names here can only use the letters A to Z without hyphens. "
+                            "Please pick a single name without hyphens, or add them on the admin page.")
                 return f"I can't use {new_name.title()} as a name here. Please pick a different first name."
             if (collision := self._name_collision(new_name)) is not None:
                 return collision
@@ -1981,26 +1984,40 @@ class Introductions:
 
     async def _forget_with_memory(self, name: str, *, asker_account: str | None = None) -> str:
         meta = self._voices.store.introduced.get(name)
-        base = self._forget(name)
         if meta is None:
-            return base
+            return self._forget(name)
         title = name.title()
         forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
         if not callable(forgetter):
-            return f"{base} What I remembered from {title} stays until it is removed on the core."
+            return (
+                f"I kept {title}'s voice and account because I can't ask the core to remove "
+                f"what I remembered from {title} yet."
+            )
         try:
             res: Any = forgetter(meta.account, by=asker_account)
             removed, reason = await res if inspect.isawaitable(res) else res
         except Exception as e:  # noqa: BLE001
             log.warning("could not ask core to forget memories for %s: %s", name, type(e).__name__)
-            return f"{base} I couldn't reach the core to remove what I remembered from {title}, so those memories may still stay there."
-        if removed:
-            if reason == "no_memories":
-                return f"{base} I had no saved memories for {title}."
-            return f"{base} I also removed what I remembered from {title}."
-        if reason == "unsupported_store":
-            return f"{base} What I remembered from {title} stays until it is removed on the core, because this memory store cannot safely clear it all."
-        return f"{base} What I remembered from {title} may still stay on the core."
+            return (
+                f"I kept {title}'s voice and account because I couldn't reach the core to remove "
+                f"what I remembered from {title}. Try again when the core is reachable."
+            )
+        if not removed:
+            if reason == "unsupported_store":
+                return (
+                    f"I kept {title}'s voice and account because this memory store cannot safely clear "
+                    f"what I remembered from {title}. Remove it on the core first."
+                )
+            if reason == "refused":
+                return f"I kept {title}'s voice and account because the core didn't allow this removal."
+            return (
+                f"I kept {title}'s voice and account because I couldn't reach the core to remove "
+                f"what I remembered from {title}. Try again when the core is reachable."
+            )
+        base = self._forget(name)
+        if reason == "no_memories":
+            return f"{base} I had no saved memories, marked moments, alarms, or reminders for {title}."
+        return f"{base} I also removed what I remembered from {title}, including any marked moments, alarms, and reminders."
 
     def _forget(self, name: str) -> str:
         with changing(self._profiles) as store:

@@ -964,7 +964,7 @@ class HouseholdAgent(Agent):
                     turn_log.mark_skip_memory = True
                     yield NOTHING_TO_SAVE_REPLY
                     return
-                mark_person = decision.person or ""
+                mark_person = self.user if is_voice_newcomer_account(self.user) is not None else (decision.person or "")
                 mark_room = getattr(self.assistant, "room", None) or ""
                 mark_place = getattr(self.assistant, "mark_place", DEFAULT_PLACE)
                 count_today = mm.count_today(mark_person)
@@ -1998,7 +1998,10 @@ class HouseholdBrain:
         )
         self._known_people, self._people_ids = self._who_can_be_reminded(cfg)
         called = {i: self._known_people[name] for name, i in reversed(self._people_ids.items())}
-        self._sched.name_of = lambda owner: called.get(owner, owner.capitalize())
+        self._sched.name_of = lambda owner: (
+            called.get(owner)
+            or (n.capitalize() if (n := is_voice_newcomer_account(owner)) is not None else owner.capitalize())
+        )
 
         request_dir = cfg.state_dir / DIR_NAME
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
@@ -2468,7 +2471,8 @@ class HouseholdBrain:
                         place=self._place_for(device.device_id).name, dispatcher=self._policy)
         if d.guest:
             return None
-        person = PersonId(d.person) if self._roster and d.person is not None else None
+        is_newcomer = is_voice_newcomer_account(account) is not None
+        person = PersonId(account if is_newcomer else d.person) if (self._roster or is_newcomer) and d.person is not None else None
         return timer_scope(decision=d, roster_person=person)[0]
 
     def _slot_override_key(self, state: _ConnState, account: str | None) -> str:
@@ -2800,25 +2804,51 @@ class HouseholdBrain:
             await conn.error("bad_message", f"unknown type {msg.type!r}", turn_id=None)
             return
         if isinstance(msg, m.SpeakerRemove):
-            if is_voice_newcomer_account(msg.account) is None:
+            if state.smoke or is_voice_newcomer_account(msg.account) is None:
                 await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
                 return
-            state.gateway.drop_slot(msg.account)
-            state.identities.pop(msg.account, None)
-            self._clear_zone_override(state, msg.account)
-            for key in [k for k in state.histories if k.slot == msg.account]:
-                state.histories.pop(key, None)
-            if state.delivery_account == msg.account:
-                state.delivery_account = state.delivery_owner = None
-            if state.own_account == msg.account:
-                state.own_account = None
-            if self._zone_registry is None and self._memory_policy is not None and self._log_memory is not None:
-                removed_count = self._memory_policy.clear_person(msg.account)
-                await conn.send_msg(
-                    m.SpeakerRemoved(account=msg.account, removed=True, reason="removed" if removed_count > 0 else "no_memories")
-                )
-            else:
+            caller_acct = state.delivery_account
+            if caller_acct is None or not state.sure_who:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            if state.identities.get(caller_acct) != self._demotions.generation(device.device_id, caller_acct):
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            caller_slot = state.gateway.view_for(caller_acct)
+            if caller_slot.state != SlotState.IDENTIFIED:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            caller_decision = decide_turn(
+                ceiling="unknown", user=None, mode="normal", guest_hint=False,
+                speaker=caller_slot, place=self._place_for(device.device_id).name, dispatcher=self._policy,
+            )
+            if caller_decision.guest or caller_decision.lowered or caller_decision.profile != ProfileName.ADULT:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            if is_voice_newcomer_account(caller_acct) is not None and not self._cfg.gateway.voice_newcomers_can_manage:
+                await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="refused"))
+                return
+            if self._zone_registry is not None or self._memory_policy is None or self._log_memory is None:
                 await conn.send_msg(m.SpeakerRemoved(account=msg.account, removed=False, reason="unsupported_store"))
+                return
+            removed_memories = self._memory_policy.clear_person(msg.account)
+            removed_moments = self._marked_moments.delete_person(msg.account)
+            removed_entries = self._sched.cancel_owner(msg.account)
+            for st in list(self._sessions.values()):
+                if st.gateway is not None:
+                    st.gateway.drop_slot(msg.account)
+                st.identities.pop(msg.account, None)
+                self._clear_zone_override(st, msg.account)
+                for key in [k for k in st.histories if k.slot == msg.account]:
+                    st.histories.pop(key, None)
+                if st.delivery_account == msg.account:
+                    st.delivery_account = st.delivery_owner = None
+                if st.own_account == msg.account:
+                    st.own_account = None
+            removed_any = removed_memories > 0 or removed_moments > 0 or removed_entries > 0
+            await conn.send_msg(
+                m.SpeakerRemoved(account=msg.account, removed=True, reason="removed" if removed_any else "no_memories")
+            )
             return
         if isinstance(msg, m.SpeakerIdentify):
             generation = self._demotions.generation(device.device_id, msg.account)
@@ -3065,7 +3095,10 @@ class HouseholdBrain:
         else:
             agent_user = person or "household"
         no_store = mode == "off_the_record"
-        roster_person = mem_person if self._roster is not None else None
+        roster_person = mem_person if (
+            self._roster is not None
+            or (attested_acct is not None and is_voice_newcomer_account(attested_acct) is not None)
+        ) else None
         timer_owner, timer_quiet = timer_scope(decision=decision, roster_person=roster_person)
         if not state.smoke and rec is not None and not rec.gateway and rec.user is None and (
                 privacy_hint != "guest" and _speaker_limit(privacy_hint) is None):
@@ -3640,7 +3673,7 @@ class HouseholdBrain:
                     place=place.name,
                     device_id=device.device_id,
                     room=asking_room or "",
-                    person=decision.person or "",
+                    person=agent_user if is_voice_newcomer_account(agent_user) is not None else (decision.person or ""),
                     mode=decision.mode,
                     heard="" if turn_tainted else text,
                     reply="" if turn_tainted else "".join(chunks),
