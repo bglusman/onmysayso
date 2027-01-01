@@ -53,6 +53,11 @@ class WyomingSTT(stt.STT):
         return self._client.hints
 
     @property
+    def hints_used(self) -> bool:
+        """Whether the recogniser confirmed applying hints on the last transcript."""
+        return self._client.hints_used
+
+    @property
     def model(self) -> str:
         return "wyoming-asr"
 

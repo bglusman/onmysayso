@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -97,41 +98,32 @@ def _match_hints(tokens: list[str], hint_tokens: tuple[tuple[str, ...], ...]) ->
     return matched, True
 
 
-def _hint_span_runs(tokens: list[str], hint_tokens: tuple[tuple[str, ...], ...]) -> list[list[tuple[str, ...]]]:
-    """Contiguous runs of matched hint phrases (greedy longest-match), used to spot repeated lists inside longer text."""
-    by_first: dict[str, list[tuple[str, ...]]] = {}
-    for ht in hint_tokens:
-        by_first.setdefault(ht[0], []).append(ht)
-    for bucket in by_first.values():
-        bucket.sort(key=len, reverse=True)
-    runs: list[list[tuple[str, ...]]] = []
-    cur: list[tuple[str, ...]] = []
-    i, n = 0, len(tokens)
-    while i < n:
-        hit = next((ht for ht in by_first.get(tokens[i], ()) if tuple(tokens[i : i + len(ht)]) == ht), None)
-        if hit is not None:
-            cur.append(hit)
-            i += len(hit)
+def _lis_length(seq: list[int]) -> int:
+    """Length of the longest strictly increasing subsequence of ``seq``."""
+    tails: list[int] = []
+    for x in seq:
+        pos = bisect_left(tails, x)
+        if pos == len(tails):
+            tails.append(x)
         else:
-            if cur:
-                runs.append(cur)
-                cur = []
-            i += 1
-    if cur:
-        runs.append(cur)
-    return runs
+            tails[pos] = x
+    return len(tails)
 
 
 def _is_repeated_hint_run(matched: list[tuple[str, ...]]) -> bool:
-    """True when a contiguous run of listed hints repeats itself (e.g. ``a, b, a, b`` or ``a, a, a``)."""
+    """True when listed hints loop repeatedly (at least 5 entries and at least half are repeats)."""
     distinct = len(set(matched))
-    return (distinct >= 2 and len(matched) > distinct) or (len(matched) >= 3 and distinct == 1)
+    return len(matched) >= 5 and len(matched) >= 2 * distinct
 
 
-def _is_whole_hint_list(matched: list[tuple[str, ...]], total_hints: int) -> bool:
-    """True when a transcript dumps the hint list with no other words."""
-    distinct = len(set(matched))
-    return distinct >= 3 or (total_hints >= 2 and distinct == total_hints)
+def _is_whole_hint_list(matched: list[tuple[str, ...]], hint_pos: dict[tuple[str, ...], int]) -> bool:
+    """True when a transcript echoes most of the hint list in its order with no other words."""
+    total_hints = len(hint_pos)
+    if total_hints < 3 or len(matched) < 3:
+        return False
+    positions = [hint_pos[m] for m in matched]
+    ordered = _lis_length(positions)
+    return ordered >= 3 and ordered * 2 > total_hints
 
 
 @dataclass(frozen=True)
@@ -230,11 +222,10 @@ class SttFilter:
             echo_check = matched if all_listed else core_matched
             if echo_check and _is_repeated_hint_run(echo_check):
                 return Decision(False, "hint_list_repeat", ev)
-            if echo_check and _is_whole_hint_list(echo_check, len(hint_tokens)):
+            hint_pos = {ht: i for i, ht in enumerate(hint_tokens)}
+            if echo_check and _is_whole_hint_list(echo_check, hint_pos):
                 return Decision(False, "hint_list_echo", ev)
-            if not all_listed and any(_is_repeated_hint_run(run) for run in _hint_span_runs(tokens, hint_tokens)):
-                return Decision(False, "hint_list_repeat", ev)
-            if all_listed:
+            if all_listed and len(matched) >= 2:
                 weak_hint = ev == "weak" or (
                     ev == "unknown"
                     and (
@@ -243,8 +234,6 @@ class SttFilter:
                     )
                 )
                 if weak_hint:
-                    if u.expecting_yes_no and text in {_norm(p) for p in c.yes_no_phrases}:
-                        return Decision(True, "yes_no_context_exempt", ev)
                     return Decision(False, "hint_only_weak_speech", ev)
         if text in known:
             weak = (ev in ("weak", "unknown") or c.backend_weak_overrides_strong) and (

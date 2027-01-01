@@ -74,20 +74,26 @@ def load_mlx(model: str, language: str) -> Transcribe:
     params = inspect.signature(loaded.generate).parameters
     if "hotwords" in params:
         log.info("model %s accepts word hints via hotwords", model)
-        return lambda audio, hints=(): str(
+        fn: Transcribe = lambda audio, hints=(): str(
             loaded.generate(mx.array(audio), language=language, hotwords=list(hints) or None).text
         ).strip()
+        fn.uses_hints = True  # type: ignore[attr-defined]
+        return fn
     if "initial_prompt" in params:
         log.info("model %s accepts word hints via initial_prompt", model)
-        return lambda audio, hints=(): str(
+        fn = lambda audio, hints=(): str(
             loaded.generate(
                 mx.array(audio),
                 language=language,
                 initial_prompt=(", ".join(hints) + ".") if hints else None,
             ).text
         ).strip()
+        fn.uses_hints = True  # type: ignore[attr-defined]
+        return fn
     log.info("model %s does not accept word hints; ignoring them", model)
-    return lambda audio, _hints=(): str(loaded.generate(mx.array(audio), language=language).text).strip()
+    fn = lambda audio, _hints=(): str(loaded.generate(mx.array(audio), language=language).text).strip()
+    fn.uses_hints = False  # type: ignore[attr-defined]
+    return fn
 
 
 class Recognizer:
@@ -97,6 +103,10 @@ class Recognizer:
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="stt")
         self._load = load
         self._model: Transcribe | None = None
+
+    @property
+    def uses_hints(self) -> bool:
+        return bool(getattr(self._model, "uses_hints", False))
 
     def _run(self, audio: NDArray[np.float32], hints: tuple[str, ...]) -> str:
         if self._model is None:
@@ -163,8 +173,9 @@ class SttHandler(AsyncEventHandler):
             await self.write_event(Error(text=f"transcription failed: {type(e).__name__}", code="transcription-failed").event())
             return False
         # Never the words or hints: they are what people said or listed at home.
+        hints_used = bool(hints and getattr(self.recognizer, "uses_hints", False))
         log.info("%.1f s of audio in %.0f ms, %d characters, %d hints", len(pcm) / 2 / RATE, (time.perf_counter() - began) * 1000, len(text), len(hints))
-        await self.write_event(Transcript(text=text).event())
+        await self.write_event(Transcript(text=text, context={"hints_used": True} if hints_used else None).event())
         return True
 
 

@@ -259,12 +259,43 @@ def test_load_mlx_passes_hints_only_when_model_supports_them(monkeypatch: pytest
     monkeypatch.setitem(sys.modules, "mlx_audio.stt.utils", utils_mod)
 
     audio = np.zeros(160, dtype=np.float32)
+    hint_flags: list[bool] = []
     with caplog.at_level(logging.INFO):
         for mode in ("hotwords", "initial_prompt", "none"):
             utils_mod.load_model = lambda _name, m=mode: make_model(m)  # type: ignore[attr-defined]
             fn = srv.load_mlx(f"fake/{mode}", "en")
+            hint_flags.append(bool(getattr(fn, "uses_hints", False)))
             fn(audio, ("Pumpernickel", "quokka"))
+    assert hint_flags == [True, True, False]
     assert calls[0] == {"mode": "hotwords", "language": "en", "hotwords": ["Pumpernickel", "quokka"]}
     assert calls[1] == {"mode": "initial_prompt", "language": "en", "initial_prompt": "Pumpernickel, quokka."}
     assert calls[2] == {"mode": "none", "language": "en"}
     assert "does not accept word hints" in caplog.text
+
+
+def test_handler_reports_hints_used_only_when_model_takes_hints() -> None:
+    async def go(uses_hints: bool, hints: tuple[str, ...]) -> dict[str, object] | None:
+        class StubRecognizer:
+            def __init__(self) -> None:
+                self.uses_hints = uses_hints
+
+            async def transcribe(self, pcm: bytes, hints: tuple[str, ...] = ()) -> str:
+                return "ok"
+
+        handler = object.__new__(srv.SttHandler)
+        handler.recognizer = StubRecognizer()  # type: ignore[assignment]
+        handler.info = srv.build_info("m", "en")
+        handler._reset()
+        written: list[object] = []
+
+        async def write_event(ev: object) -> None:
+            written.append(ev)
+
+        handler.write_event = write_event  # type: ignore[method-assign]
+        await handler.answer(tone(0.1), hints)
+        assert len(written) == 1
+        return Transcript.from_event(written[0]).context  # type: ignore[arg-type]
+
+    assert asyncio.run(go(True, ("Pumpernickel",))) == {"hints_used": True}
+    assert asyncio.run(go(True, ())) is None
+    assert asyncio.run(go(False, ("Pumpernickel",))) is None

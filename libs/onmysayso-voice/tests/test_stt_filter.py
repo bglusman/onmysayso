@@ -232,72 +232,112 @@ def test_hint_list_dropped_on_silence_hum_and_noise(filt):
     quiet_noise = _noise(2.0, -42)
     loud_noise = _noise(2.0, -20)
 
-    # Silence drops even a single listed word.
-    assert (filt.decide(Utterance("Nori.", "whisper", audio=silence, sr=SR, hint_words=HINTS)).keep,
-            filt.decide(Utterance("Nori.", "whisper", audio=silence, sr=SR, hint_words=HINTS)).reason) == (False, "no_speech_energy")
+    # Silence drops even a single listed word or non-listed word.
+    for word in ("Kitchen.", "Nori.", "Bedroom."):
+        d = filt.decide(Utterance(word, "whisper", audio=silence, sr=SR, hint_words=HINTS))
+        assert (d.keep, d.reason) == (False, "no_speech_energy")
 
-    # Quiet hum or quiet noise drops a single listed word and the full list.
+    # Quiet hum or quiet noise keeps a single listed word (or single multi-word phrase) and non-listed words,
+    # just like yes/no answers, while still dropping multiple listed words with no other words.
     for clip in (quiet_hum, quiet_noise):
-        d_one = filt.decide(Utterance("Pumpernickel.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
-        assert (d_one.keep, d_one.reason) == (False, "hint_only_weak_speech")
+        for one in ("Kitchen.", "Pumpernickel.", "Quokka Club.", "Bedroom."):
+            assert filt.decide(Utterance(one, "whisper", audio=clip, sr=SR, hint_words=HINTS)).keep
+        d_pair = filt.decide(Utterance("Nori, Bramble.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
+        assert (d_pair.keep, d_pair.reason) == (False, "hint_only_weak_speech")
         d_all = filt.decide(Utterance(FULL_LIST, "whisper", audio=clip, sr=SR, hint_words=HINTS))
         assert not d_all.keep
 
-    # Loud hum or loud noise drops the dumped whole list and repeated list.
+    # Loud hum or loud noise drops most of the list in its order and >= 5 repeats.
     for clip in (loud_hum, loud_noise):
         d_echo = filt.decide(Utterance(FULL_LIST, "whisper", audio=clip, sr=SR, hint_words=HINTS))
         assert (d_echo.keep, d_echo.reason) == (False, "hint_list_echo")
+        d_most = filt.decide(Utterance("Bramble, Kitchen, Quokka Club, Pumpernickel.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
+        assert (d_most.keep, d_most.reason) == (False, "hint_list_echo")
         d_rep = filt.decide(Utterance("Nori, Bramble, Nori, Bramble, Nori, Bramble.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
         assert (d_rep.keep, d_rep.reason) == (False, "hint_list_repeat")
-        d_rep_one = filt.decide(Utterance("Pumpernickel, Pumpernickel, Pumpernickel.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
+        d_rep_5 = filt.decide(Utterance("Nori, Bramble, Nori, Bramble, Nori.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
+        assert (d_rep_5.keep, d_rep_5.reason) == (False, "hint_list_repeat")
+        d_rep_one = filt.decide(Utterance("Pumpernickel, Pumpernickel, Pumpernickel, Pumpernickel, Pumpernickel.", "whisper", audio=clip, sr=SR, hint_words=HINTS))
         assert (d_rep_one.keep, d_rep_one.reason) == (False, "hint_list_repeat")
 
-    # Whole list followed by a known hallucination phrase still drops.
+    # Whole list or 5+ repeats followed by a known hallucination phrase still drops.
     d_tail = filt.decide(Utterance(f"{FULL_LIST} Thank you.", "whisper", audio=loud_noise, sr=SR, hint_words=HINTS))
     assert (d_tail.keep, d_tail.reason) == (False, "hint_list_echo")
-
-    # Repeated list inside a longer utterance still drops.
-    d_mid = filt.decide(Utterance("Nori, Bramble, Nori, Bramble. Okay.", "whisper", audio=loud_noise, sr=SR, hint_words=HINTS))
+    d_mid = SttFilter().decide(Utterance("Nori, Bramble, Nori, Bramble, Nori, Bramble. Okay.", "whisper", audio=loud_noise, sr=SR, hint_words=HINTS))
     assert (d_mid.keep, d_mid.reason) == (False, "hint_list_repeat")
 
 
-def test_clear_single_listed_name_and_real_sentences_are_kept(filt):
+def test_clear_listed_words_and_real_sentences_are_kept(filt):
     clear = tone(1.0, -20)
-    assert filt.decide(Utterance("Nori.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
-    assert filt.decide(Utterance("Pumpernickel.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
-    assert filt.decide(Utterance("Quokka Club.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
-    # Single-word hint list still keeps that word on clear speech.
+    # Single listed words (loud or weak) and single-entry hint list.
+    for word in ("Nori.", "Kitchen.", "Pumpernickel.", "Quokka Club."):
+        assert filt.decide(Utterance(word, "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
     assert filt.decide(Utterance("Nori.", "whisper", audio=clear, sr=SR, hint_words=("Nori",))).keep
+
+    # Review table 2: clearly spoken words that must NOT be dropped (with non-name test tokens).
+    assert filt.decide(Utterance("Nori, Bramble, Pumpernickel!", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep  # 3 of 6
+    assert filt.decide(Utterance("Nori! Nori! Nori!", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep  # 3 repeats
+    assert filt.decide(Utterance("Nori! Nori! Nori! Nori!", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep  # 4 repeats (just under 5)
+    assert filt.decide(Utterance("Nori, Bramble, Nori, Bramble.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep  # 4 entries (just under 5)
+    assert SttFilter().decide(Utterance("Nori, Bramble, Nori, Bramble. Okay.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
+    assert filt.decide(Utterance("Bramblewood, Kitchen, Bramble, Nori, Bramblewood.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep  # 5 entries, 4 distinct, not in order
+    assert filt.decide(Utterance("Nori, kitchen!", "whisper", audio=clear, sr=SR, hint_words=("Nori", "Kitchen"))).keep  # 2-item list
+    assert filt.decide(Utterance("Call Bramble, Bramble, Nori.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
+    assert filt.decide(Utterance("Play New York, New York, New York.", "whisper", audio=clear, sr=SR, hint_words=("New York", *HINTS))).keep
+    assert filt.decide(Utterance("Play New York, New York, New York, New York, New York.", "whisper", audio=clear, sr=SR, hint_words=("New York", *HINTS))).keep
+    assert filt.decide(Utterance("Nori, Bramble!", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
+    assert filt.decide(Utterance(f"Call {FULL_LIST}", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
+
+    # Reversed order (not in list order) is kept; half or less of a longer list is kept.
+    assert filt.decide(Utterance("Pumpernickel, Quokka Club, Bramblewood, Kitchen.", "whisper", audio=clear, sr=SR, hint_words=HINTS)).keep
+    twelve = tuple(f"Word{i}" for i in range(12))
+    assert filt.decide(Utterance(", ".join(twelve[:6]) + ".", "whisper", audio=clear, sr=SR, hint_words=twelve)).keep
+    assert not filt.decide(Utterance(", ".join(twelve[:7]) + ".", "whisper", audio=clear, sr=SR, hint_words=twelve)).keep
+
     # Real sentence using listed words is kept even with weak audio.
     assert filt.decide(Utterance("Feed Pumpernickel in the kitchen.", "whisper", audio=tone(1.0, -42), sr=SR, hint_words=HINTS)).keep
 
 
-def test_careful_transcriber_reads_inner_hints_and_never_logs_them(caplog):
+def test_careful_transcriber_filters_hints_only_when_recogniser_uses_them(caplog):
     import asyncio
 
     from onmysayso_voice.transport.careful_stt import CarefulTranscriber
 
     class FakeInner:
-        def __init__(self, text: str, hints: tuple[str, ...]) -> None:
+        def __init__(self, text: str, hints: tuple[str, ...], *, hints_used: bool | None = None) -> None:
             self._text = text
             self.hints = hints
+            if hints_used is not None:
+                self.hints_used = hints_used
 
         async def transcribe(self, _pcm: bytes) -> str:
             return self._text
 
     loud = _pcm(tone(1.5, -20))
     quiet = _pcm(tone(1.5, -42))
+    silence = _pcm(np.zeros(int(1.5 * SR), np.float32))
 
     async def run() -> None:
-        ct_echo = CarefulTranscriber(FakeInner(FULL_LIST, HINTS))
-        assert await ct_echo.transcribe(loud) == ""
+        # Recogniser that confirms using hints: filter runs for list echoes and multi-hint weak speech,
+        # keeps quiet single words, drops silence.
+        ct_used = CarefulTranscriber(FakeInner(FULL_LIST, HINTS, hints_used=True))
+        assert await ct_used.transcribe(loud) == ""
 
-        ct_weak = CarefulTranscriber(FakeInner("Pumpernickel.", HINTS))
-        assert await ct_weak.transcribe(quiet) == ""
-        assert await ct_weak.transcribe(loud) == "Pumpernickel."
+        ct_single = CarefulTranscriber(FakeInner("Kitchen.", HINTS, hints_used=True))
+        assert await ct_single.transcribe(quiet) == "Kitchen."
+        assert await ct_single.transcribe(silence) == ""
+
+        ct_pair = CarefulTranscriber(FakeInner("Nori, Bramble.", HINTS, hints_used=True))
+        assert await ct_pair.transcribe(quiet) == ""
+
+        # Recogniser that ignores hints (hints_used=False or attribute absent): hint filter does NOT run.
+        ct_ignored = CarefulTranscriber(FakeInner(FULL_LIST, HINTS, hints_used=False))
+        assert await ct_ignored.transcribe(loud) == FULL_LIST
+        ct_unknown = CarefulTranscriber(FakeInner("Nori, Bramble.", HINTS))
+        assert await ct_unknown.transcribe(quiet) == "Nori, Bramble."
 
         # Clearing inner.hints disables hint-list filtering for subsequent turns.
-        inner = FakeInner(FULL_LIST, HINTS)
+        inner = FakeInner(FULL_LIST, HINTS, hints_used=True)
         ct_clear = CarefulTranscriber(inner)
         assert await ct_clear.transcribe(loud) == ""
         inner.hints = ()

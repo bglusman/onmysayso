@@ -13,10 +13,11 @@ from onmysayso_client.wyoming_client import WyomingTranscriber
 
 
 class _FakeWyomingClient:
-    def __init__(self, text: str = "feed Pumpernickel") -> None:
+    def __init__(self, text: str = "feed Pumpernickel", *, context: dict[str, Any] | None = None) -> None:
         self.events: list[Any] = []
         self._sent = False
         self._text = text
+        self._context = context
 
     async def __aenter__(self) -> _FakeWyomingClient:
         return self
@@ -30,7 +31,7 @@ class _FakeWyomingClient:
     async def read_event(self) -> Any:
         if not self._sent:
             self._sent = True
-            return Transcript(text=self._text).event()
+            return Transcript(text=self._text, context=self._context).event()
         return None
 
 
@@ -38,11 +39,36 @@ async def test_wyoming_transcriber_omits_hints_when_empty() -> None:
     client = _FakeWyomingClient()
     stt = WyomingTranscriber("127.0.0.1", 10300, language="en", client_factory=lambda _h, _p: client)
     assert await stt.transcribe(b"\x00\x00" * 10) == "feed Pumpernickel"
+    assert stt.hints_used is False
     req = Transcribe.from_event(client.events[0])
     assert req.language == "en"
     assert req.transcript_names is None
     assert req.transcript_terms is None
     assert req.context is None
+
+
+async def test_wyoming_transcriber_tracks_hints_used_from_server_context() -> None:
+    used = _FakeWyomingClient(context={"hints_used": True})
+    stt = WyomingTranscriber("127.0.0.1", 10300, language="en", terms=["Pumpernickel"], client_factory=lambda _h, _p: used)
+    await stt.transcribe(b"\x00\x00" * 10)
+    assert stt.hints_used is True
+
+    # set_hints clears stale hints_used.
+    stt.set_hints((), ["Pumpernickel"])
+    assert stt.hints_used is False
+
+    # Server that ignores hints (no context / no hints_used) sets hints_used=False.
+    ignored = _FakeWyomingClient(context=None)
+    stt._client_factory = lambda _h, _p: ignored
+    await stt.transcribe(b"\x00\x00" * 10)
+    assert stt.hints_used is False
+
+    # Server claiming hints_used=True when client sent NO hints still yields False.
+    stt.set_hints((), ())
+    bogus = _FakeWyomingClient(context={"hints_used": True})
+    stt._client_factory = lambda _h, _p: bogus
+    await stt.transcribe(b"\x00\x00" * 10)
+    assert stt.hints_used is False
 
 
 async def test_wyoming_transcriber_sends_names_terms_and_initial_prompt() -> None:

@@ -39,6 +39,12 @@ def test_household_and_personal_words_roundtrip_and_hide_private_words_without_w
     bad_raw = json.loads(raw_text)
     bad_raw["people"]["Maya"]["words"] = [HIDDEN]
     assert "hidden value" in page.refused("settings.write_text", {"text": json.dumps(bad_raw)})["message"]
+    # Also refuse when the hidden placeholder list has the same length as the current words list.
+    bad_same_len = json.loads(raw_text)
+    bad_same_len["people"]["Maya"]["words"] = [HIDDEN, HIDDEN]
+    assert "hidden value" in page.refused("settings.write_text", {"text": json.dumps(bad_same_len)})["message"]
+    # Also refuse saving the hidden placeholder directly as a word.
+    assert page.refused("people.change", {"name": "Maya", "words": [HIDDEN]})["message"]
 
     # An app token without `words` permission must not see private speech words anywhere.
     token = page.do("admin.let_in", {"name": "Quiet reader", "words": False, "groups": ["people"]})["token"]

@@ -199,18 +199,22 @@ def test_a_phrase_invented_from_noise_is_not_answered_and_one_really_said_is(tex
     assert len(stt.heard) == 1 and [a[0] for a in brain.asked] == ([text] if answered else [])
 
 
-@pytest.mark.parametrize("text, sound, answered", [
-    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, False),
-    ("Nori, Bramble, Nori, Bramble.", LOUD, False),
-    ("Pumpernickel.", FAINT, False),
-    ("Pumpernickel.", LOUD, True),
+@pytest.mark.parametrize("text, sound, hints_used, answered", [
+    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, True, False),
+    ("Nori, Bramble, Nori, Bramble, Nori, Bramble.", LOUD, True, False),
+    ("Nori, Bramble, Nori, Bramble.", LOUD, True, True),
+    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, False, True),
+    ("Pumpernickel.", FAINT, True, True),
+    ("Pumpernickel.", LOUD, True, True),
 ])
-def test_hallucinated_hint_list_never_reaches_brain_log_or_child_training(text, sound, answered, caplog):
+def test_hallucinated_hint_list_never_reaches_brain_log_or_child_training(text, sound, hints_used, answered, caplog):
     class HintStub(StubTranscriber):
         hints = ("Nori", "Bramble", "Kitchen", "Bramblewood", "Quokka Club", "Pumpernickel")
 
+    stub = HintStub(text)
+    stub.hints_used = hints_used  # type: ignore[attr-defined]
     seen_training: list[str] = []
-    t, brain, stt, _, core = make(stt=HintStub(text))
+    t, brain, stt, _, core = make(stt=stub)
     core._child_training = type(  # type: ignore[assignment]
         "FakeTraining",
         (),

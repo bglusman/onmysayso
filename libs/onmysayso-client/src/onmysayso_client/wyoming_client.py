@@ -39,19 +39,27 @@ class WyomingTranscriber:
         self._client_factory = client_factory
         self._names: tuple[str, ...] = clean_words(names)
         self._terms: tuple[str, ...] = clean_words(terms)
+        self._hints_used: bool = False
 
     def set_hints(self, names: Sequence[str] = (), terms: Sequence[str] = ()) -> None:
         """Replace recognition bias hints (names take priority over terms). Never logged."""
         self._names = clean_words(names)
         self._terms = clean_words(terms)
+        self._hints_used = False
 
     @property
     def hints(self) -> tuple[str, ...]:
         """Current recognition bias hints (names then terms). Never logged."""
         return clean_words((*self._names, *self._terms))
 
+    @property
+    def hints_used(self) -> bool:
+        """Whether the recogniser confirmed applying hints on the last transcript."""
+        return self._hints_used
+
     async def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         """16 kHz mono 16-bit PCM -> text, bounded by the timeout."""
+        self._hints_used = False
         try:
             return await asyncio.wait_for(self._transcribe(pcm, language or self._language), timeout=self._timeout)
         except (OSError, asyncio.TimeoutError, EOFError) as e:
@@ -59,7 +67,8 @@ class WyomingTranscriber:
 
     async def _transcribe(self, pcm: bytes, language: str) -> str:
         names, terms = self._names, self._terms
-        if names or terms:
+        sent_hints = bool(names or terms)
+        if sent_hints:
             prompt = hint_prompt((*names, *terms))
             event = Transcribe(
                 language=language,
@@ -80,7 +89,11 @@ class WyomingTranscriber:
             await client.write_event(AudioStop().event())
             while (event := await client.read_event()) is not None:
                 if Transcript.is_type(event.type):
-                    return Transcript.from_event(event).text.strip()
+                    tr = Transcript.from_event(event)
+                    self._hints_used = bool(
+                        sent_hints and isinstance(tr.context, dict) and tr.context.get("hints_used") is True
+                    )
+                    return tr.text.strip()
         raise EOFError("server closed before sending a transcript")
 
 

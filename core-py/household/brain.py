@@ -2107,12 +2107,20 @@ class HouseholdBrain:
         names: list[str] = []
         terms: list[str] = []
         if outcome.send_names:
+            unknown_names: set[str] = set()
+            if not outcome.send_unknown_names:
+                for d in self._cfg.devices:
+                    if d.user and d.ceiling == "unknown":
+                        unknown_names.add(d.user.casefold())
+                    for spec in d.attested_accounts.values():
+                        if spec.ceiling == "unknown":
+                            unknown_names.add(spec.person.casefold())
             seen_people: list[str] = []
             for d in self._cfg.devices:
-                if d.user and (outcome.send_unknown_names or d.ceiling != "unknown"):
+                if d.user and d.user.casefold() not in unknown_names:
                     seen_people.append(d.user)
                 for spec in d.attested_accounts.values():
-                    if outcome.send_unknown_names or spec.ceiling != "unknown":
+                    if spec.person.casefold() not in unknown_names:
                         seen_people.append(spec.person)
             names.extend(seen_people)
             if room and not room.startswith(("!", "#")):
