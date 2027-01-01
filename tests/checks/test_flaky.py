@@ -1752,3 +1752,12 @@ class TestCrossChild(CrossBase):
         "tests/test_same_base.py::TestSubA::test_shared",
         "tests/test_same_base.py::TestSubDisabled::test_from_disabled",
     ]
+
+
+def test_a_ci_part_has_room_for_a_slower_machine_than_it_was_sized_on() -> None:
+    """Parts are sized to SHARD_TARGET_SECONDS; running out fails the gate, so the limit is a hang guard only."""
+    text = (ROOT / ".github" / "workflows" / "flaky-part.yml").read_text(encoding="utf-8")
+    budgets = [float(b) for b in re.findall(r"--budget (\d+)", text)]
+    minutes = [int(m) for m in re.findall(r"timeout-minutes: (\d+)", text)]
+    assert budgets and all(b >= 5 * flaky.SHARD_TARGET_SECONDS for b in budgets)
+    assert minutes and all(m * 60 >= max(budgets) + 180 for m in minutes)
