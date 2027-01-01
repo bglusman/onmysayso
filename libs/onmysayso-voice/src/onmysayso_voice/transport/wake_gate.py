@@ -221,7 +221,7 @@ class GateDecision:
 
 class WakeGate:
     def __init__(self, detector: WakeDetector | None = None, *, mode: str = ALWAYS, idle_s: float = DEFAULT_IDLE_S,
-                 ack: str = "Yes?", close_ack: str = "Okay.", clock: Callable[[], float] = time.monotonic,
+                 ack: str = "Yes?", close_ack: str = "Okay.", clock: Callable[[], float] = lambda: time.monotonic(),  # looked up at each use: tests make up time
                  switchable: bool = True) -> None:
         """``switchable=False``: nobody can change the mode by asking (a device that is always in the room, not one call)."""
         if mode not in LISTENING_MODES:

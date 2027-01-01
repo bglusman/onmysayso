@@ -9,7 +9,7 @@ import pytest
 
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import Speaker, VoiceCore, WakeGate
-from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.reply_budget import (
     OFFER, absolute_for, budget, is_continue, wants_detail, words,
 )
@@ -178,7 +178,7 @@ def test_a_long_reply_is_cut_with_an_offer_and_the_brain_was_told_the_limit():
     async def script():
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == [" ".join(sentence(18, c) for c in "ab") + " " + OFFER]
     assert brain.asked == [("tell me about it", "always", 40)]
 
@@ -191,7 +191,7 @@ def test_go_on_speaks_the_rest_without_asking_the_brain_again():
         await say(t, ADULT)
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert len(brain.asked) == 1
     assert tts.said[1] == " ".join(sentence(18, c) for c in "cd")  # the rest fits: spoken whole, no second offer
 
@@ -205,7 +205,7 @@ def test_a_long_rest_is_cut_again_and_can_be_continued_again():
         for _ in range(3):
             await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert len(brain.asked) == 1 and len(tts.said) == 3
     assert all(s.endswith(OFFER) for s in tts.said[:2])
     for s in tts.said:
@@ -220,7 +220,7 @@ def test_a_new_topic_drops_the_rest_and_a_later_go_on_means_nothing():
         for _ in range(3):
             await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert [a[0] for a in brain.asked] == ["tell me about it", "what is the weather", "go on"]  # "go on" went to the model
     assert tts.said[1] == "It is cloudy."
 
@@ -234,7 +234,7 @@ def test_a_game_ruling_is_spoken_whole_and_nothing_is_held_back():
         await say(t, ADULT)
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said[0] == LONG and OFFER not in tts.said[0]
     assert len(brain.asked) == 2  # nothing was held, so "go on" went to the brain
 
@@ -247,7 +247,7 @@ def test_a_request_for_detail_raises_the_budget():
     async def script():
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert brain.asked[0][2] == 75
     spoken = tts.said[0].removesuffix(OFFER).strip()
     assert 40 < words(spoken) <= absolute_for(75)
@@ -260,7 +260,7 @@ def test_without_a_limit_the_full_reply_is_spoken_and_no_limit_is_sent():
     async def script():
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == [LONG] and brain.asked[0][2] is None
 
 
@@ -271,7 +271,7 @@ def test_the_call_reports_its_listening_mode_to_the_brain():
     async def script():
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert brain.asked[0][1] == "wake_word"
 
 
@@ -289,7 +289,7 @@ def test_a_due_timer_is_spoken_into_the_call_and_opens_a_short_window():
         await asyncio.sleep(0.15)
         assert gate.window_open("acct-adult")
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["Your pasta timer is done."]
     assert brain.sink is None  # the call is over: nothing is routed to it any more
 
@@ -304,7 +304,7 @@ def test_a_label_is_not_read_out_when_someone_who_is_not_an_adult_is_in_the_call
         brain.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["A timer is done."]
 
 
@@ -321,7 +321,7 @@ def test_an_announcement_waits_for_the_reply_that_is_playing():
         assert tts.said == ["The answer is long enough."]  # not yet: one voice at a time
         await asyncio.sleep(0.6)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["The answer is long enough.", "Your timer is done."]
 
 
@@ -355,7 +355,7 @@ def test_an_announcement_is_scrubbed_against_who_is_in_the_call_when_it_is_spoke
         t.add_speaker(GUEST)  # a guest joins while the announcement waits for the floor
         await asyncio.sleep(0.8)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["The answer is long enough.", "A timer is done."]
 
 
@@ -377,7 +377,7 @@ def test_go_on_in_a_lower_voice_is_not_read_the_rest_of_a_higher_turn():
         await say(t, ADULT)
         await say(t, ADULT)  # a child's voice on the adult's account
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert len(brain.asked) == 2  # "go on" went to the brain at the child's access, not to the held rest
     assert not any(c in " ".join(tts.said) for c in ("endc", "endd"))
 
@@ -395,7 +395,7 @@ def test_a_speaker_who_rejoins_is_not_evicted_by_the_old_stream_finishing():
         await asyncio.sleep(0.8)  # the old stream has now finished its cleanup
         assert "acct-adult" in core._speakers
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
 
 
 def test_noise_under_the_minimum_during_a_reply_does_not_make_the_next_turn_an_echo():
@@ -420,7 +420,7 @@ def test_noise_under_the_minimum_during_a_reply_does_not_make_the_next_turn_an_e
         await asyncio.sleep(1.5)  # the reply is over
         await say(t, ADULT)  # the speaker repeats the words of the reply on purpose
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert len(brain.asked) == 2
 
 
@@ -470,7 +470,7 @@ def test_stop_discards_the_rest_so_a_later_yes_does_not_speak_it():
         for _ in range(3):
             await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert not any(" ".join(sentence(18, c) for c in "cd") in said for said in tts.said)  # the dismissed rest was never spoken
     assert [a[0] for a in brain.asked][-1] == "ok"  # it went to the model as a fresh turn
 
@@ -501,7 +501,7 @@ def test_go_on_is_not_spoken_when_the_speaker_check_fails_and_the_core_sees_the_
         await say(t, ADULT)
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     rest = " ".join(sentence(18, c) for c in "cd")
     assert rest not in tts.said and tts.said[-1] == "Sorry, which one?"
     assert [a[0] for a in brain.asked] == ["tell me about it", "yes"] and brain.checks[1].mixed is True
@@ -517,7 +517,7 @@ def test_a_timer_label_is_not_read_to_a_listener_who_has_published_no_microphone
         brain.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["A timer is done."]
 
     brain2 = VoiceBrain("ok")
@@ -529,7 +529,7 @@ def test_a_timer_label_is_not_read_to_a_listener_who_has_published_no_microphone
         brain2.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core2, t2, script2), 20))
+    run_simulated(asyncio.wait_for(drive(core2, t2, script2), 20))
     assert tts2.said == ["A timer is done."]
     brain3 = VoiceBrain("ok")
     t3, tts3, core3 = build([], brain3)
@@ -540,7 +540,7 @@ def test_a_timer_label_is_not_read_to_a_listener_who_has_published_no_microphone
         brain3.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core3, t3, script3), 20))
+    run_simulated(asyncio.wait_for(drive(core3, t3, script3), 20))
     assert tts3.said == ["Your surprise party timer is done."]
 
 
@@ -556,7 +556,7 @@ def test_what_came_of_an_earlier_request_is_told_only_among_adults(roster, said)
         brain.sink("acct-adult", "announcement", "The surprise party is at eight.", None, None)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == [said]
 
 
@@ -571,7 +571,7 @@ def test_a_timer_label_is_scrubbed_for_a_listener_who_joined_after_the_roster_wa
         brain.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["A timer is done."]
 
 
@@ -590,7 +590,7 @@ def test_beside_a_child_an_alarm_or_reminder_says_what_it_is_and_no_more(kind: s
             brain.sink("acct-adult", kind, text, None, None)
             await asyncio.sleep(0.15)
 
-        asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+        run_simulated(asyncio.wait_for(drive(core, t, script), 20))
         assert [s.replace("six thirty", "6:30") for s in tts.said] == [expected]
 
 
@@ -602,7 +602,7 @@ def test_the_offer_to_go_on_does_not_make_the_reply_a_question_for_the_echo_filt
     async def script():
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said[0].endswith(OFFER) and core._spoken.asked is False
     assert core._is_echo("a0 a1 a2 a3", [core._spoken])  # a short repeat of its words is still its echo
 
@@ -627,7 +627,7 @@ def test_go_on_is_not_spoken_for_any_failing_check(check):
         await say(t, ADULT)
         await say(t, ADULT)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert " ".join(sentence(18, c) for c in "cd") not in tts.said and [a[0] for a in brain.asked] == ["tell me about it", "yes"]
 
 
@@ -645,5 +645,5 @@ def test_a_roster_that_cannot_be_read_says_the_least_and_still_announces():
         brain.sink("acct-adult", "timer", "Your surprise party timer is done.", "surprise party", 60)
         await asyncio.sleep(0.15)
 
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
     assert tts.said == ["A timer is done."]

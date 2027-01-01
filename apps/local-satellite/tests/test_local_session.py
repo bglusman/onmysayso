@@ -15,6 +15,8 @@ from onmysayso_voice.transport.raw_audio import recording_env
 from onmysayso_voice.speakerid.access import PROFILES
 from local_satellite.session import Session
 
+SIMULATED_TIME = True  # the room and the satellite share a made-up clock: see satfakes
+
 
 class Running:
     def __init__(self, room, cfg=None, **kw):

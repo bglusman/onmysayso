@@ -3,10 +3,62 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import selectors
+import time
+from collections.abc import AsyncIterator, Coroutine
+from typing import Any
 
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.transport.types import Speaker, SpeakerStream, Transport
+
+
+class _SkippingSelector(selectors.DefaultSelector):
+    """Where the loop would sleep until its next timer, the clock jumps there instead."""
+
+    now = 0.0
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        events = super().select(0)
+        if events or timeout == 0:
+            return events
+        if timeout is None:
+            return super().select(None)
+        self.now += timeout
+        return []
+
+
+class SimulatedTime(asyncio.SelectorEventLoop):
+    """A loop where time passes only when nothing is left to do, so work takes none of it: a busy machine makes a test slower
+    but never changes what happens first. "Threads" run where they are called, because a clock that went on while a real one
+    worked would depend on the machine again. Not for a test that waits on a real socket or process."""
+
+    def __init__(self) -> None:
+        self._skipping = _SkippingSelector()
+        self._skipping.now = time.monotonic()
+        super().__init__(self._skipping)
+
+    def time(self) -> float:
+        return self._skipping.now
+
+    def run_in_executor(self, executor: Any, func: Any, *args: Any) -> asyncio.Future[Any]:
+        done = self.create_future()
+        try:
+            done.set_result(func(*args))
+        except Exception as e:  # noqa: BLE001 - handed to whoever awaits it
+            done.set_exception(e)
+        return done
+
+
+def run_simulated(main: Coroutine[Any, Any, Any]) -> Any:
+    """``asyncio.run`` on a made-up clock, which ``time.monotonic`` and ``time.perf_counter`` read too. A clock that was taken
+    as a default argument before this keeps the real one: pass it ``time.monotonic`` while this runs."""
+    with asyncio.Runner(loop_factory=SimulatedTime) as runner:
+        real = time.monotonic, time.perf_counter
+        time.monotonic = time.perf_counter = runner.get_loop().time
+        try:
+            return runner.run(main)
+        finally:
+            time.monotonic, time.perf_counter = real
 
 
 class FakeTransport(Transport):
