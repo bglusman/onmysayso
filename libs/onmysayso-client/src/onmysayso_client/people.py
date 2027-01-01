@@ -94,6 +94,9 @@ def people_section(section: dict[str, Any], errors: list[str]) -> People:
             for g in alike):
         errors.append(f"{where} sounds_alike must be a list of groups of two or more names from accounts or newcomers, such as [[\"alex\", \"sam\"]]")
         alike = []
+    if alike and unknown in accounts.values():  # a turn that is not clearly one of them would become that person's
+        errors.append(f"{where} sounds_alike needs an unknown account that is nobody's: {unknown!r} is also the account of "
+                      f"{' and '.join(sorted(n for n, a in accounts.items() if a == unknown))}. Give unknown an account of its own, or remove sounds_alike")
     phrases = section.get("private_phrases", [])
     if not isinstance(phrases, list) or any(not isinstance(p, str) or not p.strip() for p in phrases):
         errors.append(f"{where} private_phrases must be a list of phrases")

@@ -224,6 +224,17 @@ def test_a_mistake_in_who_sounds_alike_is_said(wrong):
         config(people=PEOPLE["people"] | {"sounds_alike": wrong})
 
 
+@pytest.mark.parametrize("theirs", [ALEX, KID])
+def test_who_sounds_alike_is_refused_when_unknown_voices_count_as_somebody(theirs):
+    """Else a turn of one that is not clear would be on the other's account, or a third one's, with their history."""
+    shared = PEOPLE["people"] | {"unknown": theirs, "accounts": {"alex": ALEX, "kid": KID, "sam": "kitchen-sam"}}
+    assert config(people=shared).people.unknown == theirs  # allowed by itself, and with an empty list
+    assert config(people=shared | {"sounds_alike": []}).people.sounds_alike == ()
+    who = "alex" if theirs == ALEX else "kid"
+    with pytest.raises(ConfigError, match=f"sounds_alike needs an unknown account that is nobody's: '{theirs}' is also the account of {who}"):
+        config(people=shared | {"sounds_alike": [["alex", "sam"]]})
+
+
 async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0] if np.abs(x).max() > 0.3 else [0.0, 1.0]))
     store = ProfileStore()

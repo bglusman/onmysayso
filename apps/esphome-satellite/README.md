@@ -89,7 +89,10 @@ and deletes nothing lasting, and it cannot cancel all timers at once. It does no
 Voices learned only in a quiet place can hide that they will be confused across a room. If you know that two people sound alike, name them: `sounds_alike = [["alex", "sam"]]`.
 They are then held to twice the margin, too: a turn of one who is not clearly ahead of the other reaches the assistant as an unknown voice, with no more rights than the lower of the two has,
 and no more than it would have without this setting, in a call too. So one is less often taken for the other, and both are more often nobody in particular. It is only about what the
-assistant does with a turn: introducing somebody, learning voices and who spoke last go on as without it. It is empty by default, and takes names from `accounts` and `newcomers`. Learn such voices in the room where they will be used as well as up close ("Meet Alex" adds to what is known; `learn` on the command line replaces it).
+assistant does with a turn: introducing somebody, learning voices and who spoke last go on as without it. It is empty by default, and takes names from `accounts` and `newcomers`.
+It needs an `unknown` account that is nobody's: the device does not start with both `sounds_alike` and a person's account as `unknown`.
+An unsure "no" may not cancel an offer ("Shall I play it in the kitchen?") either: it counts as an unknown voice's, and the offer stays open for up to a minute, so that a later clear "yes" still does it.
+Say a full sentence to be sure. Learn such voices in the room where they will be used as well as up close ("Meet Alex" adds to what is known; `learn` on the command line replaces it).
 
 In a **shared room**, a remark that only goes on from your last one has your rights only if it also sounds like you. A very
 short "yes" or "stop" may not: then it runs with `unknown_ceiling`, and you are asked for a full sentence when it matters.
