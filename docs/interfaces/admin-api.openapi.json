@@ -5125,6 +5125,145 @@
     }
    }
   },
+  "/api/v1/people/set_voice_kind": {
+   "post": {
+    "operationId": "people.set_voice_kind",
+    "summary": "Changes the saved role of a voice-introduced person at one satellite.",
+    "tags": [
+     "people"
+    ],
+    "responses": {
+     "200": {
+      "description": "Done, or a question first.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "done",
+            "ask"
+           ]
+          },
+          "result": {
+           "type": "object",
+           "properties": {
+            "voice": {
+             "type": "string"
+            },
+            "role": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "voice",
+            "role"
+           ],
+           "additionalProperties": false
+          },
+          "question": {
+           "$ref": "#/components/schemas/Question"
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/Refused400"
+     },
+     "401": {
+      "$ref": "#/components/responses/Refused401"
+     },
+     "403": {
+      "$ref": "#/components/responses/Refused403"
+     },
+     "404": {
+      "$ref": "#/components/responses/Refused404"
+     },
+     "409": {
+      "$ref": "#/components/responses/Refused409"
+     },
+     "422": {
+      "$ref": "#/components/responses/Refused422"
+     },
+     "429": {
+      "$ref": "#/components/responses/Refused429"
+     }
+    },
+    "security": [
+     {
+      "token": []
+     },
+     {
+      "cookie": [],
+      "csrf": []
+     }
+    ],
+    "x-right": "change",
+    "x-kind": "act",
+    "x-undo": false,
+    "x-restart": "satellite",
+    "x-asks-first": true,
+    "x-destructive": false,
+    "x-mcp": "people_set_voice_kind",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "satellite": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "[a-z0-9][a-z0-9._-]*",
+          "description": "the id of the satellite, as satellites.list gives it",
+          "examples": [
+           "kitchen-speaker"
+          ]
+         },
+         "voice": {
+          "type": "string",
+          "maxLength": 60
+         },
+         "role": {
+          "type": "string",
+          "enum": [
+           "adult",
+           "teen",
+           "child"
+          ],
+          "description": "what somebody counts as"
+         },
+         "confirm": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "the number of the question that this answers with yes"
+         },
+         "look": {
+          "type": "boolean",
+          "description": "only say what would change, and give a number to do it with"
+         }
+        },
+        "required": [
+         "satellite",
+         "voice",
+         "role"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/privacy/delete_record": {
    "post": {
     "operationId": "privacy.delete_record",

@@ -72,7 +72,7 @@ EXAMPLES: dict[str, dict[str, Any] | Callable[[Page], dict[str, Any]]] = {
     "people.set_right": {"name": "Jonas", "right": "LOCKS", "allowed": True},
     "people.remove": {"name": "Theo"},
     "people.forget_voice": {"satellite": "kitchen-speaker", "voice": "theo"},
-    "people.set_voice_kind": {"satellite": "kitchen-speaker", "voice": "robin", "role": "child"},
+    "people.set_voice_kind": {"satellite": "kitchen-speaker", "voice": "theo", "role": "adult"},
     "skills.switch": {"skill": "recipes", "on": False}, "skills.set_order": {"order": ["song", "ebook"]}, "skills.set_word": {"word": "tune", "skill": "song"},
     "skills.set_music": {"service": "none"},
     "privacy.set_record": {"on": False}, "privacy.delete_record": {},

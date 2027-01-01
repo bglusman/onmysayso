@@ -303,6 +303,7 @@ KNOWN_CORE_BRAIN_HOOKS: dict[str, str] = {
     "take_verbatim": "multi_person_games",
     "take_ignored": "followup_listening",
     "take_listening_mode": "wake_word_by_voice",
+    "set_introduced_role_source": "introductions",
 }
 
 # ---------------------------------------------------------------------------------------------------------------

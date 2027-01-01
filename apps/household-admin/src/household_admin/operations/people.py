@@ -344,7 +344,8 @@ def forget_voice(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
 
 @registry.act("people.set_voice_kind", "Changes the saved role of a voice-introduced person at one satellite.",
               takes={"satellite": SATELLITE, "voice": text(longest=60), "role": ROLE}, needs=("satellite", "voice", "role"),
-              gives=thing({"voice": STR, "role": STR}), restart=Restart.SATELLITE)
+              gives=thing({"voice": STR, "role": STR}), restart=Restart.SATELLITE,
+              asks="Give this person these rights?", confirm="They may then do by voice what that role allows.", asks_if=lambda args: args["role"] != "child")
 def set_voice_kind(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     name = say_satellite(ctx.ws.current().draft, args["satellite"])
     ctx.live.set_voice_kind(args["satellite"], args["voice"], args["role"])
