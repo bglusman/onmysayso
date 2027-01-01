@@ -2018,6 +2018,8 @@ class Introductions:
         except ValueError:
             return
         for acct in pending:
+            if any(meta.account == acct for meta in self._voices.store.introduced.values()):
+                continue  # still saved: only somebody forgotten is cleared
             try:
                 res: Any = forgetter(acct, by=asker_account)
                 removed, reason = await res if inspect.isawaitable(res) else res
@@ -2039,10 +2041,14 @@ class Introductions:
         meta = self._voices.store.introduced.get(name)
         if meta is None:
             return self._forget(name)
-        acct = meta.account
+        noted = record_pending_clear(self._profiles, meta.account, "pending")
+        reply = await self._clear_on_core(name, meta.account, self._forget(name), asker_account=asker_account)
+        if not noted and "stay on the core" in reply:
+            reply = reply.split(" Only the account name")[0] + " I also couldn't write that down, so it will not be tried again."
+        return reply
+
+    async def _clear_on_core(self, name: str, acct: str, base: str, *, asker_account: str | None) -> str:
         title = name.title()
-        record_pending_clear(self._profiles, acct, "pending")
-        base = self._forget(name)
         forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
         if not callable(forgetter):
             record_pending_clear(self._profiles, acct, "no_forget_method")

@@ -1811,3 +1811,58 @@ def test_round4_smoke_connection_refused_even_when_state_populated(tmp_path: Pat
 
     asyncio.run(run())
 
+
+
+class _CannotClear(_Brain):
+    """A core that answers that its store cannot clear, and notes what it was asked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str] = []
+
+    async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+        self.asked.append(account)
+        return False, "unsupported_store"
+
+
+def test_the_print_goes_even_when_the_account_cannot_be_noted(tmp_path: Path) -> None:
+    rig = _Rig(tmp_path, brain=_CannotClear())
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN)
+        (tmp_path / "voices.npz.to-clear.json").mkdir()  # the note cannot be written
+        await rig.say(ALEX, "Forget Robin.")
+        reply = await rig.say(ALEX, "Yes, delete Robin's voice.")
+        assert "no longer know Robin" in reply and "couldn't write that down" in reply
+        assert "account name is kept" not in reply
+        assert "robin" not in ProfileStore.load(rig.profiles).roles
+
+    assert rig.profiles == tmp_path / "voices.npz"
+    asyncio.run(run())
+
+
+def test_a_retry_never_clears_somebody_whose_voice_is_still_saved(tmp_path: Path) -> None:
+    from onmysayso_voice.speakerid.policy import record_pending_clear
+
+    brain = _CannotClear()
+    rig = _Rig(tmp_path, brain=brain)
+
+    async def run() -> None:
+        await rig.enroll_new("Robin", ROBIN)
+        acct = ProfileStore.load(rig.profiles).introduced["robin"].account
+        assert record_pending_clear(rig.profiles, acct, "core_down")
+        brain.asked.clear()
+        await rig.device._retry_pending_clear(asker_account="k-alex")
+        assert brain.asked == []
+
+    asyncio.run(run())
+
+
+def test_an_unreadable_list_is_kept_aside_not_overwritten(tmp_path: Path) -> None:
+    from onmysayso_voice.speakerid.policy import load_pending_clear, record_pending_clear
+
+    profiles = tmp_path / "voices.npz"
+    (tmp_path / "voices.npz.to-clear.json").write_text('{"voice-robin-0', encoding="utf-8")
+    assert record_pending_clear(profiles, "voice-sam-00000000")
+    assert load_pending_clear(profiles) == {"voice-sam-00000000": "pending"}
+    assert (tmp_path / "voices.npz.to-clear.json.unreadable").read_text(encoding="utf-8") == '{"voice-robin-0'

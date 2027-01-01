@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import fcntl
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 class Role(enum.Enum):
@@ -701,7 +704,8 @@ def _read_pending_clear(sidecar: Path) -> dict[str, str]:
         raw = json.loads(sidecar.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        log.error("the still-to-clear list cannot be read: %s", type(e).__name__)
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -717,19 +721,28 @@ def load_pending_clear(path: Path) -> dict[str, str]:
     return _read_pending_clear(pending_clear_path(path))
 
 
-def record_pending_clear(path: Path, account: str, reason: str = "pending") -> None:
-    """Add or update ``account`` in the still-to-clear sidecar beside ``path`` (account name and status only)."""
+def record_pending_clear(path: Path, account: str, reason: str = "pending") -> bool:
+    """Add or update ``account`` in the still-to-clear sidecar beside ``path`` (account name and status only).
+
+    False when it could not be written down. It never raises for that: deleting a voice print must not depend on this file."""
     acct = account.strip().lower()
     if not acct:
-        return
+        return False
     sidecar = pending_clear_path(path)
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
     status = reason if reason in PENDING_CLEAR_REASONS else "pending"
-    with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        entries = _read_pending_clear(sidecar)
-        entries[acct] = status
-        _write_pending_clear_locked(sidecar, entries)
+    try:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        with sidecar.with_name(sidecar.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _read_pending_clear(sidecar)
+            if not entries and sidecar.is_file() and sidecar.stat().st_size:
+                os.replace(sidecar, sidecar.with_name(sidecar.name + ".unreadable"))  # kept for a person, not overwritten
+            entries[acct] = status
+            _write_pending_clear_locked(sidecar, entries)
+    except OSError as e:
+        log.error("an account to clear could not be written down: %s", type(e).__name__)
+        return False
+    return True
 
 
 def remove_pending_clear(path: Path, account: str) -> None:
