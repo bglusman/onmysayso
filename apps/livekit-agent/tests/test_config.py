@@ -2,6 +2,7 @@ import pytest
 from lkhelpers import ENV
 
 from livekit_agent.config import ConfigError, load_config, parse_config
+from livekit_agent.room_agent import build_core  # loaded with the file: the libraries behind it set loggers and warning filters
 
 
 def test_valid_config_parses(cfg):
@@ -371,7 +372,6 @@ def test_turn_silence_s_parses_and_accepts_env_override(raw):
 
 
 def test_turn_silence_s_with_people_caps_detector_headroom_and_build_core_hang(raw, tmp_path):
-    from livekit_agent.room_agent import build_core
     from onmysayso_voice.transport.segment import EnergyVad
 
     profiles = tmp_path / "voices.npz"
