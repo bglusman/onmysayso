@@ -474,9 +474,9 @@ def parse_duration_text(text: str) -> int | None:
     cleaned = " ".join(text.lower().split())  # runs of spaces made the split below take seconds
     if not cleaned:
         return None
-    cleaned = re.sub(r"\b(?:an|a|one)\s+hour\s+and\s+a\s+half\b", "90 minutes", cleaned)
-    cleaned = re.sub(r"\b(?:half\s+an|a\s+half|half\s+a|half)\s+hour\b", "30 minutes", cleaned)
-    cleaned = re.sub(r"\b(?:half\s+a|a\s+half)\s+minute\b", "30 seconds", cleaned)
+    cleaned = re.sub(r"\b(?:an|a|one)\s+hour\s+and\s+a\s+half\b", "1.5 hours", cleaned)  # as hours: minutes said after it are no repeated unit
+    cleaned = re.sub(r"\b(?:half\s+an|a\s+half|half\s+a|half)\s+hour\b", "0.5 hours", cleaned)
+    cleaned = re.sub(r"\b(?:half\s+a|a\s+half)\s+minute\b", "0.5 minutes", cleaned)
     cleaned = re.sub(r"\b(?:a\s+)?couple(?:\s+of)?\b", "2", cleaned)
     segments = re.split(r"\s*(?:,\s*and\s+|,\s*|\s+and\s+)\s*", cleaned)
     total = 0.0

@@ -319,11 +319,12 @@ def _extract_date(buf: _Text, today: dt.date) -> tuple[dt.date | None, int | Non
         day = (m.group("day") or m.group("day2")).lower()
         base = today + dt.timedelta(days={"today": 0, "tomorrow": 1}[day] if day in ("today", "tomorrow") else (_WEEKDAYS[day] - today.weekday()) % 7)
         n = int(_count(m.group("n"))) if m.group("n") else 1
-        if n > _MAX_AHEAD_S // (14 * 86400) or len(m.group("n") or "") > 40:  # ``_w2i`` reads nothing that long
+        days = n * (1 if (m.group("unit") or "week").startswith("day") else 14 if (m.group("unit") or "").startswith("fort") else 7)
+        if days > _MAX_AHEAD_S // 86400 or len(m.group("n") or "") > 40:  # ``_w2i`` reads nothing that long
             raise _BadDate("That is too far off.")
         if n > 0:
             _blank(buf, m.start(), m.end())
-            return base + dt.timedelta(days=n * (1 if (m.group("unit") or "week").startswith("day") else 14 if (m.group("unit") or "").startswith("fort") else 7)), None, False
+            return base + dt.timedelta(days=days), None, False
     if m := _WD_NTH_RE.search(text):
         found = _nth_day(_w2i(m.group("day")) or 0, today, month=_MONTHS[m.group("mon").lower()] if m.group("mon") else None, weekday=_WEEKDAYS[m.group("wd").lower()])
         _blank(buf, m.start(), m.end())

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from onmysayso_tools.alarm_time import parse_when, said_once
@@ -128,6 +129,34 @@ def test_a_unit_said_twice_is_not_added_up(first: int, second: int, unit: str) -
     phrase = f"{first} {unit}s {second} {unit}s"
     assert parse_duration_text(phrase) is None
     assert parse_set_timer_args(f"set a timer for {phrase}") is None
+
+
+@PROPS
+@given(lead=st.sampled_from([("half an hour", 1800), ("a half hour", 1800), ("an hour and a half", 5400), ("one hour and a half", 5400)]),
+       minutes=st.integers(1, 59), joint=st.sampled_from([" and ", " ", ", "]))
+@example(lead=("half an hour", 1800), minutes=5, joint=" and ")
+@example(lead=("an hour and a half", 5400), minutes=10, joint=" and ")
+def test_minutes_said_after_a_fraction_of_an_hour_are_added(lead: tuple[str, int], minutes: int, joint: str) -> None:
+    assert parse_duration_text(f"{lead[0]}{joint}{minutes} minutes") == lead[1] + minutes * 60
+
+
+@PROPS
+@given(n=st.integers(1, 3660), at=st.sampled_from(["9 am", "6:30 pm"]))
+@example(n=262, at="9 am")
+@example(n=365, at="9 am")
+@example(n=3660, at="9 am")
+def test_days_from_today_within_ten_years_are_understood(n: int, at: str) -> None:
+    got = parse_when(f"set an alarm {n} days from today at {at}", now_epoch=NOW, tz_name="America/New_York")
+    assert (got.kind, got.target_date) == ("clock", dt.date(2026, 6, 10) + dt.timedelta(days=n))
+
+
+@pytest.mark.parametrize(("said", "understood"), [
+    ("520 weeks from monday", True), ("523 weeks from monday", False), ("261 fortnights from monday", True),
+    ("262 fortnights from monday", False), ("3661 days from today", False),
+])
+def test_the_limit_of_ten_years_counts_days(said: str, understood: bool) -> None:
+    got = parse_when(f"set an alarm {said} at 9 am", now_epoch=NOW, tz_name="America/New_York")
+    assert (got.kind == "clock") is understood, got
 
 
 NUMBERLESS = "set cancel the my timer alarm reminder wake me up for at in on to please pasta monday tomorrow morning every day minutes hours seconds oclock pm".split()
