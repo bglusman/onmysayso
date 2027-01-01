@@ -13,20 +13,30 @@ Cohort files store unit embeddings and the embedder model name only, and refuse 
 from __future__ import annotations
 
 import hashlib
+import io
+import math
 import os
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import IO
 
 import numpy as np
-from numpy.lib.npyio import NpzFile
+from numpy.lib import format as npy_format
 
 from onmysayso_voice.speakerid.policy import assert_outside_git
 
 MIN_TOP = 2
+MAX_COHORT_FILE_BYTES = 256 * 1024 * 1024
+MAX_COHORT_ROWS = 100_000
+MAX_COHORT_DIM = 16_384
+MAX_COHORT_NBYTES = 512 * 1024 * 1024
+_MAX_MODEL_FILE_BYTES = 4096
+_MAX_NPY_HEADER_BYTES = 65_536
 _MIN_STD = 1e-12
 _COHORT_KEYS = frozenset({"embeddings", "model"})
+_COHORT_MEMBERS = frozenset({"embeddings.npy", "model.npy"})
 
 
 def _validate_model(model: str) -> str:
@@ -203,26 +213,123 @@ def save_cohort(path: Path, cohort: np.ndarray, model: str) -> Path:
     return p
 
 
+def _read_npy_header(stream: IO[bytes], label: str) -> tuple[tuple[int, ...], bool, np.dtype]:
+    """Read and bound-check an .npy header without reading or allocating array data."""
+    prefix = stream.read(8)
+    if len(prefix) < 8 or prefix[:6] != npy_format.MAGIC_PREFIX:
+        raise ValueError(f"cohort file has invalid {label} header")
+    major, minor = prefix[6], prefix[7]
+    if (major, minor) == (1, 0):
+        len_bytes = stream.read(2)
+        if len(len_bytes) != 2:
+            raise ValueError(f"cohort file has truncated {label} header")
+        header_len = int.from_bytes(len_bytes, "little")
+        reader = npy_format.read_array_header_1_0
+    elif major in (2, 3) and minor == 0:
+        len_bytes = stream.read(4)
+        if len(len_bytes) != 4:
+            raise ValueError(f"cohort file has truncated {label} header")
+        header_len = int.from_bytes(len_bytes, "little")
+        reader = npy_format.read_array_header_2_0
+    else:
+        raise ValueError(f"cohort file has unsupported {label} format version {(major, minor)}")
+    if header_len <= 0 or header_len > _MAX_NPY_HEADER_BYTES:
+        raise ValueError(f"cohort file {label} header exceeds safe size limit")
+    body = stream.read(header_len)
+    if len(body) != header_len:
+        raise ValueError(f"cohort file has truncated {label} header")
+    try:
+        shape, fortran_order, descr = reader(io.BytesIO(len_bytes + body))
+        dtype = np.dtype(descr)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"cohort file has invalid {label} header") from e
+    if not isinstance(shape, tuple) or not all(isinstance(s, int) and s >= 0 for s in shape):
+        raise ValueError(f"cohort file has invalid {label} shape")
+    return shape, bool(fortran_order), dtype
+
+
+def _read_bounded_npy(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    expected_bytes: int,
+    shape: tuple[int, ...],
+    dtype: np.dtype,
+    label: str,
+    *,
+    fortran_order: bool,
+) -> np.ndarray:
+    with zf.open(info, "r") as stream:
+        _read_npy_header(stream, label)
+        raw = stream.read(expected_bytes + 1)
+    if len(raw) != expected_bytes:
+        raise ValueError(f"cohort file {label} payload size mismatch")
+    arr = np.frombuffer(raw, dtype=dtype).reshape(shape, order="F" if fortran_order else "C")
+    return arr.copy()
+
+
 def load_cohort(path: Path, model: str, *, dim: int | None = None) -> np.ndarray:
-    """Load cohort unit embeddings from ``path``, refusing any other embedder ``model`` or malformed file."""
+    """Load cohort unit embeddings from ``path``, refusing any other embedder ``model``, malformed or oversized file."""
     expected_model = _validate_model(model)
+    expected_dim = _validate_dim(dim) if dim is not None else None
     p = Path(path).expanduser()
     try:
-        loaded = np.load(p, allow_pickle=False)
-    except (zipfile.BadZipFile, EOFError, ValueError) as e:
+        file_size = p.stat().st_size
+    except OSError as e:
         raise ValueError(f"damaged or unsupported cohort file: {p}") from e
-    if not isinstance(loaded, NpzFile):
-        raise ValueError(f"cohort file must be an .npz archive: {p}")
+    if file_size > MAX_COHORT_FILE_BYTES:
+        raise ValueError(f"cohort file exceeds maximum size ({file_size} > {MAX_COHORT_FILE_BYTES} bytes): {p}")
     try:
-        with loaded as z:
-            if set(z.files) != _COHORT_KEYS:
-                raise ValueError(f"cohort file must contain only embeddings and model, got {sorted(z.files)}")
-            model_arr = z["model"]
-            if model_arr.ndim != 0 or model_arr.dtype.kind != "U":
+        with p.open("rb") as fh:
+            if fh.read(6) == npy_format.MAGIC_PREFIX:
+                raise ValueError(f"cohort file must be an .npz archive: {p}")
+    except OSError as e:
+        raise ValueError(f"damaged or unsupported cohort file: {p}") from e
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            infos = zf.infolist()
+            names = [info.filename for info in infos]
+            if len(names) != len(set(names)) or set(names) != _COHORT_MEMBERS:
+                keys = [n[:-4] if n.endswith(".npy") else n for n in names]
+                raise ValueError(f"cohort file must contain only embeddings and model, got {sorted(keys)}")
+            by_name = {info.filename: info for info in infos}
+            model_info = by_name["model.npy"]
+            if model_info.file_size > _MAX_MODEL_FILE_BYTES:
                 raise ValueError("cohort file has invalid model metadata")
+            with zf.open(model_info, "r") as ms:
+                m_shape, m_fortran, m_dtype = _read_npy_header(ms, "model")
+            if m_shape != () or m_dtype.kind != "U":
+                raise ValueError("cohort file has invalid model metadata")
+            m_bytes = m_dtype.itemsize
+            if m_bytes > _MAX_MODEL_FILE_BYTES:
+                raise ValueError("cohort file has invalid model metadata")
+            model_arr = _read_bounded_npy(zf, model_info, m_bytes, m_shape, m_dtype, "model", fortran_order=m_fortran)
             stored_model = _validate_model(str(model_arr.item()))
             if stored_model != expected_model:
                 raise ValueError(f"cohort model {stored_model!r} does not match expected model {expected_model!r}")
-            return _unit_rows(z["embeddings"], dim=dim)
-    except (zipfile.BadZipFile, EOFError) as e:
-        raise ValueError(f"damaged cohort file: {p}") from e
+
+            emb_info = by_name["embeddings.npy"]
+            with zf.open(emb_info, "r") as es:
+                e_shape, e_fortran, e_dtype = _read_npy_header(es, "embeddings")
+            if e_dtype.kind not in ("f", "i", "u"):
+                raise ValueError("cohort must be a numeric 2D array")
+            if len(e_shape) != 2:
+                raise ValueError(f"cohort must be a 2D array, got shape {e_shape}")
+            rows, cols = e_shape
+            if rows == 0 or cols == 0:
+                raise ValueError(f"cohort must not be empty, got shape {e_shape}")
+            if rows < MIN_TOP:
+                raise ValueError(f"cohort too small: need at least {MIN_TOP} embeddings, got {rows}")
+            if rows > MAX_COHORT_ROWS or cols > MAX_COHORT_DIM:
+                raise ValueError(f"cohort dimensions exceed limit: shape {e_shape}")
+            if expected_dim is not None and cols != expected_dim:
+                raise ValueError(f"cohort embedding size {cols} does not match expected {expected_dim}")
+            raw_bytes = math.prod(e_shape) * e_dtype.itemsize
+            work_bytes = math.prod(e_shape) * max(e_dtype.itemsize, 8)
+            if work_bytes > MAX_COHORT_NBYTES:
+                raise ValueError(f"cohort array exceeds maximum size ({work_bytes} > {MAX_COHORT_NBYTES} bytes)")
+            if emb_info.file_size > _MAX_NPY_HEADER_BYTES + raw_bytes + 16:
+                raise ValueError(f"cohort file embeddings entry exceeds declared array size: {p}")
+            emb = _read_bounded_npy(zf, emb_info, raw_bytes, e_shape, e_dtype, "embeddings", fortran_order=e_fortran)
+            return _unit_rows(emb, dim=expected_dim)
+    except (zipfile.BadZipFile, EOFError, OSError, KeyError) as e:
+        raise ValueError(f"damaged or unsupported cohort file: {p}") from e

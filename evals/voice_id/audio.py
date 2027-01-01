@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ from scripts.voice_id import augment
 
 SR = augment.SR
 AUDIO_SUFFIXES = (".wav", ".flac")
+AUDIO_READ_ERRORS = (sf.LibsndfileError, OSError, RuntimeError, ValueError)
+_BITRATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
 
 
 def discover_corpus(root: Path) -> dict[str, list[Path]]:
@@ -96,7 +99,7 @@ def to_pcm16(x: np.ndarray) -> bytes:
 
 
 def opus_status() -> tuple[bool, str, str | None]:
-    """Check whether ``ffmpeg`` with the ``libopus`` encoder is available."""
+    """Check whether ``ffmpeg`` with the Opus encoder capability (``libopus``) is available."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         return False, "ffmpeg not found", None
@@ -113,9 +116,17 @@ def opus_status() -> tuple[bool, str, str | None]:
     if proc.returncode != 0:
         return False, f"ffmpeg exited {proc.returncode}", None
     for line in proc.stdout.splitlines():
-        if "libopus" in line and "E" in line[:8]:
-            return True, "available", ffmpeg
-    return False, "ffmpeg lacks libopus encoder", None
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "opus":
+            continue
+        if "E" not in parts[0]:
+            continue
+        if "(encoders:" in line:
+            enc_part = line.split("(encoders:", 1)[1].split(")", 1)[0].split()
+            if "libopus" not in enc_part:
+                return False, "ffmpeg lacks libopus encoder", None
+        return True, "available", ffmpeg
+    return False, "ffmpeg lacks opus encoder", None
 
 
 def phone_band_8k(x: np.ndarray, sr: int = SR) -> np.ndarray:
@@ -142,6 +153,10 @@ def phone_opus(
     ffmpeg_bin: str | None = None,
 ) -> np.ndarray:
     """Band-limit, 8 kHz round-trip, then encode/decode Opus via ffmpeg."""
+    if not isinstance(sr, int) or isinstance(sr, bool) or sr <= 0:
+        raise ValueError(f"sample rate must be a positive integer, got {sr!r}")
+    if not _BITRATE_RE.fullmatch(bitrate):
+        raise ValueError(f"invalid Opus bitrate: {bitrate!r}")
     ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg not found")

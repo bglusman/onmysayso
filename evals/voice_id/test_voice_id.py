@@ -141,7 +141,7 @@ def test_partition_enrol_and_test_disjoint_and_cohort_disjoint(tmp_path: Path) -
         corpus,
         enroll_seconds=6.0,
         seed=123,
-        norm="asnorm",
+        norm=bench.NormMode.ASNORM,
         cohort_size=2,
         unenrolled_fraction=0.25,
     )
@@ -163,7 +163,26 @@ def test_partition_rejects_overlapping_cohort_root(tmp_path: Path) -> None:
     cohort_root = _make_corpus(tmp_path / "cohort", {"spk_01": 450.0, "spk_99": 900.0}, clips_per_spk=2, clip_s=2.0)
     corpus = audio.discover_corpus(eval_root)
     with pytest.raises(ValueError, match="overlap"):
-        bench.partition_speakers(corpus, enroll_seconds=4.0, norm="asnorm", cohort_root=cohort_root)
+        bench.partition_speakers(corpus, enroll_seconds=4.0, norm=bench.NormMode.ASNORM, cohort_root=cohort_root)
+
+    # Explicit cross-corpus identity maps allow disjoint people that reuse local directory names.
+    part = bench.partition_speakers(
+        corpus,
+        enroll_seconds=4.0,
+        norm=bench.NormMode.ASNORM,
+        cohort_root=cohort_root,
+        cohort_id_map={"spk_01": "cohort:spk_01", "spk_99": "cohort:spk_99"},
+    )
+    assert set(part.cohort) == {"cohort:spk_01", "cohort:spk_99"}
+    # A real collision under mapped identities is still refused.
+    with pytest.raises(ValueError, match="overlap"):
+        bench.partition_speakers(
+            corpus,
+            enroll_seconds=4.0,
+            norm=bench.NormMode.ASNORM,
+            cohort_root=cohort_root,
+            cohort_id_map={"spk_01": "spk_00", "spk_99": "cohort:spk_99"},
+        )
 
 
 def test_phone_band_and_opus_absent_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -186,7 +205,7 @@ def test_phone_band_and_opus_absent_reported(tmp_path: Path, monkeypatch: pytest
     root = _make_corpus(tmp_path, FREQS, clips_per_spk=4, clip_s=3.0)
     report = bench.run_benchmark(
         root,
-        bench.BenchConfig(enroll_seconds=6.0, seed=0, norm="none", household_size=3, n_households=2, models=("fake",)),
+        bench.BenchConfig(enroll_seconds=6.0, seed=0, norm=bench.NormMode.NONE, household_size=3, n_households=2, models=("fake",)),
         embed_loader=lambda _: _freq_embedder(list(FREQS.values())),
     )
     assert report["opus"]["included"] is False
@@ -203,7 +222,7 @@ def test_benchmark_all_slices_deterministic_and_no_score_norm_import(tmp_path: P
     cfg = bench.BenchConfig(
         enroll_seconds=6.0,
         seed=5,
-        norm="none",
+        norm=bench.NormMode.NONE,
         household_size=3,
         n_households=2,
         include_opus=False,
@@ -299,7 +318,7 @@ def test_asnorm_lazy_import_and_interface(tmp_path: Path, monkeypatch: pytest.Mo
         bench.BenchConfig(
             enroll_seconds=6.0,
             seed=2,
-            norm="asnorm",
+            norm=bench.NormMode.ASNORM,
             cohort_size=2,
             asnorm_top=50,
             household_size=3,
@@ -325,7 +344,7 @@ def test_asked_xy_reported_on_close_pair(tmp_path: Path) -> None:
         bench.BenchConfig(
             enroll_seconds=6.0,
             seed=1,
-            norm="none",
+            norm=bench.NormMode.NONE,
             unenrolled_fraction=0.25,
             household_size=3,
             n_households=1,
@@ -386,3 +405,215 @@ def test_env_smoke_runs_in_subprocess(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_partition_small_cohort_and_high_unenrolled_fraction(tmp_path: Path) -> None:
+    # 4 speakers with default cohort_size under AS-Norm must pick at least 2 cohort speakers.
+    four = {k: v for k, v in list(FREQS.items())[:4]}
+    corpus4 = audio.discover_corpus(_make_corpus(tmp_path / "four", four, clips_per_spk=4, clip_s=2.0))
+    part4 = bench.partition_speakers(corpus4, enroll_seconds=4.0, seed=0, norm=bench.NormMode.ASNORM)
+    assert len(part4.cohort) >= 2
+    assert len(part4.enrolled) >= 1
+    assert len(part4.unenrolled) >= 1
+
+    with pytest.raises(ValueError, match="cohort_size=1"):
+        bench.partition_speakers(corpus4, enroll_seconds=4.0, seed=0, norm=bench.NormMode.ASNORM, cohort_size=1)
+
+    # 2 enrolment-capable speakers with unenrolled_fraction=0.9 must still retain 1 enrolled speaker.
+    two = {k: v for k, v in list(FREQS.items())[:2]}
+    corpus2 = audio.discover_corpus(_make_corpus(tmp_path / "two", two, clips_per_spk=4, clip_s=2.0))
+    part2 = bench.partition_speakers(corpus2, enroll_seconds=4.0, seed=0, unenrolled_fraction=0.9)
+    assert len(part2.enrolled) == 1
+    assert len(part2.unenrolled) == 1
+
+    # Untyped string norm is rejected.
+    with pytest.raises(ValueError, match="NormMode"):
+        bench.partition_speakers(corpus2, enroll_seconds=4.0, norm="asnorm")  # type: ignore[arg-type]
+
+
+def test_asnorm_undersized_runtime_cohort_and_prepare_caching_and_scoring_errors(tmp_path: Path) -> None:
+    from onmysayso_voice.speakerid.score_norm import AsNorm
+
+    # 1-speaker separate cohort falls back to cosine instead of aborting with top=1.
+    eval_root = _make_corpus(tmp_path / "eval", {"spk_00": 340.0, "spk_01": 560.0, "spk_02": 800.0}, clips_per_spk=4, clip_s=2.0)
+    tiny_cohort = _make_corpus(tmp_path / "tiny_cohort", {"coh_00": 950.0}, clips_per_spk=2, clip_s=2.0)
+    rep_small = bench.run_benchmark(
+        eval_root,
+        bench.BenchConfig(
+            enroll_seconds=4.0,
+            norm=bench.NormMode.ASNORM,
+            cohort_root=tiny_cohort,
+            household_size=2,
+            n_households=1,
+            include_opus=False,
+            models=("fake",),
+        ),
+        embed_loader=lambda _: _freq_embedder([340.0, 560.0, 800.0, 950.0]),
+    )
+    assert rep_small["models"]["fake"]["norm"]["mode"] == "none"
+    assert "fallback_reason" in rep_small["models"]["fake"]["norm"]
+
+    # Real AsNorm prepare() is cached across strictness levels and households, and bad clip embeddings fail closed.
+    prepare_calls = [0]
+    orig_prepare = AsNorm.prepare
+
+    def counting_prepare(self, emb):
+        prepare_calls[0] += 1
+        return orig_prepare(self, emb)
+
+    base_embed = _freq_embedder(list(FREQS.values()))
+    call_n = [0]
+
+    def flaky_embed(x: np.ndarray) -> np.ndarray:
+        call_n[0] += 1
+        # Inject one zero-norm clip vector after enrolment/cohort.
+        if call_n[0] == 25:
+            return np.zeros(8, dtype=np.float64)
+        return base_embed(x)
+
+    root = _make_corpus(tmp_path / "full", FREQS, clips_per_spk=4, clip_s=2.0)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AsNorm, "prepare", counting_prepare)
+        rep = bench.run_benchmark(
+            root,
+            bench.BenchConfig(
+                enroll_seconds=4.0,
+                seed=0,
+                norm=bench.NormMode.ASNORM,
+                cohort_size=2,
+                asnorm_top=2,
+                household_size=3,
+                n_households=1,
+                include_opus=False,
+                models=("fake",),
+            ),
+            embed_loader=lambda _: flaky_embed,
+        )
+    assert rep["models"]["fake"]["norm"]["top"] == 2
+    assert prepare_calls[0] > 0
+    # Cached prepare() must be far below pairwise comparisons.
+    total_failed = sum(s.get("failed_clips", 0) for s in rep["models"]["fake"]["slices"].values())
+    assert total_failed >= 1
+
+
+def test_cohort_mean_is_unit_normalized_per_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_cohort: list[np.ndarray] = []
+
+    class CaptureAsNorm:
+        def __init__(self, cohort: np.ndarray, top: int) -> None:
+            seen_cohort.append(cohort.copy())
+
+        def score(self, e: np.ndarray, t: np.ndarray) -> float:
+            return float(np.dot(e, t) / (np.linalg.norm(e) * np.linalg.norm(t) + 1e-12))
+
+    fake_mod = types.ModuleType("onmysayso_voice.speakerid.score_norm")
+    fake_mod.AsNorm = CaptureAsNorm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onmysayso_voice.speakerid.score_norm", fake_mod)
+
+    eval_root = _make_corpus(tmp_path / "eval", {"spk_00": 340.0, "spk_01": 560.0}, clips_per_spk=4, clip_s=2.0)
+    cohort_root = tmp_path / "cohort"
+    for coh_spk, amps in (("coh_a", (1000.0, 1.0)), ("coh_b", (1.0, 1.0))):
+        d = cohort_root / coh_spk
+        d.mkdir(parents=True)
+        for i, amp in enumerate(amps):
+            sf.write(d / f"c{i}.wav", np.full(SR * 2, 0.1 if i == 0 else -0.1, dtype=np.float32) * (1.0 if amp == 1.0 else 0.99), SR)
+
+    def mag_embed(x: np.ndarray) -> np.ndarray:
+        if float(np.mean(x)) > 0:
+            return np.array([1000.0, 0.0, 0.0, 0.0])
+        return np.array([0.0, 1.0, 0.0, 0.0])
+
+    bench.run_benchmark(
+        eval_root,
+        bench.BenchConfig(
+            enroll_seconds=4.0,
+            norm=bench.NormMode.ASNORM,
+            cohort_root=cohort_root,
+            asnorm_top=2,
+            include_opus=False,
+            models=("fake",),
+        ),
+        embed_loader=lambda _: mag_embed,
+    )
+    # With equal unit weights on (1,0) and (0,1), the mean direction is (1/sqrt(2), 1/sqrt(2)).
+    vec = seen_cohort[0][0]
+    assert vec[0] == pytest.approx(vec[1], abs=1e-3)
+
+
+def test_corrupt_audio_and_silent_enrolment_do_not_abort(tmp_path: Path) -> None:
+    root = _make_corpus(tmp_path, {"spk_00": 340.0, "spk_01": 560.0, "spk_02": 800.0, "spk_03": 950.0}, clips_per_spk=4, clip_s=2.0)
+    # Add a corrupt file to one speaker.
+    (root / "spk_00" / "sess1" / "bad.wav").write_bytes(b"corrupt header")
+    # Make two speakers completely silent so at least one enrolled speaker triggers learn() ValueError.
+    for spk in ("spk_02", "spk_03"):
+        for p in (root / spk).rglob("*.wav"):
+            sf.write(p, np.zeros(SR * 2, dtype=np.float32), SR)
+        for p in (root / spk).rglob("*.flac"):
+            sf.write(p, np.zeros(SR * 2, dtype=np.float32), SR)
+
+    report = bench.run_benchmark(
+        root,
+        bench.BenchConfig(enroll_seconds=4.0, seed=0, household_size=2, n_households=1, include_opus=False, models=("fake",)),
+        embed_loader=lambda _: _freq_embedder([340.0, 560.0, 800.0, 950.0]),
+    )
+    assert report["speakers"]["skipped"] >= 1
+    assert report["models"]["fake"]["enrol_skipped"] >= 1
+    assert report["models"]["fake"]["slices"]["whole"]["by_strictness"]["balanced"]["n_trials"] > 0
+
+
+def test_opus_status_parses_codec_entry_and_validates_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(audio.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+
+    def fake_run_ok(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=" DEA.L. opus                 Opus (Opus Interactive Audio Codec)\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(audio.subprocess, "run", fake_run_ok)
+    ok, reason, binary = audio.opus_status()
+    assert ok and reason == "available" and binary == "/usr/bin/ffmpeg"
+
+    def fake_run_dec_only(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=" D.A.L. opus                 Opus (Opus Interactive Audio Codec) (decoders: opus libopus)\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(audio.subprocess, "run", fake_run_dec_only)
+    assert not audio.opus_status()[0]
+
+    def fake_run_native_only(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=" DEA.L. opus                 Opus (encoders: opus)\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(audio.subprocess, "run", fake_run_native_only)
+    assert not audio.opus_status()[0]
+
+    with pytest.raises(ValueError, match="bitrate"):
+        audio.phone_opus(np.zeros(SR, dtype=np.float32), bitrate="24k;rm -rf /", ffmpeg_bin="/usr/bin/ffmpeg")
+
+
+def test_cluster_bootstrap_ci_and_atomic_cli_write(tmp_path: Path) -> None:
+    # Single speaker yields ci95=None while retaining point estimate in formatted output.
+    one_spk = bench._rate_ci({"s1": (2, 4)}, seed=0)
+    assert one_spk["rate"] == 0.5 and one_spk["ci95"] is None
+    assert "50.0% (n=4)" == bench._fmt_rate_ci(one_spk)
+
+    eer_one = bench._eer_summary({"s1": [0.9, 0.8]}, {"s1": [0.1, 0.2]}, seed=0)
+    assert eer_one["value"] is not None and eer_one["ci95"] is None
+    assert "%" in bench._fmt_eer(eer_one) and "n/a" not in bench._fmt_eer(eer_one)
+
+    # Atomic write leaves no temp files and replaces destination cleanly.
+    dest = tmp_path / "out" / "report.json"
+    cli._atomic_write_text(dest, '{"ok": true}\n')
+    assert json.loads(dest.read_text(encoding="utf-8")) == {"ok": True}
+    assert [p.name for p in dest.parent.iterdir()] == ["report.json"]

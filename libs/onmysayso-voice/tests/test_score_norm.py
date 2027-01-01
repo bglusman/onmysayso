@@ -366,3 +366,74 @@ def test_load_cohort_refuses_wrong_model_wrong_dim_extra_keys_and_corrupt_files(
     np.savez(bad_emb, embeddings=np.array([[1.0, np.nan, 0.0], [0.0, 1.0, 0.0]]), model=np.array("campplus"))
     with pytest.raises(ValueError, match="finite"):
         load_cohort(bad_emb, "campplus")
+
+
+def test_load_cohort_refuses_oversized_header_and_file_before_materializing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Crafted tiny .npz archives declaring huge shapes or exceeding row/byte limits fail without allocating."""
+    import io
+    import zipfile
+
+    import onmysayso_voice.speakerid.score_norm as sn
+
+    def _write_crafted(dest: Path, emb_shape: tuple[int, int], dtype: str = "<f8") -> None:
+        buf_model = io.BytesIO()
+        np.save(buf_model, np.array("campplus"), allow_pickle=False)
+        header = (
+            f"{{'descr': '{dtype}', 'fortran_order': False, 'shape': {emb_shape!r}, }}".encode("latin1")
+        )
+        pad = (16 - ((10 + len(header) + 1) % 16)) % 16
+        header = header + b" " * pad + b"\n"
+        emb_npy = b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header + b"\x00" * 16
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("model.npy", buf_model.getvalue())
+            zf.writestr("embeddings.npy", emb_npy)
+
+    # Declared shape (10_000_000, 1024) float64 would allocate 80 GB if materialized.
+    bomb = tmp_path / "bomb.npz"
+    _write_crafted(bomb, (10_000_000, 1024))
+    with pytest.raises(ValueError, match="exceed"):
+        load_cohort(bomb, "campplus")
+
+    # Test just under vs over MAX_COHORT_ROWS using a small patched limit.
+    monkeypatch.setattr(sn, "MAX_COHORT_ROWS", 4)
+    at_limit = tmp_path / "at_limit.npz"
+    save_cohort(at_limit, COHORT_4, "campplus")
+    assert load_cohort(at_limit, "campplus").shape == (4, 3)
+
+    over_limit = tmp_path / "over_limit.npz"
+    over_arr = np.vstack([COHORT_4, [[0.8, 0.0, 0.6]]])
+    np.savez(over_limit, embeddings=over_arr, model=np.array("campplus"))
+    with pytest.raises(ValueError, match="dimensions exceed limit"):
+        load_cohort(over_limit, "campplus")
+
+    # File size just over MAX_COHORT_FILE_BYTES is rejected before opening zip.
+    monkeypatch.setattr(sn, "MAX_COHORT_FILE_BYTES", at_limit.stat().st_size - 1)
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        load_cohort(at_limit, "campplus")
+
+
+def test_eer_matches_brute_force_and_scales():
+    """Fast sorted EER matches naive pairwise computation including ties and handles large arrays quickly."""
+    from onmysayso_voice.speakerid.evaluation import eer
+
+    rng = np.random.default_rng(123)
+    for g, im in (
+        (np.array([0.8, 0.6, 0.6, 0.9, 0.5]), np.array([0.1, 0.6, 0.2, 0.5, 0.7])),
+        (rng.normal(1.0, 0.5, 120), rng.normal(0.0, 0.5, 240)),
+    ):
+        ths = np.sort(np.concatenate([g, im]))
+        fa = np.array([(im >= t).mean() for t in ths])
+        fr = np.array([(g < t).mean() for t in ths])
+        naive = float((fa[int(np.argmin(np.abs(fa - fr)))] + fr[int(np.argmin(np.abs(fa - fr)))]) / 2)
+        assert eer(g, im) == pytest.approx(naive, abs=1e-12)
+
+    with pytest.raises(ValueError, match="eer needs"):
+        eer(np.array([]), np.array([0.5]))
+
+    # Public-corpus scale (93,750 scores) must complete cleanly without quadratic blowup.
+    big_g = rng.normal(1.5, 0.6, 5_000)
+    big_im = rng.normal(0.0, 0.6, 90_000)
+    val = eer(big_g, big_im)
+    assert 0.0 <= val <= 1.0

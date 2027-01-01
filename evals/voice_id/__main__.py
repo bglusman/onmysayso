@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from evals.voice_id.bench import (
@@ -14,10 +16,22 @@ from evals.voice_id.bench import (
     DEFAULT_HOUSEHOLDS,
     DEFAULT_UNENROLLED_FRACTION,
     BenchConfig,
+    NormMode,
     format_markdown,
     run_benchmark,
 )
 from onmysayso_voice.speakerid.embedders import MODELS
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--root", type=Path, required=True, help="Corpus directory: DIR/<speaker>/**/*.{wav,flac}")
     run.add_argument("--model", action="append", dest="models", choices=MODELS, help="Model to evaluate (repeatable).")
     run.add_argument("--enroll-seconds", type=float, default=DEFAULT_ENROLL_SECONDS)
-    run.add_argument("--norm", choices=("none", "asnorm"), default="none")
+    run.add_argument("--norm", choices=tuple(m.value for m in NormMode), default=NormMode.NONE.value)
     run.add_argument("--cohort-size", type=int, default=None)
     run.add_argument("--cohort-root", type=Path, default=None, help="Optional separate corpus directory for AS-Norm cohort.")
     run.add_argument("--asnorm-top", type=int, default=DEFAULT_ASNORM_TOP)
@@ -49,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     config = BenchConfig(
         enroll_seconds=args.enroll_seconds,
         seed=args.seed,
-        norm=args.norm,
+        norm=NormMode(args.norm),
         cohort_size=args.cohort_size,
         cohort_root=args.cohort_root,
         asnorm_top=args.asnorm_top,
@@ -63,11 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     report = run_benchmark(args.root, config)
     md = format_markdown(report)
     if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.out_json, json.dumps(report, indent=2) + "\n")
     if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        _atomic_write_text(args.out_md, md)
     sys.stdout.write(md)
     return 0
 

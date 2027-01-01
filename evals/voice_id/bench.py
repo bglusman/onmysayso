@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import hashlib
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 import numpy as np
 
-from evals.scorecard.compare import wilson_interval
-from evals.voice_id.audio import SR, clip_duration_s, degrade_clip, discover_corpus, opus_status, read_16k, to_pcm16
+from evals.voice_id.audio import (
+    AUDIO_READ_ERRORS,
+    SR,
+    clip_duration_s,
+    degrade_clip,
+    discover_corpus,
+    opus_status,
+    read_16k,
+    to_pcm16,
+)
 from onmysayso_voice.speakerid.embedders import load_embedder
 from onmysayso_voice.speakerid.evaluation import Trial, eer, metrics
 from onmysayso_voice.speakerid.picker import SENSITIVITY, VoicePicker, learn, samples_of
@@ -26,17 +35,26 @@ DEFAULT_UNENROLLED_FRACTION = 0.25
 DEFAULT_HOUSEHOLD_SIZE = 4
 DEFAULT_HOUSEHOLDS = 3
 DEFAULT_ASNORM_TOP = 200
+MIN_ASNORM_COHORT = 2
+_NOISE_POOL_SAMPLE = 64
+_BOOTSTRAP_RESAMPLES = 200
+_BOOTSTRAP_MIN_VALID = 20
 UNKNOWN_ACCOUNT = "unknown"
 
 EmbedFn = Callable[[np.ndarray], np.ndarray]
 EmbedLoader = Callable[[str], EmbedFn]
 
 
+class NormMode(enum.StrEnum):
+    NONE = "none"
+    ASNORM = "asnorm"
+
+
 @dataclass(frozen=True)
 class BenchConfig:
     enroll_seconds: float = DEFAULT_ENROLL_SECONDS
     seed: int = 0
-    norm: str = "none"
+    norm: NormMode = NormMode.NONE
     cohort_size: int | None = None
     cohort_root: Path | None = None
     asnorm_top: int = DEFAULT_ASNORM_TOP
@@ -70,15 +88,36 @@ class SpeakerPartition:
 class TestItem:
     speaker: str | None  # None for unenrolled speakers (outsiders)
     source_speaker: str
-    audio: np.ndarray
     pcm: bytes
     seconds: float
 
 
-class _NormProfileStore(ProfileStore):
-    """ProfileStore whose ``scores()`` delegates to an optional score normalizer."""
+def _emb_key(vec: np.ndarray) -> bytes:
+    arr = np.ascontiguousarray(np.asarray(vec, dtype=np.float64).ravel())
+    return hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
 
-    def __init__(self, base: ProfileStore, scorer: Callable[[np.ndarray, np.ndarray], float]) -> None:
+
+def _unit_or_none(vec: np.ndarray) -> np.ndarray | None:
+    arr = np.asarray(vec, dtype=np.float64).ravel()
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 0.0 or not np.isfinite(norm):
+        return None
+    return arr / norm
+
+
+class _NormProfileStore(ProfileStore):
+    """ProfileStore whose ``scores()`` delegates to a score normalizer, caching ``prepare()`` results."""
+
+    def __init__(
+        self,
+        base: ProfileStore,
+        scorer: Callable[[Any, Any], float],
+        *,
+        prepare_fn: Callable[[np.ndarray], Any] | None = None,
+        stats_cache: dict[bytes, Any] | None = None,
+    ) -> None:
         super().__init__(
             roles=dict(base.roles),
             _prints={k: list(v) for k, v in base._prints.items()},
@@ -86,9 +125,42 @@ class _NormProfileStore(ProfileStore):
             _next_group=base._next_group,
         )
         self._scorer = scorer
+        self._prepare_fn = prepare_fn
+        self._stats_cache = stats_cache if stats_cache is not None else {}
+        self._prepared_prints: dict[tuple[str, VoiceChannel], list[Any]] = {}
+        if prepare_fn is not None:
+            for name in self._prints:
+                for channel in VoiceChannel:
+                    raw_prints = self.prints_for(name, channel)
+                    if not raw_prints:
+                        continue
+                    prepared: list[Any] = []
+                    for c, _, _ in raw_prints:
+                        try:
+                            prepared.append(self._prepare_cached(c))
+                        except (ValueError, FloatingPointError):
+                            continue
+                    if prepared:
+                        self._prepared_prints[(name, channel)] = prepared
+
+    def _prepare_cached(self, emb: np.ndarray) -> Any:
+        assert self._prepare_fn is not None
+        key = _emb_key(emb)
+        if key in self._stats_cache:
+            return self._stats_cache[key]
+        stats = self._prepare_fn(emb)
+        self._stats_cache[key] = stats
+        return stats
 
     def scores(self, emb: np.ndarray, *, channel: VoiceChannel = VoiceChannel.HOUSE) -> dict[str, float]:
         out: dict[str, float] = {}
+        if self._prepare_fn is not None:
+            emb_stats = self._prepare_cached(emb)
+            for name in self._prints:
+                prepared = self._prepared_prints.get((name, channel))
+                if prepared:
+                    out[name] = max(float(self._scorer(c_stats, emb_stats)) for c_stats in prepared)
+            return out
         for name in self._prints:
             prints = self.prints_for(name, channel)
             if prints:
@@ -152,20 +224,42 @@ def _split_enrol_test(clips: list[Clip], enroll_seconds: float) -> tuple[list[Cl
     return enrol, rest
 
 
+def _safe_clips(spk: str, paths: Sequence[Path], skipped: dict[str, str]) -> list[Clip]:
+    clips: list[Clip] = []
+    for p in paths:
+        try:
+            dur = clip_duration_s(p)
+        except AUDIO_READ_ERRORS as exc:
+            skipped[f"{spk}:{p.name}"] = f"unreadable audio ({type(exc).__name__})"
+            continue
+        clips.append(Clip(spk, p, dur))
+    return clips
+
+
+def _read_clip(path: Path, unreadable: list[int]) -> np.ndarray | None:
+    try:
+        return read_16k(path)
+    except AUDIO_READ_ERRORS:
+        unreadable[0] += 1
+        return None
+
+
 def partition_speakers(
     corpus: Mapping[str, Sequence[Path]],
     *,
     enroll_seconds: float = DEFAULT_ENROLL_SECONDS,
     seed: int = 0,
-    norm: str = "none",
+    norm: NormMode = NormMode.NONE,
     cohort_size: int | None = None,
     cohort_root: Path | None = None,
     unenrolled_fraction: float = DEFAULT_UNENROLLED_FRACTION,
     max_clips_per_speaker: int | None = None,
+    speaker_id_map: Mapping[str, str] | None = None,
+    cohort_id_map: Mapping[str, str] | None = None,
 ) -> SpeakerPartition:
     """Deterministically partition speakers into disjoint cohort, enrolled, and unenrolled sets."""
-    if norm not in ("none", "asnorm"):
-        raise ValueError(f"norm must be 'none' or 'asnorm', got {norm!r}")
+    if not isinstance(norm, NormMode):
+        raise ValueError(f"norm must be a NormMode, got {norm!r}")
     if enroll_seconds <= 0:
         raise ValueError(f"enroll_seconds must be positive, got {enroll_seconds}")
     if not 0.0 < unenrolled_fraction < 1.0:
@@ -181,50 +275,71 @@ def partition_speakers(
     cohort_clips: dict[str, tuple[Clip, ...]] = {}
     cohort: list[str] = []
 
-    if norm == "asnorm":
-        if cohort_root is not None:
-            cohort_corpus = discover_corpus(cohort_root)
-            overlap = sorted(set(cohort_corpus) & set(all_speakers))
-            if overlap:
-                raise ValueError(f"cohort speakers overlap evaluated speakers: {', '.join(overlap)}")
-            for spk in sorted(cohort_corpus):
-                paths = list(cohort_corpus[spk])
-                np.random.default_rng(_seed_for(seed, "cohort", spk)).shuffle(paths)
-                if max_clips_per_speaker is not None:
-                    paths = paths[:max_clips_per_speaker]
-                cohort_clips[spk] = tuple(Clip(spk, p, clip_duration_s(p)) for p in paths)
-            cohort = sorted(cohort_corpus)
+    match norm:
+        case NormMode.ASNORM:
+            if cohort_root is not None:
+                cohort_corpus = discover_corpus(cohort_root)
+                mapped_eval = {speaker_id_map.get(s, s) if speaker_id_map else s for s in all_speakers}
+                mapped_cohort: dict[str, tuple[str, list[Path]]] = {}
+                for raw_spk in sorted(cohort_corpus):
+                    canon = cohort_id_map.get(raw_spk, raw_spk) if cohort_id_map else raw_spk
+                    if canon in mapped_cohort:
+                        raise ValueError(f"duplicate mapped cohort speaker identity: {canon}")
+                    mapped_cohort[canon] = (raw_spk, list(cohort_corpus[raw_spk]))
+                overlap = sorted(set(mapped_cohort) & mapped_eval)
+                if overlap:
+                    raise ValueError(f"cohort speakers overlap evaluated speakers: {', '.join(overlap)}")
+                for canon in sorted(mapped_cohort):
+                    _, paths = mapped_cohort[canon]
+                    np.random.default_rng(_seed_for(seed, "cohort", canon)).shuffle(paths)
+                    if max_clips_per_speaker is not None:
+                        paths = paths[:max_clips_per_speaker]
+                    clips = _safe_clips(canon, paths, skipped)
+                    if clips:
+                        cohort_clips[canon] = tuple(clips)
+                cohort = sorted(cohort_clips)
+                eval_pool = list(all_speakers)
+            else:
+                want = cohort_size if cohort_size is not None else max(MIN_ASNORM_COHORT, len(all_speakers) // 3)
+                if want < MIN_ASNORM_COHORT or want >= len(all_speakers) - 1:
+                    raise ValueError(
+                        f"cohort_size={want} must be >= {MIN_ASNORM_COHORT} and leave at least 2 speakers for evaluation "
+                        f"(total={len(all_speakers)})"
+                    )
+                cohort = sorted(all_speakers[:want])
+                eval_pool = list(all_speakers[want:])
+                for spk in cohort:
+                    paths = list(corpus[spk])
+                    np.random.default_rng(_seed_for(seed, "cohort", spk)).shuffle(paths)
+                    if max_clips_per_speaker is not None:
+                        paths = paths[:max_clips_per_speaker]
+                    clips = _safe_clips(spk, paths, skipped)
+                    if clips:
+                        cohort_clips[spk] = tuple(clips)
+                cohort = sorted(cohort_clips)
+        case NormMode.NONE:
             eval_pool = list(all_speakers)
-        else:
-            want = cohort_size if cohort_size is not None else max(1, len(all_speakers) // 3)
-            if want <= 0 or want >= len(all_speakers) - 1:
-                raise ValueError(
-                    f"cohort_size={want} leaves too few speakers for evaluation (total={len(all_speakers)})"
-                )
-            cohort = sorted(all_speakers[:want])
-            eval_pool = list(all_speakers[want:])
-            for spk in cohort:
-                paths = list(corpus[spk])
-                np.random.default_rng(_seed_for(seed, "cohort", spk)).shuffle(paths)
-                if max_clips_per_speaker is not None:
-                    paths = paths[:max_clips_per_speaker]
-                cohort_clips[spk] = tuple(Clip(spk, p, clip_duration_s(p)) for p in paths)
-    else:
-        eval_pool = list(all_speakers)
+        case _ as unreachable:
+            assert_never(unreachable)
 
     speaker_clips: dict[str, list[Clip]] = {}
+    usable_eval_pool: list[str] = []
     for spk in eval_pool:
         paths = list(corpus[spk])
         np.random.default_rng(_seed_for(seed, "clips", spk)).shuffle(paths)
         if max_clips_per_speaker is not None:
             paths = paths[:max_clips_per_speaker]
-        clips = [Clip(spk, p, clip_duration_s(p)) for p in paths]
+        clips = _safe_clips(spk, paths, skipped)
+        if not clips:
+            skipped[spk] = "no readable audio files"
+            continue
         speaker_clips[spk] = clips
+        usable_eval_pool.append(spk)
 
     can_enrol: list[str] = []
     cannot_enrol: list[str] = []
     splits: dict[str, tuple[list[Clip], list[Clip]]] = {}
-    for spk in eval_pool:
+    for spk in usable_eval_pool:
         sp = _split_enrol_test(speaker_clips[spk], enroll_seconds)
         if sp is None:
             cannot_enrol.append(spk)
@@ -232,7 +347,7 @@ def partition_speakers(
             can_enrol.append(spk)
             splits[spk] = sp
 
-    total_eval = len(eval_pool)
+    total_eval = len(usable_eval_pool)
     if total_eval < 2 or not can_enrol:
         raise ValueError("need at least 2 evaluated speakers with at least 1 having enough audio for enrolment + test")
 
@@ -244,8 +359,9 @@ def partition_speakers(
             unenrolled.append(spk)
         else:
             skipped[spk] = "insufficient audio for enrolment and held-out test"
-    for spk in can_enrol:
-        if len(unenrolled) < target_unenrolled and len(can_enrol) - (len(enrolled)) > 1:
+    for idx, spk in enumerate(can_enrol):
+        remaining = len(can_enrol) - idx
+        if len(unenrolled) < target_unenrolled and (enrolled or remaining > 1):
             unenrolled.append(spk)
         else:
             enrolled.append(spk)
@@ -302,25 +418,72 @@ def load_asnorm(cohort: np.ndarray, top: int) -> Any:
     return AsNorm(cohort, top=top)
 
 
-def _rate_ci(num: int, den: int) -> dict[str, Any]:
+def _rate_ci(
+    per_speaker: Mapping[str, tuple[int, int]],
+    *,
+    seed: int = 0,
+    n_resamples: int = _BOOTSTRAP_RESAMPLES,
+) -> dict[str, Any]:
+    """Rate with a deterministic speaker-cluster bootstrap 95% CI (omitted when < 2 speakers)."""
+    num = sum(h for h, _ in per_speaker.values())
+    den = sum(n for _, n in per_speaker.values())
     if den <= 0:
         return {"count": 0, "n": 0, "rate": None, "ci95": None}
     rate = num / den
-    lo, hi = wilson_interval(rate, den)
-    return {"count": num, "n": den, "rate": round(rate, 4), "ci95": [round(lo, 4), round(hi, 4)]}
+    spks = sorted(s for s, (_, n) in per_speaker.items() if n > 0)
+    ci95: list[float] | None = None
+    if len(spks) >= 2:
+        hits_arr = np.array([per_speaker[s][0] for s in spks], dtype=np.float64)
+        dens_arr = np.array([per_speaker[s][1] for s in spks], dtype=np.float64)
+        rng = np.random.default_rng(seed)
+        boots: list[float] = []
+        for _ in range(n_resamples):
+            idx = rng.integers(0, len(spks), size=len(spks))
+            total_d = float(dens_arr[idx].sum())
+            if total_d > 0.0:
+                boots.append(float(hits_arr[idx].sum()) / total_d)
+        if len(boots) >= _BOOTSTRAP_MIN_VALID:
+            lo, hi = np.percentile(boots, [2.5, 97.5])
+            ci95 = [round(float(lo), 4), round(float(hi), 4)]
+    return {"count": num, "n": den, "rate": round(rate, 4), "ci95": ci95}
 
 
-def _eer_summary(genuine: list[float], impostor: list[float]) -> dict[str, Any]:
-    if not genuine or not impostor:
-        return {"value": None, "n_genuine": len(genuine), "n_impostor": len(impostor), "ci95": None}
-    val = eer(np.asarray(genuine, dtype=np.float64), np.asarray(impostor, dtype=np.float64))
-    n_eff = min(len(genuine), len(impostor))
-    lo, hi = wilson_interval(val, n_eff)
+def _eer_summary(
+    genuine_by_spk: Mapping[str, Sequence[float]],
+    impostor_by_spk: Mapping[str, Sequence[float]],
+    *,
+    seed: int = 0,
+    n_resamples: int = _BOOTSTRAP_RESAMPLES,
+) -> dict[str, Any]:
+    """EER point estimate with a speaker-cluster bootstrap 95% CI (omitted when < 2 speakers)."""
+    g_lists = [np.asarray(v, dtype=np.float64) for v in genuine_by_spk.values() if v]
+    i_lists = [np.asarray(v, dtype=np.float64) for v in impostor_by_spk.values() if v]
+    n_gen = sum(a.size for a in g_lists)
+    n_imp = sum(a.size for a in i_lists)
+    if n_gen == 0 or n_imp == 0:
+        return {"value": None, "n_genuine": n_gen, "n_impostor": n_imp, "ci95": None}
+    val = eer(np.concatenate(g_lists), np.concatenate(i_lists))
+    spks = sorted(set(genuine_by_spk) | set(impostor_by_spk))
+    ci95: list[float] | None = None
+    if len(spks) >= 2:
+        g_map = {s: np.asarray(genuine_by_spk.get(s, ()), dtype=np.float64) for s in spks}
+        i_map = {s: np.asarray(impostor_by_spk.get(s, ()), dtype=np.float64) for s in spks}
+        rng = np.random.default_rng(seed)
+        boots: list[float] = []
+        for _ in range(n_resamples):
+            picks = rng.integers(0, len(spks), size=len(spks))
+            gs = [g_map[spks[j]] for j in picks if g_map[spks[j]].size]
+            ims = [i_map[spks[j]] for j in picks if i_map[spks[j]].size]
+            if gs and ims:
+                boots.append(eer(np.concatenate(gs), np.concatenate(ims)))
+        if len(boots) >= _BOOTSTRAP_MIN_VALID:
+            lo, hi = np.percentile(boots, [2.5, 97.5])
+            ci95 = [round(float(lo), 4), round(float(hi), 4)]
     return {
         "value": round(val, 4),
-        "n_genuine": len(genuine),
-        "n_impostor": len(impostor),
-        "ci95": [round(lo, 4), round(hi, 4)],
+        "n_genuine": n_gen,
+        "n_impostor": n_imp,
+        "ci95": ci95,
     }
 
 
@@ -391,37 +554,74 @@ def _make_store(
     speakers: Sequence[str],
     enrol_embs: Mapping[str, Sequence[np.ndarray]],
     normalizer: Any | None,
+    *,
+    stats_cache: dict[bytes, Any] | None = None,
 ) -> ProfileStore:
     base = ProfileStore()
     for spk in speakers:
         base.enroll(spk, Role.ADULT, list(enrol_embs[spk]), channel=VoiceChannel.HOUSE)
     if normalizer is None:
         return base
-    return _NormProfileStore(base, lambda enrolled, test: float(normalizer.score(enrolled, test)))
+    raw_prepare = getattr(normalizer, "prepare", None)
+    prepare_fn = raw_prepare if callable(raw_prepare) else None
+    return _NormProfileStore(
+        base,
+        lambda enrolled, test: float(normalizer.score(enrolled, test)),
+        prepare_fn=prepare_fn,
+        stats_cache=stats_cache,
+    )
+
+
+def _bump(bucket: dict[str, list[int]], spk: str, hit: bool) -> None:
+    pair = bucket.get(spk)
+    if pair is None:
+        bucket[spk] = [1 if hit else 0, 1]
+    else:
+        pair[0] += 1 if hit else 0
+        pair[1] += 1
+
+
+def _to_tuples(bucket: Mapping[str, Sequence[int]]) -> dict[str, tuple[int, int]]:
+    return {k: (int(v[0]), int(v[1])) for k, v in bucket.items()}
+
+
+_METRIC_KEYS = (
+    "wrong_person_accepted",
+    "unenrolled_accepted",
+    "enrolled_as_wrong",
+    "right_person_refused",
+    "asked_xy",
+    "asked_xy_enrolled",
+    "asked_xy_unenrolled",
+)
+
+
+def _merge_buckets(dst: dict[str, list[int]], src: Mapping[str, Sequence[int]]) -> None:
+    for spk, (h, n) in src.items():
+        pair = dst.get(spk)
+        if pair is None:
+            dst[spk] = [int(h), int(n)]
+        else:
+            pair[0] += int(h)
+            pair[1] += int(n)
 
 
 async def _eval_items(
     store: ProfileStore,
     accounts: Mapping[str, str],
-    items: Sequence[TestItem],
+    items: Iterable[TestItem],
     embed: EmbedFn,
-) -> dict[str, Any]:
-    genuine: list[float] = []
-    impostor: list[float] = []
+    *,
+    seed: int = 0,
+    label: str = "slice",
+) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, list[int]]]], dict[str, list[float]], dict[str, list[float]]]:
+    gen_by_spk: dict[str, list[float]] = {}
+    imp_by_spk: dict[str, list[float]] = {}
     trials: list[Trial] = []
-    for item in items:
-        emb = embed(samples_of(item.pcm))
-        scores = store.scores(emb, channel=VoiceChannel.HOUSE)
-        trials.append(Trial(item.speaker, Role.ADULT if item.speaker is not None else None, scores, item.seconds))
-        for name, sc in scores.items():
-            if item.speaker is not None and name == item.speaker:
-                genuine.append(sc)
-            else:
-                impostor.append(sc)
+    failed_clips = 0
 
-    by_level: dict[str, dict[str, Any]] = {}
-    for level_name, limits in SENSITIVITY.items():
-        picker = VoicePicker(
+    pickers = {
+        level_name: VoicePicker(
             embed,
             store,
             accounts,
@@ -436,98 +636,159 @@ async def _eval_items(
             sessions=lambda: False,
             channel=VoiceChannel.HOUSE,
         )
-        n_enr = 0
-        n_unenr = 0
-        right_refused = 0
-        enrolled_wrong = 0
-        unenrolled_acc = 0
-        asked_enr = 0
-        asked_unenr = 0
-        for item in items:
+        for level_name, limits in SENSITIVITY.items()
+    }
+    counts: dict[str, dict[str, dict[str, list[int]]]] = {
+        level_name: {k: {} for k in _METRIC_KEYS} for level_name in SENSITIVITY
+    }
+    n_enr_by_level = dict.fromkeys(SENSITIVITY, 0)
+    n_unenr_by_level = dict.fromkeys(SENSITIVITY, 0)
+
+    for item in items:
+        emb = embed(samples_of(item.pcm))
+        try:
+            scores = store.scores(emb, channel=VoiceChannel.HOUSE)
+        except (ValueError, FloatingPointError):
+            scores = {}
+            failed_clips += 1
+        trials.append(Trial(item.speaker, Role.ADULT if item.speaker is not None else None, scores, item.seconds))
+        for name, sc in scores.items():
+            if item.speaker is not None and name == item.speaker:
+                gen_by_spk.setdefault(item.source_speaker, []).append(sc)
+            else:
+                imp_by_spk.setdefault(item.source_speaker, []).append(sc)
+
+        for level_name, picker in pickers.items():
             account = await picker.pick(item.pcm, fresh=True)
             is_xy = picker.known_by.why == "between_two"
+            lvl = counts[level_name]
+            src = item.source_speaker
             if item.speaker is not None:
-                n_enr += 1
-                if account != accounts[item.speaker]:
-                    right_refused += 1
-                    if account != UNKNOWN_ACCOUNT:
-                        enrolled_wrong += 1
-                if is_xy:
-                    asked_enr += 1
+                n_enr_by_level[level_name] += 1
+                refused = account != accounts[item.speaker]
+                wrong_enr = refused and account != UNKNOWN_ACCOUNT
+                _bump(lvl["wrong_person_accepted"], src, wrong_enr)
+                _bump(lvl["enrolled_as_wrong"], src, wrong_enr)
+                _bump(lvl["right_person_refused"], src, refused)
+                _bump(lvl["asked_xy"], src, is_xy)
+                _bump(lvl["asked_xy_enrolled"], src, is_xy)
             else:
-                n_unenr += 1
-                if account != UNKNOWN_ACCOUNT:
-                    unenrolled_acc += 1
-                if is_xy:
-                    asked_unenr += 1
+                n_unenr_by_level[level_name] += 1
+                wrong_un = account != UNKNOWN_ACCOUNT
+                _bump(lvl["wrong_person_accepted"], src, wrong_un)
+                _bump(lvl["unenrolled_accepted"], src, wrong_un)
+                _bump(lvl["asked_xy"], src, is_xy)
+                _bump(lvl["asked_xy_unenrolled"], src, is_xy)
+
+    by_level: dict[str, dict[str, Any]] = {}
+    for level_name in SENSITIVITY:
+        lvl = counts[level_name]
+        n_enr = n_enr_by_level[level_name]
+        n_unenr = n_unenr_by_level[level_name]
         by_level[level_name] = {
             "n_trials": n_enr + n_unenr,
             "n_enrolled": n_enr,
             "n_unenrolled": n_unenr,
-            "wrong_person_accepted": _rate_ci(unenrolled_acc + enrolled_wrong, n_enr + n_unenr),
-            "unenrolled_accepted": _rate_ci(unenrolled_acc, n_unenr),
-            "enrolled_as_wrong": _rate_ci(enrolled_wrong, n_enr),
-            "right_person_refused": _rate_ci(right_refused, n_enr),
-            "asked_xy": _rate_ci(asked_enr + asked_unenr, n_enr + n_unenr),
-            "asked_xy_enrolled": _rate_ci(asked_enr, n_enr),
-            "asked_xy_unenrolled": _rate_ci(asked_unenr, n_unenr),
+            **{
+                k: _rate_ci(_to_tuples(lvl[k]), seed=_seed_for(seed, label, level_name, k))
+                for k in _METRIC_KEYS
+            },
         }
 
     balanced = SENSITIVITY["balanced"]
     policy_metrics = metrics(trials, store.roles, Policy(threshold=balanced.threshold, margin=balanced.margin))
-    return {
-        "eer": _eer_summary(genuine, impostor),
+    res = {
+        "eer": _eer_summary(gen_by_spk, imp_by_spk, seed=_seed_for(seed, label, "eer")),
         "by_strictness": by_level,
         "balanced_policy_metrics": policy_metrics,
+        "failed_clips": failed_clips,
     }
+    return res, counts, gen_by_spk, imp_by_spk
 
 
-def _merge_level_counts(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def _merge_level_counts(
+    all_counts: Sequence[Mapping[str, Mapping[str, Mapping[str, Sequence[int]]]]],
+    n_enr_by_level: Mapping[str, int],
+    n_unenr_by_level: Mapping[str, int],
+    *,
+    seed: int = 0,
+    label: str = "merged",
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for level_name in SENSITIVITY:
-        n_enr = sum(r["by_strictness"][level_name]["n_enrolled"] for r in rows)
-        n_unenr = sum(r["by_strictness"][level_name]["n_unenrolled"] for r in rows)
-        wrong_total = sum(r["by_strictness"][level_name]["wrong_person_accepted"]["count"] for r in rows)
-        unenr_acc = sum(r["by_strictness"][level_name]["unenrolled_accepted"]["count"] for r in rows)
-        enr_wrong = sum(r["by_strictness"][level_name]["enrolled_as_wrong"]["count"] for r in rows)
-        refused = sum(r["by_strictness"][level_name]["right_person_refused"]["count"] for r in rows)
-        xy_total = sum(r["by_strictness"][level_name]["asked_xy"]["count"] for r in rows)
-        xy_enr = sum(r["by_strictness"][level_name]["asked_xy_enrolled"]["count"] for r in rows)
-        xy_unenr = sum(r["by_strictness"][level_name]["asked_xy_unenrolled"]["count"] for r in rows)
+        merged: dict[str, dict[str, list[int]]] = {k: {} for k in _METRIC_KEYS}
+        for row in all_counts:
+            for k in _METRIC_KEYS:
+                _merge_buckets(merged[k], row[level_name][k])
+        n_enr = n_enr_by_level[level_name]
+        n_unenr = n_unenr_by_level[level_name]
         out[level_name] = {
             "n_trials": n_enr + n_unenr,
             "n_enrolled": n_enr,
             "n_unenrolled": n_unenr,
-            "wrong_person_accepted": _rate_ci(wrong_total, n_enr + n_unenr),
-            "unenrolled_accepted": _rate_ci(unenr_acc, n_unenr),
-            "enrolled_as_wrong": _rate_ci(enr_wrong, n_enr),
-            "right_person_refused": _rate_ci(refused, n_enr),
-            "asked_xy": _rate_ci(xy_total, n_enr + n_unenr),
-            "asked_xy_enrolled": _rate_ci(xy_enr, n_enr),
-            "asked_xy_unenrolled": _rate_ci(xy_unenr, n_unenr),
+            **{
+                k: _rate_ci(_to_tuples(merged[k]), seed=_seed_for(seed, label, level_name, k))
+                for k in _METRIC_KEYS
+            },
         }
     return out
+
+
+def _sample_noise_pool(
+    partition: SpeakerPartition,
+    eval_speakers: Sequence[str],
+    seed: int,
+    unreadable: list[int],
+) -> tuple[list[np.ndarray], list[tuple[str, np.ndarray]]]:
+    """Load a bounded noise pool for babble slices (caller drops it after those slices)."""
+    cohort_paths = [c.path for spk in partition.cohort for c in partition.cohort_clips.get(spk, ())]
+    if cohort_paths:
+        rng = np.random.default_rng(_seed_for(seed, "noise_cohort"))
+        chosen = list(cohort_paths)
+        if len(chosen) > _NOISE_POOL_SAMPLE:
+            idx = sorted(rng.choice(len(chosen), size=_NOISE_POOL_SAMPLE, replace=False).tolist())
+            chosen = [chosen[i] for i in idx]
+        pool: list[np.ndarray] = []
+        for p in chosen:
+            arr = _read_clip(p, unreadable)
+            if arr is not None and arr.size > 0:
+                pool.append(arr)
+        return pool, []
+    all_pairs = [(spk, c.path) for spk in eval_speakers for c in partition.test_clips.get(spk, ())]
+    if len(all_pairs) > _NOISE_POOL_SAMPLE:
+        rng = np.random.default_rng(_seed_for(seed, "noise_eval"))
+        idx = sorted(rng.choice(len(all_pairs), size=_NOISE_POOL_SAMPLE, replace=False).tolist())
+        all_pairs = [all_pairs[i] for i in idx]
+    eval_pool: list[tuple[str, np.ndarray]] = []
+    for spk, p in all_pairs:
+        arr = _read_clip(p, unreadable)
+        if arr is not None and arr.size > 0:
+            eval_pool.append((spk, arr))
+    return [], eval_pool
 
 
 def _evaluate_model(
     model: str,
     embed: EmbedFn,
     partition: SpeakerPartition,
-    raw_test: Mapping[str, Sequence[np.ndarray]],
-    raw_enrol: Mapping[str, Sequence[np.ndarray]],
-    raw_cohort: Mapping[str, Sequence[np.ndarray]],
     config: BenchConfig,
     slice_names: Sequence[str],
     ffmpeg_bin: str | None,
 ) -> dict[str, Any]:
     timed = _TimedEmbedder(embed)
+    unreadable = [0]
 
-    # Enrol using picker.learn (real piece slicing and MIN_RMS rule), capturing piece embeddings.
+    # Enrol using picker.learn (real piece slicing and MIN_RMS rule), reading one speaker at a time.
     timed.set_bucket("enroll")
     enrol_embs: dict[str, list[np.ndarray]] = {}
     enrol_seconds_used: dict[str, float] = {}
+    enrol_skipped: dict[str, str] = {}
     enrol_store = ProfileStore()
     for spk in partition.enrolled:
+        spk_audio = [arr for c in partition.enrol_clips[spk] if (arr := _read_clip(c.path, unreadable)) is not None]
+        if not spk_audio:
+            enrol_skipped[spk] = "no readable enrolment audio"
+            continue
         collected: list[np.ndarray] = []
 
         def _collect(piece: np.ndarray, _c: list[np.ndarray] = collected) -> np.ndarray:
@@ -535,75 +796,113 @@ def _evaluate_model(
             _c.append(vec)
             return vec
 
-        used = learn(enrol_store, spk, Role.ADULT, list(raw_enrol[spk]), _collect, channel=VoiceChannel.HOUSE)
+        try:
+            used = learn(enrol_store, spk, Role.ADULT, spk_audio, _collect, channel=VoiceChannel.HOUSE)
+        except ValueError as exc:
+            enrol_skipped[spk] = str(exc)
+            continue
         enrol_embs[spk] = collected
         enrol_seconds_used[spk] = round(used, 2)
 
+    enrolled_ok = tuple(enrol_embs)
+    if not enrolled_ok:
+        raise ValueError("no enrolled speakers had qualifying speech for enrolment")
+
     normalizer: Any | None = None
-    norm_info: dict[str, Any] = {"mode": config.norm}
-    if config.norm == "asnorm":
-        timed.set_bucket("cohort")
-        cohort_vecs: list[np.ndarray] = []
-        for spk in partition.cohort:
-            spk_vecs = [timed(clip) for clip in raw_cohort[spk] if clip.size > 0]
-            if spk_vecs:
-                mean_vec = np.mean(spk_vecs, axis=0)
-                mean_vec = mean_vec / (np.linalg.norm(mean_vec) + 1e-12)
-                cohort_vecs.append(mean_vec)
-        if not cohort_vecs:
-            raise ValueError("asnorm requested but no cohort embeddings could be computed")
-        cohort_mat = np.stack(cohort_vecs, axis=0)
-        eff_top = min(config.asnorm_top, len(cohort_vecs))
-        normalizer = load_asnorm(cohort_mat, top=eff_top)
-        norm_info["cohort_speakers"] = len(cohort_vecs)
-        norm_info["top"] = eff_top
+    norm_info: dict[str, Any] = {"mode": config.norm.value}
+    match config.norm:
+        case NormMode.ASNORM:
+            if config.asnorm_top < MIN_ASNORM_COHORT:
+                raise ValueError(f"asnorm_top must be at least {MIN_ASNORM_COHORT}, got {config.asnorm_top}")
+            timed.set_bucket("cohort")
+            cohort_vecs: list[np.ndarray] = []
+            for spk in partition.cohort:
+                spk_vecs: list[np.ndarray] = []
+                for c in partition.cohort_clips.get(spk, ()):
+                    arr = _read_clip(c.path, unreadable)
+                    if arr is None or arr.size == 0:
+                        continue
+                    unit = _unit_or_none(timed(arr))
+                    if unit is not None:
+                        spk_vecs.append(unit)
+                if spk_vecs:
+                    mean_vec = _unit_or_none(np.mean(spk_vecs, axis=0))
+                    if mean_vec is not None:
+                        cohort_vecs.append(mean_vec)
+            if len(cohort_vecs) < MIN_ASNORM_COHORT:
+                norm_info = {
+                    "mode": NormMode.NONE.value,
+                    "requested": NormMode.ASNORM.value,
+                    "cohort_speakers": len(cohort_vecs),
+                    "fallback_reason": f"fewer than {MIN_ASNORM_COHORT} usable cohort embeddings",
+                }
+            else:
+                cohort_mat = np.stack(cohort_vecs, axis=0)
+                eff_top = min(config.asnorm_top, len(cohort_vecs))
+                normalizer = load_asnorm(cohort_mat, top=eff_top)
+                norm_info["cohort_speakers"] = len(cohort_vecs)
+                norm_info["top"] = eff_top
+        case NormMode.NONE:
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
 
-    store = _make_store(partition.enrolled, enrol_embs, normalizer)
-    accounts = {spk: f"acct-{spk}" for spk in partition.enrolled}
+    stats_cache: dict[bytes, Any] = {}
+    store = _make_store(enrolled_ok, enrol_embs, normalizer, stats_cache=stats_cache)
+    accounts = {spk: f"acct-{spk}" for spk in enrolled_ok}
+    enrolled_set = set(enrolled_ok)
+    eval_speakers = list(enrolled_ok) + list(partition.unenrolled)
 
-    # Build babble noise pool from cohort clips when available, else other speakers' clips (never the target speaker).
-    cohort_pool = [clip for spk in partition.cohort for clip in raw_cohort[spk] if clip.size > 0]
+    need_noise = any(s in ("tv_10db", "living_room") for s in slice_names)
+    cohort_noise, eval_noise = (
+        _sample_noise_pool(partition, eval_speakers, config.seed, unreadable) if need_noise else ([], [])
+    )
 
     slices_out: dict[str, Any] = {}
-    whole_items: list[TestItem] = []
-
     for slice_name in slice_names:
         timed.set_bucket(slice_name)
-        items: list[TestItem] = []
-        skipped_short = 0
-        eval_speakers = list(partition.enrolled) + list(partition.unenrolled)
-        for spk in eval_speakers:
-            is_enrolled = spk in partition.enrolled
-            noise_pool = cohort_pool or [
-                c for other in eval_speakers if other != spk for c in raw_test[other] if c.size > 0
-            ]
-            for idx, clip in enumerate(raw_test[spk]):
-                if slice_name in ("tv_10db", "living_room") and not noise_pool:
-                    skipped_short += 1
-                    continue
-                rng = np.random.default_rng(_seed_for(config.seed, slice_name, spk, idx))
-                y = degrade_clip(slice_name, clip, noise_pool=noise_pool, rng=rng, ffmpeg_bin=ffmpeg_bin)
-                if y is None or y.size == 0:
-                    skipped_short += 1
-                    continue
-                items.append(
-                    TestItem(
+        skipped_short = [0]
+
+        def _iter_slice(
+            _slice: str = slice_name,
+            _skipped: list[int] = skipped_short,
+        ) -> Iterable[TestItem]:
+            for spk in eval_speakers:
+                is_enrolled = spk in enrolled_set
+                noise_pool = (
+                    cohort_noise or [arr for other, arr in eval_noise if other != spk]
+                    if _slice in ("tv_10db", "living_room")
+                    else []
+                )
+                for idx, c in enumerate(partition.test_clips.get(spk, ())):
+                    if _slice in ("tv_10db", "living_room") and not noise_pool:
+                        _skipped[0] += 1
+                        continue
+                    clip = _read_clip(c.path, unreadable)
+                    if clip is None:
+                        continue
+                    rng = np.random.default_rng(_seed_for(config.seed, _slice, spk, idx))
+                    y = degrade_clip(_slice, clip, noise_pool=noise_pool, rng=rng, ffmpeg_bin=ffmpeg_bin)
+                    if y is None or y.size == 0:
+                        _skipped[0] += 1
+                        continue
+                    yield TestItem(
                         speaker=spk if is_enrolled else None,
                         source_speaker=spk,
-                        audio=y,
                         pcm=to_pcm16(y),
                         seconds=y.size / SR,
                     )
-                )
-        if slice_name == "whole":
-            whole_items = items
-        res = asyncio.run(_eval_items(store, accounts, items, timed))
-        res["skipped_clips"] = skipped_short
+
+        res, _, _, _ = asyncio.run(_eval_items(store, accounts, _iter_slice(), timed, seed=config.seed, label=slice_name))
+        res["skipped_clips"] = skipped_short[0]
         res["cpu_ms"] = timed.cpu_stats(slice_name)
         slices_out[slice_name] = res
 
+    cohort_noise.clear()
+    eval_noise.clear()
+
     # Slice 5: closest-pair households alongside random households (built from enrolment embeddings only).
-    enrol_means = {spk: enrol_store.prints_of(spk, VoiceChannel.HOUSE)[0] for spk in partition.enrolled}
+    enrol_means = {spk: enrol_store.prints_of(spk, VoiceChannel.HOUSE)[0] for spk in enrolled_ok}
     households = build_households(
         enrol_means,
         household_size=config.household_size,
@@ -611,26 +910,43 @@ def _evaluate_model(
         seed=config.seed,
     )
     for kind in ("closest", "random"):
-        hh_rows: list[dict[str, Any]] = []
+        hh_counts: list[dict[str, dict[str, dict[str, list[int]]]]] = []
         hh_meta: list[dict[str, Any]] = []
-        gen_all: list[float] = []
-        imp_all: list[float] = []
-        for _, members, mean_sim, max_sim in (h for h in households if h[0] == kind):
-            hh_store = _make_store(members, enrol_embs, normalizer)
+        gen_all: dict[str, list[float]] = {}
+        imp_all: dict[str, list[float]] = {}
+        n_enr_tot = dict.fromkeys(SENSITIVITY, 0)
+        n_unenr_tot = dict.fromkeys(SENSITIVITY, 0)
+        failed_tot = 0
+        for h_idx, (_, members, mean_sim, max_sim) in enumerate(h for h in households if h[0] == kind):
+            hh_store = _make_store(members, enrol_embs, normalizer, stats_cache=stats_cache)
             hh_accounts = {m: f"acct-{m}" for m in members}
             member_set = set(members)
-            hh_items = [
-                TestItem(
-                    speaker=it.source_speaker if it.source_speaker in member_set else None,
-                    source_speaker=it.source_speaker,
-                    audio=it.audio,
-                    pcm=it.pcm,
-                    seconds=it.seconds,
-                )
-                for it in whole_items
-            ]
-            row = asyncio.run(_eval_items(hh_store, hh_accounts, hh_items, timed))
-            hh_rows.append(row)
+
+            def _iter_hh(_members: set[str] = member_set) -> Iterable[TestItem]:
+                for spk in eval_speakers:
+                    for c in partition.test_clips.get(spk, ()):
+                        clip = _read_clip(c.path, unreadable)
+                        if clip is None or clip.size == 0:
+                            continue
+                        yield TestItem(
+                            speaker=spk if spk in _members else None,
+                            source_speaker=spk,
+                            pcm=to_pcm16(clip),
+                            seconds=clip.size / SR,
+                        )
+
+            row, row_counts, g_map, i_map = asyncio.run(
+                _eval_items(hh_store, hh_accounts, _iter_hh(), timed, seed=config.seed, label=f"hh_{kind}_{h_idx}")
+            )
+            hh_counts.append(row_counts)
+            failed_tot += row["failed_clips"]
+            for lvl in SENSITIVITY:
+                n_enr_tot[lvl] += row["by_strictness"][lvl]["n_enrolled"]
+                n_unenr_tot[lvl] += row["by_strictness"][lvl]["n_unenrolled"]
+            for spk, vals in g_map.items():
+                gen_all.setdefault(spk, []).extend(vals)
+            for spk, vals in i_map.items():
+                imp_all.setdefault(spk, []).extend(vals)
             hh_meta.append(
                 {
                     "n_members": len(members),
@@ -638,18 +954,14 @@ def _evaluate_model(
                     "max_pair_sim": round(max_sim, 4),
                 }
             )
-            for it in hh_items:
-                sc = hh_store.scores(timed(samples_of(it.pcm)), channel=VoiceChannel.HOUSE)
-                for name, val in sc.items():
-                    if it.speaker is not None and name == it.speaker:
-                        gen_all.append(val)
-                    else:
-                        imp_all.append(val)
-        if hh_rows:
+        if hh_counts:
             slices_out[f"household_{kind}"] = {
-                "eer": _eer_summary(gen_all, imp_all),
-                "by_strictness": _merge_level_counts(hh_rows),
+                "eer": _eer_summary(gen_all, imp_all, seed=_seed_for(config.seed, f"hh_{kind}", "eer")),
+                "by_strictness": _merge_level_counts(
+                    hh_counts, n_enr_tot, n_unenr_tot, seed=config.seed, label=f"hh_{kind}"
+                ),
                 "households": hh_meta,
+                "failed_clips": failed_tot,
                 "cpu_ms": timed.cpu_stats("whole"),
             }
 
@@ -661,6 +973,8 @@ def _evaluate_model(
             "max": max(enrol_seconds_used.values()),
             "mean": round(float(np.mean(list(enrol_seconds_used.values()))), 2),
         },
+        "enrol_skipped": len(enrol_skipped),
+        "unreadable_clips": unreadable[0],
         "enroll_cpu_ms": timed.cpu_stats("enroll"),
         "slices": slices_out,
     }
@@ -694,10 +1008,6 @@ def run_benchmark(
         *AUGMENT_SLICES,
     ]
 
-    raw_enrol = {spk: [read_16k(c.path) for c in partition.enrol_clips[spk]] for spk in partition.enrolled}
-    raw_test = {spk: [read_16k(c.path) for c in clips] for spk, clips in partition.test_clips.items()}
-    raw_cohort = {spk: [read_16k(c.path) for c in clips] for spk, clips in partition.cohort_clips.items()}
-
     model_results: dict[str, Any] = {}
     for model in config.models:
         embed = embed_loader(model)
@@ -705,9 +1015,6 @@ def run_benchmark(
             model,
             embed,
             partition,
-            raw_test,
-            raw_enrol,
-            raw_cohort,
             config,
             slice_names,
             ffmpeg_bin,
@@ -716,16 +1023,24 @@ def run_benchmark(
     notes = [
         "All evaluated speakers use Role.ADULT (public corpora carry no age metadata).",
         "Each utterance is judged alone (keep_s=0.0, sessions disabled) using VoicePicker and SENSITIVITY.",
+        "95% confidence intervals use speaker-cluster bootstrap over probe speakers (omitted when < 2 speakers).",
     ]
-    if config.norm == "asnorm":
+    if config.norm is NormMode.ASNORM:
         notes.append("SENSITIVITY thresholds are cosine-scale defaults; compare AS-Norm results primarily via EER.")
+    for model, mdata in model_results.items():
+        if mdata["norm"].get("fallback_reason"):
+            notes.append(f"{model}: AS-Norm disabled ({mdata['norm']['fallback_reason']}); used raw cosine.")
+        if mdata.get("enrol_skipped"):
+            notes.append(f"{model}: {mdata['enrol_skipped']} speaker(s) skipped during enrolment (no qualifying speech).")
+        if mdata.get("unreadable_clips"):
+            notes.append(f"{model}: {mdata['unreadable_clips']} unreadable clip read(s) skipped.")
     if not has_opus:
         notes.append(f"phone_opus slice left out: {opus_reason}.")
 
     return {
         "seed": config.seed,
         "enroll_seconds_target": config.enroll_seconds,
-        "norm": config.norm,
+        "norm": config.norm.value,
         "opus": {"included": has_opus, "reason": opus_reason},
         "speakers": {
             "cohort": len(partition.cohort),
@@ -742,16 +1057,20 @@ def _fmt_rate_ci(entry: Mapping[str, Any]) -> str:
     rate = entry.get("rate")
     ci = entry.get("ci95")
     n = entry.get("n", 0)
-    if rate is None or ci is None:
+    if rate is None:
         return f"n/a (n={n})"
+    if ci is None:
+        return f"{100 * rate:.1f}% (n={n})"
     return f"{100 * rate:.1f}% [{100 * ci[0]:.1f}-{100 * ci[1]:.1f}] (n={n})"
 
 
 def _fmt_eer(entry: Mapping[str, Any]) -> str:
     val = entry.get("value")
     ci = entry.get("ci95")
-    if val is None or ci is None:
+    if val is None:
         return "n/a"
+    if ci is None:
+        return f"{100 * val:.1f}%"
     return f"{100 * val:.1f}% [{100 * ci[0]:.1f}-{100 * ci[1]:.1f}]"
 
 
