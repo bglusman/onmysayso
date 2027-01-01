@@ -431,6 +431,7 @@ class TurnPrograms:
         self._wait_fn = wait_fn
         self._foreground_s = foreground_s
         self._turn_ends = self._clock() + turn_s
+        self.ran = False  # something was run this turn, whatever came of it
         self.goes_on: GoesOn | None = None  # None: a program ends with its turn
         self.may_stop: Callable[[], list[_Job]] = list  # what runs now that this turn may stop, also when it may start nothing
         self.started: list[_Job] = []  # those of this turn that went on
@@ -467,6 +468,7 @@ class TurnPrograms:
         still_valid: Callable[[], bool] = _always_valid,
     ) -> str:
         """Run ``code`` with per-channel/per-turn cancellation; return the tool result string. ``Changed`` with ``STARTED``: it goes on."""
+        self.ran = True
         if (refused := _room_refusal(ctx, code=code)) is not None:
             return refused
         if self.goes_on is not None and not decision.guest and not decision.private_turn:

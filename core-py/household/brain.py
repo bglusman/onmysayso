@@ -469,7 +469,7 @@ class _TurnLog:
 
     def surely_changed_nothing(self) -> bool:
         """For "undo that". True only where it is known: whatever is answered elsewhere in code counts as a change."""
-        if self.changed or PROGRAM_TOOL in (self.route.get("tools") or ()):
+        if self.changed:
             return False
         if self.model_facts is not None:
             return not self.model_facts.called
@@ -1900,6 +1900,7 @@ class HouseholdAgent(Agent):
                 if out == "refused: speaker identity was withdrawn":
                     log.info("tool refused turn=%s tool=%s reason=identity_withdrawn", turn_id, turn_log.safe_tool_name(c["name"]))
                 turn_log.tool_results.append((c["name"], c["args"], out))
+                turn_log.changed |= prog is not None and prog.ran  # whatever it did or only read: too much to tell apart
                 made_calls = prog.take_made() if prog is not None else ()
                 for made in made_calls:  # what a program did counts call by call
                     facts.add(*made)

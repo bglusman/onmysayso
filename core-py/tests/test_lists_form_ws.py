@@ -2547,6 +2547,18 @@ def test_what_the_chat_model_did_decides_whether_undo_stays(tmp_path: Path, call
     assert ha.active_summaries("todo.shopping_list") == left
 
 
+def test_a_program_ends_the_undo_even_when_it_changed_nothing(tmp_path: Path) -> None:
+    from onmysayso_programs.types import ProgramLimits
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    llm = FakeLLM(("run_program", {"code": "print(1)"}))
+    app, cfg, llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=llm, decision_client=_ListsDecisionClient())
+    cfg.brain._program_limits = ProgramLimits()
+    _say(app, cfg, ["add milk to the shopping list", "work that out for me", "undo that"])
+    assert any(m.get("role") == "tool" for r in llm.requests for m in r["messages"])  # the program did run
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
+
+
 def test_a_turn_that_broke_off_counts_as_a_change(tmp_path: Path) -> None:
     class _Breaks(FakeLLM):
         def chat(self, messages: Any, tools: Any, **_kw: Any) -> Any:
