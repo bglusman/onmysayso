@@ -198,9 +198,10 @@ def test_rev_scans_the_committed_tree_not_the_working_copy(repo, capsys):
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run_pin(tmp_path, pin, ci_line, local):
+def run_pin(tmp_path, pin, ci_line, local, df_line="ARG UV_VERSION=0.5.9"):
     (tmp_path / "pin.env").write_text(f"UV_PIN={pin}\n")
     (tmp_path / "ci.yml").write_text(f"env:\n  {ci_line}\n")
+    (tmp_path / "Dockerfile").write_text(f"FROM python:3.12-slim\n{df_line}\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     if local:
@@ -209,21 +210,28 @@ def run_pin(tmp_path, pin, ci_line, local):
         fake.chmod(0o755)
     bash = shutil.which("bash")
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    return subprocess.run([bash, str(ROOT / "scripts/uv-pin-check"), str(tmp_path / "pin.env"), str(tmp_path / "ci.yml")],
-                          capture_output=True, text=True, env=env)
+    return subprocess.run(
+        [bash, str(ROOT / "scripts/uv-pin-check"), str(tmp_path / "pin.env"), str(tmp_path / "ci.yml"), str(tmp_path / "Dockerfile")],
+        capture_output=True, text=True, env=env,
+    )
 
 
-@pytest.mark.parametrize("ci_line,local,ok", [
-    ('UV_VERSION: "0.5.9"', "0.5.9", True),
-    ("UV_VERSION: 0.5.9", "0.5.9", True),
-    ('UV_VERSION: "0.5.10"', "0.5.9", False),   # CI drifted from the pin
-    ('UV_VERSION: "0.5.9"', "0.13.8", False),   # local uv drifted
-    ('UV_VERSION: "0.5.9"', None, False),       # no uv at all
-    ('UV_VERSION: "0.5.9" # pinned', "0.5.9", False),  # unparsable line fails closed
-    ("OTHER: 1", "0.5.9", False),               # key removed
+@pytest.mark.parametrize("ci_line,local,df_line,ok", [
+    ('UV_VERSION: "0.5.9"', "0.5.9", "ARG UV_VERSION=0.5.9", True),
+    ("UV_VERSION: 0.5.9", "0.5.9", "ARG UV_VERSION=0.5.9", True),
+    ('UV_VERSION: "0.5.10"', "0.5.9", "ARG UV_VERSION=0.5.9", False),           # CI drifted from the pin
+    ('UV_VERSION: "0.5.9"', "0.13.8", "ARG UV_VERSION=0.5.9", False),           # local uv drifted
+    ('UV_VERSION: "0.5.9"', None, "ARG UV_VERSION=0.5.9", False),               # no uv at all
+    ('UV_VERSION: "0.5.9" # pinned', "0.5.9", "ARG UV_VERSION=0.5.9", False),   # unparsable CI line fails closed
+    ("OTHER: 1", "0.5.9", "ARG UV_VERSION=0.5.9", False),                       # CI key removed
+    ('UV_VERSION: "0.5.9"', "0.5.9", "ARG UV_VERSION=0.5.8", False),            # Dockerfile drifted from the pin
+    ('UV_VERSION: "0.5.9"', "0.5.9", "ARG OTHER=0.5.9", False),                 # Dockerfile ARG removed
+    ('UV_VERSION: "0.5.9"', "0.5.9", "ARG UV_VERSION=0.5.9 # pinned", False),   # unparsable Dockerfile line fails closed
+    ('UV_VERSION: "0.5.9"', "0.5.9", "ARG UV_VERSION=0.5.9\nARG UV_VERSION=0.5.9", False),  # duplicate ARG fails closed
+    ('UV_VERSION: "0.5.9"', "0.5.9", 'ARG UV_VERSION="0.5.9"', False),          # quoted Dockerfile ARG fails closed
 ])
-def test_uv_pin_check(tmp_path, ci_line, local, ok):
-    r = run_pin(tmp_path, "0.5.9", ci_line, local)
+def test_uv_pin_check(tmp_path, ci_line, local, df_line, ok):
+    r = run_pin(tmp_path, "0.5.9", ci_line, local, df_line)
     assert (r.returncode == 0) == ok, r.stderr
 
 
