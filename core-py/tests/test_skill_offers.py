@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import endpoint
+from onmysayso_tools.outside import TurnOutside
 from household.brain import build_household_config
 from household.config import parse_config
 from household.decisions import SkillChoiceFacts, SkillChoiceOutcome, unwrap_decision
@@ -1598,7 +1599,7 @@ def test_r1_mutation_killing_guards(tmp_path: Path) -> None:
     from types import SimpleNamespace
     from household.llm import CancelHandle
     dec_priv = _dc_replace(decide_turn(ceiling="adult", user="Vesper", mode="normal", guest_hint=False), context_private=True)
-    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
     tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
     # Saying "no, the other one" must skip filtered cloud_stream and run local_shelf directly (never naming "stream")!
     reply = run_pending_offers(
@@ -2192,7 +2193,7 @@ def test_r2_p3_turn_remaining_time_limits_dry_runs() -> None:
     dec = decide_turn(ceiling="adult", user="Vesper", mode="normal", guest_hint=False)
     router = SkillRouter(RoutingDecisionClient())
     tlog = SimpleNamespace(ms={}, timestamps={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
-    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
 
     t0 = time.monotonic()
     reply = run_routed_skill(
@@ -2581,7 +2582,7 @@ def test_r2_p3_correction_calls_undo_start_and_switches_back_once_within_60s(tmp
     au_item = StoredOffer("spoken_shelf", "audiobook", ("audiobook",), Offer("a", OfferReason.OWN, {"title": "Saffron"}))
     store.put(okey, "runner_up", (au_item,), sentence="listen to Saffron", started=eb_item)
     dec = decide_turn(ceiling="adult", user="Vesper", mode="normal", guest_hint=False)
-    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+    fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
     tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
 
     now[0] = 150.0  # 50s in -> first correction works, preserves original 160.0 deadline
@@ -2853,7 +2854,7 @@ def test_r3_p3_stop_turn_never_uses_stored_offer(tmp_path: Path) -> None:
     c_eb = StoredOffer("page_shelf", "ebook", ("ebook",), Offer("e", OfferReason.OWN, {"title": "Cobalt"}))
     st.put(ok, "ask", (c_eb,), sentence="listen to Cobalt")
     dec = decide_turn(ceiling="adult", user="Vesper", mode="normal", guest_hint=False)
-    fctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+    fctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
     tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
     assert run_pending_offers(
         "cancel", registry=SkillRegistry((_mk("page_shelf", "ebook"),)), offer_store=st, offer_key=ok,
@@ -3047,7 +3048,7 @@ def test_r3_p3_undo_start_only_on_success_gets_result_and_respects_time_left(
         au_item = StoredOffer("spoken_shelf", "audiobook", ("audiobook",), Offer("a", OfferReason.OWN, {"title": "Saffron"}))
         store.put(okey, "runner_up", (au_item,), sentence="listen to Saffron", started=eb_item)
         dec = decide_turn(ceiling="adult", user="Vesper", mode="normal", guest_hint=False)
-        fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+        fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
         tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
         return SkillRegistry((p, a)), store, okey, dec, fake_ctx, tlog
 
@@ -3311,7 +3312,7 @@ def test_r4_p2_perhaps_the_tv_refuses_offers_and_does_not_store(tmp_path: Path) 
         item = StoredOffer("spoken_shelf", "audiobook", ("audiobook",), Offer("s", OfferReason.OWN, {"title": "Cobalt"}))
         st.put(ok, "ask", (item,), sentence="listen to Cobalt")
         tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
-        fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+        fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
         rep = run_pending_offers(
             "yes", registry=SkillRegistry((sk,)), offer_store=st, offer_key=ok, ctx=fake_ctx,
             decision=dec_tv, mcp=None, still_valid=lambda: True, cancel=CancelHandle(),  # type: ignore[arg-type]

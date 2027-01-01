@@ -139,7 +139,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        llm=SkillLlm.ALWAYS, decision_model=False),
     AbilityDescription("web_search", "Web Search and Fetch", "search the web",
                        "Search the web via Brave or DuckDuckGo HTML and fetch readable text from public web pages.",
-                       ("search the web for sourdough starter ratios", "read that page for me"),
+                       ("search the web for sourdough starter ratios", "read example dot com to me"),
                        ("web_search", "fetch_url"), Cap.WEB_EGRESS, True,
                        egress_note="Your search query or requested public URL leaves the house.",
                        allow_private=False, allow_child=False, maturity=_T,

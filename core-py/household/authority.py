@@ -25,7 +25,8 @@ from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, N
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
-from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
+from onmysayso_tools.outside import CLOSED, NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
+from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool, run_in_turn
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
@@ -290,6 +291,25 @@ def _closed_by_data(name: str, mcp: TurnMcp | None) -> bool:
     return mcp is not None and bool(mcp.closed_by) and name not in _ONLY_TELLS
 
 
+def _closed_by_outside(name: str, outside: TurnOutside, skill: Skill | None = None) -> str | None:
+    """Why what this turn has read from the web or from memory closes this tool, whatever its arguments; None: it does not."""
+    target = skill.tool if skill is not None and skill.tool is not None else name
+    if target in _ONLY_TELLS:
+        return None
+    cap = TOOL_CAP.get(target, Cap.NONE) | (skill.cap if skill is not None else Cap.NONE)
+    return outside.closes(target, leaves_house=bool(cap & Cap.WEB_EGRESS) or skill is not None and skill.egress)
+
+
+def _outside_refusal(name: str, args: dict[str, Any], outside: TurnOutside, skills: SkillRegistry | None) -> str | None:
+    """``_closed_by_outside`` for one call."""
+    skill = skills.get(name) if skills is not None and name not in TOOL_CAP else None
+    refusal = _closed_by_outside(name, outside, skill) or (
+        outside.refuses(name, args, leaves_house=False) if name not in _ONLY_TELLS else None)
+    if refusal is None or not may_change(name, args, skills=skills):
+        return refusal
+    return Failed(refusal, CLOSED)
+
+
 @dataclass(frozen=True)
 class ProgramTerms(ProgramLimits):
     """The limits of a turn's programs, and what else the model is told about them: see ``program_schema``."""
@@ -349,6 +369,7 @@ def offered_tools(
     media: MediaTool | None = None,
     recipes: RecipeTool | None = None,
     mcp: TurnMcp | None = None,
+    outside: TurnOutside | None = None,
     skills: SkillRegistry | None = None,
     has_home: bool = True,
     has_open_forecast: bool = True,
@@ -380,6 +401,8 @@ def offered_tools(
         out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
         out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
+    if outside is not None:  # checked again at the call, whoever makes it
+        out = [t for t in out if _closed_by_outside(t.name, outside, skills.get(t.name) if skills is not None else None) is None]
     return out
 
 
@@ -486,19 +509,21 @@ def dispatch_skill(
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
     if (refusal := skill_refusal(skill, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))) is not None:
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
+    if (closed := _closed_by_outside(skill.name, ctx.outside, skill)) is not None:
+        return SkillResult(SkillStatus.REFUSED, reason=closed)
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
     if skill.tool is not None:
         if skill.tool not in TOOL_CAP:
             return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
-        out = dispatch_tool(
+        out = plain(dispatch_tool(  # said as it is, and not read by the model
             skill.tool,
             dict(args),
             ctx,
             decision=decision,
             still_valid=still_valid,
             retry_on_miss=skill.retry_on_miss,
-        )
+        ))
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
@@ -587,6 +612,9 @@ def _checked_dispatch(
 ) -> str:
     """Check ``TurnAccess`` (and mid-turn revocation) at call time before delegating to ``HomeTool``, programs, or ``dispatch``."""
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
+    ctx.outside.said = str(getattr(ctx.assistant, "said", "") or "") or ctx.outside.said  # what goes on after its turn has no words of its own
+    if (closed := _outside_refusal(name, args, ctx.outside, getattr(ctx.assistant, "skills", None))) is not None:
+        return closed
     if mcp is not None and (spec := mcp.spec(name)) is not None:
         if (refusal := mcp_refusal(*spec, decision=decision, place=mcp.place)) is not None:
             return refusal
@@ -649,7 +677,7 @@ def _checked_dispatch(
         recipes: RecipeTool | None = getattr(ctx.assistant, "recipes", None)
         if recipes is None:
             return f"error: unknown tool {name!r}"
-        return recipes.run(args, opener=ctx.opener)[:RESULT_MAX_CHARS]
+        return run_in_turn(recipes.run, args, ctx.opener, ctx.outside, limit=RESULT_MAX_CHARS)
     if name == HOME_TOOL:
         cap = cap_for_tool(name)
         if not decision.allows(cap):
@@ -687,13 +715,16 @@ def _checked_dispatch(
                 return stopped
         if no_code:
             return "error: missing argument(s) ['code']"
-        return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
+        out = prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
+        return out if isinstance(out, Changed) or not ctx.outside.sources else mark_printed(out)
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
         if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
+            if skill.egress and result.status is not SkillStatus.REFUSED:
+                ctx.outside.sources.add("the web")
             spoken = safe_speak(skill, result)
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
@@ -717,7 +748,9 @@ def _checked_dispatch(
         # The model may have taken the label from private context, and a timer is announced to the whole room or a phone.
         out = dispatch(name, {**args, "label": ""}, ctx)
         return Changed(out + UNNAMED_TIMER, out.said) if isinstance(out, Changed) else out
-    out = dispatch(name, args, ctx)
+    if (checked := ctx.outside.checked(name, args)) is None:
+        return NOT_AN_ADDRESS
+    out = ctx.outside.noted(name, checked, dispatch(name, checked, ctx))
     if name == "ha_state" and went_wrong(out) and getattr(ctx.assistant, "home", None) is not None:
         # The model knows devices by name and makes the entity id up: ask the home tool, which screens it like any request.
         words = re.sub(r"[._]", " ", str(args.get("entity_id")))
