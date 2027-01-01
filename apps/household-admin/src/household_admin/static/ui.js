@@ -128,7 +128,7 @@ export function button(words, press, { kind = "", key = undefined, disabled = fa
 }
 
 /** A link inside the page that looks like a button. */
-export const goto = (words, href, kind = "quiet") => h(`a.btn.${kind}`, { href }, words);
+export const goto = (words, href, kind = "quiet", about = "") => h(`a.btn.${kind}`, { href, "aria-label": about ? `${words}: ${about}` : undefined }, words);
 
 /** `about`: as for a button. */
 export function toggle(words, on, press, { disabled = false, about = "", why = "", key = undefined, tone: colour = "yes" } = {}) {
