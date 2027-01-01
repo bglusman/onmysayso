@@ -12,7 +12,7 @@ import re
 
 from onmysayso_router.route import _FRACTIONS, _UNIT, _count, timer_intent
 from onmysayso_tools.logic import describe_duration
-from onmysayso_tools.skill_spec import Skill, speak_tool_result
+from onmysayso_tools.skill_spec import Skill, SkillLlm, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
 
 _LEAD = r"(?:(?:please|hey|hi|ok|okay|can\s+you|could\s+you|would\s+you|will\s+you|just)[ ,]+)*"
@@ -86,7 +86,7 @@ _BAD_LABEL_WORDS = frozenset({
 _ORDINAL_TOKEN = re.compile(r"^\d+(?:st|nd|rd|th)$")
 _LABEL_PUNCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9' -]*$")
 
-_SET_VERB = r"(?:set|start|put\s+on|create|make)"
+_SET_VERB = r"(?:set|start|run|put\s+on|create|make|give\s+(?:me|us))"
 
 _SET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # "set a timer called/named/labeled pasta for 10 minutes"
@@ -143,6 +143,30 @@ _SET_PATTERNS: tuple[re.Pattern[str], ...] = (
         + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?"
         + r"(?P<dur>.+?\b(?:second|sec|minute|min|hour|hr)s?)\s+"
         + r"(?P<label>[A-Za-z][A-Za-z' -]*?)\s+timer"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "give me 5 minutes on the clock" / "put 10 minutes on the timer for tea" / "5 minutes on the clock"
+    re.compile(
+        _LEAD
+        + r"(?:(?:give\s+(?:me|us)|put)\s+)?(?P<dur>.+?)\s+on\s+the\s+(?:clock|timer)"
+        + r"(?:\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?))?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "count down 10 minutes" / "start a countdown for 5 minutes" / "countdown for 5 minutes"
+    re.compile(
+        _LEAD
+        + r"(?:(?:start|set|run)\s+(?:(?:a|an|one)\s+)?)?count\s*down(?:\s+for)?\s+(?P<dur>.+?)"
+        + r"(?:\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?))?"
+        + _TAIL,
+        re.IGNORECASE,
+    ),
+    # "start a 5 minute countdown"
+    re.compile(
+        _LEAD
+        + r"(?:" + _SET_VERB + r"\s+)?(?:(?:a|an|one)\s+)?(?P<dur>.+?)\s+countdown"
+        + r"(?:\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?))?"
         + _TAIL,
         re.IGNORECASE,
     ),
@@ -402,6 +426,8 @@ SET_TIMER_ROUTE = Skill(
     allow_private=False,
     allow_guest=True,
     allow_child=True,
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )
 
 QUERY_TIMER_ROUTE = Skill(
@@ -418,6 +444,8 @@ QUERY_TIMER_ROUTE = Skill(
     allow_private=False,
     allow_guest=True,
     allow_child=True,
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )
 
 LIST_TIMERS_ROUTE = Skill(
@@ -434,6 +462,8 @@ LIST_TIMERS_ROUTE = Skill(
     allow_private=False,
     allow_guest=True,
     allow_child=True,
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )
 
 CANCEL_TIMER_ROUTE = Skill(
@@ -450,6 +480,8 @@ CANCEL_TIMER_ROUTE = Skill(
     allow_private=False,
     allow_guest=True,
     allow_child=True,
+    llm=SkillLlm.SOMETIMES,
+    decision_model=True,
 )
 
 TIMER_ROUTES: tuple[Skill, ...] = (

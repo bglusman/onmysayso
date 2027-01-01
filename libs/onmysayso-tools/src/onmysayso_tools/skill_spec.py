@@ -48,6 +48,14 @@ class SkillMaturity(enum.Enum):
     IN_DAILY_USE = "in daily use"
 
 
+class SkillLlm(enum.Enum):
+    """Whether answering an ability may call a chat LLM (decision-model use does not count)."""
+
+    NEVER = "never"
+    SOMETIMES = "sometimes"
+    ALWAYS = "always"
+
+
 _PROFILE_ORDER: tuple[str, ...] = ("adult", "teen", "household", "guest", "child", "unknown")
 _PROFILE_LABELS: Mapping[str, str] = {
     "adult": "grown-up",
@@ -343,6 +351,8 @@ class Skill:
     egress_note: str = field(default="", kw_only=True)
     maturity: SkillMaturity = field(default=SkillMaturity.TESTS_ONLY, kw_only=True)
     limits: tuple[PolicyLimit, ...] = field(default=(), kw_only=True)  # what its policy decision narrows, for the list of abilities
+    llm: SkillLlm | None = field(default=None, kw_only=True)
+    decision_model: bool | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:
@@ -396,6 +406,10 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: maturity must be a SkillMaturity")
         if not isinstance(self.limits, tuple) or not all(isinstance(x, PolicyLimit) for x in self.limits):
             raise ValueError(f"skill {self.name!r}: limits must be a tuple of PolicyLimit")
+        if self.llm is not None and not isinstance(self.llm, SkillLlm):
+            raise ValueError(f"skill {self.name!r}: llm must be a SkillLlm")
+        if self.decision_model is not None and not isinstance(self.decision_model, bool):
+            raise ValueError(f"skill {self.name!r}: decision_model must be boolean")
 
     def display_title(self) -> str:
         return self.title.strip() or self.name.replace("_", " ").title()
@@ -419,6 +433,10 @@ class Skill:
 
     def describe(self) -> dict[str, Any]:
         """Human-facing description derived from the skill's own declaration."""
+        if self.llm is None:
+            raise ValueError(f"skill {self.name!r}: llm must be declared as SkillLlm")
+        if self.decision_model is None:
+            raise ValueError(f"skill {self.name!r}: decision_model must be declared as bool")
         return {
             "id": self.name,
             "title": self.display_title(),
@@ -428,6 +446,8 @@ class Skill:
             "leaves_house": self.leaves_house(),
             "maturity": self.maturity.value,
             "tools": [self.tool] if self.tool is not None else [self.name],
+            "llm": self.llm.value,
+            "decision_model": self.decision_model,
         }
 
     def choice_text(self) -> str:

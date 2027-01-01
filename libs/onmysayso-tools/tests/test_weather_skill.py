@@ -482,3 +482,10 @@ def test_weather_eval_uses_own_gold_table_and_scores_slots() -> None:
     assert res["right_day"] == 2 and res["wrong_day"] == 0 and res["wrong_day_rate"] == 0.0
     assert res["right_place"] == 2 and res["wrong_place"] == 0
     assert res["wrong_claims"] == 0
+
+
+def test_parse_weather_args_accepts_looking_and_any_rain() -> None:
+    assert parse_weather_args("how's the weather looking this weekend") == {"day": "weekend"}
+    assert parse_weather_args("any rain tomorrow") == {"day": "tomorrow", "question": "rain"}
+    assert parse_weather_args("any snow") == {"day": "coming_hours", "question": "snow"}
+    assert parse_weather_args("any rain tomorrow and turn on the light") is None
