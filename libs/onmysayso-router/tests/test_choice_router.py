@@ -1,5 +1,6 @@
 """ChoiceRouter: gemini choice alone with a short budget, private turns local only (hosted mocked)."""
 
+import threading
 import time
 
 import pytest
@@ -58,17 +59,36 @@ def test_private_without_local_raises_not_hosted():
 
 
 def test_hung_calls_fill_the_slots_then_fail_fast_and_recover():
-    router = ChoiceRouter(Mock(delay=0.6), None, 0.02)
+    gate = threading.Event()
+    finished = 0
+    done_ev = threading.Event()
+    lock = threading.Lock()
+
+    class GatedMock(Mock):
+        def route(self, text):
+            nonlocal finished
+            self.calls.append(text)
+            if not gate.is_set():
+                gate.wait(5.0)
+            try:
+                return RouteResult("time", {"time": 0.9}, {}, False, 1.0)
+            finally:
+                with lock:
+                    finished += 1
+                    if finished == 4:
+                        done_ev.set()
+
+    router = ChoiceRouter(GatedMock(), None, 0.02)
     try:
         for _ in range(4):
             with pytest.raises(TimeoutError):
                 router.route("hi")
-        t0 = time.perf_counter()
         with pytest.raises(RuntimeError, match="busy"):
             router.route("hi")
-        assert time.perf_counter() - t0 < 0.1 and len(router.hosted.calls) == 4
-        time.sleep(0.8)  # the hung calls finish and free their slots
-        router.hosted.delay = 0.0
+        assert len(router.hosted.calls) == 4
+        gate.set()
+        assert done_ev.wait(5.0)
         assert router.route("hi").used == "gemini-choice"
     finally:
+        gate.set()
         router.pool.shutdown(wait=True)

@@ -1261,8 +1261,34 @@ def test_given_a_transcript_in_any_script_when_counted_then_real_words_are_count
     assert count_real_words(text) == n
 
 
+class _GatedTransport(FakeTransport):
+    """FakeTransport whose playout stays active until ``release()`` or ``stop()``/``close()`` is called."""
+
+    def __init__(self) -> None:
+        super().__init__(play_seconds=0.0)
+        self._release = asyncio.Event()
+
+    async def drain(self) -> None:
+        self.drains += 1
+        await self._release.wait()
+
+    def release(self) -> None:
+        self._release.set()
+
+    def close(self) -> None:
+        self._release.set()
+        super().close()
+
+
+def _advance_past_ignore(core: VoiceCore, seconds: float = 0.15) -> None:
+    """Shift ``_play_start`` backward so ``played_ms`` exceeds ``ignore_ms`` without sleeping."""
+    assert core._play_start is not None
+    core._play_start -= seconds
+
+
 def barge_make(stt, **kw):
-    t = FakeTransport(kw.pop("play_seconds", 1.0))
+    gated = kw.pop("gated", False)
+    t = _GatedTransport() if gated else FakeTransport(kw.pop("play_seconds", 1.0))
     brain, tts = StubBrain("hello there"), StubSynthesizer(3)
     core = VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, guard_s=0, barge_words=2, barge_verify_ms=700,
                      policy=BargeIn(min_speech_ms=250, ignore_ms=100), **kw)
@@ -1271,22 +1297,22 @@ def barge_make(stt, **kw):
 
 def test_noise_over_the_reply_is_checked_and_does_not_cut_it():
     stt = StubTranscriber("first", "")  # the overlap transcribes to nothing
-    t, brain, core = barge_make(stt)
+    t, brain, core = barge_make(stt, gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        assert core.playing
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
         t.feed(ADULT.identity, LOUD(500))
-        await asyncio.sleep(0.05)
         t.feed(ADULT.identity, LOUD(500))  # now past the verification length, still talking
-        await asyncio.sleep(0.15)
+        await until(lambda: len(stt.heard) == 2)
         assert len(stt.heard) == 2  # the overlap was sent to the STT ...
         assert t.stops == stops and core.playing  # ... and the reply played on
         t.feed(ADULT.identity, QUIET(900))
-        await asyncio.sleep(1.2)
+        t.release()
+        await until(lambda: not core.playing and not core.has_more_to_hear(ADULT.identity))
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first"]  # the noise never became a turn
@@ -1295,16 +1321,20 @@ def test_noise_over_the_reply_is_checked_and_does_not_cut_it():
 @pytest.mark.parametrize("heard", ["uh", "Thank you.", "yes", "seven"])
 def test_filler_one_word_or_a_hallucination_does_not_cut(heard):
     stt = StubTranscriber("first", heard)
-    t, brain, core = barge_make(stt)
+    t, brain, core = barge_make(stt, gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
-        await speak(t, ADULT, ms=900)  # the whole overlap arrives at once and ends: checked as a finished utterance
-        await asyncio.sleep(0.2)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(900) + QUIET(900))  # the whole overlap arrives at once and ends: checked as a finished utterance
+        await until(lambda: len(stt.heard) == 2 and not core.has_more_to_hear(ADULT.identity))
+        for _ in range(6):
+            await asyncio.sleep(0)
         assert t.stops == stops and core.playing
+        t.release()
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first"]
@@ -1312,21 +1342,20 @@ def test_filler_one_word_or_a_hallucination_does_not_cut(heard):
 
 def test_two_real_words_cut_the_reply_early_and_the_overlap_is_the_next_turn():
     stt = StubTranscriber("first", "wait a second", "wait a second please")
-    t, brain, core = barge_make(stt)
+    t, brain, core = barge_make(stt, gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        assert core.playing
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
         t.feed(ADULT.identity, LOUD(500))
-        await asyncio.sleep(0.05)
         t.feed(ADULT.identity, LOUD(500))
-        await asyncio.sleep(0.15)
-        assert t.stops > stops  # cut while the person is still talking
+        await until(lambda: t.stops > stops)  # cut while the person is still talking
         t.feed(ADULT.identity, LOUD(300) + QUIET(900))
-        await asyncio.sleep(0.2)
+        await until(lambda: len(brain.asked) == 2)
+        t.release()
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first", "wait a second please"]
@@ -1336,16 +1365,17 @@ def test_two_real_words_cut_the_reply_early_and_the_overlap_is_the_next_turn():
 
 def test_words_found_in_a_finished_overlap_cut_and_are_not_transcribed_twice():
     stt = StubTranscriber("first", "wait a second")
-    t, brain, core = barge_make(stt)
+    t, brain, core = barge_make(stt, gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
-        await speak(t, ADULT, ms=900)
-        await asyncio.sleep(0.2)
-        assert t.stops > stops
+        t.feed(ADULT.identity, QUIET(300) + LOUD(900) + QUIET(900))
+        await until(lambda: t.stops > stops and len(brain.asked) == 2)
+        t.release()
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first", "wait a second"] and len(stt.heard) == 2
@@ -1384,7 +1414,8 @@ TAP = lambda ms: pcm(ms, 30_000)
 
 
 def gated_make(stt, **kw):
-    t = FakeTransport(kw.pop("play_seconds", 1.0))
+    gated = kw.pop("gated", False)
+    t = _GatedTransport() if gated else FakeTransport(kw.pop("play_seconds", 1.0))
     brain = kw.pop("brain", None) or StubBrain("hello there")
     core = VoiceCore(transcriber=stt, synthesizer=StubSynthesizer(3), brain=brain, guard_s=0, barge_words=2, barge_verify_ms=700,
                      voice_gate=FakeVoiceGate, barge_voice_ms=240, policy=BargeIn(min_speech_ms=250, ignore_ms=100), **kw)
@@ -1549,20 +1580,21 @@ def test_a_tap_over_the_reply_is_not_a_candidate_and_is_never_sent_to_the_stt():
 
 def test_a_voice_passes_stage_one_and_the_words_decide_the_cut():
     stt = StubTranscriber("first", "wait a second", "wait a second please")
-    t, brain, core = gated_make(stt)
+    t, brain, core = gated_make(stt, gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
         t.feed(ADULT.identity, LOUD(500))
-        await asyncio.sleep(0.05)
         t.feed(ADULT.identity, LOUD(500))
-        await asyncio.sleep(0.15)
+        await until(lambda: t.stops > stops and len(stt.heard) == 2)
         assert t.stops > stops and len(stt.heard) == 2
         t.feed(ADULT.identity, QUIET(900))
-        await asyncio.sleep(0.2)
+        await until(lambda: len(brain.asked) == 2)
+        t.release()
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first", "wait a second please"]
@@ -1596,18 +1628,24 @@ async def talk_over(t: FakeTransport, who: Speaker = ADULT) -> None:
 def test_the_replys_own_echo_is_real_words_in_a_voice_and_still_does_not_cut_it():
     echo = "the kitchen light is on now"
     stt = StubTranscriber("first", echo, echo)
-    t, brain, core = gated_make(stt, brain=StubBrain("The kitchen light is on now."))
+    t, brain, core = gated_make(stt, brain=StubBrain("The kitchen light is on now."), gated=True)
 
     async def script():
         t.add_speaker(ADULT)
-        await speak(t, ADULT)
-        await asyncio.sleep(0.15)
+        t.feed(ADULT.identity, QUIET(300) + LOUD(600) + QUIET(900))
+        await until(lambda: core._play_start is not None)
+        _advance_past_ignore(core)
         stops = t.stops
-        await talk_over(t)
+        t.feed(ADULT.identity, LOUD(500))
+        t.feed(ADULT.identity, LOUD(500))
+        await until(lambda: len(stt.heard) == 2)
         assert len(stt.heard) == 2 and t.stops == stops and core.playing
         t.feed(ADULT.identity, QUIET(900))
-        await asyncio.sleep(0.2)
+        await until(lambda: len(stt.heard) == 3 and not core.has_more_to_hear(ADULT.identity))
+        for _ in range(6):
+            await asyncio.sleep(0)
         assert len(stt.heard) == 3 and t.stops == stops and core.playing
+        t.release()
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first"]

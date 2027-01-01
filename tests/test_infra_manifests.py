@@ -15,6 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 PATHS = find_manifests(ROOT)
 
 
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    from onmysayso_infra import engine
+    monkeypatch.setattr(engine, "_sleep", lambda _s: None)
+
+
 def test_the_core_set_is_committed():
     ids = {load_manifest(p).id for p in PATHS}
     assert {"core", "matrix-agent", "lk-jwt", "matrix-homeserver"} <= ids
