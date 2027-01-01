@@ -37,7 +37,7 @@ tests/conformance/        # language-neutral suites that drive a running server 
 | `onmysayso-voice` (`onmysayso_voice`) | providers | STT filter, STT backends, wake (KWS, VAD, tolerant matcher), hands-free state machine, clause chunking, voice profiles and packs, fx, emphasis cues and scorer, speaker-ID policy, identity tiers and gate (wired into `ha-voice-shim`, `esphome-satellite`, `livekit-agent` and `core-py`; the STT-side step that feeds `ha-voice-shim`'s ledger is not yet in a process), the transport boundary and neutral voice core (`onmysayso_voice.transport`, used by `livekit-agent`, `local-satellite` and `esphome-satellite`) |
 | `onmysayso-client` (`onmysayso_client`) | protocol, voice | what every voice client of the core shares: `CoreBrain` (the `Brain` over the client protocol), the `[core]` settings and house-network rule, the Wyoming STT/TTS clients, `PlaybackMode`, `verify` (post-deploy smoke receipt), the start-up rule for the raw recorder |
 | `onmysayso-books` (`onmysayso_books`) | client | private EPUB-to-audiobook builder (`onmysayso-books` CLI): stdlib-only EPUB reader, resumable Wyoming TTS synthesis with exact `map.jsonl`, Audiobookshelf M4B/WAV packaging, and time/percent/chapter/phrase lookup |
-| `onmysayso-bench` (`onmysayso_bench`) | router, providers | results recorder and report, local LLM bench and household cases, router eval harness and replay |
+| `onmysayso-bench` (`onmysayso_bench`) | router, providers, client, voice | results recorder and report, local LLM bench and household cases, router eval harness and replay |
 | `onmysayso-tools` (`onmysayso_tools`) | memory, protocol, router, voice, providers | agent loop, tools, guarded fetch, HA client with allowlists, MCP client, skill logic and timers |
 | app `ptt-demo` (`ptt_demo`) | all libs except infra | CLI, pipeline, backend factories, Gemini Live engine, teach, hands-free runner, evals |
 | app `ha-voice-shim` (`ha_voice_shim`) | memory, providers, router, tools, voice | Ollama chat API (and an OpenAI `/v1` endpoint for voice rooms) in front of oMLX; lights and media tool allowlist; routes each new utterance (hedged Jev + local) and runs confident skills itself (timers, weather, clock, room lights via HA REST), else the LLM; identity tier resolved first (tool list, context, memory user, spoken directives); decision log + report |
@@ -80,7 +80,7 @@ uv run --package onmysayso-<name> pytest libs/<name>/tests
 | voice | `libs/onmysayso-voice libs/onmysayso-providers` |
 | client | `libs/onmysayso-client libs/onmysayso-protocol libs/onmysayso-voice libs/onmysayso-providers` |
 | books | `libs/onmysayso-books libs/onmysayso-client libs/onmysayso-protocol libs/onmysayso-voice libs/onmysayso-providers` |
-| bench | `libs/onmysayso-bench libs/onmysayso-router libs/onmysayso-providers` |
+| bench | `libs/onmysayso-bench libs/onmysayso-router libs/onmysayso-client libs/onmysayso-protocol libs/onmysayso-voice libs/onmysayso-providers` |
 | tools | `libs/onmysayso-tools libs/onmysayso-memory libs/onmysayso-protocol libs/onmysayso-router libs/onmysayso-voice libs/onmysayso-providers` |
 
 `./scripts/check --lib <name>` does exactly this in a temporary clone; CI runs it per lib when the lib or one
