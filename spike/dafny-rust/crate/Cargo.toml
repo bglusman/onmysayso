@@ -1,0 +1,22 @@
+# Spike only. build.sh copies this beside the code `dafny translate rs` generates.
+[package]
+name = "policy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+dafny_runtime = { path = "runtime" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
