@@ -174,6 +174,10 @@ class FakeRoomDevice:
             self._rec_state_cb(SwitchState(key=10, state=False))
 
 
+# A recording that runs its full time: 1.2 s, well above a loaded machine's pause, as the fake sends its audio only while the loop runs.
+FULL_MINUTES = 0.02
+
+
 async def _resolve(host: str, port: int) -> str:
     return "192.0.2.10"
 
@@ -199,7 +203,7 @@ def test_records_owner_only_16khz_mono_wav_and_switches_off(tmp_path: Path) -> N
     path = asyncio.run(
         record_room(
             "voice.local",
-            minutes=0.003,
+            minutes=FULL_MINUTES,
             out_dir=tmp_path,
             make_client=fake.factory,
             resolve_host=_resolve,
@@ -239,7 +243,7 @@ def test_collision_never_overwrites_existing_wav(tmp_path: Path) -> None:
     path = asyncio.run(
         record_room(
             "voice.local",
-            minutes=0.002,
+            minutes=FULL_MINUTES,
             out_dir=tmp_path,
             make_client=fake.factory,
             resolve_host=_resolve,
@@ -375,7 +379,7 @@ def test_initial_switch_off_echo_after_command_does_not_abort_recording(tmp_path
 
     fake.switch_command = delayed_echo  # type: ignore[method-assign]
     path = asyncio.run(
-        record_room("voice.local", minutes=0.003, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
+        record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
     )
 
     assert not any("turned off on the device" in line for line in said)
@@ -812,7 +816,7 @@ def test_close_flush_failure_raises_incomplete(tmp_path: Path, monkeypatch: pyte
     said: list[str] = []
 
     with pytest.raises(ConfigError, match=r"incomplete.*\.wav"):
-        asyncio.run(record_room("voice.local", minutes=0.002, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append))
+        asyncio.run(record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append))
 
     assert fake.switch_commands == [(10, True), (10, False)]
     assert any("incomplete" in line for line in said)
@@ -857,7 +861,7 @@ def test_second_client_log_mid_recording_does_not_abort_or_hide_wav(tmp_path: Pa
     fake = FakeRoomDevice(audio_chunks=[pcm], on_switch_on=stream_then_log_busy)
     with caplog.at_level(logging.WARNING, logger="esphome_satellite.record_room"):
         path = asyncio.run(
-            record_room("voice.local", minutes=0.002, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
+            record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
         )
 
     assert path.exists()
