@@ -22,7 +22,7 @@ from onmysayso_voice.transport import (
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
-from onmysayso_voice.transport.core import _SpeakerState, spoken_times
+from onmysayso_voice.transport.core import UNTOLD_FAILED, UNTOLD_RESULT, _SpeakerState, spoken_times
 from onmysayso_voice.transport.raw_audio import CallAudioLog
 from onmysayso_voice.transport.segment import LEAD_MS
 from onmysayso_voice.transport.types import TransportCapabilities, TurnCheck
@@ -3389,11 +3389,13 @@ def test_a_rest_kept_after_somebody_joined_is_not_read_out_either():
     run(go())
 
 
-@pytest.mark.parametrize("asked_alone", [True, False])
-def test_what_came_of_a_request_made_alone_waits_until_they_are_alone_again(asked_alone):
-    async def go() -> list[str]:
+@pytest.mark.parametrize(("came_of_it", "hint"), [("I couldn't lock the cellar door.", UNTOLD_FAILED), ("The cellar is locked.", UNTOLD_RESULT)])
+@pytest.mark.parametrize("cut", [False, True])
+def test_what_came_of_a_request_made_alone_is_hinted_at_when_others_listen(came_of_it, hint, cut):
+    """Never silent, a failure least of all, and nothing of what it was. In the hearing of others it was asked for anyway, it is told."""
+    async def go(asked_alone: bool) -> list[str]:
         call, tts = _CallTransport(), StubSynthesizer()
-        voice = VoiceCore(transcriber=StubTranscriber("dim the hall", "hello", "hello"), synthesizer=tts, brain=_ListenerBrain("The hall is dim."))
+        voice = VoiceCore(transcriber=StubTranscriber("lock the cellar", "hello", "hello"), synthesizer=tts, brain=_ListenerBrain(came_of_it))
         state = _SpeakerState()
         state.active_gen = 1
         state.superseded.add(1)  # talked over while it was being done
@@ -3401,9 +3403,18 @@ def test_what_came_of_a_request_made_alone_waits_until_they_are_alone_again(aske
         await voice._turn(call, ADULT, LOUD(600), state=state, gen=1)
         assert tts.said == []
         voice._brain = _ListenerBrain("Hi.")
-        for roster in ([ADULT, CHILD], [ADULT]):
-            call.roster_of = roster
-            await voice._turn(call, ADULT, LOUD(600))
+        call.roster_of = [ADULT, CHILD]
+        speak = voice._speak
+        if cut:  # nobody heard it: it is told with the next answer
+            async def not_heard(transport, text, **kw):
+                await speak(transport, text, **kw)
+                return False
+            voice._speak = not_heard
+        await voice._turn(call, ADULT, LOUD(600))
+        voice._speak = speak
+        await voice._turn(call, ADULT, LOUD(600))
         return tts.said
 
-    assert run(go()) == (["Hi.", "The hall is dim. Hi."] if asked_alone else ["The hall is dim. Hi.", "Hi."])
+    for asked_alone, line in ((True, hint), (False, came_of_it)):
+        assert run(go(asked_alone)) == [f"{line} Hi.", f"{line} Hi." if cut else "Hi."]
+    assert "cellar" not in hint and "lock" not in hint

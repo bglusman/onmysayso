@@ -67,6 +67,10 @@ WAIT_SIGN_S = 2.0  # one short spoken sign if a reply takes longer than this to 
 WAIT_SIGN_TEXT = "One moment, please."  # matches core-py/household/wait_line.py
 QUEUE_WARN_S = 2.0  # warn in voice_turn when queue wait exceeds this
 UNTOLD_S = 60.0  # how long what came of a request that was talked over is worth telling with the next answer
+# What is told of it instead when it was asked for alone and others listen now. The second does not say that it worked: a failure
+# may be worded in a way that is not recognized as one.
+UNTOLD_FAILED = "Something you asked for earlier didn't work. Ask me again when we are alone."
+UNTOLD_RESULT = "I have a result for something you asked for earlier. Ask me again when we are alone."
 _PREEMPT_PHRASES = frozenset({
     "never mind", "nevermind", "forget it", "forget about it", "cancel", "cancel that",
     "wait", "wait a second", "wait a minute", "wait a moment", "hold on", "one second", "one moment",
@@ -1972,8 +1976,7 @@ class VoiceCore:
             if entries:
                 now = self._clock()
                 fresh = [e for e in entries if e[2] > now]
-                # What came of a request made alone waits until they are alone again.
-                ready = [e for e in fresh if not e[1] & ~access.caps and not (e[3] and others_listening)]
+                ready = [e for e in fresh if not e[1] & ~access.caps]
                 kept = [e for e in fresh if e not in ready]
                 if kept:
                     self._untold[who.identity] = kept
@@ -1982,7 +1985,9 @@ class VoiceCore:
                 if ready:
                     taken_untold.extend(ready)
                     ordered = sorted(ready, key=lambda e: 0 if _is_action_failure(e[0]) else 1)
-                    told = " ".join(e[0] for e in ordered) + " "
+                    lines = [(UNTOLD_FAILED if _is_action_failure(e[0]) else UNTOLD_RESULT) if e[3] and others_listening else e[0]
+                             for e in ordered]
+                    told = " ".join(dict.fromkeys(lines)) + " "
             return told + start
 
         def restore_untold() -> None:
