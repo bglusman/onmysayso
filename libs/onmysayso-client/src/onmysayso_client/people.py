@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
@@ -13,12 +14,14 @@ import soundfile as sf
 import soxr
 
 from onmysayso_client.settings import ConfigError, flag, number
-from onmysayso_voice.speakerid.embedders import MODELS, load_embedder
+from onmysayso_voice.speakerid.embedders import MODELS, ModelMissing, load_embedder, vendor_dir
 from onmysayso_voice.speakerid.introduce import Introductions
-from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, SavedVoices, VoicePicker, learn
+from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, KnownBy, SavedVoices, VoicePicker, learn
 from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, VoiceCollision, changing, collisions_for, find_collisions, newcomer_cap
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 from onmysayso_voice.transport import Brain, Speaker
+
+log = logging.getLogger("onmysayso_client.people")
 
 PEOPLE_KEYS = frozenset({
     "profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold",
@@ -200,11 +203,33 @@ def people_who_line(people: People, unknown_ceiling: Tier) -> str:
             f"An unclear or unknown voice is {unknown_ceiling.name.lower()}.")
 
 
+class NoVoiceModel(ConfigError):
+    """The voice model cannot be loaded: nobody can be told apart by voice."""
+
+
+_NO_CALL = ("A call agent does not start without it: in a call an unrecognized voice counts as the account holder, "
+            "so a child on a parent's phone would get the parent's rights")
+
+
 def _embedder(model: str) -> Embed:
     try:
         return load_embedder(model)
+    except ModelMissing as e:
+        raise NoVoiceModel(f"[people] {e}") from e
     except Exception as e:
-        raise ConfigError(f"cannot load the voice model {model!r} ({type(e).__name__})") from e
+        raise NoVoiceModel(f"[people] cannot load the voice model {model!r} ({type(e).__name__}); its files are looked for in "
+                           f"{vendor_dir()} (HA_VENDOR_DIR)") from e
+
+
+class _NobodyByVoice:
+    """The ``PersonPicker`` of a device without a voice model: every voice is an unknown one."""
+
+    def __init__(self, unknown: str) -> None:
+        self._unknown = unknown
+        self.known_by = KnownBy("none", "failed")
+
+    async def pick(self, pcm: bytes) -> str:
+        return self._unknown
 
 
 def _store(path: Path) -> ProfileStore:
@@ -285,16 +310,27 @@ def build_people_wiring(
 ) -> tuple[Any, Any]:
     """Shared ``[people]`` wiring for every voice satellite (house mics and calls).
 
-    Returns ``(person_picker, brain_for_core)``.
+    Returns ``(person_picker, brain_for_core)``. Without a loadable voice model a satellite still starts: every voice is an
+    unknown one, and ``person_picker.voice_problem`` says why (``None`` otherwise). With ``default_account_fallback`` an
+    unknown voice can have the account's rights, so there the missing model raises ``NoVoiceModel``.
     """
     from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, RecordingPicker, TurnSource
 
     core_brain = brain
+    problem: str | None = None
     if picker is None:
-        if can_introduce(people):
-            picker = brain = introductions(people, brain, clock=clock, channel=channel, reserved_names=reserved_names)
-        else:
-            picker = load_picker(people, brain, clock=clock, channel=channel)
+        try:
+            if can_introduce(people):
+                picker = brain = introductions(people, brain, clock=clock, channel=channel, reserved_names=reserved_names)
+            else:
+                picker = load_picker(people, brain, clock=clock, channel=channel)
+        except NoVoiceModel as e:
+            if default_account_fallback:
+                raise NoVoiceModel(f"{e}. {_NO_CALL}") from e
+            problem = str(e)
+            log.error("NO VOICE RECOGNITION: %s. Until that is fixed and this program is started again, every voice is treated "
+                      "as an unknown one and nobody new can be introduced", problem)
+            picker = _NobodyByVoice(people.unknown)
     if recorder is not None:
         picker = RecordingPicker(picker, recorder)
     if default_account_fallback:
@@ -306,6 +342,7 @@ def build_people_wiring(
             turn_source=turn_source or (lambda: TurnSource.FOLLOWUP),
             newcomer_most=lambda: newcomer_cap(core_brain),
         )
+    picker.voice_problem = problem
     if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
         set_source(picker.introduced_role_for)
     return picker, brain
@@ -313,9 +350,13 @@ def build_people_wiring(
 
 def check_people(people: People, *, channel: VoiceChannel = VoiceChannel.HOUSE) -> str:
     """Validate ``[people]`` voice model, profiles, and introductions setup; returns a short status description."""
-    picker = load_picker(people, channel=channel)
-    if can_introduce(people):
-        introductions(people, None, channel=channel)
+    try:
+        picker = load_picker(people, channel=channel)
+        if can_introduce(people):
+            introductions(people, None, channel=channel)
+    except NoVoiceModel as e:
+        then = _NO_CALL if channel is VoiceChannel.CALL else "A satellite still starts without it, and treats every voice as an unknown one"
+        raise ConfigError(f"{e}. {then}") from e
     known = sorted(set(people.accounts) | (set(people.newcomers) & set(picker.store.roles)))
     return f"voices of {', '.join(known)}"
 

@@ -204,8 +204,8 @@ def _stream_path(v: Any) -> str:
 
 
 def _features(v: Any) -> list[str]:
-    if not isinstance(v, list) or len(v) > 16 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
-        raise _bad("features", "expected a list of up to 16 short strings")
+    if not isinstance(v, list) or len(v) > 32 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
+        raise _bad("features", "expected a list of up to 32 short strings")
     return list(v)
 
 

@@ -313,7 +313,7 @@ class Connection:
         newcomers: list[str] = []
         if kind := getattr(self.cfg.brain, "voice_newcomer_default_kind", None):
             manage = "_manage" if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else ""
-            newcomers = [f"voice_newcomers_{kind}{manage}"]  # one feature for both: hello.ok holds 16, and all are used
+            newcomers = [f"voice_newcomers_{kind}{manage}"]  # one feature for both
         hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},

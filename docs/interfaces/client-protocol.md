@@ -296,7 +296,7 @@ connection both are false.
 
 - `user`: display name, absent for a guest. `mode`, `guest`, `child`: the device's baseline state, so the UI has a
   badge before any turn. `limits`: the server's numbers (see Limits); a client obeys these over the defaults.
-- `features`: optional list of enabled server features; `["speaker_attestation", "voice_session", "smoke_check"]` is sent only to gateway devices (`voice_session`: it knows
+- `features`: optional list of at most 32 enabled server features, each at most 32 characters; `["speaker_attestation", "voice_session", "smoke_check"]` is sent only to gateway devices (`voice_session`: it knows
   what `how: "session"` of a turn's `voice` means; `smoke_check`: it honours `hello.smoke: true` so a smoke check never consumes household timers or notices), with
   `"debug_log"` added while the server saves what is said for debugging, so that a device that does not save the sound can say so,
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it),

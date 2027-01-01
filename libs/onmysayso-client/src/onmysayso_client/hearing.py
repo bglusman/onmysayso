@@ -14,7 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from onmysayso_client.people import People, voice_ceiling
-from onmysayso_client.recording import check_recording_env
+from onmysayso_client.recording import check_recording_env, ready_recording_dir
 from onmysayso_client.settings import ConfigError
 from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
@@ -78,6 +78,11 @@ class Recorder:
     @property
     def failed(self) -> bool:
         return self._mic.failed
+
+    @property
+    def needs_voices(self) -> bool:
+        """Records one account, known only by voice: without voice recognition nothing is written."""
+        return self._by_voice and not self._all
 
     def _roll(self) -> None:
         """This program runs for months. Retention deletes whole recordings, so one covers a day at most."""
@@ -557,6 +562,7 @@ def make_recorder(environ: Mapping[str, str], accounts: list[str], *, consent: b
         return None
     account = environ[ACCOUNT_ENV].strip()
     check_recorder_account(account, accounts, consent=consent, people=people)
+    ready_recording_dir(environ[DIR_ENV].strip())
     if account == EVERYONE:
         return Recorder(environ[DIR_ENV].strip(), account, reply_rate=reply_rate)
     return Recorder(environ[DIR_ENV].strip(), account, by_voice=people is not None, reply_rate=reply_rate)

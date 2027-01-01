@@ -15,6 +15,7 @@ from onmysayso_client import people as people_module
 from onmysayso_client.people import People, build_people_wiring, load_picker
 from onmysayso_client.settings import CoreConfig
 from onmysayso_protocol import messages as m
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role, Tier, changing
 from web_client.devices import Device, digest
@@ -293,10 +294,9 @@ def test_every_feature_at_once_still_fits_hello_ok() -> None:
     async def send(message: dict[str, str]) -> None:
         sent.append(message["text"])
 
-    groups = ("announce", "books", "timers", "lights", "lists", "weather", "alarms", "reminders")
     brain = SimpleNamespace(
         saves_requests=True, announce_ha_only=True, voice_newcomers_can_manage=True, voice_newcomer_default_kind="child",
-        router_features=("router_hosted", "router_local", *(f"router_{g}" for g in groups)),
+        router_features=("router_hosted", "router_local", *(f"router_{g}" for g in BUILTIN_ROUTE_NAMES)),
         smoke_router_feature=lambda: None,
     )
     cfg = SimpleNamespace(brain=brain, limits={"max_text_chars": 1000, "max_text_frame_bytes": 4096,
@@ -308,3 +308,4 @@ def test_every_feature_at_once_still_fits_hello_ok() -> None:
     asyncio.run(conn.handshake())
     decoded = m.parse_server(sent[-1])
     assert isinstance(decoded, m.HelloOk) and "voice_newcomers_child_manage" in (decoded.features or [])
+    assert f"router_{BUILTIN_ROUTE_NAMES[-1]}" in (decoded.features or [])
