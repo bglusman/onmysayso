@@ -1258,6 +1258,7 @@
            "remind_others",
            "books",
            "carried_yes",
+           "stt_hints",
            "alarm_stop",
            "mistake_capture"
           ],
@@ -1443,6 +1444,7 @@
            "remind_others",
            "books",
            "carried_yes",
+           "stt_hints",
            "alarm_stop",
            "mistake_capture"
           ],
@@ -1574,6 +1576,7 @@
            "remind_others",
            "books",
            "carried_yes",
+           "stt_hints",
            "alarm_stop",
            "mistake_capture"
           ],
@@ -4120,7 +4123,7 @@
   "/api/v1/people/change": {
    "post": {
     "operationId": "people.change",
-    "summary": "Changes what somebody counts as, how it talks to them, and whether it remembers what a child says.",
+    "summary": "Changes what somebody counts as, how it talks to them, their private speech words, and whether it remembers what a child says.",
     "tags": [
      "people"
     ],
@@ -4228,6 +4231,15 @@
          "remember": {
           "type": "boolean",
           "description": "a child: remember what they say, for them alone"
+         },
+         "words": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "maxLength": 120,
+           "description": "private words for speech recognition on their own device or room; never read aloud or sent online unless you choose that service for hearing"
+          },
+          "maxItems": 1000
          },
          "confirm": {
           "type": "string",
@@ -4653,6 +4665,13 @@
                "remember": {
                 "type": "boolean"
                },
+               "words": {
+                "type": "array",
+                "items": {
+                 "type": "string"
+                },
+                "maxItems": 1000
+               },
                "own_devices": {
                 "type": "array",
                 "items": {
@@ -4703,6 +4722,7 @@
                "style",
                "ask_first",
                "remember",
+               "words",
                "own_devices",
                "voice",
                "voices",
@@ -8777,10 +8797,121 @@
     }
    }
   },
+  "/api/v1/settings/set_words": {
+   "post": {
+    "operationId": "settings.set_words",
+    "summary": "Sets the household's own words and names for speech recognition.",
+    "tags": [
+     "settings"
+    ],
+    "responses": {
+     "200": {
+      "description": "Done, or a question first.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "done",
+            "ask"
+           ]
+          },
+          "result": {
+           "$ref": "#/components/schemas/Change"
+          },
+          "question": {
+           "$ref": "#/components/schemas/Question"
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/Refused400"
+     },
+     "401": {
+      "$ref": "#/components/responses/Refused401"
+     },
+     "403": {
+      "$ref": "#/components/responses/Refused403"
+     },
+     "404": {
+      "$ref": "#/components/responses/Refused404"
+     },
+     "409": {
+      "$ref": "#/components/responses/Refused409"
+     },
+     "422": {
+      "$ref": "#/components/responses/Refused422"
+     },
+     "429": {
+      "$ref": "#/components/responses/Refused429"
+     }
+    },
+    "security": [
+     {
+      "token": []
+     },
+     {
+      "cookie": [],
+      "csrf": []
+     }
+    ],
+    "x-right": "change",
+    "x-kind": "edit",
+    "x-undo": true,
+    "x-restart": "core",
+    "x-asks-first": true,
+    "x-destructive": false,
+    "x-mcp": "settings_set_words",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "words": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "maxLength": 120,
+           "description": "a word or short phrase"
+          },
+          "maxItems": 1000
+         },
+         "confirm": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "the number of the question that this answers with yes"
+         },
+         "look": {
+          "type": "boolean",
+          "description": "only say what would change, and give a number to do it with"
+         }
+        },
+        "required": [
+         "words"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/settings/show": {
    "get": {
     "operationId": "settings.show",
-    "summary": "Shows language, waiting times, time zone, version, apply state, and what waits for a restart.",
+    "summary": "Shows language, waiting times, own words, time zone, version, apply state, and what waits for a restart.",
     "tags": [
      "settings"
     ],
@@ -8815,6 +8946,13 @@
             },
             "children_games": {
              "type": "boolean"
+            },
+            "words": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             },
+             "maxItems": 1000
             },
             "time_zone": {
              "type": "string"
@@ -8930,6 +9068,7 @@
             "longest_wait_s",
             "one_moment_after_s",
             "children_games",
+            "words",
             "time_zone",
             "time_zone_note",
             "version",

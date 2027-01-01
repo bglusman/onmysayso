@@ -272,6 +272,11 @@ def _is_secret(path: tuple[str, ...]) -> bool:
     return bool(_SECRET_KEYS.search(key)) or (len(path) > 1 and path[-2] in ("headers", "env"))
 
 
+def _is_private_words(path: tuple[str, ...]) -> bool:
+    """``people.<name>.words``: hidden by place like a secret so history, previews, and exports never reveal private words."""
+    return len(path) == 3 and path[0] == "people" and path[2] == "words"
+
+
 _PREFIXED = re.compile(r"\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abps]|tvly|hf|glpat|AKIA|AIza|sayso|eyJ)[-_A-Za-z0-9.]{12,}")
 _RUN = re.compile(r"[A-Za-z0-9_+/=-]{24,}")
 
@@ -314,6 +319,8 @@ def hide(value: Any, path: tuple[str, ...] = ()) -> Any:
     """A copy to show. Of a command only the program is left: any argument may be a key."""
     if isinstance(value, dict):
         return {k: hide(v, (*path, str(k))) for k, v in value.items()}
+    if _is_private_words(path) and value not in (None, False, True, [], ""):
+        return HIDDEN
     if isinstance(value, list):
         if path and path[-1] == "command":
             return [v if i == 0 else HIDDEN for i, v in enumerate(value)]
@@ -345,6 +352,8 @@ def unhide(value: Any, current: Any, path: tuple[str, ...] = ()) -> Any:
         old = current if isinstance(current, dict) else {}
         return {k: unhide(v, old.get(k), (*path, str(k))) for k, v in value.items()}
     if isinstance(value, list):
+        if _is_private_words(path) and any(isinstance(v, str) and HIDDEN in v for v in value):
+            raise _misplaced(path)
         old_list = current if isinstance(current, list) else []
         if path and path[-1] == "command" and HIDDEN in value:
             if value == hide(old_list, path):

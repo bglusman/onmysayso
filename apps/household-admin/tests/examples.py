@@ -83,7 +83,7 @@ EXAMPLES: dict[str, dict[str, Any] | Callable[[Page], dict[str, Any]]] = {
     "behaviour.set_script": {"decision": "unsure_wake", "script": SILENT}, "behaviour.use_builtin": _own_rule,
     "activity.mark_wrong": lambda page: {**_request(page), "note": "it should have asked"}, "activity.unmark": _request,
     "devices.show": {"entity": "light.hall", "shown": False},
-    "settings.set_basics": {"language": "Dutch", "longest_wait_s": 30}, "settings.restarted": {}, "settings.write_text": _text, "settings.make_backup": {"name": "mine"},
+    "settings.set_basics": {"language": "Dutch", "longest_wait_s": 30}, "settings.set_words": {"words": ["Pumpernickel", "Sunroom"]}, "settings.restarted": {}, "settings.write_text": _text, "settings.make_backup": {"name": "mine"},
     "settings.restore": _backup, "settings.import": _document,
     "history.undo": _undo,
     "admin.let_in": {"name": "My phone", "groups": ["satellites"], "words": True}, "admin.shut_out": _app,

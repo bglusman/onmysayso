@@ -7,6 +7,7 @@ fields, so adding an optional field never breaks an older peer. Secrets: ``Hello
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -206,6 +207,40 @@ def _features(v: Any) -> list[str]:
     return list(v)
 
 
+def _stt_host(v: Any) -> str:
+    if (not isinstance(v, str) or not 1 <= len(v) <= 253 or not v.isascii()
+            or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", v)):
+        raise _bad("stt_host", "expected an ASCII hostname or IP address")
+    if "[" in v or "]" in v:
+        if not (v.startswith("[") and v.endswith("]")):
+            raise _bad("stt_host", "expected an ASCII hostname or IP address")
+        try:
+            ipaddress.IPv6Address(v[1:-1])
+        except ValueError:
+            raise _bad("stt_host", "expected a valid IPv6 literal inside brackets") from None
+    elif ":" in v:
+        try:
+            ipaddress.IPv6Address(v)
+        except ValueError:
+            raise _bad("stt_host", "expected a hostname or IP address without a port") from None
+    return v
+
+
+def _hints_list(field_name: str) -> Check:
+    max_bytes = int(LIMITS["max_text_frame_bytes"])
+
+    def check(v: Any) -> list[str]:
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and x.isprintable() for x in v):
+            raise _bad(field_name, "expected a list of printable non-empty strings")
+        total = 0
+        for item in v:
+            total += len(item.encode("utf-8"))
+            if total > max_bytes:
+                raise _bad(field_name, f"exceeds {max_bytes} bytes")
+        return list(v)
+    return check
+
+
 def _inline_check(v: Any) -> InlineSpeakerCheck:
     if not isinstance(v, dict):
         raise _bad("speaker.check", "expected an object")
@@ -311,6 +346,7 @@ class Hello:
     smoke: bool | None = None  # True: smoke check connection; receives only notifies created on this connection
     in_house: bool | None = None  # True: ``room`` is a room of the house and this device speaks in it (a satellite; never a chat or a call)
     version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
+    stt_host: str | None = None  # optional STT server host/IP used for stt_hints policy (never credentials or path)
     satellite_kind: str | None = None  # informational: which kind of satellite connected
     type: str = "hello"
 
@@ -431,6 +467,8 @@ class HelloOk:
     limits: dict[str, float] = field(default_factory=dict)
     features: list[str] | None = None
     version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
+    stt_names: list[str] | None = None  # optional recognition bias names (policy-gated by stt_hints)
+    stt_terms: list[str] | None = None  # optional recognition bias terms (policy-gated by stt_hints)
     type: str = "hello.ok"
 
 
@@ -596,7 +634,8 @@ _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
                       "satellite_kind": _opt(_enum("satellite_kind", SATELLITE_KINDS)),
                       "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke")),
-                      "in_house": _opt(_bool("in_house")), "version": _opt(_build_version)}),
+                      "in_house": _opt(_bool("in_house")), "version": _opt(_build_version),
+                      "stt_host": _opt(_stt_host)}),
     "turn.start": (TurnStart, {"turn_id": _ident_check("turn_id"), "input": _enum("input", INPUTS),
                                "text": _opt(_text("text", int(LIMITS["max_text_chars"]))),
                                "privacy_hint": _opt(_enum("privacy_hint", HINTS)),
@@ -635,7 +674,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "hello.ok": (HelloOk, {"protocol": _int("protocol", 1, 1000), "session": _ident_check("session"),
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,
-                           "features": _opt(_features), "version": _opt(_build_version)}),
+                           "features": _opt(_features), "version": _opt(_build_version),
+                           "stt_names": _opt(_hints_list("stt_names")), "stt_terms": _opt(_hints_list("stt_terms"))}),
     "mode": (Mode, {"turn_id": _opt(_ident_check("turn_id")), "mode": _enum("mode", MODES),
                     "guest": _bool("guest"), "child": _bool("child")}),
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),

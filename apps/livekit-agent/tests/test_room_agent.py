@@ -27,13 +27,15 @@ def test_only_configured_rooms_are_served(cfg):
     assert serves(cfg, "house") and not serves(cfg, "someone-elses-room")
 
 
-async def test_session_uses_the_wyoming_plugins_and_barge_in(cfg):
-    session = build_session(cfg, vad=_vad(), environ=ENV)
+async def test_session_uses_the_wyoming_plugins_and_barge_in(cfg, caplog):
+    with caplog.at_level("INFO", logger="livekit_agent"):
+        session = build_session(cfg, vad=_vad(), environ=ENV)
     assert isinstance(session.tts, WyomingTTS) and session.tts.sample_rate == cfg.tts_sample_rate
     assert session.stt.__class__.__name__ == "StreamAdapter" and isinstance(session.stt._stt, WyomingSTT)
     assert session.llm.model == "librarian"
     h = session.options.turn_handling
     assert h["turn_detection"] == "vad" and h["interruption"]["enabled"] and h["interruption"]["min_duration"] == 0.5
+    assert "core stt_hints off" in caplog.text
 
 
 def _vad():
