@@ -295,24 +295,20 @@ async def test_a_reply_ends_while_a_book_goes_on_under_it() -> None:
         await transport.leave()
 
 
-async def test_a_matrix_call_can_be_played_into_before_its_core_starts():
+async def test_a_matrix_call_declares_that_it_can_be_played_into():
     from test_matrix import FakeHomeserver, StubCore, serve, session_for
 
     seen = []
 
-    class PlayingCore(StubCore):
-        def __init__(self):
-            super().__init__()
-            self._brain = SimpleNamespace(set_stream_sink=seen.append)
-
+    class AskingCore(StubCore):
         async def run(self, transport):
-            seen.append("run")
+            seen.append(transport.capabilities().stream)  # VoiceCore.run wires from this, before it joins
             await transport.join()
 
     hs = FakeHomeserver()
     async with serve(hs) as url:
         session, _, _, _, client = session_for(url, hs, allow_unencrypted_rooms=True)
-        session._build_core = lambda _cfg, **_: PlayingCore()
+        session._build_core = lambda _cfg, **_: AskingCore()
         await asyncio.wait_for(session.run(), 5)
         await client.close()
-    assert [type(x).__name__ for x in seen] == ["CallStream", "str"]  # the sink first: a core connected without one cannot play
+    assert [type(s.sink) for s in seen] == [CallStream]

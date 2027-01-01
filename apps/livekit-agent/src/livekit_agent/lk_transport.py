@@ -14,7 +14,9 @@ from typing import Any
 
 from livekit import rtc
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
-from onmysayso_voice.transport import SAMPLE_RATE, Speaker, SpeakerStream, Transport, ceiling_for, mix_under
+from onmysayso_voice.transport import (
+    SAMPLE_RATE, Speaker, SpeakerStream, StreamSinkAdapter, Transport, TransportCapabilities, ceiling_for, mix_under,
+)
 
 Resolve = Callable[[str], Awaitable[Speaker | None]]  # LiveKit identity -> the speaker it stands for (None: not a speaker)
 
@@ -52,6 +54,9 @@ class LiveKitTransport(Transport):
         self._bg_task: asyncio.Task[None] | None = None
         self._voice_active = False
         self._draining = 0  # how many wait for the end of a reply
+
+    def capabilities(self) -> TransportCapabilities:
+        return TransportCapabilities(stream=StreamSinkAdapter(CallStream(self, self._rate)))
 
     async def join(self) -> None:
         self._source = self._audio_source(self._rate, 1)

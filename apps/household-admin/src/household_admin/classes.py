@@ -201,7 +201,7 @@ SATELLITE: dict[str, Kind] = {
     "people.max_new_per_day": more(up, "More new people may be added aloud each day at {where}.", default=3),
     "recording.enabled": open_(on, "", default=False, told=True), "recording.consent": open_(on, "Somebody says that everybody at {where} agreed to be recorded.", default=False),
     "recording.dir": open_(set_to_something, "The recordings of {where} go to another folder.", owner=True), "recording.account": open_(set_to_something, "{where} records {after}."),
-    "core.url": GOES, "core.stream_url": GOES, "core.device_id": more(always, "{where} calls the core as another device.", owner=True), "core.token_env": GOES, "core.connect_timeout_s": N, "core.turn_timeout_s": N,
+    "core.url": GOES, "core.stream_url": GOES, "core.disable_capabilities": N, "core.device_id": more(always, "{where} calls the core as another device.", owner=True), "core.token_env": GOES, "core.connect_timeout_s": N, "core.turn_timeout_s": N,
     "core.reidentify_min_score": more(down, "{where} takes a voice for somebody with less certainty.", default=0.6), "core.voice_check": more(always, "{where} checks voices in another way."), "core.voice_labels": more(always, "{where} names voices in another way."),
     "core.voice_model": more(always, "{where} tells voices apart with another model."), "core.voice_profiles": more(always, "{where} knows people by another file of voices.", owner=True),
     "stt.host": GOES, "stt.port": GOES, "stt.language": N, "tts.host": GOES, "tts.port": GOES, "tts.voice": N, "tts.sample_rate": N,

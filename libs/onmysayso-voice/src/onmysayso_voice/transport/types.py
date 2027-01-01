@@ -9,8 +9,9 @@ learns anything else about the platform, so an adapter owns joining, encryption 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from onmysayso_voice.speakerid.policy import Tier
 
@@ -49,8 +50,35 @@ class TurnCheck:
     pcm: bytes
 
 
+@dataclass(frozen=True)
+class StreamSinkAdapter:
+    """Plays core-proxied audio streams via a ``SampleSink`` decoded by ``StreamPlayer``."""
+
+    sink: Any  # SampleSink (sample_rate, write, stop)
+
+
+@dataclass(frozen=True)
+class StreamUrlAdapter:
+    """Plays core-proxied audio streams by handing a reachable HTTP ``/stream/<token>`` URL to the device."""
+
+    play: Callable[[str, str, str, str, float | None, int | None], None]
+    control: Callable[[str, str, int | None], None] | None = None
+    bind_state: Callable[[Callable[[str], None] | None], None] | None = None
+
+
+@dataclass(frozen=True)
+class TransportCapabilities:
+    """What a transport or device adapter can do; one shared place turns this into ``Hello.capabilities`` and wiring."""
+
+    stream: StreamSinkAdapter | StreamUrlAdapter | None = None
+
+
 class Transport(ABC):
     """A call the core talks in. One reply voice out, one stream per speaker in."""
+
+    def capabilities(self) -> TransportCapabilities:
+        """What this transport or device adapter can do (default: basic voice turns only)."""
+        return TransportCapabilities()
 
     @abstractmethod
     async def join(self) -> None:

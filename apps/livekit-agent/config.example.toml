@@ -83,6 +83,7 @@ min_interruption_duration = 0.5     # seconds of speech before the agent is inte
 
 [core]                              # core-py gateway client: wss:// anywhere, plain ws:// on the house network only
 url = "ws://127.0.0.1:8765/ws"      # no query string
+# disable_capabilities = ["stream"] # take declared capabilities away from hello and local wiring (default: none)
 device_id = "matrix-gw"
 token_env = "CORE_GATEWAY_TOKEN"    # env var holding the gateway device token (never write the token here)
 # connect_timeout_s = 5

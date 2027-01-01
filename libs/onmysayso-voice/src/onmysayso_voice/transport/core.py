@@ -823,7 +823,14 @@ class VoiceCore:
 
     async def run(self, transport: Transport) -> None:
         """Join, serve every speaker until the call ends, then leave (also on cancellation or error)."""
-        await transport.join()
+        if callable(wire := getattr(self._brain, "wire_transport", None)):
+            wire(transport)
+        try:
+            await transport.join()
+        except BaseException:
+            if callable(unwire := getattr(self._brain, "unwire_transport", None)):
+                unwire()
+            raise
         self._recording_stopped = False
         tasks: set[asyncio.Task[None]] = set()
         self._transport = transport
@@ -839,6 +846,8 @@ class VoiceCore:
                 t.add_done_callback(tasks.discard)
                 t.add_done_callback(_report)
         finally:
+            if callable(unwire := getattr(self._brain, "unwire_transport", None)):
+                unwire()
             if callable(set_sink := getattr(self._brain, "set_notify_sink", None)):
                 set_sink(None)
             if callable(set_room := getattr(self._brain, "set_household_notify_sink", None)):
