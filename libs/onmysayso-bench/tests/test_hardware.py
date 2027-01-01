@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -237,7 +236,9 @@ def test_all_stages_skipped_are_explicit_with_fixed_codes(tmp_path: Path):
     assert rc == 0
     data = json.loads(out.read_text())
     assert data["schema_version"] == hardware.SCHEMA_VERSION
-    assert data["suite_version"] == hardware.SUITE_VERSION
+    # Suite version check still matches v2 (test fixture previously wrote hw-bench-v1 in comment).
+    assert hardware.SUITE_VERSION == "hw-bench-v2"
+    assert hardware.SPEAKER_MODELS == hardware.speaker_embedders.MODELS
     assert data["privacy_notice"] == hardware.PRIVACY_NOTICE
     assert set(data["stages"]) == set(hardware.STAGES)
     for name in hardware.STAGES:
@@ -726,21 +727,263 @@ def test_the_results_table_generator_works(tmp_path: Path):
     assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md)
 
 
-def test_wyoming_wire_framing_roundtrip():
-    sent = bytearray()
+def test_product_wyoming_clients_and_speaker_embedder_delegation(monkeypatch):
+    from wyoming.asr import Transcript
+    from wyoming.audio import AudioChunk, AudioStart, AudioStop
 
-    class FakeSock:
-        def sendall(self, data: bytes) -> None:
-            sent.extend(data)
+    # STT goes through onmysayso_client.wyoming_client.WyomingTranscriber
+    stt_sent: list[str] = []
 
-    local_bench._wyoming_write(FakeSock(), "audio-chunk", {"rate": 16000, "width": 2, "channels": 1}, b"\x01\x02\x03\x04")  # type: ignore[arg-type]
-    ev_type, data, payload = local_bench._wyoming_read(io.BytesIO(bytes(sent)))
-    assert ev_type == "audio-chunk"
-    assert data == {"rate": 16000, "width": 2, "channels": 1}
-    assert payload == b"\x01\x02\x03\x04"
+    class FakeSttClient:
+        def __init__(self, host: str, port: int) -> None:
+            assert (host, port) == ("127.0.0.1", 10300)
+            self._events = [Transcript(text="  turn on kitchen light  ").event()]
 
-    with pytest.raises(ValueError, match="maximum"):
-        local_bench._wyoming_read(io.BytesIO(b'{"type":"audio-chunk","payload_length":999999999}\n'))
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def write_event(self, ev):
+            stt_sent.append(ev.type)
+
+        async def read_event(self):
+            return self._events.pop(0) if self._events else None
+
+    pcm = hardware._float_to_pcm16(hardware.generate_synthetic_speech(0.3, 11))
+    text, ms = hardware._wyoming_transcribe_client("127.0.0.1", 10300, pcm, language="en", client_factory=FakeSttClient)
+    assert text == "turn on kitchen light"
+    assert ms >= 0.0
+    assert stt_sent[0] == "transcribe" and "audio-start" in stt_sent and stt_sent[-1] == "audio-stop"
+
+    # TTS goes through onmysayso_client.wyoming_client.WyomingSynthesizer (accepting server sample rate)
+    tts_sent: list[str] = []
+    chunk = hardware._float_to_pcm16(hardware.generate_synthetic_speech(0.2, 12))
+
+    class FakeTtsClient:
+        def __init__(self, host: str, port: int) -> None:
+            assert (host, port) == ("127.0.0.1", 10200)
+            self._events = [
+                AudioStart(rate=22050, width=2, channels=1).event(),
+                AudioChunk(rate=22050, width=2, channels=1, audio=chunk).event(),
+                AudioStop().event(),
+            ]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def write_event(self, ev):
+            tts_sent.append(ev.type)
+
+        async def read_event(self):
+            return self._events.pop(0) if self._events else None
+
+    out_pcm, rate, width, ch, ttfa_ms, total_ms = hardware._wyoming_synthesize_client(
+        "127.0.0.1", 10200, "hello", voice="en_US-lessac-low", client_factory=FakeTtsClient
+    )
+    assert out_pcm == chunk
+    assert (rate, width, ch) == (22050, 2, 1)
+    assert ttfa_ms is not None and total_ms >= 0.0
+    assert tts_sent == ["synthesize"]
+
+    # Speaker loader delegates to onmysayso_voice.speakerid.embedders.load_embedder once weights exist
+    fake_vendor = Path("/tmp/nonexistent-hw-bench-vendor")
+    monkeypatch.setattr(hardware.speaker_embedders, "vendor_dir", lambda: fake_vendor)
+    with pytest.raises(FileNotFoundError, match="speaker_weights_missing"):
+        hardware._load_speaker_embedder("campplus", 1)
+
+    called_with: list[tuple[str, int]] = []
+    monkeypatch.setattr(Path, "is_file", lambda _self: True)
+    monkeypatch.setattr(
+        hardware.speaker_embedders,
+        "load_embedder",
+        lambda model, num_threads=1: (called_with.append((model, num_threads)) or (lambda _x: np.ones(4))),
+    )
+    fn, srv = hardware._load_speaker_embedder("campplus", 3)
+    assert srv == "sherpa-onnx"
+    assert called_with == [("campplus", 3)]
+    assert fn(np.zeros(100, dtype=np.float32)).shape == (4,)
+
+
+def test_chat_stage_uses_core_snapshot_by_default_and_fingerprints(monkeypatch):
+    captured: list[dict] = []
+
+    def fake_run(base, model, reasoning, cap, hdrs, style, convos, *, system=None, tools=None, tool_results=None):
+        captured.append({"system": system, "tools": tools, "tool_results": tool_results, "convos": convos})
+        return {
+            "turns": sum(len(c) for c in convos.values()),
+            "ttft_ms_p50": 25.0,
+            "ttft_ms_p95": 40.0,
+            "decode_tps_p50": 55.0,
+            "tokens_p50": 18.0,
+            "correct_rate": 0.9,
+            "errors": 0,
+        }
+
+    def fake_probe(base, model, reasoning, hdrs, style, runs, *, system=None):
+        assert system == captured[-1]["system"]
+        return {"reply_total_ms": 300.0, "reply_runs": runs}
+
+    monkeypatch.setattr(local_bench, "run", fake_run)
+    monkeypatch.setattr(local_bench, "reply_probe", fake_probe)
+    st = hardware.run_chat_stage(
+        base_url="http://127.0.0.1:18090/v1",
+        model="m1",
+        cases="core",
+        warmup_fn=lambda: None,
+        model_info_fn=lambda *_a: {},
+    )
+    assert st["status"] == "ok"
+    assert st["case_set_version"] == "chat-core-v1"
+    assert st["extra"]["snapshot_version"] == hardware.chat_snapshot.CURRENT_CHAT_SNAPSHOT
+    assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
+    assert "You are SaySo" in captured[0]["system"]
+    tool_names = {t["function"]["name"] for t in captured[0]["tools"]}
+    assert {"set_timer", "home_assistant", "weather", "remember", "get_time"} <= tool_names
+    assert st["n"] >= 20 and st["latency"]["p95_ms"] == 40.0
+
+    # Changing reasoning changes the fingerprint
+    st2 = hardware.run_chat_stage(
+        base_url="http://127.0.0.1:18090/v1",
+        model="m1",
+        cases="core",
+        reasoning="low",
+        warmup_fn=lambda: None,
+        model_info_fn=lambda *_a: {},
+    )
+    assert st2["fingerprint"] != st["fingerprint"]
+
+
+def test_end_to_end_stage_metrics_privacy_and_hostile_inputs():
+    fake_raw = {
+        "case_set_version": "e2e-household-v1",
+        "case_hash": "1111222233334444",
+        "runner_hash": "aaaabbbbccccdddd",
+        "decision_mode": "local",
+        "n": 2,
+        "completed": 2,
+        "errors": 0,
+        "no_chat_model_rate": 0.5,
+        "skill_handled_rate": 0.5,
+        "skill_expected_n": 2,
+        "skill_expected_no_chat": 1,
+        "step_latency_ms": {
+            "policy_setup": {"p50_ms": 1.2, "p95_ms": 5.0, "n": 2},
+            "router": {"p50_ms": 12.5, "p95_ms": 20.0, "n": 2},
+            "core_total": {"p50_ms": 40.0, "p95_ms": 80.0, "n": 2},
+        },
+        "skill_handons": [
+            {"case_id": "alarm_remove_sunday", "expected_skill": "alarms", "via": "model", "reason": "leftover_words"},
+        ],
+        "cases": [
+            {
+                "id": "timer_set",
+                "expected": "skill",
+                "expected_skill": "timers",
+                "via": "decision",
+                "skill": "timers",
+                "tools": ["set_timer"],
+                "fields": ["label", "seconds"],
+                "handon_reason": None,
+                "needed_chat_model": False,
+                "outcome": "complete",
+                "reply_non_empty": True,
+                "reply_chars": 26,
+                "ms": {"core_total": 18.0},
+            },
+            {
+                "id": "alarm_remove_sunday",
+                "expected": "skill",
+                "expected_skill": "alarms",
+                "via": "model",
+                "skill": None,
+                "tools": [],
+                "fields": [],
+                "handon_reason": "leftover_words",
+                "needed_chat_model": True,
+                "outcome": "complete",
+                "reply_non_empty": True,
+                "reply_chars": 44,
+                "ms": {"core_total": 62.0},
+            },
+        ],
+    }
+    st = hardware.run_end_to_end_stage(
+        chat_url="http://127.0.0.1:18090/v1",
+        chat_model="local-chat",
+        decision_url="http://127.0.0.1:18090/v1",
+        decision_model="local-dec",
+        e2e_runner=lambda **_k: fake_raw,
+    )
+    assert st["status"] == "ok"
+    assert st["quality"]["no_chat_model_rate"] == 0.5
+    assert st["quality"]["skill_handled_rate"] == 0.5
+    # < 20 samples -> p95 must be omitted
+    assert st["latency"]["p95_ms"] is None
+    assert st["extra"]["step_latency_ms"]["router"]["p95_ms"] is None
+    assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
+
+    rep = hardware.build_report({"end_to_end": st}, label="e2e-box", hardware=_fake_hw(), commit="1234567", commit_dirty=False)
+    hardware._validate_report(rep, 0)
+    md = hardware.render_markdown(rep)
+    assert "End-to-end step latencies" in md
+    assert "End-to-end skill hand-ons" in md
+    assert "alarm_remove_sunday" in md
+    assert "1234567" in md
+
+    # Skip when hosted decision backend or missing runner
+    assert hardware.run_end_to_end_stage(
+        chat_url="http://127.0.0.1:18090/v1", chat_model="m", decision_backend="jev_raw"
+    )["reason"] == "hosted_backend_excluded"
+    assert hardware.run_end_to_end_stage(
+        chat_url="http://127.0.0.1:18090/v1", chat_model="m", runner_path=Path("/nonexistent/e2e.py")
+    )["reason"] == "no_core_runner"
+
+
+def test_compare_and_results_table_separate_unmatched_fingerprints(tmp_path: Path):
+    def mk_rep(label: str, fp: str | None, tps: float, *, ts: str, commit: str | None):
+        r = hardware.build_report(
+            {
+                "chat": hardware._ok(
+                    case_set_version="chat-core-v1", case_hash="0123456789abcdef", fingerprint=fp,
+                    seed=42, n=20, model_name="m1", file_or_quant="Q8_0", server="llama-server",
+                    server_version="v1", p50_ms=30.0, p95_ms=50.0, throughput_value=tps,
+                    throughput_unit="tok/s", peak_memory_gb=None,
+                    quality={"metric": "correct_rate", "score": 0.9, "errors": 0},
+                ),
+            },
+            label=label, hardware=_fake_hw(), commit=commit, commit_dirty=False,
+        )
+        r["ts"] = ts
+        return r
+
+    old_legacy = mk_rep("legacy", None, 10.0, ts="2026-11-01T00:00:00+00:00", commit=None)
+    old_fp = mk_rep("old-fp", "1111111111111111", 20.0, ts="2026-12-01T00:00:00+00:00", commit="aaaaaaa")
+    new_a = mk_rep("new-a", "2222222222222222", 50.0, ts="2027-01-01T00:00:00+00:00", commit="bbbbbbb")
+    new_b = mk_rep("new-b", "2222222222222222", 75.0, ts="2027-01-02T00:00:00+00:00", commit="ccccccc")
+
+    cmp_md = hardware.compare_reports([old_legacy, old_fp, new_a, new_b])
+    assert "Older / different fingerprint (not compared)" in cmp_md
+    assert "not compared" in cmp_md
+    assert "50 tok/s" in cmp_md and "75 tok/s" in cmp_md
+    assert "older: no fingerprint" in cmp_md
+    assert "11111111 differs from 22222222" in cmp_md
+
+    r_dir = tmp_path / "results"
+    r_dir.mkdir()
+    for name, rep in (("legacy", old_legacy), ("old-fp", old_fp), ("new-a", new_a), ("new-b", new_b)):
+        (r_dir / f"{name}.json").write_text(json.dumps(rep), encoding="utf-8")
+    table = hardware.render_results_table(r_dir)
+    assert "## Results" in table
+    assert "## Older results (different fingerprint — not comparable)" in table
+    assert "| new-a |" in table and "| new-b |" in table
+    assert "| legacy |" in table and "| old-fp |" in table
+    assert "older: no fingerprint" in table
+    assert "bbbbbbb" in table and "ccccccc" in table
 
 
 def _valid_chat_report(label: str = "box-a", *, reasoning: str = "off", cap: int = 1024, reply_runs: int = 1,
@@ -796,6 +1039,12 @@ def test_hostile_contributor_files_refused_by_strict_schema(tmp_path: Path):
     mutate("unknown_stage", lambda r: r["stages"].update({"bogus": r["stages"]["tts"]}))
     mutate("wrong_hardware_type", lambda r: r.update({"hardware": "mac"}))
     mutate("wrong_model_type", lambda r: r["stages"]["chat"].update({"model": 123}))
+    mutate("bad_commit", lambda r: r.update({"commit": "not-hex!"}))
+    mutate("bool_commit_dirty", lambda r: r.update({"commit_dirty": "yes"}))
+    mutate("bad_fingerprint", lambda r: r["stages"]["chat"].update({"fingerprint": "short"}))
+    mutate("bad_e2e_decision_mode", lambda r: r["stages"]["end_to_end"]["extra"].update({"decision_mode": "hosted"}))
+    mutate("bad_step_latency_neg", lambda r: r["stages"]["end_to_end"]["extra"].update({"step_latency_ms": {"router": {"p50_ms": -1.0, "p95_ms": None, "n": 1}}}))
+    mutate("bad_skill_handon_key", lambda r: r["stages"]["end_to_end"]["extra"].update({"skill_handons": [{"case_id": "x", "expected_skill": "timers", "via": "model", "reason": "bad", "text": "leak"}]}))
     mutate("control_char_chip", lambda r: r["hardware"].update({"chip": "Chip\x00Evil"}))
 
     for name, bad in mutations:

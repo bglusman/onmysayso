@@ -12,7 +12,7 @@ cd onmysayso
 uv sync --locked
 ```
 
-On a fresh clone, the default dependency groups already install `kaldi-native-fbank`, `onnxruntime`, and `sherpa-onnx` alongside `onmysayso-bench`. If you are using a sparse checkout of `onmysayso-bench` alone, install its speaker extra with:
+On a fresh clone, the default dependency groups already install `kaldi-native-fbank`, `onnxruntime`, and `sherpa-onnx` alongside `onmysayso-bench`. If you are using a sparse checkout of `onmysayso-bench` alone, include its internal dependencies (`onmysayso-router`, `onmysayso-client`, `onmysayso-protocol`, `onmysayso-voice`, `onmysayso-providers`) and install its speaker extra for `ecapa`:
 
 ```sh
 uv sync --package onmysayso-bench --extra speaker
@@ -28,20 +28,38 @@ env -u OPENCODE_API_KEY uv run python -m onmysayso_bench.hardware \
 
 Every run writes:
 
-- One JSON file (`--out`, must not end in `.md` without a separate `--markdown-out`) containing schema/suite version, seed, per-stage case hashes, hardware metadata, and all five stages.
+- One JSON file (`--out`, must not end in `.md` without a separate `--markdown-out`) containing schema/suite version, git `commit` (and `commit_dirty`), seed, per-stage `case_hash` and `fingerprint`, hardware metadata, and all six stages.
 - One markdown summary (`--markdown-out`, defaulting to `--out` with a `.md` extension) and the same table on stdout.
 
 ## Stages
 
-All five stages are optional and **always appear** in the JSON and markdown output as `ok`, `partial` (some errors), `failed` (all calls failed or crashed), or `skipped` (with a fixed reason code). Each active stage runs **one uncounted warm-up request** before timed calls. `p95` is omitted (`null` / `—`) below 20 samples. No client process RSS is reported as server memory; a memory column appears only if the caller passes `--chat-mem-gb`, labelled as typed.
+All six stages are optional and **always appear** in the JSON and markdown output as `ok`, `partial` (some errors), `failed` (all calls failed or crashed), or `skipped` (with a fixed reason code). Active single-call stages (`chat`, `decision`, `stt`, `tts`, `speaker_embedding`) run **one uncounted warm-up request** before timed calls; `end_to_end` runs the real core cold (`warmup: false`). `p95` is omitted (`null` / `—`) below 20 samples. No client process RSS is reported as server memory; a memory column appears only if the caller passes `--chat-mem-gb`, labelled as typed.
 
 | Stage | Case set version | Input | Key metrics | Quality metric |
 | --- | --- | --- | --- | --- |
-| `chat` | `chat-base-v1` / `chat-extended-v1` | `household_cases` (`base`: 15 turns, `extended`: 60+ turns) + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
+| `chat` | `chat-core-v1` (default) / `chat-base-v1` / `chat-extended-v1` | versioned real-core snapshot `core-chat-v1.json` (14 real tools, real system prompt, 24 turns) or legacy `household_cases` + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
 | `decision` | `decision-intents-v1` | `onmysayso_router.intents` test split (dev fits head if applicable) | p50/p95 ms, req/s | `skill_acc` (+ `skill_recall`, `wrong_skill_rate`, `false_fast_path_rate`, `param_exact`, `ambiguity_detection`) |
-| `stt` | `stt-synthetic-v1` / `stt-dir-v1` | 4 seeded 16 kHz synthetic clips (or `--stt-cases-dir` with `manifest.jsonl`) | p50/p95 ms, xRT (audio s / wall s) | none for synthetic (timing probe only); `1-wer` (Unicode-aware) with `--stt-cases-dir` |
-| `tts` | `tts-phrases-v1` | 6 fixed household sentences | total & TTFA p50/p95 ms, xRT | `signal_ok_rate` (non-empty, no run of >= 3 full-scale samples, RMS >= 50) |
-| `speaker_embedding` | `speaker-synthetic-v1` | 6 seeded 16 kHz synthetic waveforms (3 voices × 2 durations) | p50/p95 ms, xRT | `finite_rate` (+ `same_minus_diff_cosine` sanity gap, `dim`) |
+| `stt` | `stt-synthetic-v1` / `stt-dir-v1` | 4 seeded 16 kHz synthetic clips (or `--stt-cases-dir` with 16 kHz mono `manifest.jsonl`) via `onmysayso_client.wyoming_client.WyomingTranscriber` | p50/p95 ms, xRT (audio s / wall s) | none for synthetic (timing probe only); `1-wer` (Unicode-aware) with `--stt-cases-dir` |
+| `tts` | `tts-phrases-v1` | 6 fixed household sentences via `onmysayso_client.wyoming_client.WyomingSynthesizer` | total & TTFA p50/p95 ms, xRT | `signal_ok_rate` (non-empty, no run of >= 3 full-scale samples, RMS >= 50) |
+| `speaker_embedding` | `speaker-synthetic-v1` | 6 seeded 16 kHz synthetic waveforms (3 voices × 2 durations) via `onmysayso_voice.speakerid.embedders.load_embedder` | p50/p95 ms, xRT | `finite_rate` (+ `same_minus_diff_cosine` sanity gap, `dim`) |
+| `end_to_end` | `e2e-household-v1` | real `core-py` `HouseholdBrain` with `dry_run=true` fake HA (`evals/hardware/e2e.py`, 20 synthetic cases, local model servers only) | step latencies (`policy_setup`, `router`, `home_read`, `llm_step0`, `tool_step0`, `first_delta`, `core_total`), req/s | `no_chat_model_rate` (+ `skill_handled_rate`, `skill_expected_n`, `skill_expected_no_chat`, privacy-safe `skill_handons` showing where a skill fell back) |
+
+### Issuing a new core chat snapshot version
+
+The `chat` stage defaults to `--chat-cases core`, which loads `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v1.json`. Root test `tests/test_hardware_chat_snapshot.py` fails when what `core-py` builds drifts from the snapshot. Never overwrite an already-published snapshot file:
+
+```sh
+uv run python -m evals.hardware.snapshot \
+  --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v2.json \
+  --version core-chat-v2 \
+  --case-set-version chat-core-v2
+```
+
+Then review/update the conversations in the new JSON for any changed tool schemas, bump `CURRENT_CHAT_SNAPSHOT` in `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshot.py`, re-run `tests/test_hardware_chat_snapshot.py`, and note the new snapshot version here.
+
+### Fingerprints and comparing older results
+
+Every active stage records a 16-hex `fingerprint` covering its `case_set_version`, `case_hash`, `seed`, comparability settings, and normalized measuring-code hashes; every report records `commit` and `commit_dirty`. Both `--compare` and `--write-results-table` compare **only equal fingerprints** directly — older results with a missing or different fingerprint are kept in a separate **Older / different fingerprint** table and clearly marked.
 
 > Synthetic STT probes are timing probes only and report **no** quality score. Synthetic speaker probes verify latency, throughput, and finite embeddings only — not real speaker-ID EER. Pass `--stt-cases-dir` with a public `manifest.jsonl` (`{"wav": "relative.wav", "text": "..."}`) for real Unicode-aware WER; filenames and directory paths are never written to reports or hashed into `case_hash`.
 

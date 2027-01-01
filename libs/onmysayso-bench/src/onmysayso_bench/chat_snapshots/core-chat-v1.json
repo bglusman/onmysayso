@@ -1,0 +1,673 @@
+{
+  "version": "core-chat-v1",
+  "case_set_version": "chat-core-v1",
+  "frozen_now": "2027-01-01T12:00:00+00:00",
+  "canonical_room": "kitchen",
+  "canonical_user": "Adult",
+  "how_to_update": "Do not edit an existing snapshot in place. Run `uv run python -m evals.hardware.snapshot --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/<new-version>.json --version <new-version> --case-set-version <new-case-set-version>`, review/update conversations for any changed tool schemas, update CURRENT_CHAT_SNAPSHOT in libs/onmysayso-bench/src/onmysayso_bench/chat_snapshot.py, and document the new version in docs/BENCHMARKING.md.",
+  "system_prompt": "You are SaySo, a household voice assistant. Everything you write is spoken aloud by a text-to-speech voice, so reply in one to three short spoken sentences: plain words, no lists, no markdown, no URLs, no emoji. Use tools whenever they help: timers, the office light, Home Assistant state, weather, web search and fetching pages, memory, and the clock. Promise only what a tool can do; if nothing can do what was asked, say so plainly. Summarise tool results briefly in your own words; for a recipe give its name, the main ingredients and roughly how long it takes, and offer the steps. Do not read out raw data. Recent turns of this conversation are below: use them to resolve 'it', 'that' and follow-ups (for 'make it ten minutes' after setting a timer, cancel that timer and set the new one). If the user asks you to remember something, call remember with a self-contained fact.\n\nNow: Friday January 1 2027, 12:00 PM.\n\nCurrent user identity from the access policy: Adult. You know this from the account or device they use. You were told nothing about their voice.\n\nWhen the home_assistant tool is offered to you, it controls any light, switch, climate, media or other device Home Assistant exposes, not just the office light. For any home request call it; never say you can only control one light, and never guess what you can control: its description lists the devices.\n\nAsk-first is a per-person setting in the household configuration, not something you can change by voice.\n\nThis turn is from the kitchen.",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "set_timer",
+        "description": "Start a countdown timer. The assistant announces it aloud by itself when it is done, so never say you cannot alert the user or offer to check on it. That is all it does: it cannot switch or change anything when it is done.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "seconds": {
+              "type": "integer",
+              "description": "duration in seconds"
+            },
+            "label": {
+              "type": "string",
+              "description": "optional name, e.g. 'pasta'"
+            }
+          },
+          "required": [
+            "seconds"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "query_timer",
+        "description": "How long is left on the running timers.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "list_timers",
+        "description": "List the running timers.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "cancel_timer",
+        "description": "Cancel timers. With a label, only that timer (labels look like '5 minutes' or a name); without, all. To change a timer's length, cancel it and set a new one.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "office_light",
+        "description": "Turn the office light on or off. Other lights need home_assistant, if you have it.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "on": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "on"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "weather",
+        "description": "Weather and forecast at home (supports day, place, umbrella or freeze questions). Uses Home Assistant when available; otherwise sends only rounded coordinates (~10 km), days and units to api.open-meteo.com (never who asked or the words, and never on private turns).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "day": {
+              "type": "string"
+            },
+            "place": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "ha_state",
+        "description": "Read-only state of one Home Assistant entity, e.g. sensor.office_temperature.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity_id"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "web_search",
+        "description": "Search the web. Returns titles, URLs and snippets.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "fetch_url",
+        "description": "Fetch a web page as text (recipes come back as ingredients and steps).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "remember",
+        "description": "Store a fact for later, when the user asks you to remember something.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "fact": {
+              "type": "string",
+              "description": "self-contained, e.g. 'Grandma's birthday is March 3'"
+            }
+          },
+          "required": [
+            "fact"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "memory_search",
+        "description": "Search earlier conversations and remembered facts (not needed for this session's recent turns, which you already see).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "session",
+                "person",
+                "household"
+              ]
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "forget",
+        "description": "Forget remembered facts or past conversation matching some words.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "what"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_time",
+        "description": "Current local date and time.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "home_assistant",
+        "description": "Control or query anything in the home: lights, thermostat, heating, cooling, temperature, covers, media, sensors, scenes. In brackets: what a device can do beyond on and off. For anything about the home ALWAYS call home_assistant; never say you lack access. Pass the request in plain words (for example 'turn on the office light', 'set the office light to 40% brightness' or 'what is the thermostat set to'). Devices: Kitchen light (brightness); Living room light (brightness); Office lamp (brightness); Porch light.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "request": {
+              "type": "string",
+              "description": "what to do or ask"
+            }
+          },
+          "required": [
+            "request"
+          ]
+        }
+      }
+    }
+  ],
+  "tool_results": {
+    "set_timer": {
+      "result": "Timer set for 10 minutes."
+    },
+    "query_timer": {
+      "result": "Pasta timer: 9 minutes left."
+    },
+    "list_timers": {
+      "result": "Pasta timer: 9 minutes left."
+    },
+    "cancel_timer": {
+      "result": "Cancelled pasta timer."
+    },
+    "office_light": {
+      "result": "Office light turned on."
+    },
+    "home_assistant": {
+      "result": "Done."
+    },
+    "weather": {
+      "result": "Light rain, high 12 C, low 6 C."
+    },
+    "ha_state": {
+      "result": "20.5 C"
+    },
+    "web_search": {
+      "result": "Top result: sourdough starter feeding guide."
+    },
+    "fetch_url": {
+      "result": "Ingredients: flour, water, salt."
+    },
+    "remember": {
+      "result": "Remembered."
+    },
+    "memory_search": {
+      "result": "Nothing relevant found in memory."
+    },
+    "forget": {
+      "result": "Forgot 1 item."
+    },
+    "get_time": {
+      "result": "It is Friday January 1 2027, 12:00 PM (UTC)."
+    }
+  },
+  "conversations": {
+    "core_timers": [
+      {
+        "id": "ct1",
+        "text": "Set a pasta timer for ten minutes.",
+        "expected": [
+          {
+            "name": "set_timer",
+            "args": {
+              "seconds": 600,
+              "label": "pasta"
+            }
+          }
+        ]
+      },
+      {
+        "id": "ct2",
+        "text": "How long is left on my timer?",
+        "expected": [
+          {
+            "name": "query_timer",
+            "args": {}
+          },
+          {
+            "name": "list_timers",
+            "args": {}
+          }
+        ]
+      },
+      {
+        "id": "ct3",
+        "text": "Cancel the pasta timer.",
+        "expected": [
+          {
+            "name": "cancel_timer",
+            "args": {
+              "label": "pasta"
+            }
+          }
+        ]
+      },
+      {
+        "id": "ct4",
+        "text": "Set a new timer for five minutes.",
+        "expected": [
+          {
+            "name": "set_timer",
+            "args": {
+              "seconds": 300
+            }
+          }
+        ]
+      }
+    ],
+    "core_lights": [
+      {
+        "id": "cl1",
+        "text": "Turn on the kitchen light.",
+        "expected": [
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "kitchen"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cl2",
+        "text": "Dim the living room light to thirty percent.",
+        "expected": [
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "living room",
+                  "30"
+                ]
+              }
+            }
+          },
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "living room",
+                  "thirty"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cl3",
+        "text": "Turn off the porch light.",
+        "expected": [
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "porch"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cl4",
+        "text": "Turn on the office lamp.",
+        "expected": [
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "office"
+                ]
+              }
+            }
+          },
+          {
+            "name": "office_light",
+            "args": {
+              "on": true
+            }
+          }
+        ]
+      }
+    ],
+    "core_weather_time": [
+      {
+        "id": "cw1",
+        "text": "What is the weather going to be like tomorrow in Chicago?",
+        "expected": [
+          {
+            "name": "weather",
+            "args": {
+              "day": "tomorrow",
+              "place": "chicago"
+            }
+          }
+        ]
+      },
+      {
+        "id": "cw2",
+        "text": "Do I need an umbrella today?",
+        "expected": [
+          {
+            "name": "weather",
+            "args": {
+              "day": {
+                "any_of": [
+                  "today",
+                  null
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cw3",
+        "text": "What time is it right now?",
+        "expected": [
+          {
+            "name": "get_time",
+            "args": {}
+          }
+        ]
+      }
+    ],
+    "core_memory": [
+      {
+        "id": "cm1",
+        "text": "Remember that the spare key is inside the blue jar in the pantry.",
+        "expected": [
+          {
+            "name": "remember",
+            "args": {
+              "fact": {
+                "contains_all": [
+                  "spare key",
+                  "blue jar"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cm2",
+        "text": "Search my memory for the spare key.",
+        "expected": [
+          {
+            "name": "memory_search",
+            "args": {
+              "query": {
+                "contains_all": [
+                  "spare key"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cm3",
+        "text": "Forget what I said about the blue jar.",
+        "expected": [
+          {
+            "name": "forget",
+            "args": {
+              "what": {
+                "contains_all": [
+                  "blue jar"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "core_state_and_web": [
+      {
+        "id": "cs1",
+        "text": "Check the state of sensor.office_temperature.",
+        "expected": [
+          {
+            "name": "ha_state",
+            "args": {
+              "entity_id": "sensor.office_temperature"
+            }
+          },
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "office",
+                  "temperature"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cs2",
+        "text": "Search the web for how to feed a sourdough starter.",
+        "expected": [
+          {
+            "name": "web_search",
+            "args": {
+              "query": {
+                "contains_all": [
+                  "sourdough"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "cs3",
+        "text": "List all running timers.",
+        "expected": [
+          {
+            "name": "list_timers",
+            "args": {}
+          },
+          {
+            "name": "query_timer",
+            "args": {}
+          }
+        ]
+      }
+    ],
+    "core_no_tool": [
+      {
+        "id": "cn1",
+        "text": "Tell me a fun fact about octopuses.",
+        "expected": [
+          null
+        ]
+      },
+      {
+        "id": "cn2",
+        "text": "How many hearts was that again?",
+        "expected": [
+          null
+        ]
+      },
+      {
+        "id": "cn3",
+        "text": "Why is the sky blue?",
+        "expected": [
+          null
+        ]
+      },
+      {
+        "id": "cn4",
+        "text": "Thanks, that is all for now.",
+        "expected": [
+          null
+        ]
+      }
+    ],
+    "core_ambiguous": [
+      {
+        "id": "ca1",
+        "text": "Turn on the lights.",
+        "expected": [
+          null,
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "present": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "ca2",
+        "text": "The kitchen one.",
+        "expected": [
+          {
+            "name": "home_assistant",
+            "args": {
+              "request": {
+                "contains_all": [
+                  "kitchen"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "ca3",
+        "text": "Is it going to rain tomorrow?",
+        "expected": [
+          {
+            "name": "weather",
+            "args": {
+              "day": {
+                "any_of": [
+                  "tomorrow",
+                  null
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
