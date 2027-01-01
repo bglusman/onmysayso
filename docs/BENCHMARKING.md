@@ -227,3 +227,5 @@ Reports are built strictly from an allow-list of fields — never by scrubbing f
    ```
    A unit test checks that [`evals/hardware/results/README.md`](../evals/hardware/results/README.md) matches the generated output.
 2. **Issue form (fallback):** open a new issue using the **Hardware benchmark result** form (`.github/ISSUE_TEMPLATE/hardware-benchmark.yml`), paste the markdown summary, and attach or paste the JSON.
+
+To stay private, you may instead email the JSON report and its markdown summary to hello@onmysayso.org. It is an ordinary email, not an anonymous one: the maintainer sees your address and what you send. Nothing from it is published or added to this repository without your permission. The email is kept, with no date set for deleting it.

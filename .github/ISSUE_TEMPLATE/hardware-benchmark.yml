@@ -11,6 +11,10 @@ body:
         Submit results produced by `uv run python -m onmysayso_bench.hardware --out run.json`.
         See `docs/BENCHMARKING.md` for reference models and server instructions.
         **Do not paste host names, user names, file paths, IP addresses, or API keys.**
+
+        An issue is public. To stay private, do not open one: you may email the JSON report and its markdown summary to hello@onmysayso.org instead.
+        It is an ordinary email, not an anonymous one: the maintainer sees your address and what you send. Nothing from it is published or added
+        to this repository without your permission. The email is kept, with no date set for deleting it.
   - type: input
     id: suite_version
     attributes:
