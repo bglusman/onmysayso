@@ -888,8 +888,9 @@ async def test_check_credits_a_v12_creator_with_the_power_to_announce(creator, c
         c = MatrixClient(url, TOKEN)
         lines = await check(mcfg(url, allow_unencrypted_rooms=True), c)
         await c.close()
-    room_line = next(x for x in lines if x.startswith(ROOM))
-    assert (f"; can send {R.CALL_MEMBER}" in room_line) is can and (f"FAIL cannot send {R.CALL_MEMBER}" in room_line) is not can
+    room_line = next(x for x in lines if x.startswith((f"{ROOM}:", f"FAIL {ROOM}:")))
+    assert (f"; can send {R.CALL_MEMBER}" in room_line) is can and (f"; cannot send {R.CALL_MEMBER}" in room_line) is not can
+    assert room_line.startswith("FAIL ") is not can
 
 
 class DyingCore:
@@ -1191,6 +1192,28 @@ async def test_check_says_how_to_proceed_for_a_room_the_agent_has_not_joined_and
         await c.close()
     assert any("not joined yet" in x for x in lines) and not any(x.startswith("FAIL") for x in lines)
     assert any("matrix.sfu_url" in x for x in lines) and not [x for x in hs.calls if "transports" in x["path"]]
+
+
+@pytest.mark.parametrize(("case", "code"), [("error", 1), ("no_right", 1), ("not_joined", 0), ("good", 0)])
+async def test_check_exits_1_for_any_room_that_failed(tmp_path, monkeypatch, capsys, case, code):
+    from livekit_agent import matrix_main
+    hs = FakeHomeserver()
+    if case == "no_right":
+        hs.state[ROOM] = [_create("12", "@admin:example.test")]
+    elif case == "not_joined":
+        hs.state.pop(ROOM)
+    if case == "error":
+        async def broken(self, room):
+            raise MatrixError(f"GET {room}/state answered 500", status=500)
+        monkeypatch.setattr(MatrixClient, "room_state", broken)
+    async with serve(hs) as url:
+        site = write_site(tmp_path, url)
+        for k, v in ENV.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.setenv("MATRIX_ACCESS_TOKEN", TOKEN)
+        assert await matrix_main._run("check", site) == code
+    failed = [x for x in capsys.readouterr().out.splitlines() if x.startswith("FAIL")]
+    assert [x.startswith(f"FAIL {ROOM}:") for x in failed] == [True] * code
 
 
 async def test_a_call_already_running_when_the_agent_starts_is_joined_by_the_first_pass():

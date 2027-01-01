@@ -156,6 +156,9 @@ including errors and Ctrl-C. A device that sends no audio fails with an error (i
 short write exits non-zero and names the incomplete file, and an interruption mid-recording reports any WAV left on disk (or removes
 it if empty).
 
+A recording that ends more than 5 s short of `--minutes` (a wake word, the mute button or a lost connection ends it) is kept, but the
+command says how much is missing and exits non-zero. Ending it yourself with Ctrl-C is not an error.
+
 ## Set up
 
 1. Copy `apps/esphome-satellite/config.example.toml` to `~/.config/onmysayso/esphome-satellite.toml`, and ensure `silero-vad/silero_vad.onnx` is under `~/onmysayso-data/vendor` or `[listening] models_dir`. The device's name is `<name>.local`.

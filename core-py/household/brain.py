@@ -135,10 +135,8 @@ def _prompt_room_line(raw_room: object) -> str:
     if raw_room.startswith(("!", "#")):  # a chat's id, never shown: it says where the words came from, not where somebody is
         return ("\n\nThis turn is from a chat, not from a room of the home: the person may be anywhere. "
                 "If where they are matters, ask.")
-    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
-        return ""
-    room_name = " ".join(raw_room.replace("_", " ").split())
-    if not room_name or len(room_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(room_name):  # a name, not a sentence
+    room_name = m.spoken_room_name(raw_room)
+    if not room_name or m.room_name_problem(raw_room):  # a name, not a sentence
         return ""
     return f"\n\nThis turn is from the {room_name}."
 
