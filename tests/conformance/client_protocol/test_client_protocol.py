@@ -22,6 +22,9 @@ from websockets.exceptions import InvalidStatus
 from privacy_vectors import VECTORS
 from ws_client import CAPS, TOKENS, Conn, modes_of, open_ws, other_port_origin, text_of, types
 
+# All tests share the session server fixture and test_no_token_reaches_the_server_log stops it last.
+pytestmark = pytest.mark.xdist_group("client_protocol_server")
+
 SPEC = Path(__file__).resolve().parents[3] / "docs" / "interfaces" / "client-protocol.md"
 GUEST_MARKER = "Guest mode, I won't remember this. "
 DEVICES = ("web-alice", "web-kitchen", "web-kid")
@@ -198,7 +201,7 @@ def expect_reply_to(c: Conn, msg: dict) -> None:
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
         assert err.get("turn_id") == tid, err
-    elif kind[0] in ("speaker.identify", "speaker.check", "listen.start", "listen.end", "notify.state"):  # gateway-only: a plain device gets what an unknown type gets
+    elif kind[0] in ("speaker.identify", "speaker.check", "speaker.remove", "listen.start", "listen.end", "notify.state"):  # gateway-only: a plain device gets what an unknown type gets
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
     elif kind[0] == "stream.state":  # about a stream this connection was never given: ignored, and the connection stays open

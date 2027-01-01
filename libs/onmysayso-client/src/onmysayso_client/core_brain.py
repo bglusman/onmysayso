@@ -24,7 +24,7 @@ import aiohttp
 from onmysayso_protocol import messages as m
 from onmysayso_protocol.version import BuildVersion, is_valid_commit, is_valid_date, read_version
 from onmysayso_voice.speakerid.access import TurnAccess
-from onmysayso_voice.speakerid.policy import Tier
+from onmysayso_voice.speakerid.policy import Tier, voice_account
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
@@ -112,6 +112,11 @@ def _require_local_peer(response: Any) -> None:
 
 
 FULL_CAPS = access_for(Tier.ADULT, None).caps
+_ROLE_RANK: dict[str | None, int] = {None: 0, "child": 1, "teen": 2, "adult": 3}
+
+
+def _is_role_lowering(current_role: str | None, last_sent: str | None) -> bool:
+    return _ROLE_RANK.get(current_role, 0) < _ROLE_RANK.get(last_sent, 0)
 
 
 def _limit_for(access: TurnAccess) -> str | None:
@@ -145,6 +150,7 @@ class _CoreClient:
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
         satellite_kind: str | None = None,
+        role_for: Callable[[], str | None] | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._version = version if version is not None else read_version()
@@ -178,12 +184,15 @@ class _CoreClient:
         self._listening = False
         self.plays_here = False  # the core plays something in this room
         self._state_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._forget_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._turn_q: asyncio.Queue[dict[str, Any] | None] | None = None
         self._active_turn_id: str | None = None
         self._turn_seq = 0
         self._last_turn_id: str | None = None
         self._demoted = False
         self._identified = False
+        self._role_for = role_for
+        self._sent_introduced_role: str | None = None
         self._listening_frame: tuple[str, str] | None = None  # (turn_id, mode) from a ``listening.mode`` frame
         self.listening_request: str | None = None  # set once a turn completes; taken by ``CoreBrain.take_listening_mode``
         self._limit: str | None = "restricted"  # until a turn says otherwise
@@ -196,6 +205,7 @@ class _CoreClient:
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
+        self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
         self.router_features: tuple[str, ...] = ()
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
@@ -241,6 +251,7 @@ class _CoreClient:
     async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
         await self.close()
         self._identified = False
+        self._sent_introduced_role = None
         self.last_flags = (False, False)
         self._done_flags = (False, False)
         self._max_text_bytes = DEFAULT_MAX_TEXT_FRAME_BYTES
@@ -313,6 +324,7 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
+            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
@@ -336,20 +348,28 @@ class _CoreClient:
 
         self._ws = ws
         self._reader_task = asyncio.create_task(self._reader(ws))
+        role = self._role_for() if self._role_for is not None else None
         if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
-            ok = await self._identify(score=check.score, method="voice", timeout_s=timeout_s)
+            ok = await self._identify(score=check.score, method="voice", timeout_s=timeout_s, introduced_role=role)
         else:
-            ok = await self._identify(score=None, method="account", timeout_s=timeout_s)
+            ok = await self._identify(score=None, method="account", timeout_s=timeout_s, introduced_role=role)
         if not ok:
             await self.close()
             raise _CoreNotIdentifiedError("speaker.identify refused")
 
-    async def _identify(self, *, score: float | None, method: str, timeout_s: float) -> bool:
+    async def _identify(
+        self,
+        *,
+        score: float | None,
+        method: str,
+        timeout_s: float,
+        introduced_role: str | None = None,
+    ) -> bool:
         ws = self._ws
         if ws is None or ws.closed:
             raise _CoreConnectionError("socket not open for identify")
         self._drain_state_q()
-        frame = m.SpeakerIdentify(account=self._account, score=score, method=method)
+        frame = m.SpeakerIdentify(account=self._account, score=score, method=method, introduced_role=introduced_role)
         await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=timeout_s)
         deadline = asyncio.get_running_loop().time() + timeout_s
         while True:
@@ -367,6 +387,7 @@ class _CoreClient:
                 if state == "identified" and reason != "identify_refused":
                     self._identified = True
                     self._demoted = False
+                    self._sent_introduced_role = introduced_role
                     log.info(
                         "core identify acct=%s method=%s score=%s outcome=identified",
                         account_tag(self._account),
@@ -426,6 +447,7 @@ class _CoreClient:
             if self._ws is ws:
                 self._ws = None
             self._state_q.put_nowait(None)
+            self._forget_q.put_nowait(None)
             if self._turn_q is not None:
                 self._turn_q.put_nowait(None)
 
@@ -460,6 +482,14 @@ class _CoreClient:
                     self._demoted = False
                     self._identified = True
                 self._state_q.put_nowait(data)
+            return True
+        if mtype == "speaker.removed":
+            acct = data.get("account")
+            removed = data.get("removed")
+            reason = data.get("reason")
+            if not isinstance(acct, str) or not isinstance(removed, bool) or not isinstance(reason, str):
+                return False
+            self._forget_q.put_nowait(data)
             return True
         if mtype == "reply.text":
             if not isinstance(data.get("turn_id"), str) or not isinstance(data.get("delta"), str):
@@ -707,12 +737,31 @@ class _CoreClient:
                     await self.close()  # or the next turn would take a connection that never said who speaks
                     raise
 
-            if self._demoted:
-                if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
+            current_role = self._role_for() if self._role_for is not None else None
+            strong_voice = (
+                check is not None
+                and not check.mixed
+                and check.score is not None
+                and check.score >= self._cfg.reidentify_min_score
+            )
+            role_changed = current_role != self._sent_introduced_role
+            if role_changed or (self._demoted and strong_voice):
+                lowering = _is_role_lowering(current_role, self._sent_introduced_role)
+                if strong_voice:
+                    assert check is not None and check.score is not None
                     ok = await self._identify(
-                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s
+                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s,
+                        introduced_role=current_role,
                     )
-                    if not ok:
+                else:
+                    ok = await self._identify(
+                        score=None, method="account", timeout_s=self._cfg.turn_timeout_s,
+                        introduced_role=current_role,
+                    )
+                if not ok:
+                    if lowering:
+                        self._sent_introduced_role = current_role
+                    else:
                         return SPOKEN_ERRORS["not_identified"]
 
             ws = self._ws
@@ -902,6 +951,28 @@ class _CoreClient:
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             log.warning("core speaker.check failed turn=%s acct=%s: %s", turn_id, account_tag(self._account), type(exc).__name__)
 
+    async def forget_voice_account(self, account: str, *, timeout_s: float) -> tuple[bool, str]:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return False, "core_down"
+        while True:
+            try:
+                self._forget_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        frame = m.SpeakerRemove(account=account)
+        await asyncio.wait_for(ws.send_str(m.encode(frame)), timeout=timeout_s)
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                return False, "core_down"
+            item = await asyncio.wait_for(self._forget_q.get(), timeout=rem)
+            if item is None:
+                return False, "core_down"
+            if item.get("account") == account:
+                return bool(item.get("removed")), str(item.get("reason") or "refused")
+
 
 class CoreBrain:
     """``Brain`` implementation backed by ``core-py`` over gateway WebSockets (one connection per ``(room, account)``)."""
@@ -934,6 +1005,7 @@ class CoreBrain:
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
         satellite_kind: str | None = None,
+        role_for: Callable[[], str | None] | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -959,10 +1031,12 @@ class CoreBrain:
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
+        self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
         self.router_features: tuple[str, ...] = ()
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
         self._household_notify_sink: HouseholdNotifySink | None = None
+        self._introduced_role_source: Callable[[str], str | None] | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
         self._stream_url_play = stream_url_play
         self._stream_url_control = stream_url_control
@@ -1066,6 +1140,9 @@ class CoreBrain:
                 stt_host=self._stt_host,
                 on_stt_hints=self._on_stt_hints,
                 satellite_kind=self._satellite_kind,
+                role_for=lambda acct=account_key: (
+                    self._introduced_role_source(acct) if self._introduced_role_source is not None else None
+                ),
             )
             self._clients[account_key] = client
 
@@ -1073,6 +1150,7 @@ class CoreBrain:
                 self.knows_voice_sessions = client.knows_voice_sessions
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
+                self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
                 self.router_features = client.router_features
                 self.core_version = client.core_version
                 self.stt_names = client.stt_names
@@ -1082,6 +1160,10 @@ class CoreBrain:
         client.notify_sink = self._notify_sink
         client.household_notify_sink = self._household_notify_sink
         return client
+
+    def set_introduced_role_source(self, source: Callable[[str], str | None] | None) -> None:
+        """Where to look up the saved role of a voice-introduced account for ``speaker.identify``."""
+        self._introduced_role_source = source
 
     def set_notify_sink(self, sink: NotifySink | None) -> None:
         """Where the core's server-initiated ``notify`` frames (a timer is due) go: the voice core, which speaks them."""
@@ -1208,6 +1290,51 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def check_voice_name(self, name: str) -> str | None:
+        """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""
+        candidate = voice_account(name.strip().lower())
+        existed = candidate in self._clients
+        try:
+            err = await self.ensure_connected(candidate)
+        finally:
+            if not existed:
+                client = self._clients.pop(candidate, None)
+                if client is not None:
+                    await client.close()
+        return err
+
+    async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+        """Ask the core to forget memories for a voice-introduced ``account``."""
+        acct = account.strip().lower()
+        if not by or not by.strip():
+            return False, "refused"
+        sender_key = by.strip().lower()
+        sender: _CoreClient | None = self._clients.get(sender_key)
+        close_after = False
+        if sender is None or sender._ws is None or sender._ws.closed:
+            existed = sender is not None
+            err = await self.ensure_connected(sender_key)
+            if err is not None:
+                return False, "refused" if err == "not_identified" else "core_down"
+            sender = self._clients.get(sender_key)
+            close_after = not existed
+        if sender is None:
+            return False, "core_down"
+        result: tuple[bool, str] = (False, "core_down")
+        try:
+            result = await sender.forget_voice_account(acct, timeout_s=self._cfg.connect_timeout_s)
+        except (TimeoutError, OSError, aiohttp.ClientError, _CoreConnectionError):
+            result = (False, "core_down")
+        finally:
+            if result[0]:
+                old = self._clients.pop(acct, None)
+                if old is not None:
+                    await old.close()
+            if close_after:
+                self._clients.pop(sender_key, None)
+                await sender.close()
+        return result
 
     def take_listening_mode(self, identity: str) -> str | None:
         """The listening mode the core asked for on this account's last completed turn, once (None if none)."""

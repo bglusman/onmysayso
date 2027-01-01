@@ -303,6 +303,7 @@ KNOWN_CORE_BRAIN_HOOKS: dict[str, str] = {
     "take_verbatim": "multi_person_games",
     "take_ignored": "followup_listening",
     "take_listening_mode": "wake_word_by_voice",
+    "set_introduced_role_source": "introductions",
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -842,7 +843,7 @@ def _prove_unprepared_newcomer_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     asyncio.run(run())
     assert brain.calls == []
-    assert any("add your name to my settings first" in s for s in tts.spoken)
+    assert any("Hi Theo" in s for s in tts.spoken)
 
 
 def _prove_confirmation_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:

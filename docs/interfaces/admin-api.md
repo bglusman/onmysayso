@@ -147,6 +147,7 @@ the others need their group. "Asks" means that the first call only gives a quest
 | `people.set_right` | Can open locks and doors by voice for somebody. Asks. Can take every right from everybody, without asking. |
 | `people.remove` | They count as unknown from then on, and lose their preferences. Asks. |
 | `people.forget_voice` | Cannot be undone; they have to be introduced again. Asks. |
+| `people.set_voice_kind` | Changes what somebody met by voice may do. Asks, unless the new role is child. |
 | `skills.list` | Tells which services and rooms play music. |
 | `skills.switch` | Switching on home control lets everybody with the right switch devices, and recipes and music send words outside. Asks. |
 | `skills.set_order` | Decides what an unclear sentence does. |
