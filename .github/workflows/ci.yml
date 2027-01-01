@@ -18,7 +18,6 @@ env:
   PYTHON_VERSION: "3.12"
   UV_VERSION: "0.14.0"
   PYTEST_PARTS: "8"
-  FLAKY_PARTS: "4"
   # gitleaks: latest release as of 2026-12-08 (v8.30.1, 2026-03-21); sha256 from its checksums.txt.
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # linux_x64
@@ -210,14 +209,18 @@ jobs:
           path: traces/
           retention-days: 7
 
-  # Every new or changed test must pass required rounds covering every flaky kind, split across 4 parallel parts.
-  # No retry, no allowed-to-fail list; explicit exceptions live in checks/flaky_exceptions.toml.
+  # Every new or changed test must pass required rounds covering every flaky kind, sharded by (test x round)
+  # across a matrix sized from checks/pytest_timings.json. Plan and reports travel as artifacts.
+  # On pull_request events, selection, exceptions, runner and verify execute from the base commit checkout.
+  # First introduction of the gate (when base lacks checks/flaky.py) falls back with a loud warning and bootstrap=true.
   flaky-plan:
     name: flaky plan
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      plan: ${{ steps.plan.outputs.plan }}
+      shards: ${{ steps.plan.outputs.shards }}
+      parts: ${{ steps.plan.outputs.parts }}
+      has_work: ${{ steps.plan.outputs.has_work }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,43 +236,44 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-          FLAKY_PARTS: ${{ env.FLAKY_PARTS }}
         run: |
+          mkdir -p "$RUNNER_TEMP/flaky-plan"
+          plan_file="$RUNNER_TEMP/flaky-plan/plan.json"
+          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
           if [ "$EVENT" = "pull_request" ]; then
             uv sync --locked --quiet
-            uv run python -m checks.flaky plan --base "$BASE" --parts "$FLAKY_PARTS" --out "$RUNNER_TEMP/flaky-plan.json"
+            git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
+            if [ -f "$RUNNER_TEMP/base/checks/flaky.py" ]; then
+              (cd "$RUNNER_TEMP/base" && PYTHONPATH="$RUNNER_TEMP/base" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --exceptions "$RUNNER_TEMP/base/checks/flaky_exceptions.toml" --out "$plan_file" --github-output "$GITHUB_OUTPUT")
+            else
+              echo "::warning::base commit lacks checks/flaky.py (first introduction of the gate); running planner from PR checkout"
+              "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --bootstrap --out "$plan_file" --github-output "$GITHUB_OUTPUT"
+            fi
           else
-            python3 -m checks.flaky plan --empty --parts "$FLAKY_PARTS" --out "$RUNNER_TEMP/flaky-plan.json"
+            python3 -m checks.flaky plan --empty --out "$plan_file" --github-output "$GITHUB_OUTPUT"
           fi
-          printf 'plan=%s\n' "$(cat "$RUNNER_TEMP/flaky-plan.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-plan
+          path: ${{ runner.temp }}/flaky-plan/plan.json
+          retention-days: 7
 
-  flaky-1:
-    name: flaky (1/4)
+  flaky:
+    name: flaky (${{ matrix.part }})
     needs: [flaky-plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.flaky-plan.outputs.shards) }}
     uses: ./.github/workflows/flaky-part.yml
-    with: { part: "1/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
-
-  flaky-2:
-    name: flaky (2/4)
-    needs: [flaky-plan]
-    uses: ./.github/workflows/flaky-part.yml
-    with: { part: "2/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
-
-  flaky-3:
-    name: flaky (3/4)
-    needs: [flaky-plan]
-    uses: ./.github/workflows/flaky-part.yml
-    with: { part: "3/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
-
-  flaky-4:
-    name: flaky (4/4)
-    needs: [flaky-plan]
-    uses: ./.github/workflows/flaky-part.yml
-    with: { part: "4/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
+    with:
+      part: ${{ matrix.part }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky-1, flaky-2, flaky-3, flaky-4]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -279,6 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Every required job succeeded
         env:
@@ -296,10 +301,7 @@ jobs:
           R_rest: ${{ needs.rest.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
           R_flaky_plan: ${{ needs.flaky-plan.result }}
-          R_flaky_1: ${{ needs.flaky-1.result }}
-          R_flaky_2: ${{ needs.flaky-2.result }}
-          R_flaky_3: ${{ needs.flaky-3.result }}
-          R_flaky_4: ${{ needs.flaky-4.result }}
+          R_flaky: ${{ needs.flaky.result }}
         run: |
           python3 -c '
           import json, os, subprocess, sys
@@ -333,29 +335,39 @@ jobs:
               parts.append(str(p))
           sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
           '
+      - name: Download flaky plan artifact
+        uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER: verify full SHA for actions/download-artifact before merge (cannot verify offline)
+        with:
+          name: flaky-plan
+          path: ${{ runner.temp }}/flaky-plan
+      - name: Download flaky shard reports
+        uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER: verify full SHA for actions/download-artifact before merge (cannot verify offline)
+        with:
+          pattern: flaky-report-*
+          path: ${{ runner.temp }}/flaky-reports
+          merge-multiple: true
       - name: Every selected flaky test completed required rounds
         env:
-          FLAKY_PARTS: ${{ env.FLAKY_PARTS }}
-          FLAKY_PLAN: ${{ needs.flaky-plan.outputs.plan }}
-          FLAKY_REPORT_1: ${{ needs.flaky-1.outputs.report }}
-          FLAKY_REPORT_2: ${{ needs.flaky-2.outputs.report }}
-          FLAKY_REPORT_3: ${{ needs.flaky-3.outputs.report }}
-          FLAKY_REPORT_4: ${{ needs.flaky-4.outputs.report }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          FLAKY_PARTS: ${{ needs.flaky-plan.outputs.parts }}
+          PLAN_FILE: ${{ runner.temp }}/flaky-plan/plan.json
+          REPORTS_DIR: ${{ runner.temp }}/flaky-reports
         run: |
-          python3 -c '
-          import os, pathlib, subprocess, sys
-          n = int(os.environ["FLAKY_PARTS"])
-          tmp = pathlib.Path(os.environ["RUNNER_TEMP"]) / "flaky-reports"
-          tmp.mkdir(parents=True, exist_ok=True)
-          plan = tmp / "plan.json"
-          plan.write_text(os.environ["FLAKY_PLAN"], encoding="utf-8")
-          parts = []
-          for i in range(1, n + 1):
-              p = tmp / f"part-{i}.json"
-              p.write_text(os.environ[f"FLAKY_REPORT_{i}"], encoding="utf-8")
-              parts.append(str(p))
-          sys.exit(subprocess.call([sys.executable, "-m", "checks.flaky", "verify", "--plan", str(plan), "--parts", str(n), *parts]))
-          '
+          code_dir="$GITHUB_WORKSPACE"
+          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          if [ "$EVENT" = "pull_request" ]; then
+            git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
+            if [ -f "$RUNNER_TEMP/base/checks/flaky.py" ]; then
+              code_dir="$RUNNER_TEMP/base"
+            else
+              echo "::warning::base commit lacks checks/flaky.py (first introduction of the gate); running verify from PR checkout"
+            fi
+          fi
+          report_files=()
+          while IFS= read -r -d '' f; do report_files+=("$f"); done < <(find "$REPORTS_DIR" -maxdepth 1 -name '*.json' -print0 | sort -z)
+          (cd "$code_dir" && PYTHONPATH="$code_dir" python3 -m checks.flaky verify --plan "$PLAN_FILE" --parts "$FLAKY_PARTS" "${report_files[@]}")
       - name: Direct push to main detection
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
         env:

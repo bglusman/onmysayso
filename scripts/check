@@ -55,6 +55,7 @@ if [ "$flaky" -eq 1 ]; then
   fi
   flaky_args=()
   [ -n "$base" ] && flaky_args+=(--base "$base")
+  [ "${flaky_new:-0}" -eq 1 ] && flaky_args+=(--flaky-new)
   # New tests need every round, and running out of time fails: the local limit only stops a hang.
   [ "${flaky_new:-0}" -eq 1 ] && [ -z "$budget" ] && budget=1800
   [ -n "$budget" ] && flaky_args+=(--budget "$budget")

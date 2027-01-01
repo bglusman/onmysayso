@@ -1,9 +1,9 @@
 """Prove new and changed tests are steady before merge by running them across varied conditions.
 
     python3 -m checks.flaky [--base REF] [--budget SECONDS] [--runs N] [--min-rounds N] [--seed SEED] [FILES...]
-    python3 -m checks.flaky plan --base REF --parts N --out PLAN_JSON [--min-rounds N] [--seed SEED]
+    python3 -m checks.flaky plan --base REF --out PLAN_JSON [--target-seconds S] [--min-rounds N] [--seed SEED]
     python3 -m checks.flaky part K/N --plan PLAN_JSON --out PART_JSON [--budget SECONDS] [--busy-procs N]
-    python3 -m checks.flaky verify --plan PLAN_JSON --parts N PART_JSON...
+    python3 -m checks.flaky verify --plan PLAN_JSON [--parts N] PART_JSON...
     python3 -m checks.flaky --once --kind KIND --seed SEED [options] -- TARGETS...
     python3 -m checks.flaky --nightly-part PART [--seed SEED] [--busy-procs N]
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import random
 import shlex
@@ -24,16 +25,18 @@ import tomllib
 from collections import defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from checks import impacted, pytest_parts
 
 ROOT = impacted.ROOT
-EXCEPTIONS_PATH = ROOT / "checks" / "flaky_exceptions.toml"
+EXCEPTIONS_PATH = Path(__file__).resolve().parent / "flaky_exceptions.toml"
 DEFAULT_BUDGET = 300.0
-DEFAULT_PARTS = 4
+SHARD_TARGET_SECONDS = 180.0
+INVOCATION_OVERHEAD_S = 2.0
+DEFAULT_TEST_SECONDS = 2.0
 RUN_CYCLE: tuple[str, ...] = (
     "plain",
     "slow-loop",
@@ -46,6 +49,16 @@ RUN_CYCLE: tuple[str, ...] = (
     "env",
 )
 REQUIRED_KINDS: tuple[str, ...] = tuple(dict.fromkeys(RUN_CYCLE))
+KIND_MULTIPLIER: dict[str, float] = {
+    "plain": 1.0,
+    "order": 1.0,
+    "env": 1.0,
+    "after-others": 1.15,
+    "before-others": 1.15,
+    "slow-loop": 1.5,
+    "stall": 2.0,
+    "busy": 2.5,
+}
 # Two full cycles of RUN_CYCLE (18 rounds): every distinct kind runs at least twice with different
 # seeds, orders, companion pairs, envs, and stall timings (slow-loop runs four times).
 DEFAULT_MIN_ROUNDS = len(RUN_CYCLE) * 2
@@ -70,6 +83,7 @@ ALT_TIMEZONES: tuple[str, ...] = (
 )
 _BUSY_WORKER_CODE = "x = 1\nwhile True:\n    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF\n"
 _DYNAMIC_CALLS = frozenset({"eval", "exec", "globals", "locals", "vars", "__import__", "import_module"})
+_GLOB_CHARS = frozenset("*?[]")
 
 _PLUGIN_SOURCE = r'''
 import json
@@ -82,8 +96,15 @@ from pathlib import Path
 
 import pytest
 
+try:
+    from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
+except ImportError:
+    evaluate_skip_marks = None
+    evaluate_xfail_marks = None
+
 _FAILED = set()
 _OUTCOMES = {}
+_MARKER_SKIPPED = {}
 _COLLECTED = 0
 _COLLECTED_IDS = []
 
@@ -218,6 +239,23 @@ def pytest_runtest_call(item):
         thread.join(timeout=2.0)
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.outcome != "skipped":
+        return
+    nid = item.nodeid
+    if call.when == "setup" and not hasattr(report, "wasxfail") and evaluate_skip_marks is not None:
+        skip_res = evaluate_skip_marks(item)
+        if skip_res is not None:
+            _MARKER_SKIPPED[nid] = str(skip_res.reason or "skip marker")
+    elif hasattr(report, "wasxfail") and evaluate_xfail_marks is not None:
+        xfail_res = evaluate_xfail_marks(item)
+        if xfail_res is not None:
+            _MARKER_SKIPPED[nid] = f"xfail: {xfail_res.reason or 'xfail marker'}"
+
+
 def pytest_runtest_logreport(report) -> None:
     nid = report.nodeid
     prev = _OUTCOMES.get(nid)
@@ -248,6 +286,7 @@ def pytest_sessionfinish(session, exitstatus: int) -> None:
         "exitstatus": int(exitstatus),
         "failed": sorted(_FAILED),
         "outcomes": _OUTCOMES,
+        "marker_skipped": _MARKER_SKIPPED,
     }
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -278,6 +317,7 @@ class RunResult:
     hashseed: str = ""
     busy_procs: int = 0
     collected_nodeids: tuple[str, ...] = ()
+    marker_skipped: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -298,12 +338,17 @@ class _ParsedModule:
     has_dynamic: bool
     class_tests: dict[str, tuple[str, ...]]
     class_headers: dict[str, str]
+    class_header_refs: dict[str, frozenset[str]]
+    class_bases: dict[str, frozenset[str]]
     class_other: dict[str, tuple[str, ...]]
     class_helpers: dict[str, dict[str, str]]
     class_helper_refs: dict[str, dict[str, frozenset[str]]]
     class_fixtures: dict[str, dict[str, str]]
     class_fixture_refs: dict[str, dict[str, frozenset[str]]]
     class_autouse: dict[str, frozenset[str]]
+    nested_test_classes: frozenset[str]
+    risky_classes: frozenset[str]
+    test_assigns: dict[str, str]
     module_import_stars: tuple[str, ...]
     imported_names_from: dict[str, frozenset[str]]
 
@@ -348,6 +393,24 @@ def selector_matches_nodeid(selector: str, nodeid: str) -> bool:
     return selector == nodeid or selector == nodeid_base(nodeid) or selector == nodeid_file(nodeid)
 
 
+def _validate_exception_pattern(pattern: str, path: Path, index: int) -> str:
+    pat = pattern.strip().replace("\\", "/")
+    if not pat:
+        raise ValueError(f"{path}: exception #{index} must have a non-empty 'pattern'")
+    if pat.startswith("/"):
+        raise ValueError(f"{path}: exception #{index} pattern must be repo-relative: {pat!r}")
+    if pat.endswith("/"):
+        raise ValueError(f"{path}: exception #{index}: folder-wide pattern {pat!r} is rejected")
+    file_part = pat.split("::", 1)[0]
+    if any(ch in file_part for ch in _GLOB_CHARS):
+        raise ValueError(f"{path}: exception #{index}: glob pattern {pat!r} is rejected")
+    if file_part in (".", "..") or ".." in PurePosixPath(file_part).parts:
+        raise ValueError(f"{path}: exception #{index}: invalid pattern {pat!r}")
+    if "::" not in pat and not file_part.endswith(".py"):
+        raise ValueError(f"{path}: exception #{index}: folder-wide or non-file pattern {pat!r} is rejected")
+    return pat
+
+
 def load_exceptions(path: Path = EXCEPTIONS_PATH) -> tuple[ExceptionEntry, ...]:
     """Load and validate explicit flaky-test exceptions from TOML."""
     if not path.is_file():
@@ -367,24 +430,21 @@ def load_exceptions(path: Path = EXCEPTIONS_PATH) -> tuple[ExceptionEntry, ...]:
             raise ValueError(f"{path}: exception #{i} has unknown key(s): {', '.join(sorted(extra))}")
         pattern = item.get("pattern")
         reason = item.get("reason")
-        if not isinstance(pattern, str) or not pattern.strip():
+        if not isinstance(pattern, str):
             raise ValueError(f"{path}: exception #{i} must have a non-empty 'pattern'")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"{path}: exception #{i} must have a non-empty 'reason'")
-        entries.append(ExceptionEntry(pattern=pattern.strip().replace("\\", "/"), reason=reason.strip()))
+        entries.append(ExceptionEntry(pattern=_validate_exception_pattern(pattern, path, i), reason=reason.strip()))
     return tuple(entries)
 
 
 def match_exception(target: str, exceptions: Sequence[ExceptionEntry]) -> ExceptionEntry | None:
-    """Return the first exception matching a selector or concrete nodeid, or None."""
+    """Return the first exception matching a concrete file, base selector, or nodeid."""
     base = nodeid_base(target)
     file_part = nodeid_file(target)
     for entry in exceptions:
         pat = entry.pattern
-        if pat.endswith("/"):
-            if file_part.startswith(pat):
-                return entry
-        elif target == pat or base == pat or file_part == pat:
+        if target == pat or base == pat or file_part == pat:
             return entry
     return None
 
@@ -392,32 +452,32 @@ def match_exception(target: str, exceptions: Sequence[ExceptionEntry]) -> Except
 # ------------------------------------------------------------------ AST change selection
 
 
-def _is_fixture_decorator(dec: ast.expr) -> tuple[bool, bool]:
-    """Return ``(is_fixture, is_autouse)`` for a decorator expression."""
-    call_args: list[ast.keyword] = []
-    target = dec
-    if isinstance(dec, ast.Call):
-        target = dec.func
-        call_args = dec.keywords
-    is_fix = (isinstance(target, ast.Name) and target.id == "fixture") or (
-        isinstance(target, ast.Attribute) and target.attr == "fixture"
-    )
-    if not is_fix:
-        return False, False
-    for kw in call_args:
-        if kw.arg == "autouse":
-            if isinstance(kw.value, ast.Constant):
-                return True, bool(kw.value.value)
-            return True, True
-    return True, False
-
-
-def _fixture_info(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+def _fixture_info(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool, str, bool]:
+    """Return ``(is_fixture, is_autouse, fixture_name, is_dynamic_name)``."""
     for dec in node.decorator_list:
-        is_fix, is_auto = _is_fixture_decorator(dec)
-        if is_fix:
-            return True, is_auto
-    return False, False
+        call_args: list[ast.keyword] = []
+        target = dec
+        if isinstance(dec, ast.Call):
+            target = dec.func
+            call_args = dec.keywords
+        is_fix = (isinstance(target, ast.Name) and target.id == "fixture") or (
+            isinstance(target, ast.Attribute) and target.attr == "fixture"
+        )
+        if not is_fix:
+            continue
+        is_auto = False
+        fix_name = node.name
+        dyn_name = False
+        for kw in call_args:
+            if kw.arg == "autouse":
+                is_auto = bool(kw.value.value) if isinstance(kw.value, ast.Constant) else True
+            elif kw.arg == "name":
+                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    fix_name = kw.value.value
+                else:
+                    dyn_name = True
+        return True, is_auto, fix_name, dyn_name
+    return False, False, node.name, False
 
 
 def _collect_refs(node: ast.AST, *, include_params: bool = False, include_self_attrs: bool = False) -> frozenset[str]:
@@ -434,9 +494,8 @@ def _collect_refs(node: ast.AST, *, include_params: bool = False, include_self_a
                 refs.add(sub.attr)
         elif isinstance(sub, ast.Call):
             fn = sub.func
-            if (isinstance(fn, ast.Attribute) and fn.attr == "usefixtures") or (
-                isinstance(fn, ast.Name) and fn.id == "usefixtures"
-            ):
+            attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if attr in ("usefixtures", "getfixturevalue"):
                 for arg in sub.args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         refs.add(arg.value)
@@ -449,9 +508,25 @@ def _has_dynamic_lookup(tree: ast.AST) -> bool:
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in _DYNAMIC_CALLS:
                 return True
-            if isinstance(fn, ast.Attribute) and fn.attr in ("import_module",):
+            if isinstance(fn, ast.Attribute) and fn.attr == "import_module":
                 return True
+            if isinstance(fn, ast.Attribute) and fn.attr == "getfixturevalue":
+                if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                    return True
+            if isinstance(fn, ast.Name) and fn.id == "getfixturevalue":
+                if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                    return True
     return False
+
+
+def _base_names(bases: Sequence[ast.expr]) -> frozenset[str]:
+    names: set[str] = set()
+    for b in bases:
+        if isinstance(b, ast.Name):
+            names.add(b.id)
+        elif isinstance(b, ast.Attribute):
+            names.add(b.attr)
+    return frozenset(names)
 
 
 def _dump(node: ast.AST) -> str:
@@ -467,6 +542,23 @@ def _assign_names(stmt: ast.Assign | ast.AnnAssign) -> list[str] | None:
         else:
             return None
     return names
+
+
+def _is_test_name(name: str) -> bool:
+    return name.startswith("test")
+
+
+def _class_has_test_or_nested(stmt: ast.ClassDef) -> bool:
+    for m in stmt.body:
+        if isinstance(m, ast.ClassDef):
+            return True
+        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_test_name(m.name):
+            return True
+        if isinstance(m, (ast.Assign, ast.AnnAssign)):
+            names = _assign_names(m)
+            if names and any(n.startswith("test") or n.startswith("Test") for n in names):
+                return True
+    return False
 
 
 def _parse_module(source: str) -> _ParsedModule | None:
@@ -488,55 +580,62 @@ def _parse_module(source: str) -> _ParsedModule | None:
     import_star = False
     other_stmts: list[str] = []
     other_refs: set[str] = set()
+    has_dynamic = _has_dynamic_lookup(tree)
     class_tests: dict[str, tuple[str, ...]] = {}
     class_headers: dict[str, str] = {}
+    class_header_refs: dict[str, frozenset[str]] = {}
+    class_bases: dict[str, frozenset[str]] = {}
     class_other: dict[str, tuple[str, ...]] = {}
     class_helpers: dict[str, dict[str, str]] = {}
     class_helper_refs: dict[str, dict[str, frozenset[str]]] = {}
     class_fixtures: dict[str, dict[str, str]] = {}
     class_fixture_refs: dict[str, dict[str, frozenset[str]]] = {}
     class_autouse: dict[str, frozenset[str]] = {}
+    nested_test_classes: set[str] = set()
+    risky_classes: set[str] = set()
+    test_assigns: dict[str, str] = {}
     module_import_stars: list[str] = []
     imported_names_from: dict[str, set[str]] = defaultdict(set)
 
     body = list(tree.body)
-    # Ignore a module docstring when diffing top-level statements.
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
         body = body[1:]
 
     for stmt in body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             dumped = _dump(stmt)
-            is_fix, is_auto = _fixture_info(stmt)
+            is_fix, is_auto, fix_name, dyn_name = _fixture_info(stmt)
             if is_fix:
-                fixtures[stmt.name] = dumped
-                fixture_refs[stmt.name] = _collect_refs(stmt, include_params=True)
+                if dyn_name:
+                    has_dynamic = True
+                fixtures[fix_name] = dumped
+                fixture_refs[fix_name] = _collect_refs(stmt, include_params=True)
                 if is_auto:
-                    autouse_fixtures.add(stmt.name)
+                    autouse_fixtures.add(fix_name)
             elif stmt.name.startswith("pytest_"):
                 hooks[stmt.name] = dumped
                 hook_refs[stmt.name] = _collect_refs(stmt)
-            elif stmt.name.startswith("test_"):
+            elif _is_test_name(stmt.name):
                 tests[stmt.name] = dumped
                 test_refs[stmt.name] = _collect_refs(stmt, include_params=True)
             else:
                 helpers[stmt.name] = dumped
                 helper_refs[stmt.name] = _collect_refs(stmt)
         elif isinstance(stmt, ast.ClassDef):
+            cbases = _base_names(stmt.bases)
+            class_bases[stmt.name] = cbases
             if stmt.name.startswith("Test"):
                 cname = stmt.name
-                header = ast.dump(
-                    ast.ClassDef(
-                        name=stmt.name,
-                        bases=stmt.bases,
-                        keywords=stmt.keywords,
-                        body=[],
-                        decorator_list=stmt.decorator_list,
-                        type_params=getattr(stmt, "type_params", []),
-                    ),
-                    include_attributes=False,
+                header_node = ast.ClassDef(
+                    name=stmt.name,
+                    bases=stmt.bases,
+                    keywords=stmt.keywords,
+                    body=[],
+                    decorator_list=stmt.decorator_list,
+                    type_params=getattr(stmt, "type_params", []),
                 )
-                class_headers[cname] = header
+                class_headers[cname] = ast.dump(header_node, include_attributes=False)
+                hdr_refs = set(_collect_refs(header_node))
                 c_tests: list[str] = []
                 c_other: list[str] = []
                 c_helpers: dict[str, str] = {}
@@ -555,13 +654,15 @@ def _parse_module(source: str) -> _ParsedModule | None:
                 for m in c_body:
                     if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         mdump = _dump(m)
-                        is_fix, is_auto = _fixture_info(m)
+                        is_fix, is_auto, fix_name, dyn_name = _fixture_info(m)
                         if is_fix:
-                            c_fixtures[m.name] = mdump
-                            c_fixture_refs[m.name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                            if dyn_name:
+                                has_dynamic = True
+                            c_fixtures[fix_name] = mdump
+                            c_fixture_refs[fix_name] = _collect_refs(m, include_params=True, include_self_attrs=True)
                             if is_auto:
-                                c_autouse.add(m.name)
-                        elif m.name.startswith("test_"):
+                                c_autouse.add(fix_name)
+                        elif _is_test_name(m.name):
                             qid = f"{cname}::{m.name}"
                             tests[qid] = mdump
                             test_refs[qid] = _collect_refs(m, include_params=True, include_self_attrs=True)
@@ -569,9 +670,13 @@ def _parse_module(source: str) -> _ParsedModule | None:
                         else:
                             c_helpers[m.name] = mdump
                             c_helper_refs[m.name] = _collect_refs(m, include_params=True, include_self_attrs=True)
+                    elif isinstance(m, ast.ClassDef):
+                        nested_test_classes.add(cname)
+                        c_other.append(_dump(m))
+                        hdr_refs.update(_collect_refs(m))
                     elif isinstance(m, (ast.Assign, ast.AnnAssign)):
                         names = _assign_names(m)
-                        if names and "pytestmark" not in names:
+                        if names and "pytestmark" not in names and not any(n.startswith("test") or n.startswith("Test") for n in names):
                             mdump = _dump(m)
                             mrefs = _collect_refs(m, include_self_attrs=True)
                             for nm in names:
@@ -579,9 +684,12 @@ def _parse_module(source: str) -> _ParsedModule | None:
                                 c_helper_refs[nm] = mrefs
                         else:
                             c_other.append(_dump(m))
+                            hdr_refs.update(_collect_refs(m))
                     else:
                         c_other.append(_dump(m))
+                        hdr_refs.update(_collect_refs(m))
                 class_tests[cname] = tuple(c_tests)
+                class_header_refs[cname] = frozenset(hdr_refs)
                 class_other[cname] = tuple(c_other)
                 class_helpers[cname] = c_helpers
                 class_helper_refs[cname] = c_helper_refs
@@ -589,6 +697,8 @@ def _parse_module(source: str) -> _ParsedModule | None:
                 class_fixture_refs[cname] = c_fixture_refs
                 class_autouse[cname] = frozenset(c_autouse)
             else:
+                if _class_has_test_or_nested(stmt) or any("TestCase" in b for b in cbases):
+                    risky_classes.add(stmt.name)
                 helpers[stmt.name] = _dump(stmt)
                 helper_refs[stmt.name] = _collect_refs(stmt)
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
@@ -597,6 +707,8 @@ def _parse_module(source: str) -> _ParsedModule | None:
                 dumped = _dump(stmt)
                 refs = _collect_refs(stmt)
                 for nm in names:
+                    if nm.startswith("test") or nm.startswith("Test"):
+                        test_assigns[nm] = dumped
                     helpers[nm] = dumped
                     helper_refs[nm] = refs
             else:
@@ -634,15 +746,20 @@ def _parse_module(source: str) -> _ParsedModule | None:
         import_star=import_star,
         other_stmts=tuple(other_stmts),
         other_refs=frozenset(other_refs),
-        has_dynamic=_has_dynamic_lookup(tree),
+        has_dynamic=has_dynamic,
         class_tests=class_tests,
         class_headers=class_headers,
+        class_header_refs=class_header_refs,
+        class_bases=class_bases,
         class_other=class_other,
         class_helpers=class_helpers,
         class_helper_refs=class_helper_refs,
         class_fixtures=class_fixtures,
         class_fixture_refs=class_fixture_refs,
         class_autouse=class_autouse,
+        nested_test_classes=frozenset(nested_test_classes),
+        risky_classes=frozenset(risky_classes),
+        test_assigns=test_assigns,
         module_import_stars=tuple(module_import_stars),
         imported_names_from={k: frozenset(v) for k, v in imported_names_from.items()},
     )
@@ -676,20 +793,40 @@ def _tests_using_names(mod: _ParsedModule, target_names: set[str]) -> set[str]:
     """Return all tests in ``mod`` that transitively use any name in ``target_names``."""
     if not target_names:
         return set()
-    # Expand across module-level helpers and fixtures first.
     mod_deps: dict[str, frozenset[str]] = {**mod.helper_refs, **mod.fixture_refs}
     expanded = _reverse_closure(target_names, mod_deps)
+    if (expanded & mod.autouse_fixtures) or (expanded & mod.other_refs):
+        return set(mod.tests)
     selected: set[str] = set()
-    for qid, refs in mod.test_refs.items():
-        if "::" in qid:
-            cname = qid.split("::", 1)[0]
-            c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
-            c_expanded = _reverse_closure(expanded, c_deps)
-            if refs & c_expanded:
+    for cname, c_tests in mod.class_tests.items():
+        c_deps = {**mod.class_helper_refs.get(cname, {}), **mod.class_fixture_refs.get(cname, {})}
+        c_expanded = _reverse_closure(expanded, c_deps)
+        if (expanded & mod.class_header_refs.get(cname, frozenset())) or (c_expanded & mod.class_autouse.get(cname, frozenset())):
+            selected.update(c_tests)
+            continue
+        for qid in c_tests:
+            if mod.test_refs.get(qid, frozenset()) & c_expanded:
                 selected.add(qid)
-        elif refs & expanded:
+    for qid, refs in mod.test_refs.items():
+        if "::" not in qid and (refs & expanded):
             selected.add(qid)
     return selected
+
+
+def _class_changed(old_mod: _ParsedModule, new_mod: _ParsedModule, cname: str) -> bool:
+    if cname not in old_mod.class_tests or cname not in new_mod.class_tests:
+        return True
+    if new_mod.class_headers.get(cname) != old_mod.class_headers.get(cname):
+        return True
+    if new_mod.class_other.get(cname) != old_mod.class_other.get(cname):
+        return True
+    if _changed_dict_keys(old_mod.class_helpers.get(cname, {}), new_mod.class_helpers.get(cname, {})):
+        return True
+    if _changed_dict_keys(old_mod.class_fixtures.get(cname, {}), new_mod.class_fixtures.get(cname, {})):
+        return True
+    old_t = {q: old_mod.tests[q] for q in old_mod.class_tests[cname] if q in old_mod.tests}
+    new_t = {q: new_mod.tests[q] for q in new_mod.class_tests[cname] if q in new_mod.tests}
+    return bool(_changed_dict_keys(old_t, new_t))
 
 
 def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set[str]]:
@@ -706,9 +843,9 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
     if old_mod is None:
         return True, set(new_mod.tests), set(new_mod.helpers) | set(new_mod.fixtures)
 
-    if new_mod.other_stmts != old_mod.other_stmts:
+    if new_mod.other_stmts != old_mod.other_stmts or new_mod.import_star != old_mod.import_star:
         return True, set(new_mod.tests), set()
-    if new_mod.import_star != old_mod.import_star:
+    if _changed_dict_keys(old_mod.test_assigns, new_mod.test_assigns):
         return True, set(new_mod.tests), set()
 
     changed_helpers = _changed_dict_keys(old_mod.helpers, new_mod.helpers)
@@ -717,17 +854,21 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
     changed_hooks = _changed_dict_keys(old_mod.hooks, new_mod.hooks)
     changed_module_names = changed_helpers | changed_fixtures | changed_imports
 
-    # Hooks or autouse fixtures affect everything in scope.
+    # Imported tests/Test classes, hooks, or risky non-Test classes (TestCase subclasses, mixins, nested test classes).
+    if any(n.startswith("test") or n.startswith("Test") for n in changed_imports):
+        return True, set(new_mod.tests), changed_module_names
     if changed_hooks:
         return True, set(new_mod.tests), changed_module_names
-    all_autouse = old_mod.autouse_fixtures | new_mod.autouse_fixtures
-    if changed_fixtures & all_autouse:
+    if changed_helpers & (old_mod.risky_classes | new_mod.risky_classes):
         return True, set(new_mod.tests), changed_module_names
 
     expanded_names = _reverse_closure(
         changed_module_names,
         {**new_mod.helper_refs, **new_mod.fixture_refs, **old_mod.helper_refs, **old_mod.fixture_refs},
     )
+    all_autouse = old_mod.autouse_fixtures | new_mod.autouse_fixtures
+    if expanded_names & all_autouse:
+        return True, set(new_mod.tests), expanded_names
     if expanded_names & set(new_mod.hook_refs):
         return True, set(new_mod.tests), expanded_names
     if any(new_mod.hook_refs[h] & expanded_names for h in new_mod.hook_refs):
@@ -737,7 +878,11 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
     if expanded_names and (new_mod.has_dynamic or old_mod.has_dynamic):
         return True, set(new_mod.tests), expanded_names
 
-    # Any changed import that is referenced nowhere in tests/helpers/fixtures may have side effects.
+    all_base_names = set().union(*old_mod.class_bases.values(), *new_mod.class_bases.values()) if (old_mod.class_bases or new_mod.class_bases) else set()
+    if expanded_names & all_base_names:
+        return True, set(new_mod.tests), expanded_names
+
+    # Any changed import referenced nowhere in tests/helpers/fixtures may have side effects.
     if changed_imports:
         all_refs = set(new_mod.other_refs)
         for rs in (
@@ -745,6 +890,7 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
             new_mod.helper_refs.values(),
             new_mod.fixture_refs.values(),
             new_mod.hook_refs.values(),
+            new_mod.class_header_refs.values(),
         ):
             for r in rs:
                 all_refs.update(r)
@@ -758,13 +904,16 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
             if imp_name in new_mod.imports and imp_name not in all_refs:
                 return True, set(new_mod.tests), expanded_names
 
-    # Directly added or modified tests (including renamed or moved across classes).
+    # Directly added or modified tests, and tests referencing changed module-level names.
     selected: set[str] = {qid for qid, dump in new_mod.tests.items() if old_mod.tests.get(qid) != dump}
-    # Tests referencing changed module-level helpers/fixtures/imports.
     selected.update(_tests_using_names(new_mod, expanded_names))
 
     # Class-level diffs for Test* classes.
+    all_nested = old_mod.nested_test_classes | new_mod.nested_test_classes
     for cname, c_tests in new_mod.class_tests.items():
+        if _class_changed(old_mod, new_mod, cname):
+            if cname in all_nested or cname in all_base_names:
+                return True, set(new_mod.tests), expanded_names
         if cname not in old_mod.class_tests:
             selected.update(c_tests)
             continue
@@ -774,12 +923,11 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
         if new_mod.class_other.get(cname) != old_mod.class_other.get(cname):
             selected.update(c_tests)
             continue
-        c_ch_helpers = _changed_dict_keys(old_mod.class_helpers.get(cname, {}), new_mod.class_helpers.get(cname, {}))
-        c_ch_fixtures = _changed_dict_keys(old_mod.class_fixtures.get(cname, {}), new_mod.class_fixtures.get(cname, {}))
-        c_autouse = old_mod.class_autouse.get(cname, frozenset()) | new_mod.class_autouse.get(cname, frozenset())
-        if c_ch_fixtures & c_autouse:
+        if expanded_names & new_mod.class_header_refs.get(cname, frozenset()):
             selected.update(c_tests)
             continue
+        c_ch_helpers = _changed_dict_keys(old_mod.class_helpers.get(cname, {}), new_mod.class_helpers.get(cname, {}))
+        c_ch_fixtures = _changed_dict_keys(old_mod.class_fixtures.get(cname, {}), new_mod.class_fixtures.get(cname, {}))
         c_changed = c_ch_helpers | c_ch_fixtures
         if c_changed:
             c_deps = {
@@ -789,6 +937,10 @@ def _diff_module(old_src: str | None, new_src: str) -> tuple[bool, set[str], set
                 **old_mod.class_fixture_refs.get(cname, {}),
             }
             c_expanded = _reverse_closure(c_changed, c_deps)
+            c_autouse = old_mod.class_autouse.get(cname, frozenset()) | new_mod.class_autouse.get(cname, frozenset())
+            if c_expanded & c_autouse:
+                selected.update(c_tests)
+                continue
             for qid in c_tests:
                 if new_mod.test_refs.get(qid, frozenset()) & c_expanded:
                     selected.add(qid)
@@ -808,6 +960,23 @@ def _git_verify_base(base: str, root: Path) -> None:
         raise ValueError(f"base ref {base!r} is not a valid commit in {root}")
 
 
+def _resolve_flaky_base(base: str | None, root: Path, *, require_origin_main: bool) -> tuple[str, str]:
+    if base:
+        return base, ""
+    if require_origin_main:
+        run = subprocess.run(
+            ["git", "merge-base", "HEAD", "origin/main"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if run.returncode != 0 or not run.stdout.strip():
+            raise ValueError("origin/main not found; refusing to compare against HEAD")
+        return run.stdout.strip(), ""
+    return impacted.resolve_base(base, root)
+
+
 def _git_show_optional(base: str, rel: str, root: Path) -> str | None:
     run = subprocess.run(
         ["git", "show", "--no-ext-diff", f"{base}:{rel}"],
@@ -821,6 +990,57 @@ def _git_show_optional(base: str, rel: str, root: Path) -> str | None:
     return None
 
 
+@contextmanager
+def _base_worktree(ref: str, root: Path) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="flaky-base-") as tmp:
+        wt = (Path(tmp) / "wt").resolve()
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", "--quiet", str(wt), ref],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add.returncode != 0:
+            raise RuntimeError(f"git worktree add failed for {ref}: {add.stderr.strip()}")
+        try:
+            yield wt
+        finally:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt)],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            )
+
+
+def find_uncollected_test_files(paths: Sequence[str], root: Path = ROOT) -> list[str]:
+    """Return existing ``test_*.py`` / ``*_test.py`` paths outside pytest's collected folders."""
+    roots = [PurePosixPath(r) for r in impacted.collected_roots(root)]
+    bad: list[str] = []
+    for rel in paths:
+        p = PurePosixPath(rel)
+        if not (p.name.endswith(".py") and (p.name.startswith("test_") or p.name.endswith("_test.py"))):
+            continue
+        if not (root / rel).is_file():
+            continue
+        if not any(p.is_relative_to(r) for r in roots):
+            bad.append(rel)
+    return sorted(set(bad))
+
+
+def _is_test_helper_py(rel: str, root: Path) -> bool:
+    if not rel.endswith(".py"):
+        return False
+    p = PurePosixPath(rel)
+    if "tests" in p.parts:
+        return True
+    if p.parts and p.parts[0] == "evals" and len(p.parts) >= 2:
+        roots = set(impacted.collected_roots(root))
+        return f"evals/{p.parts[1]}" in roots
+    return False
+
+
 def _file_in_conftest_scope(test_rel: str, conftest_rel: str) -> bool:
     folder = PurePosixPath(conftest_rel).parent
     if folder == PurePosixPath("."):
@@ -832,7 +1052,6 @@ def _select_cross_file_importers(
     changed_rel: str,
     changed_names: set[str],
     all_tests: Sequence[str],
-    root: Path,
     parsed_cache: dict[str, _ParsedModule | None],
 ) -> tuple[set[str], dict[str, set[str]]]:
     """Find other test files that import changed helper names from ``changed_rel``."""
@@ -858,22 +1077,44 @@ def _select_cross_file_importers(
             if src_mod.split(".")[-1] == stem:
                 hit_names.update(names & changed_names)
         if hit_names:
-            if mod.has_dynamic:
+            if mod.has_dynamic or any(n.startswith("test") or n.startswith("Test") for n in hit_names):
                 whole.add(tref)
             else:
                 by_file[tref].update(_tests_using_names(mod, hit_names))
     return whole, by_file
 
 
+def _collect_ids_by_file(files: Sequence[str], root: Path) -> tuple[bool, dict[str, set[str]]]:
+    """Collect pytest nodeids grouped by file. Returns ``(all_ok, file -> set[nodeid])``."""
+    ids_by_file: dict[str, set[str]] = {f: set() for f in files}
+    all_ok = True
+    for suite_name, suite_files in split_suites(files):
+        res = run_once("plain", suite_files, suite=suite_name, seed=0, root=root, collect_only=True)
+        if res.returncode not in (0, 5):
+            all_ok = False
+            continue
+        for nid in res.collected_nodeids:
+            fp = nodeid_file(nid)
+            if fp in ids_by_file:
+                ids_by_file[fp].add(nid)
+    return all_ok, ids_by_file
+
+
 def select_changed_tests(
     *,
     base: str | None = None,
     root: Path = ROOT,
+    require_origin_main: bool = False,
 ) -> tuple[list[str], str]:
     """Select exact node-id selectors for new or changed tests against ``base``."""
-    ref, note = impacted.resolve_base(base, root)
+    ref, note = _resolve_flaky_base(base, root, require_origin_main=require_origin_main)
     _git_verify_base(ref, root)
     changed = impacted.changed_files(ref, root)
+    uncollected = find_uncollected_test_files(changed, root)
+    if uncollected:
+        roots = ", ".join(impacted.collected_roots(root))
+        raise ValueError(f"test file(s) outside collected pytest folders ({roots}): {', '.join(uncollected)}")
+
     all_tests = impacted.discover_tests(root)
     all_test_set = set(all_tests)
 
@@ -883,6 +1124,8 @@ def select_changed_tests(
     whole_files: set[str] = set()
     selected_by_file: dict[str, set[str]] = defaultdict(set)
     changed_test_exports: list[tuple[str, set[str]]] = []
+    modified_for_collect: list[str] = []
+    graph_changed: list[str] = []
     parsed_cache: dict[str, _ParsedModule | None] = {}
 
     def get_parsed(rel: str) -> _ParsedModule | None:
@@ -923,19 +1166,50 @@ def select_changed_tests(
             is_whole, test_qids, changed_names = _diff_module(old_src, new_src)
             if is_whole:
                 whole_files.add(rel)
-            elif test_qids:
-                selected_by_file[rel].update(test_qids)
+            else:
+                if test_qids:
+                    selected_by_file[rel].update(test_qids)
+                modified_for_collect.append(rel)
             if changed_names:
                 changed_test_exports.append((rel, changed_names))
+            continue
+
+        if not rel.endswith(".py") or _is_test_helper_py(rel, root):
+            graph_changed.append(rel)
+
+    if graph_changed:
+        imp_plan = impacted.plan(graph_changed, root=root, budget=1e12, base=ref)
+        for t, _d, _s in imp_plan.impacted:
+            whole_files.add(t)
 
     if changed_test_exports:
         for t in all_tests:
             get_parsed(t)
         for src_rel, changed_names in changed_test_exports:
-            w, by_f = _select_cross_file_importers(src_rel, changed_names, all_tests, root, parsed_cache)
+            w, by_f = _select_cross_file_importers(src_rel, changed_names, all_tests, parsed_cache)
             whole_files.update(w)
             for tf, qids in by_f.items():
                 selected_by_file[tf].update(qids)
+
+    # Compare pytest's own collected nodeids at base vs head for modified files not already whole-file.
+    to_diff_collect = [f for f in modified_for_collect if f not in whole_files]
+    if to_diff_collect:
+        head_ok, head_ids = _collect_ids_by_file(to_diff_collect, root)
+        if not head_ok:
+            whole_files.update(to_diff_collect)
+        else:
+            with _base_worktree(ref, root) as base_wt:
+                base_ok, base_ids = _collect_ids_by_file(to_diff_collect, base_wt)
+            for rel in to_diff_collect:
+                if not base_ok:
+                    whole_files.add(rel)
+                    continue
+                new_ids = head_ids.get(rel, set()) - base_ids.get(rel, set())
+                existing_bases = {q.split("[", 1)[0] for q in selected_by_file[rel]}
+                for nid in sorted(new_ids):
+                    tail = nid.split("::", 1)[1] if "::" in nid else nid
+                    if tail.split("[", 1)[0] not in existing_bases:
+                        selected_by_file[rel].add(tail)
 
     selectors: set[str] = set(whole_files)
     for rel, qids in selected_by_file.items():
@@ -951,6 +1225,7 @@ def select_targets(
     *,
     base: str | None = None,
     root: Path = ROOT,
+    require_origin_main: bool = False,
 ) -> tuple[list[str], str]:
     """Return sorted target selectors (explicit files/nodeids or changed tests vs base)."""
     if explicit_targets:
@@ -959,7 +1234,7 @@ def select_targets(
         if missing:
             raise FileNotFoundError(f"test target(s) not found: {', '.join(missing)}")
         return targets, "explicit targets"
-    return select_changed_tests(base=base, root=root)
+    return select_changed_tests(base=base, root=root, require_origin_main=require_origin_main)
 
 
 def choose_companions(
@@ -1139,11 +1414,13 @@ def run_once(
         failed: tuple[str, ...] = ()
         outcomes: dict[str, str] = {}
         collected_nodeids: tuple[str, ...] = ()
+        marker_skipped: dict[str, str] = {}
         if out_file.is_file():
             data = json.loads(out_file.read_text(encoding="utf-8"))
             failed = tuple(data.get("failed", ()))
             outcomes = {str(k): str(v) for k, v in data.get("outcomes", {}).items()}
             collected_nodeids = tuple(str(x) for x in data.get("collected_nodeids", ()))
+            marker_skipped = {str(k): str(v) for k, v in data.get("marker_skipped", {}).items()}
 
     return RunResult(
         suite=suite,
@@ -1161,6 +1438,7 @@ def run_once(
         hashseed=hashseed,
         busy_procs=busy_procs if kind == "busy" else 0,
         collected_nodeids=collected_nodeids,
+        marker_skipped=marker_skipped,
     )
 
 
@@ -1169,25 +1447,139 @@ def _tail_lines(text: str, limit: int = 30) -> str:
     return "\n".join(lines[-limit:]) if len(lines) > limit else text
 
 
+def _build_shards(
+    expected_nodeids: Sequence[str],
+    total_rounds: int,
+    outer_seed: int,
+    timings: Mapping[str, float],
+    total_by_file: Mapping[str, int],
+    *,
+    parts: int | None,
+    target_seconds: float | None,
+) -> list[dict[str, Any]]:
+    """Pack ``(nodeid, round)`` units into balanced shards sized from ``timings``.
+
+    Same-file tests stay grouped within a round whenever the file's estimated round fits
+    inside ``target_seconds`` so ``kind=order`` still shuffles intra-file order.
+    """
+    if not expected_nodeids or total_rounds <= 0:
+        n_empty = max(1, parts or 1)
+        return [{"id": f"{i}/{n_empty}", "est_seconds": 0.0, "batches": []} for i in range(1, n_empty + 1)]
+
+    by_suite_file: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for nid in sorted(set(expected_nodeids)):
+        fp = nodeid_file(nid)
+        suite = "core" if fp.startswith("core-py/") else "root"
+        by_suite_file[(suite, fp)].append(nid)
+
+    test_sec: dict[str, float] = {}
+    for (_suite, fp), nids in by_suite_file.items():
+        if fp in timings:
+            denom = max(1, total_by_file.get(fp, len(nids)))
+            per = max(0.05, float(timings[fp]) / denom)
+        else:
+            per = DEFAULT_TEST_SECONDS
+        for nid in nids:
+            test_sec[nid] = per
+
+    batches: list[dict[str, Any]] = []
+    for run_idx in range(total_rounds):
+        kind = RUN_CYCLE[run_idx % len(RUN_CYCLE)]
+        mult = KIND_MULTIPLIER.get(kind, 1.0)
+        run_seed = outer_seed + run_idx * 97
+        for (suite, _fp), nids in sorted(by_suite_file.items()):
+            unit_est = INVOCATION_OVERHEAD_S + sum(test_sec[n] for n in nids) * mult
+            if target_seconds is None or target_seconds <= 0 or unit_est <= target_seconds or len(nids) == 1:
+                batches.append({
+                    "round": run_idx,
+                    "kind": kind,
+                    "suite": suite,
+                    "seed": run_seed,
+                    "nodeids": list(nids),
+                    "est_seconds": round(unit_est, 3),
+                })
+            else:
+                chunks: list[tuple[float, list[str]]] = []
+                for nid in sorted(nids, key=lambda n: (-test_sec[n], n)):
+                    cost = test_sec[nid] * mult
+                    placed = False
+                    for idx, (load, items) in enumerate(chunks):
+                        if load + cost <= target_seconds:
+                            items.append(nid)
+                            chunks[idx] = (load + cost, items)
+                            placed = True
+                            break
+                    if not placed:
+                        chunks.append((INVOCATION_OVERHEAD_S + cost, [nid]))
+                for load, items in chunks:
+                    items.sort()
+                    batches.append({
+                        "round": run_idx,
+                        "kind": kind,
+                        "suite": suite,
+                        "seed": run_seed,
+                        "nodeids": items,
+                        "est_seconds": round(load, 3),
+                    })
+
+    if parts == 1 and (target_seconds is None or target_seconds <= 0):
+        ordered = sorted(batches, key=lambda b: (b["round"], b["suite"], b["nodeids"][0]))
+        return [{"id": "1/1", "est_seconds": round(sum(b["est_seconds"] for b in ordered), 3), "batches": ordered}]
+
+    sorted_batches = sorted(batches, key=lambda b: (-b["est_seconds"], b["round"], b["suite"], b["nodeids"][0]))
+    total_est = sum(b["est_seconds"] for b in sorted_batches)
+    if target_seconds is not None and target_seconds > 0:
+        n_shards = max(1, parts or 1, math.ceil(total_est / target_seconds))
+        while True:
+            bins: list[tuple[float, list[dict[str, Any]]]] = [(0.0, []) for _ in range(n_shards)]
+            for b in sorted_batches:
+                idx = min(range(n_shards), key=lambda i: (bins[i][0], i))
+                load, items = bins[idx]
+                items.append(b)
+                bins[idx] = (load + b["est_seconds"], items)
+            heaviest = max(load for load, _ in bins)
+            if heaviest <= target_seconds or n_shards >= len(sorted_batches):
+                break
+            n_shards += 1
+    else:
+        n_shards = max(1, parts or 1)
+        bins = [(0.0, []) for _ in range(n_shards)]
+        for b in sorted_batches:
+            idx = min(range(n_shards), key=lambda i: (bins[i][0], i))
+            load, items = bins[idx]
+            items.append(b)
+            bins[idx] = (load + b["est_seconds"], items)
+
+    shards: list[dict[str, Any]] = []
+    for i, (load, items) in enumerate(bins, 1):
+        items.sort(key=lambda b: (b["round"], b["suite"], b["nodeids"][0]))
+        shards.append({"id": f"{i}/{n_shards}", "est_seconds": round(load, 3), "batches": items})
+    return shards
+
+
 def build_plan(
     targets: Sequence[str],
     *,
     root: Path = ROOT,
-    parts: int = 1,
+    parts: int | None = None,
+    target_seconds: float | None = None,
     min_rounds: int = DEFAULT_MIN_ROUNDS,
     max_runs: int | None = None,
     base_seed: int | None = None,
     exceptions_path: Path = EXCEPTIONS_PATH,
+    timings_map: Mapping[str, float] | None = None,
     note: str = "",
+    bootstrap: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Expand ``targets`` via pytest collection, apply explicit exceptions, and return ``(plan, errors)``."""
-    if parts < 1:
+    """Expand ``targets`` via pytest collection, apply explicit exceptions, and shard ``(test x round)``."""
+    if parts is not None and parts < 1:
         raise ValueError(f"parts must be >= 1, got {parts}")
     if min_rounds < 1:
         raise ValueError(f"min_rounds must be >= 1, got {min_rounds}")
     total_rounds = min_rounds if max_runs is None else max_runs
     outer_seed = random.SystemRandom().randint(1, 2**31 - 1) if base_seed is None else base_seed
     exceptions = load_exceptions(exceptions_path)
+    timings = impacted.load_seconds(root) if timings_map is None else timings_map
 
     exempt: list[dict[str, str]] = []
     active_selectors: list[str] = []
@@ -1200,38 +1592,53 @@ def build_plan(
 
     errors: list[str] = []
     expected_nodeids: list[str] = []
+    total_by_file: dict[str, int] = defaultdict(int)
     suites = split_suites(active_selectors)
     for suite_name, suite_targets in suites:
-        res = run_once("plain", suite_targets, suite=suite_name, seed=outer_seed, root=root, collect_only=True)
+        unique_files = sorted({nodeid_file(t) for t in suite_targets})
+        res = run_once("plain", unique_files, suite=suite_name, seed=outer_seed, root=root, collect_only=True)
         if res.returncode == 5 or (res.returncode == 0 and not res.collected_nodeids):
             errors.append(f"nothing collected for suite {suite_name}: {', '.join(suite_targets)}")
             continue
         if res.returncode != 0:
             errors.append(f"collection failed for suite {suite_name} (exit {res.returncode}): {_tail_lines(res.output, 15)}")
             continue
+        for nid in res.collected_nodeids:
+            total_by_file[nodeid_file(nid)] += 1
         for sel in suite_targets:
             matched = [nid for nid in res.collected_nodeids if selector_matches_nodeid(sel, nid)]
             if not matched:
                 errors.append(f"selector collected 0 tests: {sel}")
-        for nid in res.collected_nodeids:
-            exc = match_exception(nid, exceptions)
-            if exc is not None:
-                exempt.append({"target": nid, "pattern": exc.pattern, "reason": exc.reason})
-            else:
-                expected_nodeids.append(nid)
+                continue
+            for nid in matched:
+                exc = match_exception(nid, exceptions)
+                if exc is not None:
+                    exempt.append({"target": nid, "pattern": exc.pattern, "reason": exc.reason})
+                else:
+                    expected_nodeids.append(nid)
 
     expected_nodeids = sorted(set(expected_nodeids))
-    # Active selectors that still have at least one non-exempt concrete test.
     run_selectors = sorted({s for s in active_selectors if any(selector_matches_nodeid(s, nid) for nid in expected_nodeids)})
+    shards = _build_shards(
+        expected_nodeids,
+        total_rounds,
+        outer_seed,
+        timings,
+        total_by_file,
+        parts=parts,
+        target_seconds=target_seconds,
+    )
     plan: dict[str, Any] = {
         "note": note,
-        "parts": parts,
+        "bootstrap": bootstrap,
+        "parts": len(shards),
         "min_rounds": min_rounds,
         "total_rounds": total_rounds,
         "required_kinds": list(REQUIRED_KINDS),
         "seed": outer_seed,
         "selectors": run_selectors,
         "expected_nodeids": expected_nodeids,
+        "shards": shards,
         "exempt": exempt,
         "errors": errors,
     }
@@ -1248,25 +1655,33 @@ def _print_exemptions(exempt: Sequence[Mapping[str, str]]) -> None:
         print(f"flaky: exempt {key[0]} — {key[1]}")
 
 
-def verify_reports(
+def _print_marker_skips(marker_skips: Sequence[Mapping[str, Any]]) -> None:
+    for item in marker_skips:
+        print(f"flaky: not proven (skipped/xfail by marker): {item['target']} — {item['reason']}")
+
+
+def classify_results(
     plan: Mapping[str, Any],
     reports: Sequence[Mapping[str, Any]],
-    expected_parts: int,
-) -> list[str]:
-    """Verify every part succeeded and every non-exempt selected test passed required rounds and kinds."""
+    expected_parts: int | None = None,
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Verify shards and classify tests into ``(errors, proven_ids, marker_skipped_entries)``."""
     errors: list[str] = list(plan.get("errors", ()))
-    if expected_parts < 1:
-        return [*errors, f"expected_parts must be >= 1, got {expected_parts}"]
+    shards = list(plan.get("shards", ()))
+    n_parts = int(plan.get("parts", len(shards) or 1)) if expected_parts is None else expected_parts
+    if n_parts < 1:
+        return [*errors, f"expected_parts must be >= 1, got {n_parts}"], [], []
     min_rounds = int(plan.get("min_rounds", DEFAULT_MIN_ROUNDS))
     required_kinds = list(plan.get("required_kinds", REQUIRED_KINDS))
     expected_nodeids = list(plan.get("expected_nodeids", ()))
     total_rounds = int(plan.get("total_rounds", min_rounds))
 
-    expected_labels = {f"{i}/{expected_parts}" for i in range(1, expected_parts + 1)}
+    expected_labels = {f"{i}/{n_parts}" for i in range(1, n_parts + 1)}
     seen_labels: set[str] = set()
-    seen_rounds: dict[int, str] = {}
+    seen_pairs: dict[tuple[str, int], str] = {}
     passed_counts: dict[str, dict[str, int]] = {nid: defaultdict(int) for nid in expected_nodeids}
     outcome_seen: dict[str, set[str]] = {nid: set() for nid in expected_nodeids}
+    marker_skipped: dict[str, str] = {}
 
     for rep in reports:
         label = rep.get("part")
@@ -1280,11 +1695,17 @@ def verify_reports(
         if rep.get("exitstatus") != 0:
             err_detail = rep.get("error") or f"exitstatus={rep.get('exitstatus')!r}"
             errors.append(f"part {label} failed: {err_detail}")
-        for r_idx in rep.get("rounds", ()):
-            if r_idx in seen_rounds:
-                errors.append(f"round {r_idx} ran in both part {seen_rounds[r_idx]} and part {label}")
-            else:
-                seen_rounds[r_idx] = label
+        executed = rep.get("executed", {})
+        if isinstance(executed, dict):
+            for nid, rounds in executed.items():
+                if not isinstance(rounds, list):
+                    continue
+                for r_idx in rounds:
+                    pair = (str(nid), int(r_idx))
+                    if pair in seen_pairs:
+                        errors.append(f"duplicate execution for {pair[0]} round {pair[1] + 1} in {seen_pairs[pair]} and {label}")
+                    else:
+                        seen_pairs[pair] = label
         by_test = rep.get("passed", {})
         if isinstance(by_test, dict):
             for nid, kind_map in by_test.items():
@@ -1296,33 +1717,57 @@ def verify_reports(
             for nid, states in by_outcome.items():
                 if nid in outcome_seen and isinstance(states, list):
                     outcome_seen[nid].update(str(s) for s in states)
+        by_marker = rep.get("marker_skipped", {})
+        if isinstance(by_marker, dict):
+            for nid, reason in by_marker.items():
+                marker_skipped.setdefault(str(nid), str(reason))
 
     missing_parts = sorted(expected_labels - seen_labels)
     if missing_parts:
         errors.append(f"missing part report(s): {', '.join(missing_parts)}")
 
     if not expected_nodeids:
-        return errors
+        return errors, [], []
 
-    missing_rounds = [i for i in range(total_rounds) if i not in seen_rounds]
-    if missing_rounds:
-        preview = ", ".join(str(i + 1) for i in missing_rounds[:10])
-        suffix = f" (+{len(missing_rounds) - 10} more)" if len(missing_rounds) > 10 else ""
-        errors.append(f"incomplete run: {len(seen_rounds)}/{total_rounds} round(s) completed; missing round(s) {preview}{suffix}")
+    expected_pairs = {(nid, r_idx) for nid in expected_nodeids for r_idx in range(total_rounds)}
+    missing_pairs = sorted(expected_pairs - set(seen_pairs))
+    if missing_pairs:
+        preview = ", ".join(f"{n} (r{r + 1})" for n, r in missing_pairs[:6])
+        suffix = f" (+{len(missing_pairs) - 6} more)" if len(missing_pairs) > 6 else ""
+        errors.append(f"incomplete run: {len(seen_pairs)}/{len(expected_pairs)} test-round(s) completed; missing {preview}{suffix}")
 
+    proven: list[str] = []
+    skipped_by_marker: list[dict[str, Any]] = []
     for nid in expected_nodeids:
         kmap = passed_counts[nid]
         total_passed = sum(kmap.values())
         missing_kinds = [k for k in required_kinds if kmap.get(k, 0) < 1]
-        if total_passed < min_rounds or missing_kinds:
-            states = sorted(outcome_seen[nid])
-            detail = f"{total_passed}/{min_rounds} passing round(s)"
-            if missing_kinds:
-                detail += f"; missing kind(s): {', '.join(missing_kinds)}"
-            if total_passed == 0 and states:
-                detail += f"; observed outcomes: {', '.join(states)}"
-            errors.append(f"test not proven steady: {nid} ({detail})")
+        states = sorted(outcome_seen[nid])
+        if total_passed >= min_rounds and not missing_kinds:
+            proven.append(nid)
+            continue
+        reason = marker_skipped.get(nid)
+        non_pass = set(states) - {"passed", "xpassed"}
+        if reason and "failed" not in states and non_pass and non_pass <= {"skipped", "xfailed"}:
+            skipped_by_marker.append({"target": nid, "reason": reason, "outcomes": states})
+            continue
+        detail = f"{total_passed}/{min_rounds} passing round(s)"
+        if missing_kinds:
+            detail += f"; missing kind(s): {', '.join(missing_kinds)}"
+        if total_passed == 0 and states:
+            detail += f"; observed outcomes: {', '.join(states)}"
+        errors.append(f"test not proven steady: {nid} ({detail})")
 
+    return errors, proven, skipped_by_marker
+
+
+def verify_reports(
+    plan: Mapping[str, Any],
+    reports: Sequence[Mapping[str, Any]],
+    expected_parts: int | None = None,
+) -> list[str]:
+    """Verify every shard succeeded and every non-exempt test passed required rounds and kinds."""
+    errors, _proven, _marker = classify_results(plan, reports, expected_parts)
     return errors
 
 
@@ -1334,129 +1779,125 @@ def run_plan_part(
     budget: float = DEFAULT_BUDGET,
     busy_procs: int | None = None,
 ) -> dict[str, Any]:
-    """Execute the rounds assigned to ``part_spec`` for ``plan`` and return a JSON-serializable report."""
+    """Execute the batches assigned to ``part_spec`` for ``plan`` and return a JSON-serializable report."""
     idx, total = pytest_parts.parse_part(part_spec)
     part_label = f"{idx}/{total}"
     total_rounds = int(plan.get("total_rounds", plan.get("min_rounds", DEFAULT_MIN_ROUNDS)))
     outer_seed = int(plan.get("seed", 0))
-    selectors = list(plan.get("selectors", ()))
     expected_nodeids = list(plan.get("expected_nodeids", ()))
-    expected_set = set(expected_nodeids)
-    assigned = [i for i in range(total_rounds) if i % total == idx - 1]
+    shards = list(plan.get("shards", ()))
+    shard = next((s for s in shards if s.get("id") == part_label), None)
 
     report: dict[str, Any] = {
         "part": part_label,
         "exitstatus": 0,
-        "rounds": [],
-        "passed": {nid: {} for nid in expected_nodeids},
-        "outcomes": {nid: [] for nid in expected_nodeids},
+        "executed": {},
+        "passed": {},
+        "outcomes": {},
+        "marker_skipped": {},
         "error": "",
     }
     if plan.get("errors"):
         report["exitstatus"] = 1
         report["error"] = "; ".join(str(e) for e in plan["errors"])
         return report
-    if not expected_nodeids or not assigned:
+    if shard is None:
+        report["exitstatus"] = 1
+        report["error"] = f"shard {part_label} not found in plan (expected {plan.get('parts')})"
         return report
 
-    suites = split_suites(selectors)
+    batches = list(shard.get("batches", ()))
+    if not expected_nodeids or not batches:
+        return report
+
     all_tests = impacted.discover_tests(root)
     seconds_map = impacted.load_seconds(root)
     n_busy = default_busy_count() if busy_procs is None else busy_procs
     deadline = time.monotonic() + budget if budget > 0 else None
-    outcomes_acc: dict[str, set[str]] = {nid: set() for nid in expected_nodeids}
+    executed_acc: dict[str, list[int]] = defaultdict(list)
+    passed_acc: dict[str, dict[str, int]] = defaultdict(dict)
+    outcomes_acc: dict[str, set[str]] = defaultdict(set)
+    marker_acc: dict[str, str] = {}
 
-    for run_idx in assigned:
-        kind = RUN_CYCLE[run_idx % len(RUN_CYCLE)]
+    for b_idx, batch in enumerate(batches):
         if deadline is not None and time.monotonic() >= deadline:
-            done = len(report["rounds"])
-            msg = f"stopped on {budget:g}s budget after {done}/{len(assigned)} assigned round(s) in part {part_label}"
+            msg = f"stopped on {budget:g}s budget after {b_idx}/{len(batches)} batch(es) in part {part_label}"
             print(f"flaky: FAIL ({msg})")
             report["exitstatus"] = 1
             report["error"] = msg
             break
-        run_seed = outer_seed + run_idx * 97
-        round_ok = True
-        round_outcomes: dict[str, str] = {}
+        run_idx = int(batch["round"])
+        kind = str(batch["kind"])
+        suite_name = str(batch["suite"])
+        run_seed = int(batch["seed"])
+        batch_nodeids = [str(n) for n in batch["nodeids"]]
+        remaining = (deadline - time.monotonic()) if deadline is not None else None
+        timeout = max(0.5, remaining) if remaining is not None else None
+        companions: tuple[str, ...] = ()
+        tz = ""
+        hashseed = ""
+        if kind in ("after-others", "before-others"):
+            companions = choose_companions(batch_nodeids, suite_name, all_tests, seconds_map, run_seed)
+        elif kind == "env":
+            hashseed, tz = choose_env(run_seed)
 
-        for suite_name, suite_targets in suites:
-            remaining = (deadline - time.monotonic()) if deadline is not None else None
-            if remaining is not None and remaining <= 0:
-                done = len(report["rounds"])
-                msg = f"stopped on {budget:g}s budget after {done}/{len(assigned)} assigned round(s) in part {part_label}"
-                print(f"flaky: FAIL ({msg})")
-                report["exitstatus"] = 1
-                report["error"] = msg
-                round_ok = False
-                break
-            timeout = max(0.5, remaining) if remaining is not None else None
-            companions: tuple[str, ...] = ()
-            tz = ""
-            hashseed = ""
-            if kind in ("after-others", "before-others"):
-                companions = choose_companions(suite_targets, suite_name, all_tests, seconds_map, run_seed)
-            elif kind == "env":
-                hashseed, tz = choose_env(run_seed)
-
-            res = run_once(
-                kind,
-                suite_targets,
-                suite=suite_name,
-                seed=run_seed,
-                root=root,
-                companions=companions,
-                tz=tz,
-                hashseed=hashseed,
-                busy_procs=n_busy if kind == "busy" else 0,
-                timeout=timeout,
+        res = run_once(
+            kind,
+            batch_nodeids,
+            suite=suite_name,
+            seed=run_seed,
+            root=root,
+            companions=companions,
+            tz=tz,
+            hashseed=hashseed,
+            busy_procs=n_busy if kind == "busy" else 0,
+            timeout=timeout,
+        )
+        if res.timed_out:
+            msg = (
+                f"stopped on {budget:g}s budget after {b_idx}/{len(batches)} batch(es) "
+                f"(run {run_idx + 1} {kind} timed out; outer seed={outer_seed})"
             )
-            if res.timed_out:
-                done = len(report["rounds"])
-                msg = (
-                    f"stopped on {budget:g}s budget after {done}/{len(assigned)} assigned round(s) "
-                    f"(run {run_idx + 1} {kind} timed out; outer seed={outer_seed})"
-                )
-                print(f"flaky: FAIL ({msg})")
-                report["exitstatus"] = 1
-                report["error"] = msg
-                round_ok = False
-                break
-            if res.returncode != 0:
-                if run_idx == 0 and kind == "plain":
-                    header = f"flaky: FAILING TEST (failed on first plain run, not flaky; suite={suite_name}, seed={run_seed})"
-                else:
-                    header = f"flaky: FLAKY TEST (run {run_idx + 1}, kind={kind}, suite={suite_name}, seed={run_seed})"
-                print(header)
-                if res.failed:
-                    for nid in res.failed:
-                        print(f"  failed: {nid}")
-                else:
-                    print("  failed: (pytest exited non-zero without a recorded failing nodeid)")
-                print(f"repro: {format_repro(res)}")
-                if res.output:
-                    print(_tail_lines(res.output))
-                report["exitstatus"] = 1
-                report["error"] = f"{header}"
-                round_ok = False
-                break
-            print(
-                f"flaky: ok run {run_idx + 1}/{total_rounds} [{suite_name}] kind={kind} seed={run_seed} ({res.duration:.2f}s)",
-                flush=True,
-            )
-            for nid, outcome in res.outcomes.items():
-                if nid in expected_set:
-                    round_outcomes[nid] = outcome
-
-        if not round_ok:
+            print(f"flaky: FAIL ({msg})")
+            report["exitstatus"] = 1
+            report["error"] = msg
             break
-        report["rounds"].append(run_idx)
-        for nid, outcome in round_outcomes.items():
-            outcomes_acc[nid].add(outcome)
-            if outcome == "passed":
-                kmap = report["passed"][nid]
-                kmap[kind] = kmap.get(kind, 0) + 1
+        if res.returncode != 0:
+            if run_idx == 0 and kind == "plain":
+                header = f"flaky: FAILING TEST (failed on first plain run, not flaky; suite={suite_name}, seed={run_seed})"
+            else:
+                header = f"flaky: FLAKY TEST (run {run_idx + 1}, kind={kind}, suite={suite_name}, seed={run_seed})"
+            print(header)
+            if res.failed:
+                for nid in res.failed:
+                    print(f"  failed: {nid}")
+            else:
+                print("  failed: (pytest exited non-zero without a recorded failing nodeid)")
+            print(f"repro: {format_repro(res)}")
+            if res.output:
+                print(_tail_lines(res.output))
+            report["exitstatus"] = 1
+            report["error"] = header
+            break
+        print(
+            f"flaky: ok [{part_label}] run {run_idx + 1}/{total_rounds} [{suite_name}] kind={kind} "
+            f"n={len(batch_nodeids)} seed={run_seed} ({res.duration:.2f}s)",
+            flush=True,
+        )
+        for nid in batch_nodeids:
+            executed_acc[nid].append(run_idx)
+            outcome = res.outcomes.get(nid)
+            if outcome is not None:
+                outcomes_acc[nid].add(outcome)
+                if outcome == "passed":
+                    passed_acc[nid][kind] = passed_acc[nid].get(kind, 0) + 1
+            if nid in res.marker_skipped:
+                marker_acc.setdefault(nid, res.marker_skipped[nid])
 
-    report["outcomes"] = {nid: sorted(states) for nid, states in outcomes_acc.items()}
+    report["executed"] = {nid: sorted(rs) for nid, rs in sorted(executed_acc.items())}
+    report["passed"] = {nid: dict(sorted(km.items())) for nid, km in sorted(passed_acc.items())}
+    report["outcomes"] = {nid: sorted(st) for nid, st in sorted(outcomes_acc.items())}
+    report["marker_skipped"] = dict(sorted(marker_acc.items()))
     return report
 
 
@@ -1479,6 +1920,7 @@ def run_flaky(
         targets,
         root=root,
         parts=1,
+        target_seconds=None,
         min_rounds=min_rounds,
         max_runs=max_runs,
         base_seed=base_seed,
@@ -1495,14 +1937,17 @@ def run_flaky(
         return 0
 
     report = run_plan_part("1/1", plan, root=root, budget=budget, busy_procs=busy_procs)
-    verify_errors = verify_reports(plan, [report], 1)
-    if verify_errors:
-        for err in verify_errors:
+    errors, proven, skipped_by_marker = classify_results(plan, [report], 1)
+    if skipped_by_marker:
+        _print_marker_skips(skipped_by_marker)
+    if errors:
+        for err in errors:
             print(f"flaky: FAIL: {err}")
         return 1
     print(
-        f"flaky: passed {len(report['rounds'])} round(s) covering every kind across "
-        f"{len(plan['expected_nodeids'])} test(s) (outer seed={plan['seed']})"
+        f"flaky: proven {len(proven)} test(s) across {plan['total_rounds']} round(s) covering every kind"
+        + (f" ({len(skipped_by_marker)} skipped/xfail by marker, not proven)" if skipped_by_marker else "")
+        + f" (outer seed={plan['seed']})"
     )
     return 0
 
@@ -1603,18 +2048,32 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
+def _write_github_output(path: Path | None, plan: Mapping[str, Any]) -> None:
+    if path is None:
+        return
+    shard_ids = [str(s["id"]) for s in plan.get("shards", ())]
+    has_work = "true" if plan.get("expected_nodeids") and not plan.get("errors") else "false"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(f"shards={json.dumps(shard_ids, separators=(',', ':'))}\n")
+        fh.write(f"parts={len(shard_ids)}\n")
+        fh.write(f"has_work={has_work}\n")
+
+
 def _main_subcommand(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="checks.flaky")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--base", default=None)
-    p_plan.add_argument("--parts", type=int, default=DEFAULT_PARTS)
+    p_plan.add_argument("--parts", type=int, default=None)
+    p_plan.add_argument("--target-seconds", type=float, default=SHARD_TARGET_SECONDS)
     p_plan.add_argument("--min-rounds", type=int, default=DEFAULT_MIN_ROUNDS)
     p_plan.add_argument("--seed", type=int, default=None)
     p_plan.add_argument("--out", type=Path, required=True)
     p_plan.add_argument("--root", type=Path, default=ROOT)
     p_plan.add_argument("--exceptions", type=Path, default=None)
+    p_plan.add_argument("--github-output", type=Path, default=None)
+    p_plan.add_argument("--bootstrap", action="store_true", help="Mark plan as first-introduction bootstrap.")
     p_plan.add_argument("--empty", action="store_true", help="Emit an empty plan (used on non-PR pushes).")
     p_plan.add_argument("targets", nargs="*")
 
@@ -1628,44 +2087,52 @@ def _main_subcommand(argv: Sequence[str]) -> int:
 
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("--plan", type=Path, required=True)
-    p_verify.add_argument("--parts", type=int, required=True)
+    p_verify.add_argument("--parts", type=int, default=None)
     p_verify.add_argument("part_files", nargs="+", type=Path)
 
     args = parser.parse_args(argv)
     if args.cmd == "plan":
         root = args.root.resolve()
-        exc_path = args.exceptions if args.exceptions is not None else root / "checks" / "flaky_exceptions.toml"
+        exc_path = args.exceptions if args.exceptions is not None else EXCEPTIONS_PATH
         if args.empty:
-            plan = {
+            shards = [{"id": "1/1", "est_seconds": 0.0, "batches": []}]
+            plan: dict[str, Any] = {
                 "note": "non-PR push (nightly-flaky runs the full suite on main)",
-                "parts": args.parts,
+                "bootstrap": False,
+                "parts": 1,
                 "min_rounds": args.min_rounds,
                 "total_rounds": args.min_rounds,
                 "required_kinds": list(REQUIRED_KINDS),
                 "seed": 0,
                 "selectors": [],
                 "expected_nodeids": [],
+                "shards": shards,
                 "exempt": [],
                 "errors": [],
             }
             _write_json(args.out, plan)
+            _write_github_output(args.github_output, plan)
             print(f"flaky plan: empty ({plan['note']})")
             return 0
         try:
-            targets, note = select_targets(args.targets, base=args.base, root=root)
+            targets, note = select_targets(args.targets, base=args.base, root=root, require_origin_main=True)
         except (FileNotFoundError, ValueError) as exc:
             print(f"flaky plan: FAIL: {exc}", file=sys.stderr)
             return 1
+        target_s = None if args.target_seconds <= 0 else args.target_seconds
         plan, errors = build_plan(
             targets,
             root=root,
             parts=args.parts,
+            target_seconds=target_s,
             min_rounds=args.min_rounds,
             base_seed=args.seed,
             exceptions_path=exc_path,
             note=note,
+            bootstrap=args.bootstrap,
         )
         _write_json(args.out, plan)
+        _write_github_output(args.github_output, plan)
         if plan["exempt"]:
             _print_exemptions(plan["exempt"])
         if errors:
@@ -1677,7 +2144,7 @@ def _main_subcommand(argv: Sequence[str]) -> int:
         else:
             print(
                 f"flaky plan: {len(plan['expected_nodeids'])} test(s) across {len(plan['selectors'])} selector(s) "
-                f"({note}), min_rounds={plan['min_rounds']}, parts={args.parts}, seed={plan['seed']}"
+                f"({note}), min_rounds={plan['min_rounds']}, shards={plan['parts']}, seed={plan['seed']}"
             )
         return 0
 
@@ -1686,16 +2153,16 @@ def _main_subcommand(argv: Sequence[str]) -> int:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         report = run_plan_part(args.part, plan, root=root, budget=args.budget, busy_procs=args.busy_procs)
         _write_json(args.out, report)
-        if report["exitstatus"] != 0:
-            return 1
-        return 0
+        return 0 if report["exitstatus"] == 0 else 1
 
     if args.cmd == "verify":
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         reports = [json.loads(p.read_text(encoding="utf-8")) for p in args.part_files]
         if plan.get("exempt"):
             _print_exemptions(plan["exempt"])
-        errors = verify_reports(plan, reports, args.parts)
+        errors, proven, skipped_by_marker = classify_results(plan, reports, args.parts)
+        if skipped_by_marker:
+            _print_marker_skips(skipped_by_marker)
         if errors:
             for err in errors:
                 print(f"FAIL: {err}", file=sys.stderr)
@@ -1703,9 +2170,10 @@ def _main_subcommand(argv: Sequence[str]) -> int:
         if not plan.get("expected_nodeids"):
             print("ok: no new or changed non-exempt tests to repeat")
         else:
+            n_parts = int(plan.get("parts", 1)) if args.parts is None else args.parts
             print(
-                f"ok: all {len(plan['expected_nodeids'])} selected test(s) passed "
-                f">= {plan['min_rounds']} round(s) covering every kind across {args.parts} part(s)"
+                f"ok: proven {len(proven)} test(s) >= {plan['min_rounds']} round(s) covering every kind across {n_parts} shard(s)"
+                + (f" ({len(skipped_by_marker)} skipped/xfail by marker, not proven)" if skipped_by_marker else "")
             )
         return 0
 
@@ -1715,6 +2183,7 @@ def _main_subcommand(argv: Sequence[str]) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prove new and changed tests are steady under varied conditions.")
     parser.add_argument("files", nargs="*", help="Optional explicit test files or nodeids (default: new/changed since origin/main).")
+    parser.add_argument("--flaky-new", action="store_true", help="Strict PR mode: require origin/main and full default rounds.")
     parser.add_argument("--base", default=None, help="Git ref to diff against (default: merge-base with origin/main).")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help=f"Time budget in seconds (default: {DEFAULT_BUDGET:g}).")
     parser.add_argument("--runs", type=int, default=None, help=f"Total rounds to run (default: {DEFAULT_MIN_ROUNDS}).")
@@ -1747,8 +2216,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--min-rounds must be >= 1")
     if args.runs is not None and args.runs < 1:
         parser.error("--runs must be >= 1")
+    if args.flaky_new:
+        if args.files:
+            parser.error("--flaky-new does not accept explicit test files")
+        if args.min_rounds < DEFAULT_MIN_ROUNDS:
+            parser.error(f"--flaky-new refuses --min-rounds below {DEFAULT_MIN_ROUNDS} (got {args.min_rounds})")
+        if args.runs is not None and args.runs < DEFAULT_MIN_ROUNDS:
+            parser.error(f"--flaky-new refuses --runs below {DEFAULT_MIN_ROUNDS} (got {args.runs})")
+
     root = args.root.resolve()
-    exc_path = args.exceptions if args.exceptions is not None else root / "checks" / "flaky_exceptions.toml"
+    exc_path = args.exceptions if args.exceptions is not None else EXCEPTIONS_PATH
 
     if args.nightly_part is not None:
         return run_nightly_part(
@@ -1760,7 +2237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     try:
-        targets, note = select_targets(args.files, base=args.base, root=root)
+        targets, note = select_targets(args.files, base=args.base, root=root, require_origin_main=args.flaky_new)
     except (FileNotFoundError, ValueError) as exc:
         print(f"flaky: {exc}", file=sys.stderr)
         return 2

@@ -551,11 +551,15 @@ def test_fixed_async_wait():
 
 def test_exceptions_are_loaded_printed_and_validated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _init_repo(tmp_path)
-    _write(tmp_path, "tests/slow/test_browser_like.py", "import pytest\ndef test_skip():\n    pytest.skip('no browser')\n")
+    _write(
+        tmp_path,
+        "tests/slow/test_browser_like.py",
+        "import pytest\ndef test_skip():\n    pytest.skip('no browser')\n",
+    )
     exc_file = _write(
         tmp_path,
         "exceptions.toml",
-        '[[exception]]\npattern = "tests/slow/"\nreason = "Needs a real browser"\n',
+        '[[exception]]\npattern = "tests/slow/test_browser_like.py"\nreason = "Needs a real browser"\n',
     )
     rc = flaky.run_flaky(
         ["tests/slow/test_browser_like.py"],
@@ -568,16 +572,30 @@ def test_exceptions_are_loaded_printed_and_validated(tmp_path: Path, capsys: pyt
     assert "exempt tests/slow/test_browser_like.py" in out
     assert "Needs a real browser" in out
 
-    # Malformed exceptions must fail.
-    bad_exc = _write(tmp_path, "bad.toml", '[[exception]]\npattern = "tests/a.py"\nreason = ""\n')
-    with pytest.raises(ValueError, match="reason"):
-        flaky.load_exceptions(bad_exc)
-    bad_key = _write(tmp_path, "bad_key.toml", '[[exception]]\npattern = "a"\nreason = "r"\nextra = 1\n')
-    with pytest.raises(ValueError, match="unknown key"):
-        flaky.load_exceptions(bad_key)
+    # Malformed and folder-wide exceptions must fail.
+    for bad_toml, match in (
+        ('[[exception]]\npattern = "tests/a.py"\nreason = ""\n', "reason"),
+        ('[[exception]]\npattern = "a.py"\nreason = "r"\nextra = 1\n', "unknown key"),
+        ('[[exception]]\npattern = "tests/slow/"\nreason = "folder"\n', "folder-wide"),
+        ('[[exception]]\npattern = "tests/slow"\nreason = "folder no slash"\n', "folder-wide"),
+        ('[[exception]]\npattern = "tests/*.py"\nreason = "glob"\n', "glob"),
+        ('[[exception]]\npattern = "/abs/test_a.py"\nreason = "abs"\n', "repo-relative"),
+    ):
+        bad_exc = _write(tmp_path, "bad.toml", bad_toml)
+        with pytest.raises(ValueError, match=match):
+            flaky.load_exceptions(bad_exc)
 
-    # Repo exceptions file itself is valid.
-    assert any("browser" in e.pattern for e in flaky.load_exceptions(flaky.EXCEPTIONS_PATH))
+    # Parametrized nodeid with brackets is allowed.
+    param_exc = _write(
+        tmp_path,
+        "param.toml",
+        '[[exception]]\npattern = "tests/a.py::test_x[1]"\nreason = "single param"\n',
+    )
+    assert flaky.load_exceptions(param_exc)[0].pattern == "tests/a.py::test_x[1]"
+
+    # Repo exceptions file itself is valid and has no folder-wide patterns.
+    repo_excs = flaky.load_exceptions(flaky.EXCEPTIONS_PATH)
+    assert repo_excs and all(not e.pattern.endswith("/") for e in repo_excs)
 
 
 def test_parts_plan_run_and_verify_end_to_end(tmp_path: Path) -> None:
@@ -587,10 +605,12 @@ def test_parts_plan_run_and_verify_end_to_end(tmp_path: Path) -> None:
         ["tests/test_p.py::test_one", "tests/test_p.py::test_two"],
         root=tmp_path,
         parts=4,
+        target_seconds=None,
         min_rounds=len(flaky.RUN_CYCLE),
         base_seed=5,
     )
     assert errs == []
+    assert plan["parts"] == 4
     reports = [flaky.run_plan_part(f"{i}/4", plan, root=tmp_path, budget=60, busy_procs=1) for i in range(1, 5)]
     assert flaky.verify_reports(plan, reports, 4) == []
 
@@ -598,13 +618,14 @@ def test_parts_plan_run_and_verify_end_to_end(tmp_path: Path) -> None:
     assert any("missing part" in e for e in flaky.verify_reports(plan, reports[:3], 4))
     # Duplicate part fails.
     assert any("duplicate part" in e for e in flaky.verify_reports(plan, [reports[0], reports[0], reports[2], reports[3]], 4))
-    # Missing round fails.
+    # Dropped test-round fails.
     dropped = [dict(r) for r in reports]
-    dropped[0] = {**dropped[0], "rounds": dropped[0]["rounds"][1:]}
+    first_nid = next(iter(dropped[0]["executed"]))
+    dropped[0] = {**dropped[0], "executed": {**dropped[0]["executed"], first_nid: dropped[0]["executed"][first_nid][1:]}}
     assert any("incomplete run" in e for e in flaky.verify_reports(plan, dropped, 4))
     # Dropped passing count / missing kind fails.
     short = [dict(r) for r in reports]
-    short[0] = {**short[0], "passed": {nid: {} for nid in plan["expected_nodeids"]}}
+    short[0] = {**short[0], "passed": {}}
     assert any("not proven steady" in e for e in flaky.verify_reports(plan, short, 4))
     # Non-zero exitstatus fails.
     failed_part = [dict(r) for r in reports]
@@ -669,48 +690,54 @@ def test_ci_and_nightly_workflows_and_docs() -> None:
     fpart = yaml.safe_load(FLAKY_PART_YML.read_text(encoding="utf-8"))
     nightly = yaml.safe_load(NIGHTLY_YML.read_text(encoding="utf-8"))
 
-    # CI flaky plan + 4 parallel parts + closing verification in `check`.
-    n_flaky = int(ci["env"]["FLAKY_PARTS"])
-    assert n_flaky == 4
+    # CI flaky plan -> dynamic matrix calling flaky-part.yml -> artifact verify in `check`.
     pjob = ci["jobs"]["flaky-plan"]
     assert not pjob.get("continue-on-error")
     assert "flaky-plan" in ci["jobs"]["check"]["needs"]
+    assert "flaky" in ci["jobs"]["check"]["needs"]
+    assert "plan" not in pjob.get("outputs", {})
+    assert "shards" in pjob["outputs"] and "parts" in pjob["outputs"]
+    plan_run = next(s["run"] for s in pjob["steps"] if "checks.flaky plan" in s.get("run", ""))
+    assert "$RUNNER_TEMP/base" in plan_run and "--exceptions" in plan_run and "--bootstrap" in plan_run
+    assert any(s.get("uses", "").startswith("actions/upload-artifact@") for s in pjob["steps"])
     for step in pjob["steps"]:
         assert not step.get("continue-on-error")
         uses = step.get("uses")
         if uses:
             assert PINNED_SHA.match(uses), f"unpinned action: {uses}"
-    assert any("checks.flaky plan" in s.get("run", "") for s in pjob["steps"])
 
-    for i in range(1, n_flaky + 1):
-        jname = f"flaky-{i}"
-        assert jname in ci["jobs"]["check"]["needs"]
-        assert ci["jobs"][jname]["uses"] == "./.github/workflows/flaky-part.yml"
-        assert ci["jobs"][jname]["with"]["part"] == f"{i}/{n_flaky}"
+    fjob = ci["jobs"]["flaky"]
+    assert fjob["uses"] == "./.github/workflows/flaky-part.yml"
+    assert "needs.flaky-plan.outputs.shards" in str(fjob["strategy"]["matrix"]["part"])
+    assert fjob["strategy"]["fail-fast"] is False
+    assert "plan" not in fjob.get("with", {})
 
     assert fpart["env"]["PYTHON_VERSION"] == ci["env"]["PYTHON_VERSION"]
     assert fpart["permissions"] == {"contents": "read"}
+    assert "outputs" not in fpart
+    assert any(s.get("uses", "").startswith("actions/download-artifact@") for s in fpart["jobs"]["run"]["steps"])
+    assert any(s.get("uses", "").startswith("actions/upload-artifact@") for s in fpart["jobs"]["run"]["steps"])
+    part_run = next(s["run"] for s in fpart["jobs"]["run"]["steps"] if "checks.flaky part" in s.get("run", ""))
+    assert "$RUNNER_TEMP/base" in part_run
     for step in fpart["jobs"]["run"]["steps"]:
         assert not step.get("continue-on-error")
         uses = step.get("uses")
         if uses:
             assert PINNED_SHA.match(uses), f"unpinned action: {uses}"
-    assert any("checks.flaky part" in s.get("run", "") for s in fpart["jobs"]["run"]["steps"])
 
     closing_steps = ci["jobs"]["check"]["steps"]
+    assert any(s.get("uses", "").startswith("actions/download-artifact@") and s.get("with", {}).get("name") == "flaky-plan" for s in closing_steps)
+    assert any(s.get("uses", "").startswith("actions/download-artifact@") and s.get("with", {}).get("pattern") == "flaky-report-*" for s in closing_steps)
     verify_step = next(s for s in closing_steps if s.get("name") == "Every selected flaky test completed required rounds")
-    assert "checks.flaky" in verify_step["run"] and "verify" in verify_step["run"]
+    assert "checks.flaky verify" in verify_step["run"]
+    assert "$RUNNER_TEMP/base" in verify_step["run"]
+    assert "FLAKY_PLAN" not in verify_step.get("env", {})
+    assert not any(k.startswith("FLAKY_REPORT_") for k in verify_step.get("env", {}))
 
-    # Executing the verify step on a real incomplete report fails; complete passes.
-    # (Quick check using subprocess via temp JSON files inside verify_step env is covered by test_parts_plan_run_and_verify_end_to_end.)
-    assert "FLAKY_PLAN" in verify_step["env"]
-    for i in range(1, n_flaky + 1):
-        assert f"FLAKY_REPORT_{i}" in verify_step["env"]
-
-    # Verify closing needs step rejects skipped flaky part.
+    # Verify closing needs step rejects skipped flaky matrix job.
     needs_step = next(s for s in closing_steps if s.get("name") == "Every required job succeeded")
     env_ok = {**os.environ, **{k: "success" for k in needs_step["env"]}}
-    env_bad = {**env_ok, "R_flaky_2": "skipped"}
+    env_bad = {**env_ok, "R_flaky": "skipped"}
     res = subprocess.run(["bash", "-euo", "pipefail", "-c", needs_step["run"]], cwd=ROOT, env=env_bad, capture_output=True, text=True)
     assert res.returncode != 0
 
@@ -740,3 +767,219 @@ def test_ci_and_nightly_workflows_and_docs() -> None:
     assert len(section.splitlines()) <= 25
     for word in ("repeat", "clock", "order", "files", "ports", "threads", "logging", "environment", "queue", "lock", "timeout", "retry", "skip"):
         assert word in section.lower(), f"missing {word!r} in CONTRIBUTING.md flaky section"
+
+
+# ------------------------------------------------------------------ review hole regressions
+
+
+def test_selection_catches_helpers_and_data_files(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["tests", "core-py/tests"]\n')
+    _write(tmp_path, "core-py/tests/call_rig.py", "def make(): return 1\n")
+    _write(tmp_path, "core-py/tests/test_rig_user.py", "import call_rig\ndef test_a(): assert call_rig.make() == 1\n")
+    _write(tmp_path, "tests/rig.py", "VAL = 2\n")
+    _write(tmp_path, "tests/test_uses_rig.py", "import rig\ndef test_b(): assert rig.VAL == 2\n")
+    _write(tmp_path, "tests/helpers/hmod.py", "K = 3\n")
+    _write(tmp_path, "tests/test_uses_helper.py", "from helpers import hmod\ndef test_c(): assert hmod.K == 3\n")
+    _write(tmp_path, "tests/data/items.txt", "alpha\n")
+    _write(tmp_path, "tests/test_reads_data.py", "from pathlib import Path\nP = Path(__file__).parent / 'data' / 'items.txt'\ndef test_d(): pass\n")
+    base = _commit_all(tmp_path, "test: helpers and data")
+
+    _write(tmp_path, "core-py/tests/call_rig.py", "def make(): return 1 + 0\n")
+    _write(tmp_path, "tests/rig.py", "VAL = 1 + 1\n")
+    _write(tmp_path, "tests/helpers/hmod.py", "K = 1 + 2\n")
+    _write(tmp_path, "tests/data/items.txt", "beta\n")
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert sels == [
+        "core-py/tests/test_rig_user.py",
+        "tests/test_reads_data.py",
+        "tests/test_uses_helper.py",
+        "tests/test_uses_rig.py",
+    ]
+
+
+def test_selection_catches_autouse_dep_pytestmark_getfixturevalue_and_fixture_name(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    # 1. autouse depending on a changed helper
+    src_auto = "import pytest\ndef _prep(): return 1\n@pytest.fixture(autouse=True)\ndef auto(): _prep()\ndef test_a(): pass\ndef test_b(): pass\n"
+    _write(tmp_path, "tests/test_auto_dep.py", src_auto)
+    # 2. module pytestmark usefixtures
+    src_pm = "import pytest\n@pytest.fixture\ndef fx(): return 1\npytestmark = pytest.mark.usefixtures('fx')\ndef test_a(): pass\ndef test_b(): pass\n"
+    _write(tmp_path, "tests/test_pm.py", src_pm)
+    # 3. class usefixtures
+    src_cls = "import pytest\n@pytest.fixture\ndef fx(): return 1\n@pytest.mark.usefixtures('fx')\nclass TestC:\n    def test_1(self): pass\ndef test_out(): pass\n"
+    _write(tmp_path, "tests/test_cls_fx.py", src_cls)
+    # 4. request.getfixturevalue
+    src_gfv = "import pytest\n@pytest.fixture\ndef fx(): return 1\ndef test_g(request): assert request.getfixturevalue('fx') == 1\ndef test_no(): pass\n"
+    _write(tmp_path, "tests/test_gfv.py", src_gfv)
+    # 5. fixture(name=...)
+    src_name = "import pytest\n@pytest.fixture(name='aliased')\ndef _impl(): return 1\ndef test_u(aliased): assert aliased == 1\ndef test_no(): pass\n"
+    _write(tmp_path, "tests/test_fname.py", src_name)
+    base = _commit_all(tmp_path, "test: fixture edge cases")
+
+    _write(tmp_path, "tests/test_auto_dep.py", src_auto.replace("return 1", "return 1 + 0"))
+    _write(tmp_path, "tests/test_pm.py", src_pm.replace("return 1", "return 1 + 0"))
+    _write(tmp_path, "tests/test_cls_fx.py", src_cls.replace("return 1", "return 1 + 0"))
+    _write(tmp_path, "tests/test_gfv.py", src_gfv.replace("return 1", "return 1 + 0"))
+    _write(tmp_path, "tests/test_fname.py", src_name.replace("return 1", "return 1 + 0"))
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_auto_dep.py" in sels
+    assert "tests/test_pm.py" in sels
+    assert "tests/test_cls_fx.py::TestC::test_1" in sels
+    assert "tests/test_cls_fx.py::test_out" not in sels
+    assert "tests/test_gfv.py::test_g" in sels
+    assert "tests/test_gfv.py::test_no" not in sels
+    assert "tests/test_fname.py::test_u" in sels
+    assert "tests/test_fname.py::test_no" not in sels
+
+
+def test_selection_catches_syntax_shapes_imported_tests_and_non_ascii(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "tests/helpers/ext.py", "def test_ext(): assert True\n")
+    src_shapes = (
+        "import unittest\n"
+        "def test_keep(): assert True\n"
+        "class MyMixin:\n    def helper(self): return 1\n"
+        "class TestChild(MyMixin):\n    def test_m(self): assert self.helper() == 1\n"
+        "class TestBase:\n    def helper(self): return 2\n"
+        "class TestSub(TestBase):\n    def test_s(self): assert self.helper() == 2\n"
+        "class OuterSuite(unittest.TestCase):\n    def test_u(self): self.assertEqual(1, 1)\n"
+        "def make_test():\n    def _t(): assert True\n    return _t\n"
+        "test_dyn = make_test()\n"
+    )
+    _write(tmp_path, "tests/test_shapes.py", src_shapes)
+    _write(tmp_path, "tests/test_café.py", "def test_old(): assert True\n")
+    base = _commit_all(tmp_path, "test: shapes")
+
+    # TestCase subclass with other name, mixin, test subclass, factory assignment, imported test,
+    # def testNew, nested class, non-ASCII file name.
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 1", "return 1 + 0"))
+    _write(tmp_path, "tests/test_imp.py", "from helpers.ext import test_ext\n")
+    _write(tmp_path, "tests/test_café.py", "def test_old(): assert True\ndef testNew(): assert True\n")
+    sels, _ = flaky.select_changed_tests(base=base, root=tmp_path)
+    assert "tests/test_imp.py" in sels
+    assert "tests/test_café.py::testNew" in sels
+
+    # In-place changes inside existing files.
+    base2 = _commit_all(tmp_path, "test: shapes2")
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("self.assertEqual(1, 1)", "self.assertEqual(2, 2)"))
+    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 1", "return 2"))
+    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("return 2\n", "return 2 + 0\n"))
+    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes.replace("test_dyn = make_test()", "test_dyn = make_test()  # changed\ntest_dyn2 = make_test()"))
+    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+
+    _write(tmp_path, "tests/test_shapes_mixin.py", src_shapes + "\nclass TestOuter:\n    class TestInner:\n        def test_n(self): assert True\n")
+    assert "tests/test_shapes_mixin.py" in flaky.select_changed_tests(base=base2, root=tmp_path)[0]
+
+
+def test_sharding_sizes_matrix_from_timings_and_splits_slow_file(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    nodeids: list[str] = []
+    timings: dict[str, float] = {}
+    for i in range(29):
+        fp = f"tests/test_slow_{i}.py"
+        _write(tmp_path, fp, "def test_a(): assert True\ndef test_b(): assert True\n")
+        nodeids.extend([f"{fp}::test_a", f"{fp}::test_b"])
+        timings[fp] = 10.0  # 29 files * 10s = 290s total per round
+
+    shards = flaky._build_shards(
+        nodeids,
+        total_rounds=18,
+        outer_seed=1,
+        timings=timings,
+        total_by_file={nodeid_file: 2 for nodeid_file in timings},
+        parts=None,
+        target_seconds=180.0,
+    )
+    assert len(shards) > 4
+    assert all(s["est_seconds"] <= 180.0 for s in shards)
+    # Every (nodeid, round) assigned exactly once.
+    assigned = [
+        (nid, b["round"])
+        for s in shards
+        for b in s["batches"]
+        for nid in b["nodeids"]
+    ]
+    assert len(assigned) == len(nodeids) * 18
+    assert len(set(assigned)) == len(assigned)
+    # For order rounds on normal files, both tests in the file stay together.
+    for s in shards:
+        for b in s["batches"]:
+            if b["kind"] == "order":
+                assert len(b["nodeids"]) == 2
+
+    # A single file whose busy round exceeds target_seconds splits across shards.
+    huge_shards = flaky._build_shards(
+        ["tests/test_huge.py::test_1", "tests/test_huge.py::test_2", "tests/test_huge.py::test_3"],
+        total_rounds=1,
+        outer_seed=1,
+        timings={"tests/test_huge.py": 300.0},
+        total_by_file={"tests/test_huge.py": 3},
+        parts=None,
+        target_seconds=180.0,
+    )
+    assert len(huge_shards) >= 2
+
+
+def test_marker_skip_and_xfail_reported_not_proven_and_do_not_block(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _init_repo(tmp_path)
+    _write(
+        tmp_path,
+        "tests/test_markers.py",
+        """import pytest
+
+@pytest.mark.skip(reason="not on this platform")
+def test_skip_mark():
+    assert False
+
+@pytest.mark.skipif(True, reason="linux only")
+def test_skipif_mark():
+    assert False
+
+@pytest.mark.xfail(reason="known upstream issue")
+def test_xfail_mark():
+    assert False
+
+def test_real():
+    assert True
+""",
+    )
+    rc = flaky.run_flaky(["tests/test_markers.py"], root=tmp_path, budget=60, max_runs=len(flaky.RUN_CYCLE), min_rounds=len(flaky.RUN_CYCLE), base_seed=1)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "proven 1 test(s)" in out
+    assert "3 skipped/xfail by marker, not proven" in out
+    assert "test_skip_mark" in out and "test_skipif_mark" in out and "test_xfail_mark" in out
+
+
+def test_uncollected_test_file_fails_gate(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "stray/test_hidden.py", "def test_never_runs(): assert True\n")
+    with pytest.raises(ValueError, match="outside collected pytest folders"):
+        flaky.select_changed_tests(base="HEAD", root=tmp_path)
+
+
+def test_flaky_new_requires_origin_main_and_refuses_lower_rounds(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    # Without origin/main, flaky --flaky-new fails instead of comparing to HEAD.
+    assert flaky.main(["--root", str(tmp_path), "--flaky-new"]) == 2
+    # Lower --min-rounds or --runs refused (SystemExit(2) from argparse.error).
+    with pytest.raises(SystemExit) as exc1:
+        flaky.main(["--root", str(tmp_path), "--flaky-new", "--min-rounds", "1"])
+    assert exc1.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        flaky.main(["--root", str(tmp_path), "--flaky-new", "--runs", "2"])
+    assert exc2.value.code == 2
+
+    # Same through scripts/check.
+    bash = shutil.which("bash")
+    assert bash is not None
+    for bad in (["--flaky-new", "--min-rounds", "1"], ["--flaky-new", "--runs", "2"]):
+        res = subprocess.run([bash, str(ROOT / "scripts" / "check"), *bad], capture_output=True, text=True, check=False)
+        assert res.returncode == 2, bad
