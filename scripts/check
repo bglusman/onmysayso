@@ -109,7 +109,8 @@ lib_check() {
   # shellcheck disable=SC2086  # dirs is a space-separated list of paths
   git -C "$tree/repo" sparse-checkout set $dirs
   echo "checked out: $(cd "$tree/repo" && ls -d libs/* | tr '\n' ' ')"
-  (cd "$tree/repo" && uv run --quiet --package "$lib" pytest -q ${xdist_args[@]+"${xdist_args[@]}"} "libs/$lib/tests")
+  # Serial: the sparse clone installs only this package, without the parallel runner, and one library is quick.
+  (cd "$tree/repo" && uv run --quiet --package "$lib" pytest -q "libs/$lib/tests")
 }
 if [ -n "$lib" ]; then
   step "standalone $lib (sparse clone of HEAD)" lib_check
