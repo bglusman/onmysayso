@@ -983,3 +983,9 @@ def test_flaky_new_requires_origin_main_and_refuses_lower_rounds(tmp_path: Path)
     for bad in (["--flaky-new", "--min-rounds", "1"], ["--flaky-new", "--runs", "2"]):
         res = subprocess.run([bash, str(ROOT / "scripts" / "check"), *bad], capture_output=True, text=True, check=False)
         assert res.returncode == 2, bad
+
+
+def test_every_part_saves_its_report_under_its_own_name() -> None:
+    """The closing job downloads all reports into one folder: one shared file name would mangle them."""
+    text = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "flaky-part.yml").read_text(encoding="utf-8")
+    assert "/flaky-part.json" not in text and text.count("${{ steps.name.outputs.name }}.json") == 2
