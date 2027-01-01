@@ -30,7 +30,7 @@ def _gen(model, **kw) -> np.ndarray:
 
 
 def main(stage: str) -> None:
-    from mlx_audio.tts.utils import load_model
+    from mlx_audio.tts.utils import load_model  # pyright: ignore[reportMissingImports] - optional runtime package
 
     if stage == "design":
         m = load_model(DESIGN)

@@ -49,7 +49,7 @@ def mix_snr(x: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarray:
 def far_field(x: np.ndarray, rng: np.random.Generator, gain_db: float = -18.0, rt60: float = 0.5) -> np.ndarray:
     """Speaker across the room: low direct-to-reverb ratio, high-frequency loss, quieter, mic floor noise."""
     y = fftconvolve(x, rir(rt60, rng, direct_ratio=0.35))[: len(x)]
-    y = sosfilt(butter(2, 4500, fs=SR, output="sos"), y)
+    y = np.asarray(sosfilt(butter(2, 4500, fs=SR, output="sos"), y))
     y = _match_peak(y, x) * 10 ** (gain_db / 20)
     floor = rng.standard_normal(len(y)).astype(np.float32) * 10 ** (-52 / 20)  # fixed mic floor, ~-52 dBFS
     return np.clip(y + floor, -1, 1).astype(np.float32)

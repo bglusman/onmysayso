@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tomllib
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def parse_names(raw: str) -> list[str]:
     return names
 
 
-def load_names(env: dict[str, str] | None = None, names_file: Path = NAMES_FILE) -> list[str] | None:
+def load_names(env: Mapping[str, str] | None = None, names_file: Path = NAMES_FILE) -> list[str] | None:
     """Household names from ALL sources combined, or None (then only the names check is skipped)."""
     env = os.environ if env is None else env
     explicit = env.get("ONMYSAYSO_PRIVACY_NAMES_FILE")

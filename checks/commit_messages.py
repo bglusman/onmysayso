@@ -30,7 +30,12 @@ def problems(message: str) -> list[str]:
 def commits(rev_range: str) -> list[tuple[str, str]]:
     out = subprocess.run(["git", "log", "--no-merges", "--format=%H%x00%B%x01", rev_range],
                          capture_output=True, text=True, check=True).stdout
-    return [tuple(c.strip("\n").split("\x00", 1)) for c in out.split("\x01") if c.strip()]
+    rows: list[tuple[str, str]] = []
+    for c in out.split("\x01"):
+        if c.strip():
+            sha, msg = c.strip("\n").split("\x00", 1)
+            rows.append((sha, msg))
+    return rows
 
 
 def main(argv: list[str]) -> int:

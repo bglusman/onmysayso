@@ -32,7 +32,8 @@ def main() -> None:
     decision = DecisionQuestionsJudge(go)
     games = Questions()
     room = RoomQuestions(games, "simulation", "zero-player", "luna")
-    assert "Player 1, serve" in room.command("Start solo game of questions now")
+    opened = room.command("Start solo game of questions now")
+    assert opened is not None and "Player 1, serve" in opened
     rng = Random(42)
     counts = {"turns": 0, "faults": 0, "judge_errors": 0, "ai_unavailable": 0,
               "stuck": 0, "generation_errors": 0, "decision_unavailable": 0,
@@ -69,6 +70,7 @@ def main() -> None:
                 examples.append((role, previous, reply, ruling))
             return ruling
         counts["decision_unavailable"] += 1
+        raw = ""
         try:
             raw = local_json(
                 "Umpire Game of Questions. Allow indirect questions and missing punctuation. "
@@ -85,6 +87,7 @@ def main() -> None:
     max_turns = int(sys.argv[1]) if len(sys.argv) > 1 else 100
     capture_games = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     completed_games = 0
+    game = games._games[("simulation", "zero-player")]
     for turn in range(max_turns):
         game = games._games[("simulation", "zero-player")]
         if game.score.finished:

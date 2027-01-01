@@ -22,6 +22,7 @@ import statistics
 import tempfile
 import time
 import tomllib
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -70,7 +71,7 @@ class CountingTTS:
     def __init__(self, tts: WyomingTTS) -> None:
         self.tts, self.sample_rate, self.calls = tts, tts.sample_rate, 0
 
-    async def synthesize_pcm(self, text: str) -> Any:
+    async def synthesize_pcm(self, text: str) -> AsyncIterator[bytes]:
         self.calls += 1
         async for chunk in self.tts.synthesize_pcm(text):
             yield chunk
