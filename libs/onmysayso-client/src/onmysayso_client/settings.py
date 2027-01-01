@@ -236,6 +236,39 @@ def endpoint(raw: dict[str, Any], section: str, errors: list[str]) -> Endpoint:
     return Endpoint(host, port_n)
 
 
+@dataclass(frozen=True)
+class SttSettings:
+    """The ``stt`` section: a Wyoming speech-to-text server and the language spoken to it."""
+
+    endpoint: Endpoint
+    language: str
+
+
+@dataclass(frozen=True)
+class TtsSettings:
+    """The ``tts`` section: a Wyoming text-to-speech server, its voice, and the rate the sound is expected in."""
+
+    endpoint: Endpoint
+    voice: str | None
+    sample_rate: int
+
+
+STT_KEYS = frozenset({"host", "port", "language"})
+TTS_KEYS = frozenset({"host", "port", "voice", "sample_rate"})
+
+
+def stt_settings(raw: dict[str, Any], errors: list[str]) -> SttSettings:
+    """``raw`` is the whole settings file; the same section in a satellite's file and in the core's."""
+    s = raw.get("stt") or {}
+    return SttSettings(endpoint(raw, "stt", errors), str(s.get("language") or "en"))
+
+
+def tts_settings(raw: dict[str, Any], errors: list[str]) -> TtsSettings:
+    s = raw.get("tts") or {}
+    return TtsSettings(endpoint(raw, "tts", errors), str(s.get("voice") or "") or None,
+                       number(s, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True))
+
+
 def url_setting(value: Any, name: str, schemes: tuple[str, ...], errors: list[str], *, hide_value: bool = False) -> str:
     v = str(value or "").strip()
     u = urlparse(v)

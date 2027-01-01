@@ -24,7 +24,8 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, flag, number
+from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings, tts_settings
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
@@ -40,8 +41,8 @@ _KEYS = {
     "people": set(PEOPLE_KEYS),
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
-    "stt": {"host", "port", "language"},
-    "tts": {"host", "port", "voice", "sample_rate"},
+    "stt": set(STT_KEYS),
+    "tts": set(TTS_KEYS),
     "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
                   "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
@@ -171,8 +172,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     core = core_section(raw, errors)
     if core is None and "core" not in raw:
         errors.append("[core] is required")
-    stt_ep, tts_ep = endpoint({"stt": stt}, "stt", errors), endpoint({"tts": tts}, "tts", errors)
-    rate = number(tts, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
+    hearing, speaking = stt_settings({"stt": stt}, errors), tts_settings({"tts": tts}, errors)
     wake = _choice(listening, "wake", "[listening] wake", WAKE_MODES, "acoustic", errors)
     if wake == "transcript" and not flag(listening, "allow_pre_wake_transcription", "[listening] allow_pre_wake_transcription",
                                          False, errors):
@@ -216,9 +216,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
-        input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=stt_ep,
-        stt_language=str(stt.get("language") or "en"), tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None,
-        tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
+        input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=hearing.endpoint,
+        stt_language=hearing.language, tts=speaking.endpoint, tts_voice=speaking.voice,
+        tts_sample_rate=speaking.sample_rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,

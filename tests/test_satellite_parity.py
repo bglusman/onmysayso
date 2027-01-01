@@ -13,9 +13,12 @@ Made-up names only: rina, kael, maya, theo.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import os
 import stat
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -51,6 +54,14 @@ from onmysayso_voice.transport.types import SAMPLE_RATE
 from onmysayso_voice.transport.wake_gate import WakeMatch
 from onmysayso_voice.wake import match_wake, wake_exact
 from web_client import server as web_server
+from wyoming.asr import Transcript
+from wyoming.audio import AudioChunk, AudioStart, AudioStop
+from wyoming.tts import Synthesize
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core-py"))
+
+from household.brain import build_household_config
+from household.config import parse_config as parse_household
 
 SATELLITES = ("esphome", "local", "matrix_call", "matrix_chat", "web")
 
@@ -64,14 +75,14 @@ PARITY: dict[str, dict[str, str]] = {
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "typed: there is no voice",
-        "web": "mock server: no real core or voice profiles",
+        "web": "gap: the core does not tell voices apart for a web page; a spoken turn gets what its device entry gives typing",
     },
     "voice_recognition": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "typed: there is no voice",
-        "web": "mock server: no real core or voice profiles",
+        "web": "gap: the core does not tell voices apart for a web page; a spoken turn gets what its device entry gives typing",
     },
     "unknown_speaker": {
         "esphome": "yes",
@@ -85,35 +96,35 @@ PARITY: dict[str, dict[str, str]] = {
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "yes",
-        "web": "mock server: canned replies only",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "learning_more": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "typed: there is no voice",
-        "web": "mock server: no real core or voice profiles",
+        "web": "gap: the core does not tell voices apart for a web page; a spoken turn gets what its device entry gives typing",
     },
     "unprepared_newcomer": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "typed: there is no voice",
-        "web": "mock server: no real core or voice profiles",
+        "web": "gap: the core does not tell voices apart for a web page; a spoken turn gets what its device entry gives typing",
     },
     "confirmation": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "yes",
-        "web": "mock server: canned replies only",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "multi_person_games": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "gap: TextChats does not wire game_timeout countdowns",
-        "web": "mock server: canned replies only",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "timers_alarms_reminders": {
         "esphome": "yes",
@@ -127,28 +138,28 @@ PARITY: dict[str, dict[str, str]] = {
         "local": "not proven: stub brain only checks forwarding",
         "matrix_call": "not proven: stub brain only checks forwarding",
         "matrix_chat": "not proven: stub brain only checks forwarding",
-        "web": "mock server: canned replies only",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "announcements_receive": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "gap: TextChats does not wire set_household_notify_sink",
-        "web": "mock server: no real core connected",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "person_presence_routing": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "gap: calls are not registered as person locations for tell <person> or household-only call broadcast (Part D.9)",
         "matrix_chat": "gap: chats are not registered as person locations for tell <person> (Part D.9)",
-        "web": "mock server: no real core connected",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "what_can_you_do": {
         "esphome": "not proven: stub brain only checks forwarding",
         "local": "not proven: stub brain only checks forwarding",
         "matrix_call": "not proven: stub brain only checks forwarding",
         "matrix_chat": "not proven: stub brain only checks forwarding",
-        "web": "mock server: canned replies only",
+        "web": "not proven: the web page has not been tried with this against the real core",
     },
     "privacy_phrases": {
         "esphome": "not proven: stub brain only checks forwarding",
@@ -204,14 +215,14 @@ PARITY: dict[str, dict[str, str]] = {
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "typed: there is no voice",
-        "web": "mock server: stores no audio",
+        "web": "gap: the core keeps no audio of a web page's turns",
     },
     "spoken_errors": {
         "esphome": "yes",
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "yes",
-        "web": "mock server: canned replies only",
+        "web": "gap: errors are shown on the page, not spoken",
     },
     "talking_on": {  # what was said last counts: nothing waits behind an answer nobody waits for any more
         "esphome": "yes",
@@ -246,7 +257,7 @@ PARITY: dict[str, dict[str, str]] = {
         "local": "yes",
         "matrix_call": "yes",
         "matrix_chat": "yes",
-        "web": "mock server: browser page does not use onmysayso-client and has no separate install version",
+        "web": "gap: the page sends no version of its own (the core serves it)",
     },
 }
 
@@ -677,34 +688,6 @@ async def _chat_turn(text: str, *, sender: str = RINA_ID, others: tuple[str, ...
             await asyncio.gather(*list(chats._tasks))
     await chats.close()
     return client, b
-
-
-async def _web_ws_exchange(device_id: str, token: str, text: str) -> list[dict[str, Any]]:
-    import json
-
-    app = web_server.create_app(web_server.Config(delay_s=0.0, time_scale=3600.0))
-    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    sent: list[dict[str, Any]] = []
-    await inbox.put({"type": "websocket.connect"})
-    await inbox.put({"type": "websocket.send", "text": json.dumps({
-        "type": "hello", "protocol": 1, "device_id": device_id, "token": token, "client_kind": "web",
-    })})
-    await inbox.put({"type": "websocket.send", "text": json.dumps({
-        "type": "turn.start", "turn_id": "t-1", "input": "text", "text": text,
-    })})
-
-    async def recv() -> dict[str, Any]:
-        return await inbox.get()
-
-    async def send(msg: dict[str, Any]) -> None:
-        if msg["type"] == "websocket.send" and "text" in msg:
-            sent.append(json.loads(msg["text"]))
-            if json.loads(msg["text"]).get("type") == "reply.done":
-                await inbox.put({"type": "websocket.disconnect"})
-
-    scope = {"type": "websocket", "path": "/ws", "query_string": b"", "headers": [], "client": ("127.0.0.1", 1234), "scheme": "ws"}
-    await app(scope, recv, send)
-    return sent
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1526,19 +1509,123 @@ def _prove_chat_error(_mp: pytest.MonkeyPatch, _tp: Path) -> None:
     assert c.posted == [(ROOM_ID, SPOKEN_ERRORS["core_down"], False)]
 
 
-def _prove_web_unknown(_mp: pytest.MonkeyPatch, _tp: Path) -> None:
-    frames = asyncio.run(_web_ws_exchange("web-kitchen", "mock-kitchen-token", "hello"))
-    assert any(f.get("type") == "mode" and f.get("guest") is True for f in frames)
+class _FakeWyoming:
+    """Both speech servers in memory, for the core's own Wyoming clients. ``heard`` is what is recognized."""
+
+    def __init__(self, heard: str) -> None:
+        self.heard, self.sound, self.said = heard, bytearray(), list[str]()
+
+    def __call__(self, _host: str, _port: int) -> Any:
+        replies: list[Any] = []
+        fake = self
+
+        class Client:
+            async def __aenter__(self) -> Any:
+                return self
+
+            async def __aexit__(self, *_exc: object) -> None:
+                return None
+
+            async def write_event(self, event: Any) -> None:
+                if AudioChunk.is_type(event.type):
+                    fake.sound += AudioChunk.from_event(event).audio
+                elif AudioStop.is_type(event.type):
+                    replies.append(Transcript(text=fake.heard).event())
+                elif Synthesize.is_type(event.type):
+                    fake.said.append(Synthesize.from_event(event).text)
+                    replies.extend(e.event() for e in (AudioStart(rate=16000, width=2, channels=1),
+                                                       AudioChunk(rate=16000, width=2, channels=1, audio=bytes(640)), AudioStop()))
+
+            async def read_event(self) -> Any:
+                return replies.pop(0) if replies else None
+
+        return Client()
 
 
-def _prove_web_timer(_mp: pytest.MonkeyPatch, _tp: Path) -> None:
-    frames = asyncio.run(_web_ws_exchange("web-alice", "mock-alice-token", "set a timer for 2 minutes"))
-    assert any(f.get("type") == "reply.done" for f in frames)
+class _WebChat:
+    """The chat model: calls ``set_timer`` when asked for a timer, else answers."""
+
+    name = "local:stub"
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **_kw: Any) -> Any:
+        self.asked += 1
+        asked = str(next(m["content"] for m in reversed(messages) if m["role"] == "user"))
+        if "timer" in asked and not any(m["role"] == "tool" for m in messages):
+            assert "set_timer" in [t["function"]["name"] for t in tools]
+            yield ("calls", [{"id": "c1", "name": "set_timer", "args": {"seconds": 1}}])
+        else:
+            yield ("text", "Right you are.")
 
 
-def _prove_web_privacy(_mp: pytest.MonkeyPatch, _tp: Path) -> None:
-    frames = asyncio.run(_web_ws_exchange("web-alice", "mock-alice-token", "this is off the record"))
-    assert any(f.get("type") == "mode" and f.get("mode") == "off_the_record" for f in frames)
+async def _web_voice_turn(tmp_path: Path, heard: str, *, user: str | None, until: str = "reply.done") -> tuple[list[Any], _FakeWyoming, _WebChat]:
+    """One press of the page's button against the real core: sound in, no made-up transcript anywhere."""
+    hh = parse_household({
+        "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 5, "time_scale": 0.05,  # a one second timer fires at once
+        "devices": [{"device_id": "web-page", "token_sha256": hashlib.sha256(b"page-token").hexdigest(), "user": user,
+                     "ceiling": "adult" if user else "unknown"}],
+        "llm": {"url": "http://127.0.0.1:9", "model": "stub"}, "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
+        "decisions": {"router": "off"},
+        "stt": {"host": "127.0.0.1", "port": 1}, "tts": {"host": "127.0.0.1", "port": 2, "sample_rate": 16000},
+    })
+    cfg = build_household_config(hh)
+    assert cfg.brain is not None
+    wyoming, chat = _FakeWyoming(heard), _WebChat()
+    cfg.brain._local_llm = chat
+    cfg.speech._client_factory = wyoming  # type: ignore[union-attr]
+    app = web_server.create_app(cfg)
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    sent: list[Any] = []
+    await inbox.put({"type": "websocket.connect"})
+    for message in (
+        {"type": "hello", "protocol": 1, "device_id": "web-page", "token": "page-token", "client_kind": "web",
+         "capabilities": {"audio_out": ["pcm16le"], "notify": ["timer"]}},
+        {"type": "turn.start", "turn_id": "t-1", "input": "audio"},
+    ):
+        await inbox.put({"type": "websocket.receive", "text": json.dumps(message)})
+    await inbox.put({"type": "websocket.receive", "bytes": _sound(1, 1.0)})
+    await inbox.put({"type": "websocket.receive", "text": json.dumps({"type": "turn.end", "turn_id": "t-1"})})
+    done = asyncio.Event()
+
+    async def send(msg: dict[str, Any]) -> None:
+        if msg["type"] == "websocket.send":
+            sent.append(json.loads(msg["text"]) if msg.get("text") else msg["bytes"])
+            if msg.get("text") and sent[-1]["type"] == until:
+                done.set()
+
+    scope = {"type": "websocket", "path": "/ws", "query_string": b"", "headers": [], "client": ("127.0.0.1", 1234), "scheme": "ws"}
+    await cfg.brain.startup()
+    try:
+        task = asyncio.create_task(app(scope, inbox.get, send))
+        await asyncio.wait_for(done.wait(), 10)
+        await inbox.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(task, 5)
+    finally:
+        await cfg.brain.shutdown()
+    return sent, wyoming, chat
+
+
+def _web_messages(sent: list[Any], type_: str) -> list[dict[str, Any]]:
+    return [f for f in sent if isinstance(f, dict) and f["type"] == type_]
+
+
+def _prove_web_unknown(_mp: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sent, wyoming, chat = asyncio.run(_web_voice_turn(tmp_path, "what time is it", user=None))
+    assert [f["guest"] for f in _web_messages(sent, "mode")][-1] is True
+    assert [f["text"] for f in _web_messages(sent, "transcript.final")] == ["what time is it"]
+    assert chat.asked == 1 and wyoming.sound and wyoming.said and any(isinstance(f, bytes) for f in sent)
+
+
+def _prove_web_timer(_mp: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sent, _wyoming, _chat = asyncio.run(_web_voice_turn(tmp_path, "set a timer for one second", user="Rina", until="notify"))
+    assert _web_messages(sent, "notify")[0]["kind"] == "timer"
+
+
+def _prove_web_privacy(_mp: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sent, _wyoming, _chat = asyncio.run(_web_voice_turn(tmp_path, "off the record, what time is it", user="Rina"))
+    assert [f["mode"] for f in _web_messages(sent, "mode")][-1] == "off_the_record"
 
 
 ProofFn = Callable[[pytest.MonkeyPatch, Path], None]

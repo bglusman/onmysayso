@@ -112,6 +112,7 @@ from onmysayso_voice.transport.reply_budget import is_continue, last_question, p
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
+from household.web_voice import WyomingSpeech
 from household.socratic import (
     ASK_FIRST_NOTE, CHILD_PROMPT, PROMPT, SocraticSession, ask_first_prompt, directive)
 from household.reviews import review_sink
@@ -4103,5 +4104,6 @@ def build_household_config(
         time_scale=hh_cfg.time_scale,
         delay_s=0.0,
         brain=HouseholdBrain(hh_cfg, **brain_kwargs),
+        speech=WyomingSpeech(hh_cfg.stt, hh_cfg.tts),
         version=version if version is not None else read_version(),
     )

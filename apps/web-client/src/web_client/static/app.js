@@ -236,6 +236,10 @@ function onJson(raw) {
     case 'stream.control': handleStreamControl(m); break;
     case 'error':
       addBubble('system', `Error (${m.code}): ${m.message}`);
+      if (m.turn_id) {                   // an audio turn that never got words leaves no empty bubble
+        const b = st.bubbles.get(`user:${m.turn_id}`);
+        if (b && b.classList.contains('ghost')) b.remove();
+      }
       if (m.turn_id && st.turn && st.turn.id === m.turn_id && m.code !== 'busy') { endCapture(true); st.turn = null; }
       break;
     default: break;                      // unknown server message types are ignored (protocol rule)
@@ -320,6 +324,7 @@ function pttStart() {
   if (!st.ready || !st.mic) return;
   unlockAudio();
   if (st.turn) cancelCurrent();          // a second press cancels the reply in progress
+  stopPlayback();                        // and silences one that has arrived but is still being said
   const id = newTurnId();
   st.turn = { id, input: 'audio', capturing: true, ending: false, dropFrames: false };
   addBubble('user', '…', id, true);
