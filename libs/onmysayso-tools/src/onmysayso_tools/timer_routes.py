@@ -146,10 +146,11 @@ _SET_PATTERNS: tuple[re.Pattern[str], ...] = (
         + _TAIL,
         re.IGNORECASE,
     ),
-    # "give me 5 minutes on the clock" / "put 10 minutes on the timer for tea" / "5 minutes on the clock"
+    # "give me 5 minutes on the clock" / "put 10 minutes on the timer for tea". A verb is required: sports talk says
+    # "two minutes on the clock".
     re.compile(
         _LEAD
-        + r"(?:(?:give\s+(?:me|us)|put)\s+)?(?P<dur>.+?)\s+on\s+the\s+(?:clock|timer)"
+        + r"(?:give\s+(?:me|us)|put|set|start)\s+(?P<dur>.+?)\s+on\s+the\s+(?:clock|timer)"
         + r"(?:\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?))?"
         + _TAIL,
         re.IGNORECASE,
@@ -165,7 +166,7 @@ _SET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # "start a 5 minute countdown"
     re.compile(
         _LEAD
-        + r"(?:" + _SET_VERB + r"\s+)?(?:(?:a|an|one)\s+)?(?P<dur>.+?)\s+countdown"
+        + _SET_VERB + r"\s+(?:(?:a|an|one)\s+)?(?P<dur>.+?)\s+countdown"
         + r"(?:\s+(?:called|named|labeled|labelled|for)\s+(?P<label>.+?))?"
         + _TAIL,
         re.IGNORECASE,
@@ -349,10 +350,20 @@ def _clean_cancel_label(raw: str) -> str | None:
     return _clean_label(raw)
 
 
+_SPORT_OR_ASIDE = re.compile(r"on\s+the\s+(?:clock|timer)|count\s*down", re.I)
+_ASKING_FOR_IT = re.compile(r"^\W*(?:(?:hey|ok|okay)\W+)?(?:can|could|will|would)\s+you\b", re.I)
+# "give me a second on the clock" means "hang on".
+_HANG_ON = re.compile(r"\bgive\s+(?:me|us)\s+(?:just\s+)?(?:a|one)\s+(?:sec|second|minute|min|moment)\s+on\s+the\b", re.I)
+
+
 def parse_set_timer_args(text: str) -> dict[str, int | str] | None:
     """Parse a single whole-utterance timer-setting request without a model."""
     stripped = text.strip()
     if not stripped or _NEGATION.search(stripped) or timer_intent(stripped.replace("-", " ")) != "set":
+        return None
+    if _SPORT_OR_ASIDE.search(stripped) and (
+        _HANG_ON.search(stripped) or (stripped.endswith("?") and not _ASKING_FOR_IT.search(stripped))
+    ):
         return None
     for pattern in _SET_PATTERNS:
         match = pattern.fullmatch(stripped)

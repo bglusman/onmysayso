@@ -23,7 +23,6 @@ from typing import Any
 import pytest
 from evals.lights.fake_home import FakeHome
 from onmysayso_memory.memory import Event
-from onmysayso_tools.books_skill import BookSummary, BooksFacts, BooksOutcome, ReadingStatus, decide_books
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, load_builtin_routes
 from onmysayso_tools.ha import Device, HaError
 from onmysayso_tools.home import HomeTool
@@ -35,7 +34,6 @@ from web_client.server import create_app
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import household.brain as brain_mod
 from household.brain import build_household_config
 from household.config import parse_config
 from test_gateway_ws import _sha, _text_of, _WSSession
@@ -52,6 +50,9 @@ class PhraseCase:
 
 
 # Every ability with decision_model=True in skill_index must have at least 5 distinct everyday phrasings here.
+# The brain attaches no books_host, so the books skill cannot run in the product: these go to the chat model.
+BOOKS_NOT_CONNECTED = "books_skill_not_connected_to_the_core"
+
 PHRASE_TABLE: tuple[PhraseCase, ...] = (
     # weather (weather_query)
     PhraseCase("weather", "weather_query", "what's the weather like tomorrow"),
@@ -90,13 +91,13 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("announce", "announce", "broadcast that tea is ready"),
     PhraseCase("announce", "announce", "tell Kael to come down"),
     # books (books)
-    PhraseCase("books", "books", "read me my book"),
-    PhraseCase("books", "books", "continue reading my book"),
-    PhraseCase("books", "books", "how much is left in this chapter"),
-    PhraseCase("books", "books", "go back a bit"),
-    PhraseCase("books", "books", "where am I in my book"),
-    PhraseCase("books", "books", "pause my book"),
-    PhraseCase("books", "books", "put my book back on"),
+    PhraseCase("books", "books", "read me my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "continue reading my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "how much is left in this chapter", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "go back a bit", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "where am I in my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "pause my book", xfail_reason=BOOKS_NOT_CONNECTED),
+    PhraseCase("books", "books", "put my book back on", xfail_reason=BOOKS_NOT_CONNECTED),
     # alarms (alarms)
     PhraseCase("alarms", "alarms", "wake me at 6:30"),
     PhraseCase("alarms", "alarms", "set an alarm for seven tomorrow"),
@@ -313,98 +314,6 @@ class _OfflineHomeHaAdapter:
         return {"ok": False, "changed": False, "speech": str(out), "targets": []}
 
 
-class _FakeBookPlayer:
-    def __init__(self) -> None:
-        self._status: ReadingStatus | None = None
-
-    def start(self, book: BookSummary, *, rewind_s: float = 0.0) -> ReadingStatus:
-        del rewind_s
-        self._status = ReadingStatus(
-            book_id=book.book_id,
-            title=book.title,
-            author=book.author,
-            chapter_index=book.chapter_index,
-            chapter_title=book.chapter_title,
-            pct=book.pct,
-            chapter_minutes_left=book.chapter_minutes_left,
-            book_minutes_left=book.book_minutes_left,
-            playing=True,
-        )
-        return self._status
-
-    def resume(self) -> ReadingStatus | None:
-        if self._status is not None:
-            self._status = ReadingStatus(
-                book_id=self._status.book_id,
-                title=self._status.title,
-                author=self._status.author,
-                chapter_index=self._status.chapter_index,
-                chapter_title=self._status.chapter_title,
-                pct=self._status.pct,
-                chapter_minutes_left=self._status.chapter_minutes_left,
-                book_minutes_left=self._status.book_minutes_left,
-                playing=True,
-            )
-        return self._status
-
-    def stop(self) -> ReadingStatus | None:
-        if self._status is None:
-            return None
-        self._status = ReadingStatus(
-            book_id=self._status.book_id,
-            title=self._status.title,
-            author=self._status.author,
-            chapter_index=self._status.chapter_index,
-            chapter_title=self._status.chapter_title,
-            pct=self._status.pct,
-            chapter_minutes_left=self._status.chapter_minutes_left,
-            book_minutes_left=self._status.book_minutes_left,
-            playing=False,
-            saved=True,
-        )
-        return self._status
-
-    def rewind(self, seconds: float) -> ReadingStatus | None:
-        del seconds
-        return self._status
-
-    def status(self) -> ReadingStatus | None:
-        return self._status
-
-
-class _FakeBooksHost:
-    def __init__(self, *, private_turn: bool = False) -> None:
-        self.speaker_profile = "adult"
-        self.speaker_guest = False
-        self.speaker_child = False
-        self.speaker_voice_known = True
-        self.perhaps_the_tv = False
-        self.private_turn = private_turn
-        self.player = _FakeBookPlayer()
-        self._books = [
-            BookSummary(
-                book_id="b1",
-                title="The Salt Almanac",
-                author="J. Rowan",
-                pct=42.0,
-                chapter_index=4,
-                chapter_title="Chapter 4",
-                chapter_minutes_left=18.0,
-                book_minutes_left=140.0,
-            )
-        ]
-
-    def decide(self, facts: BooksFacts) -> BooksOutcome:
-        return decide_books(facts)
-
-    def reading(self) -> list[BookSummary]:
-        return list(self._books)
-
-    def find(self, query: str) -> list[BookSummary]:
-        low = query.lower()
-        return [b for b in self._books if low in b.title.lower()]
-
-
 def _make_fake_home() -> FakeHome:
     devices = (
         Device("kitchen light", "light", "light.kitchen", ("brightness",)),
@@ -491,24 +400,6 @@ def _run_gateway_phrase(
         turn_id="seed-1",
         visibility="person",
     ))
-
-    # HouseholdBrain does not yet attach books_host into skill_extra; inject it for the books route test.
-    books_host = _FakeBooksHost()
-    if case.ability == "books" and case.phrase in ("go back a bit", "pause my book"):
-        books_host.player.start(books_host.reading()[0])
-    orig_adapter = brain_mod._AssistantAdapter
-
-    def _adapter_with_books(*args: Any, **kwargs: Any) -> Any:
-        if case.ability == "books":
-            extra = dict(kwargs.get("skill_extra") or {})
-            extra["books"] = {"books_host": books_host}
-            kwargs["skill_extra"] = extra
-        adapter = orig_adapter(*args, **kwargs)
-        if case.ability == "books":
-            adapter.books_host = books_host
-        return adapter
-
-    monkeypatch.setattr(brain_mod, "_AssistantAdapter", _adapter_with_books)
 
     app = create_app(cfg)
 
