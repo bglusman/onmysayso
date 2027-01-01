@@ -329,7 +329,8 @@ def _speaker(v: Any) -> TurnSpeaker:
     account = _account(v["account"])
     check = None if v.get("check") is None else _inline_check(v["check"])
     voice = parse_voice_wire(v.get("voice"))
-    return TurnSpeaker(account=account, check=check, voice=voice)
+    others = _opt(_bool("speaker.others_listening"))(v.get("others_listening"))
+    return TurnSpeaker(account=account, check=check, voice=voice, others_listening=others)
 
 
 # ------------------------------------------------------------------------------------------------ messages
@@ -380,6 +381,7 @@ class TurnSpeaker:
     account: str
     check: InlineSpeakerCheck | None = None
     voice: SpeakerVoice | None = None
+    others_listening: bool | None = None  # True: the reply is also heard by somebody else in this call, as far as the call can tell
 
 
 @dataclass(frozen=True)
@@ -781,6 +783,8 @@ def _encode_value(v: Any) -> Any:
             out["check"] = _encode_value(v.check)
         if v.voice is not None:
             out["voice"] = _encode_value(v.voice)
+        if v.others_listening is not None:
+            out["others_listening"] = v.others_listening
         return out
     if isinstance(v, SpeakerVoice):
         return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),

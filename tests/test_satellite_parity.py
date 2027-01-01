@@ -291,6 +291,7 @@ KNOWN_CORE_BRAIN_HOOKS: dict[str, str] = {
     "accepts_check": "voice_recognition",
     "accepts_voice_context": "wake_word_by_voice",
     "accepts_known_by": "who_am_i",
+    "accepts_others_listening": "core plumbing",
     "accepts_turn_source": "followup_listening",
     "accepts_spoken_question": "confirmation",
     "accepts_stream": "core plumbing",

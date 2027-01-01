@@ -144,9 +144,13 @@ class ForgetRequest:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
-        extra = self._find_extra(ctx.user, what) if self._find_extra is not None else []
+        others = bool(getattr(ctx.memory, "others_listening", False))
+        # Recent turns and marks say again what was said alone, and nothing tells which of it is private.
+        extra = self._find_extra(ctx.user, what) if self._find_extra is not None and not others else []
         # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.
         merged = texts or list(dict.fromkeys(extra))
+        if not merged and others:  # always the same words, so they do not tell that there is something
+            return Untried(f"Nothing that others may hear matched {what!r}.", "I found nothing like that which others here may hear. Ask me again when we are alone")
         if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")
@@ -192,6 +196,8 @@ class ForgetRequest:
             if no_voice_for:
                 return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
             return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
+        if before.private and getattr(ctx.memory, "others_listening", False):  # somebody joined since the question: it cannot be looked up now
+            return f"Others are listening now, so I kept {before.it}. Ask me again when we are alone."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
         core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
         try:

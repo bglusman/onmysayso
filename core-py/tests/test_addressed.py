@@ -514,6 +514,7 @@ def test_on_mode_never_drops_on_binary_local_backend_and_warns_at_startup(
 def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on() -> None:
     from onmysayso_voice.speakerid.policy import Tier
     from onmysayso_voice.transport import Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
+    from onmysayso_voice.transport.types import TransportCapabilities
 
     async def run() -> None:
         seen: list[dict[str, Any]] = []
@@ -525,7 +526,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
             if False:
                 yield b""
 
-        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop)
+        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop, capabilities=TransportCapabilities)
 
         class _Brain:
             accepts_voice_context = True

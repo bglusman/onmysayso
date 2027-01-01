@@ -14,6 +14,9 @@ from household.decisions import (
     AskFirstFacts, DecisionResult, DecisionStatus, OpenQuestionFacts, OpenQuestionOutcome,
     TurnAccessFacts, decide, unwrap_decision,
 )
+from household.gateway import SlotState, SlotView
+from household.policy import TurnDecision, decide_turn
+from onmysayso_voice.speakerid.access import PROFILES, Cap
 
 
 def test_a_result_holds_a_value_exactly_when_it_is_decided():
@@ -75,3 +78,19 @@ def test_open_question_decision_table(turn_source: str | None, within_window: bo
         asked_by_profile="adult", same_account=True, room="kitchen", within_window=within_window,
     )
     assert unwrap_decision(decide("open_question", facts)) == OpenQuestionOutcome(allow=expected)
+
+
+@pytest.mark.parametrize("ceiling", ["adult", "teen", "child"])
+def test_others_listening_takes_only_the_hearing_of_private_things(ceiling: str) -> None:
+    """Rights to do something, the person and the profile stay; a limit that lowered the turn stays the reason."""
+    def turn(others: bool, limit: str | None = None) -> TurnDecision:
+        slot = SlotView(account="a", state=SlotState.IDENTIFIED, person="Alice", ceiling=ceiling, caps=PROFILES[ceiling],
+                        others_listening=others)
+        return decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot, limit=limit).with_own_memory()
+
+    alone, group = turn(False), turn(True)
+    assert alone.own_private_reader or alone.allows(Cap.READ_PRIVATE_MEMORY)
+    assert not group.own_private_reader and not group.allows(Cap.READ_PRIVATE_MEMORY)
+    assert group.access.caps == alone.access.caps & ~Cap.READ_PRIVATE_MEMORY
+    assert (group.profile, group.person, group.keeps_to_self) == (alone.profile, alone.person, alone.keeps_to_self)
+    assert turn(True, "restricted").lowered == turn(False, "restricted").lowered

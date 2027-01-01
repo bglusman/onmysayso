@@ -47,6 +47,7 @@ NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a
 NOTIFY_LEAST = {"timer": "A timer is done.", "alarm": "An alarm is ringing.", "reminder": "You have a reminder."}
 # A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
 ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
+ROSTER_S = 0.5  # how long a turn waits to hear who is in the call; longer counts as others being there
 HOUSEHOLD_KEPT_S = 120.0  # what somebody announces to a room is not begun later than this after it came
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
@@ -657,6 +658,7 @@ class VoiceCore:
         self._abandoned = self._mic_closed = 0
         self._spoken_question: str | None = None
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
+        self._in_company = False  # the last turn was heard by others in the call, too
         self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
@@ -1901,6 +1903,10 @@ class VoiceCore:
         if stop_core:
             self._gate.close_window(room_who.identity)
             self._gate.close_window(who.identity)
+        others_listening = await self._others_listening(transport, room_who.identity)
+        if others_listening and not self._in_company:
+            self._rest.clear()  # somebody joined: the rest of a reply that began without them is not read out to them
+        self._in_company = others_listening
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
@@ -1940,6 +1946,8 @@ class VoiceCore:
             kwargs["check"] = check
         if known is not None and getattr(self._brain, "accepts_known_by", False):
             kwargs["known_by"] = known
+        if others_listening and getattr(self._brain, "accepts_others_listening", False):
+            kwargs["others_listening"] = True
         if getattr(self._brain, "accepts_voice_context", False):
             if self._gate.switchable:  # without it the core offers no way to change the mode
                 kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
@@ -2157,6 +2165,20 @@ class VoiceCore:
         if transport is None:
             return
         self._keep(self._announce(transport, account, kind, text))
+
+    async def _others_listening(self, transport: Transport, account: str) -> bool:
+        """Whether anybody besides ``account`` is in the call now, with a microphone or without. Only a transport that says it
+        knows (``knows_listeners``) is asked: in a room at home everybody present is trusted. Who sits beside a caller,
+        and who joins while the reply is spoken, is not known here."""
+        if not transport.capabilities().knows_listeners:
+            return False
+        try:
+            # Somebody nothing explains yet may take seconds to look up, and is not ``account``: no need to wait for it.
+            roster = await asyncio.wait_for(transport.roster(), ROSTER_S)
+        except Exception as e:  # noqa: BLE001 - a call that cannot say who is there is taken for one with others in it
+            log.warning("who is in the call is not known: %s", type(e).__name__)
+            return True
+        return roster is None or any(s is None or s.identity.lower() != account.lower() for s in roster)
 
     async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str,
                                  *, household: bool = False) -> str:

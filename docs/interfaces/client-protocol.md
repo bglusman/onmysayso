@@ -112,6 +112,10 @@ client                                   server
 {"type":"turn.start","turn_id":"t-0004","input":"game_timeout","speaker":{"account":"@alice:example.org"}}
 ```
 
+```json c2s
+{"type":"turn.start","turn_id":"t-0009","input":"text","text":"when is my appointment","speaker":{"account":"@alice:example.org","others_listening":true}}
+```
+
 - `turn_id`: chosen by the client, unique per connection (same character set as `device_id`).
 - `input: "text"`: `text` is required, at most `max_text_chars`; the turn is complete when the message arrives
   (no `turn.end`). `input: "audio"`: binary frames follow, then `turn.end`.
@@ -133,6 +137,10 @@ client                                   server
   nothing is forgotten before the person says a few more words, and what is said is not written to their memory. A client sends `session`
   only to a server with `voice_session` among its `features`: an older one leaves such a block out and takes the turn for the account's. A model
   outside the house and a guest get no names. A `voice` block that the server does not understand is left out; the turn goes on.
+  `others_listening: true` says that somebody else in the call hears the reply, too. For that turn the `turn_access` policy decision
+  by default takes away what is private to the speaker: their private memory is not read, `forget` does not read it out, and what was said
+  while they were alone is not repeated to the model. What the speaker may do is unchanged. A call sends it for each turn; a room at home,
+  where everybody present is trusted, does not.
 - `listening_mode`, `reply_max_words`, `turn_source`, `spoken_question`, `playing`: optional, additive, gateway voice clients. `listening_mode` is `always | wake_word`,
   the mode the call is in **now**; the server tells the model, so it never has to guess, and `set_listening_mode` asked
   for the mode the call is already in changes nothing and says so. A client that leaves it out has a fixed mode: the

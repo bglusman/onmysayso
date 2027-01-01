@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from household.decisions import is_heard_by_others
 from household.forget import repeats
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -240,6 +241,7 @@ class TurnMemoryView:
         self._history = history
         self._session = session_id
         self._access = access
+        self.others_listening = is_heard_by_others(access.reason)  # nothing private to the speaker is read out or repeated
         self._no_store = no_store
         self._guest = guest
         self._open_items_fn = open_items_fn
@@ -290,7 +292,7 @@ class TurnMemoryView:
         return self._history.repeats_private(viewer, endpoint)
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        if self.prompt_endpoint is not None:
+        if self.prompt_endpoint is not None and not self.others_listening:  # what was said alone is not repeated
             events = self._history.events(self._session, self._viewer(viewer), endpoint=self.prompt_endpoint)
         else:
             events = self._history.events(self._session, self._viewer(viewer))

@@ -25,7 +25,7 @@ from onmysayso_voice.transport.child_training import ChildTraining
 from onmysayso_voice.transport.core import spoken_times
 from onmysayso_voice.transport.raw_audio import CallAudioLog
 from onmysayso_voice.transport.segment import LEAD_MS
-from onmysayso_voice.transport.types import TurnCheck
+from onmysayso_voice.transport.types import TransportCapabilities, TurnCheck
 
 SEED = 20261217
 ADULT, CHILD = Speaker("acct-adult", Tier.ADULT), Speaker("acct-child", Tier.RESTRICTED)
@@ -3280,3 +3280,77 @@ def test_an_announcement_that_comes_when_nobody_is_listening_is_dropped_at_once(
         assert brain.states == [("ann-1", "dropped")]
 
     run(scenario())
+
+
+# ---------------------------------------------------------------------------------------------- who hears a reply
+
+class _CallTransport(FakeTransport):
+    """A call: it knows who is in it."""
+
+    def capabilities(self):
+        return TransportCapabilities(knows_listeners=True)
+
+
+class _ListenerBrain(StubBrain):
+    accepts_others_listening = True
+
+    def __init__(self, reply="ok"):
+        super().__init__(reply)
+        self.others = []
+
+    async def reply(self, text, history, access, *, others_listening=False):
+        self.others.append(others_listening)
+        return await super().reply(text, history, access)
+
+
+def _others_told(transport) -> bool:
+    brain = _ListenerBrain()
+    voice = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=StubSynthesizer(), brain=brain)
+    run(voice._turn(transport, ADULT, LOUD(600)))
+    return brain.others == [True]
+
+
+@pytest.mark.parametrize(("roster", "others"), [
+    ([ADULT], False), ([ADULT, Speaker("ACCT-adult", Tier.ADULT)], False),  # a second device of the same account
+    ([ADULT, CHILD], True), ([ADULT, Speaker("acct-other", Tier.ADULT)], True), ([ADULT, None], True), (None, True)])
+def test_the_brain_is_told_when_others_in_the_call_hear_the_reply(roster, others):
+    call = _CallTransport()
+    call.roster_of = roster
+    assert _others_told(call) is others
+
+
+def test_a_room_at_home_is_never_taken_for_a_call_with_others_in_it():
+    room = FakeTransport()
+    room.roster_of = [ADULT, CHILD]
+    assert _others_told(room) is False
+
+
+def test_a_call_that_cannot_say_who_is_there_counts_as_others_and_does_not_hold_up_the_turn():
+    class Slow(_CallTransport):
+        async def roster(self):
+            await asyncio.sleep(60)
+
+    class Broken(_CallTransport):
+        async def roster(self):
+            raise RuntimeError("synthetic")
+
+    began = time.monotonic()
+    assert _others_told(Slow()) and _others_told(Broken())
+    assert time.monotonic() - began < 8
+
+
+def test_the_rest_of_a_long_reply_is_not_read_out_to_somebody_who_joined():
+    async def go(joins: bool) -> tuple[list[str], list[bool]]:
+        call, brain, tts = _CallTransport(), _ListenerBrain("One two three four five. Six seven eight nine ten. " * 3), StubSynthesizer()
+        call.roster_of = [ADULT]
+        voice = VoiceCore(transcriber=StubTranscriber("tell me", "go on"), synthesizer=tts, brain=brain, reply_target_words=8,
+                          reply_absolute_words=12)
+        await voice._turn(call, ADULT, LOUD(600))
+        assert voice._rest
+        if joins:
+            call.roster_of = [ADULT, CHILD]
+        await voice._turn(call, ADULT, LOUD(600))
+        return tts.said, brain.others
+
+    assert run(go(False))[1] == [False]  # alone, "go on" reads the rest without asking again
+    assert run(go(True))[1] == [False, True]  # with somebody else there the core is asked, and told so
