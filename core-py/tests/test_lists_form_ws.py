@@ -2373,3 +2373,84 @@ def test_round2_4_failed_add_reread_prevents_undoing_older_change(tmp_path: Path
             await cfg_c.brain.shutdown()
 
     asyncio.run(case())
+
+
+def test_round3_a_different_command_is_not_a_yes() -> None:
+    from onmysayso_tools.list_parser import parse_yes_no_answer
+
+    for other in ("clear the ticked ones", "clear the ticked items", "clear all", "clear them", "clear the list",
+                  "remove them", "delete it", "yes clear the ticked ones", "yes clear all"):
+        assert parse_yes_no_answer(other, mode="confirm") is None, other
+    for yes in ("yes", "yes please", "go ahead", "do it", "yes do it", "yeah go ahead", "yes clear it"):
+        assert parse_yes_no_answer(yes, mode="confirm") == "yes", yes
+
+
+@pytest.mark.parametrize("words", ["cancel", "that's enough"])
+def test_round3_a_ringing_alarm_is_stopped_although_a_list_question_is_open(tmp_path: Path, words: str) -> None:
+    import time as _time
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")])})
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, routes=["timers", "lists"], llm_client=_ScriptedLLM([]))
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                alarm = cfg.brain._sched.set_entry(
+                    "personal-adult", kind="alarm", due_epoch=_time.time() - 5.0,
+                    label="morning alarm", owner="adult one", wall_time="06:30",
+                )
+                await say("ask", "clear the ticked ones on the shopping list")
+                await cfg.brain._sched._try_fire(alarm)
+                assert cfg.brain._sched.is_ringing("personal-adult")
+                await say("stop", words)
+                assert not cfg.brain._sched.is_ringing("personal-adult")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+
+
+def test_round3_was_that_for_me_drops_the_open_list_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import household.brain as brain_mod
+    from household.skill_router import SkillRouter
+
+    init = brain_mod._AssistantAdapter.__init__
+
+    def unsure_room(self, *a, **k) -> None:  # a wake word turn, with the "was that for me" check on
+        init(self, *a, **k)
+        self.turn_source = self.turn_source or "wake"
+        self.addressed_cfg = ("on", 0.5, 0.5, "serial")
+
+    monkeypatch.setattr(brain_mod._AssistantAdapter, "__init__", unsure_room)
+    monkeypatch.setattr(SkillRouter, "addressed", lambda self, cmd, **k: 0.4 if cmd == "did you feed the cat" else 0.99)
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")])})
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, routes=["lists"], llm_client=_ScriptedLLM([[("text", "Yes to what?")]]),
+                                        decision_client=_ListsDecisionClient())
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                await say("ask", "clear the ticked ones on the shopping list")
+                assert "was that for me" in (await say("cat", "did you feed the cat")).lower()
+                await say("no", "no")
+                await say("yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())

@@ -67,12 +67,11 @@ _CONTINUE_EXTRA = frozenset({
     "go ahead", "yes go ahead", "yeah go ahead", "yep go ahead", "sure go ahead",
     "yes continue", "yeah continue", "yes keep going", "yeah keep going", "yes read more", "yes read the rest",
 })
-_CONFIRM_ACTION = (
-    r"(?:go\s+ahead|do\s+it|clear\s+(?:it|them|all|the\s+list|the\s+ticked(?:\s+(?:ones|items|things))?)|"
-    r"remove\s+(?:it|them)|delete\s+(?:it|them))"
-)
+# Only a plain yes confirms. A sentence that names what to clear or remove is a new command, not an answer:
+# "clear the ticked ones" said to "Clear all 3 items?" must never clear all three.
 _CONFIRM_YES_RE = re.compile(
-    rf"^(?:(?:yes|yeah|yep|yup|sure)(?:\s+{_CONFIRM_ACTION})?|{_CONFIRM_ACTION})(?:\s+please)?$",
+    r"^(?:(?:yes|yeah|yep|yup|sure)(?:\s+(?:please|do\s+it|do\s+that|go\s+ahead|clear\s+it|clear\s+the\s+list))?"
+    r"|go\s+ahead|do\s+it)(?:\s+please)?$",
     re.I,
 )
 _NO_WORDS = frozenset({

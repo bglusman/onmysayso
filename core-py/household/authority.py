@@ -692,7 +692,7 @@ def _checked_dispatch(
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
         if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
-            if result.private:
+            if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
             spoken = safe_speak(skill, result)
             return skill_result_outcome(skill, result, spoken)

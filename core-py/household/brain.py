@@ -970,6 +970,7 @@ class HouseholdAgent(Agent):
                                     pending_route.abort()
                                 addr_verdict["ignored"] = False
                                 turn_log.route["via"], turn_log.route["tools"] = "unsure_wake", []
+                                _drop_stale_form()  # the next "no" or "yes" answers this question, not the list's
                                 yield UNSURE_WAKE_QUESTION
                                 return
                         if not keep_turn:
@@ -1185,6 +1186,11 @@ class HouseholdAgent(Agent):
                     raise TurnCancelled("turn cancelled")
                 if offer_reply is not None:
                     yield offer_reply
+                    return
+                # A ringing alarm has the first claim on its own words: "cancel" must not answer a list question instead.
+                if _clear_form_on_exit and (ring_first := handle_ringing(self.assistant, command)) is not None:
+                    turn_log.route["tools"] = []
+                    yield ring_first  # the list question is dropped on the way out
                     return
                 open_reply = run_open_form(
                     command,
@@ -1863,7 +1869,7 @@ class HouseholdAgent(Agent):
                     turn_log.core_private_reply = True
                     if (mp := getattr(self.memory, "mark_private", None)) is not None:
                         mp()
-                if _direct_skill(c["name"]) is not None:
+                if _direct_skill(c["name"]) is not None and not out.startswith("refused"):  # the model is told a refusal
                     called_direct.add(c["name"])
                     direct_outs.append((c["name"], out))
                 if c["name"] == "recipe" and cursors is not None and not out.startswith(("refused", "error: unknown")):
