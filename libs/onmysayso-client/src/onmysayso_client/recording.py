@@ -38,6 +38,16 @@ def ready_recording_dir(directory: str) -> None:
         raise ConfigError(f"call recording OFF (misconfigured): cannot create raw audio directory {directory}: {exc.strerror}") from exc
 
 
+def check_recording_creatable(directory: str) -> None:
+    """For ``check``, which makes nothing: refuse a missing folder that the start would not be able to make."""
+    nearest = Path(directory).absolute()
+    while not os.path.lexists(nearest):
+        nearest = nearest.parent
+    if nearest != Path(directory).absolute() and not (nearest.is_dir() and os.access(nearest, os.W_OK | os.X_OK)):
+        raise ConfigError(f"call recording OFF (misconfigured): cannot create raw audio directory {directory}: "
+                          f"{nearest} is not a folder this user can write to")
+
+
 def records_everyone(environ: Mapping[str, str] | None, accounts: Collection[str] = ()) -> bool:
     """Whether nothing said on this device is left out. ``accounts``: all who can speak on it, where that is known."""
     env = os.environ if environ is None else environ

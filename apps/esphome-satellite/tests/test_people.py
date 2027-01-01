@@ -437,7 +437,7 @@ def test_learn_and_who_from_the_command_line(tmp_path, monkeypatch, capsys):
     assert main(["learn", "alex", wav]) == 2
 
 
-async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys):
+async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
     monkeypatch.setattr("esphome_satellite.__main__.APIClient", lambda *a, **k: FakeDevice())
     monkeypatch.delenv("ESP_TOKEN", raising=False)
@@ -461,6 +461,10 @@ async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys):
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
     assert await check(config(**PEOPLE)) == 1
     assert "PROBLEM  cannot inspect raw audio directory /dev/null/raw" in capsys.readouterr().out
+    (tmp_path / "locked").mkdir(mode=0o500)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "locked" / "raw"))
+    assert await check(config(**PEOPLE)) == 1
+    assert "PROBLEM  call recording OFF (misconfigured): cannot create raw audio directory" in capsys.readouterr().out
 
 
 def by_loudness(x):  # a voice is how loud it is

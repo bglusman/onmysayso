@@ -15,7 +15,7 @@ import numpy as np
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
 from onmysayso_client.people import build_people_wiring, saved_speakers_args
-from onmysayso_client.recording import check_recording_env, ready_recording_dir, records_everyone
+from onmysayso_client.recording import check_recording_creatable, check_recording_env, ready_recording_dir, records_everyone
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
@@ -100,6 +100,7 @@ def recording_check(cfg: Config, environ: Mapping[str, str] | None = None) -> bo
     env = recording_env(cfg.recording, os.environ if environ is None else environ)
     status = check_recording_env(env, log=log)
     if status.enabled:
+        check_recording_creatable(env[DIR_ENV].strip())
         if cfg.wake != "acoustic":
             raise ConfigError("recording is on but [listening] wake is not \"acoustic\": everything said in the room would be "
                               f"recorded, all day. Unset {DIR_ENV}")

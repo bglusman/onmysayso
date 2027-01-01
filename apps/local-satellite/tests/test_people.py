@@ -12,7 +12,7 @@ import soundfile as sf
 from satfakes import ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, LoudWake, Stt, Tts, config, noise, parts, until, wake_and
 
 from local_satellite.__main__ import check, main
-from local_satellite.session import Session
+from local_satellite.session import Session, recording_check
 from onmysayso_client import people
 from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource
 from onmysayso_client.settings import ConfigError
@@ -671,3 +671,12 @@ def test_one_persons_recording_says_it_writes_nothing_without_the_voice_model(tm
     cfg = config(recording={"consent": True}, people=PEOPLE["people"] | {"profiles": str(profiles)})
     s = Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **{**parts(), "environ": env})
     assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line() and "NOT RECORDING" in caplog.text
+
+
+def test_check_says_when_the_recording_folder_cannot_be_made(tmp_path, monkeypatch, capsys):
+    (tmp_path / "locked").mkdir(mode=0o500)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "locked" / "raw"))
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
+    cfg = config(recording={"consent": True}, room={"kind": "private", "name": "office", "account": ACCOUNT})
+    with pytest.raises(ConfigError, match="cannot create raw audio directory"):
+        recording_check(cfg)
