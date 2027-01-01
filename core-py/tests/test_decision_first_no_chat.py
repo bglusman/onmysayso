@@ -90,6 +90,12 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("announce", "announce", "tell the kids it's bedtime"),
     PhraseCase("announce", "announce", "broadcast that tea is ready"),
     PhraseCase("announce", "announce", "tell Kael to come down"),
+    # shopping and to-do lists
+    PhraseCase("lists", "lists", "add milk to the shopping list"),
+    PhraseCase("lists", "lists", "what's on the shopping list"),
+    PhraseCase("lists", "lists", "tick off eggs on the shopping list"),
+    PhraseCase("lists", "lists", "take bread off the shopping list"),
+    PhraseCase("lists", "lists", "read the shopping list"),
     # books (books)
     PhraseCase("books", "books", "read me my book", xfail_reason=BOOKS_NOT_CONNECTED),
     PhraseCase("books", "books", "continue reading my book", xfail_reason=BOOKS_NOT_CONNECTED),

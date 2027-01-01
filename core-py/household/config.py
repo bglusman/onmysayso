@@ -27,7 +27,7 @@ from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
-from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS
+from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, TARGET_PICKERS, validate_skill_settings
 from onmysayso_tools.media import MediaConfig, parse_tv
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 from onmysayso_voice.stt_hints import clean_words
@@ -1032,6 +1032,7 @@ class HouseholdConfig:
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
+    skills: Mapping[str, Any] = field(default_factory=dict)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     gathering: GatheringConfig = field(default_factory=GatheringConfig)
@@ -1451,6 +1452,21 @@ def _parse_books(raw: Any, *, environ: Mapping[str, str]) -> BooksConfig | None:
     return BooksConfig(url=url, user=user, password=password)
 
 
+def _parse_skills(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("skills must be an object mapping skill names to settings")
+    checked: dict[str, Mapping[str, Any]] = {}
+    for name, val in raw.items():
+        if not isinstance(name, str) or not _SKILL_NAME_RE.fullmatch(name):
+            raise ValueError(f"skills: invalid skill name {name!r}")
+        if not isinstance(val, dict):
+            raise ValueError(f"skills.{name} must be an object")
+        checked[name] = val
+    return validate_skill_settings(checked)
+
+
 def parse_config(
     raw: dict[str, Any],
     *,
@@ -1489,6 +1505,7 @@ def parse_config(
         timezone = _parse_tz(raw.get("timezone"))
         places = {DEFAULT_PLACE: PlaceConfig(DEFAULT_PLACE, ha, speakers, forecast, timezone)}
     decisions = _parse_decisions(raw.get("decisions"), environ=env)
+    skills = _parse_skills(raw.get("skills"))
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
     gathering = _parse_gathering(raw.get("gathering"))
@@ -1620,6 +1637,7 @@ def parse_config(
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,
         decisions=decisions,
+        skills=skills,
         policy=policy,
         debug=debug,
         timezone=timezone,

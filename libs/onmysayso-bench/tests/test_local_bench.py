@@ -153,3 +153,210 @@ def test_reply_probe_repeats_and_reports_p95(monkeypatch):
     monkeypatch.setattr(local_bench, "chat", lambda *_a, **_k: {"ttft_ms": 5.0, "completion_tokens": 20})
     out = local_bench.reply_probe("http://x", "m", "off", {}, runs=4)
     assert out["reply_runs"] == 4 and out["reply_total_ms_p95"] is not None
+
+
+def test_stream_metrics_decode_tps_credibility_boundaries():
+    # Just below token limit (7 < 8) -> None; at limit (8) -> value.
+    ev_7 = [(0.0, _d(content="a")), (0.2, _d(content="b")), (0.2, {"choices": [], "usage": {"completion_tokens": 7}})]
+    ev_8 = [(0.0, _d(content="a")), (0.2, _d(content="b")), (0.2, {"choices": [], "usage": {"completion_tokens": 8}})]
+    assert stream_metrics(ev_7, t0=0.0)["decode_tps"] is None
+    assert stream_metrics(ev_8, t0=0.0)["decode_tps"] == 35.0
+
+    # Just below span limit (0.049 < 0.05) -> None; at limit (0.05) -> value.
+    ev_fast = [(0.0, _d(content="a")), (0.049, _d(content="b")), (0.049, {"choices": [], "usage": {"completion_tokens": 11}})]
+    ev_ok = [(0.0, _d(content="a")), (0.05, _d(content="b")), (0.05, {"choices": [], "usage": {"completion_tokens": 11}})]
+    assert stream_metrics(ev_fast, t0=0.0)["decode_tps"] is None
+    assert stream_metrics(ev_ok, t0=0.0)["decode_tps"] == 200.0
+
+
+def test_stream_metrics_treats_error_object_in_200_stream_as_error():
+    import pytest
+
+    from onmysayso_bench import local_bench
+
+    ev = [(0.1, _d(content="hi")), (0.2, {"error": {"message": "secret server error", "code": 500}})]
+    with pytest.raises(ValueError, match="stream_error"):
+        stream_metrics(ev, t0=0.0)
+
+    # Through local_bench.run, an error object in a 200 stream counts in errors (not correct/missed).
+    def bad_chat(*_a, **_k):
+        return stream_metrics(ev, t0=0.0)
+
+    orig_chat = local_bench.chat
+    local_bench.chat = bad_chat  # type: ignore[assignment]
+    try:
+        out = local_bench.run("http://x", "m", "off", 64, {}, convos={"c": [("t1", "hi", [None])]})
+    finally:
+        local_bench.chat = orig_chat
+    assert out["errors"] == 1
+    assert out["correct_rate"] == 0.0
+    assert "secret server error" not in str(out["error_samples"])
+
+
+class _FakeHTTPResp:
+    def __init__(self, lines: list[bytes], raise_after: BaseException | None = None):
+        self._lines = lines
+        self._raise_after = raise_after
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def __iter__(self):
+        yield from self._lines
+        if self._raise_after is not None:
+            raise self._raise_after
+
+
+def test_chat_rejects_html_plain_json_non_streaming_empty_and_cut_streams(monkeypatch):
+    import json
+
+    import pytest
+
+    from onmysayso_bench import local_bench
+
+    bad_payloads = [
+        ("html_200", [b"<html><body><h1>502 Bad Gateway</h1></body></html>\n"]),
+        ("plain_json_error", [b'{"error": {"message": "overloaded"}}\n']),
+        ("non_streaming_reply", [b'{"choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}\n']),
+        ("empty_sse_done", [b"data: [DONE]\n"]),
+        ("role_only_sse", [
+            b'data: {"choices": [{"delta": {"role": "assistant"}, "finish_reason": "stop"}]}\n',
+            b"data: [DONE]\n",
+        ]),
+        ("reasoning_only_sse", [
+            b'data: {"choices": [{"delta": {"reasoning_content": "thinking"}, "finish_reason": "stop"}]}\n',
+            b"data: [DONE]\n",
+        ]),
+        ("cut_stream", [
+            b'data: {"choices": [{"delta": {"content": "hello"}}]}\n',
+        ]),
+        ("malformed_json_sse", [
+            b"data: {not json\n",
+            b"data: [DONE]\n",
+        ]),
+        ("bad_choices_type", [
+            b'data: {"choices": "oops"}\n',
+            b"data: [DONE]\n",
+        ]),
+        ("hollow_tool_call", [
+            b'data: {"choices": [{"delta": {"tool_calls": [{}]}, "finish_reason": "stop"}]}\n',
+            b"data: [DONE]\n",
+        ]),
+    ]
+    for label, lines in bad_payloads:
+        monkeypatch.setattr(local_bench.urllib.request, "urlopen", lambda *_a, _l=lines, **_k: _FakeHTTPResp(_l))
+        with pytest.raises(ValueError, match="stream_error"):
+            local_bench.chat("http://fake", {"model": "m"}, {})
+        # Through run(), even a no-tool turn must count as an error and wrong (never correct=True).
+        out = local_bench.run("http://fake", "m", "off", 64, {}, convos={"c": [("t1", "hi", [None])]})
+        assert out["errors"] == 1 and out["correct_rate"] == 0.0, label
+
+    # Valid content stream with finish_reason + [DONE] passes.
+    good = [
+        b'data: {"choices": [{"delta": {"content": "Done."}}]}\n',
+        b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n',
+        b"data: [DONE]\n",
+    ]
+    monkeypatch.setattr(local_bench.urllib.request, "urlopen", lambda *_a, **_k: _FakeHTTPResp(good))
+    res = local_bench.chat("http://fake", {"model": "m"}, {})
+    assert res["text"] == "Done."
+    assert res["finish_reason"] == "stop"
+
+    # Valid tool-call stream with finish_reason only passes.
+    tool_only = [
+        b'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "set_timer", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}\n',
+    ]
+    monkeypatch.setattr(local_bench.urllib.request, "urlopen", lambda *_a, **_k: _FakeHTTPResp(tool_only))
+    res_tc = local_bench.chat("http://fake", {"model": "m"}, {})
+    assert json.loads(res_tc["tool_calls"][0]["arguments"]) == {}
+
+
+def test_dropped_or_malformed_stream_is_one_error_not_end_of_stage(monkeypatch):
+    import http.client
+
+    from onmysayso_bench import local_bench
+
+    good = [
+        b'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n',
+        b"data: [DONE]\n",
+    ]
+    seq = [
+        _FakeHTTPResp([b'data: {"choices": [{"delta": {"content": "half"}}]}\n'], http.client.IncompleteRead(b"x")),
+        _FakeHTTPResp(good),
+        _FakeHTTPResp([b"data: {broken\n"]),
+        _FakeHTTPResp(good),
+    ]
+    idx = 0
+
+    def fake_open(*_a, **_k):
+        nonlocal idx
+        r = seq[idx]
+        idx += 1
+        return r
+
+    monkeypatch.setattr(local_bench.urllib.request, "urlopen", fake_open)
+    out = local_bench.run(
+        "http://fake", "m", "off", 64, {},
+        convos={"c": [("t1", "a", [None]), ("t2", "b", [None]), ("t3", "c", [None]), ("t4", "d", [None])]},
+    )
+    assert out["turns"] == 4
+    assert out["errors"] == 2
+    assert out["correct_rate"] == 0.5
+
+    # reply_probe also isolates dropped/malformed streams per run.
+    idx = 0
+    rep = local_bench.reply_probe("http://fake", "m", "off", {}, runs=4)
+    assert rep["reply_runs"] == 4
+    assert rep["reply_ok_runs"] == 2
+    assert rep["reply_errors"] == 2
+    assert rep["reply_total_ms"] is not None
+
+
+def test_invalid_json_tool_call_on_no_tool_turn_grades_wrong(monkeypatch):
+    from onmysayso_bench import local_bench
+
+    monkeypatch.setattr(
+        local_bench, "chat",
+        lambda *_a, **_k: {
+            "ttft_ms": 10.0, "decode_tps": None, "completion_tokens": 5, "text": "",
+            "tool_calls": [{"name": "set_timer", "arguments": "{bad"}],
+        },
+    )
+    out = local_bench.run("http://fake", "m", "off", 64, {}, convos={"c": [("t1", "hi", [None])]})
+    assert out["invalid_json_calls"] == 1
+    assert out["correct_rate"] == 0.0
+    assert out["wrong_calls"] == 1
+
+
+def test_wyoming_synthesize_rejects_empty_audio(monkeypatch):
+    import io
+
+    import pytest
+
+    from onmysayso_bench import local_bench
+
+    class _FakeSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def settimeout(self, _t):
+            pass
+
+        def sendall(self, _d):
+            pass
+
+        def makefile(self, _mode):
+            return io.BytesIO(
+                b'{"type":"audio-start","data":{"rate":16000,"width":2,"channels":1}}\n'
+                b'{"type":"audio-stop"}\n'
+            )
+
+    monkeypatch.setattr(local_bench.socket, "create_connection", lambda *_a, **_k: _FakeSock())
+    with pytest.raises(ValueError, match="empty_tts_audio"):
+        local_bench.wyoming_synthesize("127.0.0.1", 10200, "hello")

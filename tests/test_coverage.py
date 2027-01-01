@@ -65,7 +65,7 @@ def test_report_cli_prints_four_classes_apart_without_served_sum(tmp_path: Path)
         {"intent": "weather_query"},
         {"intent": "news_query"},
         {"intent": "general_greet"},
-        {"intent": "lists_query"},
+        {"intent": "calendar_query"},
         {"intent": "play_game"},
         {"intent": "social_post"},
     ]

@@ -28,6 +28,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | How I Listen | "switch to push to talk"; "listen continuously" | no | sometimes | grown-up | No extra data sent by this ability. | tests only |
 | Announce | "tell everybody dinner is ready"; "announce that we leave in ten minutes"; "tell the kitchen the parcel is here" | yes | sometimes | grown-up, teen, household, guest, child (not on private turns); household, guest: only to the room they are in | No extra data sent by this ability. | tests only |
 | Books | "read me my book"; "how much is left in this chapter"; "go back a bit" | yes | sometimes | grown-up (not on private turns) | No extra data sent by this ability. | tests only |
+| Lists | "add {item} to the shopping list"; "what is on the shopping list"; "is {item} on the shopping list" | yes | sometimes | grown-up, teen, child; child: only to read, add, and undo | No extra data sent by this ability. | tests only |
 | Alarms | "wake me at 6:30"; "set an alarm for seven tomorrow"; "every weekday at 7" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice (not on private turns); guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
 | Reminders | "remind me to call the clinic on Friday at 9"; "remind me tomorrow to call the dentist"; "remind me in twenty minutes to check the oven" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice (not on private turns); teen, household, guest, child, unknown voice: only for themselves; guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
 
@@ -213,6 +214,17 @@ Read an ebook aloud from the place the person has reached, go back in it, or say
 - **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up (not on private turns)
+- **What leaves the house:** No extra data sent by this ability.
+- **Tested:** tests only
+
+### Lists
+
+Manage household shopping and to-do lists: add, read, check, tick off, remove, clear ticked or all items, or name lists. Copy each item as said and omit list when unnamed.
+
+- **Try saying:** "add {item} to the shopping list"; "what is on the shopping list"; "is {item} on the shopping list"
+- **Decision model:** yes
+- **Chat LLM:** sometimes
+- **Who may by default:** grown-up, teen, child; child: only to read, add, and undo
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only
 

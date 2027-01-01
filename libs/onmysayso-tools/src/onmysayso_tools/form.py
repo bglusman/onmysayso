@@ -243,6 +243,7 @@ class Executed:
     changed: bool = False
     failed: bool = False
     must_hear: bool = False
+    private: bool = False
 
 
 FormOutcome = Ready | Ask | HandOn
@@ -417,6 +418,7 @@ class Form:
     is_full_request: Callable[[str], bool] | None = None
     claims_compound: Callable[[str], bool] | None = None
     stop_closes: bool = False  # a bare "stop" is about this form's question as well: nothing said later is an answer to it
+    clear_on_other_turn: bool = False  # expire at the start of any turn that is not its answer, including early returns
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _FIELD_NAME_RE.fullmatch(self.name):

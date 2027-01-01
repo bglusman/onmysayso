@@ -269,6 +269,7 @@ class SkillResult:
     status: SkillStatus
     value: Any = None
     reason: str = ""
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,6 +354,7 @@ class Skill:
     limits: tuple[PolicyLimit, ...] = field(default=(), kw_only=True)  # what its policy decision narrows, for the list of abilities
     llm: SkillLlm | None = field(default=None, kw_only=True)
     decision_model: bool | None = field(default=None, kw_only=True)
+    direct_reply: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:
@@ -366,7 +368,7 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: cap must be a Cap")
         if not isinstance(self.parameters, Mapping) or self.parameters.get("type") != "object":
             raise ValueError(f"skill {self.name!r}: parameters must be a JSON Schema object")
-        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private"):
+        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private", "direct_reply"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"skill {self.name!r}: {flag_name} must be boolean")
         if self.tool is not None:

@@ -519,7 +519,7 @@ def skill_result_outcome(skill: Skill, result: SkillResult, spoken: str) -> str:
     """Convert a ``SkillResult`` and its spoken text into an ``Outcome`` or ``Looked`` string."""
     match result.status:
         case SkillStatus.OK:
-            if skill.changes:
+            if skill.changes and not isinstance(result.value, Looked):
                 return Changed(spoken, "" if spoken == FALLBACK_SPOKEN[SkillStatus.OK] else spoken)
             return Looked(spoken)
         case SkillStatus.REFUSED:
@@ -692,6 +692,8 @@ def _checked_dispatch(
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
         if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
+            if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
+                ctx.assistant.core_private_reply = True
             spoken = safe_speak(skill, result)
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
