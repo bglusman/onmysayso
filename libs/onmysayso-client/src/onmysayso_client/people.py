@@ -207,6 +207,10 @@ class NoVoiceModel(ConfigError):
     """The voice model cannot be loaded: nobody can be told apart by voice."""
 
 
+_NO_CALL = ("A call agent does not start without it: in a call an unrecognized voice counts as the account holder, "
+            "so a child on a parent's phone would get the parent's rights")
+
+
 def _embedder(model: str) -> Embed:
     try:
         return load_embedder(model)
@@ -306,8 +310,9 @@ def build_people_wiring(
 ) -> tuple[Any, Any]:
     """Shared ``[people]`` wiring for every voice satellite (house mics and calls).
 
-    Returns ``(person_picker, brain_for_core)``. Without a loadable voice model the satellite still starts: every voice is an
-    unknown one, and ``person_picker.voice_problem`` says why (``None`` otherwise).
+    Returns ``(person_picker, brain_for_core)``. Without a loadable voice model a satellite still starts: every voice is an
+    unknown one, and ``person_picker.voice_problem`` says why (``None`` otherwise). With ``default_account_fallback`` an
+    unknown voice can have the account's rights, so there the missing model raises ``NoVoiceModel``.
     """
     from onmysayso_client.hearing import CallAccountPicker, CeilingPicker, RecordingPicker, TurnSource
 
@@ -320,6 +325,8 @@ def build_people_wiring(
             else:
                 picker = load_picker(people, brain, clock=clock, channel=channel)
         except NoVoiceModel as e:
+            if default_account_fallback:
+                raise NoVoiceModel(f"{e}. {_NO_CALL}") from e
             problem = str(e)
             log.error("NO VOICE RECOGNITION: %s. Until that is fixed and this program is started again, every voice is treated "
                       "as an unknown one and nobody new can be introduced", problem)
@@ -347,7 +354,8 @@ def check_people(people: People, *, channel: VoiceChannel = VoiceChannel.HOUSE) 
         if can_introduce(people):
             introductions(people, None, channel=channel)
     except NoVoiceModel as e:
-        raise ConfigError(f"{e}. A satellite still starts without it, and treats every voice as an unknown one") from e
+        then = _NO_CALL if channel is VoiceChannel.CALL else "A satellite still starts without it, and treats every voice as an unknown one"
+        raise ConfigError(f"{e}. {then}") from e
     known = sorted(set(people.accounts) | (set(people.newcomers) & set(picker.store.roles)))
     return f"voices of {', '.join(known)}"
 

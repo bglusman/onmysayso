@@ -126,22 +126,17 @@ def test_missing_or_corrupt_profile_store_fails_closed(tmp_path: Path) -> None:
     assert picker_corrupt.ceiling is Tier.RESTRICTED
 
 
-async def test_without_a_voice_model_every_voice_is_unknown_and_the_call_rules_hold(tmp_path, monkeypatch, caplog):
+def test_a_call_does_not_start_without_the_voice_model(tmp_path, monkeypatch):
     monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
     store = ProfileStore()
     store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])], channel=VoiceChannel.CALL)
     store.save(tmp_path / "voices.npz")
     people = People(tmp_path / "voices.npz", "campplus", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
-
-    picker, brain = build_people_wiring(people, "core", private=False, unknown_ceiling=Tier.RESTRICTED,
-                                        channel=VoiceChannel.CALL, default_account_fallback=True)
-
-    assert brain == "core" and "campplus" in picker.voice_problem and "NO VOICE RECOGNITION" in caplog.text
-    caller = Speaker("k-kael", Tier.ADULT)
-    # who starts with the wake phrase is their account's person, as with any voice that is not recognized
-    assert await picker.pick(bytes(32000), default_speaker=caller) == "k-kael" and picker.ceiling is Tier.ADULT
-    assert await picker.pick(bytes(32000), default_speaker=caller, followup=True) == "k-someone"
-    assert picker.ceiling is Tier.RESTRICTED and picker.known_by.how == "none"
+    with pytest.raises(ConfigError, match=r"campplus_sv_en_voxceleb_16k\.onnx.*call agent does not start"):
+        build_people_wiring(people, "core", private=False, unknown_ceiling=Tier.RESTRICTED,
+                            channel=VoiceChannel.CALL, default_account_fallback=True)
+    with pytest.raises(ConfigError, match="call agent does not start"):
+        check_people(people, channel=VoiceChannel.CALL)
 
 
 def test_the_missing_voice_model_is_named_with_its_folder_setting_and_source(tmp_path, monkeypatch):
