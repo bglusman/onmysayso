@@ -64,23 +64,6 @@ class _AfterWake(TranscriptWakeDetector):
         return WakeMatch("") if ends else None
 
 
-class _LocalStreamSink:
-    """Routes background audio stream samples into ``LocalTransport.audio``'s separate duckable buffer."""
-
-    def __init__(self, transport: LocalTransport) -> None:
-        self._transport = transport
-
-    @property
-    def sample_rate(self) -> int:
-        return self._transport.sample_rate
-
-    def write(self, pcm: bytes, sample_rate: int) -> None:
-        self._transport.write(pcm, sample_rate)
-
-    def stop(self) -> None:
-        self._transport.stop_stream()
-
-
 class SileroFrames:
     """Silero as the core's ``VoiceActivity`` (one stream each)."""
 
@@ -193,8 +176,6 @@ class Session:
                                         echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
                                         retry_s=retry_s)
         self.transport.recorder = self._recorder
-        if callable(set_sink := getattr(self._brain, "set_stream_sink", None)):
-            set_sink(_LocalStreamSink(self.transport))
         gated.transport = self.transport
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.

@@ -29,7 +29,6 @@ from livekit_agent.config import Config, wake_word_status_line
 from livekit_agent.lk_transport import LiveKitTransport
 from livekit_agent.matrix_client import MatrixClient, MatrixError
 from livekit_agent.matrix_config import MatrixConfig
-from livekit_agent.room_agent import play_in_call
 
 log = logging.getLogger("livekit_agent.matrix")
 CANCEL_TRIES, CANCEL_PAUSE_S = 3, 0.05
@@ -329,7 +328,6 @@ class CallSession:
             transport = self._transport = LiveKitTransport(room, self._ids.resolve, agent_identity=self._cfg.agent_name,
                                                            playback_rate=self._cfg.tts_sample_rate, **self._transport_kwargs)
             core = self._build_core(self._cfg, room=self._room)
-            play_in_call(core, transport, self._cfg.tts_sample_rate)  # before run: the core is told at connect what can be played
             core_task = asyncio.create_task(core.run(transport))
             await publisher.start()  # visible in the call only once we can hear and speak
             self.joined = True

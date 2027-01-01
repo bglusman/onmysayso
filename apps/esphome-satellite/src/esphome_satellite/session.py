@@ -134,16 +134,6 @@ class Session:
         self.transport.on_mic_closed = self.core.microphone_closed
         self.transport.on_listen_start = self._listen_start
         self.transport.on_listen_end = self._listen_end
-        if callable(set_urls := getattr(self._brain, "set_stream_url_handlers", None)):
-            set_urls(
-                lambda _sid, url, _kind, _title, _seek, vol: (
-                    self.device.control_media("volume", vol) if vol is not None else None,
-                    self.device.play_media_url(url),
-                ),
-                lambda _sid, action, vol: self.device.control_media(action, vol),
-            )
-            if hasattr(self.device, "on_media"):  # a stand-in for the device plays nothing beside the voice
-                self.device.on_media = getattr(self._brain, "stream_url_state", self.device.on_media)
         if callable(plays_here := getattr(self._brain, "plays_here", None)):
             self.transport.plays_here = lambda: bool(plays_here())
         self.core_problem: str | None = "connecting to the core" if hasattr(self._brain, "ensure_connected") else None
