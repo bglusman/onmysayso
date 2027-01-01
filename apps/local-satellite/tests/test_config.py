@@ -239,7 +239,11 @@ def test_turn_silence_s_with_people_caps_detector_headroom_and_session_hang(tmp_
     assert s_injected.core._unfinished_wait_s == pytest.approx(1.4)
 
 
-def test_the_example_wake_phrases_need_no_extra_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "sentencepiece", None)  # as `uv sync --locked` leaves it: not installed
+def test_the_install_steps_add_what_the_example_wake_phrases_need(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "sentencepiece", None)  # as a sync without extras leaves it: not installed
     phrases = tomllib.loads(EXAMPLE.read_text())["listening"]["phrases"]
-    assert keyword_lines(tuple(p.upper() for p in phrases), 2.0, 0.15, tmp_path / "bpe.model")
+    try:
+        keyword_lines(tuple(p.upper() for p in phrases), 2.0, 0.15, tmp_path / "bpe.model")
+    except ImportError:
+        for readme in (EXAMPLE.parents[2] / "README.md", EXAMPLE.with_name("README.md")):
+            assert "uv sync --locked --extra wake" in readme.read_text(), readme

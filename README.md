@@ -30,7 +30,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
 - **Plex music playback**: Plex music playback is not set up.
 - **Matrix end-to-end encrypted calls & chats**: Not implemented yet. Typed chat works in direct chats without encryption, and whoever runs the Matrix server can read it. Calls are joined only in unencrypted rooms with `allow_unencrypted_rooms = true`, a setting for a first test.
 - **In-place update rollbacks**: `onmysayso setup rollback` refuses to roll back a run that replaced code on an existing installation and prints how to set the desired `commit` in your site file and re-apply.
-- **The old name is still in it**: the default wake word of the computer satellite is "Librarian", from an earlier name of the project, and some settings and voices are called that too. You can set other phrases; the default will change.
+- **The old name is still in it**: a computer satellite whose config names no `phrases` still listens for "Librarian", from an earlier name of the project, and some settings and voices are called that too. The example config uses "Say So".
 - **Untested ESPHome hardware**: FutureProofHomes Satellite1, `linux-voice-assistant`, ReSpeaker XVF3800, and EchoMuse/echo-dot-assist are untested.
 
 ## What you need
@@ -105,7 +105,7 @@ run `sudo onmysayso-admin-apply --refresh-page` so the page sees the file.
 **Change, update, remove.** Always `sudo .venv/bin/onmysayso setup plan`, and then the command in its last line.
 
 - Settings are in `onmysayso.site.toml`; every one is described in `deploy/<component>/component.toml`.
-- Update: `git pull`, `uv sync --locked`, and put what `git rev-parse HEAD` prints into `commit` in that file.
+- Update: `git pull`, `uv sync --locked` (add `--extra wake` if a local satellite runs from this checkout), and put what `git rev-parse HEAD` prints into `commit` in that file.
 - Home Assistant: `ha_url = "http://<address>:8123"` and `ha_token_env = "HA_TOKEN"` under `[components.core.config]`, and the token in
   `secrets.env` as above. From then on it really switches things. By itself that is only one light called `light.office_lamp`: for the
   rest of the home set `"home_tool": true` under `ha` in `/etc/onmysayso/household.json`, then
@@ -129,7 +129,7 @@ This is the path by hand, with a microphone and a speaker, and without services.
 1. **Install Python dependencies** (Python 3.12 and `uv` 0.14.0):
    ```sh
    unset UV_ENV_FILE
-   uv sync --locked
+   uv sync --locked --extra wake      # `wake` is what the local satellite example's wake phrase needs
    ```
    *How to tell it worked:* exits 0 and creates `.venv` (1 to 2 GB; 1.8 GB on an Apple silicon Mac).
 2. **Prepare a household config and device token** (do not commit your copy):
@@ -170,7 +170,7 @@ This is the path by hand, with a microphone and a speaker, and without services.
    uv run local-satellite check
    uv run local-satellite run
    ```
-   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Librarian, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
+   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Hey say so, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
 6. **Optional extras** (skip for a first spoken answer):
    - Home Assistant control: set `ha.url`, `ha.token_env`, `ha.dry_run: false` and `ha.home_tool: true`. Without `home_tool` the only light it can switch is `light.office_lamp`.
    - Music via Music Assistant: set `media.music.backend` to `"music_assistant"` and your `media.speakers` entity.
@@ -190,6 +190,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    ```sh
    ./scripts/check
    ```
+   The gate syncs without extras, so run `uv sync --locked --extra wake` again before starting a local satellite from the same checkout.
    Use `./scripts/check --fast` to skip the `gitleaks` commit-history scan locally. (`spec/check` Dafny proofs run when `dafny` is installed.)
 3. **Check your site and components** (after creating your uncommitted config files):
    - Infrastructure health & config check: `uv run onmysayso doctor --site <site.toml>`
