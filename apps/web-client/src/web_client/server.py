@@ -293,6 +293,9 @@ class Connection:
             raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
+        # "!…" and "#…" are chat ids, which the assistant is never told as a room.
+        if self.room and not self.room.startswith(("!", "#")) and (problem := m.room_name_problem(self.room)):
+            log.warning("device %s: %s", dev.device_id, problem)
         self.smoke = bool(hello.smoke)
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []

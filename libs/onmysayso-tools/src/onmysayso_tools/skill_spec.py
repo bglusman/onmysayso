@@ -355,6 +355,8 @@ class Skill:
     llm: SkillLlm | None = field(default=None, kw_only=True)
     decision_model: bool | None = field(default=None, kw_only=True)
     direct_reply: bool = field(default=False, kw_only=True)
+    # Its answer is what a person who is to think first was going to work out: not run on a turn that asks them to.
+    gives_away: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME_RE.fullmatch(self.name) or self.name == NONE_OPTION:

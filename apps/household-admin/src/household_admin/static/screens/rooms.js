@@ -29,7 +29,7 @@ export function view(data, { rest: [id], go }) {
     data.satellites.length ? rowTable(["Satellite", "How it is", "What it does", ""], data.satellites.map((s) => row([h("h2.big", {}, h("a", { href: `/rooms/${s.id}`, "data-key": `open ${s.id}` }, s.name)), h("p.small", {}, [upper(s.room || "no room"), KINDS[s.kind], s.place].filter(Boolean).join(", "))],
       h("p.chips", {}, stateChip(s), s.room_kind === "private" ? chip("hush", `Private, ${s.owner || "one person"}`) : s.tells_voices_apart ? chip("yes", "Knows voices") : s.kind === "web" ? null : chip("some", "Everybody is a guest"), s.version_state !== "unknown" && chip(s.version_state === "same" ? "yes" : "some", s.version_says), s.records && chip("some", "Records sound"), s.problem && chip("no", "Needs repair")),
       h("p", {}, s.state === "unknown" ? s.last_seen ? `Last heard ${ago(s.last_seen)}.` : "Not heard yet." : `${s.playing ? `${s.says}: ${s.playing}` : s.says}.`, " ", known(s).length ? `Speaks with ${list(known(s).map((w) => w.person))}.` : "Speaks with whoever is there."),
-      s.problem && h("p", {}, s.problem), goto("Settings", `/rooms/${s.id}`)))) : empty("It has no ears yet.", "Add a first satellite, and it can hear you.", goto("Add a satellite", "/rooms/new")),
+      s.problem && h("p", {}, s.problem), goto("Settings", `/rooms/${s.id}`, "quiet", s.name)))) : empty("It has no ears yet.", "Add a first satellite, and it can hear you.", goto("Add a satellite", "/rooms/new")),
     data.gaps.now && h("p.note", {}, data.gaps.now),
   ];
 }
@@ -103,7 +103,7 @@ function add(data, go) {
 
 function steps(data, go, again) {
   const titles = ["What is it?", "Where is it?", "Who speaks there?", "Let it in"];
-  const head = [h("ol.steps-bar", {}, titles.map((t, i) => h("li", { "aria-current": i === draft.step ? "step" : undefined, "data-done": i < draft.step }, h("span.big", {}, i + 1), t))), h("h2.big", { tabindex: "-1" }, titles[draft.step])];
+  const head = [h("ol.steps-bar", {}, titles.map((t, i) => h("li", { "aria-current": i === draft.step ? "step" : undefined, "data-done": i < draft.step }, h("span.big", {}, i + 1, i < draft.step && [h("span", { "aria-hidden": "true" }, " ✓"), h("span.sr", {}, " done")]), t))), h("h2.big", { tabindex: "-1" }, titles[draft.step])];
   const next = (check) => () => { const wrong = check?.(); if (wrong) return fieldSays(...wrong); draft.step += 1; return again(); };
   const back = draft.step > 0 && !draft.code && button("Back", () => { draft.step -= 1; again(); }, { kind: "quiet" });
   if (draft.step === 0) {

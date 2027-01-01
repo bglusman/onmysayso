@@ -16,7 +16,7 @@ from livekit.plugins import silero
 from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
 from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
-from onmysayso_voice.transport.raw_audio import RecordingStatus, check_recording_dir
+from onmysayso_voice.transport.raw_audio import RecordingStatus
 
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import build_people_wiring
@@ -106,7 +106,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         if cfg.core.voice_check == "windows":
             from pathlib import Path
 
-            from onmysayso_voice.speakerid.embedders import load_embedder
+            from onmysayso_voice.speakerid.embedders import ModelMissing, load_embedder
             from onmysayso_voice.speakerid.policy import ProfileStore
             from onmysayso_voice.speakerid.turn_check import WindowTurnChecker
 
@@ -126,6 +126,8 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                 if not all(math.isfinite(score) for score in profiles.scores(embed(probe)).values()):
                     raise ValueError("invalid voice profile scores")
                 checker = WindowTurnChecker(embed, profiles, voice_labels=cfg.core.voice_labels)
+            except ModelMissing as exc:
+                raise ConfigError(f"could not load core voice checker: {exc}") from exc
             except Exception as exc:  # fail closed if the local model or profiles cannot load
                 raise ConfigError(f"could not load core voice checker ({type(exc).__name__})") from exc
         token = secret(cfg.core.token_env, environ)
@@ -242,9 +244,6 @@ def check_recording(environ: Mapping[str, str] | None = None, *, require: bool =
                     err = f"cannot create raw audio directory {directory}: {exc}"
                     log.error("call recording OFF (misconfigured): %s", err)
                     raise ConfigError(err) from exc
-        if directory and (err := check_recording_dir(directory)) is not None:
-            log.error("call recording OFF (misconfigured): %s", err)
-            raise ConfigError(err)
     return status
 
 
