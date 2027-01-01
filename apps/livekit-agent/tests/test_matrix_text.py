@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport.access import access_for
+from test_matrix import DM, FakeHomeserver, dm_watcher, serve, watcher  # here, not in a test: it makes a logger on import
+from test_matrix import ROOM as LISTED
 
 from livekit_agent.matrix_text import ENCRYPTED_NOTICE, NOT_ALONE_NOTICE, TOO_LONG_NOTICE, TextChats
 
@@ -59,15 +62,53 @@ def said(body, sender=ALICE, n=None, msgtype="m.text", kind="m.room.message", ag
             "content": {"msgtype": msgtype, "body": body, **content}}
 
 
+async def settled(chats):
+    """Wait for everything the chats have started (answers, notices, hang-ups), however long the machine takes."""
+    async with asyncio.timeout(30):
+        while chats._tasks:
+            await asyncio.wait(set(chats._tasks))
+
+
+async def run_through(w, hs):
+    """Run the watcher until it has handled every scripted sync (it asks for the next one only then), then stop and close it."""
+    wanted = len(hs.syncs) + 1
+    task = asyncio.create_task(w.run())
+    async with asyncio.timeout(30):
+        while sum(c["path"].endswith("/sync") for c in hs.calls) < wanted:
+            assert not task.done(), task
+            await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await w._c.close()
+
+
+@contextlib.contextmanager
+def stopped_clock():
+    """The running loop's time stands still until it is moved on, so a quiet time ends when the test says so."""
+    loop = asyncio.get_running_loop()
+    real, now = loop.time, [loop.time()]
+    loop.time = lambda: now[0]
+
+    async def pass_time(seconds):
+        now[0] += seconds
+        for _ in range(3):  # a timer that is now due is run, and starts its task
+            await asyncio.sleep(0)
+
+    try:
+        yield pass_time
+    finally:
+        loop.time = real
+
+
 async def heard(*events, listed=None, others=(), asking=ALICE, then=None):
     client, brain = Client(others), Brain()
     client.asking = asking
     chats = TextChats(client, ME, ParticipantDirectory({ALICE: ("alice", Role.ADULT), KID: ("kid", Role.CHILD)}), lambda room: brain)
     chats.heard(ROOM, list(events), listed)
-    await asyncio.sleep(0.1)
+    await settled(chats)
     if then is not None:
         then(client, brain)
-        await asyncio.sleep(0.05)
+        await settled(chats)
     await chats.close()
     return client, brain
 
@@ -120,8 +161,6 @@ async def test_an_encrypted_message_is_refused_out_loud_once_and_a_failed_turn_d
 
 
 async def test_the_watcher_hands_over_what_is_written_after_it_started_and_nothing_from_before(tmp_path):
-    from test_matrix import ROOM as LISTED, FakeHomeserver, run_watcher, serve, watcher
-
     class Heard:
         def __init__(self) -> None:
             self.got: list = []
@@ -140,24 +179,25 @@ async def test_the_watcher_hands_over_what_is_written_after_it_started_and_nothi
     async with serve(hs) as url:
         w = watcher(url)
         w._text = chats = Heard()
-        await run_watcher(w)
+        await run_through(w, hs)
     assert chats.got == [(LISTED, "new", None)]
 
 
 async def test_the_connection_is_closed_once_the_chat_goes_quiet_and_not_before():
     client, brain = Client(), Brain()
-    chats = TextChats(client, ME, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), lambda room: brain, idle_s=0.1)
-    chats.heard(ROOM, [said("hi")])
-    await asyncio.sleep(0.05)
-    assert not brain.closed
-    await asyncio.sleep(0.2)
-    assert brain.closed
+    chats = TextChats(client, ME, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), lambda room: brain, idle_s=100)
+    with stopped_clock() as pass_time:
+        chats.heard(ROOM, [said("hi")])
+        await settled(chats)
+        await pass_time(99)
+        assert not brain.closed
+        await pass_time(2)
+        await settled(chats)
+        assert brain.closed
     await chats.close()
 
 
 async def test_typed_messages_are_asked_for_only_when_they_will_be_read():
-    from test_matrix import FakeHomeserver, run_watcher, serve, watcher
-
     for text, expected in ((None, False), (TextChats(Client(), ME, ParticipantDirectory({}), lambda room: Brain()), True)):
         hs = FakeHomeserver()
         hs.syncs = [{"next_batch": "s1"}]
@@ -172,7 +212,7 @@ async def test_typed_messages_are_asked_for_only_when_they_will_be_read():
                 return await sync(*args, **kw)
 
             w._c.sync = spy
-            await run_watcher(w)
+            await run_through(w, hs)
         assert asked[0] is expected
 
 
@@ -194,8 +234,6 @@ async def test_the_sync_filter_names_messages_when_they_are_wanted():
 
 
 async def test_in_a_direct_chat_learned_later_only_those_listed_for_it_are_heard(tmp_path):
-    from test_matrix import DM, FakeHomeserver, dm_watcher, run_watcher, serve
-
     class Heard:
         def __init__(self) -> None:
             self.listed = []
@@ -211,22 +249,26 @@ async def test_in_a_direct_chat_learned_later_only_those_listed_for_it_are_heard
     async with serve(hs) as url:
         w = dm_watcher(url, tmp_path)
         w._dm_rooms, w._text = [DM], (chats := Heard())
-        await run_watcher(w)
+        await run_through(w, hs)
     assert chats.listed and chats.listed[0] is not None
     assert chats.listed[0]("@friend:example.test") and not chats.listed[0]("@other:example.test")
 
 
 async def test_each_message_starts_the_quiet_time_again_also_one_that_was_refused():
     client, brain = Client(), Brain()
-    chats = TextChats(client, ME, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), lambda room: brain, idle_s=0.3)
-    chats.heard(ROOM, [said("one")])
-    await asyncio.sleep(0.2)
-    client.others = [KID]
-    chats.heard(ROOM, [said("refused")])
-    await asyncio.sleep(0.2)
-    assert not brain.closed  # the first quiet time would be over by now
-    await asyncio.sleep(0.3)
-    assert brain.closed
+    chats = TextChats(client, ME, ParticipantDirectory({ALICE: ("alice", Role.ADULT)}), lambda room: brain, idle_s=300)
+    with stopped_clock() as pass_time:
+        chats.heard(ROOM, [said("one")])
+        await settled(chats)
+        await pass_time(200)
+        client.others = [KID]
+        chats.heard(ROOM, [said("refused")])
+        await settled(chats)
+        await pass_time(200)
+        assert not brain.closed  # the first quiet time would be over by now
+        await pass_time(150)
+        await settled(chats)
+        assert brain.closed
     await chats.close()
 
 
