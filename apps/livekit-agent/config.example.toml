@@ -134,3 +134,9 @@ shim_port = 11500                   # only used with `docker compose --profile s
 model_server_url = "http://192.0.2.20:18090"
 model_name = "onmysayso-model"
 shim_router_mode = "local"
+
+# [hosted_voice]                       # off unless set: replies that may leave the house are spoken by an outside service,
+# provider = "elevenlabs"              # which is sent their text ("openai", "gemini"). The key comes from the environment
+# key_env = "ELEVENLABS_API_KEY"       # (this names the variable). Private replies and announcements stay with [tts].
+# timeout_s = 5.0                      # then the local voice says it. See apps/local-satellite/README.md
+#                                      # (here only with [agent] brain = "core")

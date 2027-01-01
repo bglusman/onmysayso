@@ -60,6 +60,10 @@ class InterimText(str):
     """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
 
 
+class HostedVoiceText(str):
+    """A piece from ``brain.reply`` that a hosted voice may speak (``reply.text.hosted_voice``). A plain ``str`` may not."""
+
+
 @dataclass
 class Config:
     devices: dict[str, Device] = field(default_factory=mock_devices)
@@ -653,7 +657,8 @@ class Connection:
                 async for delta in stream:
                     if delta:
                         interim = True if isinstance(delta, InterimText) else None
-                        await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim))
+                        await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim,
+                                                        hosted_voice=True if isinstance(delta, HostedVoiceText) else None))
                         seq += 1
             finally:
                 await stream.aclose()

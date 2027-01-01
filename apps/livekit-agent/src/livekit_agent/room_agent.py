@@ -21,7 +21,7 @@ from onmysayso_voice.transport.raw_audio import RecordingStatus
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import build_people_wiring
 from onmysayso_client.recording import check_recording_env, records_everyone
-from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret, spoken_voice
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, load_config, wake_word_status_line
 from livekit_agent.encryption import encryption_for
@@ -151,7 +151,8 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive")
-        return VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, turn_checker=checker, person_picker=person_picker,
+        return VoiceCore(transcriber=stt, synthesizer=spoken_voice(tts, cfg.hosted_voice, environ), brain=brain, turn_checker=checker,
+                         person_picker=person_picker,
                          guard_s=cfg.echo_guard_s,
                          drain_timeout_s=cfg.playout_timeout_s, keep_history=False, segmenter_factory=segmenter_factory,
                          raw_audio_dir=(os.environ if environ is None else environ).get("ONMYSAYSO_RAW_AUDIO_DIR"),

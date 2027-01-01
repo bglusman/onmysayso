@@ -34,7 +34,7 @@ from onmysayso_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudio
 from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
-from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck
+from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
 from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
@@ -284,10 +284,11 @@ class _EarlyReply(_Talk):
     of the reply: it is not in what the budget measures, and it is dropped once it is out of date."""
 
     def __init__(self, core: VoiceCore, transport: Transport, limit: int | None, mark: Callable[[str], None],
-                 identity: str, *, is_superseded: Callable[[], bool] = lambda: False,
+                 identity: str, *, shareable: Callable[[], bool], is_superseded: Callable[[], bool] = lambda: False,
                  on_talk: Callable[[_Talk], None] = lambda _t: None) -> None:
         self._core, self._transport, self._limit, self._mark = core, transport, limit, mark
         self._identity = identity
+        self._shareable = shareable  # may what is written so far be spoken by a hosted voice
         self._is_superseded = is_superseded
         self._on_talk = on_talk
         self._buffer = ""
@@ -370,15 +371,19 @@ class _EarlyReply(_Talk):
                         self._mark("tts_start")
                     self._on_talk(self)
                     end_pos = len(self._spoken)
+                    # ``unmarked[0]``: the piece being said is the line said while a tool runs, no part of the reply, so no mark
+                    unmarked = [interim]
 
-                    async def tracked_source(first_part: str) -> AsyncIterator[str]:
+                    async def tracked_source(first_part: str, unmarked: list[bool] = unmarked) -> AsyncIterator[str]:
                         nonlocal end_pos
                         async for piece in self._source(first_part):
                             end_pos = len(self._spoken)
                             yield piece
+                            unmarked[0] = False
 
                     heard = await self._core._speak(
                         self._transport, "", pieces=tracked_source(part), talk=self,
+                        shareable=lambda unmarked=unmarked: not unmarked[0] and self._shareable(),
                         first_audio=(lambda: self._mark("tts_first_audio")) if first else None,
                         first_queued=(lambda: self._mark("tts_first_queued")) if first else None)
                     first = False
@@ -657,7 +662,8 @@ class VoiceCore:
         self._abandoned = self._mic_closed = 0
         self._spoken_question: str | None = None
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
-        self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
+        # identity -> (unspoken rest, expiry, detail, caps of the turn it came from, may go to a hosted voice): "go on" speaks it
+        self._rest: dict[str, tuple[str, float, bool, Cap, bool]] = {}
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
@@ -776,7 +782,7 @@ class VoiceCore:
                 if (got := self._turn_flags(identity)) is not None and not got[0]:
                     self._clear_game_for(identity)
                 async with self._floor:
-                    if (teardowns == self._game_teardowns and await self._speak(transport, result)
+                    if (teardowns == self._game_teardowns and await self._speak(transport, result, shareable=_own_voice)
                             and generation == self._game_generation):
                         self._arm_game_timer(transport, identity)
             except asyncio.CancelledError:
@@ -1616,7 +1622,7 @@ class VoiceCore:
             return
         try:
             async with self._floor:
-                await self._speak(transport, text)
+                await self._speak(transport, text, shareable=_own_voice)
             self._gate.touch(who.identity)
         except Exception as e:  # noqa: BLE001 - as for a failed turn: it must not end the speaker's session; logged
             log.error("acknowledgement for %s failed: %s", who.identity, type(e).__name__)
@@ -1753,7 +1759,7 @@ class VoiceCore:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:
                 async with self._floor:
-                    await self._speak(transport, training_reply)
+                    await self._speak(transport, training_reply, shareable=_own_voice)
                 return "training"
         engaged = self._take_engaged(who.identity)  # a game was waiting on this speaker when they spoke
         if not text:
@@ -1852,7 +1858,7 @@ class VoiceCore:
                     if is_superseded():
                         return "superseded"
                     mark("tts_start")
-                    heard = await self._speak(transport, reply, talk=talk, first_audio=lambda: mark("tts_first_audio"),
+                    heard = await self._speak(transport, reply, shareable=_own_voice, talk=talk, first_audio=lambda: mark("tts_first_audio"),
                                               first_queued=lambda: mark("tts_first_queued"))
                 if heard:
                     self._arm_game_timer(transport, room_who.identity)
@@ -1877,7 +1883,7 @@ class VoiceCore:
                 self._ack_owed[who.identity] = spoken
             else:
                 async with self._floor:
-                    await self._speak(transport, spoken)
+                    await self._speak(transport, spoken, shareable=_own_voice)
             if verdict.action == "ack":
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"
@@ -1913,7 +1919,7 @@ class VoiceCore:
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
                 log.info("held reply not spoken: the voice check did not pass")
             elif not held[3] & ~access.caps:  # a lower voice on the account is not read the rest of a higher turn's reply
-                return await self._speak_rest(transport, who, held[0], held[2], access.caps)
+                return await self._speak_rest(transport, who, held[0], held[2], access.caps, shareable=held[4])
             else:
                 log.info("held reply not spoken: this voice holds fewer capabilities than the turn it came from")
         if is_superseded() and state is not None and state.pending:  # they went on speaking before anybody was asked
@@ -1952,6 +1958,15 @@ class VoiceCore:
                 if src == "followup" and spoken_q is not None and getattr(self._brain, "accepts_spoken_question", False):
                     kwargs["spoken_question"] = spoken_q
         told: str | None = None
+        notice_text = ""
+        permit = VoicePermit()
+        if getattr(self._brain, "accepts_voice_permit", False):
+            kwargs["voice_permit"] = permit
+
+        def may_share() -> bool:
+            # What was kept from a turn that was talked over, and a note said with the reply, carry no mark of this turn.
+            return permit.shareable and not told and not notice_text
+
         taken_untold: list[tuple[str, Cap, float]] = []
         untold_heard = False
 
@@ -1991,7 +2006,7 @@ class VoiceCore:
         interim = getattr(self._brain, "accepts_interim", False)
         if stream or interim or self._wait_sign_s > 0:
             early = _EarlyReply(self, transport, self._reply_detail if detail else self._reply_target, mark, who.identity,
-                                is_superseded=is_superseded, on_talk=set_talk)
+                                shareable=may_share, is_superseded=is_superseded, on_talk=set_talk)
             early_holder.append(early)
             if stream:
                 kwargs["on_delta"] = lambda delta, e=early: e.feed(with_untold(delta))
@@ -2060,11 +2075,11 @@ class VoiceCore:
                     return "no_wake"
                 self._arm_game_timer(transport, who.identity)
                 return "no_reply"
-            notice_text = ""
             notice_heard = False
             try:
                 reply = with_untold(reply) if told is None else told + reply
-                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
+                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps,
+                                  shareable=permit.shareable and not told)
                 defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
                 if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
                     notice_text = str(take_notice(who.identity))
@@ -2083,7 +2098,8 @@ class VoiceCore:
                         if is_superseded():
                             return "superseded"
                         mark("tts_start")
-                        heard = await self._speak(transport, said, talk=talk, first_audio=lambda: mark("tts_first_audio"),
+                        heard = await self._speak(transport, said, shareable=may_share, talk=talk,
+                                                  first_audio=lambda: mark("tts_first_audio"),
                                                   first_queued=lambda: mark("tts_first_queued"))
                 notice_heard = heard
                 untold_heard = heard
@@ -2106,7 +2122,7 @@ class VoiceCore:
             del past[:-HISTORY_TURNS]
         return "heard" if heard else "cut"
 
-    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, caps: Cap = Cap.NONE) -> str:
+    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, shareable: bool, caps: Cap = Cap.NONE) -> str:
         """The part of ``reply`` to speak now. A game ruling is spoken whole; otherwise a reply over the limit is cut at a
         sentence boundary with an offer to go on, and the rest is kept for "go on" (never lengthened, never padded)."""
         self._rest.pop(identity, None)
@@ -2115,15 +2131,16 @@ class VoiceCore:
         target = self._reply_detail if detail else self._reply_target
         fitted = budget(reply, target, absolute_for(target, None if detail else self._reply_absolute))
         if fitted.cut:
-            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps)
+            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, shareable)
             log.info("reply cut to its word limit (target %d)", target)
         return fitted.say
 
-    async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE) -> str:
+    async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE, *,
+                          shareable: bool) -> str:
         """"Go on": speak the next chunk of the held reply without asking the model again."""
-        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps)
+        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, shareable=shareable)
         async with self._floor:
-            heard = await self._speak(transport, chunk)
+            heard = await self._speak(transport, chunk, shareable=lambda: shareable)
         self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None
         self._gate.touch(who.identity)
         if heard:
@@ -2234,7 +2251,8 @@ class VoiceCore:
             owner = self._speakers.get(account.lower())
             self._tell("announce", account)
             spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
-            heard = await self._speak(transport, spoken_text, talk=talk, first_audio=in_time, first_queued=on_queued)
+            heard = await self._speak(transport, spoken_text, shareable=_own_voice, talk=talk, first_audio=in_time,
+                                      first_queued=on_queued)
         if not queued:  # stopped before a sound of it was played
             became("dropped")
         if heard and owner is not None and not household:
@@ -2254,11 +2272,13 @@ class VoiceCore:
             return
         self._gate.set_mode(mode, identity=who.identity)
 
-    async def _speak(self, transport: Transport, reply: str, *, first_audio: Callable[[], None] | None = None,
+    async def _speak(self, transport: Transport, reply: str, *, shareable: Callable[[], bool],
+                     first_audio: Callable[[], None] | None = None,
                      first_queued: Callable[[], None] | None = None, pieces: AsyncIterator[str] | None = None,
                      talk: _Talk | None = None) -> bool:
         """True if the whole reply was heard; False if a barge-in cut it. ``pieces`` (instead of ``reply``) is a reply
-        that is still arriving: each piece is synthesized as it comes, into the same playback."""
+        that is still arriving: each piece is synthesized as it comes, into the same playback. ``shareable`` is asked before
+        each piece whether it may go to a hosted voice; without that it is the local one."""
         if self._replies_held and not (talk is not None and talk.announcement):
             return False
 
@@ -2278,18 +2298,21 @@ class VoiceCore:
                         spoken.asked = spoken.asked or "?" in part.removesuffix(OFFER)
                     if pieces is not None and not part.strip():
                         continue
-                    async for chunk in self._tts.synthesize_pcm(spoken_times(part)):
-                        if chunk and self._play_start is None:
-                            self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
-                        if not audio_bytes and chunk and first_audio is not None:
-                            first_audio()
-                        audio_bytes += len(chunk)
-                        self._play_s = audio_bytes / (2 * self._tts.sample_rate)
-                        await transport.play(chunk, self._tts.sample_rate)
-                        if audio_bytes == len(chunk) and chunk and first_queued is not None:
-                            first_queued()
-                        if audio_log is not None and not self._recording_stopped:
-                            audio_log.reply.write(chunk)
+                    hosted = getattr(self._tts, "synthesize_shareable", None)
+                    voice = hosted if hosted is not None and shareable() else self._tts.synthesize_pcm
+                    async with closing_stream(voice(spoken_times(part))) as chunks:  # closed at once when cut
+                        async for chunk in chunks:
+                            if chunk and self._play_start is None:
+                                self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
+                            if not audio_bytes and chunk and first_audio is not None:
+                                first_audio()
+                            audio_bytes += len(chunk)
+                            self._play_s = audio_bytes / (2 * self._tts.sample_rate)
+                            await transport.play(chunk, self._tts.sample_rate)
+                            if audio_bytes == len(chunk) and chunk and first_queued is not None:
+                                first_queued()
+                            if audio_log is not None and not self._recording_stopped:
+                                audio_log.reply.write(chunk)
                 log.info("reply synthesis queued bytes=%d", audio_bytes)
                 if audio_log is not None and not self._recording_stopped:
                     audio_log.event("reply_queued", offset_bytes=audio_log.reply.bytes_written)
@@ -2330,6 +2353,11 @@ class VoiceCore:
             self._playback = None
             self._muted_until = asyncio.get_running_loop().time() + self._guard_s
             self._tell("speech", "end")
+
+
+def _own_voice() -> bool:
+    """For what the core has marked nothing about (fixed lines, announcements): the local voice."""
+    return False
 
 
 def _report(t: asyncio.Task[None]) -> None:

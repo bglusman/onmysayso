@@ -24,7 +24,7 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, flag, number
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
@@ -40,6 +40,7 @@ _KEYS = {
     "people": set(PEOPLE_KEYS),
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
+    "hosted_voice": None,  # checked by ``hosted_voice_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
@@ -96,6 +97,7 @@ class Config:
     trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice for replies that may leave the house; None: never
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -171,6 +173,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     core = core_section(raw, errors)
     if core is None and "core" not in raw:
         errors.append("[core] is required")
+    hosted_voice = hosted_voice_section(raw, errors)
     stt_ep, tts_ep = endpoint({"stt": stt}, "stt", errors), endpoint({"tts": tts}, "tts", errors)
     rate = number(tts, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
     wake = _choice(listening, "wake", "[listening] wake", WAKE_MODES, "acoustic", errors)
@@ -217,6 +220,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
         input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=stt_ep,
+        hosted_voice=hosted_voice,
         stt_language=str(stt.get("language") or "en"), tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None,
         tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,

@@ -212,6 +212,59 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
     )
 
 
+_HOSTED_VOICE_KEYS = frozenset({"provider", "voice", "style", "model", "key_env", "timeout_s"})
+
+
+@dataclass(frozen=True)
+class HostedVoiceConfig:
+    provider: str                    # one of onmysayso_voice.voices.HOSTED_CHOICES
+    key_env: str                     # environment variable holding the provider's key (never the key)
+    voice: str | None = None
+    style: str | None = None
+    model: str | None = None
+    timeout_s: float = 5.0           # the longest wait for the next piece of audio before the local voice takes over
+
+
+def hosted_voice_section(raw: dict[str, Any], errors: list[str]) -> HostedVoiceConfig | None:
+    """The optional ``[hosted_voice]`` section. Without it no reply is ever sent to a hosted voice. It needs ``[core]``:
+    only the household core says which replies may leave the house."""
+    if raw.get("hosted_voice") is None:
+        return None
+    sec = raw["hosted_voice"]
+    if not isinstance(sec, dict):
+        errors.append("[hosted_voice] must be a table")
+        return None
+    from onmysayso_voice.hosted_tts import HOSTED_DEFAULTS
+
+    if "key" in sec or "api_key" in sec:
+        errors.append("[hosted_voice] the key must not appear in config; set key_env to an environment variable name")
+    if unknown := sorted(set(sec) - _HOSTED_VOICE_KEYS - {"key", "api_key"}):
+        errors.append(f"[hosted_voice] unknown key(s): {', '.join(unknown)}")
+    if not raw.get("core"):
+        errors.append("[hosted_voice] needs [core]: only the household core says which replies may leave the house")
+    provider = str(sec.get("provider") or "").strip().lower()
+    if provider not in HOSTED_DEFAULTS:
+        errors.append(f"[hosted_voice] provider must be one of {', '.join(HOSTED_DEFAULTS)}, got {provider!r}")
+        return None
+    text = {k: str(sec.get(k) or "").strip() or None for k in ("voice", "style", "model", "key_env")}
+    return HostedVoiceConfig(
+        provider=provider, key_env=text["key_env"] or HOSTED_DEFAULTS[provider][0], voice=text["voice"], style=text["style"],
+        model=text["model"], timeout_s=number(sec, "timeout_s", "[hosted_voice] timeout_s", 5.0, float, errors, positive=True))
+
+
+def spoken_voice(local: Any, cfg: HostedVoiceConfig | None, environ: Mapping[str, str] | None = None) -> Any:
+    """The synthesizer a voice client speaks with: ``local``, with the chosen hosted voice beside it when there is one.
+    Raises ``ConfigError`` when one is chosen and its key is not in the environment."""
+    if cfg is None:
+        return local
+    from onmysayso_voice.hosted_tts import SpokenVoice
+
+    key = secret(cfg.key_env, environ)
+    if key is None:
+        raise ConfigError(f"set {cfg.key_env} in the environment (the key of the [hosted_voice] provider)")
+    return SpokenVoice(local, cfg.provider, key, voice=cfg.voice, style=cfg.style, model=cfg.model, timeout_s=cfg.timeout_s)
+
+
 def _is_loopback_ip(host: str) -> bool:
     try:
         return ipaddress.ip_address(host).is_loopback

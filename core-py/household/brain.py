@@ -64,7 +64,7 @@ from onmysayso_tools.tools import TIMER_WORDS, ToolContext
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
-from web_client.server import Config, InterimText
+from web_client.server import Config, HostedVoiceText, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
@@ -76,7 +76,7 @@ from household.config import (
     WeatherConfig, endpoint_is_private_capable,
 )
 from household.decisions import (
-    LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
+    LOWERED_TO_RESTRICTED, CarriedYesFacts, HostedAllowedFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, MistakeCaptureFacts, ModelRouteFacts, OpenQuestionFacts, SttHintsFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
@@ -3738,6 +3738,16 @@ class HouseholdBrain:
                 private_context=turn_log.private_context,
             ))).visibility
 
+        def may_use_hosted_voice() -> bool:
+            """Whether what is said of this turn may be sent to a hosted voice (``reply.text.hosted_voice``). Never for a
+            private or off-the-record turn, or a reply with private content in it; else as the household lets the turn's
+            words go to a hosted model. Asked for each piece: a private record read later marks what follows."""
+            if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store
+                    or turn_log.private_context or turn_log.core_private_reply):
+                return False
+            return unwrap_decision(self._policy.decide("hosted_allowed", HostedAllowedFacts(
+                caps=decision.access.caps.value, guest=guest, holds_private=False))).allowed
+
         def changes_made() -> str:
             changed = turn_log.facts.changed if turn_log.facts is not None else []
             return " ".join(f"{o.said[0].upper()}{o.said[1:].rstrip('.')}." for o in changed if o.said)
@@ -3799,7 +3809,7 @@ class HouseholdBrain:
                         sent_guest_prefix = True
                         piece = GUEST_MARKER + piece
                     chunks.append(piece)
-                    yield piece
+                    yield HostedVoiceText(piece) if may_use_hosted_voice() else piece
                 elif kind == "tool":
                     self.timers.set_waiting_on_tool(device.device_id, conn, waiting=val)
                     if val:

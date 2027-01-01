@@ -355,6 +355,10 @@ and again if the final transcript tightens it ("off the record" spoken). The pag
   privacy rules ran on). Text turns get a `transcript.final` equal to the text (no partials).
 - `reply.text`: `delta`s in order (`seq` from 0); concatenate to show a streaming reply. The guest marker is part
   of the text the server sends.
+- `reply.text.hosted_voice` (optional, additive): `true` when this piece may be spoken by a hosted voice, one that sends
+  the text to an outside service. Absent on everything else: a private, off-the-record or guest turn, a reply with private
+  content in it, and a speaker whose words the household does not let go to a hosted model. A client uses a hosted voice only
+  for pieces that carry it; `notify` has no such mark, so announcements are always spoken locally.
 - `reply.text.interim` (optional, additive): `true` on one short line the core says itself while a tool runs and nothing
   has been said yet ("Just a moment."). Sent only in a voice call (a gateway turn with `listening_mode` or
   `reply_max_words`), at most once per turn, before any other `reply.text`. It is no part of the reply: a voice client

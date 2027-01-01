@@ -19,7 +19,8 @@ from typing import Any
 
 from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
-    ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network, secret, url_setting,
+    ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, endpoint, flag, hosted_voice_section, number,
+    on_house_network, secret, url_setting,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
 from onmysayso_voice.speakerid.policy import Role, Tier
@@ -77,6 +78,7 @@ class Config:
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
+    hosted_voice: HostedVoiceConfig | None = None  # core engine: a hosted voice for replies that may leave the house
 
     def wake_mode_for(self, room: str) -> str:
         """The listening mode a call in ``room`` starts in: ``always`` or ``wake_word`` (a voice can switch it later)."""
@@ -109,7 +111,7 @@ def wake_word_status_line(cfg: Config, room: str | None = None) -> str:
     suffix = f"; room overrides: {overrides}" if overrides else ""
     return (f"wake word for calls: {cfg.wake_word}{suffix} "
             '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people"}
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people", "hosted_voice"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
 ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
@@ -244,6 +246,9 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if brain not in BRAINS:
         errors.append(f"[agent] brain must be one of {', '.join(BRAINS)}, got {brain!r}")
     core_cfg = core_section(raw, errors)
+    hosted_voice = hosted_voice_section(raw, errors)
+    if raw.get("hosted_voice") is not None and brain != "core":
+        errors.append("[hosted_voice] needs [agent] brain = 'core': only the household core says which replies may leave the house")
     if brain == "core":
         if engine != "core":
             errors.append("[agent] brain = 'core' requires [agent] engine = 'core'")
@@ -287,7 +292,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
         turn_detector=turn_detector,
-        people=people, unknown_ceiling=unknown_ceiling)
+        people=people, unknown_ceiling=unknown_ceiling, hosted_voice=hosted_voice)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

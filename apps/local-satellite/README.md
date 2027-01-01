@@ -96,6 +96,28 @@ that app lets go. A call that was joined without a microphone is not noticed, an
 macOS's own background listener (`historicalaudiod`) does not count. To leave out another app, put the name from the state line in
 `[listening] ignore_apps`. `yield_to_calls = false` turns all of this off.
 
+## A hosted voice
+
+Off unless chosen. With a `[hosted_voice]` section, replies that may leave the house are spoken by ElevenLabs, OpenAI or
+Gemini; the text of the reply is sent to that provider (never the microphone's sound), and each reply costs what the
+provider charges. The same section works in `esphome-satellite` and in `livekit-agent` (with `brain = "core"`).
+
+```toml
+[hosted_voice]
+provider = "elevenlabs"        # or "openai", "gemini"
+# voice = "rachel"             # the provider's voice name or id (default: rachel, cedar, Kore)
+# model = "eleven_flash_v2_5"
+# style = "warm"               # "warm", "narration", "none" or your own instruction (OpenAI and Gemini only; default narration)
+# key_env = "ELEVENLABS_API_KEY"   # the NAME of the variable holding the key (default: the provider's usual one)
+# timeout_s = 5.0              # longest wait for audio before the local voice says it instead
+```
+
+The local `[tts]` voice is still needed. It speaks everything the core has not marked as fit to leave the house (private
+and off-the-record turns, replies with private content, guests), and also timers, announcements and this program's own
+short lines ("Yes?"). It takes over when the service fails or is slow, for a minute before the service is tried again; if
+that happens partway through a sentence, the local voice says that part again from its start. A core that does not mark
+replies (an older one) gets the local voice for everything.
+
 ## Echo
 
 | `[echo] mode` | Use it for | Interrupt by voice |

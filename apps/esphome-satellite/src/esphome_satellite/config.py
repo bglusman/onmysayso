@@ -20,7 +20,7 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, flag, number, on_house_network
 from onmysayso_voice.speakerid.embedders import vendor_dir
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_client.playback import PlaybackSettings, playback_settings
@@ -37,6 +37,7 @@ _KEYS = {
     "room": {"name", "kind", "account"},
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
+    "hosted_voice": None,  # checked by ``hosted_voice_section``
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
@@ -81,6 +82,7 @@ class Config:
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     phrases: tuple[str, ...] = DEFAULT_PHRASES
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice for replies that may leave the house; None: never
 
     def speakers(self, roles: Mapping[str, Role] | None = None,
                  introduced: Mapping[str, str] | None = None) -> list[Speaker]:
@@ -154,6 +156,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     core = core_section(raw, errors)
     if core is None and "core" not in raw:
         errors.append("[core] is required")
+    hosted_voice = hosted_voice_section(raw, errors)
     stt, tts = endpoint(t, "stt", errors), endpoint(t, "tts", errors)
     port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
     audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
@@ -194,7 +197,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         turn_detector=turn_detector,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
-        unknown_ceiling=unknown_ceiling, playback=playback, phrases=phrases)
+        unknown_ceiling=unknown_ceiling, playback=playback, phrases=phrases, hosted_voice=hosted_voice)
 
 
 def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:

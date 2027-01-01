@@ -1,0 +1,100 @@
+"""The client side of hosted voices: the ``[hosted_voice]`` section, and the permit told what the core marked."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.settings import ConfigError, CoreConfig, hosted_voice_section, spoken_voice
+from onmysayso_protocol import messages as m
+from onmysayso_voice.hosted_tts import SpokenVoice
+from onmysayso_voice.speakerid.access import TurnAccess
+from onmysayso_voice.transport.fake import StubSynthesizer
+from onmysayso_voice.transport.types import VoicePermit
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_client_capabilities import _FakeSession, _FakeWS
+
+CORE = {"url": "ws://127.0.0.1:1/ws", "device_id": "d1", "token_env": "T"}
+
+
+def test_no_section_leaves_the_local_voice_alone() -> None:
+    errors: list[str] = []
+    local = StubSynthesizer()
+    assert hosted_voice_section({"core": CORE}, errors) is None and errors == []
+    assert spoken_voice(local, None, {"ELEVENLABS_API_KEY": "k", "OPENAI_API_KEY": "k"}) is local
+
+
+def test_a_chosen_provider_takes_its_key_from_the_environment_only() -> None:
+    errors: list[str] = []
+    cfg = hosted_voice_section({"core": CORE, "hosted_voice": {"provider": "openai", "voice": "marin"}}, errors)
+    assert errors == [] and cfg is not None and (cfg.key_env, cfg.voice, cfg.timeout_s) == ("OPENAI_API_KEY", "marin", 5.0)
+    assert isinstance(spoken_voice(StubSynthesizer(), cfg, {"OPENAI_API_KEY": "k"}), SpokenVoice)
+    with pytest.raises(ConfigError, match="set OPENAI_API_KEY"):
+        spoken_voice(StubSynthesizer(), cfg, {})
+
+
+@pytest.mark.parametrize("raw,complaint", [
+    ({"core": CORE, "hosted_voice": {}}, "provider must be one of"),
+    ({"core": CORE, "hosted_voice": {"provider": "acme"}}, "provider must be one of"),
+    ({"core": CORE, "hosted_voice": {"provider": "openai", "api_key": "sk-x"}}, "must not appear in config"),
+    ({"core": CORE, "hosted_voice": {"provider": "openai", "speed": 2}}, "unknown key"),
+    ({"core": CORE, "hosted_voice": {"provider": "openai", "timeout_s": 0}}, "timeout_s"),
+    ({"hosted_voice": {"provider": "openai"}}, "needs [core]"),
+])
+def test_a_wrong_section_is_refused(raw: dict[str, Any], complaint: str) -> None:
+    errors: list[str] = []
+    hosted_voice_section(raw, errors)
+    assert any(complaint in e for e in errors), errors
+    assert not any("sk-x" in e for e in errors)
+
+
+class _Answering(_FakeWS):
+    def __init__(self, marks: list[bool | None]) -> None:
+        super().__init__([])
+        self.marks = marks
+
+    async def send_str(self, raw: str) -> None:
+        msg = m.parse_client(raw)
+        if msg.type != "turn.start":
+            await super().send_str(raw)
+            return
+        for i, mark in enumerate(self.marks):
+            frame = m.to_dict(m.ReplyText(msg.turn_id, i, "Word. ", hosted_voice=mark))
+            assert m.parse_server(m.encode(m.ReplyText(msg.turn_id, i, "Word. ", hosted_voice=mark))).hosted_voice is mark
+            self._q.put_nowait(frame)
+        self._q.put_nowait(m.to_dict(m.ReplyDone(msg.turn_id)))
+
+
+@pytest.mark.parametrize("marks,shareable", [
+    ([True, True], True), ([True, None], False), ([None], False), ([False, True], False), ([], False),
+])
+def test_the_permit_is_what_the_frames_said(marks: list[bool | None], shareable: bool) -> None:
+    class Session(_FakeSession):
+        async def ws_connect(self, *_a: Any, **_kw: Any) -> _FakeWS:
+            return _Answering(marks)
+
+    async def turn() -> tuple[VoicePermit, list[bool]]:
+        brain = CoreBrain(CoreConfig(url=CORE["url"], device_id="d1", token_env="T"), "tok", room="kitchen")
+        brain._session = Session()  # type: ignore[assignment]
+        permit, at_delta = VoicePermit(), []
+        await brain.reply("hi", [], _access(), voice_permit=permit,
+                          on_delta=lambda _d: at_delta.append(permit.shareable))
+        await brain.close()
+        return permit, at_delta
+
+    permit, at_delta = asyncio.run(turn())
+    assert permit.shareable is shareable
+    assert len(at_delta) == len(marks) and (not at_delta or at_delta[-1] is shareable)  # noted before on_delta hears it
+
+
+def _access() -> TurnAccess:
+    from dataclasses import replace
+
+    from onmysayso_voice.speakerid.policy import Tier
+    from onmysayso_voice.transport.access import access_for
+
+    return replace(access_for(Tier.ADULT, None), person="alice")

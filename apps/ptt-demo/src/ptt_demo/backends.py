@@ -22,6 +22,17 @@ import numpy as np
 
 from onmysayso_providers.local import studio_key, tcp_reachable
 from onmysayso_router.factory import FallbackRouter, make_hosted_router, make_local_router  # noqa: F401  (demo and tests)
+from onmysayso_voice.hosted_tts import (  # noqa: F401  (the hosted voices live in the library; demo and tests use them from here)
+    ELEVEN_VOICES,
+    HOSTED_DEFAULTS,
+    HOSTED_TTS,
+    NARRATION_STYLE,
+    STYLES,
+    WARM_STYLE,
+    hosted_tts_request,
+    make_hosted_tts,
+    pcm16_chunks,
+)
 
 log = logging.getLogger(__name__)
 SR = 16000
@@ -223,8 +234,6 @@ def make_local_llm(model: str, base: str, fallback_model: str | None, fallback_b
 
 # ------------------------------------------------------------------------------------------------- TTS
 
-WARM_STYLE = "Speak in a warm, friendly, relaxed conversational tone, like chatting with a friend at home."
-
 # name -> (model repo, default voice, supports instruct style, extra generate kwargs, stream)
 # Measured 2026-12-08 on a laptop.
 # Kokoro is NOT user-facing: it is only the last-resort fallback behind Chatterbox Turbo.
@@ -244,7 +253,6 @@ CLONE_REPOS = {
 }
 EMERGENCY_TTS = "chatterbox-turbo"  # stock voice; Kokoro only when the primary IS stock Chatterbox Turbo
 REF_CACHE = STATE_DIR / "refcache"
-STYLES = {"none": None, "warm": WARM_STYLE}
 
 
 def tts_kwargs(name: str, voice: str | None = None, style: str | None = None,
@@ -375,82 +383,6 @@ def fallback_name(primary: str, cloning: bool = False) -> str:
 def make_fallback_tts(primary: str, primary_sr: int, cloning: bool = False):
     name = fallback_name(primary, cloning)
     return name, resampled(make_tts(name), primary_sr)
-
-
-# ------------------------------------------------------------------------------------------ hosted TTS
-# Hosted TTS sends the REPLY text (never the user's audio) to the provider. Private turns still use the
-# local voice: the pipeline switches to Components.tts_local when the privacy rule fires.
-
-HOSTED_TTS = ("elevenlabs", "openai", "gemini")
-NARRATION_STYLE = "Read this like a calm host who knows the subject: kind, sure of the facts, never in a hurry."
-STYLES["narration"] = NARRATION_STYLE
-# Public ElevenLabs stock voices (IDs are not secrets).
-ELEVEN_VOICES = {"rachel": "21m00Tcm4TlvDq8ikWAM", "sarah": "EXAVITQu4vr4xnSDxMaL", "adam": "pNInz6obpgDQGcFmaJgB"}
-HOSTED_DEFAULTS = {  # name -> (key env var, default model, default voice)
-    "elevenlabs": ("ELEVENLABS_API_KEY", "eleven_flash_v2_5", "rachel"),
-    "openai": ("OPENAI_API_KEY", "gpt-4o-mini-tts-2025-12-15", "cedar"),
-    "gemini": ("GEMINI_API_KEY", "gemini-3.8-flash-tts", "Kore"),
-}
-
-
-def pcm16_chunks(chunks: Iterator[bytes]) -> Iterator[np.ndarray]:
-    """Little-endian 16-bit PCM byte stream -> float32 arrays, carrying a split sample across chunks."""
-    carry = b""
-    for c in chunks:
-        c = carry + c
-        n = len(c) - len(c) % 2
-        carry = c[n:]
-        if n:
-            yield np.frombuffer(c[:n], dtype="<i2").astype(np.float32) / 32768.0
-
-
-def hosted_tts_request(name: str, text: str, voice: str | None, style: str | None, model: str | None,
-                       key: str) -> urllib.request.Request:
-    """Build the streaming request for a hosted TTS. All three return 24 kHz mono s16le PCM."""
-    _, default_model, default_voice = HOSTED_DEFAULTS[name]
-    model, voice = model or default_model, voice or default_voice
-    instruct = NARRATION_STYLE if style is None else STYLES.get(style, style)
-    if name == "elevenlabs":
-        vid = ELEVEN_VOICES.get(voice.lower(), voice)
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{vid}/stream?output_format=pcm_24000"
-        body: dict[str, Any] = {"text": text, "model_id": model}
-        return urllib.request.Request(url, json.dumps(body).encode(),
-                                      {"Content-Type": "application/json", "xi-api-key": key})
-    if name == "openai":
-        body = {"model": model, "input": text, "voice": voice, "response_format": "pcm"}
-        if instruct:
-            body["instructions"] = instruct
-        return urllib.request.Request("https://api.openai.com/v1/audio/speech", json.dumps(body).encode(),
-                                      {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-    if name == "gemini":
-        prompt = f"Say this {instruct.rstrip('.').lower()}: {text}" if instruct else text
-        body = {"contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        return urllib.request.Request(url, json.dumps(body).encode(),
-                                      {"Content-Type": "application/json", "x-goog-api-key": key})
-    raise ValueError(name)
-
-
-def make_hosted_tts(name: str, voice: str | None = None, style: str | None = None, model: str | None = None,
-                    opener=urllib.request.urlopen):
-    """(24000, synth) for elevenlabs / openai / gemini. ElevenLabs and OpenAI stream PCM; Gemini is unary."""
-    env = HOSTED_DEFAULTS[name][0]
-    key = os.environ.get(env)
-    if not key:
-        raise RuntimeError(f"{env} not set")
-
-    def synth(text: str) -> Iterator:
-        req = hosted_tts_request(name, text, voice, style, model, key)
-        with opener(req, timeout=30) as r:
-            if name == "gemini":
-                d = json.load(r)
-                part = d["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
-                yield from pcm16_chunks(iter([base64.b64decode(part)]))
-            else:
-                yield from pcm16_chunks(iter(lambda: r.read(4800), b""))
-    return 24000, synth
 
 
 class WavSink:

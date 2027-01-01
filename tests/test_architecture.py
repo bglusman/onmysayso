@@ -86,6 +86,8 @@ EGRESS = {"agent.py", "backends.py", "ha.py", "live.py", "tools.py", "audiobooks
           "route.py",  # onmysayso_router: Jev / small-LLM routers call their servers
           "results.py", "local_bench.py", "router_eval.py",  # onmysayso_bench: host name, bench servers
           SHIM_SERVER, CORE_LLM, CL_REL + "core_brain.py",
+          # onmysayso_voice: the three hosted voices (reply text only, and only where a household chose one); exact path only
+          "libs/onmysayso-voice/src/onmysayso_voice/hosted_tts.py",
           "libs/onmysayso-memory/src/onmysayso_memory/honcho.py",
           "libs/onmysayso-memory/src/onmysayso_memory/storage_azure.py",
           # the Matrix adapter's homeserver / jwt-service client (aiohttp), keyed by exact path

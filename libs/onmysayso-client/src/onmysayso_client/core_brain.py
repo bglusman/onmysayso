@@ -34,6 +34,7 @@ from onmysayso_voice.transport.types import (
     Transport,
     TransportCapabilities,
     TurnCheck,
+    VoicePermit,
 )
 
 from onmysayso_client.settings import CoreConfig, ip_on_house_network
@@ -774,7 +775,7 @@ class _CoreClient:
                    turn_source: str | None = None, spoken_question: str | None = None,
                    known_by: KnownBy | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
-                   on_interim: Callable[[str], None] | None = None) -> str:
+                   on_interim: Callable[[str], None] | None = None, voice_permit: VoicePermit | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
         async with self._turn_lock:
             if limit != "keep":  # under the lock: a queued turn must not change the one being sent
@@ -873,6 +874,8 @@ class _CoreClient:
                             except Exception as exc:  # noqa: BLE001 - a failing early-speech hook must not end the turn
                                 log.warning("core turn=%s on_interim failed: %s", turn_id, type(exc).__name__)
                     elif mtype == "reply.text":
+                        if voice_permit is not None:  # before on_delta, which may begin to speak it
+                            voice_permit.note(item.get("hosted_voice") is True)
                         parts.append(item["delta"])
                         if on_delta is not None:
                             try:
@@ -899,6 +902,8 @@ class _CoreClient:
                             # A completed game turn can deliberately contain no reply.text:
                             # the umpire stays silent after a valid question.
                             return "".join(parts).strip()
+                        if voice_permit is not None:
+                            voice_permit.forbid()
                         return SPOKEN_ERRORS["core_error"]
                     elif mtype == "error":
                         if item.get("fatal"):
@@ -1035,6 +1040,7 @@ class CoreBrain:
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
+    accepts_voice_permit = True  # reply() takes ``voice_permit``: told which pieces may be spoken by a hosted voice
 
     def __init__(
         self,
@@ -1335,6 +1341,7 @@ class CoreBrain:
         known_by: KnownBy | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
+        voice_permit: VoicePermit | None = None,
     ) -> str:
         """``listening_mode`` and ``reply_max_words`` are what the voice call is doing now and how long a reply may run:
         they go to the core as they are, so it can state the mode truthfully and keep the answer short."""
@@ -1350,7 +1357,8 @@ class CoreBrain:
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
-                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim,
+                                    voice_permit=voice_permit)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)

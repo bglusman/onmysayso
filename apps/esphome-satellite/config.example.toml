@@ -111,3 +111,8 @@ stream_first_sentence = true
 #                                       # sources is set without [people], because a room without voice profiles cannot tell
 #                                       # a person from a television). "off" (needs [people]): nothing changes.
 # linger_s = 120                        # stays on this long after playing stops (players report short stops between scenes)
+
+# [hosted_voice]                       # off unless set: replies that may leave the house are spoken by an outside service,
+# provider = "elevenlabs"              # which is sent their text ("openai", "gemini"). The key comes from the environment
+# key_env = "ELEVENLABS_API_KEY"       # (this names the variable). Private replies and announcements stay with [tts].
+# timeout_s = 5.0                      # then the local voice says it. See apps/local-satellite/README.md

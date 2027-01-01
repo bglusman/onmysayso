@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
+import json
 import os
 import stat
 import time
@@ -39,6 +41,7 @@ from local_satellite.session import Session as LocalSession
 from onmysayso_client.core_brain import SPOKEN_ERRORS, CoreBrain
 from onmysayso_client.hearing import CallAccountPicker
 from onmysayso_client.people import People
+from onmysayso_voice import hosted_tts
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
@@ -248,6 +251,13 @@ PARITY: dict[str, dict[str, str]] = {
         "matrix_chat": "yes",
         "web": "mock server: browser page does not use onmysayso-client and has no separate install version",
     },
+    "hosted_voice": {
+        "esphome": "yes",
+        "local": "yes",
+        "matrix_call": "yes",
+        "matrix_chat": "typed: there is no voice",
+        "web": "mock server: the page plays no synthesized speech",
+    },
 }
 
 # Every VoiceCore.__init__ parameter and CoreBrain hook accounted for in PARITY (ratchet for new shared features).
@@ -295,6 +305,7 @@ KNOWN_CORE_BRAIN_HOOKS: dict[str, str] = {
     "accepts_spoken_question": "confirmation",
     "accepts_stream": "core plumbing",
     "accepts_interim": "core plumbing",
+    "accepts_voice_permit": "hosted_voice",
     "set_notify_sink": "timers_alarms_reminders",
     "set_household_notify_sink": "announcements_receive",
     "set_stream_duck": "books_on_this_device",
@@ -506,7 +517,8 @@ def _people_dict(profiles: Path, *, newcomers: dict[str, str] | None = None, chi
 
 def _esp_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any] | None = None,
                  env: dict[str, str] | None = None, barge_in: bool = False,
-                 wake_phrases: list[str] | None = None) -> EspSession:
+                 wake_phrases: list[str] | None = None,
+                 hosted: dict[str, str] | None = None) -> EspSession:
     listening: dict[str, Any] = {"barge_in": barge_in, "barge_in_min_words": 0}
     if wake_phrases is not None:
         listening["phrases"] = wake_phrases
@@ -523,7 +535,7 @@ def _esp_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any
     if env and "ONMYSAYSO_RAW_AUDIO_DIR" in env:
         raw["recording"] = {"consent": True}
     return EspSession(
-        parse_esphome(raw),
+        parse_esphome(raw if hosted is None else {**raw, "hosted_voice": hosted}),
         environ={"ESP_TOKEN": "tok", **(env or {})},
         stt=StubTranscriber(),
         tts=RecordingTts(),
@@ -535,7 +547,8 @@ def _esp_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any
 
 def _local_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, Any] | None = None,
                    env: dict[str, str] | None = None, wake: str = "acoustic", echo: str = "mute",
-                   wake_phrases: list[str] | None = None) -> LocalSession:
+                   wake_phrases: list[str] | None = None,
+                 hosted: dict[str, str] | None = None) -> LocalSession:
     listening: dict[str, Any] = {"wake": wake}
     if wake_phrases is not None:
         listening["phrases"] = wake_phrases
@@ -553,7 +566,7 @@ def _local_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, A
     if env and "ONMYSAYSO_RAW_AUDIO_DIR" in env:
         raw["recording"] = {"consent": True}
     return LocalSession(
-        parse_local(raw),
+        parse_local(raw if hosted is None else {**raw, "hosted_voice": hosted}),
         _DummyRoom(),  # type: ignore[arg-type]
         environ={"SAT_TOKEN": "tok", **(env or {})},
         spotter=object(),  # type: ignore[arg-type]
@@ -565,7 +578,7 @@ def _local_session(tmp_path: Path, brain: RecordingBrain, *, people: dict[str, A
 
 
 def _lk_cfg(*, people: dict[str, Any] | None = None, wake_word: str = "required",
-            wake_phrases: list[str] | None = None) -> Any:
+            wake_phrases: list[str] | None = None, hosted: dict[str, str] | None = None) -> Any:
     raw: dict[str, Any] = {
         "livekit": {"url": "ws://192.0.2.10:7880"},
         "rooms": {"names": [ROOM_ID]},
@@ -586,6 +599,8 @@ def _lk_cfg(*, people: dict[str, Any] | None = None, wake_word: str = "required"
         raw["agent"]["wake_phrases"] = wake_phrases
     if people is not None:
         raw["people"] = people
+    if hosted is not None:
+        raw["hosted_voice"] = hosted
     return parse_lk(raw, {"CORE_TOKEN": "tok"})
 
 
@@ -1601,6 +1616,67 @@ def _prove_version_handshake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sa
         raise AssertionError(sat)
 
 
+class _Hosted:
+    """A hosted voice's HTTP answer: half a second of one level, so its audio cannot be taken for the local stub's."""
+
+    def __init__(self, asked: list[str]) -> None:
+        self.asked = asked
+
+    def __call__(self, req: Any, timeout: float) -> Any:
+        self.asked.append(json.loads(req.data)["text"])
+        return io.BytesIO(np.full(12000, 1234, "<i2").tobytes())
+
+
+def _prove_hosted_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
+    """The real wiring of the satellite with [hosted_voice] set: a reply the core marked is sent to the provider, one it did
+    not mark is spoken by the local voice and nothing of it is sent."""
+    asked: list[str] = []
+    monkeypatch.setattr(hosted_tts, "no_redirect_opener", _Hosted(asked))
+    for marked, reply in ((True, "The weather is fine."), (False, "Your secret is safe.")):
+        class Marking(RecordingBrain):
+            accepts_voice_permit = True
+
+            async def reply(self, text: str, history: list[dict[str, str]], access: TurnAccess, *, mark: bool = marked, **kw: Any) -> str:
+                kw.pop("voice_permit").note(mark)
+                return await super().reply(text, history, access, **kw)
+
+        brain = Marking(reply)
+        section = {"provider": "elevenlabs"}
+        env = {"ELEVENLABS_API_KEY": "fake-key"}
+        if sat == "esphome":
+            core = _esp_session(tmp_path, brain, env=env, hosted=section).core
+        elif sat == "local":
+            core = _local_session(tmp_path, brain, env=env, wake="off", hosted=section).core
+        else:
+            from livekit_agent import room_agent
+
+            monkeypatch.setattr(room_agent, "CoreBrain", lambda *a, _b=brain, **k: _b)
+            monkeypatch.setattr(room_agent, "WyomingSTT", lambda *a, **k: StubTranscriber())
+            monkeypatch.setattr(room_agent, "WyomingTTS", lambda *a, **k: RecordingTts())
+            monkeypatch.setattr(room_agent, "voice_gate_for", lambda _cfg: None)
+            core = room_agent.build_core(_lk_cfg(wake_word="off", hosted=section), environ={"CORE_TOKEN": "tok", **env}, room=ROOM_ID)
+        core._gate.set_mode("always")
+        local = core._tts._local  # type: ignore[attr-defined]
+        sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
+        core._stt = StubTranscriber("hello")  # type: ignore[assignment]
+
+        async def run(core: VoiceCore = core, sp: Speaker = sp) -> None:
+            t = RosterTransport([sp])
+
+            async def script() -> None:
+                waiter = _TurnWaiter(core)
+                t.add_speaker(sp)
+                t.feed(sp.identity, _speech(1.0, ms=600))
+                await waiter.wait_done(1)
+
+            await _drive_core(core, t, script)
+
+        before = len(asked)
+        asyncio.run(run())
+        assert asked[before:] == ([reply] if marked else []), (sat, marked)
+        assert (reply in local.spoken) is (not marked), (sat, marked)
+
+
 PROOFS: dict[tuple[str, str], ProofFn] = {}
 for _sat in ("esphome", "local", "matrix_call"):
     PROOFS[("introductions", _sat)] = lambda mp, tp, s=_sat: _prove_voice_intro(mp, tp, s)
@@ -1621,6 +1697,7 @@ for _sat in ("esphome", "local", "matrix_call"):
     PROOFS[("spoken_errors", _sat)] = lambda mp, tp, s=_sat: _prove_spoken_errors(mp, tp, s)
     PROOFS[("talking_on", _sat)] = lambda mp, tp, s=_sat: _prove_talking_on(mp, tp, s)
     PROOFS[("books_on_this_device", _sat)] = lambda mp, tp, s=_sat: _prove_books_here(mp, tp, s)
+    PROOFS[("hosted_voice", _sat)] = lambda mp, tp, s=_sat: _prove_hosted_voice(mp, tp, s)
 
 for _sat in ("esphome", "local"):
     PROOFS[("person_presence_routing", _sat)] = lambda mp, tp, s=_sat: _prove_simple_turn_voice(mp, tp, s, "tell rina dinner is ready")

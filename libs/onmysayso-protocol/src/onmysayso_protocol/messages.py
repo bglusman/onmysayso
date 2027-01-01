@@ -512,6 +512,7 @@ class ReplyText:
     seq: int
     delta: str
     interim: bool | None = None  # True: said while a tool runs, no part of the reply (not kept, not counted in its length)
+    hosted_voice: bool | None = None  # True: this piece may be spoken by a hosted voice; anything else means it may not
     type: str = "reply.text"
 
 
@@ -702,7 +703,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "transcript.final": (TranscriptFinal, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "reply.text": (ReplyText, {"turn_id": _ident_check("turn_id"), "seq": _int("seq", 0, 10**9),
-                               "delta": _text("delta", 8000), "interim": _opt(_bool("interim"))}),
+                               "delta": _text("delta", 8000), "interim": _opt(_bool("interim")),
+                               "hosted_voice": _opt(_bool("hosted_voice"))}),
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),

@@ -100,3 +100,8 @@ stream_first_sentence = true          # start speaking before the whole answer i
 # consent = true                       # the people who can be heard here have agreed; needed in any kind of room
 # dir = "~/onmysayso-recordings"       # kept 7 days
 # account = "*"                        # "*": everyone who speaks
+
+# [hosted_voice]                       # off unless set: replies that may leave the house are spoken by an outside service,
+# provider = "elevenlabs"              # which is sent their text ("openai", "gemini"). The key comes from the environment
+# key_env = "ELEVENLABS_API_KEY"       # (this names the variable). Private replies and announcements stay with [tts].
+# timeout_s = 5.0                      # then the local voice says it. See apps/local-satellite/README.md

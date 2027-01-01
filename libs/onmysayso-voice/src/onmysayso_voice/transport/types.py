@@ -8,6 +8,7 @@ learns anything else about the platform, so an adapter owns joining, encryption 
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -39,6 +40,34 @@ class SpeakerStream:
 
     speaker: Speaker
     frames: AsyncIterator[bytes]
+
+
+@contextlib.asynccontextmanager
+async def closing_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[AsyncIterator[bytes]]:
+    """``chunks``, closed on the way out (a cut reply must not keep its connection open), if it is something that closes."""
+    try:
+        yield chunks
+    finally:
+        if (aclose := getattr(chunks, "aclose", None)) is not None:
+            await aclose()
+
+
+class VoicePermit:
+    """Whether one turn's reply may be spoken by a hosted voice. It starts at no, is yes only while every piece of the
+    reply came marked so by the household core, and once no stays no. A brain that never says anything leaves it no."""
+
+    def __init__(self) -> None:
+        self._marked: bool | None = None
+
+    def note(self, shareable: bool) -> None:
+        self._marked = shareable and self._marked is not False
+
+    def forbid(self) -> None:
+        self._marked = False
+
+    @property
+    def shareable(self) -> bool:
+        return self._marked is True
 
 
 @dataclass(frozen=True)
