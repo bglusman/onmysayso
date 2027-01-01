@@ -94,6 +94,11 @@ def test_lists_alarms_and_reminders_are_there_unless_the_routes_leave_them_out(h
     assert row()["on"] is True and row()["proof"] == "tested"
     routes(["timers", "lights"])
     assert row()["on"] is False and "decisions.routes" in row()["why_not"]
+    routes(None)
+    household = home.household
+    household["decisions"]["router"] = "off"
+    (home.folder / "household.json").write_text(json.dumps(household))
+    assert row()["on"] is False and "decisions.router in" in row()["why_not"] and "decisions.routes" not in row()["why_not"]
 
 
 def test_a_word_of_your_own_can_be_for_any_skill_a_real_home_loads(home: Home, page: Page) -> None:

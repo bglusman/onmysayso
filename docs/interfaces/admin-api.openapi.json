@@ -4717,6 +4717,14 @@
                },
                "voice_introduced": {
                 "type": "boolean"
+               },
+               "most": {
+                "type": "string"
+               },
+               "limited_from": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "the saved kind, when the household setting counts them as less; else empty"
                }
               },
               "required": [
@@ -4734,7 +4742,9 @@
                "voices",
                "to_meet",
                "close_to",
-               "voice_introduced"
+               "voice_introduced",
+               "most",
+               "limited_from"
               ],
               "additionalProperties": false
              },

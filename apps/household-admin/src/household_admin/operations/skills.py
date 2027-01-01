@@ -43,9 +43,11 @@ def _on(a: About, household: dict[str, Any], routes: tuple[str, ...], router: st
     return a.switch is None or a.switch.is_on(household)
 
 
-def _why_not(a: About) -> str:
+def _why_not(a: About, router: str) -> str:
     if a.switch or a.proof is Proof.PLANNED:
         return ""
+    if a.route and router == "off":
+        return "Routing is off (decisions.router in the settings file), so this is not offered."
     return "It is switched in the settings file, under decisions.routes." if a.route else "It is part of the assistant and cannot be switched off yet."
 
 
@@ -80,7 +82,7 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         may = [{"name": n, "may": bool(set(a.tools) & tools)} for n, tools in who.items()] if a.tools else []
         rows.append({"name": a.name, "title": a.title, "what": a.what, "examples": list(a.examples), "leaves_house": a.leaves_house, "proof": a.proof.value,
                      "note": a.note, "on": _on(a, household, cfg.decisions.routes, cfg.decisions.router), "can_switch": a.switch is not None,
-                     "why_not": _why_not(a),
+                     "why_not": _why_not(a, cfg.decisions.router),
                      "needs": a.switch.needs if a.switch else "", "who": may, "origin": "built in"})
     for server in cfg.mcp.servers if cfg.mcp else ():
         rows.append({"name": server.name, "title": server.name.replace("_", " ").capitalize(), "what": f"An add-on with {len(server.tools)} tool{'s' if len(server.tools) != 1 else ''}.",
@@ -97,7 +99,7 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
 def switch(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     about = _about(args["skill"])
     if about.switch is None:
-        raise Refused(f"{about.title}: {_why_not(about)}", code="not_built", hint="Take the right away from a person under People instead.")
+        raise Refused(f"{about.title}: {_why_not(about, ctx.ws.config().decisions.router)}", code="not_built", hint="Take the right away from a person under People instead.")
     if args["on"] and about.switch.needs and about.switch.needs not in draft.household:
         raise Refused(f"{about.title} has to be set up first: which service, and which speaker is in which room.", code="not_set_up")
     *path, key = about.switch.path.split(".")

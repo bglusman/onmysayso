@@ -626,6 +626,8 @@ def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path, house
     ctx = type("Ctx", (), {"ws": ws, "live": live})()
     listing = people_list(ctx, {})  # type: ignore[arg-type]
     robin_row = next(p for p in listing["people"] if p["name"] == "Robin")
+    assert (robin_row["role"], robin_row["roles"], [w["role"] for w in robin_row["where"]]) == (household_kind, [household_kind], [household_kind])
+    assert (robin_row["most"], robin_row["limited_from"]) == (household_kind, "" if household_kind == "adult" else "adult")
     rights = {r["right"]: r for r in robin_row["rights"]}
     assert rights["DEVICE_CONTROL"]["setting"] is (Cap.DEVICE_CONTROL in caps_for("all", household_kind))
     assert rights["DEVICE_CONTROL"]["allowed"] is lights
@@ -1058,3 +1060,26 @@ def test_the_household_newcomer_kind_takes_effect_and_the_more_protective_wins(
             await core.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("household_kind, role, saved", [("child", "adult", False), ("teen", "adult", False), ("teen", "child", True), ("adult", "adult", True)])
+def test_the_admin_refuses_to_save_a_kind_the_household_setting_would_not_give(
+    tmp_path: Path, household_kind: str, role: str, saved: bool,
+) -> None:
+    from household_admin.operations.people import set_voice_kind
+    from household_admin.store import Refused
+
+    cfg = parse_config({"version": 1, "state_dir": str(tmp_path / "state"), "llm": {"url": "http://127.0.0.1:8080", "model": "local"},
+                        "ha": {"url": "http://127.0.0.1:8123", "token": "tok", "dry_run": True},
+                        "devices": [], "gateway": {"voice_newcomer_default_kind": household_kind}})
+    calls: list[tuple[str, str, str]] = []
+    draft = Draft(household={"devices": [{"device_id": "kitchen-sat"}]}, satellites={"kitchen-sat": ""}, labels={"satellites": {"kitchen-sat": {"name": "Kitchen"}}})
+    ws = SimpleNamespace(current=lambda: SimpleNamespace(draft=draft), config=lambda: cfg, note_change=lambda *a, **k: None)
+    ctx = SimpleNamespace(ws=ws, live=SimpleNamespace(set_voice_kind=lambda *a: calls.append(a)), caller=SimpleNamespace(name="owner"))
+    args = {"satellite": "kitchen-sat", "voice": "robin", "role": role}
+    if saved:
+        set_voice_kind(ctx, args)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(Refused, match=f"count as {household_kind} at most"):
+            set_voice_kind(ctx, args)  # type: ignore[arg-type]
+    assert calls == ([("kitchen-sat", "robin", role)] if saved else [])
