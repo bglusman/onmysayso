@@ -200,10 +200,12 @@ uv pip install --python ~/mlx-stt/bin/python mlx-audio==0.6.13 ./apps/mlx-stt-se
 Then set `host` and `port` under `[stt]` in each client's file to that address, and set them back to undo this. In Home
 Assistant, add it as a Wyoming service and choose it in the voice assistant. The first start downloads the model (2.6 GB).
 
-| `--model` | `--language` | |
-| --- | --- | --- |
-| `mlx-community/cohere-transcribe-2.0-8bit` (default) | `en` | Fastest, and the only one we tried that stays silent on noise. |
-| `mlx-community/Qwen3-ASR-1.7B-8bit` | `English` | Fewest errors on children in our larger test; makes short words out of noise. |
+| `--model` | `--language` | Word hints | |
+| --- | --- | --- | --- |
+| `mlx-community/cohere-transcribe-2.0-8bit` (default) | `en` | Ignored (server logs it) | Fastest, and the only one we tried that stays silent on noise. |
+| `mlx-community/Qwen3-ASR-1.7B-8bit` | `English` | Accepted as `hotwords` (read in source; not run offline through `mlx-audio`) | Fewest errors on children in our larger test; makes short words out of noise. |
+
+Whisper models loaded through `mlx-stt-server` also accept hints as `hotwords` (read in `mlx-audio` 0.6.13 source; not run offline), and direct `mlx-whisper` accepts them as `initial_prompt` (run). The CPU server we install (`wyoming-faster-whisper` 3.13.0) ignores per-request word hints and reads only `language` from each request; its prompt comes from its own start option. With the default servers shipped today, household and personal word lists have no effect on recognition.
 
 The language is fixed at the server; a client's own `[stt] language` changes nothing. There is no password: listen on one
 address of the house network, not on all of them. The log has times and lengths, never words.

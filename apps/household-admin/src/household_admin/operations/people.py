@@ -6,6 +6,7 @@ import tomllib
 from typing import Any
 
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
+from onmysayso_voice.stt_hints import clean_words
 
 from household_admin.access import GUEST, UNKNOWN, Speaker, allowed, dispatcher, has_own_rule, possible, speakers, tools_for, turn, with_memory
 from household_admin.core import caps_for
@@ -20,7 +21,7 @@ from household_admin.words import CAPS, SENSITIVE, satellite_name
 _RIGHT = thing({"right": STR, "words": STR, "note": STR, "allowed": flag(), "answer": choice("yes", "no", "depends", what="what the core answers; depends: your script decides by the moment"), "setting": flag("what is set here; a script may say otherwise"), "sensitive": flag(), "possible": flag(), "where": listing(STR)})
 _PERSON = thing({
     "name": STR, "role": STR, "roles": listing(STR), "where": listing(thing({"satellite": STR, "name": STR, "role": STR})), "rights": listing(_RIGHT),
-    "style": STR, "ask_first": flag(), "remember": flag(), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
+    "style": STR, "ask_first": flag(), "remember": flag(), "words": listing(STR), "own_devices": listing(STR), "voice": STR, "voices": listing(thing({"satellite": STR, "voice": STR})), "to_meet": flag(), "close_to": listing(STR),
     "voice_introduced": flag()})
 _ANSWER = thing({"who": STR, "role": STR, "answer": STR, "why": STR})
 
@@ -114,6 +115,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                        for c, (w, note) in CAPS.items()],
             "own_devices": [satellite_name(draft.labels, p.device) for p in own], "style": prefs.style if prefs else "", "ask_first": bool(prefs and prefs.ask_first),
             "remember": bool(prefs and prefs.memory) if role == "child" else answer("MEMORY_WRITE") != "no",
+            "words": list(prefs.words) if prefs and (ctx.caller.owner or ctx.caller.words) else [],
             "voice": "saved" if mine else "not_saved" if known else "not_known", "voices": mine, "to_meet": name in to_meet and not mine, "close_to": close_to.get(name, []),
             "voice_introduced": False})
     intro_by_sat = ctx.live.introduced_voices()
@@ -139,7 +141,7 @@ def people_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                 "sensitive": c in SENSITIVE, "possible": possible(role, Cap[c]) and c not in SENSITIVE,
                 "where": [w_row["name"] for w_row in info["where"]] if Cap[c] in caps else [],
             } for c, (w, note) in CAPS.items()],
-            "own_devices": [], "style": "", "ask_first": False,
+            "own_devices": [], "words": [], "style": "", "ask_first": False,
             "remember": Cap.MEMORY_WRITE in caps, "voice": "saved", "voices": info["voices"],
             "to_meet": False, "close_to": close_to.get(display, []), "voice_introduced": True,
         })
@@ -208,9 +210,10 @@ def add(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     return f"Add {name}"
 
 
-@registry.edit("people.change", "Changes what somebody counts as, how it talks to them, and whether it remembers what a child says.", needs=("name",),
+@registry.edit("people.change", "Changes what somebody counts as, how it talks to them, their private speech words, and whether it remembers what a child says.", needs=("name",),
                restart=Restart.MAY, takes={"name": PERSON, "role": ROLE, "style": text("in your own words; it is sent to the chat model", longest=1000),
-                                           "ask_first": flag("ask what they think before telling them"), "remember": flag("a child: remember what they say, for them alone")})
+                                           "ask_first": flag("ask what they think before telling them"), "remember": flag("a child: remember what they say, for them alone"),
+                                           "words": listing(text("private words for speech recognition on their own device or room; never read aloud or sent online unless you choose that service for hearing", longest=120), most=1000)})
 def change(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     name = args["name"]
     accounts = accounts_of(draft, name)
@@ -227,13 +230,19 @@ def change(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
             if d.get("user") == name:
                 d["ceiling"] = args["role"]
     prefs = {k: args[a] for a, k in (("style", "style"), ("ask_first", "ask_first"), ("remember", "memory")) if a in args}
+    if "words" in args:
+        prefs["words"] = list(clean_words(args["words"]))
     if prefs:
         mine = section(draft.household, "people", name)
         for k, v in prefs.items():
-            if v or mine.get(k):
+            if v:
                 mine[k] = v
+            elif k in mine:
+                mine.pop(k, None)
         if not any(mine.values()):
             draft.household["people"].pop(name)
+    if set(args) == {"name", "words"}:
+        return f"Change the private speech words of {name}"
     return f"{name} counts as {args['role']}" if set(args) == {"name", "role"} else f"Change how it treats {name}"
 
 

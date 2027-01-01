@@ -86,6 +86,13 @@ client                                   server
   Informational only: the core keeps what it last heard per device in memory and logs one line when it differs from its
   own. Nothing is spoken, nothing is blocked, and no version is sent to any other service. An older peer that omits it
   works as before.
+- `stt_host`: optional ASCII hostname or IP address (including IPv6 literals, bare or bracketed) of the satellite's
+  speech-to-text server (no port, path, query or credentials). Reported by the household's own authenticated satellite,
+  which is also who sends audio to that recogniser. When the core's device config sets `devices[].stt_host`, the core
+  uses that configured address instead (so a satellite known to use a hosted recogniser never receives hints by
+  reporting a local host). Used only to evaluate the `stt_hints` policy decision when choosing which recognition hints
+  to return in `hello.ok`. When omitted (and not set in core device config), the built-in rule treats the server as not
+  on the house network and returns no hints.
 
 ### `turn.start`
 
@@ -279,6 +286,20 @@ connection both are false.
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
+- `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending
+  recognition-bias hints to the satellite's recogniser (from core device config `stt_host` when set, otherwise the
+  authenticated satellite's `hello.stt_host`). `stt_names` carries settings names (people and room; omitted on
+  guest devices unless policy says otherwise, and unknown slots are omitted unless policy sets `send_unknown_names`);
+  `stt_terms` carries the household word list and, only on a device or room microphone with exactly one non-guest,
+  known account (even if the room is shared), that person's private words. Both lists are bounded by the core's
+  `stt_hints` settings (`max_count`, `max_bytes`, names first) and trimmed to fit within the client's 16 KiB
+  `max_text_frame_bytes` handshake limit. When a new connection's `hello.ok` omits hints, clients clear any previously
+  applied hints. Clients also bound hints sent to Wyoming STT servers (`max_hints`, `max_hint_bytes`), and
+  `mlx-stt-server` enforces matching server-side limits (`--max-hints`, `--max-hint-bytes`). The LiveKit `AgentSession`
+  path (`engine = "session"`) and `brain = "shim"` do not run the core handshake and therefore omit core `stt_hints`.
+  The default servers shipped today (`wyoming-faster-whisper` 3.13.0 and `mlx-stt-server` with Cohere 2) ignore
+  per-request hints; Qwen3-ASR and Whisper through `mlx-stt-server` accept them as `hotwords` (read in source).
+  Hints never affect identity, authority or spoken replies. Omitted when empty.
 
 ### `mode`
 

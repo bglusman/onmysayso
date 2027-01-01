@@ -78,11 +78,15 @@ class Session:
         self._turn_source_var: contextvars.ContextVar[TurnSource | None] = contextvars.ContextVar("turn_source", default=None)
         self._follow_lock = asyncio.Lock()
         self._following: set[asyncio.Task[None]] = set()
+        transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
+        hint_cb = getattr(transcriber, "set_hints", None)
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room, in_house=True,
                                           satellite_kind="room_speaker",
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
-                                          is_playing=(lambda: self.playback.active) if cfg.playback.sources else None)
+                                          is_playing=(lambda: self.playback.active) if cfg.playback.sources else None,
+                                          stt_host=cfg.stt.host,
+                                          on_stt_hints=hint_cb if callable(hint_cb) else None)
         vad_factory = vad_factory or (lambda: SileroFrames(cfg))
         gate = WakeGate(TranscriptWakeDetector(cfg.phrases), mode="wake_word")
         if loudspeaker is None and cfg.speaker is not None:
@@ -115,7 +119,7 @@ class Session:
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
         self.core = VoiceCore(
-            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
+            transcriber=transcriber,
             synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
             person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,

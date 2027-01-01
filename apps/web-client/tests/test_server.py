@@ -759,3 +759,41 @@ def test_lifespan_starts_and_stops_the_brain():
         await asyncio.wait_for(task, 2)
     go(case)
     assert brain.events == ["startup", "shutdown"]
+
+
+def test_hello_ok_trims_hints_to_fit_frame_limit():
+    from web_client.server import _fit_hello_ok
+
+    limit = int(m.LIMITS["max_text_frame_bytes"])
+    names = [f"Person{i:02d}" for i in range(40)]
+    terms = [f"HouseholdTerm{i:04d}_" + "a" * 80 for i in range(300)]
+    raw_msg = m.HelloOk(
+        protocol=1, session="s-1234", mode="normal", guest=False, child=False, user="Alice",
+        limits={k: int(m.LIMITS[k]) for k in ("max_text_chars", "max_audio_frame_bytes", "max_turn_audio_s")},
+        features=["speaker_attestation", "voice_session", "smoke_check"],
+        stt_names=names, stt_terms=terms,
+    )
+    assert len(m.encode(raw_msg).encode("utf-8")) > limit
+    fitted = _fit_hello_ok(raw_msg, limit)
+    encoded = m.encode(fitted)
+    assert len(encoded.encode("utf-8")) <= limit
+    assert fitted.stt_names == names  # names take priority over terms
+    assert fitted.stt_terms is not None and len(fitted.stt_terms) < len(terms)
+    assert m.parse_server(encoded) == fitted
+
+    # When names alone exceed the frame limit, terms are omitted and names are trimmed to fit.
+    huge_names = [f"Name{i:04d}_" + "b" * 100 for i in range(250)]
+    names_only = _fit_hello_ok(m.HelloOk(
+        protocol=1, session="s-1234", mode="normal", guest=False, child=False,
+        stt_names=huge_names, stt_terms=["Term1"],
+    ), limit)
+    assert len(m.encode(names_only).encode("utf-8")) <= limit
+    assert names_only.stt_terms is None
+    assert names_only.stt_names is not None and 0 < len(names_only.stt_names) < len(huge_names)
+
+    # Just under the frame limit keeps every hint untouched.
+    small = m.HelloOk(
+        protocol=1, session="s-1234", mode="normal", guest=False, child=False,
+        stt_names=["Alice"], stt_terms=["Pumpernickel"],
+    )
+    assert _fit_hello_ok(small, len(m.encode(small).encode("utf-8"))) == small

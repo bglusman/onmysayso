@@ -49,6 +49,7 @@ from household.decisions import (  # noqa: E402
     SkillChoiceFacts,
     TurnAccessFacts,
     TurnAccessOutcome,
+    SttHintsFacts,
     UnsureWakeFacts,
     decide,
 )
@@ -513,6 +514,7 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
     ("announce", _announce_facts()),
+    ("stt_hints", SttHintsFacts(on_house_network=True, private_room=False, has_private_words=True, stt_host="speech.local", guest_device=False, account_is_unknown=False)),
     ("alarm_stop", AlarmStopFacts("child", own=False, perhaps_the_tv=False, woke=True, snooze=False, quieted=1)),
     ("books", BooksFacts("adult", speaker_guest=False, speaker_child=False, speaker_voice_known=True, perhaps_the_tv=False, private_turn=False)),
     ("remind_others", RemindOthersFacts("adult", lowered=False, guest=False, child=False, private_turn=False, perhaps_the_tv=False)),

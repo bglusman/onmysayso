@@ -152,13 +152,17 @@ class Session:
         log.warning("%s", recording_banner(self.recording, env))
         self.cfg, self._on_change = cfg, on_change
         speakers = cfg.speakers()
+        transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
+        hint_cb = getattr(transcriber, "set_hints", None)
         if brain is None:
             token = secret(cfg.core.token_env, env)
             if token is None:
                 raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
             brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room, in_house=True,
                               satellite_kind="computer",
-                              records_all=records_everyone(env, [s.identity for s in speakers]))
+                              records_all=records_everyone(env, [s.identity for s in speakers]),
+                              stt_host=cfg.stt.host,
+                              on_stt_hints=hint_cb if callable(hint_cb) else None)
         self._brain = brain
         self._recorder = (make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
                                         people=cfg.people, reply_rate=cfg.tts_sample_rate)
@@ -202,7 +206,7 @@ class Session:
             raise ConfigError(str(exc)) from exc
         voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
-            transcriber=stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language),
+            transcriber=transcriber,
             synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,
             raw_audio_dir=env.get(DIR_ENV) if self.recording and cfg.people is None else None,
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,

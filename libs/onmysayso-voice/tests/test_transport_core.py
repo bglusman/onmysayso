@@ -199,6 +199,51 @@ def test_a_phrase_invented_from_noise_is_not_answered_and_one_really_said_is(tex
     assert len(stt.heard) == 1 and [a[0] for a in brain.asked] == ([text] if answered else [])
 
 
+@pytest.mark.parametrize("text, sound, hints_used, answered", [
+    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, True, False),
+    ("Nori, Bramble, Nori, Bramble, Nori, Bramble.", LOUD, True, False),
+    ("Nori, Bramble, Nori, Bramble.", LOUD, True, True),
+    ("Nori, Bramble, Kitchen, Bramblewood, Quokka Club, Pumpernickel.", LOUD, False, True),
+    ("Pumpernickel.", FAINT, True, True),
+    ("Pumpernickel.", LOUD, True, True),
+])
+def test_hallucinated_hint_list_never_reaches_brain_log_or_child_training(text, sound, hints_used, answered, caplog):
+    from onmysayso_voice.transport.careful_stt import TranscriptResult
+
+    class HintStub(StubTranscriber):
+        hints = ("Nori", "Bramble", "Kitchen", "Bramblewood", "Quokka Club", "Pumpernickel")
+
+        async def transcribe_with_hints(self, pcm: bytes) -> TranscriptResult:
+            heard = await self.transcribe(pcm)
+            return TranscriptResult(heard, hints_used=hints_used, hints=self.hints if hints_used else ())
+
+    stub = HintStub(text)
+    seen_training: list[str] = []
+    t, brain, stt, _, core = make(stt=stub)
+    core._child_training = type(  # type: ignore[assignment]
+        "FakeTraining",
+        (),
+        {
+            "handle": lambda _self, _who, _ceil, heard, _utt: (seen_training.append(heard), None)[1],
+            "reset_if_owner": lambda _self, _who: None,
+        },
+    )()
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, QUIET(300) + sound(600) + QUIET(900))
+        await asyncio.sleep(0.05)
+
+    with caplog.at_level("INFO"):
+        run(drive(core, t, script))
+    expected = [text] if answered else []
+    assert len(stt.heard) == 1
+    assert [a[0] for a in brain.asked] == expected
+    assert seen_training == ([text] if answered else [""])
+    for word in HintStub.hints:
+        assert word not in caplog.text
+
+
 def test_one_turn_goes_through_every_stage_and_is_played():
     t, brain, stt, tts, core = make(chunks=2)
 
