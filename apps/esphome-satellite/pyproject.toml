@@ -9,11 +9,13 @@ dependencies = [
     "sounddevice>=0.5.6",
     "soundfile>=0.14.0",
     "onmysayso-client",
+    "onmysayso-protocol",
     "onmysayso-voice",
 ]
 
 [tool.uv.sources]
 onmysayso-client = { workspace = true }
+onmysayso-protocol = { workspace = true }
 onmysayso-voice = { workspace = true }
 
 [project.scripts]
