@@ -211,7 +211,7 @@ async def test_it_comes_back_after_the_device_drops_out_in_the_middle_of_an_answ
 
 async def test_a_reply_the_device_never_fetched_is_an_error_not_an_answer(caplog):
     dev = FakeDevice(fetches=False)
-    async with running(dev, Stt("one")) as s:
+    async with running(dev, Stt("one")):
         await dev.wake()
         await dev.say(SPEECH)
         await until(lambda: bool(dev.urls) and "turn from kitchen-voice failed" in caplog.text)  # logged after the turn leaves the list
