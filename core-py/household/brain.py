@@ -1983,8 +1983,14 @@ class HouseholdBrain:
         self._policy = policy if policy is not None else PolicyDispatcher(
             engines=resolved_engines, policies=cfg.policy.decisions,
         )
-        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f'state_dir {cfg.state_dir}: {exc.strerror}; set "state_dir" in the config to a folder this user can write') from exc
         self._records: dict[str, DeviceRecord] = cfg.device_records()
+        for device_id, record in self._records.items():
+            if record.token_sha256 == bytes(32):
+                log.warning("device %r still has the example's token_sha256 (all zeros): no token opens it", device_id)
         self._language, self._people = cfg.language, dict(cfg.people)
         self._household_words: tuple[str, ...] = cfg.words
         n_private = sum(1 for p in cfg.people.values() if p.words)
@@ -2256,7 +2262,7 @@ class HouseholdBrain:
                 try:
                     hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
                 except MissingKey as exc:
-                    raise ValueError("decisions.router='gemini-decision-2' requires OPENCODE_GO_API_KEY or OPENCODE_API_KEY") from exc
+                    raise ValueError("decisions.router='gemini-decision-2' requires OPENCODE_GO_API_KEY or OPENCODE_API_KEY (or set decisions.router to 'local' with decisions.local, or to 'off')") from exc
             elif os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY"):
                 hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
         if dec.router == "local" and local_client is None:

@@ -1,3 +1,4 @@
+import sys
 import tomllib
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from satfakes import config
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.voxturn import VOXTURN_LICENSE
+from onmysayso_voice.wakeword import keyword_lines
 from local_satellite import __main__ as cli
 from local_satellite.config import load_config, parse_config
 from onmysayso_voice.turn_config import TurnDetectorError, build_turn_detector_factory
@@ -235,3 +237,9 @@ def test_turn_silence_s_with_people_caps_detector_headroom_and_session_hang(tmp_
     )
     assert s_injected.core._segmenter_factory(EnergyVad())._hang == 600 // 30
     assert s_injected.core._unfinished_wait_s == pytest.approx(1.4)
+
+
+def test_the_example_wake_phrases_need_no_extra_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "sentencepiece", None)  # as `uv sync --locked` leaves it: not installed
+    phrases = tomllib.loads(EXAMPLE.read_text())["listening"]["phrases"]
+    assert keyword_lines(tuple(p.upper() for p in phrases), 2.0, 0.15, tmp_path / "bpe.model")

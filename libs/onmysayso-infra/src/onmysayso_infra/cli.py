@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -87,6 +88,9 @@ def _init(a: argparse.Namespace) -> int:
           f"When it is installed: uv run onmysayso doctor --site {a.out}.")
     if "CHANGE-ME" in text:
         print("Edit the file: the Matrix server name must be set before planning.")
+    if 'transport = "local"' in text and platform.system() != "Linux":
+        print("Note: the installer sets up Debian or Ubuntu, and this computer runs neither. Do not apply this plan here: "
+              "install on a Linux computer (--transport ssh), or start the programs by hand (README, \"Shortest path to one spoken answer\").")
     return 0
 
 

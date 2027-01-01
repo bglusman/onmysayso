@@ -114,3 +114,15 @@ def test_where_the_small_model_cannot_run_the_wizard_says_so_before_anything_is_
         with pytest.raises(InitError, match="Ollama"):
             run_init({**given, "llm_url": ""}, tmp_path / "s.toml", lambda q, d: d)
     run_init({**given, "llm_url": "http://127.0.0.1:11434", "llm_model": "m"}, tmp_path / "other.toml", lambda q, d: d)
+
+
+@pytest.mark.parametrize(("system", "extra", "warned"), [
+    ("Darwin", ["--transport", "local"], True),
+    ("Linux", ["--transport", "local"], False),
+    ("Darwin", ["--transport", "ssh", "--address", "host.example", "--user", "root", "--identity-file", ""], False),
+])
+def test_planning_to_install_on_this_computer_when_it_is_not_linux_is_warned_about(tmp_path, monkeypatch, capsys, system, extra, warned):
+    monkeypatch.setattr("platform.system", lambda: system)
+    args = ["site", "init", "--out", str(tmp_path / "s.toml"), "--commit", SHA, "--llm-url", "http://127.0.0.1:1", "--llm-model", "m", "--channels", "none"]
+    assert cli.main(args + extra) == 0
+    assert ("Do not apply this plan here" in capsys.readouterr().out) is warned

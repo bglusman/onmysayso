@@ -131,13 +131,13 @@ This is the path by hand, with a microphone and a speaker, and without services.
    unset UV_ENV_FILE
    uv sync --locked
    ```
-   *How to tell it worked:* exits 0 and creates `.venv` (about 1 GB).
+   *How to tell it worked:* exits 0 and creates `.venv` (1 to 2 GB; 1.8 GB on an Apple silicon Mac).
 2. **Prepare a household config and device token** (do not commit your copy):
    ```sh
    cp docs/examples/household.example.json household.json
    python3 -c 'import hashlib, secrets; t = secrets.token_urlsafe(32); print("token:", t); print("sha256:", hashlib.sha256(t.encode()).hexdigest())'
    ```
-   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory, and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
+   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory outside this checkout (memory is kept there), and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. If that model is on your own network, also delete `"private_capable": false`, or private turns are warned about and private memories withheld. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
    ```sh
    export LLM_API_KEY="<your-llm-key>"
    export OPENCODE_GO_API_KEY="<your-key>"     # the decision model; for one at home see `decisions` in core-py/README.md
@@ -163,7 +163,7 @@ This is the path by hand, with a microphone and a speaker, and without services.
    - Download the wake-word and VAD models (~18 MB) as shown in [`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) step 1.
    - Copy `apps/local-satellite/config.example.toml` to `~/.config/onmysayso/satellite.toml`. Set `[device]` from `uv run local-satellite devices`, `[core] device_id = "kitchen-satellite"`, and `[core] url = "ws://127.0.0.1:18765/ws"` (use an SSH tunnel or TLS if core runs on another host).
    - **Room identity warning:** `config.example.toml` defaults to `kind = "private"`, which treats **every** speaker at that microphone as `[room] account` (with that person's permissions and memory). For a **shared room**, set `kind = "shared"` and `account = "kitchen-unknown"` (it may do less than a `guest` account, the other choice for a shared room) — or add `[people]` with enrolled voices. Only set `kind = "private"` and `account = "kitchen-adult-one"` in a room only Adult One uses.
-   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
+   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "sayso"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
    - Export the device token from step 2 in terminal 2, then check and run:
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="<token>"  # the token printed in step 2
