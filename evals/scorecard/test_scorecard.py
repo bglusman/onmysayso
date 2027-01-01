@@ -582,7 +582,7 @@ def test_real_scenes_have_markers_and_close_stop_are_not_followups() -> None:
                 if isinstance(dec, ast.Call) and ast.unparse(dec.func) == "pytest.mark.scorecard":
                     found[node.name] = {kw.arg: ast.literal_eval(kw.value) for kw in dec.keywords if kw.arg}
     all_tests = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_scene_")]
-    assert set(found) == set(all_tests) and len(found) == 31
+    assert set(found) == set(all_tests) and len(found) == 32
     # Close/stop/silence/chatter-drop scenes must NOT be counted as conversation_survives.
     for non_fu in (
         "test_scene_c_timer_rings_and_stop_works",
